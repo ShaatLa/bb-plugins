@@ -21,7 +21,10 @@ export default function plugin(bb: BbPluginApi) {
   const board = createWorkBoard(store, boardApi, p => verifyApproval(p, "hypothesis"));
   const publish = (projectId: string) => bb.realtime.publish(changed, { projectId });
   const settings = bb.settings.define({
-    metricCommands: { type: "string", label: "Trusted metric commands JSON", default: "{}" },
+    metricCommands: {
+      type: "string", label: "Automatic metric commands (optional)", default: "{}",
+      description: "JSON allowlist of commands for numeric measurements. Use {} when recording measurements manually.",
+    },
   });
   const thread = (threadId: string) => bb.sdk.threads.get({ threadId });
   function reachable(t: Awaited<ReturnType<typeof thread>>, projectId: string) {

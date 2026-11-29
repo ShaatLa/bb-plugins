@@ -502,7 +502,7 @@ it("uses existing config writes for schedule time, skill, and the enabled flag",
   fireEvent.change(skill, { target: { value: "weekly-review" } });
   fireEvent.blur(skill);
   await waitFor(() => expect(scheduleSwitch.disabled).toBe(false));
-  expect(section.getByText(/queue the latest eligible run immediately/)).toBeTruthy();
+  expect(section.queryByText(/queue the latest eligible run immediately/)).toBeNull();
   fireEvent.click(scheduleSwitch);
   expect(await section.findByRole("switch", { name: "Enable Self-compound", checked: true })).toBe(scheduleSwitch);
   fireEvent.click(scheduleSwitch);

@@ -534,6 +534,6 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
 }
 
 export default definePluginApp(app => {
-  app.slots.settingsSection({ id: "settings", title: "Process Journal", component: JournalSettings });
+  app.slots.settingsSection({ id: "settings", component: JournalSettings });
   app.slots.navPanel({ id: "process-journal", path: "process-journal", title: "Process Journal", icon: "process-journal/book-open", component: Journal });
 });

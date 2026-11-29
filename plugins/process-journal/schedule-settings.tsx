@@ -113,7 +113,6 @@ export function ScheduleSettings({ projectId, managers }: {
       ? <button className={`${scheduleInput} hover:bg-state-hover`} type="button" onClick={() => setAttempt(value => value + 1)}>Reload schedule</button>
       : <p className="text-sm text-muted-foreground">Loading schedule…</p>)}
     {config && <>
-      {!config.scheduleEnabled && canEnable && <p className="text-xs text-muted-foreground">Enabling can queue the latest eligible run immediately.</p>}
       {fieldError("scheduleEnabled")}
       <div className="space-y-1">
         <label className="flex w-fit flex-col gap-1 text-xs">Daily local time
