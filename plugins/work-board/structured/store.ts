@@ -58,7 +58,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (question.kind !== "check") return;
     const asking = !previous || input.reopen || previous.prompt !== question.prompt ||
       JSON.stringify(previous.steps) !== JSON.stringify(question.steps);
-    if (asking && (!input.smoke || !input.beyondDesign)) {
+    if (asking && !input.smoke) {
       const task = store.tasks.getTask(question.taskId)!;
       if (store.tasks.getProject(task.projectId)?.checkReadiness === "on") {
         const command = previous
@@ -66,7 +66,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           : `add ${task.key} --kind check${input.supersedes ? ` --supersedes ${input.supersedes.questionId} --supersedes-revision ${input.supersedes.revision}` : ""}`;
         const prompt = !previous || previous.prompt !== question.prompt ? ' --prompt "<prompt>"' : "";
         const steps = question.steps.length && (!previous || JSON.stringify(previous.steps) !== JSON.stringify(question.steps)) ? ' --step "<step>"' : "";
-        throw new Error(`${READINESS_HINT}. Use \`bb work-board question ${command}${prompt}${steps} --smoke "<what you ran and saw>" --beyond-design "<extras or none>"\`.`);
+        throw new Error(`${READINESS_HINT}. Use \`bb work-board question ${command}${prompt}${steps} --smoke "<what you ran and saw>"\`.`);
       }
     }
     if (input.smoke !== undefined) {
@@ -432,7 +432,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           const readiness = project.checkReadiness === "on";
           const receipt = receiptInScope(project.checkReceipt, current.prompt, current.steps);
           if (readiness || receipt)
-            throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>" --beyond-design "<extras or none>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
+            throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
         }
         const next = questionSchema.parse({
           ...current,

@@ -41,7 +41,7 @@
     ]
    },
    {
-    "added": "For a readiness-gated check (`--smoke`, `--beyond-design`), question warnings and reopening a check, see `references/questions.md`.\n\n"
+    "added": "For a readiness-gated check (`--smoke`), question warnings and reopening a check, see `references/questions.md`.\n\n"
    },
    {
     "old": [

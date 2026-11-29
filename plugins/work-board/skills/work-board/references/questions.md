@@ -26,7 +26,7 @@ Edit with `bb work-board question update KEY --question ID --revision N [--promp
 Recommendations: `question add KEY ... --recommend 1 [--recommendation-reason TEXT]` uses 1-based creation positions; repeat for multiple-choice. `question update KEY --question ID --revision N --recommend OPTION_ID [--recommendation-reason TEXT]` replaces recommended IDs; `--no-recommendation` clears all. Options JSON supports optional `recommended:boolean` and `recommendationReason:string` (nonblank, max2000). Reason requires recommended=true; single choice permits at most one recommendation. Existing answered-question reopen/revision rules apply. RPC createQuestion accepts old string options or option objects with these fields; updateQuestion uses stable IDs. Recommendations are suggestions, never saved answers: never select for the owner. Archive v4 retains the fields in current options and history; v1–v3 import remains compatible. UI uses bold text without a badge; optional reason is secondary text.
 
 
-For a readiness-gated check, pass both `--smoke "what you ran and saw"` and `--beyond-design "extras or none"` on add, supersede, reopen and prompt/steps edits. Use update --reopen with both flags to ask again.
+For a readiness-gated check, pass `--smoke "what you ran and saw"` on add, supersede, reopen and prompt/steps edits. Use update --reopen with `--smoke` to ask again. `--beyond-design` is deprecated: accepted and stored, never required or shown.
 
 `question add` warns (stderr; `warnings` in JSON) when a prompt is longer than 300 characters; it still saves the question.
 

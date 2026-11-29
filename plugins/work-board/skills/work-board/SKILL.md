@@ -221,7 +221,7 @@ Rules for owner questions (long questions are hard to answer):
 4. Acceptance material is links only (a local design/canvas server or the product), never screenshots or image pairs.
 5. Never ask the owner to accept or approve a plan. Put the plan in `plan`, run `plan submit KEY --reviewer <thread, or owner only when the user asked to approve the plan>` and wait for the approval or the notes (see Task plan → Review loop). `question add` refuses a question that links a task plan, and, on a task that has a plan, one that asks to accept or approve a plan.
 
-For a readiness-gated check (`--smoke`, `--beyond-design`), question warnings and reopening a check, see `references/questions.md`.
+For a readiness-gated check (`--smoke`), question warnings and reopening a check, see `references/questions.md`.
 
 A question that no longer matters, for example on a card you are canceling, is closed with `question withdraw` and a reason; never answer it yourself.
 

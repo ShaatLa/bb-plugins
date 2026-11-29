@@ -823,27 +823,23 @@ it("collects readiness for a check on add, edit and reopen", async () => {
   const fill = (label: string, value: string) => fireEvent.change(slot.getByLabelText(label), { target: { value } });
   fill("Question type", "check");
   fill("Question", "Does Save work?");
-  const submit = async (button: string, line: string) => {
-    fill("Smoke test", "Opened the form and saved a draft.");
-    fill("Beyond the design", line);
+  // A smoke note alone is enough, and there is no field for the deprecated design line.
+  const submit = async (button: string, smoke: string) => {
+    expect(slot.queryByLabelText("Beyond the design")).toBeNull();
+    fill("Smoke test", smoke);
     fireEvent.click(slot.getByRole("button", { name: button }));
-    await waitFor(() => expect(structured.listQuestions(task.id)[0]?.beyondDesign).toBe(line));
-    expect(await slot.findByText(`Beyond the design: ${line}`)).toBeTruthy();
+    await waitFor(() => expect(store.tasks.listComments(task.id).map(comment => comment.body).join("\n")).toContain(smoke));
   };
-  await submit("Create question", "none");
-  fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
-  // Only the design line changes in this revision.
-  await submit("Save question", "Extra label");
-  expect(slot.getByText("History · 1")).toBeTruthy();
+  await submit("Create question", "Opened the form and saved a draft.");
+  expect(slot.queryByText(/Beyond the design/)).toBeNull();
   // A prompt edit needs a fresh smoke note, recorded with the new revision.
   fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
   fill("Question", "Does Save work twice?");
   fill("Smoke test", "Saved the same draft twice in a row.");
-  fill("Beyond the design", "Extra label");
   fireEvent.click(slot.getByRole("button", { name: "Save question" }));
-  await waitFor(() => expect(structured.listQuestions(task.id)[0]?.revision).toBe(3));
+  await waitFor(() => expect(structured.listQuestions(task.id)[0]?.revision).toBe(2));
   expect(store.tasks.listComments(task.id).map(comment => comment.body).join("\n"))
-    .toMatch(/Smoke test for check \S+ rev 3 .*Saved the same draft twice in a row\./);
+    .toMatch(/Smoke test for check \S+ rev 2 .*Saved the same draft twice in a row\./);
   const group = slot.getByRole("group", { name: /Does Save work/ });
   fireEvent.click(within(group).getByLabelText("Approve"));
   fireEvent.click(within(group).getByRole("button", { name: "Save answer" }));
@@ -851,7 +847,7 @@ it("collects readiness for a check on add, edit and reopen", async () => {
   await changeAnswer(slot);
   fireEvent.click(await slot.findByRole("button", { name: "Edit question" }));
   fireEvent.click(slot.getByLabelText("Clear the saved answer and request a new decision"));
-  await submit("Save question", "Extra label revised");
+  await submit("Save question", "Cleared and asked again after a change.");
   expect(structured.listQuestions(task.id)[0]?.answeredBy).toBeNull();
 });
 
@@ -867,6 +863,14 @@ it("shows a steps-only history revision and omits readiness inputs in an ungated
   fireEvent.click(slot.getByRole("button", { name: "Edit question" }));
   expect(slot.queryByLabelText("Smoke test")).toBeNull();
   expect(slot.queryByLabelText("Beyond the design")).toBeNull();
+});
+
+it("never shows a stored beyond-the-design line", async () => {
+  const { task, rpc, structured } = setup();
+  await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: null, prompt: "Does Save work?", options: [], mode: "single", beyondDesign: "Extra label" });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  expect(await slot.findByText("Does Save work?")).toBeTruthy();
+  expect(slot.queryByText(/Beyond the design|Extra label/)).toBeNull();
 });
 
 async function threeChecks() {

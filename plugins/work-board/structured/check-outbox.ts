@@ -30,7 +30,7 @@ interface Payload {
   block: string;
   attachments: string[];
   verdict: CheckVerdict;
-  /** A confirmed first answer to a check that has `beyondDesign`: the batch may owe the "last open check" hint. */
+  /** A confirmed first answer to a check that has `beyondDesign` or a smoke test: the batch may owe the "last open check" hint. */
   hintable: boolean;
   /** The answer a withdrawal took back. */
   previousAnswer: string;
@@ -88,6 +88,11 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
    * In the answer's transaction, after the answer is saved. Returns `held` when the answer waits for a trigger, `due` when
    * it is to be sent now, `none` when no thread is known (nothing is written).
    */
+  function hasSmoke(question: { id: string; taskId: string }): boolean {
+    return db.prepare<[string, string], { found: number }>("SELECT 1 AS found FROM comments WHERE task_id = ? AND kind = 'system' AND body LIKE ?")
+      .get(question.taskId, `Smoke test for check ${question.id} %`) !== undefined;
+  }
+
   function record(input: AnswerToRecord): "held" | "due" | "none" {
     const { question, previous } = input;
     const threadId = question.askedByThread ?? defaultTaskThreadId(store.tasks, question.taskId, input.commentId);
@@ -106,8 +111,8 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
     const payload: Payload = {
       kind, verdict, block: input.block, attachments: input.attachmentLines, questionId: question.id, authorName: input.authorName,
       previousAnswer: answerOf(previous),
-      // Confirmed alone, as the first answer of a check that has `beyondDesign`.
-      hintable: Boolean(question.kind === "check" && question.beyondDesign && verdict === "confirmed" && isQuestionOpen(previous)),
+      // Confirmed alone, as the first answer of a readiness-gated check: it has a smoke test, or `beyondDesign` (older checks).
+      hintable: Boolean(question.kind === "check" && (question.beyondDesign || hasSmoke(question)) && verdict === "confirmed" && isQuestionOpen(previous)),
     };
     const hold = verdict === "confirmed" && openCheck(question.taskId);
     const now = new Date().toISOString();

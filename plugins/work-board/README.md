@@ -930,13 +930,13 @@ An in-progress card that has an unfinished blocked-by predecessor (one in any st
 
 ## Check readiness
 
-In project settings, turn on **Check readiness** to require a smoke note and a beyond-the-design line when someone adds, replaces, reopens or changes the prompt or steps of an owner check. Record what you ran on the linked feature (or the command for a card without UI) and what you saw. List additions beyond the approved plan and design, or write `none`.
+In project settings, turn on **Check readiness** to require a smoke note when someone adds, replaces, reopens or changes the prompt or steps of an owner check. Record what you ran on the linked feature (or the command for a card without UI) and what you saw.
 
 ```sh
-bb work-board question add EXA-1 --kind check --prompt "Does Save work?" --smoke "Saved a draft and reopened it successfully." --beyond-design none
+bb work-board question add EXA-1 --kind check --prompt "Does Save work?" --smoke "Saved a draft and reopened it successfully."
 ```
 
-The smoke note is a card comment. Each question revision keeps its beyond-the-design line. The switch defaults to off. The CLI can read it with `config get checkReadiness`. Direct RPC callers can change it or clear an answer because the platform cannot distinguish them from the owner panel.
+The smoke note is a card comment. `--beyond-design` (RPC `beyondDesign`) is deprecated: it is still accepted and stored, but never required or shown. The switch defaults to off. The CLI can read it with `config get checkReadiness`. Direct RPC callers can change it or clear an answer because the platform cannot distinguish them from the owner panel.
 
 ## Done after review
 

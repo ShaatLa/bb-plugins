@@ -262,16 +262,18 @@ describe("check answers batched for the agent", () => {
     expect(sent()[1]).toContain(`This check is superseded by ${next.id}`);
   });
 
-  it("adds the last-open-check hint once, when the newest answer confirms a check with a design line", async () => {
+  it("adds the last-open-check hint once, when the newest answer confirms a readiness-gated check", async () => {
     const { ask, answer, sent, task, structured } = setup();
-    const withDesign = async (prompt: string) =>
-      (await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_example", prompt, mode: "single", options: [], beyondDesign: "none" })).question;
-    const [one, two] = [await withDesign("Does reload work?"), await withDesign("Does save work?")];
+    const withDesign = async (prompt: string, extra: object = { beyondDesign: "none" }) =>
+      (await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_example", prompt, mode: "single", options: [], ...extra })).question;
+    // A legacy check has `beyondDesign`; a current one has a smoke test alone.
+    const smoke = { smoke: "Opened the form and saved a draft." };
+    const [one, two] = [await withDesign("Does reload work?"), await withDesign("Does save work?", smoke)];
     await answer(one, "Approve");
     await answer(two, "Approve");
     expect(sent()).toHaveLength(1);
     expect(sent()[0].match(/confirmed the last open check/g)).toHaveLength(1);
-    // A newest answer without a design line owes no hint, even when an earlier one had it.
+    // A newest answer without a smoke test or design line owes no hint, even when an earlier one had it.
     const [three, four] = [await withDesign("Does print work?"), await ask("Does export work?")];
     await answer(three, "Approve");
     await answer(four, "Approve");

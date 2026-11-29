@@ -694,7 +694,7 @@ function ReviewBlock({ project, updater }: { project: Project; updater: ProjectU
       <SwitchRow label="Check readiness" checked={project.checkReadiness === "on"} disabled={busy}
         onChange={(on) => void update({ checkReadiness: on ? "on" : "off" })}
         hint="Agents record a smoke test before asking you to check."
-        details="Before an agent asks you to check something, it records a quick smoke test of what it sends and lists anything built beyond the approved plan and design." />
+        details="Before an agent asks you to check something, it records a quick smoke test of what it sends." />
       <ReceiptBlock key={project.id + JSON.stringify(project.checkReceipt)} project={project} updater={updater} />
       <SwitchRow label="Done after review" checked={project.doneRequiresReview === "on"} disabled={busy}
         onChange={(on) => void update({ doneRequiresReview: on ? "on" : "off" })}

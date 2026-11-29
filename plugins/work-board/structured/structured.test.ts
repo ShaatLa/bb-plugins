@@ -1500,7 +1500,7 @@ describe("superseding an owner check", () => {
 });
 
 describe("owner check readiness", () => {
-  const evidence = { smoke: "Opened the form and saved a draft.", beyondDesign: "none" };
+  const evidence = { smoke: "Opened the form and saved a draft." };
   it("gates additions, replacements and revisions atomically across moves", async () => {
     const { structured, task, harness, store } = setup();
     const { createQuestion, updateQuestion } = structured.handlers;
@@ -1511,12 +1511,12 @@ describe("owner check readiness", () => {
     store.tasks.updateProject(project.id, { checkReadiness: "on" });
     store.tasks.moveTaskToProject(task.id, project.id);
     expect(structured.listQuestions(task.id)).toEqual([previous]);
-    const hint = /smoke-test.*--smoke.*--beyond-design/;
+    const hint = /smoke-test what you send\. Use .*--smoke "[^"]*"`\.$/;
     await expect(harness.callRpc("createQuestion", add)).rejects.toThrow(hint);
     const supersedes = { questionId: previous.id, revision: 1 };
-    await expect(ask({ supersedes, smoke: evidence.smoke })).rejects.toThrow(hint);
     await expect(ask({ beyondDesign: "none" })).rejects.toThrow(hint);
     await ask({ kind: "decision", options: ["Yes"] });
+    // A smoke note alone is enough.
     const q = (await ask({ supersedes, ...evidence })).question;
     const smokeComments = () => store.tasks.listComments(task.id).filter(c => c.body.startsWith("Smoke test for check"));
     expect(smokeComments()).toMatchObject([{ body: `Smoke test for check ${q.id} rev 1 (${q.prompt}): ${evidence.smoke}`, authorName: "agent (thr_example)" }]);
@@ -1527,13 +1527,30 @@ describe("owner check readiness", () => {
     await expect(edit({ ...evidence, reopen: true, revision: 2 })).rejects.toThrow(/reload/);
     expect(smokeComments()).toHaveLength(1);
     const updated = (await edit({ steps: ["Press Save"], ...evidence, beyondDesign: "Extra label" })).question;
-    expect(updated).toMatchObject({ beyondDesign: "Extra label", history: [{ beyondDesign: "none" }] });
+    // The deprecated `beyondDesign` is still accepted and stored.
+    expect(updated).toMatchObject({ beyondDesign: "Extra label" });
     expect(smokeComments()).toHaveLength(2);
     expect((await edit({ revision: 2, options: [{ label: "Works" }] })).question.beyondDesign).toBe("Extra label");
     for (const extra of [{ smoke: "short" }, { smoke: "x".repeat(2001) }, { beyondDesign: " " }, { beyondDesign: "x".repeat(501) },
       { smoke: "Found -----BEGIN PRIVATE KEY-----" }, { beyondDesign: "-----BEGIN PRIVATE KEY-----" }])
       await expect(harness.callRpc("createQuestion", { ...add, ...evidence, ...extra })).rejects.toThrow();
     expect(smokeComments()).toHaveLength(2);
+  });
+
+  it("shows no stored beyondDesign anywhere in the brief of an open legacy check with history", async () => {
+    const { structured, task, harness } = setup();
+    const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_example", prompt: "Does Save work?", mode: "single", options: [], beyondDesign: "LEGACYLINE" });
+    await structured.handlers.updateQuestion({ questionId: question.id, revision: 1, prompt: "Does Save work twice?", mode: "single", options: question.options, authorName: "You", beyondDesign: "LEGACYEDIT" });
+    const stored = structured.listQuestions(task.id)[0]!;
+    expect(stored.history).toMatchObject([{ beyondDesign: "LEGACYLINE" }]);
+    const brief = (await harness.runCli(["show", task.key, "--brief"])).stdout;
+    expect(brief).toContain("Does Save work twice?");
+    expect(brief).not.toMatch(/LEGACY|beyondDesign|Beyond the design/);
+    // The plain text view hides it too, history included; only --json keeps the stored values.
+    expect((await harness.runCli(["show", task.key])).stdout).not.toMatch(/LEGACY|beyondDesign|Beyond the design/);
+    const json = (await harness.runCli(["show", task.key, "--json"])).stdout;
+    expect(json).toContain("LEGACYEDIT");
+    expect(json).toContain("LEGACYLINE");
   });
 
   it("reserves the setting and answer withdrawal for the panel even without a calling thread", async () => {
@@ -1552,10 +1569,11 @@ describe("owner check readiness", () => {
       expect(result.exitCode, result.stderr).toBe(0);
       const q = structured.listQuestions(task.id)[0]!;
       await structured.handlers.answerQuestion({ questionId: q.id, revision: 1, selectedOptionIds: [q.options[0]!.id], authorName: "You" });
-      expect((await harness.runCli(["question", "answer", task.key, "--question", q.id, "--revision", "2", "--clear"])).stderr).toMatch(/--reopen.*--smoke.*--beyond-design/);
+      expect((await harness.runCli(["question", "answer", task.key, "--question", q.id, "--revision", "2", "--clear"])).stderr).toMatch(/--reopen --smoke "<what you ran and saw>"`\./);
       expect(structured.listQuestions(task.id)[0]).toMatchObject({ revision: 2, answeredBy: "You", beyondDesign: "NONE" });
-      for (const flags of [[], ["--json"]])
-        expect((await harness.runCli(["show", task.key, "--brief", ...flags])).stdout).toContain("NONE");
+      // The stored line stays in JSON and is never shown in a brief.
+      expect((await harness.runCli(["show", task.key, "--brief"])).stdout).not.toMatch(/Beyond the design|\bNONE\b/);
+      expect((await harness.runCli(["show", task.key, "--brief", "--json"])).stdout).toContain("NONE");
       expect(store.tasks.listTasks({ waitingOnOwner: true })).toHaveLength(0);
     } finally {
       if (prior !== undefined) process.env.BB_THREAD_ID = prior;

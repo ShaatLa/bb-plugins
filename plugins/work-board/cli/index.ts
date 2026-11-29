@@ -678,8 +678,8 @@ async function clientReceipt(bb: BbPluginApi, domain: TasksDomain, ctx: PluginCl
 
 const READINESS_OPTIONS = {
   receipt: { type: "string", description: "Read a UTF-8 check receipt from this machine (up to 256 KB)." },
-  smoke: { type: "string", description: `${READINESS_HINT}. Use --smoke for what you ran and saw (20–2000 characters) and --beyond-design for extras or none.` },
-  "beyond-design": { type: "string", description: `${READINESS_HINT}. Use --beyond-design for extras or none (1–500 characters) and --smoke for the test.` },
+  smoke: { type: "string", description: `${READINESS_HINT}. Use --smoke for what you ran and saw (20–2000 characters).` },
+  "beyond-design": { type: "string", description: "Deprecated: accepted and stored, never required or shown. Use --smoke." },
 } as const;
 
 function taskAuthor(ctx: PluginCliContext): string {
@@ -1525,7 +1525,7 @@ export function registerTasksCli(
               repeatable: true,
               description: "Selected option ID; repeat for multiple choice",
             },
-            clear: { type: "boolean", description: "Clear the answer. For a readiness-gated check use question update --reopen with --smoke and --beyond-design." },
+            clear: { type: "boolean", description: "Clear the answer. For a readiness-gated check use question update --reopen with --smoke." },
             text: {
               type: "string",
               description: "Free-text answer",
@@ -3157,14 +3157,15 @@ export function registerTasksCli(
                   evidenceFlags: evidenceFlags(evidence.records, pullRequests, prLinks),
                 });
               }
+              // The deprecated `beyondDesign` stays in stored data and `--json`, and is left out of the text views, history included.
+              const hideBeyondDesign = (key: string, value: unknown) => key === "beyondDesign" ? undefined : value;
               const questionText = brief ? shownQuestions.map(q => {
-                const design = q.beyondDesign ? `\nBeyond the design: ${q.beyondDesign}` : "";
-                if ("withdrawnAt" in q && q.withdrawnAt) return `${oneLine(q.prompt)} — ${withdrawalLine(q)}${design}`;
-                if (q.supersededBy) return `superseded by ${q.supersededBy}: ${oneLine(q.prompt).slice(0, 160)}${"answer" in q && q.answer ? ` → ${oneLine(q.answer).slice(0, 160)}` : ""} (${q.id})${design}`;
+                if ("withdrawnAt" in q && q.withdrawnAt) return `${oneLine(q.prompt)} — ${withdrawalLine(q)}`;
+                if (q.supersededBy) return `superseded by ${q.supersededBy}: ${oneLine(q.prompt).slice(0, 160)}${"answer" in q && q.answer ? ` → ${oneLine(q.answer).slice(0, 160)}` : ""} (${q.id})`;
                 const place = "number" in q && q.number != null ? `check ${q.number} (${({ confirmed: "approved", problem: "rejected" } as Record<string, string>)[q.state as string] ?? q.state}) ` : "";
-                if ("answer" in q) return `✓ ${place}${oneLine(q.prompt).slice(0, 160)} → ${oneLine(q.answer).slice(0, 160)} (${q.id})${design}`;
-                return `${"heldBy" in q && q.heldBy ? `${heldLine(q)}\n` : ""}${JSON.stringify(q)}`;
-              }).join("\n") : [JSON.stringify(shownQuestions, null, 2), ...questions.filter(q => q.withdrawnAt).map(withdrawalLine)].join("\n");
+                if ("answer" in q) return `✓ ${place}${oneLine(q.prompt).slice(0, 160)} → ${oneLine(q.answer).slice(0, 160)} (${q.id})`;
+                return `${"heldBy" in q && q.heldBy ? `${heldLine(q)}\n` : ""}${JSON.stringify(q, hideBeyondDesign)}`;
+              }).join("\n") : [JSON.stringify(shownQuestions, hideBeyondDesign, 2), ...questions.filter(q => q.withdrawnAt).map(withdrawalLine)].join("\n");
               return [
                 ...(prLinks.length ? [`Git/PR links\n${prLinks.map(({link,snapshot,stale}) => `${link.repository}#${link.number} · ${link.role} · ${link.excluded ? "excluded" : snapshot?.state ?? "unchecked"} · CI ${snapshot?.ci ?? "unknown"}${stale ? " · stale" : ""}`).join("\n")}`] : []),
                 detail([

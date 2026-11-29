@@ -15,7 +15,7 @@ export const READINESS_OWNER_ONLY = "check readiness is changed by the owner in 
 /** The statuses an agent may move a card to Done from (project setting "Done after review"); empty means any status. */
 export const doneFromStatusesSchema = z.array(z.string().trim().min(1)).max(50).refine((ids) => new Set(ids).size === ids.length, { message: "status ids must be unique" });
 export const DONE_REVIEW_OWNER_ONLY = "done after review is changed by the owner in the project settings";
-export const READINESS_HINT = "This project checks readiness before owner checks: smoke-test what you send and list anything beyond the approved plan and design";
+export const READINESS_HINT = "This project checks readiness before owner checks: smoke-test what you send";
 export const PLANNING_OWNER_ONLY = "planning is changed by the owner in the project settings";
 /** Automation switches of the closed-card thread handling; both default to on. */
 export const archiveSettingSchema = z.enum(["on", "off"]);
