@@ -2,11 +2,14 @@
 import { act, cleanup, fireEvent, screen as documentScreen, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import type { ExperimentalPanelTabs, PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
+import type { ComponentType } from "react";
 import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, rpcContract, type BoardLink, type Entry, type Proposal, type ReviewRound, type ReviewSummary } from "./contract";
 import { cardPath, hiddenColumnsPath, proposalPath, reviewRunsPath } from "./paths";
 import { workBoardKeyFromLink, workBoardTaskTab } from "./work-board-task-link";
 import { proposalMissingMessage } from "./errors";
+import { journalPanelTab } from "./journal-panel";
 import { defaultColumns } from "./status-display";
 import type { BoardColumnDisplay } from "./board-display-contract";
 
@@ -18,9 +21,11 @@ vi.stubGlobal("ResizeObserver", class {
 });
 
 const lastRouteKey = "bb-process-journal:last-route";
+const panelModeKey = "bb-process-journal:panel-mode";
 afterEach(() => {
   cleanup();
   window.sessionStorage.removeItem(lastRouteKey);
+  window.sessionStorage.removeItem(panelModeKey);
 });
 
 async function openSelect(trigger: HTMLElement) {
@@ -181,6 +186,79 @@ it("resumes the last proposal on the root without reloading its detail or changi
   expect(sessionStorage.getItem(lastRouteKey)).toBe(projectId);
 });
 
+const emptyPanel: ExperimentalPanelTabs = { open: false, selectedKey: null, tabs: [] };
+const launcherPanel: ExperimentalPanelTabs = { open: true, selectedKey: "launcher", tabs: [
+  { key: "launcher", title: "New tab", status: null, closable: true, detail: { kind: "new-tab" } },
+] };
+
+it.each([launcherPanel, { ...emptyPanel, open: true }])("replaces a remembered launcher after restoring the proposal route (%#)", async (before) => {
+  const panel = app.navPanels[0];
+  const Panel = panel.component;
+  const subPath = `${projectId}/${proposal.id}`;
+  const first = renderSlot(panel, { subPath }, {
+    experimental_rpcContract: rpcContract, rpc: fixture(), experimental_panelTabs: before,
+  });
+  await first.findByRole("heading", { name: proposal.title });
+  expect(sessionStorage.getItem(panelModeKey)).toBe("launcher");
+  first.unmount();
+
+  const openTab = vi.fn(() => true);
+  const resumed = renderSlot(panel, { subPath: "" }, {
+    experimental_rpcContract: rpcContract, rpc: fixture(),
+    experimental_panelTabs: emptyPanel, experimental_panel: { openTab, getTabs: () => emptyPanel },
+  });
+  await waitFor(() => expect(resumed.inspection.navigateCalls).toEqual([
+    { method: "toPluginPanel", path: "process-journal", options: { subPath, replace: true } },
+  ]));
+  expect(openTab).not.toHaveBeenCalled();
+  resumed.lifecycle.rerender(<Panel subPath={subPath} />);
+  expect(openTab).toHaveBeenCalledExactlyOnceWith({ tab: journalPanelTab });
+  expect(resumed.getByRole("heading", { name: proposal.title })).toBeTruthy();
+});
+
+it.each([
+  { remembered: null, initial: launcherPanel, final: launcherPanel, explicit: false },
+  { remembered: "hidden", initial: emptyPanel, final: emptyPanel, explicit: false },
+  { remembered: "launcher", initial: launcherPanel, final: emptyPanel, explicit: false },
+  { remembered: "launcher", initial: emptyPanel, final: { ...launcherPanel, selectedKey: "terminal",
+    tabs: [{ key: "terminal", title: "Terminal", status: null, closable: true, detail: { kind: "terminal", terminalId: "term_example" } }],
+  } as ExperimentalPanelTabs, explicit: false },
+  { remembered: "launcher", initial: emptyPanel, final: emptyPanel, explicit: true },
+])("does not open a tab over the initial or new panel choice (%#)", async ({ remembered, initial, final, explicit }) => {
+  if (remembered) sessionStorage.setItem(panelModeKey, remembered);
+  const panel = app.navPanels[0];
+  const Panel = panel.component;
+  const subPath = `${projectId}/${proposal.id}`;
+  sessionStorage.setItem(lastRouteKey, subPath);
+  const openTab = vi.fn(() => true);
+  const getTabs = vi.fn(() => initial);
+  const screen = renderSlot(panel, { subPath: explicit ? subPath : "" }, {
+    experimental_rpcContract: rpcContract, rpc: fixture(),
+    experimental_panelTabs: initial, experimental_panel: { openTab, getTabs },
+  });
+  await screen.findByRole("heading", { name: proposal.title });
+  if (!explicit) await waitFor(() => expect(screen.inspection.navigateCalls).toHaveLength(1));
+  getTabs.mockReturnValue(final);
+  screen.lifecycle.rerender(<Panel subPath={subPath} />);
+  expect(openTab).not.toHaveBeenCalled();
+});
+
+it("renders the Journal tab board for the main route's project and follows a project switch", async () => {
+  const tab = app.tabs.find(tab => tab.id === journalPanelTab.id);
+  expect(tab).toMatchObject(journalPanelTab);
+  const Panel = tab!.component as ComponentType<PluginNavPanelProps>;
+  const next = { ...project, id: "proj_second", name: "Second project" };
+  const rpc = { ...fixture(), projects: () => [project, next] };
+  const panel = renderSlot({ component: Panel }, { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+  expect(await panel.findByRole("heading", { name: project.name })).toBeTruthy();
+  expect(await panel.findByRole("region", { name: "Status columns" })).toBeTruthy();
+  expect(rpc["proposal.detail"]).not.toHaveBeenCalled();
+  panel.lifecycle.rerender(<Panel subPath={next.id} />);
+  expect(await panel.findByRole("heading", { name: next.name })).toBeTruthy();
+  await waitFor(() => expect(rpc.list).toHaveBeenCalledWith(expect.objectContaining({ projectId: next.id })));
+  panel.lifecycle.rerender(<Panel subPath="proj_unavailable" />);
+  expect(panel.getByRole("status").textContent).toContain("This project is unavailable");
+});
 it.each([
   { state: "kept", board: projectId },
   { state: "withdrawn", board: projectId },
