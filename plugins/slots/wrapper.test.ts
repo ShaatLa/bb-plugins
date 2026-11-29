@@ -324,7 +324,7 @@ const clockConfig = (value: number | string = 20) => JSON.stringify({ ok: true, 
 const clockResult = (output: string) => JSON.stringify({ observation: "exited", exitCode: 0, output: "\n" + output + "\n" });
 const clockCommand = 'if [ "$HOME" = "$FAKE_HOME" ]; then echo remote; else echo local; fi';
 
-it.each([["across zero", "-1000 1000"], ["a lead within the limit", "5000 10000"], ["a lead exactly at the limit", "19000 20000"]])("runs remotely with %s", async (_case, range) => {
+it.each([["across zero", "-1000 1000"], ["a VM wholly ahead within the limit", "5000 10000"], ["a VM wholly behind within the limit", "-10000 -5000"], ["a range exactly at +limit", "19000 20000"], ["a range exactly at -limit", "-20000 -19000"]])("runs remotely with %s", async (_case, range) => {
   const w = await world();
   const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(20), CLOCK_RESULT: clockResult(`clock-range ${range}`) }),
@@ -352,11 +352,11 @@ it("runs remotely once when the opt-in Docker clock range fits the configured li
 });
 
 it.each([
-  ["a lead beyond the limit", ["--git"], clockResult("clock-range 49000 101000"), "VM ahead beyond the limit: +49.000..+101.000 ms (window 52.000 ms, lead limit 20 ms)", false],
-  ["a VM behind the host without Git mode", [], clockResult("clock-range -30000 -20001"), "VM behind the host: -30.000..-20.001 ms", false],
-  ["a VM 1 ms behind the host", [], clockResult("clock-range -1500 -1000"), "VM behind the host: -1.500..-1.000 ms", false],
-  ["a range crossing the lead limit", [], clockResult("clock-range -25000 25000"), "unknown: range crosses the lead limit", false],
-  ["a range crossing the lead limit from inside", [], clockResult("clock-range 15000 25000"), "unknown: range crosses the lead limit", false],
+  ["a VM ahead beyond the limit", ["--git"], clockResult("clock-range 49000 101000"), "VM ahead of the host beyond the limit: +49.000..+101.000 ms (window 52.000 ms, limit ±20 ms)", false],
+  ["a VM behind beyond the limit without Git mode", [], clockResult("clock-range -30000 -20001"), "VM behind the host beyond the limit: -30.000..-20.001 ms", false],
+  ["a range crossing +limit", [], clockResult("clock-range 15000 25000"), "VM ahead of the host: range crosses the limit: +15.000..+25.000 ms", false],
+  ["a range crossing -limit", [], clockResult("clock-range -25000 -15000"), "VM behind the host: range crosses the limit: -25.000..-15.000 ms", false],
+  ["a range crossing both limits", [], clockResult("clock-range -25000 25000"), "unknown: range crosses both limits", false],
   ["missing probe image", [], clockResult("clock-unknown probe image unavailable"), "unknown: probe image unavailable", false],
   ["timeout", [], JSON.stringify({ observation: "timed-out", exitCode: null }), "unknown: remote probe did not complete", true],
   ["malformed range", [], clockResult("clock-range 12 10"), "unknown: invalid clock range", false],

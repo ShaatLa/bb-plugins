@@ -193,7 +193,7 @@ export function SlotsSettings() {
         <Nested title="Advanced">{number("gateSamples", "Checks in a row", 1, 100)}{number("gateIntervalSeconds", "Seconds between checks", 1, 3600)}</Nested>
       </SettingsRowList></SettingsSection>
       <SettingsSection title="Remote jobs"><SettingsRowList>
-        {number("dockerClockSkewLimitMs", "Docker clock skew limit (ms)", 1, Number.MAX_SAFE_INTEGER, "Largest VM lead over the host for jobs that opt in to the Docker clock check. A VM measurably behind the host keeps them here; a range across zero may still trail by up to the probe window, about 1 ms.")}
+        {number("dockerClockSkewLimitMs", "Docker clock skew limit (ms)", 1, Number.MAX_SAFE_INTEGER, "Largest VM clock skew from the host, in either direction, for jobs that opt in to the Docker clock check. Skew within the limit is not zero.")}
         <Row label="Docker clock resync" description="When the check finds the remote Colima clock out of range, step that VM's clock once and check again before running there. Off keeps the run on this Mac.">
           <Choice label="Docker clock resync" value={String(values.dockerClockResync)} fallback={String(defaults.dockerClockResync)} options={[["on", "On"], ["off", "Off"]]} onChange={value => apply("dockerClockResync", value)} />
         </Row>

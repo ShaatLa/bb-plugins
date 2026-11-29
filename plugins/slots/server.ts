@@ -50,7 +50,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const dockerClockSkewLimitDefault = 20;
   const dockerClockSkewLimit = {
     type: "number", label: "Docker clock skew limit (ms)",
-    description: "Largest Docker VM lead over the host for remote jobs that opt in. A VM measurably behind the host (its whole measured range behind) does not take them; a range across zero may still trail by up to the probe window, about 1 ms. Defaults to 20 ms.",
+    description: "Largest Docker VM clock skew from the host, in either direction, for remote jobs that opt in; the whole measured range must fit. Skew within the limit is not zero, so a database comparing its now() with host times can still see up to this much. Defaults to 20 ms.",
     experimental_schema: z.number().int().min(1),
   } satisfies PluginSettingDescriptor;
   const dockerClockResync = { type: "select", label: "Docker clock resync", description: "When the remote Docker clock is out of range, step that machine's Colima VM clock once and check again before running there.", options: ["on", "off"] } satisfies PluginSettingDescriptor;

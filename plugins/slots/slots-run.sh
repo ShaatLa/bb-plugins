@@ -804,13 +804,15 @@ CLOCK_PROBE
     if (!match) unknown("invalid clock range");
     const low = Number(match[1]), high = Number(match[2]), limit = Number(process.argv[2]);
     if (!Number.isSafeInteger(low) || !Number.isSafeInteger(high) || low > high) unknown("invalid clock range");
-    // A database in the VM must not run behind the host: refuse a range wholly behind it, allow a lead up to the limit.
-    if (high >= 0 && high / 1000 <= limit) process.exit(0);
+    // A database in the VM compares its now() with host timestamps in both directions: the whole range must fit within ±limit.
+    if (low / 1000 >= -limit && high / 1000 <= limit) process.exit(0);
     const signedMs = us => (us >= 0 ? "+" : "") + (us / 1000).toFixed(3);
-    const detail = signedMs(low) + ".." + signedMs(high) + " ms (window " + ((high - low) / 1000).toFixed(3) + " ms, lead limit " + limit + " ms)";
-    if (high < 0) { console.log("VM behind the host: " + detail); process.exit(1); }
-    if (low / 1000 > limit) { console.log("VM ahead beyond the limit: " + detail); process.exit(1); }
-    unknown("range crosses the lead limit: " + detail);
+    const detail = signedMs(low) + ".." + signedMs(high) + " ms (window " + ((high - low) / 1000).toFixed(3) + " ms, limit ±" + limit + " ms)";
+    if (low / 1000 > limit) { console.log("VM ahead of the host beyond the limit: " + detail); process.exit(1); }
+    if (high / 1000 < -limit) { console.log("VM behind the host beyond the limit: " + detail); process.exit(1); }
+    const above = high / 1000 > limit, below = low / 1000 < -limit;
+    if (above && below) unknown("range crosses both limits: " + detail);
+    console.log((above ? "VM ahead of the host" : "VM behind the host") + ": range crosses the limit: " + detail); process.exit(1);
   ' "$dir/clock-result" "$clock_limit" 2>/dev/null); then return 0; fi
   [ -n "$clock_reason" ] || clock_reason="unknown: invalid probe result"
   return 1

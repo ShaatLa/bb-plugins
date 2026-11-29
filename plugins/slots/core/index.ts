@@ -145,7 +145,7 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
 /** Local reasons a caller, the observer or Slots could change; `held-lease` only for a plain lease. */
 const DAY = 86_400_000;
 /** Clock results that get no message of their own; the daily digest counts them. */
-const QUIET_CLOCK = new Set(["synced", "skipped", "confirmed"]);
+const QUIET_CLOCK = new Set(["in-range", "synced", "skipped", "confirmed"]);
 const AVOIDABLE = new Set<PlaceReason>(["direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease"]);
 const FIX: Partial<Record<PlaceReason, string>> = {
   direct: "Run the command through slots-run so it can go to the preferred host; keep a plain lease only for work that must stay here.",
@@ -642,7 +642,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         if (passed) found.use.clock = "done";
         const record: ClockRecord = { result: input.result, stepState: input.stepState, ...(owned && input.stepState !== "none" ? { token: hold!.token } : {}),
           ...(input.beforeUs ? { beforeUs: input.beforeUs } : {}), ...(input.afterUs ? { afterUs: input.afterUs } : {}), ...(input.offsetUs !== undefined ? { offsetUs: input.offsetUs } : {}), ...(input.detail ? { detail: input.detail } : {}) };
-        if (!(input.result === "in-range" && input.stepState === "none")) clockAudit(hostId, input.threadId, input.useId, record);
+        clockAudit(hostId, input.threadId, input.useId, record); // in-range too: its measured range stays matched to the run's useId
         if (owned && input.stepState === "unknown") unconfirm(hostId, "the step's end is unknown and its token could not be closed");
         else if (owned) { delete h.clockHold; schedule(); }
       } else {

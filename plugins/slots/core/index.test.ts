@@ -1080,8 +1080,10 @@ describe("Docker clock hold", () => {
     expect(data(begin(h, "b", ub, "b"))).toEqual({ kind: "held", token: token("b"), canStep: false }); // a's command now runs
     expect(data(step(h, "b", ub))).toMatchObject({ kind: "refused", reason: "another run on this machine may be running" });
     const quiet = end(h, "b", ub, "in-range", "none");
-    expect(quiet.effects.filter(e => e.type === "audit")).toEqual([]);
-    expect(records(h)).toEqual(["synced"]);
+    // An in-range check is audited with its measured range and the run's use, without a message.
+    expect(quiet.effects.filter(e => e.type === "audit").map(e => e.type === "audit" && e.event)).toMatchObject([{ type: "clock-resync", useId: ub, clock: { result: "in-range", stepState: "none", beforeUs: [62000, 64000] } }]);
+    expect(quiet.effects.filter(e => e.type === "notify")).toEqual([]);
+    expect(records(h)).toEqual(["synced", "in-range"]);
   });
 
   it("refuses a second clock check for a run that already passed, so it keeps blocking other steps", () => {
