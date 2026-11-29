@@ -5,7 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { deliveryError } from './delivery';
-import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
+import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
@@ -19,6 +19,10 @@ import { inlineCommentPreview } from './inline-comments';
 import { spawnGateMessageBody } from './spawn-gate-message';
 
 const NOTICE_PREVIEW = 20000;
+// A notice action answers the owner within NOTICE_ANSWER_MS and is aborted after NOTICE_ABORT_MS.
+export const NOTICE_ANSWER_MS = 20000, NOTICE_ABORT_MS = 120000;
+type Pending = {action:string;value?:string;attemptId:string;at:number};
+type NoticeRow = {id:string;source:string;manager_thread_id:string|null;bytes:number;chars:number;actions:string|null;pending:string|null;settled_at:number|null;settled_by:string|null};
 export const INSTRUCTIONS = [
   "Call agent_hub_defer for later answers. On arrival, call agent_hub_list, then agent_hub_resolve with the id. You must ask the owner a decision with agent_hub_ask, then end the turn. Keep the question out of chat. With no pending question, you must call agent_hub_report for awaited results or handoffs.",
   "For messages to other threads, open with one short sentence with the request or result. Use short paragraphs or bullets, one point each. Use inline code for commands, IDs and fields. Put JSON objects in fenced json blocks. Leave blank lines between paragraphs and around code blocks.",
@@ -183,7 +187,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   }
   async function list(raw: ListInput) {
     const p = inputs.list.parse(raw);
-    if (!migrationPending && p.threadId && !db.prepare('SELECT 1 FROM threads_state WHERE thread_id=? AND (last_seq>0 OR ingested_thread_updated_at IS NOT NULL)').get(p.threadId)) await driver.schedule(p.threadId);
+    // The notice placeholder is never a real thread, so it is never ingested.
+    if (!migrationPending && p.threadId && p.threadId!==NOTICE_THREAD && !db.prepare('SELECT 1 FROM threads_state WHERE thread_id=? AND (last_seq>0 OR ingested_thread_updated_at IS NOT NULL)').get(p.threadId)) await driver.schedule(p.threadId);
     const views = {
       // Same set as the Inbox: unread answers and open agent questions.
       unread:ATTENTION_SQL,
@@ -193,6 +198,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     const where = [views[p.view]], args: (string | number)[] = [];
     if (!p.threadId) where.push(OWNER_ITEM_SQL);
     if (p.notices) where.push('id IN (SELECT id FROM notices)');
+    // Notices still waiting for the owner: Done or an action settles them; Remind later hides them until it fires.
+    if (p.unsettled) where.push('id IN (SELECT id FROM notices WHERE settled_at IS NULL)','snoozed_until IS NULL');
     // Only questions the owner can still answer, so Won't reply ones cannot crowd them out of a page.
     if (p.answerable) where.push('declined_at IS NULL');
     if (!['all','pinned','saved'].includes(p.view)) where.push('dismissed_at IS NULL',ACTIVE_THREAD_SQL);
@@ -225,7 +232,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     await Promise.all(sources.filter(id=>!titles.has(id)).map(id=>bb.sdk.threads.get({threadId:id}).then(t=>{titles.set(id,t.title ?? id); threadCache.set(id,{expires:Date.now()+30000,thread:{id:t.id,title:t.title,projectId:t.projectId}});},()=>{})));
     const names = new Map<string,string>();
     if (rows.some(r=>r.project_id)) for (const p of await displayProjects()) names.set(p.id,p.name);
-    const notices = new Map((rows.length ? db.prepare(`SELECT id,source,manager_thread_id,bytes,length(body) AS chars FROM notices WHERE id IN (${rows.map(()=>'?').join(',')})`).all(...rows.map(r=>r.id)) as {id:string;source:string;manager_thread_id:string|null;bytes:number;chars:number}[] : []).map(n=>[n.id,{source:n.source,managerThreadId:n.manager_thread_id,bytes:n.bytes,truncated:n.chars>NOTICE_PREVIEW}]));
+    const notices = new Map((rows.length ? db.prepare(`SELECT id,source,manager_thread_id,bytes,length(body) AS chars,actions,pending,settled_at,settled_by FROM notices WHERE id IN (${rows.map(()=>'?').join(',')})`).all(...rows.map(r=>r.id)) as NoticeRow[] : []).map(n=>[n.id,{source:n.source,managerThreadId:n.manager_thread_id,bytes:n.bytes,truncated:n.chars>NOTICE_PREVIEW,
+      actions:(JSON.parse(n.actions ?? '[]') as NoticeAction[]).map(({method:_,...action})=>action),pending:n.pending ? {action:(JSON.parse(n.pending) as Pending).action,at:(JSON.parse(n.pending) as Pending).at,unknown:!noticeRuns.has(n.id)} : null,settledAt:n.settled_at,settledBy:n.settled_by}]));
     const items: Item[] = rows.map(row => {
       const value: Row = {};
       for (const [key,v] of Object.entries(row)) if (key !== 'dedupe_key' && key !== 'list_at') value[key.replace(/_([a-z])/g,(_,c:string)=>c.toUpperCase())]=v;
@@ -328,6 +336,26 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     if (db.prepare('SELECT 1 FROM archived_threads WHERE thread_id=? UNION ALL SELECT 1 FROM sub_threads WHERE thread_id=?').get(id,id)) return NOTICE_THREAD;
     try {const thread=await bb.sdk.threads.get({threadId:id}); return thread.archivedAt || thread.deletedAt || thread.parentThreadId ? NOTICE_THREAD : id;}
     catch (e) {if (notFound(e)) return NOTICE_THREAD; throw e;}
+  }
+  // Notice actions. A notice is open, running (its callback is in flight here), unknown (an action is stored as
+  // pending but nothing runs: it threw, timed out, or Agent Hub reloaded) or settled. Only the owner's Retry calls again.
+  const noticeRuns = new Set<string>();
+  const STILL_RUNNING = 'An action on this notice is still running';
+  const unknownOutcome = (label: string) => `The outcome of ${label} is unknown: retry it or close anyway`;
+  const noticeRow = (id: string) => db.prepare('SELECT * FROM notices WHERE id=?').get(id) as NoticeRow & {tick_id:string;plugin_id:string|null;project_id:string} | undefined;
+  // Settles once: a later result or Done never overwrites the first settlement.
+  const settleNotice = (id: string, by: string) => db.transaction(() => {
+    const now=Date.now();
+    if (!db.prepare('UPDATE notices SET settled_at=?,settled_by=?,pending=NULL WHERE id=? AND settled_at IS NULL').run(now,by,id).changes) return false;
+    db.prepare('UPDATE items SET read_at=coalesce(read_at,?),updated_at=? WHERE id=?').run(now,now,id); return true;
+  })();
+  function noticeValue(action: NoticeAction, raw: string | undefined) {
+    if (!action.input) { if (raw !== undefined) throw new Error(`${action.label} takes no value`); return undefined; }
+    const value=raw?.trim() ?? '';
+    if (action.input.kind==='thread' && !/^thr_[A-Za-z0-9_-]{1,196}$/.test(value)) throw new Error(`Choose a session for ${action.label}`);
+    if (action.input.kind==='text' && !value) throw new Error(`${action.input.label} is required`);
+    if (value.length>500) throw new Error(`${action.input.label} is longer than 500 characters`);
+    return value;
   }
   const handlers = {
     // Where a click on a push about a thread went: the landing the client saw, and whether Agent Hub had just pushed that thread.
@@ -566,15 +594,19 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       });
     },
     // The manager thread when it can show the notice; otherwise the placeholder, so the report still reaches the owner.
-    async notice(raw: z.infer<typeof inputs.notice>) {
-      const p=inputs.notice.parse(raw);
+    async notice(raw: z.infer<typeof inputs.notice>, context?: {experimental_caller?: {kind:'plugin';pluginId:string} | {kind:'client'}}) {
+      const p=inputs.notice.parse(raw), caller=context?.experimental_caller;
       if (migrationPending) throw new Error('Agent Hub migration failed; restart to retry before writing');
       const id='ans_'+createHash('sha256').update(JSON.stringify([p.source,p.tickId])).digest('hex');
+      // A repeat stores nothing, so its actions are neither checked nor kept.
       if (db.prepare('SELECT 1 FROM notices WHERE id=?').get(id)) return {id,created:false};
+      const actions=p.actions===undefined ? undefined : noticeActionsSchema.parse(p.actions);
+      // Actions call back the plugin that sent the notice, so only a verified plugin caller may attach them.
+      if (actions?.length && caller?.kind!=='plugin') throw new Error('Notice actions need a plugin caller');
       const threadId=await noticeThread(p.threadId), now=Date.now();
       // The insert is re-checked here: a concurrent call with the same key may have committed during the lookup above.
       const created=db.transaction(()=>{
-        if (!db.prepare('INSERT OR IGNORE INTO notices(id,source,tick_id,project_id,manager_thread_id,body,bytes,created_at) VALUES (?,?,?,?,?,?,?,?)').run(id,p.source,p.tickId,p.projectId,p.threadId ?? null,p.markdown,Buffer.byteLength(p.markdown),now).changes) return false;
+        if (!db.prepare('INSERT OR IGNORE INTO notices(id,source,tick_id,project_id,manager_thread_id,body,bytes,created_at,plugin_id,actions) VALUES (?,?,?,?,?,?,?,?,?,?)').run(id,p.source,p.tickId,p.projectId,p.threadId ?? null,p.markdown,Buffer.byteLength(p.markdown),now,caller?.kind==='plugin' ? caller.pluginId : null,actions?.length ? JSON.stringify(actions) : null).changes) return false;
         db.prepare("INSERT INTO items(id,kind,thread_id,project_id,status,question,answer,answer_source,answered_at,asks,notify_state,trigger_kind,trigger_source,created_at,updated_at) VALUES (?,'update',?,?,'answered',?,?,'agent',?,1,1,'plugin',?,?,?)").run(id,threadId,p.projectId,p.title,p.markdown.length>NOTICE_PREVIEW ? p.markdown.slice(0,NOTICE_PREVIEW)+'\n\n… (truncated)' : p.markdown,now,p.source,now,now);
         return true;
       })();
@@ -585,6 +617,59 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       const row=db.prepare('SELECT body FROM notices WHERE id=?').get(inputs.noticeBody.parse(raw).id) as {body:string}|undefined;
       if (!row) throw new Error('notice not found');
       return {markdown:row.body};
+    },
+    async noticeAction(raw: z.infer<typeof inputs.noticeAction>) {
+      const p=inputs.noticeAction.parse(raw), n=noticeRow(p.id);
+      if (!n) throw new Error('notice not found');
+      if (n.settled_at!==null) throw new Error('This notice is already settled');
+      if (noticeRuns.has(p.id)) throw new Error(STILL_RUNNING);
+      const actions=JSON.parse(n.actions ?? '[]') as NoticeAction[], action=actions.find(a=>a.id===p.action), pending=n.pending ? JSON.parse(n.pending) as Pending : null;
+      if (!action || !n.plugin_id) throw new Error('This notice has no such action');
+      let value: string | undefined, attemptId: string=randomUUID();
+      // Unknown outcome: only the same action again, with the value and attemptId of the first attempt, which stay on the server.
+      // A new choice after a refusal gets a new attemptId, so the plugin can accept corrected input.
+      if (pending) {
+        if (pending.action!==action.id) throw new Error(unknownOutcome(actions.find(a=>a.id===pending.action)?.label ?? pending.action));
+        if (p.value!==undefined && noticeValue(action,p.value)!==pending.value) throw new Error(`${action.label} is retried with the value of the first attempt`);
+        value=pending.value; attemptId=pending.attemptId;
+      } else value=noticeValue(action,p.value);
+      // Claimed before the first await, so no other client's call can slip in between.
+      noticeRuns.add(p.id);
+      db.prepare('UPDATE notices SET pending=? WHERE id=?').run(JSON.stringify({action:action.id,...(value!==undefined ? {value} : {}),attemptId,at:Date.now()}),p.id);
+      invalidate();
+      const pluginId=n.plugin_id, run=(async () => {
+        const abort=new AbortController(), timer=setTimeout(()=>abort.abort(new Error('notice action timed out')),NOTICE_ABORT_MS);
+        let result: z.infer<typeof noticeCallbackOutput>;
+        try {
+          // Raced against the abort too, so a late answer from a callee that ignores the signal changes nothing here.
+          result=noticeCallbackOutput.parse(await Promise.race([
+            bb.sdk.plugins.callRpc({pluginId,method:action.method,input:{noticeId:p.id,attemptId,source:n.source,tickId:n.tick_id,projectId:n.project_id,action:action.id,...(value!==undefined ? {value} : {})},outputSchema:noticeCallbackOutput,signal:abort.signal}),
+            new Promise<never>((_,reject)=>abort.signal.addEventListener('abort',()=>reject(abort.signal.reason),{once:true})),
+          ]));
+        } catch (e) {
+          bb.log.warn(`Agent Hub notice action ${action.id} on ${p.id}: outcome unknown: ${String(e)}`);
+          throw new Error(unknownOutcome(action.label));
+        } finally { clearTimeout(timer); noticeRuns.delete(p.id); invalidate(); }
+        const message=result.message?.trim().slice(0,500) || null;
+        if (result.ok) { settleNotice(p.id,action.id); invalidate(); return {message}; }
+        db.prepare('UPDATE notices SET pending=NULL WHERE id=? AND settled_at IS NULL').run(p.id); invalidate();
+        throw new Error(message ?? 'The plugin refused this action');
+      })();
+      // The owner hears back within 20 s; the call keeps the notice running until it ends, and its result still applies.
+      let late: ReturnType<typeof setTimeout> | undefined;
+      const answer=await Promise.race([run,new Promise<'late'>(resolve=>{late=setTimeout(()=>resolve('late'),NOTICE_ANSWER_MS);})]).finally(()=>clearTimeout(late));
+      if (answer==='late') { run.catch(()=>{}); throw new Error('The plugin has not answered yet; it may still apply the action'); }
+      return answer;
+    },
+    noticeDone(raw: z.infer<typeof inputs.noticeDone>) {
+      const p=inputs.noticeDone.parse(raw), n=noticeRow(p.id);
+      if (!n) throw new Error('notice not found');
+      if (n.settled_at!==null) return {ok:true as const};
+      if (noticeRuns.has(p.id)) throw new Error(STILL_RUNNING);
+      // Close anyway settles here only; whatever the unknown action did at the source stays.
+      if (n.pending && !p.force) { const pending=JSON.parse(n.pending) as Pending; throw new Error(unknownOutcome((JSON.parse(n.actions ?? '[]') as NoticeAction[]).find(a=>a.id===pending.action)?.label ?? pending.action)); }
+      if (settleNotice(p.id,'done')) invalidate();
+      return {ok:true as const};
     },
     async save(raw: z.infer<typeof inputs.save>) {
       const p=inputs.save.parse(raw);

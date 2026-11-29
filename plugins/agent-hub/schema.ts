@@ -198,4 +198,13 @@ WHEN NEW.thread_id IN (SELECT thread_id FROM sub_threads) AND NOT (NEW.kind='for
 BEGIN
   UPDATE items SET read_at=coalesce(NEW.read_at,NEW.updated_at),notify_state=0,asks=0 WHERE id=NEW.id;
 END;`,
+  // Actions a plugin attaches to its notice: the verified plugin to call back, its actions, the action in flight or of
+  // unknown outcome ({action,value,at}), and the settlement (Done, Close anyway or a successful action). Questions now lists
+  // unsettled notices, so one the owner already read, which had left Questions, is settled and stays out.
+  `ALTER TABLE notices ADD COLUMN plugin_id TEXT;
+ALTER TABLE notices ADD COLUMN actions TEXT;
+ALTER TABLE notices ADD COLUMN pending TEXT;
+ALTER TABLE notices ADD COLUMN settled_at INTEGER;
+ALTER TABLE notices ADD COLUMN settled_by TEXT;
+UPDATE notices SET settled_at=(SELECT read_at FROM items WHERE items.id=notices.id),settled_by='done' WHERE id IN (SELECT id FROM items WHERE read_at IS NOT NULL);`,
 ];

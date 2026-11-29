@@ -22,6 +22,8 @@ import { ChatComment, COMMENT_EVENT } from './chat-comment';
 import { Composer } from './composer';
 import { EmptyState, useTransientText, type IconName } from './empty';
 import { Button } from './components/ui/button';
+import { Input } from './components/ui/input';
+import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './components/ui/select';
 import { WorkLog } from './work-log';
 import { RobotLoader } from './robot-loader';
 import { AgentMarkdown } from './inline-vis';
@@ -463,13 +465,14 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {item.recommendReason && <p className="w-full pt-1 text-xs text-muted-foreground">{item.recommendReason}</p>}</div>}
     {part !== 'question' && askable && item.questions && <div className="px-2"><QuestionForm threadId={item.threadId} requireAny questions={item.questions} hidePrompt={item.questions.length === 1} onSubmit={answers => reply(undefined, answerText(item.questions!, answers))} {...(decline && dismiss ? { onCancel: () => act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); }), cancelLabel: dismiss[0] } : {})} />
       {item.recommendReason && <p className="pt-1 text-xs text-muted-foreground">{item.recommendReason}</p>}</div>}
+    {part !== 'question' && item.notice && <NoticeActions item={item} />}
     {part !== 'question' && <>{/* One action row for all agent text. An incoming message with no reply of its own has none: its own row has expand and its link. */}{!bare && <div className="flex items-center gap-2">{chat && item.kind === 'for_me' && <span className="pl-2">{time}</span>}<div className={`flex items-center gap-0.5 px-1 ${rowFade} has-[[role=menu]]:opacity-100`}>
       {item.kind === 'for_me' && replyButton}
       {chat && item.kind === 'for_me' && expandButton}
       {(text => text && <MessageCopy small text={text} />)(fullText || item.answer || (item.kind === 'for_me' ? item.question : ''))}
       {!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, seq)} />}
       {/* In the chat the conversation is already open here; other views still link to it. */}{!chat && item.kind !== 'for_me' && !item.threadDeleted && !placeholder && <Button asChild size="sm" {...iconProps('Open in chat')}><UrlLink href={href} onClick={() => { if (unread) void act(() => rpc.call('markRead', { ids: group.filter(isUnread).map(member => member.id) })); }}><Icon name="ExternalLink" aria-hidden /></UrlLink></Button>}
-      {markable && unread && <Button size="sm" {...iconProps('Mark read')} onClick={() => void act(() => rpc.call('markRead', { ids: group.filter(isUnread).map(member => member.id) }))}><Icon name="MailOpen" aria-hidden /></Button>}
+      {/* A notice is settled with Done (NoticeActions), not by reading it. */}{markable && unread && !item.notice && <Button size="sm" {...iconProps('Mark read')} onClick={() => void act(() => rpc.call('markRead', { ids: group.filter(isUnread).map(member => member.id) }))}><Icon name="MailOpen" aria-hidden /></Button>}
       <div className="relative" onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node) && !menuBox.current?.contains(event.relatedTarget as Node)) setMenu(null); }} onKeyDown={event => { if (event.key === 'Escape') setMenu(null); }}>
         <Button ref={moreButton} size="sm" {...iconProps('More')} aria-haspopup="menu" aria-expanded={!!menu} onClick={() => setMenu(menu ? null : 'main')}><Icon name="MoreHorizontal" aria-hidden /></Button>
         {menu && menuAt && createPortal(<div ref={menuBox} role="menu" aria-label="Item actions" className="fixed z-[100] max-h-[70vh] w-48 overflow-y-auto rounded-lg border border-border bg-background p-1 shadow-lg" style={menuAt} onBlur={event => { if (!event.currentTarget.contains(event.relatedTarget as Node) && event.relatedTarget !== moreButton.current && event.relatedTarget !== robotButton.current) setMenu(null); }} onKeyDown={event => { if (event.key === 'Escape') { setMenu(null); (menu === 'robot' ? robotButton : moreButton).current?.focus(); } }}>
@@ -487,6 +490,48 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {replying && <ComposerThread.Provider value={item.threadId}><div ref={replyBox}><Composer label="Reply text" sendLabel="Send reply" autoFocus value={text} onChange={setText} attachments={files} onAttachments={update => setFiles(update)} projectId={item.projectId} pending={pending} sendDisabled={!text.trim() && !files.length} onSend={options => void reply(options)} /></div></ComposerThread.Provider>}
     {feedback && <p role="status">{feedback}</p>}</>}{(error || answering?.failed.get(item.id)) && <p role="alert" className="text-sm text-destructive">{error || answering?.failed.get(item.id)}</p>}
   </li>;
+}
+
+// The actions a plugin attached to its notice, then Done. The plugin does the work and answers here; a notice is
+// open, running (its action is in flight), unknown (the action's outcome is unknown: only Retry or Close anyway) or settled.
+function NoticeActions({ item }: { item: Item }) {
+  const rpc = useRpc<AgentHubRpcContract>(), notice = item.notice!, { threads } = experimental_useSidebarThreads();
+  const [step, setStep] = useState<string | null>(null), [value, setValue] = useState(''), [busy, setBusy] = useState(false), [error, setError] = useState(''), [result, setResult] = useState('');
+  const label = (id: string) => notice.actions.find(action => action.id === id)?.label ?? id;
+  const run = async (write: () => Promise<{ message?: string | null }>) => {
+    setBusy(true); setError(''); setResult('');
+    try { const answer = await write(); setStep(null); setValue(''); if (answer.message) setResult(answer.message); } catch (cause) { setError(message(cause)); } finally { setBusy(false); }
+  };
+  const act = (id: string, input?: string) => run(() => rpc.call('noticeAction', { id: item.id, action: id, ...(input === undefined ? {} : { value: input }) }));
+  const close = (force?: true) => run(async () => { await rpc.call('noticeDone', { id: item.id, ...(force ? { force } : {}) }); return {}; });
+  // The same choice buttons as an open question's, so they wrap to fit a phone.
+  const choice = 'h-auto min-h-8 whitespace-normal py-1 text-left [overflow-wrap:anywhere]';
+  const feedback = <>{error && <p role="alert" className="text-xs text-destructive">{error}</p>}{result && <p role="status" className="text-xs text-muted-foreground">{result}</p>}</>;
+  if (notice.settledAt !== null) return <div className="space-y-1 px-2"><p className="text-xs text-muted-foreground">{notice.settledBy === 'done' ? 'Done' : `${label(notice.settledBy ?? '')} · done`}</p>{feedback}</div>;
+  const pending = notice.pending;
+  if (pending?.unknown) return <div className="space-y-1.5 px-2">
+    <p className="text-xs text-muted-foreground">The outcome of {label(pending.action)} is unknown.</p>
+    <div className="flex flex-wrap gap-1"><Button size="sm" variant="outline" className={choice} disabled={busy} onClick={() => void act(pending.action)}>Retry {label(pending.action)}</Button><Button size="sm" variant="ghost" className={`${choice} text-muted-foreground`} disabled={busy} onClick={() => void close(true)}>Close anyway</Button></div>
+    <p className="text-xs text-muted-foreground">Closing does not stop {label(pending.action)} in {notice.source}; check it there.</p>
+    {feedback}
+  </div>;
+  const active = notice.actions.find(action => action.id === step), input = active?.input;
+  // Any live session of the notice's project, child sessions too: the plugin checks the choice again.
+  const sessions = input?.kind === 'thread' ? threads.filter(thread => thread.projectId === item.projectId && thread.archivedAt === null).sort((a, b) => b.updatedAt - a.updatedAt) : [];
+  return <div className="space-y-1.5 px-2">
+    <div className="flex flex-wrap gap-1">
+      {notice.actions.map(action => <Button key={action.id} size="sm" variant={step === action.id ? 'default' : 'outline'} className={choice} disabled={busy || !!pending} aria-expanded={action.input ? step === action.id : undefined} onClick={() => { setError(''); setResult(''); if (action.input) { setStep(step === action.id ? null : action.id); setValue(''); } else void act(action.id); }}>{action.label}</Button>)}
+      <Button size="sm" variant="outline" className={choice} disabled={busy || !!pending} onClick={() => void close()}>Done</Button>
+    </div>
+    {pending && <p className="text-xs text-muted-foreground">{label(pending.action)}…</p>}
+    {active && input && <form className="flex flex-wrap items-center gap-1" onSubmit={event => { event.preventDefault(); if (value.trim()) void act(active.id, value.trim()); }}>
+      {input.kind === 'thread' ? <Select value={value} onValueChange={setValue}><SelectTrigger aria-label={input.label} className="h-8 min-w-0 flex-1 sm:max-w-80"><SelectValue placeholder={`Choose ${input.label.toLowerCase()}`} /></SelectTrigger><SelectContent>{sessions.map(thread => <SelectItem key={thread.id} value={thread.id}>{thread.displayTitle ?? thread.title ?? 'Untitled thread'}</SelectItem>)}</SelectContent></Select>
+        : <Input aria-label={input.label} placeholder={input.label} maxLength={500} value={value} onChange={event => setValue(event.target.value)} className="h-8 min-w-0 flex-1" />}
+      <Button type="submit" size="sm" className={choice} disabled={busy || !value.trim()}>{active.label}</Button>
+      <Button type="button" size="sm" variant="ghost" className={choice} disabled={busy} onClick={() => { setStep(null); setValue(''); }}>Cancel</Button>
+    </form>}
+    {feedback}
+  </div>;
 }
 
 // Like bb's chat: earlier messages load by themselves when the reader nears the top, with a small spinner while they
@@ -649,9 +694,10 @@ function AgentHubPanelContent({ threadId }: { threadId?: string }) {
   const { rows: pendingRows, settle: settlePending } = usePendingInteractionRows(threadId ? [] : threads);
   // The Questions section is page-only, so a thread tab never reads the global list; it lists only what the owner can still answer, as its badge counts.
   const forMe = useQuery({ contract: rpcContract, method: 'list', input: { view: 'for_me', limit: 50, answerable: true }, enabled: !threadId });
-  // Reports other plugins could not deliver: one with a chat waits there as unread, since a report is no question; only one without a chat has nowhere else to show.
-  const noticeList = useQuery({ contract: rpcContract, method: 'list', input: { view: 'unread', notices: true, limit: 50 }, enabled: !threadId });
-  const notices = noticeList.data?.items.filter(item => item.notice && item.threadId === NOTICE_THREAD) ?? [];
+  // Reports other plugins could not deliver: one with a chat waits there, since a report is no question; only one without a chat has nowhere else to show.
+  // It stays until the owner settles it (Done or one of its actions): reading it, or Mark all read, does not settle the cause.
+  const noticeList = useQuery({ contract: rpcContract, method: 'list', input: { view: 'all', notices: true, unsettled: true, threadId: NOTICE_THREAD, limit: 50 }, enabled: !threadId });
+  const notices = noticeList.data?.items.filter(item => item.notice) ?? [];
   const questionCount = Object.values(pendingRows).reduce((sum, rows) => sum + rows.length, 0) + (forMe.data?.items.length ?? 0) + notices.length;
   const [error, setError] = useState('');
   const undo = useReadUndo(), [saved, setSaved] = useTransientText();
@@ -702,7 +748,7 @@ function QuestionsSection({ threads, projects, rows, settle, items, loading, onO
     const thread = threads.find(t => t.id === entry.threadId), projectId = thread?.projectId ?? entry.item?.projectId, notice = entry.item?.notice ?? null, placeholder = entry.threadId === NOTICE_THREAD, title = notice ? entry.item!.question : thread?.displayTitle ?? thread?.title ?? entry.item?.threadTitle ?? 'Untitled thread';
     return <section key={entry.key} aria-label={title} className="min-w-0 overflow-hidden rounded-xl border border-border bg-surface-raised-solid shadow-lift">
       <header className="flex min-w-0 items-center gap-2.5 border-b border-border-hairline px-3 py-2"><Avatar id={entry.threadId} title={title} provider={thread?.providerId ? providers.find(p => p.id === thread.providerId) ?? { id: thread.providerId } : undefined} /><div className="min-w-0 flex-1"><div className="truncate text-sm font-medium">{title}</div><div className="truncate text-xs text-muted-foreground">{projects.find(project => project.id === projectId)?.name ?? entry.item?.projectName ?? 'No project'}{notice && ` · Report from ${notice.source}`} · <time dateTime={new Date(entry.at).toISOString()}>{ago(entry.at)}</time></div></div>{!placeholder && <UrlLink href={answersThreadHref(entry.threadId)} className="shrink-0 text-xs" onClick={event => { event.preventDefault(); onOpen(entry.threadId); }}>Open thread</UrlLink>}{placeholder && notice?.managerThreadId && <UrlLink href={`${projectId ? `/projects/${encodeURIComponent(projectId)}` : ''}/threads/${encodeURIComponent(notice.managerThreadId)}`} className="shrink-0 text-xs">Intended manager</UrlLink>}</header>
-      {entry.item ? <ul className="px-2">{/* The header's Open thread already leads to the chat; a card link would only add a row over a form's choices. */}<ItemCard item={entry.item} chat compact markable={!!notice} /></ul> : <PendingInteractions threadId={entry.threadId} projectId={projectId} pending status={thread?.status} stacked shared={rows[entry.threadId]} onAnswered={rowId => settle(entry.threadId, rowId)} />}
+      {entry.item ? <ul className="px-2">{/* The header's Open thread already leads to the chat; a card link would only add a row over a form's choices. */}<ItemCard item={entry.item} chat compact /></ul> : <PendingInteractions threadId={entry.threadId} projectId={projectId} pending status={thread?.status} stacked shared={rows[entry.threadId]} onAnswered={rowId => settle(entry.threadId, rowId)} />}
     </section>;
   })}</div></div>;
 }

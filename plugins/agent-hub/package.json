@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-hub",
-  "version": "0.11.14",
+  "version": "0.12.0",
   "type": "module",
   "license": "MIT",
   "engines": {

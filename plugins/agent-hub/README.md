@@ -163,10 +163,55 @@ A plugin that cannot reach its manager thread can hand a report to Agent Hub wit
 | `threadId` | Optional, the intended manager thread, up to 200 characters. |
 | `title` | 1–200 characters after trimming. |
 | `markdown` | The report, 1 byte to 1 MiB of UTF-8. |
+| `actions` | Optional, up to 3 buttons on the notice; see [Actions and Done](#actions-and-done). Only a plugin caller may send them. |
 
 The result is `{ id, created }`. A repeat with the same `(source, tickId)` returns the same `id` with `created: false` and keeps the first body. A returned `id` means the notice is stored. Unknown input fields are ignored. A validation error (an empty or too long field, a body over 1 MiB) is a definite refusal: the report was not stored and a retry with the same input fails the same way. Any other error may mean the notice was stored, so retry with the same `tickId`.
 
-The notice is an unread update that needs attention, like an `agent_hub_report`: it counts in the Inbox total and the badge, and is pushed at every notification level except `off`, `asked` included, since only you can fix a manager that could not take its report, held in quiet hours. With a usable `threadId` it shows in that thread's chat. If that thread is archived, deleted, a sub-session or unknown, or no `threadId` is given, the notice is kept without a thread and shows in the **Questions** section under its project, with a link to the intended manager when there is one; a thread that is archived or deleted later moves its notices there the same way. A notice is also listed in **Questions** while it is unhandled. Long reports show a preview first: **Show full report** loads the rest. **Mark read** is "handled". Opening the manager thread in bb does not mark a notice read. Reports are kept until handled and are not deleted automatically.
+The notice is an unread update that needs attention, like an `agent_hub_report`: it counts in the Inbox total and the badge, and is pushed at every notification level except `off`, `asked` included, since only you can fix a manager that could not take its report, held in quiet hours. With a usable `threadId` it shows in that thread's chat. If that thread is archived, deleted, a sub-session or unknown, or no `threadId` is given, the notice is kept without a thread and shows in the **Questions** section under its project, with a link to the intended manager when there is one; a thread that is archived or deleted later moves its notices there the same way. A notice is also listed in **Questions** until it is settled: reading it, or Mark all read, does not settle it. Long reports show a preview first: **Show full report** loads the rest. **Done** settles a notice. Opening the manager thread in bb does not mark a notice read. Reports are kept after they are settled and are not deleted automatically.
+
+### Actions and Done
+
+Every notice has **Done**, which settles it in Agent Hub. A plugin can also attach up to 3 actions, and Agent Hub shows them as buttons before Done:
+
+```json
+{ "actions": [
+  { "id": "assign-manager", "label": "Assign manager", "method": "notice.action", "input": { "kind": "thread", "label": "Manager" } },
+  { "id": "withdraw", "label": "Withdraw", "method": "notice.action", "input": { "kind": "text", "label": "Reason" } }
+] }
+```
+
+- `id` matches `^[a-z][a-z0-9-]{0,39}$`, is unique and is not `done`. `label` is 1–40 characters. `method` is an RPC method of the calling plugin.
+- `input` is optional, one value the owner chooses:
+  - `thread`: a picker of the project's sessions that are not archived, child sessions included. The value is a `thr_` id. Agent Hub checks only the format, so the plugin checks the choice again.
+  - `text`: a one-line field. Agent Hub trims it and sends 1–500 characters.
+- Only a plugin caller may attach actions (`experimental_caller.kind === "plugin"`). Agent Hub calls back that verified plugin, never `source`. A CLI or agent caller that sends `actions` is refused.
+- A repeated `notice` call with the same `(source, tickId)` stores nothing, and its `actions` are ignored.
+
+When the owner picks an action, Agent Hub calls `bb.sdk.plugins.callRpc({ pluginId, method, input })`.
+
+- The input is `{ noticeId, attemptId, source, tickId, projectId, action, value? }`. `value` is present only when the action has an `input`. Each new choice of an action gets a new `attemptId`, stored before the call; Retry sends the same `attemptId`, action and value again.
+- The plugin should accept the call only from `{ kind: "plugin", pluginId: "agent-hub" }`.
+- The output is `{ ok, message? }`, where `message` is shown inline, up to 500 characters.
+  - `ok: true`: the action is applied now, or an earlier call with the same `attemptId` applied it. The notice is settled.
+  - `ok: false`: a definitive refusal; this attempt applied nothing, for example because the cause changed since the notice or the chosen value is not eligible. The notice stays open, and the owner may choose again, which is a new attempt.
+  - A thrown error, a transport error or an abort leaves the outcome **unknown**.
+- The plugin keeps an atomic record per `noticeId`, `action` and `attemptId`. The first outcome, applied or refused, is written in the same atomic step as the effect, and every later call for that attempt returns it without acting. So `ok: false` also means that an earlier call of the same attempt still running cannot apply later.
+
+A notice is open, running, unknown or settled:
+
+| State | When | What the owner can do |
+|---|---|---|
+| open | no action pending | any action, or Done |
+| running | a callback is in flight | nothing until it ends: actions and Done are refused |
+| unknown | the callback threw, failed in transport or was aborted, or Agent Hub reloaded during it | **Retry** the same action with the stored value, or **Close anyway** |
+| settled | Done, Close anyway, or `ok: true` | nothing; the notice has left Questions |
+
+- The owner hears back within 20 s. A callback that has not answered by then keeps the notice running until it returns, and its result still applies. The call is aborted after 2 min.
+- Cancellation is cooperative: the callee's `experimental_signal` aborts, but nothing stops work the plugin does not stop itself. An aborted call therefore counts as unknown, never as not applied.
+- Close anyway settles the notice in Agent Hub only and cancels nothing in the plugin.
+- Agent Hub never calls a plugin on its own; only the owner's Retry repeats a call.
+
+The RPCs behind the buttons are `noticeAction { id, action, value? }`, which returns `{ message }`, and `noticeDone { id, force? }`. `force: true` is Close anyway. A notice settles once.
 
 ## Settings
 
