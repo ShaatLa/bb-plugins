@@ -3,8 +3,9 @@ import { act, cleanup, fireEvent, screen as documentScreen, waitFor, within } fr
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, expect, it, vi } from "vitest";
-import { configSchema, methods, rpcContract, type Entry, type Proposal, type ReviewRound, type ReviewSummary } from "./contract";
-import { hiddenColumnsPath, proposalPath, reviewRunsPath } from "./paths";
+import { configSchema, methods, rpcContract, type BoardLink, type Entry, type Proposal, type ReviewRound, type ReviewSummary } from "./contract";
+import { cardPath, hiddenColumnsPath, proposalPath, reviewRunsPath } from "./paths";
+import { workBoardKeyFromLink, workBoardTaskTab } from "./work-board-task-link";
 import { defaultColumns } from "./status-display";
 import type { BoardColumnDisplay } from "./board-display-contract";
 
@@ -56,7 +57,7 @@ const fixture = () => ({
   "config.get": vi.fn(() => ({ revision: 0, columns: null as BoardColumnDisplay[] | null })),
   list: vi.fn(page),
   digest: () => ({ applied: 1, kept: 0, reverted: 0, overdue: 1 }),
-  "proposal.detail": vi.fn(() => ({ ...row, nextBefore: null, links: [], managerReachable: true, measured: true, review,
+  "proposal.detail": vi.fn(() => ({ ...row, nextBefore: null, links: [] as BoardLink[], managerReachable: true, measured: true, review,
     events: [{ seq: 1, at: now, actor: managerId, kind: "measurement:manual", message: "Manual observation",
       observation: { value: 0, note: "**Verified evidence**" }, unit: "misses" }] })),
   "proposal.update": vi.fn(() => ({ ...proposal, managerId: other, revision: 5 })),
@@ -88,6 +89,57 @@ it("opens the existing proposal URL as its own page with the entry, observations
   fireEvent.click(screen.getByRole("button", { name: "Confirm keep" }));
   await waitFor(() => expect(rpc["proposal.transition"]).toHaveBeenCalledWith(expect.objectContaining({
     proposalId: proposal.id, revision: 4, transition: { state: "kept", reason: "The metric met its target" },
+  })));
+});
+
+it("shows short local evidence keys and keeps ordinary links and linked fixes working", async () => {
+  const rpc = fixture();
+  const external = "https://example.com/report";
+  const plan = `https://example.com${cardPath("EXA-4")}/plan`;
+  const malformed = `https://example.com${cardPath("EXA-5").replace("EXA-5", "%ZZ")}`;
+  expect(workBoardKeyFromLink(cardPath("EXA-1"))).toBe("EXA-1");
+  expect(workBoardKeyFromLink(`ftp://example.com${cardPath("EXA-1")}`)).toBeUndefined();
+  rpc["proposal.detail"].mockReturnValue({
+    ...rpc["proposal.detail"](),
+    entry: { ...entry, links: [`https://example.com${cardPath("eXa-1")}?from=evidence`, external, `https://example.com${cardPath("EXA-1")}`,
+      `https://example.com${cardPath("EXA-2").replace("EXA-2", "%45XA-2")}`, plan, malformed] },
+    proposal: { ...proposal, links: [`https://example.com${cardPath("EXA-1")}`, `http://example.com${cardPath("EXA-3")}/#evidence`] },
+    links: [{ taskId: "task_example", key: "EXA-4", status: "Done", dueDate: null, deadlineSource: false,
+      syncedCheckAt: null, syncedDueDate: null, conflict: false }],
+  });
+  const openTab = vi.fn().mockReturnValueOnce(true).mockReturnValueOnce(true).mockReturnValueOnce(false);
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, {
+    experimental_rpcContract: rpcContract, rpc, experimental_panel: { openTab },
+  });
+  const failure = within(await screen.findByRole("region", { name: "Process failure" }));
+  const hypothesis = within(screen.getByRole("region", { name: "Fix hypothesis" }));
+  const failureKeys = within(failure.getByRole("list", { name: "Work Board tasks" }));
+  const hypothesisKeys = within(hypothesis.getByRole("list", { name: "Work Board tasks" }));
+  expect(failureKeys.getAllByRole("link").map(link => link.textContent)).toEqual(["EXA-1", "EXA-2"]);
+  expect(hypothesisKeys.getAllByRole("link").map(link => link.textContent)).toEqual(["EXA-1", "EXA-3"]);
+  for (const href of [external, plan, malformed]) {
+    const link = failure.getByRole("link", { name: href });
+    expect(link.getAttribute("href")).toBe(href);
+    expect(link.getAttribute("target")).toBe("_blank");
+  }
+  const short = failureKeys.getByRole("link", { name: "EXA-1" });
+  expect(short.getAttribute("href")).toBe(cardPath("EXA-1"));
+  expect(fireEvent.click(short)).toBe(false);
+  expect(fireEvent.click(hypothesis.getByRole("link", { name: "EXA-4" }))).toBe(false);
+  const localFallback = vi.fn((event: Event) => {
+    expect(event.defaultPrevented).toBe(false);
+    event.preventDefault();
+  });
+  const second = hypothesisKeys.getByRole("link", { name: "EXA-3" });
+  expect(second.getAttribute("href")).toBe(cardPath("EXA-3"));
+  document.addEventListener("click", localFallback);
+  try {
+    fireEvent.click(second, { metaKey: true });
+    fireEvent.click(second);
+  } finally { document.removeEventListener("click", localFallback); }
+  expect(localFallback).toHaveBeenCalledTimes(2);
+  expect(openTab.mock.calls.map(([call]) => call)).toEqual(["EXA-1", "EXA-4", "EXA-3"].map(taskKey => ({
+    tab: workBoardTaskTab, title: taskKey, params: { taskKey, threadId: managerId },
   })));
 });
 

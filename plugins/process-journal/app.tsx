@@ -5,11 +5,12 @@ import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-con
 import type { methods, rpcContract } from "./contract";
 import { JournalCheckbox, JournalSelect } from "./controls";
 import { isOpen, states, type BoardState, type State } from "./states";
-import { cardPath, hiddenColumnsPath, journalPath, proposalPath, settingsPath } from "./paths";
+import { hiddenColumnsPath, journalPath, proposalPath, settingsPath } from "./paths";
 import { ProposalDates } from "./proposal-dates";
 import { JournalSettings } from "./settings";
 import { defaultColumns, displayName, StatusMark } from "./status-display";
 import { ReviewPanel, reviewBadge } from "./review-panel";
+import { workBoardKeyFromLink, WorkBoardTaskLink, WorkBoardTaskPane, workBoardTaskTab } from "./work-board-task-link";
 
 type Data<K extends keyof typeof methods> = z.infer<typeof methods[K]["output"]>;
 type Projects = Data<"projects">;
@@ -41,6 +42,22 @@ function EvidenceLinks({ links }: { links: string[] | undefined }) {
   if (!links?.length) return null;
   return <ul className="mt-1 space-y-1">{links.map((href, i) =>
     <li key={i}><a className="break-all underline" href={href} target="_blank" rel="noreferrer">{href}</a></li>)}</ul>;
+}
+
+function ProposalEvidenceLinks({ links, threadId }: { links: string[] | undefined; threadId: string }) {
+  const keys = new Set<string>();
+  const ordinary: string[] = [];
+  for (const href of links ?? []) {
+    const key = workBoardKeyFromLink(href);
+    if (key) keys.add(key);
+    else ordinary.push(href);
+  }
+  return <>
+    {keys.size > 0 && <ul aria-label="Work Board tasks" className="mt-1 flex flex-wrap gap-x-3 gap-y-1">
+      {[...keys].map(taskKey => <li key={taskKey} className="whitespace-nowrap"><WorkBoardTaskLink taskKey={taskKey} threadId={threadId} /></li>)}
+    </ul>}
+    <EvidenceLinks links={ordinary} />
+  </>;
 }
 function readRoute(subPath: string) {
   try {
@@ -434,7 +451,7 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
             <h4 className="font-medium">Process gap</h4>
             <div className={detailText}><Markdown content={entry.gap} /></div>
           </div>
-          <EvidenceLinks links={entry.links} />
+          <ProposalEvidenceLinks links={entry.links} threadId={p.managerId} />
         </section>
         <section className={detailPanel} aria-label="Fix hypothesis">
           <h3 className={detailHeading}>Fix hypothesis</h3>
@@ -443,9 +460,9 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
             <h4 className="font-medium">Rollback condition</h4>
             <div className={detailText}><Markdown content={p.rollbackCondition} /></div>
           </div>
-          <EvidenceLinks links={p.links} />
+          <ProposalEvidenceLinks links={p.links} threadId={p.managerId} />
           {detail.links.map(link => <div key={link.taskId} className="rounded-md border border-border-hairline p-2.5">
-            <a href={cardPath(link.key)} className="underline">{link.key}</a> · {link.status}{link.dueDate && ` · Due ${link.dueDate}`}
+            <WorkBoardTaskLink taskKey={link.key} threadId={p.managerId} /> · {link.status}{link.dueDate && ` · Due ${link.dueDate}`}
             {link.conflict && <div className="mt-1 flex flex-wrap items-center gap-2 text-destructive">
               Deadline conflict
               <button className={button} disabled={busy} onClick={() => void mutate(() =>
@@ -536,4 +553,5 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
 export default definePluginApp(app => {
   app.slots.settingsSection({ id: "settings", component: JournalSettings });
   app.slots.navPanel({ id: "process-journal", path: "process-journal", title: "Process Journal", icon: "process-journal/book-open", component: Journal });
+  app.slots.experimental_tab({ ...workBoardTaskTab, title: "Work Board task", icon: "ListTodo", layout: "flush", component: WorkBoardTaskPane });
 });
