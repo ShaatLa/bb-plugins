@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { managerOf, zoneOf } from "../queue/store";
+import { leaveQueue, managerOf, START_QUEUE, zoneOf } from "../queue/store";
 import type { StartAgent } from "../shared/contract";
+import { isDoneIn } from "../db/status-sql";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { cardComment } from "../notices/once";
 import { formatStartTime, withoutFinalPeriod } from "./when";
@@ -17,12 +18,14 @@ export interface ScheduledStart {
   builderArgs: string[] | null; presetId: string | null; agent: StartAgent | null; extraInstructions: string | null;
   setter: string; state: StartState; launchId: string | null; policyError: string | null; attemptedAt: string | null;
   threadId: string | null; parentThreadId: string | null; attached: boolean; error: string | null; reasonCode: string | null;
+  /** A start now: it never runs again by itself, only a new start by someone who decides to. */
+  manual: boolean;
   createdAt: string; updatedAt: string;
 }
 interface Row {
   id: string; task_id: string; project_id: string; start_at: string; mode: StartMode; builder_args: string | null; preset_id: string | null; agent: string | null; extra_instructions: string | null;
   setter: string; state: StartState; launch_id: string | null; policy_error: string | null; attempted_at: string | null; thread_id: string | null; parent_thread_id: string | null;
-  attached: number; error: string | null; reason_code: string | null; created_at: string; updated_at: string;
+  attached: number; error: string | null; reason_code: string | null; manual: number; created_at: string; updated_at: string;
 }
 export const ACTIVE_STATES = ["scheduled", "launching", "unknown"] as const;
 /** A refusal that leaves the card carrying its reason until the next schedule: these are the states the chips show. */
@@ -33,7 +36,7 @@ export const toStart = (row: Row): ScheduledStart => ({
   id: row.id, taskId: row.task_id, projectId: row.project_id, startAt: row.start_at, mode: row.mode,
   builderArgs: row.builder_args ? (JSON.parse(row.builder_args) as string[]) : null, presetId: row.preset_id, agent: row.agent ? (JSON.parse(row.agent) as StartAgent) : null, extraInstructions: row.extra_instructions,
   setter: row.setter, state: row.state, launchId: row.launch_id, policyError: row.policy_error, attemptedAt: row.attempted_at,
-  threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code,
+  threadId: row.thread_id, parentThreadId: row.parent_thread_id, attached: row.attached === 1, error: row.error, reasonCode: row.reason_code, manual: row.manual === 1,
   createdAt: row.created_at, updatedAt: row.updated_at,
 });
 
@@ -65,8 +68,9 @@ export function describeLaunch(db: Database, start: Pick<ScheduledStart, "mode" 
   return start.mode === "spawn_gate" ? `Spawn Gate \`${(start.builderArgs ?? []).join(" ")}\`` : start.agent ? describeAgent(start.agent) : `preset ${presetName(db, start.presetId)}`;
 }
 /** A Work Board launch is a preset or an agent, exactly one; the table cannot say so, so every write checks it. */
-function assertTarget(launch: Launch): void {
+function assertTarget(launch: Launch): Launch {
   if (launch.mode === "preset" && Boolean(launch.presetId) === Boolean(launch.agent)) throw new Error("A start launches from a preset or an agent, exactly one");
+  return launch;
 }
 const launchColumns = (launch: Launch) => [
   launch.mode, launch.mode === "spawn_gate" ? JSON.stringify(launch.args) : null, launch.mode === "preset" ? launch.presetId ?? null : null,
@@ -101,6 +105,38 @@ export function insertStart(db: Database, input: NewStart): ScheduledStart {
       .run(id, input.taskId, card.projectId, input.startAt, ...launchColumns(input.launch), input.setter, input.parentThreadId, at, at);
     const start = getStart(db, id)!;
     recordEvent(db, start, card.key, "scheduled", input.setter, launchDetail(start), `Start scheduled for ${formatStartTime(start.startAt)} by ${input.setter}: ${describeLaunch(db, start)}`, at);
+    return start;
+  })();
+}
+
+/** Predecessors of a card that are not Done (a canceled or reopened one still blocks), as keys with their statuses. */
+export function unfinishedPredecessors(db: Database, taskId: string): { key: string; status: string }[] {
+  return db.prepare<[string], { key: string; status: string }>(
+    `SELECT p.prefix || '-' || t.number AS key, t.status FROM task_dependencies d JOIN tasks t ON t.id=d.blocking_task_id JOIN projects p ON p.id=t.project_id
+     WHERE d.task_id=? AND NOT ${isDoneIn("t")} ORDER BY p.prefix, t.number`).all(taskId);
+}
+
+/**
+ * The claim of a Start now, in one transaction: the card is read again and the start row is inserted already `launching` (never
+ * `scheduled`, so the sweep cannot take it). The unique slot of an active start makes a second claim fail, whoever it comes from.
+ */
+export function claimManualStart(db: Database, input: NewStart): ScheduledStart {
+  return db.transaction(() => {
+    const card = cardFacts(db, input.taskId);
+    if (!card) throw new Error("Task not found");
+    if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
+    const blockers = unfinishedPredecessors(db, input.taskId);
+    if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
+    const at = new Date().toISOString(), id = randomUUID();
+    try {
+      db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?)")
+        .run(id, input.taskId, card.projectId, at, ...launchColumns(assertTarget(input.launch)), input.setter, randomUUID(), at, input.parentThreadId, at, at);
+    } catch (error) {
+      if (/UNIQUE/.test(String(error))) throw new Error(`a start for ${card.key} is already in progress or unresolved`);
+      throw error;
+    }
+    const start = getStart(db, id)!;
+    recordEvent(db, start, card.key, "launching", input.setter, { ...launchDetail(start), manual: true, launchId: start.launchId }, `Started now by ${input.setter}: ${describeLaunch(db, start)}`, at);
     return start;
   })();
 }
@@ -167,6 +203,11 @@ export function releaseClaim(db: Database, id: string, policyError: string): voi
   db.prepare<[string, string, string]>("UPDATE scheduled_starts SET state='scheduled', policy_error=?, updated_at=? WHERE id=? AND state='launching'").run(policyError, new Date().toISOString(), id);
 }
 
+/** A launched card is started: it leaves the project's start queue (an executor queue keeps its own rules). */
+function leaveStartQueue(db: Database, taskId: string): void {
+  if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_queue WHERE task_id=? AND thread_id=?").get(taskId, START_QUEUE)) leaveQueue(db, taskId, { cause: "started", actor: "Work Board" });
+}
+
 export type Outcome =
   | { state: "launched"; threadId: string; event?: "launched" | "reconciled" }
   | { state: "refused" | "unknown"; error: string; reasonCode?: string | null }
@@ -179,7 +220,7 @@ const OUTCOME_COMMENT = (key: string, outcome: Outcome) =>
   : `Scheduled start canceled: ${outcome.error}`;
 
 /** One transaction: the new state, the log row, the card comment and, for refused and unknown, the notice row. */
-export function recordOutcome(db: Database, id: string, from: "launching" | "unknown", outcome: Outcome, actor = "system"): ScheduledStart | undefined {
+export function recordOutcome(db: Database, id: string, from: "launching" | "unknown", outcome: Outcome, actor = "system", options: { quiet?: boolean } = {}): ScheduledStart | undefined {
   return db.transaction(() => {
     const before = getStart(db, id);
     if (!before || before.state !== from) return undefined;
@@ -190,8 +231,9 @@ export function recordOutcome(db: Database, id: string, from: "launching" | "unk
     const start = getStart(db, id)!;
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
     const event: StartEvent = outcome.state === "launched" ? outcome.event ?? "launched" : outcome.state === "canceled" ? "canceled" : outcome.state;
-    recordEvent(db, start, key, event, actor, { ...launchDetail(start), ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error }), ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}) }, OUTCOME_COMMENT(key, outcome), at);
-    if (NOTICE_KINDS.has(outcome.state)) {
+    recordEvent(db, start, key, event, actor, { ...launchDetail(start), ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error }), ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}) }, options.quiet ? null : OUTCOME_COMMENT(key, outcome), at);
+    if (outcome.state === "launched") leaveStartQueue(db, start.taskId);
+    if (NOTICE_KINDS.has(outcome.state) && !options.quiet) {
       db.prepare<string[]>("INSERT INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
         .run(randomUUID(), id, start.projectId, start.taskId, key, start.setter, outcome.state, (outcome as { error: string }).error, at);
     }
@@ -211,6 +253,7 @@ export function resolveStart(db: Database, id: string, actor: string, result: { 
     db.prepare<(string | null)[]>("UPDATE scheduled_starts SET state=?, thread_id=?, error=?, updated_at=? WHERE id=?").run(launched ? "launched" : "canceled", launched ? result.launched : null, launched ? null : "Marked as not launched", at, id);
     const start = getStart(db, id)!;
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
+    if (launched) leaveStartQueue(db, start.taskId);
     recordEvent(db, start, key, "resolved", actor, launched ? { threadId: result.launched } : { launched: false }, launched ? `Scheduled start resolved by ${actor}: launched ${result.launched}` : `Scheduled start resolved by ${actor}: nothing was launched`, at);
     return start;
   })();

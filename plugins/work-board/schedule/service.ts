@@ -9,15 +9,15 @@ import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink } from "../shared/task-link";
 import { firstReachable, searchAttentionMarker } from "../steer";
 import { StartRefusal, checkAgent } from "./agent";
-import { PolicyReadError, callStart, isDefiniteRefusal, reasonCodeOf, resolveMode } from "./policy";
+import { PolicyReadError, callStart, isDefiniteRefusal, isRetryableRefusal, reasonCodeOf, resolveMode } from "./policy";
 import {
-  activeStart, assertMayEdit, cancelStart, cardFacts, changeStart, claimDue, currentStart, insertStart, listLog, markAttached, markerOf, pruneLog, recordOutcome,
-  releaseClaim, resolveStart, setLaunchParent, toStart, type Launch, type ScheduledStart,
+  activeStart, assertMayEdit, cancelStart, cardFacts, changeStart, claimDue, claimManualStart, currentStart, getStart, insertStart, listLog, markAttached, markerOf, pruneLog, recordOutcome,
+  releaseClaim, resolveStart, setLaunchParent, toStart, unfinishedPredecessors, type Launch, type ScheduledStart,
 } from "./store";
 import { parseStartTime, splitArgs, withoutFinalPeriod } from "./when";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-type Names = "scheduleStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "checkScheduledStart" | "listScheduledStartLog";
+type Names = "scheduleStart" | "startNow" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "checkScheduledStart" | "listScheduledStartLog";
 
 /** The builder arguments of the bb-plugins convention; a project with another builder sets `scheduledStartArgs`. */
 export const DEFAULT_START_ARGS = "--card {key} --role impl";
@@ -57,7 +57,7 @@ async function resolveParent(bb: BbPluginApi, db: Database, setter: string, proj
 export function toInfo(db: Database, start: ScheduledStart): ScheduledStartInfo {
   const name = start.presetId ? db.prepare<[string], { name: string }>("SELECT name FROM presets WHERE id=?").get(start.presetId)?.name : undefined;
   return {
-    id: start.id, taskId: start.taskId, at: start.startAt, mode: start.mode, state: start.state, setter: start.setter,
+    id: start.id, taskId: start.taskId, at: start.startAt, mode: start.mode, state: start.state, setter: start.setter, ...(start.manual ? { manual: true } : {}),
     ...(start.builderArgs ? { builderArgs: start.builderArgs } : {}), ...(start.presetId ? { presetId: start.presetId } : {}), ...(name ? { presetName: name } : {}), ...(start.agent ? { agent: start.agent } : {}),
     ...(start.extraInstructions ? { brief: start.extraInstructions } : {}), ...(start.threadId ? { threadId: start.threadId } : {}), ...(start.parentThreadId ? { parentThreadId: start.parentThreadId } : {}),
     ...(start.error ? { error: start.error } : {}), ...(start.reasonCode ? { reasonCode: start.reasonCode } : {}), ...(start.policyError ? { policyError: start.policyError } : {}),
@@ -122,6 +122,27 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const start = insertStart(db, { taskId, startAt, launch, setter: actor, parentThreadId });
       publish(taskId, start.projectId);
       return { scheduledStart: toInfo(db, start) };
+    },
+    async startNow({ taskId, launch: input, actor }) {
+      const ctx = await context(taskId);
+      const { card } = ctx;
+      if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
+      const existing = activeStart(db, taskId);
+      if (existing) throw new Error(existing.state === "unknown" ? `${card.key} has a start whose outcome is unknown: resolve the previous start first (schedule resolve)` : existing.state === "launching" ? `a start for ${card.key} is already in progress or unresolved` : `${card.key} already has a scheduled start: cancel the scheduled start first (schedule cancel)`);
+      const blockers = unfinishedPredecessors(db, taskId);
+      if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
+      const parentThreadId = await parentFor(actor, card.projectId);
+      // Nothing is stored before the builder or the agent catalog accepts the launch.
+      const launchSpec = await prepare(input, ctx, parentThreadId, true);
+      const start = claimManualStart(db, { taskId, startAt: new Date().toISOString(), launch: launchSpec, setter: actor, parentThreadId });
+      publish(taskId, start.projectId);
+      try { await launch(bb, store, db, start); } catch (error) {
+        bb.log.warn(`Start now of ${start.id} failed unexpectedly: ${errorMessage(error)}`);
+        recordOutcome(db, start.id, "launching", { state: "unknown", error: `unexpected failure: ${errorMessage(error)}` });
+      }
+      await attachLaunched(bb, store, db);
+      publish(taskId, start.projectId);
+      return { scheduledStart: toInfo(db, getStart(db, start.id)!) };
     },
     async changeScheduledStart({ taskId, at, launch: input, actor }) {
       const before = activeStart(db, taskId);
@@ -196,6 +217,8 @@ const READ_FAILED = (start: ScheduledStart, error: unknown, what: string) => {
 
 async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start: ScheduledStart): Promise<void> {
   const refuse = (error: string, reasonCode?: string) => recordOutcome(db, start.id, "launching", { state: "refused", error, ...(reasonCode ? { reasonCode } : {}) });
+  /** A manual start never goes back to the sweep: what would wait for it ends as "not now", with no comment and no notice (the caller hears it). */
+  const notNow = (reason: string) => recordOutcome(db, start.id, "launching", { state: "refused", error: `not now: ${withoutFinalPeriod(reason)}` }, "system", { quiet: true });
   const card = cardFacts(db, start.taskId);
   if (!card || card.archived || card.closed) { recordOutcome(db, start.id, "launching", { state: "canceled", error: "the card was closed or archived before the start time" }); return; }
   const bbProjectId = store.tasks.getProject(start.projectId)?.linkedBbProjectId;
@@ -209,7 +232,7 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
   } catch (error) {
     // Nothing was launched, so a read failure is only waited out: the next sweep tries again.
     const failed = READ_FAILED(start, error, error instanceof PolicyReadError ? "the Spawn Gate policy" : "the parent thread");
-    if (failed.give) refuse(failed.error); else releaseClaim(db, start.id, failed.error);
+    if (start.manual) notNow(failed.error); else if (failed.give) refuse(failed.error); else releaseClaim(db, start.id, failed.error);
     return;
   }
   if (!parent) { refuse("no live parent thread or project manager could own the session"); return; }
@@ -223,7 +246,8 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
       else recordOutcome(db, start.id, "launching", { state: "unknown", error: "Spawn Gate answered without a thread id" });
     } catch (error) {
       const message = errorMessage(error);
-      recordOutcome(db, start.id, "launching", isDefiniteRefusal(error) ? { state: "refused", error: message, reasonCode: reasonCodeOf(message) } : { state: "unknown", error: message });
+      if (start.manual && isRetryableRefusal(error)) notNow(message);
+      else recordOutcome(db, start.id, "launching", isDefiniteRefusal(error) ? { state: "refused", error: message, reasonCode: reasonCodeOf(message) } : { state: "unknown", error: message });
     }
     return;
   }

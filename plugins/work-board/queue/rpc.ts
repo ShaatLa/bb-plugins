@@ -2,7 +2,8 @@ import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
-import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type QueueResult } from "./store";
+import { startQueueWaiting } from "./start-queue";
+import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
 type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode";
 
@@ -13,13 +14,28 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
   const db = bb.storage.database();
   /** Everything in the touched queue refreshes: positions of several cards change at once. */
   const publish = (result: QueueResult, extra: readonly string[] = []) => {
-    const ids = new Set([result.taskId, ...extra, ...listQueue(db, { threadId: result.threadId, projectId: result.projectId }).flatMap((queue) => queue.entries.map((entry) => entry.taskId))]);
+    const touched = result.threadId ? listQueue(db, { threadId: result.threadId, projectId: result.projectId }) : listQueue(db, { projectId: result.projectId, start: true });
+    const ids = new Set([result.taskId, ...extra, ...touched.flatMap((queue) => queue.entries.map((entry) => entry.taskId))]);
     for (const id of ids) publishTasksChanged(bb, id, result.projectId);
   };
   const run = <T extends QueueResult>(write: () => T): T => store.transaction(write);
   return {
-    queueList: ({ threadId, projectId }) => ({ queues: listQueue(db, { threadId, ...(projectId ? { projectId } : {}) }) }),
+    async queueList({ threadId, projectId, start }) {
+      const queues = listQueue(db, { threadId, ...(projectId ? { projectId } : {}), ...(start ? { start } : {}) });
+      // Why a start-queue card waits is computed now, from the database and one cached capacity read per project.
+      const withWaiting = async (queue: ProjectQueue): Promise<ProjectQueue> => {
+        if (queue.kind !== "start") return queue;
+        const waiting = await startQueueWaiting(bb, queue.projectId);
+        return { ...queue, entries: queue.entries.map((entry) => ({ ...entry, ...(waiting.has(entry.taskId) ? { waiting: waiting.get(entry.taskId)! } : {}) })) };
+      };
+      return { queues: await Promise.all(queues.map(withWaiting)) };
+    },
     async queueAdd(input) {
+      if (!input.threadId) {
+        const result = run(() => queueAdd(db, input));
+        publish(result);
+        return result;
+      }
       const thread = await bb.sdk.threads.get({ threadId: input.threadId }).catch(() => null);
       if (!thread) throw new Error(`Thread ${input.threadId} was not found`);
       if (thread.archivedAt != null || thread.deletedAt != null) throw new Error(`Thread ${input.threadId} is archived or deleted; queue the card for a live thread`);

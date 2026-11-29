@@ -1,0 +1,63 @@
+// @vitest-environment jsdom
+import { cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { QueueBlock } from "./queue-block";
+
+const calls: [string, unknown][] = [];
+let handlers: Record<string, (input: any) => unknown> = {};
+const rpc = { call: async (method: string, input: unknown) => { calls.push([method, input]); const handler = handlers[method]; if (!handler) throw new Error(`no handler ${method}`); return handler(input); } };
+vi.mock("@get-bb/plugin-sdk/app", async (importOriginal) => ({ ...(await importOriginal<typeof import("@get-bb/plugin-sdk/app")>()), experimental_Icon: () => null }));
+vi.mock("../../components/open-thread", () => ({ useOpenThread: () => () => {} }));
+vi.mock("../../components/queue-chip", () => ({ useThreadName: (id: string) => `Name of ${id}` }));
+vi.mock("./thread-chooser-dialog", () => ({ ThreadChooserDialog: () => <div>chooser</div> }));
+vi.mock("../../shell/data", async () => {
+  const React = await import("react");
+  return {
+    useTasksRpc: () => rpc,
+    useTasksQuery: (fetcher: (client: typeof rpc) => Promise<unknown>, _channels: unknown, deps: unknown[] = [], options: { enabled?: boolean } = {}) => {
+      const [state, setState] = React.useState<{ data?: unknown; error: string | null }>({ error: null });
+      const run = React.useCallback(async () => { if (options.enabled === false) return; try { setState({ data: await fetcher(rpc), error: null }); } catch (cause) { setState({ error: String(cause) }); } }, deps);
+      React.useEffect(() => { void run(); }, [run]);
+      return { data: state.data, isLoading: false, isFetching: false, error: state.error, refresh: run };
+    },
+  };
+});
+const entry = (taskId: string, position: number, extra: Record<string, unknown> = {}) => ({ taskId, key: `EXA-${position}`, title: "Card", status: "todo", position, addedBy: "owner", addedAt: "2026-11-29T00:00:00Z", ...extra });
+beforeEach(() => {
+  calls.length = 0;
+  handlers = {
+    queueList: () => ({ queues: [{ projectId: "proj_t", kind: "start", threadId: null, entries: [entry("t0", 1), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }] }),
+    queueMove: () => ({}), queueRemove: () => ({}), queueAdd: () => ({}),
+  };
+});
+afterEach(cleanup);
+const waitingHead = { reason: "capacity_full", detail: "capacity full on Example Mac (8 of 8 active)", readAt: "2026-11-29T10:00:00.000Z" } as const;
+
+it("shows the start-queue place and why the card waits, with the time the capacity was read", async () => {
+  render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 1, waiting: waitingHead }} />);
+  const section = await screen.findByRole("region", { name: "Queue" });
+  await waitFor(() => expect(section.textContent).toContain("Start queue · 1 of 2"));
+  expect(section.textContent).toContain("capacity full on Example Mac (8 of 8 active) · read ");
+  expect(section.textContent).not.toMatch(/thr_|Name of/);
+});
+
+it("moves and removes a start-queue card as the owner and joins the start queue from None", async () => {
+  render(<QueueBlock taskId="t1" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 2 }} />);
+  expect((await screen.findByRole("region", { name: "Queue" })).textContent).toContain("waiting behind EXA-1");
+  fireEvent.click(screen.getByRole("button", { name: "Move up in the start queue" }));
+  await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t1", position: 1, actor: "owner" }]));
+  expect((screen.getByRole("button", { name: "Move down in the start queue" }) as HTMLButtonElement).disabled).toBe(true);
+  fireEvent.click(screen.getByRole("button", { name: "Remove from queue" }));
+  await waitFor(() => expect(calls).toContainEqual(["queueRemove", { taskId: "t1", actor: "owner" }]));
+  cleanup();
+  render(<QueueBlock taskId="t9" projectId="proj_t" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
+  await waitFor(() => expect(calls).toContainEqual(["queueAdd", { taskId: "t9", start: true, actor: "owner" }]));
+});
+
+it("shows a refusal of the start queue inline", async () => {
+  handlers.queueAdd = () => { throw new Error("t9 is in in_progress: only a card that has not started can wait in the start queue"); };
+  render(<QueueBlock taskId="t9" projectId="proj_t" />);
+  fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
+  expect((await screen.findByRole("alert")).textContent).toContain("only a card that has not started");
+});

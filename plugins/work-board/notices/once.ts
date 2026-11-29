@@ -5,7 +5,7 @@ import { errorMessage } from "../shared/errors";
 import { deliverWithReceipt, firstReachable, searchAttentionMarker, type HistoryCursor, type Receipt } from "../steer";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-export type NoticeState = "pending" | "sending" | "sent" | "unknown" | "unknown_on_card" | "failed_on_card" | "on_card";
+export type NoticeState = "pending" | "sending" | "sent" | "unknown" | "unknown_on_card" | "failed_on_card" | "on_card" | "canceled";
 /** The columns the delivery below reads; a notice table adds its own fields and names its key and ordering columns. */
 export type NoticeRow = {
   project_id: string; task_id: string; task_key: string; setter: string;
@@ -15,6 +15,17 @@ export type NoticeRow = {
 export const SURFACE_AFTER_MS = 60 * 60_000;
 const BACKOFF_START_MS = 60_000, BACKOFF_CAP_MS = 60 * 60_000, CARD_AFTER_FAILURES = 3;
 const isConfirmed = (receipt: Receipt) => receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline";
+
+/**
+ * Whether the project's manager can take a message itself: `none` when no manager is set, `live` when the manager thread is live,
+ * `gone` when it is archived, deleted, stopping or missing. Never an ancestor: a reminder for the manager goes nowhere else.
+ * Throws when a read fails.
+ */
+export async function liveManager(bb: BbPluginApi, db: Database, projectId: string): Promise<{ state: "none" | "live" | "gone"; threadId?: string }> {
+  const manager = managerOf(db, projectId);
+  if (!manager) return { state: "none" };
+  return (await firstReachable(bb, [manager], {}, true)) === manager ? { state: "live", threadId: manager } : { state: "gone", threadId: manager };
+}
 
 /** Why this recipient and not the setter; empty when it is the setter. */
 export type Why = "" | "archived" | "none" | "owner";
@@ -29,6 +40,10 @@ export interface OnceNotices<Row extends NoticeRow> {
   label: string;
   marker(row: Row): string;
   text(db: Database, row: Row, why: Why): string;
+  /** The row goes to the project's manager thread itself when it is live, never to an ancestor and never to the setter; otherwise it is written on the card. */
+  managerOnly?: boolean;
+  /** Asked right before a `pending` or failed row is claimed, with no wait in between: true cancels the row, which is then never sent. */
+  stale?(db: Database, row: Row): boolean;
 }
 
 export function cardComment(db: Database, taskId: string, text: string, at: string) {
@@ -50,6 +65,10 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
 
   /** The setter, else the nearest live ancestor, else the project's manager; undefined when no thread can take it. Throws when a read fails. */
   async function resolveRecipient(bb: BbPluginApi, db: Database, row: Row): Promise<{ threadId: string; why: Why } | undefined> {
+    if (config.managerOnly) {
+      const manager = await liveManager(bb, db, row.project_id);
+      return manager.state === "live" ? { threadId: manager.threadId!, why: "" } : undefined;
+    }
     if (row.setter !== "owner") {
       const found = await firstReachable(bb, [row.setter], {}, true);
       if (found) return { threadId: found, why: found === row.setter ? "" : "archived" };
@@ -66,6 +85,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       update(db, row, { last_error: errorMessage(error), next_at: new Date(Date.now() + BACKOFF_START_MS).toISOString() });
       return;
     }
+    if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); return; }
     if (!recipient) {
       // Nobody to tell: the card is the only place left, written once.
       db.transaction(() => {

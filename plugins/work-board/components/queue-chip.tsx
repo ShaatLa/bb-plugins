@@ -23,12 +23,14 @@ export function useThreadName(threadId: string): string {
 
 export const queueLabel = (queue: CardQueue, thread: string, total?: number) => `Queue of ${thread} · ${queue.position === 1 ? "current" : total === undefined ? `#${queue.position}` : `${queue.position} of ${total}`}`;
 
-/** "Queued #N · thread" on a waiting card, "Current in queue · thread" on the first. */
+const CHIP = "inline-flex max-w-full items-center rounded-full border border-border px-1.5 py-0.5 text-2xs text-muted-foreground";
+/** "Start #N" on a card of the project's start queue (its tooltip says why it waits); "Queue of thread" on a card of an executor's queue. */
 export function QueueChip({ queue, total }: { queue?: CardQueue; total?: number }) {
   if (!queue) return null;
-  return <QueueChipText queue={queue} total={total} />;
+  if (queue.kind === "start") return <span className={CHIP} title={queue.waiting?.detail}><span className="truncate">Start #{queue.position}</span></span>;
+  return <QueueChipText queue={queue} threadId={queue.threadId!} total={total} />;
 }
-function QueueChipText({ queue, total }: { queue: CardQueue; total?: number }) {
-  const name = useThreadName(queue.threadId);
-  return <span className="inline-flex max-w-full items-center rounded-full border border-border px-1.5 py-0.5 text-2xs text-muted-foreground" title={queue.threadId}><span className="truncate">{queueLabel(queue, name, total)}</span></span>;
+function QueueChipText({ queue, threadId, total }: { queue: CardQueue; threadId: string; total?: number }) {
+  const name = useThreadName(threadId);
+  return <span className={CHIP} title={threadId}><span className="truncate">{queueLabel(queue, name, total)}</span></span>;
 }

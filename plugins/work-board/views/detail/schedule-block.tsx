@@ -50,6 +50,8 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
   const { providers } = useProviders();
   const detail = useTasksQuery(async (client) => (await client.call("getScheduledStart", { taskId })).scheduledStart, ["tasks:changed"], [taskId, start?.state, start?.at], { relevantTaskIds: [taskId] });
   const [editing, setEditing] = useState(false);
+  // Start now is the Start later form without the time: it launches at once and reports the final state.
+  const [now, setNow] = useState(false);
   const [value, setValue] = useState<StartLaterValue>(BLANK_START);
   const [mode, setMode] = useState<"spawn_gate" | "preset" | null>(null);
   const [busy, setBusy] = useState(false);
@@ -61,10 +63,16 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
     try { await action(); detail.refresh(); return true; } catch (cause) { setError(errorMessage(cause)); return false; } finally { setBusy(false); }
   };
   const iso = isoOf(value.at);
-  const canSave = !busy && mode !== null && iso !== null && hasLaunch(value, mode);
+  const canSave = !busy && mode !== null && (now || iso !== null) && hasLaunch(value, mode);
   // One request that validates and stores; the server refuses a start the builder rejects, so nothing is saved until it passes.
   const save = async () => {
     // An args field left as it was keeps the stored array byte for byte; only an edited one is parsed again.
+    if (now) {
+      const picked = launchOf(value, mode!);
+      if (picked.kind === "preset") { setError("Start now launches through Spawn Gate or an agent, not a preset"); return; }
+      if (await run(() => rpc.call("startNow", { taskId, launch: picked, actor: "owner" }))) setEditing(false);
+      return;
+    }
     const launch = mode === "spawn_gate" && current?.builderArgs && value.args === joinArgs(current.builderArgs) ? { kind: "gate" as const, args: current.builderArgs } : launchOf(value, mode!);
     if (await run(() => (current && active ? rpc.call("changeScheduledStart", { taskId, at: iso!, launch, actor: "owner" }) : rpc.call("scheduleStart", { taskId, at: iso!, launch, actor: "owner" })))) setEditing(false);
   };
@@ -76,11 +84,12 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
         <span className="ml-auto flex items-center gap-2">
           {current && active && current.state === "scheduled" && !editing ? (
             <>
-              <IconButton label="Change scheduled start" icon="Edit" disabled={busy} onClick={() => { setValue(valueOf(current)); setEditing(true); }} />
+              <IconButton label="Change scheduled start" icon="Edit" disabled={busy} onClick={() => { setValue(valueOf(current)); setNow(false); setEditing(true); }} />
               <IconButton label="Cancel scheduled start" icon="X" disabled={busy} onClick={() => void run(() => rpc.call("cancelScheduledStart", { taskId, actor: "owner" }))} />
             </>
           ) : null}
-          {canAdd ? <IconButton label="Schedule a start" icon="Clock" onClick={() => { setValue(BLANK_START); setEditing(true); }} /> : null}
+          {canAdd ? <IconButton label="Start now" icon="Play" onClick={() => { setValue(BLANK_START); setNow(true); setEditing(true); }} /> : null}
+          {canAdd ? <IconButton label="Schedule a start" icon="Clock" onClick={() => { setValue(BLANK_START); setNow(false); setEditing(true); }} /> : null}
         </span>
       </div>
       <div className="min-w-0 py-1">
@@ -93,7 +102,7 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
             </div>
           )}</Tip>
         ) : current?.state === "launched" && current.threadId ? (
-          <div className="[overflow-wrap:anywhere]">Launched <button type="button" className="hover:underline" title={current.threadId} onClick={() => open(current.threadId!)}><ThreadName id={current.threadId} /></button> at {local(current.at)}</div>
+          <div className="[overflow-wrap:anywhere]">{current.manual ? <>Started now by {current.setter === "owner" ? "the owner" : <ThreadName id={current.setter} />}: </> : null}Launched <button type="button" className="hover:underline" title={current.threadId} onClick={() => open(current.threadId!)}><ThreadName id={current.threadId} /></button> at {local(current.at)}</div>
         ) : current && (current.state === "refused" || current.state === "unknown") ? (
           <>
             <div role="status" className="text-warning [overflow-wrap:anywhere]">{current.state === "refused" ? "Start refused" : "Start outcome unknown"}{current.reasonCode ? ` (${current.reasonCode})` : ""}: {current.error}</div>
@@ -104,9 +113,9 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
       </div>
       {editing ? (
         <div className="grid gap-2 pb-1 pt-1">
-          <StartLaterForm projectId={projectId} taskId={taskId} value={value} onChange={setValue} onReady={setMode} disabled={busy} />
+          <StartLaterForm projectId={projectId} taskId={taskId} value={value} onChange={setValue} onReady={setMode} disabled={busy} noTime={now} />
           <div className="flex gap-2">
-            <Button size="sm" className="h-6 px-2 text-xs" disabled={!canSave} onClick={() => void save()}>{active ? "Save change" : "Schedule"}</Button>
+            <Button size="sm" className="h-6 px-2 text-xs" disabled={!canSave} onClick={() => void save()}>{now ? "Start now" : active ? "Save change" : "Schedule"}</Button>
             <Button size="sm" variant="ghost" className="h-6 px-2 text-xs" disabled={busy} onClick={() => { setEditing(false); setError(null); }}>Cancel</Button>
           </div>
         </div>

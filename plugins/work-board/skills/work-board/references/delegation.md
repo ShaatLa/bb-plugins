@@ -56,3 +56,28 @@ bb work-board create --project EXA --title "Nightly run" --start-at +6h --start-
   A new schedule on that card waits for the answer.
 - `schedule log [KEY] [--project P] [--json]` lists every schedule, change, cancel, launch,
   refusal and resolution. The card's comments carry the same events.
+
+## Start queue and Start now
+
+A project has one start queue: cards waiting to be started, in order. Nothing in it launches by
+itself. The project's manager (and the owner) order it; when its first card can start (every
+predecessor Done, no scheduled start) and the project's machine has room, the manager is
+reminded once.
+
+```sh
+bb work-board queue add EXA-1 --start [--position N]   # manager or owner only
+bb work-board queue list --start --project EXA          # each card with why it waits
+# Start a card at once (a Spawn Gate project: builder arguments after `--`)
+bb work-board start EXA-1
+bb work-board start EXA-1 -- --card EXA-1 --role impl
+bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project without Spawn Gate's Script mode
+```
+
+- `start` refuses a closed card, a card with a predecessor that is not Done, and a card with an
+  active scheduled start (cancel it first). The launch is dry-run first; nothing is stored if it is
+  refused. It does not check capacity: bb holds the turn when the host is full.
+- The answer is the final state: `launched` with the thread, `refused` with the reason, or
+  `unknown` (a session may exist: check the project's threads, then `schedule resolve`).
+- A "not now" refusal (provider pace, provider or parent not ready) is never retried by itself:
+  run `start` again when it is ready.
+- A card that enters work leaves the start queue on its own.

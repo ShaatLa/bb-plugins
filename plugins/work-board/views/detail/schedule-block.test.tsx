@@ -258,3 +258,30 @@ it("reads the owner as the owner, not as an id", async () => {
   block();
   expect(await screen.findByTitle("set by the owner")).toBeTruthy();
 });
+
+it("starts now through the same form without the time field, and shows who started it", async () => {
+  handlers.getScheduledStart = () => ({ scheduledStart: null });
+  handlers.startNow = () => ({ scheduledStart: info({ state: "launched", threadId: "thr_new", manual: true }) });
+  block();
+  fireEvent.click(await screen.findByRole("button", { name: "Start now" }));
+  await screen.findByLabelText("Launch arguments");
+  expect(screen.queryByLabelText("Start time")).toBeNull();
+  fireEvent.change(screen.getByLabelText("Launch arguments"), { target: { value: "--card EXA-1 --role impl" } });
+  handlers.getScheduledStart = () => ({ scheduledStart: info({ state: "launched", threadId: "thr_new", manual: true, setter: "owner" }) });
+  fireEvent.click(screen.getByRole("button", { name: "Start now" }));
+  await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t1", actor: "owner", launch: { kind: "gate", args: ["--card", "EXA-1", "--role", "impl"] } }]));
+  expect((await screen.findByRole("region", { name: "Start" })).textContent).toContain("Started now by the owner: Launched Name of thr_new");
+});
+
+it("shows a \"not now\" answer as a refused start the person can try again", async () => {
+  handlers.getScheduledStart = () => ({ scheduledStart: null });
+  handlers.startNow = () => ({ scheduledStart: info({ state: "refused", error: "not now: Provider pace is over its limit", manual: true }) });
+  block();
+  fireEvent.click(await screen.findByRole("button", { name: "Start now" }));
+  await screen.findByLabelText("Launch arguments");
+  handlers.getScheduledStart = () => ({ scheduledStart: info({ state: "refused", error: "not now: Provider pace is over its limit", manual: true }) });
+  fireEvent.click(screen.getAllByRole("button", { name: "Start now" }).at(-1)!);
+  await waitFor(() => expect(calls.some(([method]) => method === "startNow")).toBe(true));
+  expect((await screen.findByRole("status")).textContent).toContain("not now: Provider pace is over its limit");
+  expect(screen.getByRole("button", { name: "Start now" })).toBeTruthy();
+});

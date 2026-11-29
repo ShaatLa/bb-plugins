@@ -3181,7 +3181,7 @@ export function registerTasksCli(
                   ["Project", `${project.prefix} — ${project.name}`],
                   ["Status", task.status],
                   ["Automatic pause", automatic],
-                  ...(cardMeta.queue ? [["Queue", cardMeta.queue.position === 1 ? `Current for ${cardMeta.queue.threadId}` : `Queued #${cardMeta.queue.position} for ${cardMeta.queue.threadId}`] as const] : []),
+                  ...(cardMeta.queue ? [["Queue", cardMeta.queue.kind === "start" ? `Start queue #${cardMeta.queue.position}${cardMeta.queue.waiting ? `, ${cardMeta.queue.waiting.detail}` : ""}` : cardMeta.queue.position === 1 ? `Current for ${cardMeta.queue.threadId}` : `Queued #${cardMeta.queue.position} for ${cardMeta.queue.threadId}`] as const] : []),
                   ...(cardMeta.scheduledStart ? [["Scheduled start", `${cardMeta.scheduledStart.state === "scheduled" ? `Scheduled for ${formatStartTime(cardMeta.scheduledStart.at)}` : cardMeta.scheduledStart.state === "launched" ? `Launched ${cardMeta.scheduledStart.threadId}` : `Start ${cardMeta.scheduledStart.state}${cardMeta.scheduledStart.error ? `: ${cardMeta.scheduledStart.error}` : ""}`}, ${cardMeta.scheduledStart.mode === "spawn_gate" ? "Spawn Gate" : cardMeta.scheduledStart.agent ? describeAgent(cardMeta.scheduledStart.agent) : "preset"}, set by ${cardMeta.scheduledStart.setter}`] as const] : []),
                   ...pauses.map(pause => ["Paused", `${pause.reason}${pause.until ? `, until ${pause.until}` : ""}`] as const),
                   ["Blocked by", dependencies.blockedBy.map(blocker => `${blocker.key} (${blocker.status}${blocker.status === resolveRoles(project).done ? "; satisfied" : "; waiting for Done"})`).join(", ") || "-"],

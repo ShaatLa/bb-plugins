@@ -1239,6 +1239,16 @@ export const MIGRATIONS = [
    INSERT INTO review_gate_decisions(id, at, task_id, mover, path, result, detail) SELECT id, at, task_id, mover, path, result, detail FROM review_gate_decisions_old;
    DROP TABLE review_gate_decisions_old;
    CREATE INDEX review_gate_decisions_task ON review_gate_decisions(task_id, id);`,
+  // The project start queue (queue/start-queue.ts): a manual start (Start now) is marked so no sweep ever launches it again, and the one-time reminder
+  // to the manager has a row per card and stay in the queue (the add's change id); canceled rows do not count as a reminder.
+  `ALTER TABLE scheduled_starts ADD COLUMN manual INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE task_start_reminders (
+     reminder_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, task_key TEXT NOT NULL,
+     stay_id TEXT NOT NULL, kind TEXT NOT NULL CHECK(kind IN ('ready','capacity_unknown')), detail TEXT NOT NULL, setter TEXT NOT NULL, created_at TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN ('pending','sending','sent','unknown','unknown_on_card','failed_on_card','on_card','canceled')),
+     attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT, attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT
+   );
+   CREATE UNIQUE INDEX one_start_reminder ON task_start_reminders(task_id, stay_id) WHERE state<>'canceled';`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

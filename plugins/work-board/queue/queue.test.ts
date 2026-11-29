@@ -261,7 +261,7 @@ describe("queue calls and CLI", () => {
     const added = await f.call("queueAdd", { taskId: task.id, threadId: EXEC, actor: EXEC });
     expect(added.position).toBe(1);
     const meta = await f.call("listTaskCardMeta", { taskIds: [task.id] });
-    expect(meta.metadata[0].queue).toEqual({ threadId: EXEC, position: 1 });
+    expect(meta.metadata[0].queue).toEqual({ kind: "executor", threadId: EXEC, position: 1 });
   });
 
   it("lists, adds, moves and removes through the CLI and shows the queue in show --json", async () => {
@@ -275,7 +275,7 @@ describe("queue calls and CLI", () => {
     expect(listed.queues[0].entries.map((entry: { key: string; position: number }) => [entry.key, entry.position])).toEqual([["EXA-1", 1], ["EXA-2", 2]]);
     expect((await run(["queue", "list"])).stdout).toContain("Current  EXA-1");
     expect((await run(["queue", "move", b.key, "--position", "1"])).exitCode).toBe(0);
-    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ threadId: EXEC, position: 2 });
+    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ kind: "executor", threadId: EXEC, position: 2 });
     const refused = await run(["queue", "move", a.key, "--position", "1"], { BB_THREAD_ID: OTHER });
     expect(refused.exitCode).not.toBe(0);
     expect((await run(["queue", "remove", a.key])).stdout).toContain("left the queue");

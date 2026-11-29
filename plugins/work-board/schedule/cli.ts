@@ -3,7 +3,7 @@ import type { ScheduledStartInfo, tasksRpcContract } from "../shared/contract";
 import { describeAgent } from "./store";
 import { formatStartTime } from "./when";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "scheduleStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "listScheduledStartLog">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "scheduleStart" | "startNow" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "listScheduledStartLog">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping, files), injected so this module never imports the big CLI file. */
 export interface ScheduleCliHost {
@@ -75,6 +75,13 @@ export async function launchFromOptions(host: ScheduleCliHost, ctx: PluginCliCon
 
 export function scheduleCliCommands(host: ScheduleCliHost) {
   const { domain, guard } = host;
+  /** The final state of a Start now: launched is the answer; a refusal or an unknown outcome is an error with what to do next. */
+  const startNowText = (key: string, start: ScheduledStartInfo) => {
+    if (start.state === "launched") return `Started ${key}: launched ${start.threadId}. Nothing else was sent; the session works from its own brief.`;
+    if (start.state === "unknown") throw host.fail(`${key}: the start outcome is unknown (${start.error}). A session may exist and nothing is retried. Check the project's threads, then run: bb work-board schedule resolve ${key} --launched <thread> | --not-launched`);
+    if (start.error?.startsWith("not now:")) throw host.fail(`${key} was not started, ${start.error}. Nothing was started and nothing will retry by itself; run start again when it is ready.`);
+    throw host.fail(`${key} was not started: the start was refused${start.reasonCode ? ` (${start.reasonCode})` : ""}: ${start.error}. The refusal is written on the card.`);
+  };
   const out = (json: boolean | undefined, key: string, start: ScheduledStartInfo, verb: string) => (json ? JSON.stringify({ key, scheduledStart: start }) : `${verb} ${key} for ${describeStart(start)}. ${SCHEDULE_NOTE}`);
   return {
     schedule: cliCommand({
@@ -99,6 +106,27 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
         const launch = (await launchFromOptions(host, ctx, { gate: input.options.gate, preset: input.options.preset, agent: input.options.agent, reasoning: input.options.reasoning, permission: input.options.permission, briefFile: input.options["brief-file"] }, input.passthrough, true))!;
         const { scheduledStart } = await domain.scheduleStart({ taskId: task.id, at: input.options.at, launch, actor: actorOf(ctx) });
         return out(input.options.json, task.key, scheduledStart, "Scheduled");
+      }),
+    }),
+    start: cliCommand({
+      summary: "Start a card now: Work Board launches its session at once through the project's Spawn Gate builder (or an agent), and tells you how it ended",
+      description: [
+        "The launch is validated first (Spawn Gate's dry run, or the agent catalog); nothing is stored if it is refused. Then the same launch path as a scheduled start runs it, so the admission, pace and provider rules apply and the outcome is launched, refused or unknown.",
+        "It never retries by itself: a refusal that only says \"not now\" (pace, provider or parent not ready) is returned to you, and you decide when to run it again. A card with an unfinished predecessor, a scheduled start or a closed status is refused.",
+        "The usual way to use it is after the manager's reminder that the head of the start queue can start. Start does not check capacity: bb holds the turn when the host is full.",
+        "Example: bb work-board start EXA-1                       (the project's builder arguments)",
+        "         bb work-board start EXA-1 -- --card EXA-1 --role impl --machine m1",
+        "         bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script mode)",
+      ].join("\n"),
+      positionals: [KEY],
+      passthrough: true,
+      options: { agent: AGENT, reasoning: REASONING, permission: PERMISSION, "brief-file": BRIEF_FILE, json: JSON_OPTION },
+      run: (input, ctx) => guard(async () => {
+        const task = await host.task(input.positionals["key-or-id"]);
+        const launch = (await launchFromOptions(host, ctx, { gate: !input.options.agent, agent: input.options.agent, reasoning: input.options.reasoning, permission: input.options.permission, briefFile: input.options["brief-file"] }, input.passthrough, true))!;
+        if (launch.kind === "preset") throw host.fail("start launches through Spawn Gate or --agent, not a preset");
+        const { scheduledStart } = await domain.startNow({ taskId: task.id, launch, actor: actorOf(ctx) });
+        return input.options.json ? JSON.stringify({ key: task.key, scheduledStart }) : startNowText(task.key, scheduledStart);
       }),
     }),
     "schedule show": cliCommand({

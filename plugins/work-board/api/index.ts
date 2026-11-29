@@ -27,6 +27,7 @@ import { projectConfigHandlers } from "../config";
 import { queueHandlers } from "../queue/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
+import { startQueueWaitingFor } from "../queue/start-queue";
 import { queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
 import { checksUiHandlers } from "../checks/rpc";
@@ -234,7 +235,7 @@ function taskFailure(error: TasksDomainFailure) {
 
 /** What the card meta carries of a scheduled start. */
 function cardStartOf(start: ScheduledStart) {
-  return { at: start.startAt, mode: start.mode, state: start.state, setter: start.setter, ...(start.agent ? { agent: start.agent } : {}), ...(start.threadId ? { threadId: start.threadId } : {}), ...(start.error ? { error: start.error } : {}) };
+  return { at: start.startAt, mode: start.mode, state: start.state, setter: start.setter, ...(start.manual ? { manual: true } : {}), ...(start.agent ? { agent: start.agent } : {}), ...(start.threadId ? { threadId: start.threadId } : {}), ...(start.error ? { error: start.error } : {}) };
 }
 
 export function publishTasksChanged(
@@ -1856,6 +1857,7 @@ export function registerHandlers(
       const scopedActivity = await activityService(bb, store).metadata(ids, discoveryComplete, allLinks);
       const blockedBy = dependencies.blockers(ids);
       const places = queuePlaces(bb.storage.database(), ids);
+      const startWaiting = places.size ? await startQueueWaitingFor(bb, [...places].filter(([, place]) => place.kind === "start").map(([id]) => id)) : new Map();
       const starts = startsForCards(bb.storage.database(), ids);
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();
@@ -1872,7 +1874,7 @@ export function registerHandlers(
           taskId,
           attachmentCount: counts.get(taskId) ?? 0,
           staleStatusFlags: flags.get(taskId) ?? [],
-          ...(places.has(taskId) ? { queue: places.get(taskId) } : {}),
+          ...(places.has(taskId) ? { queue: { ...places.get(taskId)!, ...(startWaiting.has(taskId) ? { waiting: startWaiting.get(taskId) } : {}) } } : {}),
           ...(starts.has(taskId) ? { scheduledStart: cardStartOf(starts.get(taskId)!) } : {}),
           pauses: pauses.filter(pause => pause.task_id === taskId).map(({ signal, reason, until }) => ({ signal, reason, until,
             ...(signal === "held" || signal === "owner_question" ? { targets: targets[signal].get(taskId) ?? [] } : {}) })),

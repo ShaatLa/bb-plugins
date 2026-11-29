@@ -1,0 +1,96 @@
+import { execFile } from "node:child_process";
+import { constants } from "node:fs";
+import { access, stat } from "node:fs/promises";
+import { delimiter, dirname, isAbsolute, join } from "node:path";
+import { promisify } from "node:util";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { errorMessage } from "../shared/errors";
+
+// The only place that decides whether the project's machine has room: running < effectiveLimit on its default source host.
+
+export interface Capacity { state: "free" | "full" | "unknown"; hostId?: string; hostName?: string; running?: number; limit?: number; reason?: string; readAt: string }
+
+export const CAPACITY_CACHE_MS = 60_000;
+const READ_TIMEOUT_MS = 10_000;
+const exec = promisify(execFile);
+
+/** The server's bb CLI, found the way Spawn Gate finds it: BB_CLI, its launcher or directory, then an absolute PATH entry. */
+async function bbExecutable(env: NodeJS.ProcessEnv = process.env): Promise<string> {
+  for (const candidate of [env.BB_CLI, env.BB_CLI_LAUNCHER, env.BB_CLI_DIR ? join(env.BB_CLI_DIR, "bb") : undefined, ...(env.PATH ?? "").split(delimiter).filter(isAbsolute).map((dir) => join(dir, "bb"))]) {
+    if (!candidate || !isAbsolute(candidate)) continue;
+    try { await access(candidate, constants.X_OK); if ((await stat(candidate)).isFile()) return candidate; } catch { /* try the next one */ }
+  }
+  throw new Error("cannot find the bb CLI in the server environment");
+}
+
+/** Runs `bb <args>` without a shell and returns its stdout; replaceable so tests can answer with fake CLI output. */
+export const bbCli = {
+  async run(args: readonly string[]): Promise<string> {
+    const cli = await bbExecutable();
+    const { stdout } = await exec(cli, [...args], { timeout: READ_TIMEOUT_MS, env: { ...process.env, BB_CLI: cli, PATH: [dirname(cli), process.env.PATH].filter(Boolean).join(delimiter) }, maxBuffer: 4 * 1024 * 1024 });
+    return stdout;
+  },
+};
+
+type Fresh<T> = Map<string, { at: number; value: T }>;
+// Two caches: the project's host (project show) and the host's room (limit and count), so projects on one host share one read.
+const hostOfProject: Fresh<string> = new Map();
+const roomOfHost: Fresh<Capacity> = new Map();
+const reading = new Map<string, Promise<unknown>>();
+export const resetCapacityCache = () => { hostOfProject.clear(); roomOfHost.clear(); reading.clear(); };
+
+/** One read per key at a time: concurrent callers wait for the same promise. A result is kept for 60 s only when `keep` says so; a failure is never kept. */
+function cached<T>(fresh: Fresh<T>, key: string, nowMs: number, read: () => Promise<T>, keep: (value: T) => boolean): Promise<T> {
+  const hit = fresh.get(key);
+  if (hit && nowMs - hit.at < CAPACITY_CACHE_MS && nowMs >= hit.at) return Promise.resolve(hit.value);
+  const flightKey = `${fresh === hostOfProject ? "project" : "host"}:${key}`;
+  const flying = reading.get(flightKey) as Promise<T> | undefined;
+  if (flying) return flying;
+  const promise = read().then((value) => { if (keep(value)) fresh.set(key, { at: nowMs, value }); return value; }).finally(() => reading.delete(flightKey));
+  reading.set(flightKey, promise);
+  return promise;
+}
+
+const json = (text: string, what: string): Record<string, unknown> => {
+  try { const value = JSON.parse(text) as unknown; if (value && typeof value === "object") return value as Record<string, unknown>; } catch { /* reported below */ }
+  throw new Error(`${what} did not answer with JSON`);
+};
+
+async function readHostOf(bbProjectId: string): Promise<string> {
+  const sources = json(await bbCli.run(["project", "show", bbProjectId, "--json"]), "bb project show").sources;
+  const hostId = (Array.isArray(sources) ? (sources as { isDefault?: boolean; hostId?: string }[]) : []).find((source) => source.isDefault)?.hostId;
+  if (!hostId) throw new Error("the bb project has no default source host");
+  return hostId;
+}
+
+async function readRoom(hostId: string, now: string): Promise<Capacity> {
+  try {
+    const hosts = json(await bbCli.run(["concurrency-limit", "status", "--json"]), "bb concurrency-limit status").hosts;
+    const host = (Array.isArray(hosts) ? (hosts as { id?: string; name?: string; effectiveLimit?: unknown }[]) : []).find((entry) => entry.id === hostId);
+    const limit = host?.effectiveLimit;
+    const hostName = host?.name ?? hostId;
+    if (typeof limit !== "number" || !Number.isInteger(limit) || limit < 0) return { state: "unknown", hostId, hostName, reason: `no concurrency limit is known for ${hostName}`, readAt: now };
+    const running = json(await bbCli.run(["thread", "count", "--status", "active", "--host", hostId, "--json"]), "bb thread count").total;
+    if (typeof running !== "number" || !Number.isInteger(running)) return { state: "unknown", hostId, hostName, limit, reason: `the active thread count of ${hostName} is unreadable`, readAt: now };
+    // Pending threads do not gate: bb holds a turn that does not fit and runs it when a slot frees.
+    return { state: running < limit ? "free" : "full", hostId, hostName, running, limit, readAt: now };
+  } catch (error) {
+    return { state: "unknown", hostId, reason: errorMessage(error), readAt: now };
+  }
+}
+
+/**
+ * Whether the machine of the project's bb project has room for one more active thread: its default source host, the effective
+ * limit of that host and its active thread count. The project's host and the host's room are each cached for 60 seconds and
+ * read once at a time; an unknown answer is never cached.
+ */
+export async function hostCapacity(bb: BbPluginApi, projectId: string, nowMs = Date.now()): Promise<Capacity> {
+  const now = new Date(nowMs).toISOString();
+  const bbProjectId = bb.storage.database().prepare<[string], { id: string | null }>("SELECT linked_bb_project_id AS id FROM projects WHERE id=?").get(projectId)?.id;
+  if (!bbProjectId) return { state: "unknown", reason: "the project is not linked to a bb project", readAt: now };
+  let hostId: string;
+  try { hostId = await cached(hostOfProject, bbProjectId, nowMs, () => readHostOf(bbProjectId), () => true); } catch (error) { return { state: "unknown", reason: errorMessage(error), readAt: now }; }
+  return cached(roomOfHost, hostId, nowMs, () => readRoom(hostId, now), (value) => value.state !== "unknown");
+}
+
+export const room = (capacity: Capacity) => `${capacity.running} of ${capacity.limit} active`;

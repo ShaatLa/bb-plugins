@@ -926,11 +926,18 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
   z.object({ ok: z.literal(false), error: planNoteErrorSchema }).strict(),
 ]);
 
-const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string() }).strict();
-const queueSchema = z.object({ projectId: idSchema, threadId: z.string(), entries: z.array(queueEntrySchema) }).strict();
-const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, threadId: z.string(), projectId: idSchema, position: z.number().int().positive() }).strict();
-/** Where a card stands in an executor's work queue; 1 is the current card. */
-export const cardQueueSchema = z.object({ threadId: z.string(), position: z.number().int().positive() }).strict();
+/** Why a card of the project's start queue is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
+export const queueWaitingSchema = z.object({
+  reason: z.enum(["blocked", "scheduled", "behind_head", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
+  detail: z.string(), readAt: z.string().optional(),
+}).strict();
+const queueKindSchema = z.enum(["executor", "start"]);
+const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional() }).strict();
+/** `threadId` is the executor thread; the project's start queue has none (null). */
+const queueSchema = z.object({ projectId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), entries: z.array(queueEntrySchema) }).strict();
+const queueResultSchema = z.object({ changeId: z.string(), taskId: idSchema, kind: queueKindSchema, threadId: z.string().nullable(), projectId: idSchema, position: z.number().int().positive() }).strict();
+/** Where a card stands in a work queue: an executor's (1 is the current card) or the project's start queue (`threadId` null, `waiting` says why). */
+export const cardQueueSchema = z.object({ kind: queueKindSchema, threadId: z.string().nullable(), position: z.number().int().positive(), waiting: queueWaitingSchema.optional() }).strict();
 
 /** The provider, model and options of an agent start (no preset); `permissionMode` is `auto` when not given. */
 export const startAgentSchema = z.object({
@@ -941,19 +948,21 @@ export type StartAgent = z.infer<typeof startAgentSchema>;
 export const scheduledStartSchema = z.object({
   id: z.string(), taskId: idSchema, at: z.string(), mode: z.enum(["spawn_gate", "preset"]),
   state: z.enum(["scheduled", "launching", "launched", "refused", "unknown", "canceled"]),
-  setter: z.string(), builderArgs: z.array(z.string()).optional(), presetId: z.string().optional(), presetName: z.string().optional(), agent: startAgentSchema.optional(), brief: z.string().optional(),
+  setter: z.string(), manual: z.boolean().optional(), builderArgs: z.array(z.string()).optional(), presetId: z.string().optional(), presetName: z.string().optional(), agent: startAgentSchema.optional(), brief: z.string().optional(),
   threadId: z.string().optional(), parentThreadId: z.string().optional(), error: z.string().optional(), reasonCode: z.string().optional(), policyError: z.string().optional(),
 }).strict();
 /** What the card JSON and the board chips carry of it. */
 export const cardScheduledStartSchema = z.object({
   at: z.string(), mode: z.enum(["spawn_gate", "preset"]), state: z.enum(["scheduled", "launching", "launched", "refused", "unknown", "canceled"]),
-  setter: z.string(), agent: startAgentSchema.optional(), threadId: z.string().optional(), error: z.string().optional(),
+  setter: z.string(), manual: z.boolean().optional(), agent: startAgentSchema.optional(), threadId: z.string().optional(), error: z.string().optional(),
 }).strict();
 const startLaunchInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("gate"), args: z.array(z.string()).max(64).optional() }).strict(),
   z.object({ kind: z.literal("preset"), presetId: idSchema, brief: z.string().max(20_000).optional() }).strict(),
   z.object({ kind: z.literal("agent"), brief: z.string().max(20_000).optional(), ...startAgentSchema.shape }).strict(),
 ]);
+/** A start now launches through Spawn Gate's builder or an agent; a preset is only for a scheduled start. */
+const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[2]]);
 const startLogRowSchema = z.object({ id: z.number().int(), taskId: z.string().nullable(), taskKey: z.string().nullable(), projectId: z.string().nullable(), startId: z.string().nullable(), at: z.string(), event: z.string(), actor: z.string().nullable(), detail: z.record(z.string(), z.unknown()) }).strict();
 const scheduleResultSchema = z.object({ scheduledStart: scheduledStartSchema }).strict();
 
@@ -968,11 +977,13 @@ export const tasksRpcContract = {
   },
   // The manual work queue of an executor thread: an ordered list of cards; the first is current.
   queueList: {
-    input: z.object({ threadId: z.string().startsWith("thr_").optional(), projectId: idSchema.optional() }).strict().refine((value) => value.threadId || value.projectId, "threadId or projectId is required"),
+    input: z.object({ threadId: z.string().startsWith("thr_").optional(), projectId: idSchema.optional(), start: z.boolean().optional() }).strict()
+      .refine((value) => value.threadId || value.projectId, "threadId or projectId is required").refine((value) => !value.start || (value.projectId && !value.threadId), "the start queue is asked for by projectId alone"),
     output: z.object({ queues: z.array(queueSchema) }).strict(),
   },
   queueAdd: {
-    input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_"), position: z.number().int().min(1).optional(), actor: z.string().min(1) }).strict(),
+    input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_").optional(), start: z.boolean().optional(), position: z.number().int().min(1).optional(), actor: z.string().min(1) }).strict()
+      .refine((value) => Boolean(value.threadId) !== Boolean(value.start), "name an executor thread or the start queue, exactly one"),
     output: queueResultSchema,
   },
   queueMove: {
@@ -990,6 +1001,11 @@ export const tasksRpcContract = {
   // A card's scheduled start: at its time Work Board launches the session (Spawn Gate's start, or a preset). `actor` is a thread id, or `owner` from the app.
   scheduleStart: {
     input: z.object({ taskId: idSchema, at: z.string().min(1), launch: startLaunchInputSchema, actor: z.string().min(1) }).strict(),
+    output: scheduleResultSchema,
+  },
+  // Start now: validates the launch, then runs a start due this moment through the same launch path; the answer is the start's final state.
+  startNow: {
+    input: z.object({ taskId: idSchema, launch: startNowLaunchSchema, actor: z.string().min(1) }).strict(),
     output: scheduleResultSchema,
   },
   changeScheduledStart: {

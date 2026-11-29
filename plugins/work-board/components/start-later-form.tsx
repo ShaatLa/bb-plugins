@@ -45,7 +45,7 @@ const FIELD = "h-7 w-full min-w-0 rounded-md border border-input bg-transparent 
  * Work Board spawns the session itself, a provider, model and options from the host's picker, the permissions and an optional brief.
  * A policy that cannot be read disables it: nothing is scheduled on a guess. `taskId` is unset before the card exists, so there is nothing to check yet.
  */
-export function StartLaterForm({ projectId, taskId, value, onChange, onReady, disabled }: { projectId: string; taskId?: string; value: StartLaterValue; onChange: (value: StartLaterValue) => void; onReady?: (mode: "spawn_gate" | "preset" | null) => void; disabled?: boolean }) {
+export function StartLaterForm({ projectId, taskId, value, onChange, onReady, disabled, noTime }: { projectId: string; taskId?: string; value: StartLaterValue; onChange: (value: StartLaterValue) => void; onReady?: (mode: "spawn_gate" | "preset" | null) => void; disabled?: boolean; /** Start now: the same form without the time field. */ noTime?: boolean }) {
   const rpc = useTasksRpc();
   const options = useTasksQuery<Options>(async (client) => client.call("scheduleOptions", { projectId }), ["projects:changed"], [projectId]);
   const [check, setCheck] = useState<{ ok: boolean; text: string } | null>(null);
@@ -59,7 +59,7 @@ export function StartLaterForm({ projectId, taskId, value, onChange, onReady, di
   if (options.isLoading || !options.data) return <p className="text-xs text-muted-foreground">{options.error ? `Could not read how this project launches sessions: ${options.error}` : "Reading the project's launch settings…"}</p>;
   return (
     <div className="grid w-full min-w-0 gap-2 text-xs" data-start-later>
-      <input type="datetime-local" aria-label="Start time" className={FIELD} value={value.at} disabled={disabled} onChange={(event) => set({ at: event.target.value })} />
+      {noTime ? null : <input type="datetime-local" aria-label="Start time" className={FIELD} value={value.at} disabled={disabled} onChange={(event) => set({ at: event.target.value })} />}
       {mode === null ? <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{options.data.error ?? "Could not read the launch policy"}. Nothing can be scheduled until it can be read.</p> : null}
       {mode === "spawn_gate" ? (
         <input aria-label="Launch arguments" title="{key} is the card key" className={`${FIELD} font-mono`} value={value.args} placeholder={options.data.defaultArgs} disabled={disabled} onChange={(event) => set({ args: event.target.value })} />

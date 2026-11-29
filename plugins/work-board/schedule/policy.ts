@@ -48,3 +48,8 @@ export function isDefiniteRefusal(error: unknown): boolean {
   if (typeof code === "string" && REFUSING_CODES.has(code)) return true;
   return code === "handler_error" && PRE_SPAWN.test(errorMessage(error).replace(/^HTTP \d+:\s*/, "").trim());
 }
+
+// The refusals that say "not now" rather than "never": the provider's pace or readiness, and a parent environment that is not ready yet.
+const RETRYABLE = /^(?:Provider pace |Provider ".+" is not ready|Wait for the parent)/;
+/** A definite refusal that only asks to wait; a manual start ends on it as "not now" instead of being retried. */
+export const isRetryableRefusal = (error: unknown) => isDefiniteRefusal(error) && RETRYABLE.test(errorMessage(error).replace(/^HTTP \d+:\s*/, "").trim());
