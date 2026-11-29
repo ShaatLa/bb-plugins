@@ -59,6 +59,11 @@ on errors. `StatusView.localHostName` is an optional display name resolved throu
 `bb.sdk.hosts.get`; unavailable names fall back to “This machine”. Request activity
 shows estimates while the matching request or lease remains in the snapshot.
 
+The page speaks to people, not to Slots: since 0.16.4 it uses no internal terms.
+- The Heavy work card shows each machine's share of the last 24 hours' heavy runs. The breakdown by reason is in `bb slots placement`.
+- Recent activity shows up to 15 lines picked from the status's retained events (at most 50). Each heavy run gets one line: its thread, its machine and, when it stayed on this machine, why in everyday words. Warnings that need attention get one line each. Bookkeeping events stay in `bb slots log`.
+- A heavy job on this machine says why it runs here: one line, or one line per run when its runs had different reasons.
+
 Version 0.2.0 also adds a configurable observer event filter, one-shot queue-wait
 and gate-hold alerts, and `bb slots observer` for manager session handover.
 

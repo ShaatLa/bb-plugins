@@ -90,7 +90,7 @@ test.each([
 
 test.each(["auto", "manual"] as const)("explains %s queue waits", async grantMode => {
   const slot = render(() => ({ ok: true, data: { ...fixture, hostSettings: { laptop: { ...DEFAULT_SETTINGS, grantMode } }, gates: { laptop: { ...fixture.gates.laptop, streak: 2 } } } }));
-  expect(await slot.findByText(grantMode === "manual" ? "Manual grant mode — waiting for the manager" : "Next — waiting for a free slot")).toBeTruthy();
+  expect(await slot.findByText(grantMode === "manual" ? "Waiting for the manager to start it" : "Next — waiting for a free slot")).toBeTruthy();
 });
 
 test("shows display name once, in-use model, expiry warning and fallback thread navigation", async () => {
@@ -121,8 +121,9 @@ test.each([
   expect(slot.queryByText("renews automatically")).toBeNull();
 });
 
-test("human activity is collapsed by default, newest first and capped at 15", async () => {
-  const slot = render(() => ({ ok: true, data: { ...fixture, audit: Array.from({ length: 20 }, (_, seq) => ({ seq, at: at - (20 - seq) * 1000, type: "capacity", reason: String(seq), hostId: "laptop" })) } }));
+test("human activity is collapsed by default, newest first, capped at 15 and without bookkeeping", async () => {
+  const runs = Array.from({ length: 20 }, (_, seq) => ({ seq, at: at - (20 - seq) * 1000, type: "place" as const, threadId: "holder", hostId: "laptop", pool: "heavy" as const, placeReason: "flag" as const }));
+  const slot = render(() => ({ ok: true, data: { ...fixture, audit: [...runs, { seq: 20, at, type: "capacity", reason: "3", hostId: "laptop" }] } }));
   const summary = await slot.findByText("Recent activity · 15");
   const details = summary.closest("details")!;
   expect(details.open).toBe(false);
@@ -130,46 +131,60 @@ test("human activity is collapsed by default, newest first and capped at 15", as
   expect(details.open).toBe(true);
   const rows = within(details).getAllByRole("listitem");
   expect(rows).toHaveLength(15);
-  expect(rows[0].textContent).toBe("Capacity set to 19 slots1s ago");
-  expect(rows[14].textContent).toContain("Capacity set to 5");
+  expect(rows[0].textContent).toBe("QA checksRan on this Mac: it asked to stay here1s ago");
+  expect(rows[14].textContent).toContain("15s ago");
   expect(slot.container.innerHTML).not.toContain("laptop");
 });
 
-test("formats event sentences and compact durations", async () => {
-  const { duration, eventSentence } = await import("./app");
+test("formats activity lines and compact durations", async () => {
+  const { duration, activityLine } = await import("./app");
   for (const [ms, text] of [[45000, "45s"], [2100000, "35m"], [4800000, "1h 20m"], [3600000, "1h"], [-1000, "0s"]] as const) expect(duration(ms)).toBe(text);
+  const view: StatusView = { ...fixture, leaseHosts: { laptop: { pools: ["heavy"], name: null }, host_example: { pools: ["heavy"], name: "Studio" } } };
   const base = { at, seq: 1, threadId: "holder", hostId: "laptop", pool: "heavy" as const, leaseId: "lease-secret", requestId: "request-2" };
-  for (const [type, reason, text] of [
-    ["grant", undefined, "QA checks got a heavy slot"],
-    ["request", undefined, "QA checks asked for a heavy slot (3m)"],
-    ["release", "archived", "QA checks released its heavy slot — thread archived"],
-    ["capacity", "1", "Capacity set to 1 slot"],
-    ["warn", undefined, "QA checks: expiry warning sent"],
-    ["port", undefined, "QA checks took port 41000"],
-    ["transfer", "from holder-id", "Slot transferred to QA checks"],
-    ["expire", undefined, "QA checks: heavy slot expired"],
-    ["revoke", undefined, "QA checks: heavy slot revoked"],
-    ["prioritize", "high", "Priority updated for QA checks"],
-    ["port-release", undefined, "QA checks released port 41000"],
-    ["unleased-load", undefined, "High checkout load without a heavy slot"],
-    ["idle-lease", undefined, "Heavy slot held while its checkout stayed idle"],
-    ["use-expired", undefined, "A run of QA checks stopped reporting; Slots ended it"],
-    ["placement-digest", undefined, "Daily heavy-work summary sent to the manager"],
-    ["use-dropped", undefined, "A lent slot returned to its owner; the borrower's runs were dropped"],
-    ["unclaimed", undefined, "Slot released because no run claimed it"],
-  ] as const) expect(eventSentence({ ...base, type, reason, port: 41000 }, fixture)).toBe(text);
-  expect(eventSentence({ ...base, type: "release", leaseId: undefined }, fixture)).toBe("QA checks withdrew its request for a heavy slot");
-  expect(eventSentence({ ...base, type: "use-expired", threadId: undefined }, fixture)).toBe("A run stopped reporting; Slots ended it");
-  const clock = (clock: AuditEvent["clock"]) => eventSentence({ ...base, type: "clock-resync", clock }, fixture);
-  expect(clock({ result: "skipped", beforeUs: [90_639, 91_141], detail: "resync off" })).toBe("This Mac Docker clock was 90.6–91.1 ms ahead: not fixed (resync off)");
-  expect(clock({ result: "still-skewed", beforeUs: [-91_141, -90_639] })).toBe("This Mac Docker clock was 90.6–91.1 ms behind: still off after the fix");
-  expect(clock({ result: "in-range", beforeUs: [-500, 800] })).toBe("This Mac Docker clock was off by −0.5..+0.8 ms: within the limit");
-  expect(clock({ result: "synced", beforeUs: [-82_000, -81_500], afterUs: [300, 800] })).toBe("This Mac Docker clock was 81.5–82.0 ms behind: fixed, now 0.3–0.8 ms ahead");
-  expect(clock({ result: "released" })).toBe("This Mac Docker clock: hold released by hand");
-  const slot = render();
-  const summary = await slot.findByText("Recent activity · 2");
-  fireEvent.click(summary);
-  expect(slot.getByText("Slot transferred to QA checks").parentElement!.title).toBe("lease-1");
+  const line = (event: Partial<AuditEvent>) => activityLine({ ...base, type: "place", ...event } as AuditEvent, view);
+  expect(line({ hostId: "host_example", placeReason: "preferred" })).toEqual({ who: "QA checks", text: "Ran on Studio" });
+  for (const [placeReason, cause] of [
+    ["flag", "it asked to stay here"], ["direct", "it was started in a way that can only run here"], ["not-git", "it was started outside a git project"],
+    ["outside-path", "it uses files outside its project folder"], ["setup-failed", "it could not be started on Studio"], ["docker-clock", "Studio's clock was off"],
+    ["held-lease", "it joined work already running here"], ["needs", "Studio lacks a tool it needs"], ["project", "its project is set to run here"],
+    ["prefer-busy", "Studio was busy"], ["prefer-offline", "Studio was offline"], ["no-prefer", "no other machine is set up to take it"],
+  ] as const) expect(line({ placeReason, preferHost: "host_example" })).toEqual({ who: "QA checks", text: `Ran on this Mac: ${cause}` });
+  expect(line({ placeReason: "flag", preferHost: "host_example", avoidable: true })?.text).toBe("Ran on this Mac, though Studio had room: it asked to stay here");
+  expect(line({ placeReason: "docker-clock", avoidable: true })?.text).toBe("Ran on this Mac, though the preferred machine had room: the preferred machine's clock was off");
+  expect(line({ placeReason: "preferred" })?.text).toBe("Ran on this Mac");
+  expect(line({})?.text).toBe("Ran on this Mac");
+  expect(line({ threadId: undefined, placeReason: "flag" })?.who).toBe("A session");
+  for (const [type, text] of [
+    ["warn", "QA checks stopped checking in; its place for heavy work will be freed soon"],
+    ["expire", "QA checks stopped checking in, so its place for heavy work was freed"],
+    ["revoke", "QA checks's place for heavy work was taken back by the manager"],
+    ["queue-wait", "QA checks has been waiting a long time for room for heavy work"],
+    ["unleased-load", "This Mac is busy with heavy work that nobody booked"],
+    ["gate-hold", "This Mac has been too busy to start heavy work for a while"],
+  ] as const) expect(line({ type })).toEqual({ text, warn: true });
+  expect(line({ type: "idle-lease", threadId: undefined })?.text).toBe("A session is holding a place for heavy work without using it");
+  expect(line({ type: "warn", pool: "local-model" })?.text).toBe("QA checks stopped checking in; its place for the local model will be freed soon");
+  expect(line({ type: "gate-hold", hostId: "host_example" })?.text).toBe("Studio has been too busy to start heavy work for a while");
+  for (const [result, text] of [["still-skewed", "Studio's clock is still off after a fix"], ["failed", "Studio's clock could not be fixed"],
+    ["unconfirmed", "Studio takes no heavy work until its clock fix is confirmed"], ["released", "Studio takes heavy work again after a clock check"]] as const)
+    expect(line({ type: "clock-resync", hostId: "host_example", clock: { result } })).toEqual({ text, warn: true });
+  for (const result of ["in-range", "synced", "skipped", "confirmed"] as const) expect(line({ type: "clock-resync", clock: { result } })).toBeUndefined();
+  for (const type of ["request", "grant", "release", "transfer", "prioritize", "capacity", "port", "port-release", "use-expired", "use-dropped", "unclaimed", "observer", "avoidable-local", "placement-digest", "gate"] as const)
+    expect(line({ type, reason: "3" })).toBeUndefined();
+  const slot = render(() => ({ ok: true, data: { ...view, audit: [...fixture.audit,
+    { ...base, seq: 4, at: at - 5000, type: "place", hostId: "host_example", placeReason: "preferred", useId: "use-r" },
+    { ...base, seq: 5, at: at - 2000, type: "place", placeReason: "setup-failed", preferHost: "host_example", useId: "use-l", retryOf: "use-r" }] } }));
+  fireEvent.click(await slot.findByText("Recent activity · 1"));
+  expect(slot.getByText("Ran on this Mac: it could not be started on Studio")).toBeTruthy();
+  expect(slot.queryByText("Ran on Studio")).toBeNull();
+});
+
+test.each([
+  ["model-running", 3, "Local model running · 1 of 3 (normally 5)"],
+  ["hold-expired", 5, "Local model running over 60 min: back to 5 heavy jobs"],
+] as const)("explains a local-model mode in plain words (%s)", async (reason, capacity, text) => {
+  const slot = render(() => ({ ok: true, data: { ...fixture, pools: [{ ...fixture.pools[0], capacity, mode: { high: 5, withModel: 3, reason, admitting: true } }, ...fixture.pools.slice(1)] } }));
+  expect(await slot.findByText(text)).toBeTruthy();
 });
 
 test("shows accessible loading state", () => {
@@ -199,7 +214,7 @@ test("renders empty pools, queues, activity and missing machine reading", async 
 
 test("handles a missing pool snapshot", async () => {
   const slot = render(() => ({ ok: true, data: { ...fixture, pools: [] } }));
-  expect(await slot.findByText("No pools available.")).toBeTruthy();
+  expect(await slot.findByText("No machines to show.")).toBeTruthy();
 });
 
 test("refreshes via debounced realtime and button, polls as a fallback, preserves stale data and cleans up", async () => {
@@ -317,12 +332,6 @@ test.each([1, 2])("uses correct check wording for %s required checks", async gat
     gates: { laptop: { ...fixture.gates.laptop, streak: 0 } },
   } }));
   expect(await slot.findByText(`Checking… (0 of ${gateSamples} ${gateSamples === 1 ? "check" : "checks"})`)).toBeTruthy();
-});
-
-test.each([0, 1, 4])("pluralizes capacity activity for %s slots", async capacity => {
-  const { eventSentence } = await import("./app");
-  expect(eventSentence({ seq: 1, at, type: "capacity", reason: String(capacity) }, fixture))
-    .toBe(`Capacity set to ${capacity} ${capacity === 1 ? "slot" : "slots"}`);
 });
 
 test("refresh uses the BB ArrowReloadHorizontal icon and stays busy until success or failure", async () => {
@@ -572,8 +581,8 @@ test("groups pool cards by machine: this Mac, devices, then other hosts", async 
 });
 
 test.each([
-  [true, 0, [], "Build box has 2 free heavy slots. Only runs started with slots-run --spill use them."],
-  [true, 1, [], "Build box has 1 free heavy slot. Only runs started with slots-run --spill use them."],
+  [true, 0, [], "Build box has 2 free heavy slots, but the jobs waiting here can only run on this Mac."],
+  [true, 1, [], "Build box has 1 free heavy slot, but the jobs waiting here can only run on this Mac."],
   [true, 2, [], null],
   [false, 0, [], null],
   [true, 0, undefined, null],
@@ -622,7 +631,7 @@ test("each machine's heavy section shows whether the owner is away and why", asy
     : { ...p, presence: { away: false, idleMinutes: 0, media: ["audio"], extra: 0, reason: "media playing (audio)" } }) };
   const slot = render(() => ({ ok: true, data }));
   const remote = (await slot.findByText("Build box")).closest("section")!;
-  expect(within(remote).getByText("Away 23 min: +2 heavy")).toBeTruthy();
+  expect(within(remote).getByText("Away 23 min: 2 more heavy jobs allowed")).toBeTruthy();
   expect(within(slot.getByText("This Mac").closest("section")!).getByText("Present: media playing (audio)")).toBeTruthy();
 });
 
@@ -645,60 +654,45 @@ test("an offline machine is not counted in the heavy tile, but its queued reques
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots1 of 4 in use3 waiting");
 });
 
-test("shows why each heavy lease runs where it does and the last 24 h share per machine", async () => {
+test("shows why each heavy job runs here, the last 24 h share per machine and no internal terms", async () => {
   const heavy = fixture.pools[0];
-  const lease = { ...heavy.leases[0], placement: "local" as const, placeReason: "flag" as const, preferHost: "host_example",
-    uses: [{ id: "use-1", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "flag" as const }, { id: "use-2", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "held-lease" as const }] };
-  // The current setting names another machine: every label must use the host recorded with the runs.
-  const view: StatusView = { ...fixture, hostSettings: { laptop: { ...DEFAULT_SETTINGS, preferHost: "host_other" } as StatusView["hostSettings"][string] },
+  const use = (id: string, threadId: string, startedAt: number, placeReason: "flag" | "held-lease" | "preferred") => ({ id, threadId, startedAt, expiresAt: at + 60_000, placeReason });
+  // A long-lived shared job: its runs started hours apart for different reasons, and their `place` events left the activity long ago.
+  const shared = { ...heavy.leases[0], grantedAt: at - 3 * 3_600_000, autoRelease: true, placement: "local" as const, placeReason: "flag" as const, preferHost: "host_example",
+    uses: [use("use-1", "holder", at - 2 * 3_600_000, "flag"), use("use-2", "owner", at - 180_000, "held-lease")] };
+  const single = { ...heavy.leases[0], id: "lease-2", job: "Lint", autoRelease: true, placeReason: "flag" as const, uses: [use("use-3", "holder", at, "flag")] };
+  const plain = { ...heavy.leases[0], id: "lease-3", job: "Plain job", placeReason: "direct" as const, uses: [use("use-4", "normal", at - 60_000, "held-lease")] };
+  const sent = { ...heavy.leases[0], id: "lease-4", job: "Sent job", placeReason: "preferred" as const };
+  const remote = { ...heavy.leases[0], id: "lease-5", job: "Remote job", hostId: "host_example", placeReason: "flag" as const };
+  const grace = { ...heavy.leases[0], id: "lease-6", job: "Finished job", autoRelease: true, placeReason: "flag" as const, uses: [] };
+  const view: StatusView = { ...fixture,
     leaseHosts: { laptop: { pools: ["heavy"], name: null }, host_example: { pools: ["heavy"], name: "Studio" } },
-    pools: [{ ...heavy, leases: [lease] }, ...fixture.pools.slice(1)],
+    hostSettings: { ...fixture.hostSettings, host_example: DEFAULT_SETTINGS },
+    pools: [{ ...heavy, leases: [shared, single, plain, sent, grace] }, ...fixture.pools.slice(1), { hostId: "host_example", pool: "heavy", capacity: 2, leases: [remote], queue: [] }],
     audit: [...fixture.audit,
-      { seq: 4, at, type: "grant", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-1" },
-      { seq: 5, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-1", placement: "local", placeReason: "flag", preferHost: "host_example", avoidable: true, useId: "use-1" },
+      { seq: 4, at, type: "grant", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-2" },
+      { seq: 5, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-2", placement: "local", placeReason: "flag", preferHost: "host_example", avoidable: true, useId: "use-3" },
       { seq: 6, at: at - 1000, type: "grant", hostId: "laptop", threadId: "urgent", pool: "local-model", leaseId: "lease-m" }],
     placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, preferHost: "host_example", hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
       byHost: { laptop: { flag: 2, "docker-clock": 1 }, host_example: { preferred: 1 } } } };
   const slot = render(() => ({ ok: true, data: view }));
-  expect(await slot.findByText("Why here: asked to run here (slots-run --local) · +1 run: ran in a slot its thread already held here")).toBeTruthy();
+  expect((await slot.findByRole("list", { name: "Why Run end-to-end suite runs here" })).textContent).toBe("QA checks · 2h: it asked to stay hereManager · 3m: it joined work already running here");
+  expect(slot.getByText("Why here: it asked to stay here")).toBeTruthy();
+  expect(slot.getByRole("list", { name: "Why Plain job runs here" }).textContent).toBe("QA checks · 1m: it was started in a way that can only run hereBuild agent · 1m: it joined work already running here");
+  const rows = (job: string) => slot.getByText(job).closest("li")!.textContent!;
+  expect(rows("Sent job")).not.toContain("Why here");
+  expect(rows("Remote job")).not.toContain("Why here");
+  expect(rows("Finished job")).not.toContain("Why here");
+  expect(slot.container.textContent).not.toContain("+1 run");
   const day = await slot.findByRole("region", { name: "Heavy work in the last 24 hours" });
-  expect(day.textContent).toContain("This Mac3 runs · 75%");
-  expect(day.textContent).toContain("Studio1 run · 25%");
+  expect(day.textContent).toBe("Heavy work · last 24 hThis Mac3 runs · 75%Studio1 run · 25%");
   expect(within(day).getByRole("img", { name: "75% of heavy runs" })).toBeTruthy();
-  expect(within(day).getByText("Why 3 runs ran on This Mac")).toBeTruthy();
-  expect(within(day).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2asked to run here (slots-run --local)1Studio's Docker clock was off or could not be checked");
-  expect(within(day).queryByRole("list", { name: "Why runs ran on Studio" })).toBeNull();
-  expect(day.textContent).toContain("2 of them could have run on Studio: it had a free slot at the time.");
   fireEvent.click(slot.getByText(/^Recent activity/));
-  expect(slot.getByText("QA checks started heavy work on This Mac: asked to run here (slots-run --local) · Studio had a free slot")).toBeTruthy();
-  expect(slot.queryByText("QA checks got a heavy slot")).toBeNull();
-  expect(slot.getByText("Browser tests got a local model slot")).toBeTruthy();
-  cleanup();
-  // Zero avoidable is a count: busy, offline and project-local runs are not avoidable, yet nothing says they had to stay.
-  const zero = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, avoidable: 0, hosts: { laptop: 3, host_example: 1 },
-    reasons: { "prefer-busy": 1, "prefer-offline": 1, project: 1, preferred: 1 }, byHost: { laptop: { "prefer-busy": 1, "prefer-offline": 1, project: 1 }, host_example: { preferred: 1 } } } } }));
-  const zeroDay = await zero.findByRole("region", { name: "Heavy work in the last 24 hours" });
-  expect(within(zeroDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("1Studio could not take it at the time1Studio was offline1its project is set to run here");
-  expect(zeroDay.textContent).toContain("None of them were counted as avoidable.");
-  expect(zeroDay.textContent).not.toContain("could have run");
-  cleanup();
-  const remoteOnly = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 1, avoidable: 0, hosts: { host_example: 1 }, reasons: { preferred: 1 }, byHost: { host_example: { preferred: 1 } } } } }));
-  const remoteDay = await remoteOnly.findByRole("region", { name: "Heavy work in the last 24 hours" });
-  expect(remoteDay.textContent).not.toContain("Why");
-  expect(remoteDay.textContent).not.toContain("avoidable");
-  cleanup();
-  // The preferred machine changed within the window: neutral words, no name.
-  const { preferHost: _recorded, ...mixed } = view.placementDay!;
-  const changed = render(() => ({ ok: true, data: { ...view, placementDay: mixed } }));
-  const changedDay = await changed.findByRole("region", { name: "Heavy work in the last 24 hours" });
-  expect(within(changedDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2asked to run here (slots-run --local)1the preferred machine's Docker clock was off or could not be checked");
-  expect(changedDay.textContent).toContain("2 of them could have run on the preferred machine: it had a free slot at the time.");
-  cleanup();
-  // No preferred machine at all: nothing was avoidable, and the count still reads true.
-  const unset = render(() => ({ ok: true, data: { ...view, placementDay: { ...mixed, avoidable: 0, total: 2, hosts: { laptop: 2 }, reasons: { "no-prefer": 2 }, byHost: { laptop: { "no-prefer": 2 } } } } }));
-  const unsetDay = await unset.findByRole("region", { name: "Heavy work in the last 24 hours" });
-  expect(within(unsetDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2no preferred machine is set up");
-  expect(unsetDay.textContent).toContain("None of them were counted as avoidable.");
+  expect(slot.getByText("Ran on this Mac, though Studio had room: it asked to stay here")).toBeTruthy();
+  expect(slot.getByText("Recent activity · 1")).toBeTruthy();
+  // The owner reads the page as a user: no Slots-internal words anywhere ("slot" as capacity and "in use" are fine).
+  const words = slot.container.textContent!.replace(/\bin use\b/g, "");
+  expect(words).not.toMatch(/\b(lease|leases|slots-run|worktree|held|placement|use|uses|docker)\b|--local|--spill/i);
   cleanup();
   const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0 } } }));
   expect(await none.findByText("No heavy runs in the last 24 hours.")).toBeTruthy();

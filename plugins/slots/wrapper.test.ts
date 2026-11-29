@@ -13,6 +13,8 @@ vi.setConfig({ testTimeout: 30000 });
 
 const dirs: string[] = [];
 afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }); });
+/** A command that waits until the log holds `count` heartbeats (at most 10 s), then runs `then`: a heartbeat cycle is slower on some hosts. */
+const waitLog = (count: number, then = ":") => `i=0; until [ "$(grep -c "slots heartbeat" "$LOG")" -ge ${count} ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; ${then}`;
 async function run(body: string, command: string, input = "", args: string[] = []) {
   const dir = await mkdtemp(join(tmpdir(), "slots-wrapper-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log");
@@ -51,11 +53,11 @@ it("bounds a hung done and ignores its failure", async () => {
   expect(failed.result.status).toBe(4);
 });
 it("renews during a command and stops on a forbidden heartbeat", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 2 ;; esac', 'sleep 0.15');
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 2 ;; esac', waitLog(1, "sleep 0.1"));
   expect(r.result.status).toBe(0); expect(r.log.match(/slots heartbeat/g)).toHaveLength(1); expect(r.log.match(/slots done/g)).toHaveLength(1);
 });
 it("retries failed heartbeats and kills a hung heartbeat before done", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 1 ;; esac', 'sleep 0.15');
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 1 ;; esac', waitLog(2));
   expect((r.log.match(/slots heartbeat/g) ?? []).length).toBeGreaterThan(1);
   const hung = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exec sleep 20 ;; esac', 'sleep 0.06');
   expect(hung.result.status).toBe(0); expect(hung.log).toContain('slots done use-1');
@@ -63,16 +65,21 @@ it("retries failed heartbeats and kills a hung heartbeat before done", async () 
 
 it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGINT"]] as const)("keeps renewing until a signaled command exits (group=%s, signal=%s)", async (group, signal) => {
   const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
-  const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready");
+  const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready"), go = join(dir, "go");
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; esac\n`); await chmod(bb, 0o755);
-  const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "" TERM INT; : > "$READY"; sleep 0.4; exit 7'], {
-    cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, READY: ready, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore",
+  const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "" TERM INT; : > "$READY"; i=0; until [ -e "$GO" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; exit 7'], {
+    cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, READY: ready, GO: go, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore",
   });
+  const exited = new Promise<number | null>((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
   for (let i = 0; i < 1000; i++) { try { await readFile(ready); break; } catch { await sleep(10); } }
+  const beats = async () => ((await readFile(log, "utf8").catch(() => "")).match(/slots heartbeat/g) ?? []).length;
+  const before = await beats();
   process.kill(group ? -child.pid! : child.pid!, signal);
-  await sleep(100);
-  const during = await readFile(log, "utf8"); expect(during).toContain("slots heartbeat"); expect(during).not.toContain("slots done");
-  const code = await new Promise<number | null>((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
+  // A heartbeat after the signal proves renewing goes on; the command exits only when the test says so.
+  for (let i = 0; i < 500 && await beats() <= before; i++) await sleep(10);
+  const during = await readFile(log, "utf8"); expect(during.match(/slots heartbeat/g)?.length ?? 0).toBeGreaterThan(before); expect(during).not.toContain("slots done");
+  await writeFile(go, "");
+  const code = await exited;
   expect(code).toBe(7); expect((await readFile(log, "utf8")).match(/slots done/g)).toHaveLength(1);
 });
 it("preserves a signal exit status", async () => {

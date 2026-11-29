@@ -1,7 +1,7 @@
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText, voidedRuns,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
@@ -127,8 +127,7 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
     (filter.hostId === undefined || e.hostId === filter.hostId));
   return structuredClone(filter.limit === undefined ? events : filter.limit <= 0 ? [] : events.slice(-filter.limit));
 }
-/** Runs a later local retry replaced; they are left out of every count. */
-export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
+export { voidedRuns };
 export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
   const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, reasons: {}, byHost: {} };
   const prefers = new Set<string>();
@@ -176,7 +175,8 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
     })))),
     gates: Object.fromEntries(hosts.map(host => [host, Object.hasOwn(state.hosts, host) ? state.hosts[host].gate : emptyGate()])),
     ports: state.ports.filter(p => hosts.includes(p.hostId)),
-    audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, 15),
+    // Every retained event (at most 50): the page keeps its 15 lines after dropping bookkeeping.
+    audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").sort((a, b) => b.at - a.at || b.seq - a.seq),
   });
 }
 

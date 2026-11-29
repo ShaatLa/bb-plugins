@@ -453,7 +453,7 @@ describe("Slots deterministic engine", () => {
     for (let i = 0; i < 55; i++) h.send({ type: "prioritize", requestId: h.state.requests[0].id, priority: "normal" });
     expect(h.state.audit).toHaveLength(50);
     const audit = statusSnapshot(h.state, { now: h.now, settings: h.settings }).audit;
-    expect(audit).toHaveLength(15);
+    expect(audit).toHaveLength(50);
     expect(audit.every(e => e.type !== "gate")).toBe(true);
     expect(audit.map(e => e.seq)).toEqual([...audit.map(e => e.seq)].sort((a, b) => b - a));
     expect(logSince(h.state, { since: h.now, limit: 2 })).toHaveLength(2);

@@ -167,7 +167,9 @@ export interface PoolSnapshot {
 /** `extra` is the heavy capacity added while away (0 when present or under a local-model mode). */
 export interface PresenceView { away: boolean; idleMinutes: number | null; media?: string[]; extra: number; reason: string }
 /** Panel and CLI line, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`. */
-export const presenceText = (p: PresenceView) => p.away ? `Away ${p.idleMinutes ?? 0} min: +${p.extra} heavy${p.reason === "display asleep" ? " (display asleep)" : ""}` : `Present: ${p.reason}`;
+export const presenceText = (p: PresenceView) => p.away ? `Away ${p.idleMinutes ?? 0} min${p.reason === "display asleep" ? " (display asleep)" : ""}: ${p.extra} more heavy job${p.extra === 1 ? "" : "s"} allowed` : `Present: ${p.reason}`;
+/** Runs a later local retry replaced; they are left out of every count and of the page. */
+export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
 export interface StatusSnapshot {
   at: number; pools: PoolSnapshot[];
   gates: Record<string, GateState>; ports: PortLease[]; audit: AuditEvent[];
