@@ -700,7 +700,7 @@ function TasksSettingsContent() {
         {newProjectOpen ? <NewProjectDialog open onOpenChange={setNewProjectOpen}
           onCreated={(created) => { setProjectId(created.id); projects.refresh(); }} /> : null}
         {project ? (
-          <div data-testid="project-settings" className="space-y-4 rounded-xl border-l-2 border-primary/40 bg-muted/30 p-3">
+          <div data-testid="project-settings" className="space-y-4">
             {/* shortcut: a section remounts on a project switch, so a save that fails after the switch loses its draft and
                 Retry; local RPCs settle in milliseconds. Keep the section mounted if saves ever become slow. */}
             {PROJECT_SECTIONS.map(({ id, Section }) => (

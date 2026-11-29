@@ -666,6 +666,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     const sections = settings.queryByTestId("project-settings");
     expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 6 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    if (sections) expect(sections.className).not.toMatch(/\b(bg-|border|p-|px-|py-|rounded)/);
     fireEvent.click(manage);
     expect(settings.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } });
   } finally { cleanup(); await harness.dispose(); }
