@@ -438,6 +438,7 @@ function useProjectUpdate(project: Project, onSaved: () => void) {
 }
 type ProjectUpdate = ReturnType<typeof useProjectUpdate>;
 
+/** The Statuses card: the Edit button (Done while editing) sits in its header, beside the title. */
 function StatusesBlock({ project }: { project: Project }) {
   const store = statusStore(project.id);
   const { drafts } = useDraftStore(store);
@@ -454,13 +455,13 @@ function StatusesBlock({ project }: { project: Project }) {
   };
   const done = () => (unadded ? setAsking(true) : closeEditor());
   return (
-    <div className="space-y-3">
-      <div className="flex flex-wrap items-center justify-end gap-2">
+    <SettingsCard title="Statuses" description="Task statuses with their order, icons and colors."
+      actions={
         <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={editing}
           aria-label={editing ? "Done editing statuses" : "Edit statuses"} onClick={() => (editing ? done() : setEditing(true))}>
           {editing ? "Done" : "Edit"}
         </Button>
-      </div>
+      }>
       {editing ? <ProjectStatuses project={project} /> : (
         <ol aria-label="Status order" className="flex flex-wrap items-center gap-x-1 gap-y-1.5 text-xs">
           {statuses.map((status, index) => (
@@ -483,7 +484,7 @@ function StatusesBlock({ project }: { project: Project }) {
         </div>
       ) : null}
       <StatusFailures project={project} />
-    </div>
+    </SettingsCard>
   );
 }
 
@@ -740,14 +741,6 @@ function ActivitySection({ project, onSaved }: SectionProps) {
   );
 }
 
-function StatusesSection({ project }: SectionProps) {
-  return (
-    <SettingsCard title="Statuses" description="Task statuses with their order, icons and colors.">
-      <StatusesBlock project={project} />
-    </SettingsCard>
-  );
-}
-
 function PlanningSection({ project, onSaved }: SectionProps) {
   const updater = useProjectUpdate(project, onSaved);
   return (
@@ -768,7 +761,7 @@ function ReviewSection({ project, onSaved }: SectionProps) {
 
 /** The project sections in page order. Add a section by adding one entry; it receives the selected project. */
 const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] = [
-  { id: "statuses", Section: StatusesSection },
+  { id: "statuses", Section: ({ project }) => <StatusesBlock project={project} /> },
   { id: "planning", Section: PlanningSection },
   { id: "review", Section: ReviewSection },
   { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },

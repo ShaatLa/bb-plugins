@@ -644,8 +644,13 @@ it("shows a compact status order and opens the full editor only on Edit", async 
     expect(order.getAllByRole("listitem").map(item => item.textContent)).toEqual(["Backlog", "Todo", "In Progress", "In Review", "Done", "Canceled"]);
     expect(settings.container.querySelectorAll('[aria-label="Status order"] [data-status-icon]')).toHaveLength(6);
     expect(edit.getAttribute("aria-expanded")).toBe("false");
+    // The button sits in the Statuses card header beside the title, not on a row of its own above the chips.
+    const header = settings.getByRole("heading", { name: "Statuses" }).closest(".justify-between")!;
+    expect(header.contains(edit)).toBe(true);
+    expect(header.contains(settings.getByRole("list", { name: "Status order" }))).toBe(false);
     expect(settings.queryByRole("textbox", { name: "Status name backlog" })).toBeNull();
     fireEvent.click(edit);
+    expect(header.contains(settings.getByRole("button", { name: "Done editing statuses" }))).toBe(true);
     expect(settings.getByRole("button", { name: "Done editing statuses" }).getAttribute("aria-expanded")).toBe("true");
     expect(settings.getByRole("textbox", { name: "Status name backlog" })).toBeTruthy();
     expect(settings.queryByRole("list", { name: "Status order" })).toBeNull();
