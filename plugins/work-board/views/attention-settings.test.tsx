@@ -64,9 +64,12 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     const section = await settings.findByRole("region", { name: "Manager" });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
     // The write RPC cannot tell the owner from an agent, so the copy must not promise that agents are kept out.
-    expect(section.textContent).toMatch(/owner-only convention/);
-    expect(section.textContent).not.toMatch(/agents cannot/i);
-    expect(section.textContent).toContain("Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.");
+    expect(section.textContent).toContain("Receives stale-status notices and repository check reports.");
+    fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
+    expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
+    expect(document.body.textContent).not.toMatch(/agents cannot/i);
+    expect(within(document.body).getByText("Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.")).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(section.querySelector("details")!.open).toBe(false);
     // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.
     expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("false");
@@ -78,12 +81,12 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     expect(noticesSwitch(section).closest("summary")).toBeNull();
     openDelivery(section);
     expect(within(section).getByTestId("attention-mode").textContent).toBe(OFF_TEXT);
-    // The control and its state come first; the explanation is a short list below, with edge rules folded into Details.
-    const explanation = within(section).getByTestId("attention-explanation");
-    expect(within(section).getByTestId("attention-mode").compareDocumentPosition(explanation) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect([...explanation.querySelectorAll(":scope > ul > li")].map((item) => item.textContent)).toEqual(CONDITION_LINES);
-    expect(explanation.querySelector("details")!.open).toBe(false);
-    expect(explanation.querySelector("details")!.textContent).toContain("ongoing epics are skipped");
+    // The explanation sits behind the info button next to the switch: the conditions, then the edge rules.
+    fireEvent.click(within(section).getByRole("button", { name: "About stale-status notices" }));
+    const explanation = await within(document.body).findByTestId("attention-explanation");
+    expect([...explanation.querySelectorAll(":scope > ul:first-of-type > li")].map((item) => item.textContent)).toEqual(CONDITION_LINES);
+    expect(explanation.textContent).toContain("ongoing epics are skipped");
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     // The mode has no "Changed … from …" line, and a missing manager is a warning that names the cause.
     expect(section.textContent).not.toMatch(/Changed[^.]*from (off|live)/);
     const warning = await within(section).findByTestId("attention-manager-warning");

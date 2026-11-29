@@ -167,7 +167,8 @@ export function GeneralSettings() {
           onChange={(openThreadsIn) => void links.track(() => write({ openThreadsIn }), undefined, "openThreadsIn")} hint="Agent Hub falls back to bb chat when it is not installed." />
       </SettingsCard>
       <SettingsCard title="Navigation badges" save={badges.status}
-        description="Tasks matching a switch that is on are counted in the Work Board navigation badge; a task matching several counts once.">
+        description="Which tasks the navigation badge counts."
+        details="Tasks matching a switch that is on are counted in the Work Board navigation badge; a task matching several counts once.">
         {BADGE_CRITERIA.map((criterion) => (
           <SwitchRow key={criterion} label={BADGE_CRITERION_LABELS[criterion]} checked={value(BADGE_FIELDS[criterion])} disabled={badges.busy || !loaded}
             onChange={(on) => void badges.track(() => write({ [BADGE_FIELDS[criterion]]: on }), undefined, BADGE_FIELDS[criterion])} />

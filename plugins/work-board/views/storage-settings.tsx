@@ -4,7 +4,7 @@ import { useTasksQuery, useTasksRpc } from "../shell/data";
 import { errorMessage } from "../shared/errors";
 import { Button } from "@/components/ui/button";
 import type { StorageResult } from "../shared/storage";
-import { SettingsCard } from "./settings-card";
+import { InfoButton, SettingsCard } from "./settings-card";
 
 const size = (bytes: number) => `${(bytes / (1024 * 1024)).toFixed(2)} MiB`;
 export function StorageSettings() {
@@ -20,7 +20,8 @@ export function StorageSettings() {
     catch (error) { setError(errorMessage(error)); }
     finally { setBusy(false); }
   }
-  return <SettingsCard title="Storage" description="Shared by all projects. Daily cleanup removes unreachable cache rows and unreferenced blobs older than 24 hours. Active uploads, imports, archived tasks and accessible history are preserved.">
+  return <SettingsCard title="Storage" description="Shared by all projects; cleaned up daily."
+    details="Shared by all projects. Daily cleanup removes unreachable cache rows and unreferenced blobs older than 24 hours. Active uploads, imports, archived tasks and accessible history are preserved.">
     <div className="space-y-3 text-sm">
       {current ? <>
         <dl className="grid grid-cols-[1fr_auto] gap-x-3 gap-y-1 text-xs">
@@ -37,7 +38,8 @@ export function StorageSettings() {
           </dl>
         </details>
       </> : <p className="text-xs text-muted-foreground">{query.isFetching ? "Checking storage…" : "Storage usage unavailable."}</p>}
-      <p className="text-xs text-muted-foreground">Optimize storage shares identical immutable files without changing their contents or URLs and rebuilds SQLite. It may take time on large boards. Later daily cleanups reclaim free pages in small batches.</p>
+      <p className="flex items-center gap-1 text-xs text-muted-foreground">Optimize storage rebuilds SQLite and may take time on large boards.
+        <InfoButton label="Optimize storage">Optimize storage shares identical immutable files without changing their contents or URLs and rebuilds SQLite. It may take time on large boards. Later daily cleanups reclaim free pages in small batches.</InfoButton></p>
       <div className="flex flex-wrap gap-2">
         <Button size="sm" variant="outline" disabled={busy || !current} onClick={() => void maintain(false)}>Clean up</Button>
         <Button size="sm" variant="outline" disabled={busy || !current} onClick={() => void maintain(true)}>Optimize storage</Button>

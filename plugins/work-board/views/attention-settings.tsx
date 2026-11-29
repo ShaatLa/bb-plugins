@@ -10,7 +10,7 @@ import { DisclosureSummary } from "../components/disclosure.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useThreadNames } from "../components/thread-names.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
-import { SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
+import { InfoButton, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
 const SUMMARY = "Work Board messages the manager thread about tasks that look stuck:";
 const CONDITIONS = [
@@ -121,7 +121,8 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
 }
 
 const PR_SWITCHES = [
-  { key: "prEvents", label: "PR lifecycle messages", hint: "Message the task's working session about its pull request: CI results, merge-queue removal, the merge and the first successful post-merge run." },
+  { key: "prEvents", label: "PR lifecycle messages", hint: "Message the working session about its pull request.",
+    details: "Message the task's working session about its pull request: CI results, merge-queue removal, the merge and the first successful post-merge run." },
   { key: "prEventsManager", label: "Copy PR messages to the manager", hint: "Also send those messages to the manager thread." },
 ] as const;
 const PR_MANAGER_NEEDS_EVENTS = "Turn on PR lifecycle messages to copy them to the manager.";
@@ -163,9 +164,9 @@ function PrMessages({ projectId, save }: { projectId: string; save: ReturnType<t
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <h4 className="text-sm font-medium">Pull request messages</h4>
-      {PR_SWITCHES.map(({ key, label, hint }) => {
+      {PR_SWITCHES.map(({ key, label, hint, ...rest }) => {
         const needsEvents = key === "prEventsManager" && eventsOff;
-        return <SwitchRow key={key} label={label} hint={needsEvents ? PR_MANAGER_NEEDS_EVENTS : hint} disabled={busy || !query.data || needsEvents}
+        return <SwitchRow key={key} label={label} hint={needsEvents ? PR_MANAGER_NEEDS_EVENTS : hint} details={"details" in rest ? rest.details : undefined} disabled={busy || !query.data || needsEvents}
           checked={value(key) === "on"} onChange={(on) => void write(key, on)} />;
       })}
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
@@ -239,14 +240,18 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
     : !settings.linkedBbProjectId ? "Link this project to a BB project to turn notices on."
     : !current ? "Choose a manager thread to turn notices on." : null;
   return (
-    <SettingsCard title="Manager" description="The manager thread, stale-status delivery and pull request messages for this project." save={save}>
+    <SettingsCard title="Manager" description="Manager thread, stale-status notices and pull request messages." save={save}>
       {query.error && !settings ? <p className="text-xs text-destructive" data-testid="attention-load-error">{query.error}</p> : null}
       {settings ? (
         <>
           <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 space-y-1">
               <h4 className="text-sm font-medium">Manager thread</h4>
-              <p className="text-xs text-muted-foreground">Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.</p>
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives stale-status notices and repository check reports.
+                <InfoButton label="the manager thread">
+                  <p>Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.</p>
+                  <p>Changes follow an owner-only convention and are logged.</p>
+                </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">
                 Changed <time dateTime={settings.managerChangedAt}>{formatRelativeTime(settings.managerChangedAt, Date.now())}</time>
                 {previousManager ? <> from {previousNames.get(previousManager) ?? previousManager}</> : " from no manager"}.
@@ -256,7 +261,6 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               <ManagerPicker key={settings.linkedBbProjectId} projectId={settings.linkedBbProjectId} value={current} disabled={busy} onChange={pick} />
             </div>
           </div>
-          <p className="text-xs text-muted-foreground">Changes follow an owner-only convention and are logged.</p>
           <ManagerChangeDialog change={confirming} from={currentNames.get(current) ?? current} onCancel={() => setConfirming(null)}
             onConfirm={(next) => { setConfirming(null); void saveManager(next); }} />
           <PrMessages projectId={projectId} save={saving} />
@@ -264,7 +268,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               nested in the summary's button. */}
           <div className="relative">
           <details className="rounded-md border border-border text-sm">
-            <DisclosureSummary className="py-2.5 pl-3 pr-14">
+            <DisclosureSummary className="py-2.5 pl-3 pr-20">
               <span className="min-w-0 space-y-0.5">
                 <span className="block"><span className="font-medium">Stale-status notices</span> · <span data-testid="attention-sender">{switching ? "Switching off" : mode === "live" ? "On" : "Off"}</span></span>
                 {onHint ? <span id={switchHint} className="block text-xs text-muted-foreground" data-testid="attention-hint">{onHint}</span> : null}
@@ -274,20 +278,6 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
             </DisclosureSummary>
             <div className="space-y-3 border-t border-border p-3">
               <p className="text-sm font-medium" data-testid="attention-mode">{STATE_TEXT[shown]}</p>
-              <div className="space-y-1.5 text-xs text-muted-foreground" data-testid="attention-explanation">
-                <p>{SUMMARY}</p>
-                <ul className="space-y-0.5">
-                  {CONDITIONS.map(([status, condition]) => (
-                    <li key={status}><span className="font-medium text-foreground">{status}</span> · {condition}</li>
-                  ))}
-                </ul>
-                <details>
-                  <summary className="cursor-pointer select-none">Details</summary>
-                  <ul className="mt-1 list-disc space-y-0.5 pl-4">
-                    {DETAILS.map((line) => <li key={line}>{line}</li>)}
-                  </ul>
-                </details>
-              </div>
               {unresolved ? (
                 <div className="space-y-2" data-testid="attention-unknown">
                   <h5 className="text-sm font-medium">Notices with an unknown outcome</h5>
@@ -305,6 +295,21 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               ) : null}
             </div>
           </details>
+          <span className="absolute right-14 top-2.5">
+            <InfoButton label="stale-status notices">
+              <div className="space-y-1.5" data-testid="attention-explanation">
+                <p>{SUMMARY}</p>
+                <ul className="space-y-0.5">
+                  {CONDITIONS.map(([status, condition]) => (
+                    <li key={status}><span className="font-medium text-foreground">{status}</span> · {condition}</li>
+                  ))}
+                </ul>
+                <ul className="list-disc space-y-0.5 pl-4">
+                  {DETAILS.map((line) => <li key={line}>{line}</li>)}
+                </ul>
+              </div>
+            </InfoButton>
+          </span>
           <Switch className="absolute right-3 top-3" aria-label="Stale-status notices" aria-describedby={onHint ? switchHint : undefined}
             checked={mode === "live" && !switching} disabled={busy || switching || (mode === "off" && onHint !== null)}
             onCheckedChange={(on) => void setMode(on ? "live" : "off")} />

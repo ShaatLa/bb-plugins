@@ -1,7 +1,7 @@
 import { GitSyncSettings } from "./git-sync-settings";
 import { formatRelativeTime } from "./activity/time.js";
 import { GeneralSettings } from "./general-settings";
-import { SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
+import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
 import { SETTINGS_MARKER, useHideNativeSettings } from "./native-settings";
 import { AttentionSettings } from "./attention-settings";
 import { ChecksSettings } from "./checks-settings";
@@ -38,73 +38,43 @@ import type { archiveSettingSchema, autoArchiveAfterDaysSchema, planningSchema, 
 import type { z } from "zod";
 import { NewProjectDialog } from "./manage/new-project-dialog.js";
 import { DeleteStatusDialog, type StatusDeletion } from "./status-delete-dialog.js";
+import { addRows, newAddition, statusStore, withDrafts, writeThrough, writeStatuses } from "./status-drafts.js";
+import { useDraftStore } from "./settings-drafts.js";
 import { deletionPlan } from "../shared/status-delete.js";
 import { resolveRoles } from "../shared/status-roles.js";
 import { effectiveInProgressStatus, getWorkflowPolicy, isClosedStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
 
-type Addition = { key: number; name: string };
-/** A status id from its name, unique among `taken`; ids are never derived any other way. */
-function statusId(name: string, taken: readonly string[]) {
-  let base = name.trim().toLowerCase().replace(/[^a-z0-9]+/g, "_").replace(/^_|_$/g, "");
-  if (!/^[a-z]/.test(base)) base = `status_${base}`;
-  base = base.slice(0, 58).replace(/_$/g, "");
-  let id = base;
-  for (let suffix = 2; taken.includes(id); suffix++) id = `${base}_${suffix}`;
-  return id;
-}
-/** Renames and additions replayed by status id onto the latest stored statuses, so a flag changed meanwhile is kept. */
-function withDrafts(latest: TaskStatusDefinition[], renames: Record<string, string>, additions: Addition[], policy?: Project["workflowPolicy"]) {
-  const next = latest.map((status) => (renames[status.id] === undefined ? status : { ...status, name: renames[status.id]! }));
-  const added: TaskStatusDefinition[] = [];
-  for (const { name } of additions) {
-    if (!name.trim()) continue;
-    added.push({ id: statusId(name, [...next, ...added].map((status) => status.id)), name: name.trim() });
-  }
-  // New statuses go before the first closed one (the project's own closed statuses), else at the end.
-  const closed = resolveRoles({ workflowPolicy: policy, statuses: next }).closed;
-  const done = next.findIndex((status) => closed.includes(status.id));
-  next.splice(done < 0 ? next.length : done, 0, ...added);
-  return next;
-}
-
-type TasksRpc = ReturnType<typeof useTasksRpc>;
 /**
- * Writes `change` applied to the stored statuses it was built on. The server refuses it when they changed meanwhile
- * (a planning flag, another editor), so the change is applied once more to the reread list and nothing is undone.
+ * A name saves when its field is left or on Enter; a new status waits for an explicit add; icon, color, order and
+ * removal are written at once. Every write goes through the project's status store, one at a time, each on the latest
+ * stored statuses, so the drafts survive them and the store keeps writing after this editor is closed.
  */
-async function writeStatuses(rpc: TasksRpc, projectId: string, base: TaskStatusDefinition[], change: (latest: TaskStatusDefinition[]) => TaskStatusDefinition[]) {
-  const send = (from: TaskStatusDefinition[]) => rpc.call("updateProject", { projectId, baseStatuses: from, statuses: taskStatusesSchema.parse(change(from)) });
-  try {
-    return await send(base);
-  } catch (error) {
-    if (!errorMessage(error).includes(STALE_STATUSES)) throw error;
-    const { projects } = await rpc.call("listProjects", {});
-    return send(projects.find((entry) => entry.id === projectId)?.statuses ?? DEFAULT_TASK_STATUSES);
-  }
-}
-
-/**
- * Names and new statuses are drafts until Save; icon, color, order and removal are written at once, each on the latest
- * stored statuses, so the drafts survive them. `onBusy` reports a save in flight or unsaved drafts, so the editor is not
- * closed over them.
- */
-function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy: boolean) => void }) {
+function ProjectStatuses({ project }: { project: Project }) {
   const rpc = useTasksRpc();
+  const store = statusStore(project.id);
+  const { drafts, saving, saved: didSave } = useDraftStore(store);
+  const { renames, additions } = drafts;
   const stored = project.statuses ?? DEFAULT_TASK_STATUSES;
-  const [persisted, setPersisted] = useState<TaskStatusDefinition[]>(stored);
-  useEffect(() => setPersisted(stored), [JSON.stringify(stored)]);
-  const [renames, setRenames] = useState<Record<string, string>>({});
-  const [additions, setAdditions] = useState<Addition[]>([]);
-  const nextKey = useRef(0);
+  // The store owns the baseline (the last write's result); the project's statuses replace it only when they change.
+  const [persisted, setPersisted] = useState<TaskStatusDefinition[]>(store.deps.base ?? stored);
+  Object.assign(store.deps, { projectId: project.id, rpc, policy: project.workflowPolicy, onSaved: setPersisted });
+  store.deps.base ??= persisted;
+  useEffect(() => {
+    const seen = JSON.stringify(stored);
+    if (store.deps.seen === seen) return;
+    store.deps.seen = seen;
+    store.deps.base = stored;
+    setPersisted(stored);
+  }, [JSON.stringify(stored)]);
+  // Leaving with a name field focused unmounts it without a blur: send what is pending, as the checks editor does.
+  useEffect(() => () => store.leave(), [store]);
+  const focusRow = useRef<number | null>(null);
   const [dragOrder, setDragOrder] = useState<TaskStatusDefinition[] | null>(null);
   const [colorPicker, setColorPicker] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
-  const [saving, setSaving] = useState(false);
-  const [didSave, setDidSave] = useState(false);
-  const [deleting, setDeleting] = useState<{ status: TaskStatusDefinition; plan: ReturnType<typeof deletionPlan>; error: string | null } | null>(null);
+  const [deleting, setDeleting] = useState<{ status: TaskStatusDefinition; plan: ReturnType<typeof deletionPlan>; error: string | null; pending: boolean } | null>(null);
   const named = withDrafts(persisted, renames, [], project.workflowPolicy);
   const statuses = dragOrder ?? named;
-  const dirty = persisted.some((status) => renames[status.id] !== undefined && renames[status.id] !== status.name) || additions.length > 0;
   const drag = useRef<{
     id: string;
     initial: TaskStatusDefinition[];
@@ -122,28 +92,7 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
         )
         ?.focus({ preventScroll: true });
   }, [draggedId, statuses]);
-  useEffect(() => {
-    onBusy(saving || dirty);
-    return () => onBusy(false);
-  }, [saving, dirty]);
-  /** Writes `change(latest stored statuses)`; resolves whether it was stored. */
-  const write = async (change: (latest: TaskStatusDefinition[]) => TaskStatusDefinition[]) => {
-    const next = change(persisted);
-    if (JSON.stringify(next) === JSON.stringify(persisted)) return true;
-    setSaving(true);
-    setError(null);
-    try {
-      const result = await writeStatuses(rpc, project.id, persisted, change);
-      setPersisted(result.project.statuses ?? DEFAULT_TASK_STATUSES);
-      setDidSave(true);
-      return true;
-    } catch (error) {
-      setError(errorMessage(error));
-      return false;
-    } finally {
-      setSaving(false);
-    }
-  };
+  const write = (change: (latest: TaskStatusDefinition[]) => TaskStatusDefinition[]) => writeThrough(store, change);
   /**
    * Deleting a status: with no cards in it and no workflow role pointing at it, it goes at once; otherwise the dialog asks
    * where the cards and the roles go, and one request carries the new list, the roles and the moves.
@@ -154,45 +103,38 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
       const { counts } = await rpc.call("statusCardCounts", { projectId: project.id });
       const plan = deletionPlan(project, status.id, counts[status.id]);
       if (plan.cards === 0 && plan.roles.length === 0) void write((latest) => latest.filter((entry) => entry.id !== status.id));
-      else setDeleting({ status, plan, error: null });
+      else setDeleting({ status, plan, error: null, pending: false });
     } catch (error) {
       setError(errorMessage(error));
     }
   };
-  const confirmDelete = async ({ statusMoves, roles }: StatusDeletion) => {
+  const confirmDelete = ({ statusMoves, roles }: StatusDeletion) => {
     if (!deleting) return;
-    setSaving(true);
-    try {
-      const result = await rpc.call("updateProject", {
-        projectId: project.id,
-        baseStatuses: persisted,
-        statuses: taskStatusesSchema.parse(persisted.filter((entry) => entry.id !== deleting.status.id)),
-        ...(Object.keys(roles).length ? { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(project), ...roles }) } : {}),
-        ...(statusMoves ? { statusMoves, authorName: "You" } : {}),
-      });
-      setPersisted(result.project.statuses ?? DEFAULT_TASK_STATUSES);
-      setDidSave(true);
-      setDeleting(null);
-    } catch (error) {
-      setDeleting((current) => current && { ...current, error: errorMessage(error) });
-    } finally {
-      setSaving(false);
-    }
+    setDeleting({ ...deleting, pending: true });
+    void store.exclusive("write", async () => {
+      try {
+        const base = store.deps.base;
+        const result = await rpc.call("updateProject", {
+          projectId: project.id,
+          baseStatuses: base,
+          statuses: taskStatusesSchema.parse(base.filter((entry) => entry.id !== deleting.status.id)),
+          ...(Object.keys(roles).length ? { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(project), ...roles }) } : {}),
+          ...(statusMoves ? { statusMoves, authorName: "You" } : {}),
+        });
+        store.deps.base = result.project.statuses ?? DEFAULT_TASK_STATUSES;
+        setPersisted(store.deps.base);
+        setDeleting(null);
+      } catch (error) {
+        setDeleting((current) => current && { ...current, pending: false, error: errorMessage(error) });
+        return false;
+      }
+    }, () => {});
   };
   const replace = (id: string, change: (status: TaskStatusDefinition) => TaskStatusDefinition) =>
     void write((latest) => latest.map((entry) => (entry.id === id ? change(entry) : entry)));
-  const save = async () => {
-    const drafts = { renames, additions };
-    if (await write((latest) => withDrafts(latest, drafts.renames, drafts.additions, project.workflowPolicy))) {
-      setRenames({});
-      setAdditions([]);
-    }
-  };
-  const discard = () => {
-    setRenames({});
-    setAdditions([]);
-    setError(null);
-  };
+  const dropRename = (id: string) => store.edit(({ renames: { [id]: _dropped, ...rest }, additions }) => ({ renames: rest, additions }));
+  const editAddition = (key: number, change: (row: { key: number; name: string }) => { key: number; name: string } | null) =>
+    store.edit((current) => ({ ...current, additions: current.additions.flatMap((row) => (row.key === key ? change(row) ?? [] : [row])) }));
   const startDrag = (id: string, pointerId: number | null) => {
     drag.current = { id, initial: statuses, current: statuses, pointerId };
     setDraggedId(id);
@@ -219,8 +161,9 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
   };
   return (
     <div className="max-w-2xl space-y-2">
-      <p className="text-xs text-muted-foreground">
-        Any status can be deleted; its cards move to a status you choose.
+      <p className="flex items-center gap-1 text-xs text-muted-foreground">
+        Names save when you leave the field.
+        <InfoButton label="statuses">Any status can be deleted; its cards move to a status you choose. A new status is added with Enter or ✓, not when the field is left.</InfoButton>
       </p>
       <p id={dragInstructions} className="sr-only">
         Drag to reorder. With the keyboard, press Space to pick up, use arrow
@@ -259,12 +202,11 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
         }}
         onPointerCancel={() => finishDrag(false)}
         onLostPointerCapture={() => finishDrag(false)}
-        disabled={saving}
-        className="w-80 min-w-0 max-w-full space-y-1.5"
+        className="w-96 min-w-0 max-w-full space-y-1.5"
       >
         {statuses.map((status, index) => (
+          <div key={status.id} className="space-y-0.5">
           <div
-            key={status.id}
             data-status-id={status.id}
             className={`flex items-center gap-1.5 rounded ${draggedId === status.id ? "bg-state-hover ring-1 ring-border" : ""}`}
           >
@@ -313,7 +255,7 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
             </Button>
             <Select
               value={status.icon ?? "default"}
-              disabled={saving || draggedId !== null}
+              disabled={draggedId !== null}
               onValueChange={(value) => replace(status.id, ({ icon: _icon, ...definition }) =>
                 value === "default" ? definition : { ...definition, icon: statusIconSchema.parse(value) })}
             >
@@ -335,7 +277,7 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
             </Select>
             <Popover open={colorPicker === status.id} onOpenChange={(open) => setColorPicker(open ? status.id : null)}>
               <PopoverTrigger asChild>
-                <Button type="button" variant="outline" aria-label={`Color for ${status.name}`} className="h-7 w-12 shrink-0 gap-1 px-1.5" disabled={saving || draggedId !== null}>
+                <Button type="button" variant="outline" aria-label={`Color for ${status.name}`} className="h-7 w-12 shrink-0 gap-1 px-1.5" disabled={draggedId !== null}>
                   <StatusColorDot status={status.id} color={status.color} />
                   <Icon name="ChevronDown" className="size-3 opacity-50" />
                 </Button>
@@ -363,14 +305,16 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
             </Popover>
             <Input
               aria-label={`Status name ${status.id}`}
+              aria-invalid={renames[status.id] !== undefined && !renames[status.id]!.trim() ? true : undefined}
               className="h-7 min-w-0 flex-1 text-xs"
               value={status.name}
-              onChange={(event) => setRenames((current) => ({ ...current, [status.id]: event.target.value }))}
+              onChange={(event) => { const name = event.target.value; store.edit((current) => ({ ...current, renames: { ...current.renames, [status.id]: name } })); }}
+              onBlur={store.flush}
               onKeyDown={(event) => {
                 if (event.nativeEvent.isComposing) return;
-                if (event.key === "Enter") void save();
+                if (event.key === "Enter") store.flush();
                 if (event.key === "Escape") {
-                  setRenames(({ [status.id]: _dropped, ...rest }) => rest);
+                  dropRename(status.id);
                   setError(null);
                 }
               }}
@@ -388,32 +332,35 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
               <Icon name="Trash2" className="size-3.5" />
             </Button>
           </div>
+            {renames[status.id] !== undefined && !renames[status.id]!.trim() ? <p role="alert" className="ml-[142px] text-xs text-destructive">Enter a name; an empty name is not saved.</p> : null}
+          </div>
         ))}
         {additions.map((addition) => (
-          <div key={addition.key} className="flex items-center gap-1.5">
-            <Input
-              autoFocus
-              aria-label="New status name"
-              placeholder="Status name"
-              className="ml-[142px] h-7 min-w-0 flex-1 text-xs"
-              value={addition.name}
-              onChange={(event) => setAdditions((current) => current.map((entry) => (entry.key === addition.key ? { ...entry, name: event.target.value } : entry)))}
-              onKeyDown={(event) => {
-                if (event.nativeEvent.isComposing) return;
-                if (event.key === "Enter") void save();
-                if (event.key === "Escape") setAdditions((current) => current.filter((entry) => entry.key !== addition.key));
-              }}
-            />
-            <Button
-              type="button"
-              variant="ghost"
-              size="icon"
-              className="size-7"
-              aria-label="Cancel new status"
-              onClick={() => setAdditions((current) => current.filter((entry) => entry.key !== addition.key))}
-            >
-              <Icon name="Trash2" className="size-3.5" />
-            </Button>
+          <div key={addition.key} className="space-y-0.5">
+            <div className="flex items-center gap-1.5">
+              <Input
+                autoFocus={focusRow.current === addition.key}
+                aria-label="New status name"
+                placeholder="Status name"
+                className="ml-[142px] h-7 min-w-0 flex-1 text-xs"
+                value={addition.name}
+                onChange={(event) => { const name = event.target.value; editAddition(addition.key, (row) => ({ ...row, name })); }}
+                onKeyDown={(event) => {
+                  if (event.nativeEvent.isComposing) return;
+                  if (event.key === "Enter") void addRows(store, [addition.key]);
+                  if (event.key === "Escape") editAddition(addition.key, () => null);
+                }}
+              />
+              <Button type="button" variant="ghost" size="icon" className="size-7" aria-label="Add new status"
+                disabled={!addition.name.trim()} onClick={() => void addRows(store, [addition.key])}>
+                <Icon name="Check" className="size-3.5" />
+              </Button>
+              <Button type="button" variant="ghost" size="icon" className="size-7" aria-label="Cancel new status"
+                onClick={() => editAddition(addition.key, () => null)}>
+                <Icon name="Trash2" className="size-3.5" />
+              </Button>
+            </div>
+            <p className="ml-[142px] text-xs text-muted-foreground">Not added</p>
           </div>
         ))}
         <Button
@@ -422,23 +369,22 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
           size="sm"
           className="h-7 gap-1.5 px-2.5"
           disabled={statuses.length + additions.length >= 32}
-          onClick={() => setAdditions((current) => [...current, { key: nextKey.current++, name: "" }])}
+          onClick={() => {
+            const row = newAddition();
+            focusRow.current = row.key;
+            store.edit((current) => ({ ...current, additions: [...current.additions, row] }));
+          }}
         >
           <Icon name="Plus" className="size-3.5" />
           Add status
         </Button>
       </fieldset>
-      <div className="flex flex-wrap items-center gap-2">
-        <Button size="sm" className="h-7 px-2.5" disabled={saving || !dirty} onClick={() => void save()}>Save</Button>
-        {dirty ? <Button size="sm" variant="ghost" className="h-7 px-2.5" disabled={saving} onClick={discard}>Discard</Button> : null}
-        {dirty ? <span className="text-xs text-muted-foreground">Unsaved names</span> : null}
-      </div>
       {deleting ? (
         <DeleteStatusDialog
           status={deleting.status}
           plan={deleting.plan}
-          remaining={persisted.filter((entry) => entry.id !== deleting.status.id)}
-          pending={saving}
+          remaining={store.deps.base.filter((entry) => entry.id !== deleting.status.id)}
+          pending={deleting.pending}
           error={deleting.error}
           onCancel={() => setDeleting(null)}
           onDelete={(deletion) => void confirmDelete(deletion)}
@@ -455,6 +401,17 @@ function ProjectStatuses({ project, onBusy }: { project: Project; onBusy: (busy:
       ) : null}
     </div>
   );
+}
+
+/** What a write that did not save left behind: the error and Retry, shown whether or not the editor is open. */
+function StatusFailures({ project }: { project: Project }) {
+  const { failures } = useDraftStore(statusStore(project.id));
+  return <>{Object.entries(failures).map(([key, failure]) => failure ? (
+    <p key={key} role="alert" className="flex flex-wrap items-center gap-1 text-xs text-destructive">
+      <span>{failure.error}</span>
+      <Button size="sm" variant="ghost" className="h-7 px-2" onClick={failure.retry}>Retry</Button>
+    </p>
+  ) : null)}</>;
 }
 
 type SectionProps = { project: Project; onSaved: () => void };
@@ -483,20 +440,31 @@ function useProjectUpdate(project: Project, onSaved: () => void) {
 type ProjectUpdate = ReturnType<typeof useProjectUpdate>;
 
 function StatusesBlock({ project }: { project: Project }) {
-  const [editing, setEditing] = useState(false);
-  const [busy, setBusy] = useState(false);
+  const store = statusStore(project.id);
+  const { drafts } = useDraftStore(store);
+  // Drafts the owner left behind (a name not saved, a status not added) reopen the editor.
+  const [editing, setEditing] = useState(store.pending);
+  const [asking, setAsking] = useState(false);
   const heading = useId();
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
+  const unadded = drafts.additions.filter((row) => row.name.trim()).length;
+  const closeEditor = () => {
+    // A blank row or name holds nothing; whatever else is unsaved stays in the store.
+    store.edit(({ renames, additions }) => ({ renames: Object.fromEntries(Object.entries(renames).filter(([, name]) => name.trim())), additions: additions.filter((row) => row.name.trim()) }));
+    setAsking(false);
+    setEditing(false);
+  };
+  const done = () => (unadded ? setAsking(true) : closeEditor());
   return (
     <section aria-labelledby={heading} className="space-y-3">
       <div className="flex flex-wrap items-center justify-between gap-2">
         <h4 id={heading} className="text-sm font-medium">Statuses</h4>
-        <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={editing} disabled={editing && busy}
-          aria-label={editing ? "Done editing statuses" : "Edit statuses"} onClick={() => setEditing(!editing)}>
+        <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={editing}
+          aria-label={editing ? "Done editing statuses" : "Edit statuses"} onClick={() => (editing ? done() : setEditing(true))}>
           {editing ? "Done" : "Edit"}
         </Button>
       </div>
-      {editing ? <ProjectStatuses project={project} onBusy={setBusy} /> : (
+      {editing ? <ProjectStatuses project={project} /> : (
         <ol aria-label="Status order" className="flex flex-wrap items-center gap-x-1 gap-y-1.5 text-xs">
           {statuses.map((status, index) => (
             <li key={status.id} className="inline-flex items-center gap-1">
@@ -509,6 +477,15 @@ function StatusesBlock({ project }: { project: Project }) {
           ))}
         </ol>
       )}
+      {editing && asking && unadded ? (
+        <div role="group" aria-label="Statuses not added" className="flex flex-wrap items-center gap-2 text-xs">
+          <span>{unadded === 1 ? "1 status not added" : `${unadded} statuses not added`}</span>
+          <Button size="sm" className="h-7 px-2.5" onClick={() => void addRows(store).then((added) => { if (added) closeEditor(); })}>Add</Button>
+          <Button size="sm" variant="ghost" className="h-7 px-2.5"
+            onClick={() => { store.edit((current) => ({ ...current, additions: [] })); closeEditor(); }}>Discard</Button>
+        </div>
+      ) : null}
+      <StatusFailures project={project} />
     </section>
   );
 }
@@ -528,9 +505,11 @@ function ReceiptBlock({ project, updater }: { project: Project; updater: Project
         if (!on && saved && !(await updater.update({ checkReceipt: null }))) return;
         setEnabled(on);
       }}
-      hint="When on, an agent's check or reopen needs a receipt that this command accepts. Work Board runs the command on this machine without a shell. Your own actions are never blocked." />
+      hint="Agent checks and reopens need a receipt this command accepts."
+      details="When on, an agent's check or reopen needs a receipt that this command accepts. Work Board runs the command on this machine without a shell. Your own actions are never blocked." />
     {enabled && <fieldset disabled={updater.busy} className="grid gap-2 text-sm">
-      <p className="text-xs text-muted-foreground">Register the program and its working directory in <code>~/.bb/work-board-receipt-validators.json</code> on the primary host. Work Board reads this file on each validation. Keep it and its dependencies outside agent-edited files. The validator may inspect the caller worktree as data only.</p>
+      <p className="flex items-center gap-1 text-xs text-muted-foreground">Register the validator on the primary host.
+        <InfoButton label="registering a validator">Register the program and its working directory in <code>~/.bb/work-board-receipt-validators.json</code> on the primary host. Work Board reads this file on each validation. Keep it and its dependencies outside agent-edited files. The validator may inspect the caller worktree as data only.</InfoButton></p>
       <label>Registered validator ID<Input value={validatorId} onChange={e => setValidator(e.target.value)} /></label>
       <label>Receipt timeout (seconds)<Input type="number" min={5} max={300} value={timeout} onChange={e => setTimeoutSeconds(e.target.value)} /></label>
       <label>Receipt production hint<Input value={hint} onChange={e => setHint(e.target.value)} /></label>
@@ -607,8 +586,11 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
       <h4 id={heading} className="text-sm font-medium">Planning</h4>
       <SelectRow label="Mode" value={planning} disabled={busy} onChange={(value) => void update({ planning: value })}
         options={[["off", "Off"], ["optional", "Optional"], ["required", "Required"]]}
-        hint="Off hides plans for this project (existing plans are kept). Optional turns on plans and their review. Required keeps a task out of the statuses below until its plan is approved; epics are exempt." />
-      <p className="text-xs text-muted-foreground">Only you change the planning mode and the statuses that need an approved plan; agents cannot.</p>
+        hint="Whether tasks use plans and their review."
+        details={<>
+          <p>Off hides plans for this project (existing plans are kept). Optional turns on plans and their review. Required keeps a task out of the statuses below until its plan is approved; epics are exempt.</p>
+          <p>Only you change the planning mode and the statuses that need an approved plan; agents cannot.</p>
+        </>} />
       {project.planningChangedAt ? (
         <p className="text-xs text-muted-foreground" data-testid="planning-changed">
           Changed <time dateTime={project.planningChangedAt} title={project.planningChangedAt}>{formatRelativeTime(project.planningChangedAt, Date.now())}</time>, was {project.planningPrevious ?? "off"}
@@ -645,17 +627,20 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
       ) : null}
       <SwitchRow label="Check readiness" checked={project.checkReadiness === "on"} disabled={busy}
         onChange={(on) => void update({ checkReadiness: on ? "on" : "off" })}
-        hint="Before an agent asks you to check something, it records a quick smoke test of what it sends and lists anything built beyond the approved plan and design." />
+        hint="Agents record a smoke test before asking you to check."
+        details="Before an agent asks you to check something, it records a quick smoke test of what it sends and lists anything built beyond the approved plan and design." />
       <ReceiptBlock key={project.id + JSON.stringify(project.checkReceipt)} project={project} updater={updater} />
       <SwitchRow label="Done after review" checked={project.doneRequiresReview === "on"} disabled={busy}
         onChange={(on) => void update({ doneRequiresReview: on ? "on" : "off" })}
-        hint={doneAfterReviewHint(project)}>
+        hint="Agents move a card to Done only after review."
+        details={doneAfterReviewHint(project)}>
         {project.doneRequiresReview === "on" ? <DoneFromPicker project={project} updater={updater} /> : null}
       </SwitchRow>
       {planning !== "off" ? (
         <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
           onChange={(on) => void update({ archiveReviewerOnApproval: on ? "on" : "off" })}
-          hint="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
+          hint="Archive a dedicated plan reviewer thread after approval."
+          details="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
       ) : null}
     </section>
   );
@@ -668,10 +653,12 @@ function ArchivingSection({ project, onSaved }: SectionProps) {
       <SelectRow label="Archive completed tasks after" value={project.autoArchiveAfterDays ?? "off"} disabled={busy}
         onChange={(value) => void update({ autoArchiveAfterDays: value })}
         options={[["off", "Off"], ["3", "3 days"], ["7", "7 days"], ["14", "14 days"], ["30", "30 days"]]}
-        hint="Checks hourly for this project. Task, comment, attachment or question activity restarts the interval. Unfinished children, unanswered questions and working agents prevent archival." />
+        hint="Checked hourly; any task activity restarts the interval."
+        details="Checks hourly for this project. Task, comment, attachment or question activity restarts the interval. Unfinished children, unanswered questions and working agents prevent archival." />
       <SwitchRow label="Archive threads of closed tasks" checked={(project.archiveThreadsOnClose ?? "on") === "on"} disabled={busy}
         onChange={(on) => void update({ archiveThreadsOnClose: on ? "on" : "off" })}
-        hint="When a task goes to Done or Canceled, the sessions Work Board created for it are archived once they are idle. Sessions made outside Work Board, or linked to another open task, are kept." />
+        hint="Archives the sessions Work Board created for closed tasks."
+        details="When a task goes to Done or Canceled, the sessions Work Board created for it are archived once they are idle. Sessions made outside Work Board, or linked to another open task, are kept." />
     </SettingsCard>
   );
 }
@@ -683,11 +670,13 @@ function ActivitySection({ project, onSaved }: SectionProps) {
       <SelectRow label="Flag idle threads after" value={project.staleIdleMinutes ?? "45"} disabled={busy}
         onChange={(value) => void update({ staleIdleMinutes: value })}
         options={[["off", "Off"], ["30", "30 minutes"], ["45", "45 minutes"], ["60", "60 minutes"], ["120", "2 hours"]]}
-        hint="Display an amber marker for idle attached threads in this project. No messages are sent to the thread." />
+        hint="Amber marker on idle attached threads; nothing is sent."
+        details="Display an amber marker for idle attached threads in this project. No messages are sent to the thread." />
       <SelectRow label="Notify me of status changes" value={project.statusNotifications ?? "off"} disabled={busy}
         onChange={(value) => void update({ statusNotifications: value })}
         options={[["off", "Off"], ["all", "All status changes"], ["done", "Done only"]]}
-        hint="Applies only to this project and uses the enabled channels in BB Push notifications. Status changes you make yourself in the board are not notified." />
+        hint="Uses the channels enabled in BB Push notifications."
+        details="Applies only to this project and uses the enabled channels in BB Push notifications. Status changes you make yourself in the board are not notified." />
     </SettingsCard>
   );
 }
@@ -695,7 +684,7 @@ function ActivitySection({ project, onSaved }: SectionProps) {
 function WorkflowSection({ project, onSaved }: SectionProps) {
   const updater = useProjectUpdate(project, onSaved);
   return (
-    <SettingsCard title="Workflow" description="The statuses of this project's tasks and whether they need an approved plan." save={updater.status}>
+    <SettingsCard title="Workflow" description="Task statuses and which ones need an approved plan." save={updater.status}>
       <StatusesBlock project={project} />
       <PlanningBlock project={project} updater={updater} />
     </SettingsCard>

@@ -53,7 +53,9 @@ it("shows the three General cards with no project, and saves selects and switche
     ]);
     expect(badges.map((node) => node.getAttribute("aria-checked"))).toEqual(["true", "true", "false", "false", "false", "false"]);
     for (const node of badges) expect(node.hasAttribute("aria-describedby")).toBe(false);
-    expect(badgeCard.textContent!.match(/counted in the Work Board navigation badge/g)).toHaveLength(1);
+    fireEvent.click(within(badgeCard).getByRole("button", { name: "About Navigation badges" }));
+    expect(within(document.body).getAllByText(/counted in the Work Board navigation badge/)).toHaveLength(1);
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     // The focused switch toggles from the keyboard: Space, then Enter, one write each.
     const review = settings.getByRole("switch", { name: "Tasks in review" });
     const writes = () => settings.rpcCalls.filter((call) => call.method === "globalSettings.set").map((call) => call.input);

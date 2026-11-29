@@ -1,11 +1,12 @@
-import { useId, useRef, useState } from "react";
+import { useEffect, useId } from "react";
 import { Button } from "@/components/ui/button";
 import { DisclosureSummary } from "../components/disclosure.js";
 import { useThreadNames } from "../components/thread-names.js";
 import { formatRelativeTime } from "./activity/time.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { RunnerPaths } from "./general-settings.js";
-import { SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
+import { InfoButton, SettingsCard, SwitchRow, useSaveStatus, type SaveStatus } from "./settings-card.js";
+import { DraftStore, draftStore, useDraftStore } from "./settings-drafts.js";
 
 type Key = "remote" | "branch" | "script" | "args" | "intervalMinutes" | "timeoutSeconds";
 const FIELDS: { key: Key; label: string; hint: string }[] = [
@@ -16,38 +17,99 @@ const FIELDS: { key: Key; label: string; hint: string }[] = [
   { key: "intervalMinutes", label: "Interval (minutes)", hint: "1–1440" },
   { key: "timeoutSeconds", label: "Timeout (seconds)", hint: "1–300" },
 ];
+const KEYS = FIELDS.map(({ key }) => key);
+const RANGES = { intervalMinutes: [1, 1440], timeoutSeconds: [1, 300] } as const;
 const when = (ms: number | null) => (ms === null ? "–" : formatRelativeTime(new Date(ms).toISOString(), Date.now()));
+
+/** One field's text as the patch value, or why it cannot be sent. The server still validates the fields together. */
+export function parseField(key: Key, text: string): { value: unknown } | { error: string } {
+  const raw = text.trim();
+  if (key === "remote") return { value: text || null };
+  if (key === "args") {
+    try {
+      const value: unknown = JSON.parse(raw);
+      if (Array.isArray(value)) return { value };
+    } catch { /* reported below */ }
+    return { error: 'Enter a JSON array, for example ["--root","{manager}"].' };
+  }
+  if (key === "intervalMinutes" || key === "timeoutSeconds") {
+    const [min, max] = RANGES[key];
+    const number = Number(raw);
+    return raw && Number.isInteger(number) && number >= min && number <= max ? { value: number } : { error: `Enter a whole number from ${min} to ${max}.` };
+  }
+  return { value: raw };
+}
+
+type Drafts = Partial<Record<Key, string>>;
+type Deps = {
+  projectId: string; rpc: ReturnType<typeof useTasksRpc>; refresh: () => Promise<unknown>;
+  stored: Record<Key, string> | null;
+  /** The stored values the last render showed; a stored value that differs from it is news from the server. */
+  seen: Partial<Record<Key, string>>;
+};
+// A field is changed against what the server holds or will hold: the value the last write sent, else the stored one.
+const changed = (drafts: Drafts, deps: Deps, known: Drafts) =>
+  KEYS.filter((key) => drafts[key] !== undefined && deps.stored && drafts[key] !== (known[key] ?? deps.stored[key]));
+
+// The script fields depend on each other and change a running check, so a save sends every changed field that parses,
+// not only the one just edited; the server validates that patch together and writes all or nothing. A field that does not
+// parse stays a draft with its error.
+const create = () => new DraftStore<Drafts, Deps>({
+  empty: {},
+  unsaved: (drafts, deps, known) => changed(drafts, deps, known).length > 0,
+  merge: (known, written) => ({ ...known, ...written }),
+  // A stored value that moved since it was last seen is the server's word; so is one that has caught up with the write.
+  reconcile: (known, deps) => {
+    const next = { ...known };
+    for (const key of KEYS) {
+      const stored = deps.stored?.[key];
+      if (stored === undefined) continue;
+      if (deps.seen[key] !== undefined && deps.seen[key] !== stored) delete next[key];
+      if (next[key] === stored) delete next[key];
+      deps.seen[key] = stored;
+    }
+    return next;
+  },
+  plan: (drafts, deps, known) => {
+    const keys = changed(drafts, deps, known).filter((key) => !("error" in parseField(key, drafts[key]!)));
+    return keys.length ? Object.fromEntries(keys.map((key) => [key, drafts[key]])) as Drafts : null;
+  },
+  send: async (written, deps) => {
+    const patch = Object.fromEntries(Object.entries(written).map(([key, text]) => [key, (parseField(key as Key, text) as { value: unknown }).value]));
+    await deps.rpc.call("checks.configPatch", { projectId: deps.projectId, patch });
+    await Promise.resolve(deps.refresh()).catch(() => undefined);
+  },
+  settle: (current, written) => Object.fromEntries(Object.entries(current).filter(([key, text]) => written[key as Key] !== text)),
+});
+export const checksStore = (projectId: string) => draftStore("checks", projectId, create);
 
 /** Owner-only `enabled`: the platform cannot tell the app from an agent, so a change is only recorded and shown here. */
 export function ChecksSettings({ projectId }: { projectId: string }) {
   const rpc = useTasksRpc();
   const id = useId();
   const query = useTasksQuery((client) => client.call("getChecksStatus", { projectId }), ["projects:changed", "settings:changed"], [projectId]);
-  const [drafts, setDrafts] = useState<Partial<Record<Key, string>>>({});
+  const store = checksStore(projectId);
+  const { drafts, failures, saving: writing, saved } = useDraftStore(store);
   const saving = useSaveStatus();
   const { busy, track } = saving;
   const status = query.data;
   const deliveredTo = status?.lastDelivery?.to ?? null;
   const names = useThreadNames(deliveredTo ? [deliveredTo] : []);
   const run = (key: string, action: () => Promise<unknown>, retry?: () => void) => track(async () => { await action(); query.refresh(); }, retry, key);
-  const shown = (key: Key) => drafts[key] ?? stored(key);
   const stored = (key: Key) => (key === "args" ? JSON.stringify(status!.config.args) : String(status!.config[key] ?? ""));
-  const changed = status ? FIELDS.map(({ key }) => key).filter((key) => drafts[key] !== undefined && drafts[key] !== stored(key)) : [];
-  // The script fields depend on each other and change a running check, so they wait for one Apply: it sends only the
-  // changed fields, which the server validates together and writes all or nothing. Retry applies the latest edits.
-  const apply = () => run("apply", async () => {
-    const patch = Object.fromEntries(changed.map((key) => {
-      if (key === "remote") return [key, shown(key) || null];
-      const raw = shown(key).trim();
-      return [key, key === "args" ? JSON.parse(raw) : key === "intervalMinutes" || key === "timeoutSeconds" ? Number(raw) : raw];
-    }));
-    await rpc.call("checks.configPatch", { projectId, patch });
-    setDrafts({});
-  }, () => void latestApply.current());
-  const latestApply = useRef(apply);
-  latestApply.current = apply;
+  Object.assign(store.deps, { projectId, rpc, refresh: query.refresh });
+  store.deps.seen ??= {};
+  if (status) {
+    store.deps.stored = Object.fromEntries(KEYS.map((key) => [key, stored(key)])) as Record<Key, string>;
+    store.reconcile();
+  }
+  // Fields save as they are edited, even after the view is left: the store keeps its drafts and its write going.
+  useEffect(() => { store.attach(); return () => store.leave(); }, [store]);
+  const shown = (key: Key) => drafts[key] ?? stored(key);
+  const save: SaveStatus = { saving: saving.status.saving + (writing ? 1 : 0), saved: saving.status.saved || saved, failures: { ...saving.status.failures, ...failures } };
   return (
-    <SettingsCard title="Repository checks" description="Run the repository check script on a schedule and send its findings to the manager thread." save={saving.status}>
+    <SettingsCard title="Repository checks" description="Run the check script on a schedule; findings go to the manager." save={save}
+      details={<p>Run the repository check script on a schedule and send its findings to the manager thread. Checks fetch from the bb project's Git remote, unless Repository is set. The script path is relative to that checkout.</p>}>
       {query.error && !status ? <p className="text-xs text-destructive">{query.error}</p> : null}
       {status ? (
         <>
@@ -56,24 +118,28 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
               <SwitchRow label="Run repository checks" checked={status.config.enabled}
                 disabled={busy || (!status.config.enabled && !status.bbProjectId)}
                 onChange={(enabled) => void run("enabled", () => rpc.call("updateChecksEnabled", { projectId, enabled }))}
-                hint="Off by default. Findings go to the manager thread chosen in Manager. Enabling follows an owner-only convention and is logged." />
+                hint="Off by default. Findings go to the manager thread."
+                details="Findings go to the manager thread chosen in Manager. Enabling follows an owner-only convention and is logged." />
               {status.ownedByOtherTracker ? <p className="text-xs text-amber-600 dark:text-amber-400">Another project linked to this BB project owns the runner.</p> : null}
               {!status.bbProjectId ? <p className="text-xs text-muted-foreground">Link a BB project to enable.</p> : null}
             </div>
-            {FIELDS.map(({ key, label, hint }) => (
-              <div key={key} className="min-w-0 space-y-1 px-4 py-2 text-xs">
-                <label htmlFor={`${id}-${key}`} className="block font-medium">{label}</label>
-                <input id={`${id}-${key}`} aria-describedby={`${id}-${key}-hint`} className="block h-8 w-full rounded-md border border-input bg-background px-2 text-sm sm:w-80"
-                  value={shown(key)} disabled={busy} onChange={(event) => setDrafts((current) => ({ ...current, [key]: event.target.value }))} />
-                <p id={`${id}-${key}-hint`} className="text-muted-foreground">{hint}</p>
-              </div>
-            ))}
-            {changed.length ? (
-              <div className="flex flex-wrap items-center gap-2 px-4 py-3" data-testid="checks-unapplied">
-                <Button size="sm" className="h-7 px-2.5" disabled={busy} onClick={() => void apply()}>Apply</Button>
-                <Button size="sm" variant="ghost" className="h-7 px-2.5" disabled={busy} onClick={() => { setDrafts({}); saving.forget("apply"); }}>Discard</Button>
-                <span className="text-xs text-muted-foreground">Checks run with the applied values until you press Apply.</span>
-              </div>
+            {FIELDS.map(({ key, label, hint }) => {
+              const parsed = drafts[key] !== undefined && drafts[key] !== stored(key) ? parseField(key, drafts[key]!) : null;
+              const error = parsed && "error" in parsed ? parsed.error : null;
+              return (
+                <div key={key} className="min-w-0 space-y-1 px-4 py-2 text-xs">
+                  <label htmlFor={`${id}-${key}`} className="block font-medium">{label}</label>
+                  <input id={`${id}-${key}`} aria-describedby={`${id}-${key}-hint`} aria-invalid={error ? true : undefined}
+                    className="block h-8 w-full rounded-md border border-input bg-background px-2 text-sm sm:w-80"
+                    value={shown(key)} onBlur={store.flush}
+                    onChange={(event) => { const text = event.target.value; store.edit((current) => ({ ...current, [key]: text }), 800); }} />
+                  <p id={`${id}-${key}-hint`} className="text-muted-foreground">{hint}</p>
+                  {error ? <p role="alert" className="text-destructive">{error}</p> : null}
+                </div>
+              );
+            })}
+            {failures.drafts ? (
+              <div className="px-4 py-3"><Button size="sm" variant="ghost" className="h-7 px-2.5" onClick={() => store.discard()}>Discard changes</Button></div>
             ) : null}
             <div className="px-4 py-3">
               <SwitchRow label="Snapshots" checked={status.config.snapshots} disabled={busy}
@@ -100,13 +166,13 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
               </p>
             ) : null}
           </div>
-          <p className="text-xs text-muted-foreground">Checks fetch from the bb project's Git remote, unless Repository is set. The script path is relative to that checkout.</p>
         </>
       ) : null}
       <details className="rounded-md border border-border text-sm">
         <DisclosureSummary className="px-3 py-2.5"><span className="font-medium">Runner paths (all projects)</span></DisclosureSummary>
         <div className="space-y-3 border-t border-border p-3">
-          <p className="text-xs text-muted-foreground">How every project's repository-check script is launched. A change here applies to all projects, not only this one.</p>
+          <p className="flex items-center gap-1 text-xs text-muted-foreground">A change here applies to all projects.
+            <InfoButton label="runner paths">How every project's repository-check script is launched. A change here applies to all projects, not only this one.</InfoButton></p>
           <RunnerPaths save={saving} />
         </div>
       </details>

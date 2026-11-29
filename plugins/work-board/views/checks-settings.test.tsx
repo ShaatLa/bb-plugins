@@ -18,7 +18,7 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(() => { cleanup(); window.localStorage.clear(); });
 
-it("applies the changed fields with one Apply shown only while they differ, lets the owner enable the runner, and offers Retry and Reset where they apply", async () => {
+it("saves the changed fields when focus leaves a field, with no Apply, lets the owner enable the runner, and offers Retry and Reset where they apply", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { plugins: { list: async () => ({ plugins: [] }) } } as never });
   try {
     const store = createStore(bb);
@@ -36,6 +36,7 @@ it("applies the changed fields with one Apply shown only while they differ, lets
     await waitFor(() => expect(within(section).getByRole("alert").textContent).toMatch(/^Failed: .*Set branch and script/));
     expect(enabled.getAttribute("aria-checked")).toBe("false");
     expect(within(section).queryByRole("button", { name: "Apply" })).toBeNull();
+    expect(within(section).queryByRole("button", { name: /^Discard/ })).toBeNull();
     // Each field reads label, input, hint.
     const branch = within(section).getByLabelText("Branch");
     expect(branch.previousElementSibling?.textContent).toBe("Branch");
@@ -43,30 +44,33 @@ it("applies the changed fields with one Apply shown only while they differ, lets
     expect(branch.nextElementSibling?.textContent).toBe("For example main");
     const repository = within(section).getByLabelText("Repository");
     const remote = "git@example.com:owner/process.git";
-    expect(section.textContent).toContain("the bb project's Git remote, unless Repository is set");
+    fireEvent.click(within(section).getByRole("button", { name: "About Repository checks" }));
+    expect((await within(document.body).findByText(/unless Repository is set/)).textContent).toContain("the bb project's Git remote, unless Repository is set");
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     fireEvent.change(repository, { target: { value: remote } });
     fireEvent.change(branch, { target: { value: "main" } });
     fireEvent.change(within(section).getByLabelText("Script"), { target: { value: "checks/run.py" } });
     fireEvent.change(within(section).getByLabelText("Arguments"), { target: { value: '["--root","{manager}"]' } });
-    // Unapplied edits never lock the switch.
+    // Unsaved edits never lock the switch, and nothing is sent until a field is left.
     expect(within(section).getByRole("switch", { name: "Run repository checks" }).hasAttribute("disabled")).toBe(false);
     expect(settings.rpcCalls.some((call) => call.method === "checks.configPatch")).toBe(false);
-    fireEvent.click(within(section).getByRole("button", { name: "Apply" }));
+    fireEvent.blur(within(section).getByLabelText("Arguments"));
     await waitFor(() => expect(checksService(bb).status(project.id).config).toMatchObject({ remote, branch: "main", script: "checks/run.py", args: ["--root", "{manager}"] }));
-    // One call with only the changed fields.
+    // One call with the changed fields.
     expect(settings.rpcCalls.filter((call) => call.method === "checks.configPatch")).toEqual([
       { method: "checks.configPatch", input: { projectId: project.id, patch: { remote, branch: "main", script: "checks/run.py", args: ["--root", "{manager}"] } } },
     ]);
     expect(settings.rpcCalls.some((call) => call.method === "updateChecksSetting")).toBe(false);
-    await waitFor(() => expect(within(section).queryByRole("button", { name: "Apply" })).toBeNull());
     fireEvent.change(repository, { target: { value: "" } });
-    fireEvent.click(within(section).getByRole("button", { name: "Apply" }));
+    fireEvent.blur(repository);
     await waitFor(() => expect(checksService(bb).status(project.id).config.remote).toBeNull());
     expect(settings.rpcCalls.filter((call) => call.method === "checks.configPatch").at(-1)?.input).toEqual({ projectId: project.id, patch: { remote: null } });
     await waitFor(() => expect(within(section).getByRole("switch", { name: "Run repository checks" }).hasAttribute("disabled")).toBe(false));
     fireEvent.click(within(section).getByRole("switch", { name: "Run repository checks" }));
     await waitFor(() => expect(checksService(bb).status(project.id).config.enabled).toBe(true));
-    expect(section.textContent).toMatch(/owner-only convention/);
+    fireEvent.click(within(section).getByRole("button", { name: "About Run repository checks" }));
+    expect(await within(document.body).findByText(/owner-only convention/)).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     // An unknown delivery offers Retry; state recorded for another bb project offers Reset once the runner is off.
     const db = bb.storage.database();
     db.prepare("INSERT INTO checks_delivery(tracker_id, report_id, pending_project, pending_exit, pending_tick, pending_body, pending_at) VALUES (?, 'rpt', 'proj_example', 1, 't', 'x', ?)").run(project.id, new Date().toISOString());
@@ -99,7 +103,7 @@ const setup = async () => {
   return { bb, harness, store, project, rpc };
 };
 
-it("validates the whole patch first: an invalid second field writes nothing and keeps every draft", async () => {
+it("sends the valid changed fields and keeps a field that does not parse as a draft with its error", async () => {
   const { bb, harness, project, rpc } = await setup();
   try {
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
@@ -107,14 +111,18 @@ it("validates the whole patch first: an invalid second field writes nothing and 
     await within(section).findByLabelText("Branch");
     fireEvent.change(within(section).getByLabelText("Branch"), { target: { value: "main" } });
     fireEvent.change(within(section).getByLabelText("Interval (minutes)"), { target: { value: "5000" } });
-    fireEvent.click(within(section).getByRole("button", { name: "Apply" }));
-    expect((await within(section).findByRole("alert")).textContent).toMatch(/^Failed: .*intervalMinutes/);
-    expect(checksService(bb).status(project.id).config).toMatchObject({ branch: null, intervalMinutes: 10 });
-    expect((within(section).getByLabelText("Branch") as HTMLInputElement).value).toBe("main");
+    fireEvent.change(within(section).getByLabelText("Arguments"), { target: { value: '["--root"' } });
+    fireEvent.blur(within(section).getByLabelText("Arguments"));
+    await waitFor(() => expect(checksService(bb).status(project.id).config).toMatchObject({ branch: "main", intervalMinutes: 10 }));
+    expect(settings.rpcCalls.filter((call) => call.method === "checks.configPatch").map((call) => call.input)).toEqual([{ projectId: project.id, patch: { branch: "main" } }]);
+    expect(within(section).getAllByRole("alert").map((node) => node.textContent)).toEqual(['Enter a JSON array, for example ["--root","{manager}"].', "Enter a whole number from 1 to 1440."]);
     expect((within(section).getByLabelText("Interval (minutes)") as HTMLInputElement).value).toBe("5000");
-    // Discard returns the form to the stored values.
-    fireEvent.click(within(section).getByRole("button", { name: "Discard" }));
-    expect((within(section).getByLabelText("Branch") as HTMLInputElement).value).toBe("");
+    expect((within(section).getByLabelText("Arguments") as HTMLInputElement).value).toBe('["--root"');
+    // Correcting a field sends it, and its error goes.
+    fireEvent.change(within(section).getByLabelText("Interval (minutes)"), { target: { value: "5" } });
+    fireEvent.blur(within(section).getByLabelText("Interval (minutes)"));
+    await waitFor(() => expect(checksService(bb).status(project.id).config.intervalMinutes).toBe(5));
+    await waitFor(() => expect(within(section).getAllByRole("alert")).toHaveLength(1));
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -128,13 +136,13 @@ it("keeps the drafts and the enabled state apart: a concurrent disable is kept, 
     const enabled = () => within(section).getByRole("switch", { name: "Run repository checks" });
     await waitFor(() => expect(enabled().getAttribute("aria-checked")).toBe("true"));
     fireEvent.change(within(section).getByLabelText("Timeout (seconds)"), { target: { value: "60" } });
-    // Disabling stays available with unapplied edits.
+    // Disabling stays available with unsaved edits.
     expect(enabled().hasAttribute("disabled")).toBe(false);
     await harness.callRpc("updateChecksEnabled", { projectId: project.id, enabled: false });
     await settings.behavior.emitRealtime("projects:changed", { projectId: project.id });
     await waitFor(() => expect(enabled().getAttribute("aria-checked")).toBe("false"));
     expect((within(section).getByLabelText("Timeout (seconds)") as HTMLInputElement).value).toBe("60");
-    fireEvent.click(within(section).getByRole("button", { name: "Apply" }));
+    fireEvent.blur(within(section).getByLabelText("Timeout (seconds)"));
     await waitFor(() => expect(checksService(bb).status(project.id).config.timeoutSeconds).toBe(60));
     expect(checksService(bb).status(project.id).config.enabled).toBe(false);
     // Snapshots is a switch that saves at once.
@@ -414,5 +422,271 @@ it("reloads only the conflicting runner field: the other field keeps its draft a
     await new Promise((resolve) => setTimeout(resolve, 100));
     expect(cli.value).toBe("/opt/bin/bb");
     expect(runnerWrites(settings).filter((write) => "checksBbCli" in (write as { values: object }).values)).toHaveLength(1);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+/** A `checks.configPatch` whose calls wait for the test: `calls` lists them, and each settles on `release` or `refuse`. */
+const gatedPatch = (rpc: Record<string, (input: unknown) => unknown>) => {
+  const calls: { input: { patch: Record<string, unknown> }; release: () => void; refuse: (message: string) => void }[] = [];
+  const real = rpc["checks.configPatch"]!;
+  return {
+    calls,
+    rpc: {
+      ...rpc,
+      "checks.configPatch": (input: unknown) => new Promise((resolve, reject) => {
+        calls.push({
+          input: input as { patch: Record<string, unknown> },
+          release: () => resolve(real(input)),
+          refuse: (message) => reject(new Error(message)),
+        });
+      }),
+    } as Record<string, (input: unknown) => unknown>,
+  };
+};
+const field = (section: HTMLElement, label: string) => within(section).getByLabelText(label) as HTMLInputElement;
+const armed = () => {
+  const event = new Event("beforeunload", { cancelable: true });
+  window.dispatchEvent(event);
+  return event.defaultPrevented;
+};
+
+it("saves 800 ms after typing stops, and on blur even when focus moves to another field", async () => {
+  const { bb, harness, project, rpc } = await setup();
+  try {
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Branch"), { target: { value: "main" } });
+    await new Promise((resolve) => setTimeout(resolve, 300));
+    expect(settings.rpcCalls.some((call) => call.method === "checks.configPatch")).toBe(false);
+    await waitFor(() => expect(checksService(bb).status(project.id).config.branch).toBe("main"), { timeout: 3_000 });
+    // Focus moving to the next field saves the first one at once.
+    field(section, "Script").focus();
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/run.py" } });
+    field(section, "Branch").focus();
+    await waitFor(() => expect(checksService(bb).status(project.id).config.script).toBe("checks/run.py"));
+    expect(settings.rpcCalls.filter((call) => call.method === "checks.configPatch")).toHaveLength(2);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("sends one follow-up with the latest drafts when fields change during a write, and never writes an older value over a newer draft", async () => {
+  const { harness, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Branch"), { target: { value: "main" } });
+    fireEvent.blur(field(section, "Branch"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.input.patch).toEqual({ branch: "main" });
+    // Edits and blurs while the first write is in flight make exactly one follow-up.
+    for (const text of ["checks/a.py", "checks/b.py", "checks/c.py"]) {
+      fireEvent.change(field(section, "Script"), { target: { value: text } });
+      fireEvent.blur(field(section, "Script"));
+    }
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+    calls[0]!.release();
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.input.patch).toEqual({ script: "checks/c.py" });
+    // A draft typed while the second write is in flight survives it and goes out next.
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/d.py" } });
+    calls[1]!.release();
+    await waitFor(() => expect(within(section).getByTestId("save-status").textContent).toBe("Saved"));
+    expect(field(section, "Script").value).toBe("checks/d.py");
+    fireEvent.blur(field(section, "Script"));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]!.input.patch).toEqual({ script: "checks/d.py" });
+    calls[2]!.release();
+    await waitFor(() => expect(field(section, "Script").value).toBe("checks/d.py"));
+    expect(armed()).toBe(false);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("keeps every draft when a write is refused, shows Failed with Retry and Discard, and recovers on Retry", async () => {
+  const { bb, harness, project, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Branch"), { target: { value: "main" } });
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/run.py" } });
+    fireEvent.blur(field(section, "Script"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.input.patch).toEqual({ branch: "main", script: "checks/run.py" });
+    calls[0]!.refuse("the fields disagree");
+    expect((await within(section).findByTestId("save-status")).textContent).toMatch(/^Failed: the fields disagree/);
+    expect(field(section, "Branch").value).toBe("main");
+    expect(field(section, "Script").value).toBe("checks/run.py");
+    expect(armed()).toBe(true);
+    // The latest drafts go out on Retry, not the ones that failed.
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/other.py" } });
+    fireEvent.click(within(section).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.input.patch).toEqual({ branch: "main", script: "checks/other.py" });
+    calls[1]!.release();
+    await waitFor(() => expect(within(section).getByTestId("save-status").textContent).toBe("Saved"));
+    expect(checksService(bb).status(project.id).config).toMatchObject({ branch: "main", script: "checks/other.py" });
+    expect(within(section).queryByRole("button", { name: "Discard changes" })).toBeNull();
+    // Discard drops the drafts of a failed write.
+    fireEvent.change(field(section, "Branch"), { target: { value: "dev" } });
+    fireEvent.blur(field(section, "Branch"));
+    await waitFor(() => expect(calls).toHaveLength(3));
+    calls[2]!.refuse("no");
+    fireEvent.click(await within(section).findByRole("button", { name: "Discard changes" }));
+    expect(field(section, "Branch").value).toBe("main");
+    expect(within(section).queryByTestId("save-status")?.textContent ?? "Saved").toBe("Saved");
+    expect(armed()).toBe(false);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("sends pending drafts when the view is left, finishes a follow-up with no view mounted, and shows an unsent or failed draft again on return", async () => {
+  const { bb, harness, project, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    let settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    let section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    // Leaving with a typed, unsent field sends it.
+    fireEvent.change(field(section, "Branch"), { target: { value: "main" } });
+    expect(armed()).toBe(true);
+    cleanup();
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]!.input.patch).toEqual({ branch: "main" });
+    calls[0]!.release();
+    await waitFor(() => expect(checksService(bb).status(project.id).config.branch).toBe("main"));
+    await waitFor(() => expect(armed()).toBe(false));
+    // Leaving while a write is in flight, after a later edit: the follow-up still goes out when the first settles.
+    settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/run.py" } });
+    fireEvent.blur(field(section, "Script"));
+    await waitFor(() => expect(calls).toHaveLength(2));
+    fireEvent.change(field(section, "Script"), { target: { value: "checks/next.py" } });
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(2);
+    calls[1]!.release();
+    await waitFor(() => expect(calls).toHaveLength(3));
+    expect(calls[2]!.input.patch).toEqual({ script: "checks/next.py" });
+    calls[2]!.refuse("the fields disagree");
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    // Back on the page: the refused draft, its error and Retry are there, and Retry recovers.
+    settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    expect(field(section, "Script").value).toBe("checks/next.py");
+    expect((await within(section).findByTestId("save-status")).textContent).toMatch(/^Failed: the fields disagree/);
+    fireEvent.click(within(section).getByRole("button", { name: "Retry" }));
+    await waitFor(() => expect(calls).toHaveLength(4));
+    calls[3]!.release();
+    await waitFor(() => expect(within(section).getByTestId("save-status").textContent).toBe("Saved"));
+    expect(checksService(bb).status(project.id).config.script).toBe("checks/next.py");
+    // An invalid draft is shown again with its error.
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "x" } });
+    cleanup();
+    settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    expect(field(section, "Interval (minutes)").value).toBe("x");
+    expect(within(section).getByRole("alert").textContent).toBe("Enter a whole number from 1 to 1440.");
+    expect(armed()).toBe(true);
+    expect(calls).toHaveLength(4);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("keeps Failed, Retry and Discard when a later flush writes nothing because the only draft is invalid", async () => {
+  const { harness, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    let settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    let section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "15" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    calls[0]!.refuse("the fields disagree");
+    expect((await within(section).findByTestId("save-status")).textContent).toMatch(/^Failed: the fields disagree/);
+    // The draft becomes invalid: leaving the field sends nothing, and the failure stays with its buttons.
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "x" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+    expect(within(section).getByTestId("save-status").textContent).toMatch(/^Failed: the fields disagree/);
+    expect(within(section).getByRole("button", { name: "Retry" })).toBeTruthy();
+    expect(within(section).getByRole("button", { name: "Discard changes" })).toBeTruthy();
+    // Unmounting sends nothing either, and the failure is still there on return.
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+    settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    expect(within(section).getByTestId("save-status").textContent).toMatch(/^Failed: the fields disagree/);
+    expect(within(section).getByRole("button", { name: "Discard changes" })).toBeTruthy();
+    // Putting the field back to its stored value leaves nothing to retry: the failure goes with the last flush.
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "10" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    await waitFor(() => expect(within(section).queryByRole("button", { name: "Discard changes" })).toBeNull());
+    expect(calls).toHaveLength(1);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("sends a revert to the old stored value made while a write of another value is in flight", async () => {
+  const { bb, harness, project, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    expect(field(section, "Interval (minutes)").value).toBe("10");
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "15" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    // Back to the value the server held before: against the write in flight it is a change.
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "10" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    expect(armed()).toBe(true);
+    calls[0]!.release();
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.input.patch).toEqual({ intervalMinutes: 10 });
+    calls[1]!.release();
+    await waitFor(() => expect(within(section).getByTestId("save-status").textContent).toBe("Saved"));
+    await waitFor(() => expect(checksService(bb).status(project.id).config.intervalMinutes).toBe(10));
+    expect(field(section, "Interval (minutes)").value).toBe("10");
+    expect(armed()).toBe(false);
+  } finally { cleanup(); await harness.dispose(); }
+});
+
+it("sends a revert made while a write is in flight even when the view is gone before the write settles, and shows it saved on return", async () => {
+  const { bb, harness, project, rpc: base } = await setup();
+  const { calls, rpc } = gatedPatch(base);
+  try {
+    let settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    let section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "15" } });
+    fireEvent.blur(field(section, "Interval (minutes)"));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    fireEvent.change(field(section, "Interval (minutes)"), { target: { value: "10" } });
+    // The settings tree is unmounted before the first response; nothing renders after this.
+    cleanup();
+    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect(calls).toHaveLength(1);
+    calls[0]!.release();
+    await waitFor(() => expect(calls).toHaveLength(2));
+    expect(calls[1]!.input.patch).toEqual({ intervalMinutes: 10 });
+    calls[1]!.release();
+    await waitFor(() => expect(checksService(bb).status(project.id).config.intervalMinutes).toBe(10));
+    await waitFor(() => expect(armed()).toBe(false));
+    settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    section = await settings.findByRole("region", { name: "Repository checks" });
+    await within(section).findByLabelText("Branch");
+    expect(field(section, "Interval (minutes)").value).toBe("10");
+    expect(within(section).queryByTestId("save-status")).toBeNull();
+    expect(calls).toHaveLength(2);
   } finally { cleanup(); await harness.dispose(); }
 });

@@ -9,7 +9,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Icon } from "@/components/ui/icon";
 import { TagInput } from "../components/tag-input";
 import { DisclosureSummary } from "../components/disclosure";
-import { NOT_SAVED, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
+import { InfoButton, NOT_SAVED, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
 
 type OverlapRule = NonNullable<GitSyncConfig["overlapRules"]>[number];
 /**
@@ -273,7 +273,10 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
         </div>
         <div className="rounded-md border border-border">
           <div className="space-y-1 px-3 pt-3 pb-2">
-            <h4 className="text-sm font-medium">Repositories</h4>
+            <div className="flex items-center gap-1">
+              <h4 className="text-sm font-medium">Repositories</h4>
+              <InfoButton label="repositories">Track this repository's pull requests.</InfoButton>
+            </div>
             <p className="text-muted-foreground">
               {linkedBbProject
                 ? "The linked BB project's repository; the switch saves at once."
@@ -288,7 +291,6 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
             >
               {available.map((repository) => (
                 <SwitchRow key={repository} label={repository} checked={draft.repositories.includes(repository)} disabled={!base}
-                  hint="Track this repository's pull requests."
                   onChange={(on) => change((current) => ({ repositories: on ? [...new Set([...current.repositories, repository])] : current.repositories.filter((entry) => entry !== repository) }))} />
               ))}
             </div>
@@ -409,8 +411,9 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
               <label htmlFor={`${id}-checks`} className="font-medium">
                 Required checks
               </label>
-              <p id={`${id}-checks-help`} className="text-muted-foreground">
-                Press Enter to add each name. Leave empty to use available GitHub rules.
+              <p id={`${id}-checks-help`} className="flex items-center gap-1 text-muted-foreground">
+                Press Enter to add each name.
+                <InfoButton label="required checks">Press Enter to add each name. Leave empty to use available GitHub rules.</InfoButton>
               </p>
               <TagInput
                 id={`${id}-checks`}
@@ -424,8 +427,9 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
               <label htmlFor={`${id}-ignored`} className="font-medium">
                 Checks outside CI
               </label>
-              <p id={`${id}-ignored-help`} className="text-muted-foreground">
-                Required checks a gate posts after CI. PR wait reports them but does not wait for them.
+              <p id={`${id}-ignored-help`} className="flex items-center gap-1 text-muted-foreground">
+                Required checks that a gate posts after CI.
+                <InfoButton label="checks outside CI">Required checks a gate posts after CI. PR wait reports them but does not wait for them.</InfoButton>
               </p>
               <TagInput
                 id={`${id}-ignored`}
@@ -453,12 +457,11 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
             <div className="space-y-1.5">
               <SwitchRow label="Highlight shared files" checked={overlapOn} disabled={!base}
                 onChange={(on) => change(() => ({ overlapEnabled: on }))}
-                hint="Mark files that open PRs of different tasks both touch when they match a rule. Turning it off keeps the rules.">
-                <details>
-                  <DisclosureSummary className="py-1 text-muted-foreground">Pattern syntax</DisclosureSummary>
-                  <p className="pl-5 text-muted-foreground">A pattern supports *, ** and ?. Changed matches the same path; Added matches new files even with different names. Other shared files are still listed without a highlight.</p>
-                </details>
-              </SwitchRow>
+                hint="Mark files that PRs of different tasks both touch."
+                details={<>
+                  <p>Mark files that open PRs of different tasks both touch when they match a rule. Turning it off keeps the rules.</p>
+                  <p>A pattern supports *, ** and ?. Changed matches the same path; Added matches new files even with different names. Other shared files are still listed without a highlight.</p>
+                </>} />
               {overlapOn ? (
                 <ul aria-label="Overlap rules" className="space-y-1.5">
                   {overlapRules.map((rule, index) => (

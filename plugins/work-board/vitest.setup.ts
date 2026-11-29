@@ -2,7 +2,8 @@ import { installTestPluginRuntime } from "@get-bb/plugin-sdk/testing/app";
 import { configure } from "@testing-library/react";
 import { resetTaskDatasetCachesForTest } from "./shell/task-dataset";
 import { resetQuerySnapshotStateForTest } from "./shell/query-snapshot";
-import { beforeEach, vi } from "vitest";
+import { afterEach, beforeEach, vi } from "vitest";
+import { resetDraftStores } from "./views/settings-drafts";
 
 if (typeof window !== "undefined") installTestPluginRuntime();
 
@@ -46,3 +47,6 @@ beforeEach(() => {
   resetQuerySnapshotStateForTest();
   if (typeof window !== "undefined") window.localStorage.clear();
 });
+
+// The autosave stores outlive their views, as in the app; a test starts without the last one's drafts.
+afterEach(() => resetDraftStores());
