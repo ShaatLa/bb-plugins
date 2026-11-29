@@ -78,7 +78,7 @@ bb slots request --pool local-model --device M1 --job "summarize logs" --est 5m 
 bb slots gate
 bb slots heartbeat
 bb slots config [show | set <key> <value> | unset <key>] [--json]
-bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease] [--json]
+bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest] [--json]
 bb slots release [lease-or-request] [--all]
 bb slots status
 bb slots transfer --to <child-thread> [--lease <id>]
@@ -88,6 +88,8 @@ bb slots revoke <lease> --reason "job canceled"
 bb slots grant <request>
 bb slots capacity --pool heavy 4
 bb slots log --since 2h --limit 100 --json
+bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--json]
+bb slots clock release --host <host-id> --reason "VM checked by hand"
 ```
 
 Request returns immediately unless `--wait` is present. Waiting polls every 3s,
@@ -141,6 +143,75 @@ copying the worktree. If the range exceeds or crosses the limit, or the probe
 is unavailable, Slots releases the remote use and runs under a local lease.
 It prints the reason and `slots-run: placement=local` even without `--git`.
 Use `--local` to require local execution and skip the probe.
+
+**Docker clock resync.** With `dockerClockResync` on (the default; `bb slots config
+set dockerClockResync off` turns it off), a measured range out of the limit on a
+Colima engine is fixed once before falling back. The whole check runs under the
+machine's clock hold: `bb slots clock begin` takes it (one check per machine at a
+time), and while it stands no new heavy lease is granted there and no run joins a
+lease there. The wrapper reads the VM identity (`colima ssh --profile <p> -- cat
+/etc/machine-id`, the profile taken from the Docker context endpoint
+`unix://${COLIMA_HOME:-$HOME/.colima}/<p>/docker.sock`), asks `bb slots clock step`,
+which allows the step only while every other run on that machine still waits for
+its own check, and then runs as root in the VM (`colima ssh -- sudo -n sh -c ...`)
+a script that takes `flock` on `/var/lib/bb-slots/clock.lock`, leaves if the
+token's `closed.<token>` marker exists, and steps `CLOCK_REALTIME` by the middle of
+the measured range with `date -u -s`. It then probes again and runs remotely only
+when the new range fits. Only the VM clock and empty files in `/var/lib/bb-slots`
+change; the host clock, images, containers and services do not. An engine that is
+not Colima, a missing `colima`, a refused step, a failed `sudo -n` or a range that
+stays out keeps today's local fallback (`docker-clock`).
+
+If the step's end is unknown (timeout, lost link), the wrapper closes the token:
+under the same `flock` it writes and syncs the marker and prints `closed <token>`,
+so no late step of that token can land. Markers are never removed. Without a
+confirmed close the hold stays `unconfirmed` (also when the run ends during its
+step, and across restarts): the machine then takes only `--check-docker-clock`
+runs, and the first one closes the old token in the stored VM (profile and
+machine id) and confirms it. When that VM is gone, the manager checks by hand and
+runs `bb slots clock release`. Every result (`synced`, `still-skewed`, `failed`,
+`skipped`, `unconfirmed`, `confirmed`, `released`) is a `clock-resync` audit event
+with the skew before and after. The observer event of the same name (on by
+default) reports `still-skewed`, `failed`, `unconfirmed` and `released`; the other
+results go into the daily digest.
+
+**Placement record.** Every heavy run gets one `place` audit event: each use
+(`slots-run`, `bb slots acquire`, `slots_acquire`) when it is granted or joins a
+lease, and each lease granted through `request` without a use. It carries
+`placement` (`local` or `remote`, relative to the thread's machine), `placeReason`,
+the `preferHost` in force, `useId` or the lease, and `avoidable: true` when the
+reason could change and the preferred host had room (connected, tools, open check,
+a free slot, no queued local model). Reasons:
+
+| Reason | Meaning |
+|---|---|
+| `preferred` | ran on the preferred host |
+| `direct` | plain `request` or `acquire` without slots-run |
+| `flag` | `slots-run --local` |
+| `not-git` | not in a git worktree |
+| `outside-path` | an argument names an absolute path outside the worktree |
+| `setup-failed` | remote setup failed; local retry |
+| `docker-clock` | `--check-docker-clock` fallback |
+| `held-lease` | joined a lease the thread already held (avoidable only for a plain lease) |
+| `needs` | the preferred host lacks a `--needs` tool |
+| `project` | the project's `placement` is `local` |
+| `prefer-busy` | the preferred host had no room |
+| `prefer-offline` | the preferred host is disconnected |
+| `no-prefer` | no (known) preferred host |
+
+The wrapper passes its own reasons to `acquire` as `--why`; a local retry also
+passes `--retry-of <use>`, and that remote use is left out of every count. Leases
+show `placement`, `placeReason` and `preferHost`; uses keep their own reason.
+`status` adds `placementDay` for the last 24 hours (`total`, `hosts`, `reasons`,
+`byHost`, `avoidable`), and `bb slots placement` counts any window from the audit
+files. Avoidable runs also record their `job` and the preferred host's free slots
+(`preferFree`). The observer gets one `placement-digest` a day (on by default),
+covering everything since the previous one, also after a pause longer than a day
+(read from the audit files, kept 14 days): shares per machine, avoidable runs by reason, the five jobs with most of them, the
+preferred host's free slots at those runs and the clock results without a message
+of their own (`synced`, `skipped`, `confirmed`); an empty day sends nothing. The
+per-run `avoidable-local` event is off by default and can be added to
+`observerEvents`.
 
 Add `--git` when a remote command reads Git HEAD, status or diffs against HEAD.
 The mirror receives a detached checkout with the local commit and any immediate
@@ -284,7 +355,7 @@ remain policy choices rather than machine-derived limits.
 | maxEstimateMinutes | 720 | 10–10080 minutes; longer estimates are refused |
 | heartbeatIntervalMinutes | 10 | 1–10079 minutes, below TTL |
 | observerThreadId | empty | optional thread ID, maximum 200 characters |
-| observerEvents | warn,expire,revoke,queue-wait,gate-hold | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
+| observerEvents | warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
 | observerQueueWaitMinutes / observerGateHoldMinutes | 20 / 15 | 1–10080 minutes |
 | portFrom / portTo | 41000 / 41099 | 1–65535, first <= last |
 | grantMode | auto | auto / manual |
@@ -320,7 +391,7 @@ threads on the local host. Handover notifies the new and previous observer and
 is audited. Startup rechecks the observer; archive/deletion clears it automatically.
 
 The load watch scans own-user processes every 30 seconds and reads only pid, start time, CPU time and cwd; it never reads environment or command lines. Its cwd heuristic is local-host only, may miss short-lived processes and does not cover containers. Approximate measured cost: ~0.03% of one core in-process, ~0.6% including `ps`/`lsof` children on a busy 18-core machine; inspect `bb slots status --json` diagnostics. A0 request/acquire timeout exits 75 and retains queue position for retry with the same command. The default observer filter copies warnings, expiry and revocation. Grant,
-release (including thread end), transfer/return and capacity copies are opt-in; unleased-load and idle-lease can also be selected.
+release (including thread end), transfer/return and capacity copies are opt-in; unleased-load, idle-lease, clock-resync and placement-digest are on by default; avoidable-local can also be selected.
 Messages already addressed to the observer are never copied again. Queue-wait
 alerts include requester, job, estimate, elapsed wait, pool position and blockers.
 Gate-hold alerts require queued work and continuous failing samples; a passing

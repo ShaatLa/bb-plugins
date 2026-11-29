@@ -24,9 +24,12 @@ Docker. The entire measured range must fit within ±20 ms by default
 (`bb slots config get dockerClockSkewLimitMs`). The operator prepares
 `debian:bookworm-slim` with a one-time `docker pull` in the remote host's
 local Docker context. The probe uses Perl `Time::HiRes` and the cached image.
-An out-of-range or unknown result runs the command under a local lease,
-with the reason and `slots-run: placement=local` on stderr. `--local` skips
-the check.
+When the range is out and the remote engine is Colima, slots-run steps that
+VM's clock once by the measured offset and checks again (`dockerClockResync`,
+on by default); only the manager may clear a stuck machine with
+`bb slots clock release --host <id> --reason "..."`. A result that stays out of
+range or unknown runs the command under a local lease, with the reason and
+`slots-run: placement=local` on stderr. `--local` skips the check.
 Add `--git` for remote commands that read Git HEAD, status or diffs against
 HEAD. The mirror gets a detached checkout with the local commit and its
 immediate parents, the local index and working files. If the snapshot cannot
@@ -36,6 +39,8 @@ For any `--git` command that runs locally, stderr includes
 A remote run copies the worktree and returns output and exit code, and the files
 the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.
+
+Slots records where each heavy run went and why (`bb slots status`, `bb slots placement`). A run kept on this Mac for an avoidable reason (`--local`, a plain lease, an output path outside the worktree, a held lease) while the preferred host had room is counted in the manager's daily digest, so drop `--local` and keep outputs inside the worktree for portable work.
 A file you edited here during the run is kept and reported (`kept your local
 version of: ...`), and a file the command deleted goes to the Trash here only if
 you did not change it. Results over 1 GiB (`SLOTS_RUN_RETURN_MAX`) stay on the

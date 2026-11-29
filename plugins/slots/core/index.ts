@@ -1,10 +1,10 @@
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, PLACE_REASON_TEXT,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
-  type Priority, type Result, type Settings, type SlotsError, type State,
+  type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
   type StatusSnapshot, type Transition,
 } from "../contract.js";
 
@@ -127,6 +127,35 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
     (filter.hostId === undefined || e.hostId === filter.hostId));
   return structuredClone(filter.limit === undefined ? events : filter.limit <= 0 ? [] : events.slice(-filter.limit));
 }
+/** Runs a later local retry replaced; they are left out of every count. */
+export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
+export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
+  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, reasons: {}, byHost: {} };
+  for (const e of events) {
+    if (e.type !== "place" || !e.hostId || !e.placeReason || e.at < since || e.at >= until || (e.useId && voided.has(e.useId))) continue;
+    summary.total++;
+    if (e.avoidable) summary.avoidable++;
+    summary.hosts[e.hostId] = (summary.hosts[e.hostId] ?? 0) + 1;
+    summary.reasons[e.placeReason] = (summary.reasons[e.placeReason] ?? 0) + 1;
+    const byHost = summary.byHost[e.hostId] ??= {};
+    byHost[e.placeReason] = (byHost[e.placeReason] ?? 0) + 1;
+  }
+  return summary;
+}
+/** Local reasons a caller, the observer or Slots could change; `held-lease` only for a plain lease. */
+const DAY = 86_400_000;
+/** Clock results that get no message of their own; the daily digest counts them. */
+const QUIET_CLOCK = new Set(["synced", "skipped", "confirmed"]);
+const AVOIDABLE = new Set<PlaceReason>(["direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease"]);
+const FIX: Partial<Record<PlaceReason, string>> = {
+  direct: "Run the command through slots-run so it can go to the preferred host; keep a plain lease only for work that must stay here.",
+  flag: "Drop `--local` for portable work.",
+  "not-git": "Run slots-run from inside a git worktree.",
+  "outside-path": "Keep outputs inside the worktree (a remote run brings them back) instead of an absolute path outside it.",
+  "setup-failed": "Remote setup failed before the command started; check that run's stderr and the preferred host.",
+  "docker-clock": "The preferred host's Docker clock was out of range; see its clock check.",
+  "held-lease": "The thread's plain lease kept this run here; release it when it is not needed.",
+};
 export function statusSnapshot(state: State, ctx: Context, hostId?: string | string[]): StatusSnapshot {
   const hosts = hostId === undefined ? [...new Set([...Object.keys(state.hosts), ...Object.keys(ctx.settings.hosts)])].sort() : [hostId].flat();
   const queue = sorted(state);
@@ -171,6 +200,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     if (type !== "gate") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
+    return event;
   };
   // Steer only notices the agent must act on now; the rest wait until it is free.
   const notify = (threadId: string, reason: AuditType, message: NotificationMessage, queue = !URGENT.has(reason)) => effects.push({ type: "notify", threadId, reason, ...(queue ? { queue: true as const } : {}), ...message });
@@ -188,10 +218,16 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const keeps = (l: Lease, id: string) => l.holderThreadId === id || (l.pool === "local-model" && l.ownerThreadId === id);
   const heartbeat = (id: string) => state.leases.filter(l => keeps(l, id)).forEach(refresh);
   const registered = (hostId: string) => (state.hosts[hostId]?.devices ?? []).map(d => d.name);
+  const prefer = ctx.settings.preferHost;
+  /** Why the preferred host cannot take auto heavy work with these tools, or null when it is a candidate. */
+  const preferBlock = (needs: string[] = []): PlaceReason | null =>
+    !prefer || !(prefer === ctx.settings.primaryHostId || ctx.settings.hosts[prefer]) ? "no-prefer"
+      : prefer !== ctx.settings.primaryHostId && ctx.settings.hosts[prefer].connected === false ? "prefer-offline"
+      : needs.every(tool => (ctx.settings.hosts[prefer]?.tools ?? ctx.settings.machineTools?.[prefer] ?? []).includes(tool)) ? null : "needs";
   /** Where a request may be granted, in preference order: local-model devices, or its own host then, with spill, other connected machines. */
   const candidates = (r: { hostId: string; pool: PoolName; device?: string; spill?: boolean; place?: "auto" | "local"; needs?: string[] }): { hostId: string; device?: string }[] =>
     r.pool === "local-model" ? (r.device === undefined ? [...registered(r.hostId), undefined] : [group(r)]).map(device => ({ hostId: r.hostId, device }))
-      : [...((r.place === "auto" || r.spill) && ctx.settings.preferHost && (ctx.settings.preferHost === ctx.settings.primaryHostId || (ctx.settings.hosts[ctx.settings.preferHost] && ctx.settings.hosts[ctx.settings.preferHost].connected !== false)) && (r.needs ?? []).every(tool => (ctx.settings.hosts[ctx.settings.preferHost!]?.tools ?? ctx.settings.machineTools?.[ctx.settings.preferHost!] ?? []).includes(tool)) ? [ctx.settings.preferHost] : []), r.hostId, ...((r.place === "auto" || r.spill) ? [...new Set([...(ctx.settings.primaryHostId ? [ctx.settings.primaryHostId] : []), ...Object.keys(ctx.settings.hosts)])].filter(h => h !== r.hostId && (h === ctx.settings.primaryHostId || ctx.settings.hosts[h]?.connected !== false) && (r.needs ?? []).every(tool => (ctx.settings.hosts[h]?.tools ?? ctx.settings.machineTools?.[h] ?? []).includes(tool))) : [])].filter((hostId, index, hosts) => hosts.indexOf(hostId) === index).map(hostId => ({ hostId }));
+      : [...((r.place === "auto" || r.spill) && preferBlock(r.needs) === null ? [prefer!] : []), r.hostId, ...((r.place === "auto" || r.spill) ? [...new Set([...(ctx.settings.primaryHostId ? [ctx.settings.primaryHostId] : []), ...Object.keys(ctx.settings.hosts)])].filter(h => h !== r.hostId && (h === ctx.settings.primaryHostId || ctx.settings.hosts[h]?.connected !== false) && (r.needs ?? []).every(tool => (ctx.settings.hosts[h]?.tools ?? ctx.settings.machineTools?.[h] ?? []).includes(tool))) : [])].filter((hostId, index, hosts) => hosts.indexOf(hostId) === index).map(hostId => ({ hostId }));
   const gateless = (hostId: string) => settingsFor(ctx.settings, hostId).gated === false;
   const checkDevice = (hostId: string, pool: PoolName, device?: string): string | null => {
     if (device === undefined) return null;
@@ -220,6 +256,48 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   /** Machines that already got their one slot above the base value in this pass. */
   const extra = new Set<string>();
   const freshAway = (hostId: string) => ctx.away !== undefined && Object.hasOwn(ctx.away.samples, hostId) && ctx.away.clock() - ctx.away.samples[hostId] <= AWAY_SAMPLE_MS;
+  /** Free heavy slots on the preferred host now, by the same checks as grant(); 0 when it could not take the job. */
+  const room = (needs: string[] = []) => {
+    if (preferBlock(needs) !== null) return 0;
+    const h = prefer!;
+    if (state.hosts[h]?.clockHold || blockedDevice(state, h, ctx.settings) || !poolGateOpen(state.hosts[h]?.gate ?? emptyGate(), settingsFor(ctx.settings, h), "heavy", false, ctx.now, freshAway(h))) return 0;
+    return Math.max(0, capacityFor(state, h, "heavy", ctx.settings, undefined, ctx.now) - state.leases.filter(l => same(l, h, "heavy", undefined)).length);
+  };
+  /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
+  const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use) => {
+    const spare = !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
+    const threadId = use?.threadId ?? lease.holderThreadId;
+    const event = audit("place", { ...fields(lease), threadId, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: lease.job.slice(0, 200), preferFree: spare } : {}),
+      ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}) });
+    (state.placeOutbox ??= []).push(structuredClone(event));
+    if (spare) observer(lease.hostId, "avoidable-local", { title: "Heavy work ran off the preferred host", lines: [{ value: lease.job }, { label: "Thread", value: `\`${threadId}\`` },
+      { label: "Reason", value: `\`${reason}\` · ${PLACE_REASON_TEXT[reason]}` }, { label: "Lease", value: `\`${lease.id}\`${use ? ` · use \`${use.id}\`` : ""} on \`${lease.hostId}\`` },
+      { label: "Preferred host", value: `\`${prefer}\` had ${spare} free heavy slot${spare === 1 ? "" : "s"}` }], hint: FIX[reason] }, threadId);
+  };
+  const findUse = (useId: string) => {
+    for (const lease of state.leases) { const use = lease.uses?.find(u => u.id === useId); if (use) return { lease, use }; }
+    return undefined;
+  };
+  /** No command can be running on the machine but this use's: no plain lease, and every other use still waits for its own clock check. */
+  const canStep = (hostId: string, useId: string) => state.leases.filter(l => l.hostId === hostId && l.pool === "heavy")
+    .every(l => l.autoRelease && (l.uses ?? []).every(u => u.id === useId || u.clock === "pending"));
+  const ms = (range?: [number, number]) => range ? range.map(us => `${us >= 0 ? "+" : ""}${(us / 1000).toFixed(1)}`).join("..") + " ms" : "";
+  const clockAudit = (hostId: string, threadId: string, useId: string, record: ClockRecord, hint?: string) => {
+    const lease = state.leases.find(l => l.uses?.some(u => u.id === useId)) ?? state.leases.find(l => l.id === state.hosts[hostId]?.clockHold?.leaseId);
+    audit("clock-resync", { hostId, pool: "heavy", threadId, useId, ...(lease ? { leaseId: lease.id, requestId: lease.requestId } : {}), clock: record });
+    const skew = [ms(record.beforeUs), ms(record.afterUs)].filter(Boolean).join(" → ");
+    if (QUIET_CLOCK.has(record.result)) return; // counted in the daily digest instead
+    observer(hostId, "clock-resync", { title: `Docker clock check on ${hostId}: ${record.result}`, lines: [...(lease ? [{ value: lease.job }] : []), { label: "Thread", value: `\`${threadId}\`` },
+      { label: "Result", value: `${record.result}${record.stepState && record.stepState !== "none" ? ` · step ${record.stepState}` : ""}` }, ...(skew ? [{ label: "Skew", value: skew }] : []),
+      ...(record.detail ? [{ label: "Detail", value: record.detail }] : []), ...(record.token ? [{ label: "Token", value: `\`${record.token}\`` }] : [])], ...(hint ? { hint } : {}) }, threadId);
+  };
+  /** A step whose end nobody confirmed: the machine takes only clock-check runs until one closes the token in the VM. */
+  const unconfirm = (hostId: string, detail: string) => {
+    const hold = state.hosts[hostId].clockHold!;
+    hold.state = "unconfirmed";
+    clockAudit(hostId, hold.threadId, hold.useId, { result: "unconfirmed", token: hold.token, detail },
+      `New heavy work skips \`${hostId}\` until a \`slots-run --check-docker-clock\` run closes token \`${hold.token}\` in its VM. If that VM is gone, check by hand, then \`bb slots clock release --host ${hostId} --reason "…"\`.`);
+  };
   const grant = (requestId: string, manual: boolean): Result<Lease> => {
     const request = state.requests.find(r => r.id === requestId);
     if (!request) return { ok: false, error: { code: "not-found", message: "Request not found" } };
@@ -231,6 +309,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
       if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { failure = { code: "capacity", message: "Local model queued on this machine" }; continue; }
       if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { failure = { code: "capacity", message: "Waiting for heavy jobs to finish" }; continue; }
+      const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
+      if (hold && !(hold.state === "unconfirmed" && request.clockCheck)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
       const gate = host(hostId).gate;
       // This Mac's readings say nothing about another device, so a registered device has no machine check.
       if (device === undefined && !poolGateOpen(gate, settingsFor(ctx.settings, hostId), pool, manual, ctx.now, freshAway(hostId))) {
@@ -254,10 +334,19 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       grantedAt: ctx.now, lastHeartbeatAt: ctx.now, expiresAt: 0, warnedAt: null,
       uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === request.hostId ? {} : { homeHostId: request.hostId }) };
     refresh(lease);
+    // Per run: the preferred host first, then the use's own local reason, then an auto run kept local by another run of the request, then why the preferred host was not taken.
+    const auto = request.place === "auto" || !!request.spill;
+    const reasonOf = (use?: Use): PlaceReason => hostId === prefer ? "preferred" : use?.why ?? (use && !auto ? "held-lease" : auto ? preferBlock(request.needs) ?? "prefer-busy" : "direct");
+    if (pool === "heavy") {
+      Object.assign(lease, { placement: hostId === request.hostId ? "local" : "remote", placeReason: reasonOf(lease.autoRelease ? lease.uses?.[0] : undefined), ...(prefer ? { preferHost: prefer } : {}) });
+      for (const use of lease.uses ?? []) use.placeReason = reasonOf(use);
+    }
     state.leases.push(lease);
     state.requests = state.requests.filter(r => r.id !== requestId);
     if (device === undefined && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
-    audit("grant", { ...fields(lease), manual });
+    audit("grant", { ...fields(lease), manual, ...(lease.placement ? { placement: lease.placement, placeReason: lease.placeReason, ...(prefer ? { preferHost: prefer } : {}) } : {}) });
+    // A plain request is a run of its own, and so is each use that joined it; an acquire lease whose waiters all detached has no run yet (its waiter's return is the run).
+    if (pool === "heavy") for (const use of [...(lease.autoRelease ? [] : [undefined]), ...(lease.uses ?? [])]) recordPlace(lease, use?.placeReason ?? lease.placeReason!, request.needs, use);
     const message: NotificationMessage = { title: "Slot granted", lines: [{ value: lease.job }, { label: "Lease", value: `\`${lease.id}\` · ${slotName(lease)} slot ${index}` }], hint: `Run heavy commands through \`slots-run\` (\`bb slots wrapper\`); release with \`bb slots release ${lease.id}\`.` };
     // A live use means a waiter (slots-run, acquire RPC) already sees the grant; a message would only cost a turn.
     if (!lease.uses?.length) notify(lease.holderThreadId, "grant", message);
@@ -341,29 +430,36 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const lease = state.leases.find(l => serves(l, input.hostId, input.pool, input.device) && (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
+      if (lease && input.pool === "heavy" && state.hosts[lease.hostId]?.clockHold) { data = { kind: "busy" }; break; }
       if (lease && lease.hostId !== input.hostId && (place === "local" || !(input.needs ?? []).every(tool => (ctx.settings.hosts[lease.hostId]?.tools ?? ctx.settings.machineTools?.[lease.hostId] ?? []).includes(tool)))) { data = { kind: "busy" }; break; }
       let request = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId);
       if (request && input.pool === "heavy") {
         request.place = request.place === "local" || (!request.place && !request.spill) || place === "local" ? "local" : "auto";
         request.spill = request.place === "auto";
         request.needs = [...new Set([...(request.needs ?? []), ...(input.needs ?? [])])];
+        if (input.clockCheck) request.clockCheck = true;
       }
       if (!lease && !request) {
         request = { id: `req-${state.nextId++}`, hostId: input.hostId, pool: input.pool, threadId: input.threadId,
-          job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [] } : {}) };
+          job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [], ...(input.clockCheck ? { clockCheck: true } : {}) } : {}) };
         state.requests.push(request);
         audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       }
       const target = lease ?? request!;
-      const use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
-        expiresAt: ctx.now + settingsFor(ctx.settings, input.hostId).heartbeatIntervalMs };
+      const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
+      const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
+        expiresAt: ctx.now + settingsFor(ctx.settings, input.hostId).heartbeatIntervalMs, ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}) };
       (target.uses ??= []).push(use); target.graceUntil = null;
       if (!lease && (target.pool === "local-model" || (request!.place === "auto" || request!.spill) || gateless(target.hostId))) {
         schedule();
         const granted = state.leases.find(l => l.requestId === target.id);
         if (granted) { data = { kind: "leased", lease: granted, useId: use.id }; break; }
       }
-      if (lease) { refresh(lease); lease.expiresAt = Math.max(lease.expiresAt, use.expiresAt); data = { kind: "leased", lease, useId: use.id }; }
+      if (lease) {
+        refresh(lease); lease.expiresAt = Math.max(lease.expiresAt, use.expiresAt);
+        if (lease.pool === "heavy") { use.placeReason = lease.hostId === prefer ? "preferred" : use.why ?? "held-lease"; recordPlace(lease, use.placeReason, input.needs, use); }
+        data = { kind: "leased", lease, useId: use.id };
+      }
       else data = { kind: "queued", request: request!, useId: use.id };
       break;
     }
@@ -513,6 +609,85 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       }
       data = { devices: deviceList(state, input.hostId) }; break;
     }
+    case "clockBegin": case "clockStep": case "clockEnd": case "clockConfirm": {
+      const found = findUse(input.useId);
+      if (!found) return fail("not-found", "Use not found or not granted yet; the clock check starts once the use holds a lease");
+      if (found.use.threadId !== input.threadId) return fail("forbidden", "Use belongs to another thread");
+      if (found.lease.pool !== "heavy") return fail("invalid-input", "The Docker clock check applies only to heavy work");
+      const hostId = found.lease.hostId, h = host(hostId), hold = h.clockHold;
+      const owned = hold?.useId === input.useId && hold.state !== "unconfirmed";
+      if (input.type === "clockBegin") {
+        if (!/^[a-z0-9]{24}$/.test(input.token)) return fail("invalid-input", "Invalid clock token");
+        // A run that passed its check may be running its command; letting it look pending again would allow a step under it.
+        if (found.use.clock === "done") return fail("invalid-input", "This run already passed its clock check and may be running; start a new run for another check");
+        found.use.clock = "pending";
+        if (hold?.state === "unconfirmed") data = { kind: "confirm", token: hold.token, ...(hold.profile ? { profile: hold.profile } : {}), ...(hold.machineId ? { machineId: hold.machineId } : {}) };
+        else if (hold && !owned) data = { kind: "wait" };
+        else {
+          h.clockHold ??= { useId: input.useId, leaseId: found.lease.id, threadId: input.threadId, token: input.token, state: "probing", since: ctx.now };
+          data = { kind: "held", token: h.clockHold.token, canStep: canStep(hostId, input.useId) };
+        }
+      } else if (input.type === "clockStep") {
+        if (!/^[A-Za-z0-9._-]{1,64}$/.test(input.profile) || !/^[0-9a-f]{32}$/.test(input.machineId)) return fail("invalid-input", "Invalid Colima profile or machine id");
+        if (!owned) data = { kind: "refused", reason: "the clock check is not held by this use" };
+        else if (!canStep(hostId, input.useId)) data = { kind: "refused", reason: "another run on this machine may be running" };
+        else { Object.assign(hold!, { state: "stepping", profile: input.profile, machineId: input.machineId }); data = { kind: "stepping" }; }
+      } else if (input.type === "clockEnd") {
+        const range = (r?: [number, number]) => r === undefined || (r.length === 2 && r.every(Number.isSafeInteger) && r[0] <= r[1]);
+        if (!(CLOCK_RESULTS.slice(0, 5) as readonly string[]).includes(input.result) || !STEP_STATES.includes(input.stepState) || !range(input.beforeUs) || !range(input.afterUs) ||
+            (input.offsetUs !== undefined && !Number.isSafeInteger(input.offsetUs)) || (input.detail?.length ?? 0) > 200) return fail("invalid-input", "Invalid clock check report");
+        const passed = input.result === "in-range" || input.result === "synced";
+        if (!owned && (passed || input.stepState !== "none")) return fail("invalid-input", "A passing clock check or a clock step needs the clock check held by this use");
+        if (owned && hold!.state === "probing" && input.stepState !== "none") return fail("invalid-input", "Report a clock step only after clockStep");
+        if (passed) found.use.clock = "done";
+        const record: ClockRecord = { result: input.result, stepState: input.stepState, ...(owned && input.stepState !== "none" ? { token: hold!.token } : {}),
+          ...(input.beforeUs ? { beforeUs: input.beforeUs } : {}), ...(input.afterUs ? { afterUs: input.afterUs } : {}), ...(input.offsetUs !== undefined ? { offsetUs: input.offsetUs } : {}), ...(input.detail ? { detail: input.detail } : {}) };
+        if (!(input.result === "in-range" && input.stepState === "none")) clockAudit(hostId, input.threadId, input.useId, record);
+        if (owned && input.stepState === "unknown") unconfirm(hostId, "the step's end is unknown and its token could not be closed");
+        else if (owned) { delete h.clockHold; schedule(); }
+      } else {
+        if (hold?.state !== "unconfirmed" || hold.token !== input.token) return fail("invalid-input", "No unconfirmed clock step with this token on this machine");
+        delete h.clockHold;
+        clockAudit(hostId, input.threadId, input.useId, { result: "confirmed", token: input.token, detail: `closed in the VM by ${input.useId}` });
+      }
+      break;
+    }
+    case "digest": {
+      // The first call starts the count; afterwards one digest per 24 h covering everything since the last one (a longer pause too), none for an empty period.
+      if (state.lastDigestAt === undefined || ctx.now - state.lastDigestAt >= DAY) {
+        const first = state.lastDigestAt === undefined, since = state.lastDigestAt ?? ctx.now;
+        state.lastDigestAt = ctx.now;
+        if (first) break;
+        const summary = placementSummary(input.events, since, ctx.now + 1, voidedRuns(input.events));
+        const voided = voidedRuns(input.events);
+        const avoidable = input.events.filter(e => e.type === "place" && e.avoidable && e.at >= since && e.at <= ctx.now && !(e.useId && voided.has(e.useId)));
+        const clocks = input.events.filter(e => e.type === "clock-resync" && e.at >= since && e.at <= ctx.now && e.clock && QUIET_CLOCK.has(e.clock.result));
+        if (!summary.total && !clocks.length) break;
+        const count = <T>(items: T[], key: (item: T) => string) => [...items.reduce((m, item) => m.set(key(item), (m.get(key(item)) ?? 0) + 1), new Map<string, number>())].sort((a, b) => b[1] - a[1]);
+        const free = avoidable.map(e => e.preferFree ?? 0);
+        const lines = [
+          { label: "Runs", value: Object.entries(summary.hosts).sort((a, b) => b[1] - a[1]).map(([h, n]) => `\`${h}\` ${n} (${Math.round(n / summary.total * 100)}%)`).join(" · ") || "none" },
+          ...(avoidable.length ? [
+            { label: "Avoidable", value: `${avoidable.length} of ${summary.total}: ${count(avoidable, e => e.placeReason!).map(([r, n]) => `${r} ${n}`).join(", ")}` },
+            { label: "Jobs", value: count(avoidable, e => (e.job ?? "").slice(0, 80)).slice(0, 5).map(([job, n]) => `${job || "(no job)"} ×${n}`).join("; ") },
+            { label: "Preferred host", value: `${Math.min(...free)}–${Math.max(...free)} free heavy slots at those runs` },
+          ] : []),
+          ...(clocks.length ? [{ label: "Clock", value: count(clocks, e => `\`${e.hostId}\` ${e.clock!.result}`).map(([k, n]) => `${k} ${n}`).join(", ") }] : []),
+        ];
+        audit("placement-digest", { hostId: input.hostId, reason: lines.map(l => `${l.label}: ${l.value}`).join("; ").slice(0, 2000) });
+        observer(input.hostId, "placement-digest", { title: `Heavy work, last ${Math.round((ctx.now - since) / 3_600_000)} h`, lines, hint: "Per run: `bb slots placement --since 24h` and `bb slots log`." });
+      }
+      break;
+    }
+    case "clockRelease": {
+      if (!text(input.reason)) return fail("invalid-input", "Release reason required: --reason \"what you checked by hand\"");
+      const hold = state.hosts[input.hostId]?.clockHold;
+      if (!hold) return fail("not-found", "No Docker clock check on this machine");
+      delete state.hosts[input.hostId].clockHold;
+      clockAudit(input.hostId, hold.threadId, hold.useId, { result: "released", token: hold.token, detail: input.reason.trim().slice(0, 200) });
+      schedule();
+      break;
+    }
     case "tick": {
       for (const target of [...state.requests, ...state.leases]) {
         const expired = (target.uses ?? []).filter(u => ctx.now >= u.expiresAt);
@@ -594,6 +769,12 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   for (const l of state.leases.filter(l => l.pool === "heavy")) {
     const old = original.leases.find(o => o.id === l.id);
     if (!old || old.holderThreadId !== l.holderThreadId) { l.idle = { since: null, alerted: false }; l.holdingSince = ctx.now; }
+  }
+  // A clock check whose run ended: before its step nothing can change the clock; during it, the step may still land.
+  for (const [hostId, h] of Object.entries(state.hosts)) {
+    const hold = h.clockHold;
+    if (!hold || hold.state === "unconfirmed" || state.leases.some(l => l.hostId === hostId && l.uses?.some(u => u.id === hold.useId))) continue;
+    if (hold.state === "probing") { delete h.clockHold; schedule(); } else unconfirm(hostId, "the run ended during the clock step");
   }
   if (original.leases.some(l => !state.leases.some(current => current.id === l.id)) || original.requests.some(r => r.pool === "local-model" && !state.requests.some(current => current.id === r.id))) schedule();
   cleanupPorts();

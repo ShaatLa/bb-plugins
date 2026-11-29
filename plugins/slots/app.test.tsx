@@ -356,7 +356,7 @@ test("keeps summary values compact and shows clamped-setting warnings", async ()
 const settingValues = { heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, memFreeMinPct: 20, loadMax: 18, gateSamples: 2,
   gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEvents: "warn,expire",
   observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto",
-  watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120, idleLeaseMinutes: 30, remoteHosts: "", dockerClockSkewLimitMs: 20 };
+  watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120, idleLeaseMinutes: 30, remoteHosts: "", dockerClockSkewLimitMs: 20, dockerClockResync: "on" };
 const form = (values: Record<string, unknown>, extra: Record<string, unknown> = {}) =>
   ({ cores: 18, heavyDefault: 4, values, defaults: settingValues, maxima: { localModelCapacity: 16 }, setKeys: [], ...extra });
 const pick = async (combobox: HTMLElement, name: string) => {
@@ -634,4 +634,27 @@ test("an offline machine is not counted in the heavy tile, but its queued reques
   const slot = render(() => ({ ok: true, data }));
   await slot.findByText("Build box · offline");
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots1 of 4 in use3 waiting");
+});
+
+test("shows why each heavy lease runs where it does and the last 24 h share per machine", async () => {
+  const heavy = fixture.pools[0];
+  const lease = { ...heavy.leases[0], placement: "local" as const, placeReason: "flag" as const, preferHost: "host_example",
+    uses: [{ id: "use-1", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "flag" as const }, { id: "use-2", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "held-lease" as const }] };
+  const view: StatusView = { ...fixture, leaseHosts: { laptop: { pools: ["heavy"], name: null }, host_example: { pools: ["heavy"], name: "Studio" } },
+    pools: [{ ...heavy, leases: [lease] }, ...fixture.pools.slice(1)],
+    audit: [...fixture.audit, { seq: 4, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", placement: "local", placeReason: "flag", avoidable: true, useId: "use-1" }],
+    placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
+      byHost: { laptop: { flag: 2, "docker-clock": 1 }, host_example: { preferred: 1 } } } };
+  const slot = render(() => ({ ok: true, data: view }));
+  expect(await slot.findByText("Here because: slots-run --local · runs: joined a held lease ×1")).toBeTruthy();
+  const day = await slot.findByRole("region", { name: "Heavy work in the last 24 hours" });
+  expect(day.textContent).toContain("This Mac3 runs · 75%");
+  expect(day.textContent).toContain("slots-run --local 2 · Docker clock skew 1");
+  expect(day.textContent).toContain("Studio1 run · 25%");
+  expect(day.textContent).toContain("2 runs could have gone to the preferred host while it had room.");
+  expect(within(day).getByRole("img", { name: "75% of heavy runs" })).toBeTruthy();
+  expect((await slot.findByText("QA checks ran heavy work on This Mac: slots-run --local (avoidable)"))).toBeTruthy();
+  cleanup();
+  const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0 } } }));
+  expect(await none.findByText("No heavy runs in the last 24 hours.")).toBeTruthy();
 });

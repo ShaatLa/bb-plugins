@@ -194,6 +194,9 @@ export function SlotsSettings() {
       </SettingsRowList></SettingsSection>
       <SettingsSection title="Remote jobs"><SettingsRowList>
         {number("dockerClockSkewLimitMs", "Docker clock skew limit (ms)", 1, Number.MAX_SAFE_INTEGER, "Applies to remote jobs that opt in to the Docker clock check.")}
+        <Row label="Docker clock resync" description="When the check finds the remote Colima clock out of range, step that VM's clock once and check again before running there. Off keeps the run on this Mac.">
+          <Choice label="Docker clock resync" value={String(values.dockerClockResync)} fallback={String(defaults.dockerClockResync)} options={[["on", "On"], ["off", "Off"]]} onChange={value => apply("dockerClockResync", value)} />
+        </Row>
       </SettingsRowList></SettingsSection>
       <Collapsible title="Load watch" summary={values.watchPolicy === "off" ? "Off" : `Warn · ${values.watchCores} cores for ${values.watchWindowSeconds} s · idle notice ${minutes(Number(values.idleLeaseMinutes))}`}>
         <Row label="Policy" description="Warns when processes in a session's checkout use many cores for a while without a heavy slot. Reads only process ids, start times, CPU time and working directories.">

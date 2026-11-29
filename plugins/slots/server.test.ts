@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
-import { mkdtemp, rm, readFile, writeFile, mkdir } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -220,8 +220,9 @@ it("renders short human CLI output while preserving JSON envelopes", async () =>
   await h.grant();
   const status = await h.harness.behavior.runCli(["status"]);
   expect(status.stdout).toContain("heavy · 1/4 slots held · 0 queued"); expect(status.stdout).toContain("Title a");
-  const log = await h.harness.behavior.runCli(["log", "--limit", "1"]);
+  const log = await h.harness.behavior.runCli(["log", "--limit", "2"]);
   expect(log.stdout).toContain("2026-11-07T12:00:15.000Z · grant");
+  expect(log.stdout).toMatch(/· place · heavy · req-\d+ · lease-\d+ · a · local direct$/m);
   const json = await h.harness.behavior.runCli(["status", "--json"]);
   expect(JSON.parse(json.stdout!)).toMatchObject({ ok: true, data: { titles: { a: "Title a" } } });
 });
@@ -981,4 +982,74 @@ describe("admin tools only for the observer", () => {
     expect(await run({ key: "loadMax" })).toEqual(await h.invoke("config", { operation: "get", key: "loadMax" }));
     expect(await run({})).toEqual(await h.invoke("config", { operation: "show" }));
   });
+});
+it("reports the last 24 h of heavy runs in status, rebuilt from disk after a restart, and any window through placement", async () => {
+  const h = await setup();
+  await h.grant("a");
+  const day = (await h.view()).placementDay;
+  expect(day).toMatchObject({ total: 1, hosts: { local: 1 }, reasons: { direct: 1 }, avoidable: 0 });
+  const restored = await setup(h.path);
+  restored.advance(60_000); // the restarted clock starts at 12:00 again, before the grant
+  expect((await restored.view()).placementDay).toMatchObject({ total: 1, hosts: { local: 1 }, reasons: { direct: 1 } });
+  const cli = await restored.harness.behavior.runCli(["status"]);
+  expect(cli.stdout).toContain("heavy 24h · This Mac 1 (100%) · reasons: direct 1 · avoidable 0");
+  const window = await restored.harness.behavior.runCli(["placement", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T11:30:00Z", "--json"]);
+  expect(JSON.parse(window.stdout!)).toMatchObject({ ok: true, data: { total: 0 } });
+  const all = await restored.harness.behavior.runCli(["placement", "--since", "2026-11-07T11:00:00Z"]);
+  expect(all.stdout).toContain("local 1 (100%)");
+  expect((await restored.harness.behavior.runCli(["placement", "--until", "tomorrow"])).exitCode).toBe(1);
+});
+
+it("keeps a place event through an audit write failure or a crash before the outbox is cleared, and counts it once", async () => {
+  const lines = async (path: string) => (await Promise.all((await readdir(path)).filter(n => n.endsWith(".jsonl")).map(n => readFile(join(path, n), "utf8")))).join("").split("\n").filter(l => l.includes('"type":"place"'));
+  const failed = await setup();
+  const audit = failed.runtime.store.audit.bind(failed.runtime.store);
+  vi.spyOn(failed.runtime.store, "audit").mockImplementation(async event => { if (event.type === "place") throw new Error("disk full"); return audit(event); });
+  await failed.grant("a");
+  expect(await lines(failed.path)).toHaveLength(0);
+  const afterFailure = await setup(failed.path); afterFailure.advance(60_000);
+  expect((await afterFailure.view()).placementDay).toMatchObject({ total: 1 });
+  expect(await lines(failed.path)).toHaveLength(1);
+  const crashed = await setup();
+  const save = crashed.runtime.store.save.bind(crashed.runtime.store);
+  vi.spyOn(crashed.runtime.store, "save").mockImplementation(async serialized => { if (serialized.includes('"placeOutbox":[]')) throw new Error("crash"); return save(serialized); });
+  await crashed.grant("a");
+  expect(await lines(crashed.path)).toHaveLength(1);
+  const afterCrash = await setup(crashed.path); afterCrash.advance(60_000);
+  expect((await afterCrash.view()).placementDay).toMatchObject({ total: 1 });
+  expect(await lines(crashed.path)).toHaveLength(1);
+});
+it("reads and changes the native Docker clock resync setting, and gives each clock check a fresh token", async () => {
+  const h = await setup();
+  const read = async () => JSON.parse((await h.harness.behavior.runCli(["config", "get", "dockerClockResync", "--json"])).stdout ?? "");
+  expect(await read()).toMatchObject({ ok: true, data: { key: "dockerClockResync", value: "on", default: "on" } });
+  expect((await h.harness.behavior.runCli(["config", "set", "dockerClockResync", "off"])).exitCode).toBe(0);
+  expect(await read()).toMatchObject({ ok: true, data: { value: "off", set: true } });
+  expect(await h.invoke("settingsWrite", { values: { dockerClockResync: "maybe" } })).toMatchObject({ ok: false });
+  expect((await h.harness.behavior.runCli(["config", "unset", "dockerClockResync"])).exitCode).toBe(0);
+  expect(await read()).toMatchObject({ ok: true, data: { value: "on" } });
+  const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "db suite", estMs: 60000, place: "local", clockCheck: true }) as Result<{ useId: string }>;
+  await h.invoke("gate", { threadId: "a", hostId: "local" }); h.advance(15000); await h.invoke("gate", { threadId: "a", hostId: "local" });
+  const useId = (acquired as { ok: true; data: { useId: string } }).data.useId;
+  const begun = await h.harness.behavior.runCli(["clock", "begin", "--use", useId, "--json"], { threadId: "a" });
+  expect(JSON.parse(begun.stdout!)).toMatchObject({ ok: true, data: { kind: "held", token: expect.stringMatching(/^[a-z0-9]{24}$/), canStep: true } });
+  const ended = await h.harness.behavior.runCli(["clock", "end", "--use", useId, "--result", "skipped", "--step-state", "none", "--before=-30000,-20001", "--detail", "resync off", "--json"], { threadId: "a" });
+  expect(JSON.parse(ended.stdout!)).toEqual({ ok: true, data: null });
+  const log = await h.harness.behavior.runCli(["log", "--limit", "1"]);
+  expect(log.stdout).toContain("clock-resync");
+  expect(log.stdout).toContain("clock skipped -30000..-20001 µs");
+  expect((await h.harness.behavior.runCli(["clock", "release", "--host", "local"])).exitCode).toBe(1);
+});
+
+it("sends the placement digest for the whole time since the last one, read from disk after more than a day offline", async () => {
+  const h = await setup();
+  await h.configure({ observerThreadId: "b" });
+  const saved = async (path: string) => JSON.parse(await readFile(join(path, "state.json"), "utf8"));
+  await h.samplerPass(async () => (await saved(h.path)).lastDigestAt !== undefined); // the first pass starts the count
+  await h.grant("a");
+  const restarted = await setup(h.path);
+  restarted.advance(3 * 86_400_000);
+  await restarted.samplerPass(async () => (restarted.send.mock.calls as unknown[][]).some(call => JSON.stringify(call).includes("Heavy work, last 72 h")));
+  const text = JSON.stringify((restarted.send.mock.calls as unknown[][]).find(call => JSON.stringify(call).includes("Heavy work, last 72 h")));
+  expect(text).toContain("`local` 1 (100%)");
 });

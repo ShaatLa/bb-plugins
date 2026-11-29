@@ -55,6 +55,7 @@ export function parseSince(value: string, now: number): number {
   if (!Number.isFinite(at) || at < 0) throw new Error("since must be a duration (2h) or ISO timestamp");
   return at;
 }
+export const placeKey = (e: AuditEvent) => `${e.seq}:${e.at}:${e.useId ?? e.leaseId}`;
 export class DiskStore {
   lastSaved?: string;
   constructor(readonly dir: string) {}
@@ -92,16 +93,32 @@ export class DiskStore {
   }
   async logs(since: number, limit: number, now: number, hostId?: string): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [];
-    for (const name of await this.prune(now)) {
-      const lines = createInterface({ input: createReadStream(join(this.dir, name)), crlfDelay: Infinity });
-      for await (const line of lines) {
-        if (!line) continue;
-        const event = JSON.parse(line) as AuditEvent;
-        if (event.at >= since && (!hostId || event.hostId === hostId)) {
-          result.push(event); if (result.length > limit) result.shift();
-        }
+    for await (const event of this.events(now)) {
+      if (event.at >= since && (!hostId || event.hostId === hostId)) {
+        result.push(event); if (result.length > limit) result.shift();
       }
     }
     return result;
+  }
+  /** Every retained `place` event (one per heavy run), oldest first; a copy replayed after a crash is read once. */
+  async places(now: number): Promise<AuditEvent[]> {
+    const result: AuditEvent[] = [], seen = new Set<string>();
+    for await (const event of this.events(now, '"type":"place"')) {
+      const key = placeKey(event);
+      if (event.type === "place" && !seen.has(key)) { seen.add(key); result.push(event); }
+    }
+    return result;
+  }
+  /** Every retained `clock-resync` event, oldest first. */
+  async clocks(now: number): Promise<AuditEvent[]> {
+    const result: AuditEvent[] = [];
+    for await (const event of this.events(now, '"type":"clock-resync"')) if (event.type === "clock-resync") result.push(event);
+    return result;
+  }
+  private async *events(now: number, contains?: string): AsyncGenerator<AuditEvent> {
+    for (const name of await this.prune(now)) {
+      const lines = createInterface({ input: createReadStream(join(this.dir, name)), crlfDelay: Infinity });
+      for await (const line of lines) if (line && (!contains || line.includes(contains))) yield JSON.parse(line) as AuditEvent;
+    }
   }
 }

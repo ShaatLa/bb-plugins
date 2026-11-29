@@ -2,13 +2,17 @@ import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type Pl
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
-import type { Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { presenceText } from "./contract.js";
+import type { PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
+import { presenceText, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
-const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}`;
+const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
+/** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
+export const placementLine = (summary: PlacementSummary, name: (hostId: string) => string, label = "heavy 24h") => summary.total === 0 ? `${label} · no heavy runs` : [label,
+  ...Object.entries(summary.hosts).sort((a, b) => b[1] - a[1]).map(([host, n]) => `${name(host)} ${n} (${Math.round(n / summary.total * 100)}%)`),
+  `reasons: ${Object.entries(summary.reasons).sort((a, b) => b[1]! - a[1]!).map(([reason, n]) => `${reason} ${n}`).join(", ")}`, `avoidable ${summary.avoidable}`].join(" · ");
 function humanOutput(method: string, data: unknown): string {
   switch (method) {
     case "config": return "key" in (data as object) ? `${(data as SettingView).key} = ${(data as SettingView).value}` : Object.entries((data as SettingsFormView).values).map(([key, value]) => `${key} = ${value}`).join("\n");
@@ -35,12 +39,12 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
-      ])].join("\n");
+      ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : [])].join("\n");
     }
     case "log": {
       const { events } = data as { events: AuditEvent[] };
       return events.length ? events.map(e => [new Date(e.at).toISOString(), e.type, e.pool, e.requestId, e.leaseId,
-        e.threadId, e.port, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
+        e.threadId, e.useId, e.port, e.clock ? `clock ${e.clock.result}${e.clock.stepState && e.clock.stepState !== "none" ? ` step ${e.clock.stepState}` : ""}${e.clock.beforeUs ? ` ${e.clock.beforeUs.join("..")}` : ""}${e.clock.afterUs ? ` → ${e.clock.afterUs.join("..")} µs` : e.clock.beforeUs ? " µs" : ""}` : undefined, e.placement ? `${e.placement} ${e.placeReason}${e.avoidable ? " avoidable" : ""}${e.retryOf ? ` retry of ${e.retryOf}` : ""}` : undefined, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
         e.reason ? line(e.reason) : undefined].filter(v => v !== undefined).join(" · ")).join("\n") : "No events.";
     }
     case "release": case "revoke": {
@@ -52,6 +56,14 @@ function humanOutput(method: string, data: unknown): string {
     case "port": return `Port ${(data as { port: number }).port}`;
     case "prioritize": return `${(data as SlotRequest).id} priority ${(data as SlotRequest).priority}`;
     case "setCapacity": return `Capacity ${plural((data as { capacity: number }).capacity, "slot")}`;
+    case "clock": {
+      const outcome = data as { kind?: string; token?: string; canStep?: boolean; reason?: string } | null;
+      return !outcome ? "Done." : outcome.kind === "held" ? `held ${outcome.token} canStep ${outcome.canStep}` : outcome.kind === "refused" ? `refused: ${outcome.reason}` : outcome.kind ?? "Done.";
+    }
+    case "placement": {
+      const summary = data as PlacementSummary;
+      return placementLine(summary, host => host, `heavy ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
+    }
     default: return "Done.";
   }
 }
@@ -165,12 +177,15 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       local: { type: "boolean", description: "Stay on this machine" },
       needs: { type: "string", description: "Comma-separated required tools" },
       spill: { type: "boolean", description: "heavy only: when this machine is full, allow a lease on another configured machine (slots-run then runs the command there)" },
+      why: { type: "enum", values: [...WRAPPER_REASONS], description: "slots-run only: why this heavy run stays local" },
+      "retry-of": { type: "string", description: "slots-run only: the remote use this local retry replaces" },
+      "clock-check": { type: "boolean", description: "slots-run only: this run checks the remote Docker clock first" },
       timeout: { type: "duration", defaultUnit: "m", description: "Wait deadline (default 30m, maximum 60m)" },
     }, async run(i, c) {
       if (i.options.thread && c.threadId && i.options.thread !== c.threadId) return renderResult("acquire", foreign(c.threadId), !!i.options.json);
       const o = i.options, caller = o.thread ?? c.threadId, timeout = o.timeout ?? 1800000;
       if (timeout <= 0 || timeout > 3600000) return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "timeout must be positive and at most 60m" } }, !!o.json);
-      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), place: o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place ?? "local", ...(o.needs ? { needs: o.needs.split(",") } : {}) };
+      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), place: o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place ?? "local", ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
       const deadline = Date.now() + timeout;
       let result = await call("acquire", params, c);
       while (result.ok && (result.data as UseOutcome).kind === "busy" && Date.now() < deadline && !c.signal?.aborted) {
@@ -261,6 +276,35 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
           if (!hostId) return renderResult("setCapacity", { ok: false, error: { code: "not-found", message: `Machine ${i.options.host} is not in remoteHosts; add it with \`bb slots config set remoteHosts <host_id>=<n>\`` } }, !!i.options.json);
         }
         return renderResult("setCapacity", await call("setCapacity", { pool: i.options.pool, capacity: i.options["with-model"] ?? Number(i.positionals.count), ...(i.options["with-model"] !== undefined ? { withModel: true } : {}), ...(hostId ? { hostId } : {}) },c,false), !!i.options.json); } }),
+    clock: cliCommand({ summary: "Docker clock check of a remote run (slots-run uses begin, step, end and confirm); release is for the manager only", options: { json, thread,
+        use: { type: "string", description: "Use ID" }, profile: { type: "string", description: "Colima profile" }, "machine-id": { type: "string", description: "VM /etc/machine-id" },
+        result: { type: "enum", values: ["in-range", "synced", "still-skewed", "failed", "skipped"], description: "Check result" }, "step-state": { type: "enum", values: ["none", "finished", "fenced", "unknown"], description: "What is known about the clock step" },
+        before: { type: "string", description: "Skew range before, low,high microseconds" }, after: { type: "string", description: "Skew range after, low,high microseconds" },
+        offset: { type: "string", description: "Applied step, microseconds" }, detail: { type: "string", description: "Short cause" }, token: { type: "string", description: "Clock token" },
+        host: { type: "string", description: "Machine (release)" }, reason: { type: "string", description: "What you checked by hand (release)" } },
+      positionals: [{ name: "operation", description: "begin, step, end, confirm or release", required: true }],
+      async run(i, c) {
+        const o = i.options, op = i.positionals.operation, json = !!o.json;
+        const bad = (message: string) => renderResult("clock", { ok: false, error: { code: "invalid-input", message } }, json);
+        const range = (value?: string) => value === undefined ? undefined : /^-?\d+,-?\d+$/.test(value) ? value.split(",").map(Number) as [number, number] : null;
+        if (op === "release") return o.host && o.reason ? renderResult("clock", await call("clockRelease", { hostId: o.host, reason: o.reason }, c, false), json) : bad("release needs --host and --reason");
+        if (!o.use) return bad(`${op} needs --use`);
+        const base = { threadId: o.thread, useId: o.use };
+        if (op === "begin") return renderResult("clock", await call("clockBegin", base, c), json);
+        if (op === "step") return o.profile && o["machine-id"] ? renderResult("clock", await call("clockStep", { ...base, profile: o.profile, machineId: o["machine-id"] }, c), json) : bad("step needs --profile and --machine-id");
+        if (op === "confirm") return o.token ? renderResult("clock", await call("clockConfirm", { ...base, token: o.token }, c), json) : bad("confirm needs --token");
+        if (op !== "end") return bad("operation must be begin, step, end, confirm or release");
+        const before = range(o.before), after = range(o.after);
+        if (!o.result || !o["step-state"] || before === null || after === null || (o.offset !== undefined && !/^-?\d+$/.test(o.offset))) return bad("end needs --result and --step-state; --before/--after take low,high and --offset an integer");
+        return renderResult("clock", await call("clockEnd", { ...base, result: o.result, stepState: o["step-state"], ...(before ? { beforeUs: before } : {}), ...(after ? { afterUs: after } : {}),
+          ...(o.offset !== undefined ? { offsetUs: Number(o.offset) } : {}), ...(o.detail ? { detail: o.detail.slice(0, 200) } : {}) }, c), json);
+      } }),
+    placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" } },
+      async run(i, c) {
+        const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;
+        if (until !== undefined && (!/^\d{4}-\d\d-\d\dT/.test(i.options.until!) || !Number.isFinite(until))) return renderResult("placement", { ok: false, error: { code: "invalid-input", message: "until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z" } }, !!i.options.json);
+        return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}) }, c, false), !!i.options.json);
+      } }),
     log: cliCommand({ summary: "Read audit JSONL (retained 14 days)", options: { json, since: { type: "string", description: "Duration (2h) or ISO UTC time" }, limit: { type: "integer", min: 1, max: 1000, description: "Maximum events (1–1000, default 100)" } },
       async run(i,c) { return renderResult("log", await call("log", { ...(i.options.since ? { since: parseSince(i.options.since, Date.now()) } : {}), ...(i.options.limit !== undefined ? { limit: i.options.limit } : {}) },c,false), !!i.options.json); } }),
   } }));

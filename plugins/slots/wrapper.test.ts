@@ -242,7 +242,17 @@ case "$1 $2" in
         else echo "use use-1 lease lease-2 renew 30"; fi ;;
       *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
     esac ;;
-  "slots config") printf '%s\\n' "$CLOCK_CONFIG" ;;
+  "slots config") case "$*" in *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
+  "slots clock")
+    case $3 in
+      begin) n=$(cat "$LOG.begins" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$LOG.begins"
+        if [ "$n" -ge 2 ] && [ -n "$CLOCK_BEGIN2" ]; then printf '%s\\n' "$CLOCK_BEGIN2"
+        elif [ -n "$CLOCK_BEGIN" ]; then printf '%s\\n' "$CLOCK_BEGIN"
+        else echo '{"ok":true,"data":{"kind":"held","token":"abcdefghijklmnopqrstuvwx","canStep":true}}'; fi ;;
+      step) if [ -n "$CLOCK_STEP" ]; then printf '%s\\n' "$CLOCK_STEP"; else echo '{"ok":true,"data":{"kind":"stepping"}}'; fi ;;
+      end) [ -z "$CLOCK_END_FAIL" ] || exit 1; echo '{"ok":true,"data":null}' ;;
+      *) echo '{"ok":true,"data":null}' ;;
+    esac ;;
   "file write")
     cat > "$last" || exit
     case "$last" in
@@ -256,8 +266,16 @@ case "$1 $2" in
   "file remove") rm -f "$last" ;;
   "terminal run") shift 2; while [ "$1" != -- ]; do
       if [ "$1" = --json ]; then
-        if [ -n "$CLOCK_READY" ]; then : > "$CLOCK_READY"; sleep 10; fi
-        printf '%s\\n' "$CLOCK_RESULT"
+        case "$*" in
+          *clock-skip*) printf '%s\\n' "$IDENT_RESULT" ;;
+          *"date -u -s"*) printf '%s\\n' "$STEP_RESULT" ;;
+          *"echo closed"*) n=$(cat "$LOG.closes" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$LOG.closes"
+            if [ "$n" -ge 2 ] && [ -n "$CLOSE_RESULT2" ]; then printf '%s\\n' "$CLOSE_RESULT2"; else printf '%s\\n' "$CLOSE_RESULT"; fi ;;
+          *)
+            if [ -n "$CLOCK_READY" ]; then : > "$CLOCK_READY"; sleep 10; fi
+            n=$(cat "$LOG.probes" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$LOG.probes"
+            if [ "$n" -ge 2 ] && [ -n "$CLOCK_RESULT2" ]; then printf '%s\\n' "$CLOCK_RESULT2"; else printf '%s\\n' "$CLOCK_RESULT"; fi ;;
+        esac
         exit 0
       fi
       [ "$1" = --id ] && id=$2; shift
@@ -739,3 +757,175 @@ it("forwards an interrupt to the command's process group and returns nothing", a
   expect((await readdir(w.dir)).some(f => f.endsWith(".ret.meta"))).toBe(true); expect(await exists(join(w.repo, "partial.txt"))).toBe(false);
   const next = w.sh("echo free"); expect(next.stdout).toBe("free\n"); // the lock is released
 }, 60000);
+
+it("tells acquire why a heavy run stays local", async () => {
+  const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
+  expect((await run(bb, 'true', '', ['--local'])).log).toContain('--place local --why flag');
+  expect((await run(bb, 'true', '', ['--local', '--pool', 'local-model'])).log).not.toContain('--why');
+  expect((await run(bb, 'true')).log).not.toContain('--why');
+  const w = await world();
+  const wrapper = join(import.meta.dirname, "slots-run.sh");
+  const outside = spawnSync("sh", [wrapper, "--est", "1m", "--job", "t", "--", "cat", "/etc/hosts"], { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(outside.status, outside.stderr).toBe(0);
+  const notGit = spawnSync("sh", [wrapper, "--local", "--est", "1m", "--job", "t", "--", "true"], { cwd: w.dir, env: w.env(), encoding: "utf8" });
+  expect(notGit.status, notGit.stderr).toBe(0);
+  const log = await w.log();
+  expect(log).toContain("--place local --why outside-path");
+  expect(log).toContain("--place local --why flag"); // the first reason is kept
+});
+
+it("names the abandoned remote use when it retries locally", async () => {
+  const w = await world();
+  const clock = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+    cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range 49000 101000") }),
+  });
+  expect(clock.status, clock.stderr).toBe(0);
+  expect(await w.log()).toContain("--place local --why docker-clock --retry-of use-1");
+  const unborn = join(w.dir, "unborn");
+  execFileSync("git", ["init", "-q", unborn]);
+  const setup = spawnSync("sh", w.args("true", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });
+  expect(setup.status, setup.stderr).toBe(0);
+  expect(await w.log()).toContain("--place local --why setup-failed --retry-of use-1");
+});
+
+// --- Docker clock resync on the remote Colima VM, under the machine's clock hold ---
+const MID = "0123456789abcdef0123456789abcdef", TOKEN = "abcdefghijklmnopqrstuvwx";
+const exitWith = (code: number, output = "") => JSON.stringify({ observation: "exited", exitCode: code, output });
+const resyncConfig = (value = "on") => JSON.stringify({ ok: true, data: { key: "dockerClockResync", value } });
+async function resync(extra: Record<string, string> = {}) {
+  const w = await world();
+  const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), { cwd: w.repo, encoding: "utf8", env: w.env({
+    CLOCK_CONFIG: clockConfig(), RESYNC_CONFIG: resyncConfig(), CLOCK_RESULT: clockResult("clock-range 62000 64000"), CLOCK_RESULT2: clockResult("clock-range -1000 1000"),
+    IDENT_RESULT: clockResult(`colima-vm default ${MID}`), STEP_RESULT: exitWith(0), ...extra }) });
+  const log = await w.log();
+  return { result, log, ends: log.split("\n").filter(l => l.startsWith("slots clock end ")) };
+}
+
+it("steps the Colima clock once and runs remotely when the re-probe fits", async () => {
+  const { result, log, ends } = await resync();
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("remote\n");
+  expect(result.stderr).toContain("stepped the Docker clock on host_example by -63000 µs");
+  expect(log).toMatch(/slots acquire .*--place auto --clock-check/);
+  expect(log).toContain(`slots clock step --use use-1 --profile default --machine-id ${MID} --json`);
+  expect(log).toContain(`[ "$(cat /etc/machine-id)" = ${MID} ]`);
+  expect(log).toContain(`closed.${TOKEN} ] || exit 75`);
+  expect(log).toContain("t=$((n - 63000000))");
+  expect(ends).toEqual(["slots clock end --use use-1 --result synced --step-state finished --before=62000,64000 --after=-1000,1000 --offset=63000 --json"]);
+  expect(log.indexOf("slots clock step")).toBeLessThan(log.indexOf("date -u -s"));
+  expect(log.indexOf("slots clock end")).toBeLessThan(log.indexOf("file write"));
+});
+
+it.each([
+  ["re-probe still out", { CLOCK_RESULT2: clockResult("clock-range 30000 31000") }, "--result still-skewed --step-state finished --before=62000,64000 --after=30000,31000"],
+  ["re-probe unknown", { CLOCK_RESULT2: clockResult("clock-unknown probe image unavailable") }, "--result failed --step-state finished --detail re-probe unknown: probe image unavailable"],
+  ["sudo failure", { STEP_RESULT: exitWith(1, "sudo: a password is required") }, "--result failed --step-state finished --detail step failed with exit 1"],
+  ["closed token", { STEP_RESULT: exitWith(75) }, "--result skipped --step-state finished --detail token closed"],
+  ["no flock", { STEP_RESULT: exitWith(76) }, "--result failed --step-state finished --detail flock unavailable"],
+  ["busy VM lock", { STEP_RESULT: exitWith(77) }, "--result failed --step-state finished --detail lock busy"],
+  ["engine not Colima", { IDENT_RESULT: clockResult("clock-skip Docker is not Colima") }, "--result skipped --step-state none --detail Docker is not Colima"],
+  ["no colima", { IDENT_RESULT: clockResult("clock-skip colima unavailable") }, "--result skipped --step-state none --detail colima unavailable"],
+  ["resync off", { RESYNC_CONFIG: resyncConfig("off") }, "--result skipped --step-state none --detail resync off"],
+  ["setting unreadable", { RESYNC_CONFIG: "" }, "--result skipped --step-state none --detail setting unavailable"],
+  ["step refused", { CLOCK_STEP: JSON.stringify({ ok: true, data: { kind: "refused", reason: "another run on this machine may be running" } }) }, "--result skipped --step-state none --detail step refused another run on this machine may be running"],
+  ["hold busy", { CLOCK_BEGIN: JSON.stringify({ ok: true, data: { kind: "wait" } }) }, "--result skipped --step-state none --detail hold busy"],
+  ["first probe unknown", { CLOCK_RESULT: clockResult("clock-unknown probe image unavailable") }, "--result skipped --step-state none --detail first probe unknown: probe image unavailable"],
+] as const)("keeps the run local after %s and records why", async (_case, extra, recorded) => {
+  const { result, log, ends } = await resync(extra);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("local\n");
+  expect(ends).toHaveLength(1);
+  expect(ends[0]).toContain(recorded);
+  expect(log).toContain("--place local --why docker-clock --retry-of use-1");
+  if (!["re-probe still out", "re-probe unknown", "sudo failure", "closed token", "no flock", "busy VM lock"].includes(_case)) expect(log).not.toContain("date -u -s");
+});
+
+it.each([
+  ["closed on the first try", { CLOSE_RESULT: exitWith(0, `closed ${TOKEN}\n`) }, "fenced", 1],
+  ["closed on the second try", { CLOSE_RESULT: exitWith(77), CLOSE_RESULT2: exitWith(0, `noise\nclosed ${TOKEN}\n`) }, "fenced", 2],
+  ["exit 0 without the closed line", { CLOSE_RESULT: exitWith(0, "done\n") }, "unknown", 2],
+  ["never closed", { CLOSE_RESULT: JSON.stringify({ observation: "timed-out", exitCode: null }) }, "unknown", 2],
+] as const)("fences a step whose end is unknown: %s", async (_case, extra, state, closes) => {
+  const { result, log, ends } = await resync({ STEP_RESULT: JSON.stringify({ observation: "timed-out", exitCode: null }), ...extra });
+  expect(result.stdout).toBe("local\n");
+  expect(ends).toEqual([expect.stringContaining(`--result failed --step-state ${state}`)]);
+  expect(log.split("\n").filter(l => l.startsWith("terminal run ") && l.includes("echo closed"))).toHaveLength(closes);
+});
+
+it("closes an unconfirmed token in the stored VM before its own check, or stays local", async () => {
+  const other = "fedcba9876543210fedcba9876543210", old = "zzzzzzzzzzzzzzzzzzzzzzzz";
+  const confirm = JSON.stringify({ ok: true, data: { kind: "confirm", token: old, profile: "other", machineId: other } });
+  const closed = await resync({ CLOCK_BEGIN: confirm, CLOCK_BEGIN2: JSON.stringify({ ok: true, data: { kind: "held", token: TOKEN, canStep: true } }), CLOSE_RESULT: exitWith(0, `closed ${old}\n`), CLOCK_RESULT: clockResult("clock-range -1000 1000") });
+  expect(closed.result.stdout).toBe("remote\n");
+  const close = closed.log.split("\n").find(l => l.includes("echo closed"))!;
+  expect(close).toContain(" sh other ");
+  expect(close).toContain(`= ${other} ]`);
+  expect(close).toContain(`closed.${old}`);
+  expect(closed.log).toContain(`slots clock confirm --use use-1 --token ${old} --json`);
+  expect(closed.ends).toEqual(["slots clock end --use use-1 --result in-range --step-state none --before=-1000,1000 --json"]);
+  const stuck = await resync({ CLOCK_BEGIN: confirm, CLOSE_RESULT: exitWith(79) });
+  expect(stuck.result.stdout).toBe("local\n");
+  expect(stuck.ends).toEqual([`slots clock end --use use-1 --result failed --step-state none --detail could not close token ${old} --json`]);
+  expect(stuck.log).not.toContain("slots clock confirm");
+});
+
+it("keeps the run local when the clock check cannot be recorded", async () => {
+  const { result, ends } = await resync({ CLOCK_RESULT: clockResult("clock-range -1000 1000"), CLOCK_END_FAIL: "1" });
+  expect(result.stdout).toBe("local\n");
+  expect(result.stderr).toContain("could not record the Docker clock check");
+  expect(ends).toHaveLength(3);
+});
+
+const hasFlock = spawnSync("sh", ["-c", "command -v flock"]).status === 0;
+it.skipIf(!hasFlock)("fences clock steps in the VM with its lock and a token marker that is never removed", async () => {
+  const text = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+  const template = (name: string) => new RegExp(`^${name}='(.*)'$`, "m").exec(text)![1];
+  const dir = await realpath(await mkdtemp(join(tmpdir(), "slots-vm-"))); dirs.push(dir);
+  const state = join(dir, "state"), mid = join(dir, "machine-id"), bin = join(dir, "bin"), sets = join(dir, "sets"), pause = join(dir, "paused");
+  await mkdir(bin); await writeFile(mid, MID + "\n"); await writeFile(sets, "");
+  // A fake date: reading time can pause while the step holds the VM lock; setting it is recorded instead of applied.
+  await writeFile(join(bin, "date"), `#!/bin/sh\ncase "$1" in +%s%N) if [ -n "$PAUSE" ]; then : > "$PAUSE"; sleep 2; fi; echo 1700000000000000000 ;; -u) echo "$3" >> "$SETS" ;; esac\n`); await chmod(join(bin, "date"), 0o755);
+  const script = (name: string, token = TOKEN) => template(name).replaceAll("/var/lib/bb-slots", state).replaceAll(" /var/lib ", ` ${dir} `).replaceAll("/etc/machine-id", mid).replaceAll("-w 20", "-w 1")
+    .replaceAll("__TOKEN__", token).replaceAll("__MID__", MID).replaceAll("__OFFSET__", "63000000");
+  const env = (extra: Record<string, string> = {}) => ({ ...process.env, PATH: `${bin}:${process.env.PATH}`, SETS: sets, ...extra });
+  const run = (name: string, token = TOKEN, extra: Record<string, string> = {}) => spawnSync("sh", ["-c", script(name, token)], { env: env(extra), encoding: "utf8" });
+  const stepped = async () => (await readFile(sets, "utf8")).split("\n").filter(Boolean).length;
+  expect(run("CLOCK_VM_STEP").status).toBe(0);
+  expect(await readFile(sets, "utf8")).toBe("@1699999999.937000000\n");
+  // A step paused after its check, still holding the lock, keeps the close from taking it.
+  const paused = spawn("sh", ["-c", script("CLOCK_VM_STEP")], { env: env({ PAUSE: pause }), stdio: "ignore" });
+  await waitFor(pause);
+  const blocked = run("CLOCK_VM_CLOSE");
+  expect(blocked.status).toBe(77); expect(blocked.stdout).not.toContain("closed");
+  // The in-flight step finishes its date before any close can pass.
+  expect(await exited(paused)).toBe(0);
+  expect(await stepped()).toBe(2);
+  const closed = run("CLOCK_VM_CLOSE");
+  expect(closed.status).toBe(0); expect(closed.stdout.trim().split("\n").at(-1)).toBe(`closed ${TOKEN}`);
+  // Every later step of the closed token leaves the clock alone, however long it was delayed.
+  const before = await stepped();
+  expect(run("CLOCK_VM_STEP").status).toBe(75);
+  const yearAgo = new Date(Date.now() - 366 * 86_400_000);
+  await utimes(join(state, `closed.${TOKEN}`), yearAgo, yearAgo); await utimes(join(state, "clock.lock"), yearAgo, yearAgo);
+  expect(run("CLOCK_VM_STEP").status).toBe(75);
+  expect(await stepped()).toBe(before);
+  // Another VM: neither the step nor the close acts.
+  await writeFile(mid, "fedcba9876543210fedcba9876543210\n");
+  expect(run("CLOCK_VM_STEP", "yyyyyyyyyyyyyyyyyyyyyyyy").status).toBe(79);
+  expect(run("CLOCK_VM_CLOSE", "yyyyyyyyyyyyyyyyyyyyyyyy").status).toBe(79);
+  await writeFile(mid, MID + "\n");
+  // The close makes the marker and both directory entries durable, and a failed sync is no close.
+  const syncBin = join(dir, "sync-bin"), synced = join(dir, "synced");
+  await mkdir(syncBin); await writeFile(join(syncBin, "sync"), `#!/bin/sh\necho "$*" >> "${synced}"\nexit \${SYNC_EXIT:-0}\n`); await chmod(join(syncBin, "sync"), 0o755);
+  const recorded = run("CLOCK_VM_CLOSE", "wwwwwwwwwwwwwwwwwwwwwwww", { PATH: `${syncBin}:${bin}:${process.env.PATH}` });
+  expect(recorded.status).toBe(0);
+  expect(await readFile(synced, "utf8")).toBe(`${join(state, "closed.wwwwwwwwwwwwwwwwwwwwwwww")} ${state} ${dir}\n`);
+  const failedSync = run("CLOCK_VM_CLOSE", "vvvvvvvvvvvvvvvvvvvvvvvv", { PATH: `${syncBin}:${bin}:${process.env.PATH}`, SYNC_EXIT: "1" });
+  expect(failedSync.status).toBe(78); expect(failedSync.stdout).not.toContain("closed");
+  // A marker that cannot be written is no close.
+  await chmod(state, 0o555);
+  try {
+    const readOnly = run("CLOCK_VM_CLOSE", "xxxxxxxxxxxxxxxxxxxxxxxx");
+    expect(readOnly.status).toBe(78); expect(readOnly.stdout).not.toContain("closed");
+  } finally { await chmod(state, 0o755); }
+});

@@ -2,8 +2,9 @@ import { formatNotification } from "../server.js";
 import type { Effect } from "../contract.js";
 const rendered = (effect: Effect | undefined) => effect?.type === "notify" ? formatNotification(effect) : "";
 import { describe, expect, it } from "vitest";
-import { DEFAULT_SETTINGS, type Context, type Input, type Settings, type Transition } from "../contract.js";
-import { apply, capacityFor, initialState, logSince, portCandidates, statusSnapshot, validateSettings } from "./index.js";
+import { DEFAULT_SETTINGS, type AuditEvent, type Context, type Input, type Settings, type Transition } from "../contract.js";
+import { stateSchema } from "../schemas.js";
+import { apply, capacityFor, initialState, logSince, placementSummary, portCandidates, statusSnapshot, validateSettings, voidedRuns } from "./index.js";
 
 const minute = 60_000;
 function harness(overrides: Partial<Settings> = {}) {
@@ -864,5 +865,304 @@ describe("owner away", () => {
     expect(held(h)).toEqual(["a", "b"]); // the reading is over a minute old: no check, as before probing
     const fresh = harness({ hosts: { r: remote } as unknown as Settings["hosts"] });
     fresh.request("x", "normal", "heavy", "r"); expect(held(fresh)).toEqual(["x"]); // never probed: works as before
+  });
+});
+
+describe("heavy run placement", () => {
+  const remote = (over: Record<string, unknown> = {}) => ({ ...structuredClone(DEFAULT_SETTINGS), hosts: undefined, capacities: { heavy: 2, "local-model": 0 }, gated: false, connected: true, tools: [], ...over });
+  const setup = (over: Partial<Settings> = {}, remoteOver: Record<string, unknown> = {}) => {
+    const h = harness({ preferHost: "r", observerThreadId: "obs", observerEvents: [...DEFAULT_SETTINGS.observerEvents, "avoidable-local"], hosts: { r: remote(remoteOver) } as unknown as Settings["hosts"], ...over });
+    h.sample(50, 1, "r"); h.open(); return h;
+  };
+  const acquire = (h: ReturnType<typeof harness>, threadId: string, extra: Record<string, unknown> = {}) =>
+    h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: `${threadId} suite`, estMs: minute, ...extra } as Input);
+  /** A local request waits for this Mac's check: two passing samples grant it; the effects of all three steps. */
+  const queued = (h: ReturnType<typeof harness>, threadId: string, extra: Record<string, unknown> = {}, ask = () => acquire(h, threadId, { place: "local", ...extra })): Transition => {
+    const steps = [ask(), h.sample(50, 1), (h.now += 15_000, h.sample(50, 1))];
+    return { ...steps[0], effects: steps.flatMap(s => s.effects) };
+  };
+  const places = (t: Transition) => t.effects.flatMap(e => e.type === "audit" && e.event.type === "place" ? [e.event] : []);
+  const alerts = (t: Transition) => t.effects.filter(e => e.type === "notify" && e.reason === "avoidable-local");
+
+  it("records one place per run with its reason, and the observer hears each avoidable one", () => {
+    const h = setup();
+    const remoteRun = acquire(h, "a", { place: "auto" });
+    expect(places(remoteRun)).toMatchObject([{ hostId: "r", placement: "remote", placeReason: "preferred", preferHost: "r", useId: expect.stringMatching(/^use-/) }]);
+    expect(h.state.leases[0]).toMatchObject({ placement: "remote", placeReason: "preferred", preferHost: "r" });
+    expect(remoteRun.effects.filter(e => e.type === "audit" && e.event.type === "grant")).toMatchObject([{ event: { placement: "remote" } }]);
+    const flag = queued(h, "b", { why: "flag" });
+    expect(places(flag)).toMatchObject([{ hostId: "h", placement: "local", placeReason: "flag", avoidable: true, job: "b suite", preferFree: 1 }]);
+    expect(alerts(flag)).toHaveLength(1);
+    expect(rendered(alerts(flag)[0])).toContain("had 1 free heavy slot");
+    const plain = queued(h, "p", {}, () => h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute }));
+    expect(places(plain)).toEqual([expect.objectContaining({ placeReason: "direct", leaseId: expect.any(String), avoidable: true })]);
+    expect(places(plain)[0].useId).toBeUndefined();
+    const held = acquire(h, "p", { place: "auto" });
+    expect(places(held)).toMatchObject([{ placeReason: "held-lease", avoidable: true }]);
+    expect(places(acquire(h, "p", { place: "local", why: "outside-path" }))).toMatchObject([{ placeReason: "outside-path" }]);
+    // A second run of a wrapper lease joins it: held-lease, but its root cause was already reported.
+    const joined = acquire(h, "b", { place: "auto" });
+    expect(places(joined)).toMatchObject([{ placeReason: "held-lease" }]);
+    expect(places(joined)[0].avoidable).toBeUndefined();
+    expect(alerts(joined)).toHaveLength(0);
+    // Every place counts once; grants are descriptive only.
+    expect(placementSummary(h.state.audit, 0, h.now + 1, voidedRuns(h.state.audit))).toMatchObject({ total: 6, hosts: { r: 1, h: 5 }, avoidable: 4, byHost: { h: { flag: 1, direct: 1, "held-lease": 2, "outside-path": 1 } } });
+  });
+
+  it("sends no message per avoidable run unless the observer opts in to avoidable-local", () => {
+    expect(DEFAULT_SETTINGS.observerEvents).not.toContain("avoidable-local");
+    const h = setup({ observerEvents: DEFAULT_SETTINGS.observerEvents });
+    const flag = queued(h, "b", { why: "flag" });
+    expect(places(flag)).toMatchObject([{ avoidable: true }]);
+    expect(alerts(flag)).toEqual([]);
+  });
+
+  it("sends one digest per 24 h with shares, avoidable reasons, top jobs, free slots and quiet clock results", () => {
+    const h = setup();
+    const digest = (events: AuditEvent[]) => h.send({ type: "digest", hostId: "h", events });
+    const digests = (t: Transition) => t.effects.filter(e => e.type === "notify" && e.reason === "placement-digest");
+    expect(digests(digest([]))).toEqual([]); // starts the count
+    expect(h.state.lastDigestAt).toBe(h.now);
+    h.now += 3_600_000;
+    const at = (n: number, over: Record<string, unknown>) => ({ seq: n, at: h.now - 10 + n, type: "place" as const, threadId: "t", placement: "local" as const, ...over }) as AuditEvent;
+    expect(digests(digest([at(1, { hostId: "h", placeReason: "flag", avoidable: true, job: "shard", preferFree: 2 })]))).toEqual([]); // not due yet
+    h.now += 86_400_000;
+    const events = [
+      at(1, { hostId: "h", placeReason: "flag", avoidable: true, job: "persistence shard", preferFree: 2, useId: "use-1" }),
+      at(2, { hostId: "h", placeReason: "flag", avoidable: true, job: "persistence shard", preferFree: 4, useId: "use-2" }),
+      at(3, { hostId: "h", placeReason: "direct", avoidable: true, job: "design review", preferFree: 1 }),
+      at(4, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-3" }),
+      at(5, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-4" }),
+      at(6, { hostId: "h", placeReason: "docker-clock", avoidable: true, job: "retried", preferFree: 3, useId: "use-5", retryOf: "use-4" }),
+      { seq: 7, at: h.now, type: "clock-resync", hostId: "r", clock: { result: "synced" } } as AuditEvent,
+      { seq: 8, at: h.now, type: "clock-resync", hostId: "r", clock: { result: "failed" } } as AuditEvent,
+    ];
+    const sent = digest(events);
+    const text = rendered(digests(sent)[0]);
+    expect(digests(sent)).toHaveLength(1);
+    expect(text).toContain("`h` 4 (80%) · `r` 1 (20%)");
+    expect(text).toContain("4 of 5: flag 2, direct 1, docker-clock 1");
+    expect(text).toContain("persistence shard ×2; design review ×1; retried ×1");
+    expect(text).toContain("1–4 free heavy slots at those runs");
+    expect(text).toContain("`r` synced 1");
+    expect(text).not.toContain("failed");
+    expect(h.state.audit.at(-1)).toMatchObject({ type: "placement-digest", hostId: "h" });
+    expect(digests(digest(events))).toEqual([]); // the next one is 24 h away
+    h.now += 86_400_000;
+    expect(digests(digest([]))).toEqual([]); // an empty day sends nothing
+    expect(stateSchema.parse(JSON.parse(JSON.stringify(h.state))).lastDigestAt).toBe(h.now);
+    // After three days without a digest (server off), one digest covers all of them.
+    const offline = h.now;
+    h.now += 3 * 86_400_000;
+    const late = digest([{ ...events[0], at: offline + 3_600_000 }, { ...events[3], at: h.now - 3_600_000 }]);
+    expect(rendered(digests(late)[0])).toContain("Heavy work, last 72 h");
+    expect(rendered(digests(late)[0])).toContain("`h` 1 (50%) · `r` 1 (50%)");
+  });
+
+  it("names why the preferred host was not taken, and nothing is avoidable without room there", () => {
+    const reason = (over: Partial<Settings>, remoteOver: Record<string, unknown>, extra: Record<string, unknown> = {}) => {
+      const h = setup(over, remoteOver);
+      if (remoteOver.memFree) h.sample(5, 1, "r");
+      const t = acquire(h, "a", { place: "auto", ...extra });
+      return places(t)[0];
+    };
+    expect(reason({ preferHost: undefined }, {})).toMatchObject({ placeReason: "no-prefer", placement: "local" });
+    expect(reason({ preferHost: "typo" }, {})).toMatchObject({ placeReason: "no-prefer" });
+    expect(reason({}, { connected: false })).toMatchObject({ placeReason: "prefer-offline" });
+    expect(reason({}, {}, { needs: ["go"] })).toMatchObject({ placeReason: "needs" });
+    expect(reason({}, { capacities: { heavy: 0, "local-model": 0 } })).toMatchObject({ placeReason: "prefer-busy" });
+    expect(reason({}, { memFree: 5 })).toMatchObject({ placeReason: "prefer-busy" });
+    const full = setup({}, { capacities: { heavy: 0, "local-model": 0 } });
+    const t = queued(full, "a", { why: "flag" });
+    expect(places(t)[0]).toMatchObject({ placeReason: "flag" });
+    expect(places(t)[0].avoidable).toBeUndefined();
+    expect(alerts(t)).toHaveLength(0);
+    expect(places(queued(setup(), "a", { why: "project" }))[0]).toMatchObject({ placeReason: "project" });
+    expect(places(queued(setup(), "a"))[0]).toMatchObject({ placeReason: "direct", avoidable: true });
+    // A thread on the preferred host itself runs there by preference.
+    const own = setup();
+    expect(places(own.send({ type: "request", threadId: "child", hostId: "r", pool: "heavy", job: "suite", estMs: minute }))[0]).toMatchObject({ hostId: "r", placement: "local", placeReason: "preferred" });
+  });
+
+  it("keeps each queued use's own reason and retry link until the grant, through a restart", () => {
+    const h = setup();
+    h.sample(5, 30); // this Mac's check closes, so local requests queue
+    const first = acquire(h, "q", { place: "local", why: "flag" });
+    const second = acquire(h, "q", { place: "local", why: "docker-clock", retryOf: "use-old" });
+    const auto = acquire(h, "q", { place: "auto" }); // made local by the other runs of this request
+    const gone = acquire(h, "q", { place: "local", why: "not-git" });
+    expect([first, second, auto, gone].flatMap(places)).toEqual([]);
+    h.send({ type: "done", threadId: "q", useId: (gone.result as { data: { useId: string } }).data.useId });
+    h.send({ type: "restored" });
+    const granted = queued(h, "q", {}, () => h.send({ type: "tick" }));
+    const ids = [first, second, auto].map(t => (t.result as { data: { useId: string } }).data.useId);
+    expect(places(granted)).toMatchObject([
+      { useId: ids[0], placeReason: "flag" }, { useId: ids[1], placeReason: "docker-clock", retryOf: "use-old" }, { useId: ids[2], placeReason: "held-lease" },
+    ]);
+    expect(h.state.leases.find(l => l.ownerThreadId === "q")?.uses?.map(u => u.placeReason)).toEqual(["flag", "docker-clock", "held-lease"]);
+    expect(places(h.send({ type: "tick" }))).toEqual([]);
+  });
+
+  it("records a queued plain request and each use that joined it before the grant, and keeps them in the outbox", () => {
+    const h = setup();
+    h.sample(5, 30);
+    h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute });
+    const joined = acquire(h, "p", { place: "auto" });
+    const granted = queued(h, "p", {}, () => h.send({ type: "tick" }));
+    const useId = (joined.result as { data: { useId: string } }).data.useId;
+    expect(places(granted)).toMatchObject([{ placeReason: "direct", leaseId: expect.any(String) }, { placeReason: "held-lease", useId }]);
+    expect(places(granted)[0].useId).toBeUndefined();
+    expect(h.state.leases[0].placeReason).toBe("direct");
+    expect(h.state.placeOutbox?.map(e => e.placeReason)).toEqual(["direct", "held-lease"]);
+  });
+
+  it("stores the preferred host in force at each decision", () => {
+    const h = setup({}, { capacities: { heavy: 0, "local-model": 0 } });
+    acquire(h, "a", { place: "auto" });
+    h.settings.preferHost = undefined;
+    const later = queued(h, "b", { place: "auto" });
+    expect(h.state.leases.map(l => [l.ownerThreadId, l.preferHost, l.placeReason])).toEqual([["a", "r", "prefer-busy"], ["b", undefined, "no-prefer"]]);
+    expect(places(later)[0].preferHost).toBeUndefined();
+  });
+
+  it("counts runs in a window and leaves out runs a retry replaced, across window bounds", () => {
+    const at = (n: number, over: Record<string, unknown>) => ({ seq: n, at: n, type: "place" as const, threadId: "t", placement: "local" as const, ...over });
+    const events = [
+      at(10, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-1" }),
+      at(20, { hostId: "h", placeReason: "docker-clock", useId: "use-2", retryOf: "use-1" }),
+      at(30, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-3" }),
+      at(40, { hostId: "h", placeReason: "direct", leaseId: "lease-9", avoidable: true }),
+      { seq: 41, at: 41, type: "grant" as const, hostId: "h", placeReason: "direct" as const },
+    ];
+    const voided = voidedRuns(events);
+    // Attempt before `until`, retry after it: the attempt is still left out.
+    expect(placementSummary(events, 0, 15, voided)).toMatchObject({ total: 0, hosts: {} });
+    // Attempt before `since`, retry inside: only the retry counts.
+    expect(placementSummary(events, 15, 50, voided)).toMatchObject({ total: 3, hosts: { h: 2, r: 1 }, reasons: { "docker-clock": 1, preferred: 1, direct: 1 }, avoidable: 1 });
+    // A pending retry: the attempt counts as remote until the retry is recorded.
+    expect(placementSummary(events.slice(0, 1), 0, 50, voidedRuns(events.slice(0, 1)))).toMatchObject({ total: 1, hosts: { r: 1 } });
+  });
+});
+
+describe("Docker clock hold", () => {
+  const remote = { ...structuredClone(DEFAULT_SETTINGS), hosts: undefined, capacities: { heavy: 3, "local-model": 0 }, gated: false, connected: true, tools: [], observerThreadId: "obs" };
+  // Another machine copies the observer settings (as the server builds them).
+  const setup = (over: Partial<Settings> = {}) => { const h = harness({ preferHost: "r", observerThreadId: "obs", hosts: { r: { ...structuredClone(remote), ...(over.observerEvents ? { observerEvents: over.observerEvents } : {}) } } as unknown as Settings["hosts"], ...over }); h.sample(50, 1, "r"); h.open(); return h; };
+  const token = (c: string) => c.repeat(24);
+  const MID = "0123456789abcdef0123456789abcdef";
+  const acquire = (h: ReturnType<typeof harness>, threadId: string, extra: Record<string, unknown> = {}) =>
+    h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: `${threadId} db suite`, estMs: minute, place: "auto", clockCheck: true, ...extra } as Input);
+  const useOf = (t: Transition) => (t.result as { data: { useId: string } }).data.useId;
+  const data = (t: Transition) => (t.result as { ok: true; data: unknown }).data;
+  const begin = (h: ReturnType<typeof harness>, threadId: string, useId: string, c = "a") => h.send({ type: "clockBegin", threadId, useId, token: token(c) });
+  const step = (h: ReturnType<typeof harness>, threadId: string, useId: string) => h.send({ type: "clockStep", threadId, useId, profile: "default", machineId: MID });
+  const end = (h: ReturnType<typeof harness>, threadId: string, useId: string, result: string, stepState: string) =>
+    h.send({ type: "clockEnd", threadId, useId, result, stepState, beforeUs: [62000, 64000], ...(result === "synced" ? { afterUs: [-1000, 1000], offsetUs: 63000 } : {}) } as Input);
+  const records = (h: ReturnType<typeof harness>) => h.state.audit.filter(e => e.type === "clock-resync").map(e => e.clock!.result);
+
+  it("holds a machine for one clock check, keeps new work and joins off it, and steps only while nothing else can run", () => {
+    const h = setup();
+    const a = acquire(h, "a"), b = acquire(h, "b");
+    const ua = useOf(a), ub = useOf(b);
+    expect(h.state.leases.map(l => l.hostId)).toEqual(["r", "r"]);
+    expect(data(begin(h, "a", ua))).toEqual({ kind: "held", token: token("a"), canStep: false }); // b's run may already be running
+    expect(data(step(h, "a", ua))).toMatchObject({ kind: "refused" });
+    expect(data(begin(h, "b", ub, "b"))).toEqual({ kind: "wait" }); // b now waits for its own check
+    expect(data(step(h, "a", ua))).toEqual({ kind: "stepping" });
+    expect(h.state.hosts.r.clockHold).toMatchObject({ state: "stepping", profile: "default", machineId: MID });
+    expect(acquire(h, "c").result).toMatchObject({ ok: true, data: { kind: "leased", lease: { hostId: "h", placeReason: "prefer-busy" } } });
+    expect(data(acquire(h, "a"))).toEqual({ kind: "busy" });
+    const synced = end(h, "a", ua, "synced", "finished");
+    expect(h.state.hosts.r.clockHold).toBeUndefined();
+    expect(synced.effects.filter(e => e.type === "notify" && e.reason === "clock-resync")).toEqual([]); // synced goes into the daily digest
+    expect(h.state.audit.at(-1)?.clock).toMatchObject({ result: "synced", beforeUs: [62000, 64000], afterUs: [-1000, 1000] });
+    expect(h.state.leases.find(l => l.ownerThreadId === "a")?.uses?.[0].clock).toBe("done");
+    expect(data(begin(h, "b", ub, "b"))).toEqual({ kind: "held", token: token("b"), canStep: false }); // a's command now runs
+    expect(data(step(h, "b", ub))).toMatchObject({ kind: "refused", reason: "another run on this machine may be running" });
+    const quiet = end(h, "b", ub, "in-range", "none");
+    expect(quiet.effects.filter(e => e.type === "audit")).toEqual([]);
+    expect(records(h)).toEqual(["synced"]);
+  });
+
+  it("refuses a second clock check for a run that already passed, so it keeps blocking other steps", () => {
+    const h = setup();
+    const ua = useOf(acquire(h, "a")), ub = useOf(acquire(h, "b"));
+    begin(h, "a", ua);
+    begin(h, "b", ub, "b"); // waits, pending
+    end(h, "a", ua, "in-range", "none"); // a's command now runs
+    expect(data(begin(h, "b", ub, "b"))).toMatchObject({ kind: "held", canStep: false });
+    expect(begin(h, "a", ua, "c").result).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+    expect(h.state.leases.find(l => l.ownerThreadId === "a")?.uses?.[0].clock).toBe("done");
+    expect(data(step(h, "b", ub))).toMatchObject({ kind: "refused" });
+  });
+
+  it("counts a plain lease and a same-lease run that skipped the check against a step", () => {
+    const h = setup();
+    const a = acquire(h, "a"), joined = acquire(h, "a", { clockCheck: false });
+    expect(data(begin(h, "a", useOf(a)))).toMatchObject({ canStep: false });
+    h.send({ type: "clockBegin", threadId: "a", useId: useOf(joined), token: token("z") });
+    expect(data(step(h, "a", useOf(a)))).toEqual({ kind: "stepping" }); // both runs of the lease wait for their checks
+    const plain = setup();
+    plain.send({ type: "request", threadId: "child", hostId: "r", pool: "heavy", job: "server on r", estMs: minute });
+    const u = useOf(acquire(plain, "a"));
+    expect(data(begin(plain, "a", u))).toMatchObject({ canStep: false });
+  });
+
+  it("leaves a machine unconfirmed after an unknown step until a clock-check run closes the token, through a restart", () => {
+    const h = setup();
+    const ua = useOf(acquire(h, "a"));
+    begin(h, "a", ua); step(h, "a", ua);
+    const lost = end(h, "a", ua, "failed", "unknown");
+    expect(lost.effects.filter(e => e.type === "notify" && e.reason === "clock-resync")).toHaveLength(2); // failed and unconfirmed
+    expect(rendered(lost.effects.find(e => e.type === "notify" && e.reason === "clock-resync"))).toContain("+62.0..+64.0 ms");
+    expect(h.state.hosts.r.clockHold).toMatchObject({ state: "unconfirmed", token: token("a") });
+    expect(records(h)).toEqual(["failed", "unconfirmed"]);
+    expect(rendered(lost.effects.filter(e => e.type === "notify" && e.reason === "clock-resync").at(-1))).toContain("bb slots clock release --host r");
+    h.send({ type: "done", threadId: "a", useId: ua });
+    expect(h.state.hosts.r.clockHold?.state).toBe("unconfirmed");
+    h.send({ type: "restored" });
+    expect(stateSchema.parse(JSON.parse(JSON.stringify(h.state))).hosts.r.clockHold).toMatchObject({ state: "unconfirmed", profile: "default", machineId: MID });
+    h.open();
+    expect(acquire(h, "c", { clockCheck: false }).result).toMatchObject({ ok: true, data: { lease: { hostId: "h" } } });
+    const ud = useOf(acquire(h, "d"));
+    expect(h.state.leases.find(l => l.ownerThreadId === "d")?.hostId).toBe("r");
+    expect(data(begin(h, "d", ud, "d"))).toEqual({ kind: "confirm", token: token("a"), profile: "default", machineId: MID });
+    expect(h.send({ type: "clockConfirm", threadId: "d", useId: ud, token: token("x") }).result.ok).toBe(false);
+    expect(h.send({ type: "clockConfirm", threadId: "d", useId: ud, token: token("a") }).effects.filter(e => e.type === "notify")).toEqual([]); // confirmed: digest only
+    expect(h.state.hosts.r.clockHold).toBeUndefined();
+    expect(records(h).at(-1)).toBe("confirmed");
+    expect(data(begin(h, "d", ud, "d"))).toMatchObject({ kind: "held", token: token("d") });
+  });
+
+  it("frees the machine when the run ends before its step, and keeps it unconfirmed when the run ends during the step", () => {
+    const h = setup();
+    const ua = useOf(acquire(h, "a"));
+    begin(h, "a", ua);
+    h.send({ type: "done", threadId: "a", useId: ua });
+    expect(h.state.hosts.r.clockHold).toBeUndefined();
+    const ub = useOf(acquire(h, "b"));
+    begin(h, "b", ub); step(h, "b", ub);
+    h.send({ type: "revoke", leaseId: h.state.leases.find(l => l.ownerThreadId === "b")!.id, reason: "manager" });
+    expect(h.state.hosts.r.clockHold?.state).toBe("unconfirmed");
+    expect(h.state.audit.at(-1)?.clock).toMatchObject({ result: "unconfirmed", detail: "the run ended during the clock step" });
+    const release = h.send({ type: "clockRelease", hostId: "r", reason: "VM checked by hand" });
+    expect(release.result.ok).toBe(true);
+    expect(release.effects.filter(e => e.type === "notify" && e.reason === "clock-resync")).toHaveLength(1);
+    expect(h.state.hosts.r.clockHold).toBeUndefined();
+    expect(h.state.audit.at(-1)?.clock).toMatchObject({ result: "released", detail: "VM checked by hand" });
+  });
+
+  it("refuses foreign and out-of-order clock reports, and audits without a message when the observer skips the event", () => {
+    const h = setup({ observerEvents: ["warn"] });
+    const ua = useOf(acquire(h, "a"));
+    expect(begin(h, "b", ua).result).toMatchObject({ ok: false, error: { code: "forbidden" } });
+    expect(end(h, "a", ua, "in-range", "none").result.ok).toBe(false); // nothing held yet
+    begin(h, "a", ua);
+    expect(end(h, "a", ua, "failed", "finished").result.ok).toBe(false); // no clockStep yet
+    const skipped = end(h, "a", ua, "skipped", "none");
+    expect(skipped.result.ok).toBe(true);
+    expect(skipped.effects.filter(e => e.type === "notify")).toEqual([]);
+    expect(records(h)).toEqual(["skipped"]);
+    expect(h.send({ type: "clockRelease", hostId: "r", reason: "x" }).result).toMatchObject({ ok: false, error: { code: "not-found" } });
   });
 });

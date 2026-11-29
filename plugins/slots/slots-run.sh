@@ -537,6 +537,138 @@ remove_git_upload() {
   done
 }
 
+# Colima identity of the Docker engine on the remote host: `colima-vm <profile> <machine-id>`, or `clock-skip <cause>`.
+CLOCK_IDENT='if [ -n "${DOCKER_CONTEXT:-}" ]; then e=$(docker --context "$DOCKER_CONTEXT" context inspect --format "{{.Endpoints.docker.Host}}" 2>/dev/null); else e=$(docker context inspect --format "{{.Endpoints.docker.Host}}" 2>/dev/null); fi || { echo "clock-skip Docker context unavailable"; exit 0; }
+d=${COLIMA_HOME:-$HOME/.colima}
+case $e in "unix://$d/"*/docker.sock) p=${e#"unix://$d/"}; p=${p%/docker.sock} ;; *) echo "clock-skip Docker is not Colima"; exit 0 ;; esac
+case $p in ""|*/*|*[!A-Za-z0-9._-]*) echo "clock-skip Docker is not Colima"; exit 0 ;; esac
+command -v colima >/dev/null 2>&1 || { echo "clock-skip colima unavailable"; exit 0; }
+m=$(colima ssh --profile "$p" -- cat /etc/machine-id 2>/dev/null | tr -d "\r\n")
+case $m in ""|*[!0-9a-f]*) echo "clock-skip VM identity unavailable"; exit 0 ;; esac
+[ ${#m} -eq 32 ] || { echo "clock-skip VM identity unavailable"; exit 0; }
+echo "colima-vm $p $m"'
+# Run as root inside the VM. The step changes the clock only under the VM lock while its token is not closed; closing takes the same
+# lock and reports success only once the marker is on disk, so no step of a closed token can land later. Markers are never removed.
+CLOCK_VM_STEP='[ "$(cat /etc/machine-id)" = __MID__ ] || exit 79; command -v flock >/dev/null || exit 76; mkdir -p /var/lib/bb-slots || exit 78; ( : >>/var/lib/bb-slots/clock.lock ) 2>/dev/null || exit 78; exec 9>>/var/lib/bb-slots/clock.lock; flock -w 20 9 || exit 77; [ ! -e /var/lib/bb-slots/closed.__TOKEN__ ] || exit 75; n=$(date +%s%N) || exit 78; t=$((n - __OFFSET__)); date -u -s "@$((t / 1000000000)).$(printf %09d $((t % 1000000000)))" >/dev/null'
+CLOCK_VM_CLOSE='[ "$(cat /etc/machine-id)" = __MID__ ] || exit 79; command -v flock >/dev/null || exit 76; mkdir -p /var/lib/bb-slots || exit 78; ( : >>/var/lib/bb-slots/clock.lock ) 2>/dev/null || exit 78; exec 9>>/var/lib/bb-slots/clock.lock; flock -w 20 9 || exit 77; ( : >/var/lib/bb-slots/closed.__TOKEN__ ) 2>/dev/null || exit 78; [ -f /var/lib/bb-slots/closed.__TOKEN__ ] || exit 78; sync /var/lib/bb-slots/closed.__TOKEN__ /var/lib/bb-slots /var/lib || exit 78; echo closed __TOKEN__'
+# A Slots clock RPC as one line: held <token> <canStep>, wait, confirm <token> <profile> <machine-id>, stepping, refused <reason>, ok, or error.
+clock_rpc() {
+  "$@" --json 2>/dev/null | node -e '
+    let s = ""; process.stdin.on("data", x => s += x).on("end", () => {
+      try {
+        const r = JSON.parse(s); if (r.ok !== true) throw 0;
+        const d = r.data, ok = (v, re) => typeof v === "string" && re.test(v);
+        if (d === null) return console.log("ok");
+        if (d.kind === "held" && ok(d.token, /^[a-z0-9]{24}$/) && typeof d.canStep === "boolean") return console.log("held " + d.token + " " + d.canStep);
+        if (d.kind === "confirm" && ok(d.token, /^[a-z0-9]{24}$/)) return console.log(["confirm", d.token, ...(ok(d.profile, /^[A-Za-z0-9._-]{1,64}$/) && ok(d.machineId, /^[0-9a-f]{32}$/) ? [d.profile, d.machineId] : [])].join(" "));
+        if (d.kind === "wait" || d.kind === "stepping") return console.log(d.kind);
+        if (d.kind === "refused") return console.log("refused " + String(d.reason).replace(/[^A-Za-z0-9 .,:-]/g, "").slice(0, 100));
+        throw 0;
+      } catch { console.log("error"); }
+    });'
+}
+# Runs a short command on $host; prints "exit <code>" and then its output, or "unknown" when bb reports no exit code.
+clock_remote() {
+  cterm=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  bb terminal run --machine "$host" --id "$cterm" --timeout 60s --max-output-bytes 4096 --json -- "$@" >"$dir/clock-remote" 2>/dev/null
+  bb terminal close "$cterm" >/dev/null 2>&1
+  node -e 'try { const t = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    if (t.observation === "exited" && Number.isInteger(t.exitCode)) { console.log("exit " + t.exitCode); process.stdout.write(String(t.output ?? "").replace(/\r/g, "")); } else console.log("unknown");
+  } catch { console.log("unknown"); }' "$dir/clock-remote"
+}
+# The VM script for this token, machine id and step (ns), as root in the Colima profile.
+clock_vm() { clock_remote sh -c 'exec colima ssh --profile "$1" -- sudo -n sh -c "$2"' sh "$2" "$(printf %s "$1" | sed "s/__TOKEN__/$3/g; s/__MID__/$4/g; s/__OFFSET__/${5:-0}/g")"; }
+# Closes a clock token in that VM: true only on exit 0 with `closed <token>` as the last line.
+clock_close() {
+  out=$(clock_vm "$CLOCK_VM_CLOSE" "$2" "$1" "$3")
+  [ "$(printf '%s\n' "$out" | head -n 1)" = "exit 0" ] && [ "$(printf '%s\n' "$out" | sed '/^$/d' | tail -n 1)" = "closed $1" ]
+}
+# clock_end <result> <step state> [detail]: records the check with the measured ranges; three tries.
+clock_end() {
+  r=$1 s=$2 d=${3:-}
+  set -- bb slots clock end --use "$use" --result "$r" --step-state "$s"
+  [ -z "$d" ] || set -- "$@" --detail "$d"
+  [ -z "$clock_before" ] || set -- "$@" "--before=$clock_before"
+  [ -z "$clock_after" ] || set -- "$@" "--after=$clock_after"
+  [ -z "$clock_offset" ] || set -- "$@" "--offset=$clock_offset"
+  tries=0
+  while [ "$tries" -lt 3 ]; do [ "$(clock_rpc "$@")" = ok ] && return 0; tries=$((tries + 1)); done
+  echo "slots-run: could not record the Docker clock check" >&2
+  clock_reason="unknown: could not record the clock check"
+  return 1
+}
+# Sets clock_low and clock_high (µs) when the last probe measured a range.
+clock_measured() {
+  r=$(node -e 'try { const t = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
+    const m = String(t.output ?? "").split(/\r?\n/).filter(l => /^clock-range /.test(l)), x = m.length === 1 && /^clock-range (-?\d+) (-?\d+)$/.exec(m[0]);
+    if (x && Number.isSafeInteger(+x[1]) && Number.isSafeInteger(+x[2]) && +x[1] <= +x[2]) console.log(x[1] + " " + x[2]);
+  } catch {}' "$dir/clock-result" 2>/dev/null)
+  [ -n "$r" ] || return 1
+  clock_low=${r% *} clock_high=${r#* }
+}
+probe_clock() { rm -f "$dir/clock-result"; check_docker_clock; }
+# Holds the machine's clock check, probes, and steps the Colima VM clock once when the range is out. 0: the run may go remote.
+clock_gate() {
+  clock_before= clock_after= clock_offset= waited=0
+  while :; do
+    reply=$(clock_rpc bb slots clock begin --use "$use")
+    case $reply in
+      "held "*) set -- $reply; token=$2; break ;;
+      wait)
+        if [ "$waited" -ge 120 ] || [ -n "$interrupted" ]; then clock_reason="unknown: another Docker clock check holds this machine"; clock_end skipped none "hold busy"; return 1; fi
+        sleep "$interval"; waited=$((waited + 1)) ;;
+      "confirm "*)
+        set -- $reply
+        if [ "$#" -eq 4 ] && clock_close "$2" "$3" "$4" && [ "$(clock_rpc bb slots clock confirm --use "$use" --token "$2")" = ok ]; then
+          echo "slots-run: closed an unconfirmed Docker clock step on $host" >&2
+        else
+          clock_reason="unknown: an earlier Docker clock step on this machine is unconfirmed"; clock_end failed none "could not close token $2"; return 1
+        fi ;;
+      *) clock_reason="unknown: could not hold the Docker clock check"; return 1 ;;
+    esac
+  done
+  if probe_clock; then clock_measured && clock_before="$clock_low,$clock_high"; clock_end in-range none; return; fi
+  [ -z "$interrupted" ] || return 1
+  if ! clock_measured; then clock_end skipped none "first probe $clock_reason"; return 1; fi
+  clock_before="$clock_low,$clock_high"
+  resync=$(bb slots config get dockerClockResync --json 2>/dev/null | node -e 'let s = ""; process.stdin.on("data", x => s += x).on("end", () => { try { const r = JSON.parse(s); if (r.ok === true && r.data?.key === "dockerClockResync" && ["on", "off"].includes(r.data.value)) console.log(r.data.value); } catch {} });')
+  case $resync in
+    on) ;;
+    off) clock_end skipped none "resync off"; return 1 ;;
+    *) clock_end skipped none "setting unavailable"; return 1 ;;
+  esac
+  ident=$(clock_remote sh -c "$CLOCK_IDENT" | grep -E '^(colima-vm|clock-skip) ' | tail -n 1)
+  case $ident in
+    "colima-vm "*) set -- $ident; profile=$2 mid=$3 ;;
+    "clock-skip "*) echo "slots-run: Docker clock resync skipped: ${ident#clock-skip }" >&2; clock_end skipped none "${ident#clock-skip }"; return 1 ;;
+    *) clock_end skipped none "VM identity unavailable"; return 1 ;;
+  esac
+  case $profile$mid in *[!A-Za-z0-9._-]*) clock_end skipped none "VM identity unavailable"; return 1 ;; esac
+  [ -z "$interrupted" ] || return 1
+  reply=$(clock_rpc bb slots clock step --use "$use" --profile "$profile" --machine-id "$mid")
+  if [ "$reply" != stepping ]; then echo "slots-run: Docker clock resync skipped: ${reply#refused }" >&2; clock_end skipped none "step ${reply}"; return 1; fi
+  clock_offset=$(( (clock_low + clock_high) / 2 ))
+  out=$(clock_vm "$CLOCK_VM_STEP" "$profile" "$token" "$mid" "$((clock_offset * 1000))")
+  case $(printf '%s\n' "$out" | head -n 1) in
+    "exit 0") ;;
+    "exit 75") clock_end skipped finished "token closed"; return 1 ;;
+    "exit 76") clock_end failed finished "flock unavailable"; return 1 ;;
+    "exit 77") clock_end failed finished "lock busy"; return 1 ;;
+    "exit 78") clock_end failed finished "VM write failed"; return 1 ;;
+    "exit 79") clock_end failed finished "VM identity changed"; return 1 ;;
+    "exit "*) clock_end failed finished "step failed with $(printf '%s\n' "$out" | head -n 1)"; return 1 ;;
+    *)
+      # The step may still land: only a closed token frees the machine.
+      if clock_close "$token" "$profile" "$mid" || clock_close "$token" "$profile" "$mid"; then clock_end failed fenced "step outcome unknown; token closed"
+      else clock_end failed unknown "step outcome unknown"; fi
+      return 1 ;;
+  esac
+  echo "slots-run: stepped the Docker clock on $host by $((-clock_offset)) µs" >&2
+  if probe_clock; then clock_measured && clock_after="$clock_low,$clock_high"; clock_end synced finished; return; fi
+  if clock_measured; then clock_after="$clock_low,$clock_high"; clock_end still-skewed finished; else clock_end failed finished "re-probe $clock_reason"; fi
+  return 1
+}
+
 check_docker_clock() {
   if ! bb slots config get dockerClockSkewLimitMs --json >"$dir/clock-config" 2>/dev/null ||
      ! clock_limit=$(node -e '
@@ -776,13 +908,13 @@ remote_run() {
 }
 trap 'cleanup' EXIT
 trap 'interrupted=1' INT TERM HUP
-pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback=
+pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --) shift; break ;;
     --spill) place=auto; shift; if [ "${1:-}" = auto ]; then shift; fi ;;
     --anywhere) place=auto; shift ;;
-    --local) place=local; shift ;;
+    --local) place=local; why=${why:-flag}; shift ;;
     --git) gitmode=1; shift ;;
     --check-docker-clock) check_clock=1; shift ;;
     --needs) shift; [ "$#" -gt 0 ] || exit 64; needs=$1; shift ;;
@@ -797,7 +929,7 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ "$#" -gt 0 ] && [ -n "$job" ] && [ -n "$est" ] || exit 64
-root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
 first=1
 for arg in "$@"; do
   if [ "$first" = 1 ]; then first=0; continue; fi
@@ -808,7 +940,7 @@ for arg in "$@"; do
     if [ -n "$root" ] && [ -n "$parent" ] && [ ! -L "$path" ]; then
       case $parent in "$root"|"$root"/*) continue ;; esac
     fi
-    place=local; echo "slots-run: keeping local because argument names a path outside the worktree: $arg" >&2 ;;
+    place=local; why=${why:-outside-path}; echo "slots-run: keeping local because argument names a path outside the worktree: $arg" >&2 ;;
   esac
 done
 acquire() {
@@ -819,6 +951,10 @@ line=$(
   [ "$pool" != local-model ] || set -- "$@" --device local
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   [ "$pool" != heavy ] || set -- "$@" --place "$place"
+  # The server records why a heavy run stays here; a retry also names the remote use it replaces.
+  [ "$pool" != heavy ] || [ "$place" != local ] || [ -z "$why" ] || set -- "$@" --why "$why"
+  [ -z "$retry_of" ] || set -- "$@" --retry-of "$retry_of"
+  [ -z "$check_clock" ] || [ "$pool" != heavy ] || [ "$place" = local ] || set -- "$@" --clock-check
   [ -z "$needs" ] || set -- "$@" --needs "$needs"
   bb slots acquire "$@"
 )
@@ -873,7 +1009,7 @@ run_local() {
 }
 start_heartbeat
 if [ -n "$host" ] && [ -n "$check_clock" ]; then
-  if ! check_docker_clock; then
+  if ! clock_gate; then
     [ -z "$interrupted" ] || exit 130
     echo "slots-run: Docker clock skew $clock_reason; retrying locally" >&2
     retry=1; clock_fallback=1
@@ -887,6 +1023,7 @@ fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   if [ -z "$clock_fallback" ]; then echo "slots-run: remote setup failed before the command started; retrying locally" >&2; fi
   : > "$dir/stop"; kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null; loop=
+  retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi
   bb slots done "$use" >/dev/null 2>&1; use=; host=; rm -f "$dir/stop"
   place=local
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi

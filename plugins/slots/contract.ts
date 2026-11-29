@@ -5,7 +5,7 @@ export const POOLS = ["heavy", "local-model"] as const;
 export const LOCAL_MODEL_MAX = 16;
 export type PoolName = (typeof POOLS)[number];
 export type Priority = "urgent" | "high" | "normal";
-export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease"] as const;
+export const OBSERVER_EVENTS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "grant", "release", "transfer", "capacity", "unleased-load", "idle-lease", "avoidable-local", "clock-resync", "placement-digest"] as const;
 export type ObserverEvent = (typeof OBSERVER_EVENTS)[number];
 export interface HostSettings {
   watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
@@ -46,12 +46,36 @@ export const DEFAULT_SETTINGS: Settings = {
   capacities: { heavy: 4, "local-model": 1 },
   memFreeMinPct: 20, loadMax: 18, gateSamples: 2, gateIntervalMs: 15_000,
   leaseTtlMs: 1_800_000, maxEstimateMs: 43_200_000, heartbeatIntervalMs: 600_000,
-  observerEvents: ["warn", "expire", "revoke", "queue-wait", "gate-hold", "unleased-load", "idle-lease"],
+  observerEvents: ["warn", "expire", "revoke", "queue-wait", "gate-hold", "unleased-load", "idle-lease", "clock-resync", "placement-digest"],
   observerQueueWaitMs: 1_200_000, observerGateHoldMs: 900_000,
   observerThreadId: null, portRange: { from: 41000, to: 41099 },
   grantMode: "auto", hosts: {},
 };
-export interface Use { id: string; threadId: string; startedAt: number; expiresAt: number }
+/** Why heavy work runs where it does, recorded per run (`place` audit event). */
+export const PLACE_REASONS = ["preferred", "direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease", "needs", "project", "prefer-busy", "prefer-offline", "no-prefer"] as const;
+export type PlaceReason = (typeof PLACE_REASONS)[number];
+/** Local reasons only slots-run knows; it passes them to acquire as `why`. */
+export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
+export type WrapperReason = (typeof WRAPPER_REASONS)[number];
+/** A use's own local reason: the wrapper's, or the server's for a project policy or a plain local acquire. */
+export type UseWhy = WrapperReason | "project" | "direct";
+export const PLACE_REASON_TEXT: Record<PlaceReason, string> = {
+  preferred: "preferred host", direct: "plain lease, not slots-run", flag: "slots-run --local", "not-git": "not in a git worktree",
+  "outside-path": "argument outside the worktree", "setup-failed": "remote setup failed", "docker-clock": "Docker clock skew",
+  "held-lease": "joined a held lease", needs: "preferred host lacks a tool", project: "project placement is local",
+  "prefer-busy": "preferred host had no room", "prefer-offline": "preferred host disconnected", "no-prefer": "no preferred host",
+};
+export interface Use { id: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
+  /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
+  clock?: "pending" | "done" }
+export const CLOCK_RESULTS = ["in-range", "synced", "still-skewed", "failed", "skipped", "unconfirmed", "confirmed", "released"] as const;
+export type ClockResult = (typeof CLOCK_RESULTS)[number];
+export const STEP_STATES = ["none", "finished", "fenced", "unknown"] as const;
+export type StepState = (typeof STEP_STATES)[number];
+/** One clock check, step or recovery of a remote Docker VM (`clock-resync` audit event). */
+export interface ClockRecord { result: ClockResult; stepState?: StepState; token?: string; beforeUs?: [number, number]; afterUs?: [number, number]; offsetUs?: number; detail?: string }
+/** A machine's clock check: no new heavy lease or joined run there until it ends; `unconfirmed` waits until the VM token is closed. */
+export interface ClockHold { useId: string; leaseId: string; threadId: string; token: string; state: "probing" | "stepping" | "unconfirmed"; since: number; profile?: string; machineId?: string }
 export interface SlotRequest {
   id: string; hostId: string; pool: PoolName; threadId: string;
   job: string; estMs: number; priority: Priority; createdAt: number;
@@ -61,6 +85,8 @@ export interface SlotRequest {
   /** heavy acquire only: may be granted on another configured machine when its own host is full. */
   spill?: boolean;
   place?: "auto" | "local"; needs?: string[];
+  /** slots-run --check-docker-clock: the only request a machine with an unconfirmed clock step may take. */
+  clockCheck?: boolean;
 }
 export type QueueEntry = SlotRequest;
 export interface Lease {
@@ -73,6 +99,8 @@ export interface Lease {
   device?: string;
   /** Host of the request when a spilled lease runs on another machine (`hostId`). */
   homeHostId?: string;
+  /** Heavy only: relative to the thread's machine, with the reason and the preferred host at grant time. */
+  placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string;
 }
 export interface GateReadings { memFreePct: number; load1: number; at: number }
 export interface GateState {
@@ -82,11 +110,21 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest";
 export interface AuditEvent {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
   readings?: GateReadings; reason?: string; manual?: boolean;
+  /** `place` (one per heavy run: a use, or a lease granted without one) and `grant` (descriptive only). */
+  placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string; avoidable?: true; useId?: string; retryOf?: string;
+  clock?: ClockRecord;
+  /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
+  job?: string; preferFree?: number;
+}
+/** Heavy runs counted from `place` events in [since, until); a run named by any retained `retryOf` is left out. */
+export interface PlacementSummary {
+  since: number; until: number; total: number; avoidable: number;
+  hosts: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
 }
 export interface UsageSubject { key: string; threadIds: string[]; ancestorThreadIds?: string[]; cores: number }
 export interface WatchState {
@@ -100,11 +138,16 @@ export interface HostState {
   gate: GateState;
   /** Inference devices local-models registered, in its order (grant preference). This Mac is not listed. */
   devices?: { name: string; capacity: number }[];
+  clockHold?: ClockHold;
 }
 export interface State {
   version: 1; nextId: number; nextAuditSeq: number;
   hosts: Record<string, HostState>;
   requests: SlotRequest[]; leases: Lease[]; ports: PortLease[]; audit: AuditEvent[];
+  /** `place` events saved with the state until the audit files hold them, so a crash between the two loses no run. */
+  placeOutbox?: AuditEvent[];
+  /** When the last daily placement digest went out (or its 24 h count started). */
+  lastDigestAt?: number;
 }
 export interface PoolSnapshot {
   hostId: string; pool: PoolName; capacity: number; leases: Lease[]; queue: QueueEntry[];
@@ -137,6 +180,8 @@ export interface StatusView extends StatusSnapshot {
   settingsWarnings?: string[];
   /** Every bb host whose threads can lease, with its configured pools (capacity 0 included) and display name. */
   leaseHosts?: Record<string, { pools: PoolName[]; name: string | null; tools?: string[] }>;
+  /** Heavy runs of the last 24 hours. */
+  placementDay?: PlacementSummary;
 }
 export interface SlotsError {
   code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use";
@@ -148,6 +193,8 @@ export interface RequestParams {
   /** acquire, heavy only: allow a grant on another configured machine. */
   spill?: boolean;
   place?: "auto" | "local" | "project"; needs?: string[];
+  /** acquire, heavy, local place only: the use's own reason; `retryOf` names the remote use this local run replaces. */
+  why?: UseWhy; retryOf?: string; clockCheck?: boolean;
   /** Waiting is implemented by the server, never by the reducer. */
   wait?: boolean; timeoutMs?: number;
 }
@@ -175,7 +222,7 @@ export interface LogParams { since?: number; hostId?: string; limit?: number }
 /** Server implements these methods with boundary validation; these types have no SDK dependency. */
 export interface ObserverParams { threadId?: string; self?: boolean; toThreadId?: string; clear?: boolean; events?: string }
 export interface ObserverView { threadId: string | null; title: string | null; events: ObserverEvent[] }
-export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs"] as const;
+export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync"] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
 export interface SettingsFormView { values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
@@ -202,7 +249,15 @@ export interface RpcMethods {
   setCapacity: { input: SetCapacityParams; output: Result<{ capacity: number }> };
   log: { input: LogParams; output: Result<{ events: AuditEvent[] }> };
   devices: { input: DevicesParams; output: Result<{ devices: DeviceInfo[] }> };
+  placement: { input: { since?: number; until?: number }; output: Result<PlacementSummary> };
+  clockBegin: { input: { threadId: string; useId: string }; output: Result<ClockBeginOutcome> };
+  clockStep: { input: { threadId: string; useId: string; profile: string; machineId: string }; output: Result<{ kind: "stepping" } | { kind: "refused"; reason: string }> };
+  clockEnd: { input: ClockEndParams; output: Result<null> };
+  clockConfirm: { input: { threadId: string; useId: string; token: string }; output: Result<null> };
+  clockRelease: { input: { hostId: string; reason: string }; output: Result<null> };
 }
+export type ClockBeginOutcome = { kind: "held"; token: string; canStep: boolean } | { kind: "wait" } | { kind: "confirm"; token: string; profile?: string; machineId?: string };
+export interface ClockEndParams { threadId: string; useId: string; result: Exclude<ClockResult, "unconfirmed" | "confirmed" | "released">; stepState: StepState; beforeUs?: [number, number]; afterUs?: [number, number]; offsetUs?: number; detail?: string }
 export type RpcRequest<K extends keyof RpcMethods> = RpcMethods[K]["input"];
 export type RpcResponse<K extends keyof RpcMethods> = RpcMethods[K]["output"];
 export type Input =
@@ -223,12 +278,18 @@ export type Input =
   | ({ type: "setCapacity" } & SetCapacityParams)
   | { type: "threadEnded"; threadId: string; reason: "archived" | "deleted" }
   | { type: "observer" | "unleased-load" | "idle-lease"; hostId: string; previousThreadId: string | null; previousEvents: ObserverEvent[]; previousEnded?: boolean; title: string | null }
+  | ({ type: "clockBegin"; token: string } & { threadId: string; useId: string })
+  | ({ type: "clockStep" } & RpcMethods["clockStep"]["input"])
+  | ({ type: "clockEnd" } & ClockEndParams)
+  | ({ type: "clockConfirm" } & RpcMethods["clockConfirm"]["input"])
+  | ({ type: "clockRelease" } & RpcMethods["clockRelease"]["input"])
+  | { type: "digest"; hostId: string; events: AuditEvent[] }
   | { type: "tick" } | { type: "restored" };
 export type NotificationMessage = { title: string; lines: { label?: string; value: string }[]; hint?: string };
 export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; queue?: true; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string } } & NotificationMessage) |
   { type: "audit"; event: AuditEvent };
 export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | RequestOutcome | ReleaseOutcome | HeartbeatOutcome | GateOutcome |
-  Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | null;
+  Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | ClockBeginOutcome | { kind: "stepping" } | { kind: "refused"; reason: string } | null;
 /**
  * `away`: machines whose presence probe in this sampler tick read away, with the probe's start on `clock`
  * (monotonic). Only a `tick` grants above the base heavy capacity, one slot per machine, on a sample at most 5 s old.

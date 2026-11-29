@@ -1,6 +1,6 @@
 import { z } from "zod";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
+import { SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, PLACE_REASONS, WRAPPER_REASONS, CLOCK_RESULTS, STEP_STATES, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
 const id = z.string().trim().min(1).max(200);
 const pool = z.enum(["heavy", "local-model"]);
 const priority = z.enum(["normal", "high", "urgent"]);
@@ -29,6 +29,11 @@ export const machineToolsSchema = z.string().max(4000).refine(value => {
   return ids.every(Boolean) && new Set(ids).size === ids.length;
 }, "Use host_id=tool,tool; host_other=tool with lowercase tool names");
 export const parseMachineTools = (value: string): Record<string, string[]> => Object.fromEntries(value.split(";").map(e => e.trim()).filter(Boolean).map(e => { const [host, tools] = e.split("="); return [host, tools ? tools.split(",") : []]; }));
+const placeReason = z.enum(PLACE_REASONS);
+const placement = z.enum(["local", "remote"]);
+const range = z.tuple([z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER), z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER)]);
+const clockToken = z.string().regex(/^[a-z0-9]{24}$/);
+const clockRecord = z.object({ result: z.enum(CLOCK_RESULTS), stepState: z.enum(STEP_STATES).optional(), token: clockToken.optional(), beforeUs: range.optional(), afterUs: range.optional(), offsetUs: z.number().int().min(-Number.MAX_SAFE_INTEGER).max(Number.MAX_SAFE_INTEGER).optional(), detail: z.string().max(200).optional() }).strict();
 const needs = z.array(z.string().regex(/^[a-z0-9-]+$/).max(64)).max(64);
 export const parseObserverEvents = (value: string): ObserverEvent[] => [...new Set(observerEventsSchema.parse(value).split(",").map(name => name.trim()).filter(Boolean))] as ObserverEvent[];
 export const inputs = {
@@ -37,7 +42,7 @@ export const inputs = {
   config: z.object({ operation: z.enum(["show", "get", "set", "unset"]).default("show"), key: z.enum(SETTING_KEYS).optional(), value: z.union([z.number(), z.string()]).optional() }).strict(),
   observer: z.object({ threadId: id.optional(), self: z.boolean().optional(), toThreadId: id.optional(), clear: z.boolean().optional(), events: observerEventsSchema.optional() }).strict().refine(p => Number(!!p.self) + Number(!!p.toThreadId) + Number(!!p.clear) <= 1 && (!p.self || !!p.threadId), "Choose self, target thread or clear; self requires a caller"),
   request: z.object({ ...thread, ...host, pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), wait: z.literal(false).optional(), timeoutMs: time.optional() }).strict(),
-  acquire: z.object({ ...thread, ...host, pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional() }).strict(),
+  acquire: z.object({ ...thread, ...host, pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional(), why: z.enum(WRAPPER_REASONS).optional(), retryOf: id.optional(), clockCheck: z.boolean().optional() }).strict(),
   done: z.object({ ...thread, useId: id }).strict(),
   detach: z.object({ ...thread, useId: id }).strict(),
   heartbeatUse: z.object({ ...thread, useId: id }).strict(),
@@ -51,6 +56,12 @@ export const inputs = {
   grant: z.object({ requestId: id }).strict(),
   setCapacity: z.object({ ...host, pool, capacity: z.number().int().min(0).max(10000), withModel: z.boolean().optional() }).strict().refine(p => p.pool !== "local-model" || p.capacity <= LOCAL_MODEL_MAX, { message: `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`, path: ["capacity"] }),
   log: z.object({ since: time.optional(), hostId: id.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict(),
+  placement: z.object({ since: time.optional(), until: time.optional() }).strict(),
+  clockBegin: z.object({ ...thread, useId: id }).strict(),
+  clockStep: z.object({ ...thread, useId: id, profile: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), machineId: z.string().regex(/^[0-9a-f]{32}$/) }).strict(),
+  clockEnd: z.object({ ...thread, useId: id, result: z.enum(["in-range", "synced", "still-skewed", "failed", "skipped"]), stepState: z.enum(STEP_STATES), beforeUs: range.optional(), afterUs: range.optional(), offsetUs: clockRecord.shape.offsetUs, detail: z.string().trim().max(200).optional() }).strict(),
+  clockConfirm: z.object({ ...thread, useId: id, token: clockToken }).strict(),
+  clockRelease: z.object({ ...host, reason: z.string().trim().min(1).max(2000) }).strict(),
   devices: z.object({ hostId: id.optional(), devices: z.array(z.object({ name: device, capacity: z.number().int().min(0).max(100).default(1) }).strict()).max(32).optional() }).strict(),
 };
 // The engine produces typed JSON results; input schemas are the trust boundary.
@@ -63,16 +74,19 @@ export const rpcContract = defineRpcContract({
   config: method("config"), settingsRead: method("settingsRead"), settingsWrite: method("settingsWrite"),
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), transfer: method("transfer"), port: method("port"),
-  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"),
+  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"),
+  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"),
 });
-const use = z.object({ id, threadId: id, startedAt: time, expiresAt: time });
+const use = z.object({ id, threadId: id, startedAt: time, expiresAt: time, why: z.enum([...WRAPPER_REASONS, "project", "direct"]).optional(), retryOf: id.optional(), placeReason: placeReason.optional(), clock: z.enum(["pending", "done"]).optional() });
 const useFields = { uses: z.array(use).default([]), autoRelease: z.boolean().default(false), graceUntil: time.nullable().default(null) };
-const request = inputs.request.omit({ wait: true, timeoutMs: true }).extend({ id, createdAt: time, priority, queueWaitAlerted: z.boolean().default(false), spill: z.boolean().optional(), place: z.enum(["auto", "local"]).optional(), needs: needs.optional(), ...useFields });
+const request = inputs.request.omit({ wait: true, timeoutMs: true }).extend({ id, createdAt: time, priority, queueWaitAlerted: z.boolean().default(false), spill: z.boolean().optional(), place: z.enum(["auto", "local"]).optional(), needs: needs.optional(), clockCheck: z.boolean().optional(), ...useFields });
 const lease = z.object({ id, requestId: id, hostId: id, pool, slotIndex: time, ownerThreadId: id, holderThreadId: id,
-  job: z.string(), estMs: time.positive(), grantedAt: time, lastHeartbeatAt: time, expiresAt: time, warnedAt: time.nullable(), device: device.optional(), homeHostId: id.optional(), idle: z.object({ since: time.nullable(), alerted: z.boolean() }).optional(), holdingSince: time.optional(), ...useFields });
+  job: z.string(), estMs: time.positive(), grantedAt: time, lastHeartbeatAt: time, expiresAt: time, warnedAt: time.nullable(), device: device.optional(), homeHostId: id.optional(), placement: placement.optional(), placeReason: placeReason.optional(), preferHost: id.optional(), idle: z.object({ since: time.nullable(), alerted: z.boolean() }).optional(), holdingSince: time.optional(), ...useFields });
 const readings = z.object({ memFreePct: z.number().min(0).max(100), load1: z.number().nonnegative(), at: time, passed: z.boolean() });
+const auditEvent = z.object({ seq: time, at: time, type: z.enum(["request", "grant", "release", "expire", "warn", "revoke", "use-expired", "use-dropped", "unclaimed", "transfer", "gate", "prioritize", "capacity", "port", "port-release", "queue-wait", "gate-hold", "observer", "unleased-load", "idle-lease", "place", "avoidable-local", "clock-resync", "placement-digest"]), hostId: id.optional(), pool: pool.optional(), device: device.optional(), threadId: id.optional(), requestId: id.optional(), leaseId: id.optional(), port: time.optional(), readings: readings.omit({ passed: true }).optional(), reason: z.string().optional(), manual: z.boolean().optional(),
+    placement: placement.optional(), placeReason: placeReason.optional(), preferHost: id.optional(), avoidable: z.literal(true).optional(), useId: id.optional(), retryOf: id.optional(), clock: clockRecord.optional(), job: z.string().max(200).optional(), preferFree: time.optional() });
 export const stateSchema: z.ZodType<State> = z.object({ version: z.literal(1), nextId: time.positive(), nextAuditSeq: time.positive(),
-  hosts: z.record(id, z.object({ watch: z.object({ lastEndAt: time.nullable(), settings: z.string(), heavyEndAt: z.record(id, time), subjects: z.record(z.string().min(1), z.object({ threadIds: z.array(id), ancestorThreadIds: z.array(id).optional(), intervals: z.array(z.object({ startAt: time, endAt: time, cores: z.number().nonnegative() })), episode: z.boolean(), lastAlertAt: time.nullable(), seenAt: time })) }).optional(), gate: z.object({ latest: readings.nullable(), streak: time, awayStreak: time.default(0), lastCountedAt: time.nullable(), failingSince: time.nullable().default(null), holdAlerted: z.boolean().default(false) }), devices: z.array(z.object({ name: device, capacity: time })).optional() })),
+  hosts: z.record(id, z.object({ watch: z.object({ lastEndAt: time.nullable(), settings: z.string(), heavyEndAt: z.record(id, time), subjects: z.record(z.string().min(1), z.object({ threadIds: z.array(id), ancestorThreadIds: z.array(id).optional(), intervals: z.array(z.object({ startAt: time, endAt: time, cores: z.number().nonnegative() })), episode: z.boolean(), lastAlertAt: time.nullable(), seenAt: time })) }).optional(), gate: z.object({ latest: readings.nullable(), streak: time, awayStreak: time.default(0), lastCountedAt: time.nullable(), failingSince: time.nullable().default(null), holdAlerted: z.boolean().default(false) }), devices: z.array(z.object({ name: device, capacity: time })).optional(), clockHold: z.object({ useId: id, leaseId: id, threadId: id, token: clockToken, state: z.enum(["probing", "stepping", "unconfirmed"]), since: time, profile: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/).optional(), machineId: z.string().regex(/^[0-9a-f]{32}$/).optional() }).strict().optional() })),
   requests: z.array(request), leases: z.array(lease), ports: z.array(z.object({ hostId: id, threadId: id, port: time.min(1).max(65535), createdAt: time })),
-  audit: z.array(z.object({ seq: time, at: time, type: z.enum(["request", "grant", "release", "expire", "warn", "revoke", "use-expired", "use-dropped", "unclaimed", "transfer", "gate", "prioritize", "capacity", "port", "port-release", "queue-wait", "gate-hold", "observer", "unleased-load", "idle-lease"]), hostId: id.optional(), pool: pool.optional(), device: device.optional(), threadId: id.optional(), requestId: id.optional(), leaseId: id.optional(), port: time.optional(), readings: readings.omit({ passed: true }).optional(), reason: z.string().optional(), manual: z.boolean().optional() })),
+  audit: z.array(auditEvent), placeOutbox: z.array(auditEvent).optional(), lastDigestAt: time.optional(),
 });

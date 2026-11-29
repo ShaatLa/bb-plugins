@@ -1,13 +1,14 @@
+import { randomInt } from "node:crypto";
 import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
 import * as os from "node:os";
 import { sendOrAppend } from "./queued-notice";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_MODEL_MAX, POOLS, SLOTS_CHANGED, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, capacityFor, deviceList, initialState, portCandidates, statusSnapshot, validateSettings, settingsFor, REMOTE_READING_MS } from "./core/index.js";
+import { DEFAULT_SETTINGS, LOCAL_MODEL_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { apply, capacityFor, deviceList, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
-import { DiskStore, metrics, probePort } from "./runtime.js";
+import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
 import { inputs, parseObserverEvents, parseRemoteHosts, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { registerCli } from "./cli.js";
@@ -52,8 +53,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     description: "Maximum absolute Docker clock skew for remote jobs that opt in. Defaults to 20 ms.",
     experimental_schema: z.number().int().min(1),
   } satisfies PluginSettingDescriptor;
+  const dockerClockResync = { type: "select", label: "Docker clock resync", description: "When the remote Docker clock is out of range, step that machine's Colima VM clock once and check again before running there.", options: ["on", "off"] } satisfies PluginSettingDescriptor;
   const descriptors = {
     dockerClockSkewLimitMs: { ...dockerClockSkewLimit, default: dockerClockSkewLimitDefault },
+    dockerClockResync: { ...dockerClockResync, default: "on" },
     watchPolicy: { type: "select", label: "Load watch", options: ["off", "warn"], default: "warn" },
     watchCores: { type: "number", label: "Watch cores", default: Math.min(3, Math.max(1, cores - 1)), experimental_schema: z.number().min(1).max(cores) },
     watchWindowSeconds: { type: "number", label: "Watch window seconds", default: 120, experimental_schema: z.number().int().min(60).max(900) },
@@ -87,7 +90,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     awayMinutes: { type: "number", label: "Away after minutes", description: `Minutes without keyboard or mouse input before a machine counts as away.`, default: 10, experimental_schema: z.number().int().min(1).max(1440) },
     grantMode: { type: "select", label: "Grant mode", description: `Automatic grants follow queue order and passing checks; manual grants wait for the manager.`, options: ["auto", "manual"], experimental_optionLabels: { auto: "Automatic", manual: "Manual (manager grants)" }, default: "auto" },
   } satisfies Record<string, PluginSettingDescriptor>;
-  const nativeSettings = bb.settings.define({ machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
+  const nativeSettings = bb.settings.define({ machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
   let native = await nativeSettings.get();
   nativeSettings.onChange(next => { native = next; bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }); });
   const defaults = Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as SettingValues;
@@ -95,13 +98,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const rawConfig = await store.loadConfig();
   const configSchema = z.object({ version: z.literal(1), values: z.partialRecord(z.enum(SETTING_KEYS), z.union([z.number(), z.string()])) }).strict();
   let explicit = rawConfig === undefined ? {} : configSchema.parse(rawConfig).values;
-  const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault }) as Awaited<ReturnType<typeof effectiveValues>>;
+  const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault, dockerClockResync: native.dockerClockResync ?? "on" }) as Awaited<ReturnType<typeof effectiveValues>>;
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
     heavyCapacity: number; heavyCapacityWithModel: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; loadMax: number; gateSamples: number;
     gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string;
     observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
-    heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number;
+    heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
   }; }
   function validateField(key: SettingKey, value: unknown, stored = false) {
     const descriptor = descriptors[key];
@@ -115,20 +118,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     for (const key of SETTING_KEYS) if (patch[key] !== undefined) next[key] = validateField(key, patch[key]);
     for (const key of unset) delete next[key];
     resolveSettings({ ...readValues(), ...next, ...Object.fromEntries(unset.map(key => [key, defaults[key]])) } as ReturnType<typeof readValues>);
-    const machineToolsChanged = patch.machineTools !== undefined || unset.includes("machineTools");
-    const clockLimitChanged = patch.dockerClockSkewLimitMs !== undefined || unset.includes("dockerClockSkewLimitMs");
-    const nativePatch = {
-      ...(machineToolsChanged ? { machineTools: unset.includes("machineTools") ? null : String(patch.machineTools) } : {}),
-      ...(clockLimitChanged ? { dockerClockSkewLimitMs: unset.includes("dockerClockSkewLimitMs") ? null : Number(patch.dockerClockSkewLimitMs) } : {}),
-    };
-    if (clockLimitChanged && Object.keys(patch).length + unset.length === 1) {
+    // Native fields live in bb settings, not config.json; the clock fields matter only to the wrapper, so changing just them skips the engine.
+    const nativeKeys = (["machineTools", "dockerClockSkewLimitMs", "dockerClockResync"] as const).filter(key => patch[key] !== undefined || unset.includes(key));
+    const nativePatch = Object.fromEntries(nativeKeys.map(key => [key, unset.includes(key) ? null : key === "dockerClockSkewLimitMs" ? Number(patch[key]) : String(patch[key])]));
+    if (nativeKeys.length && !nativeKeys.includes("machineTools") && Object.keys(patch).length + unset.length === nativeKeys.length) {
       native = await nativeSettings.experimental_set(nativePatch);
       return;
     }
-    if (machineToolsChanged) delete next.machineTools;
-    if (clockLimitChanged) delete next.dockerClockSkewLimitMs;
+    for (const key of nativeKeys) delete next[key];
     await store.saveConfig(next);
-    if (machineToolsChanged || clockLimitChanged) {
+    if (nativeKeys.length) {
       try {
         native = await nativeSettings.experimental_set(nativePatch);
       } catch (error) {
@@ -147,7 +146,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   function formView(): SettingsFormView {
     return { values: { ...readValues(), heavyCapacity: settings.capacities.heavy, heavyCapacityWithModel: settings.withModel ?? settings.capacities.heavy, heavyCapacityAway: settings.heavyAway ?? settings.capacities.heavy, loadMax: settings.loadMax, loadMaxAway: settings.loadMaxAway ?? settings.loadMax, watchCores: settings.watchCores }, defaults: { ...defaults, heavyCapacityWithModel: settings.capacities.heavy, heavyCapacityAway: settings.capacities.heavy, loadMaxAway: settings.loadMax },
-      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535 }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
+      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535 }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
   }
   const getSettings = async (): Promise<Settings> => {
     const current = readValues();
@@ -208,6 +207,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   let state: State = initialState();
   let dataDir = "";
   let initialized = false;
+  const DAY = 86_400_000;
+  /** `place` events of the last 24 h for status, and every retained retryOf target; rebuilt from disk at start. */
+  let placeEvents: AuditEvent[] = [];
+  const voided = new Set<string>();
+  /** Keys of place events the audit files hold, and of those already counted in memory. */
+  const persisted = new Set<string>(), remembered = new Set<string>();
+  const remember = (event: AuditEvent) => {
+    if (remembered.has(placeKey(event))) return;
+    remembered.add(placeKey(event)); placeEvents.push(event); if (event.retryOf) voided.add(event.retryOf);
+  };
   let disposed = false;
   const titles = new Map<string, { until: number; value: Promise<string> }>();
   let queue: Promise<unknown> = Promise.resolve();
@@ -238,15 +247,31 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     if (changed) await store.save(serialized);
     state = change.state;
     for (const effect of change.effects) {
-      if (effect.type === "audit") await store.audit(effect.event);
+      if (effect.type === "audit") {
+        await store.audit(effect.event);
+        if (effect.event.type === "place") persisted.add(placeKey(effect.event));
+      }
       else {
         if (effect.watch) {
           if (verified.has(effect.watch.holderThreadId ? `${effect.watch.subject.key}\0${effect.watch.holderThreadId}` : effect.watch.subject.key) && settings.watchPolicy !== "off") pending.push(effect);
         } else await sendNotification(effect);
       }
     }
+    await flushPlaces();
     if (changed) bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
     return change.result;
+  }
+  /** Place events leave the saved outbox only after the audit file holds them; a replayed copy is read once (placeKey). */
+  async function flushPlaces() {
+    const outbox = state.placeOutbox ?? [];
+    if (!outbox.length) return;
+    for (const event of outbox) {
+      if (!persisted.has(placeKey(event))) { await store.audit(event); persisted.add(placeKey(event)); }
+      remember(event);
+    }
+    state = { ...state, placeOutbox: [] };
+    const serialized = JSON.stringify(state);
+    await store.save(serialized);
   }
   async function lookup(threadId: string) {
     try { return await deadline(bb.sdk.threads.get({ threadId })); }
@@ -274,7 +299,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     dataDir = config.dataDir;
     const saved = await store.load();
     state = saved === undefined ? initialState() : stateSchema.parse(saved);
-    await transition({ type: "restored" });
+    for (const event of await store.places(runtime.now())) { persisted.add(placeKey(event)); if (event.at >= runtime.now() - DAY || event.retryOf) remember(event); }
+    await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
     const ids = new Set([...(settings.observerThreadId ? [settings.observerThreadId] : []), ...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId)]);
     // Owners first: a dead child must never return a lease to a dead owner.
     for (const id of ids) await checkThread(id);
@@ -337,7 +363,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     try {
       const thread = p.threadId ? await localThread(p.threadId) : null;
       const threadHost = thread?.slotsHostId ?? null;
-      if (method === "acquire" && p.place === "project") p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto";
+      if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
+      if (method === "acquire" && p.place === "project") { p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto"; if (p.place === "local") p.why ??= "project"; }
       if (threadHost && (method === "request" || method === "acquire" || method === "gate" || method === "port")) {
         // Heavy work runs on the caller's own machine (spill picks another one in the engine); local-model devices and the machine check live on the server host.
         const own = (method === "request" || method === "acquire") && p.pool === "heavy" ? threadHost : localHostId;
@@ -386,10 +413,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           const extra = reading.away && !pool.mode ? Math.max(0, capacityFor(state, pool.hostId, "heavy", settings, undefined, runtime.now(), true) - pool.capacity) : 0;
           pool.presence = { away: reading.away, idleMinutes: reading.idleMinutes, ...(reading.media.length ? { media: reading.media } : {}), extra, reason: reading.reason };
         }
-        return { ok: true, data: { ...snapshot, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics() } };
+        const now = runtime.now();
+        placeEvents = placeEvents.filter(event => event.at >= now - DAY);
+        return { ok: true, data: { ...snapshot, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
+      if (method === "placement") {
+        const now = runtime.now(), events = await store.places(now);
+        return { ok: true, data: placementSummary(events, p.since ?? now - DAY, p.until ?? now + 1, voidedRuns(events)) };
+      }
       if (method === "log") return { ok: true, data: { events: await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId) } };
       if (method === "gate" || method === "grant") await sample(method === "grant");
       if (method === "transfer") {
@@ -477,10 +510,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     grant: "Manager only: grant a queued request out of order; capacity and the machine check still apply. Other agents must not call it.",
     setCapacity: "Manager only: persist a pool's capacity; live leases are kept. Other agents must not call it.",
     log: "Read audit events (since, limit 1–1000). Read-only.",
+    placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h). Read-only.",
+    clockRelease: "Manager only: release a machine's Docker clock hold (hostId, reason) after checking by hand that no clock step can still run there. Other agents must not call it.",
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
@@ -498,7 +533,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     parameters: z.object({ key: z.enum(SETTING_KEYS).optional() }),
     async execute(params) { const key = (params as { key?: SettingKey }).key; return JSON.stringify(await invoke("config", { operation: key ? "get" : "show", ...(key ? { key } : {}) }, false)); } });
   // Admin tools go only to the observer (the manager); explicit is loaded before this runs, so a cold start already knows it.
-  const ADMIN_TOOLS = new Set<string>(["setCapacity", "grant", "revoke", "prioritize", "observer", "config"]);
+  const ADMIN_TOOLS = new Set<string>(["setCapacity", "grant", "revoke", "prioritize", "observer", "config", "clockRelease"]);
   bb.agents.configure(context => {
     const admin = readValues().observerThreadId.trim() === context.thread.id && context.thread.id !== "";
     return { tools: admin ? agentMethods.map(m => `slots_${m}`) : [...agentMethods.filter(m => !ADMIN_TOOLS.has(m)).map(m => `slots_${m}`), "slots_configGet"], skills: ["slots"] };
@@ -585,6 +620,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         if (now - lastSample >= (state.requests.length ? settings.gateIntervalMs : 60000)) { await sample(false); lastSample = now; }
         if (now - lastTick >= 15000) {
           await transition({ type: "tick" }); lastTick = now;
+          // The digest covers everything since the last one, read from the audit files (14 days kept), even after a long pause.
+          if (state.lastDigestAt === undefined || now - state.lastDigestAt >= DAY) {
+            const since = state.lastDigestAt ?? now;
+            const events = state.lastDigestAt === undefined ? [] : [...await store.places(now), ...await store.clocks(now)].filter(event => event.at >= since);
+            await transition({ type: "digest", hostId: localHostId, events });
+          }
           await store.prune(now);
         }
       });

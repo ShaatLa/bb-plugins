@@ -6,8 +6,8 @@ import { Summary } from "./components/ui/summary";
 import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { plural } from "./lib/plural";
 import { cn } from "./lib/utils";
-import type { AuditEvent, PoolSnapshot, StatusView } from "./contract";
-import { DEFAULT_SETTINGS, presenceText } from "./contract";
+import type { AuditEvent, Lease, PlaceReason, PlacementSummary, PoolSnapshot, StatusView } from "./contract";
+import { DEFAULT_SETTINGS, PLACE_REASON_TEXT, presenceText } from "./contract";
 import { SlotsSettings } from "./settings";
 import { useStatus } from "./use-status";
 
@@ -64,6 +64,32 @@ function machineState(view: StatusView) {
   return `Checking… (${gate.streak} of ${plural(settings.gateSamples, "check")})`;
 }
 
+const machine = (view: StatusView, hostId: string) => hostId === view.localHostId ? "This Mac" : view.leaseHosts?.[hostId]?.name ?? hostId;
+/** Lease row line, e.g. `Here because: slots-run --local · runs: joined a held lease ×2`. */
+export function placeText(lease: Lease, view: StatusView) {
+  if (!lease.placeReason) return "";
+  const head = lease.placeReason === "preferred" ? `On ${machine(view, lease.hostId)}: preferred host` : `Here because: ${PLACE_REASON_TEXT[lease.placeReason]}`;
+  const others = new Map<PlaceReason, number>();
+  for (const use of lease.uses ?? []) if (use.placeReason && use.placeReason !== lease.placeReason) others.set(use.placeReason, (others.get(use.placeReason) ?? 0) + 1);
+  return [head, ...[...others].map(([reason, n]) => `runs: ${PLACE_REASON_TEXT[reason]} ×${n}`)].join(" · ");
+}
+const byCount = <K extends string>(counts: Partial<Record<K, number>>) => (Object.entries(counts) as [K, number][]).sort((a, b) => b[1] - a[1]);
+function PlacementCard({ summary, view }: { summary: PlacementSummary; view: StatusView }) {
+  return <Card role="region" aria-label="Heavy work in the last 24 hours" className="space-y-3 p-4 sm:p-5">
+    <h2 className="text-sm font-medium">Heavy work · last 24 h</h2>
+    {summary.total === 0 ? <p className={empty}>No heavy runs in the last 24 hours.</p> : <>
+      <ul className="space-y-3 text-sm">{byCount(summary.hosts).map(([hostId, runs]) => {
+        const share = Math.round(runs / summary.total * 100);
+        return <li key={hostId} className="space-y-1">
+          <div className="flex items-baseline justify-between gap-2"><span className="font-medium">{machine(view, hostId)}</span><span className="tabular-nums">{plural(runs, "run")} · {share}%</span></div>
+          <div role="img" aria-label={`${share}% of heavy runs`} className="h-1.5 rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${share}%` }} /></div>
+          <p className="text-xs text-muted-foreground">{byCount(summary.byHost[hostId] ?? {}).map(([reason, n]) => `${PLACE_REASON_TEXT[reason]} ${n}`).join(" · ")}</p>
+        </li>;
+      })}</ul>
+      <p className="text-xs text-muted-foreground">{summary.avoidable ? `${plural(summary.avoidable, "run")} could have gone to the preferred host while it had room.` : "No avoidable runs off the preferred host."}</p>
+    </>}
+  </Card>;
+}
 export function eventSentence(event: AuditEvent, view: StatusView) {
   const title = event.threadId ? view.titles[event.threadId] || "A thread" : "A thread";
   const resource = event.pool === "local-model" ? "local model slot" : "heavy slot";
@@ -86,6 +112,13 @@ export function eventSentence(event: AuditEvent, view: StatusView) {
     case "use-dropped": return "A lent slot returned to its owner; the borrower's runs were dropped";
     case "unclaimed": return "Slot released because no run claimed it";
     case "gate": return "Machine checked";
+    case "placement-digest": return "Daily heavy-work digest sent to the manager";
+    case "clock-resync": {
+      const skew = (r?: [number, number]) => r ? r.map(us => `${us >= 0 ? "+" : "−"}${Math.abs(us / 1000).toFixed(1)}`).join("..") + " ms" : "";
+      const c = event.clock;
+      return `${machine(view, event.hostId ?? view.localHostId)} clock resync: ${[skew(c?.beforeUs), skew(c?.afterUs)].filter(Boolean).join(" → ")}${c?.beforeUs ? ", " : ""}${c?.result ?? "checked"}`;
+    }
+    case "place": return `${title} ran heavy work on ${machine(view, event.hostId ?? view.localHostId)}${event.placeReason ? `: ${PLACE_REASON_TEXT[event.placeReason]}` : ""}${event.avoidable ? " (avoidable)" : ""}`;
   }
 }
 
@@ -127,6 +160,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       <Tile label="Heavy slots" value={!counted.length ? "—" : heavyCapacity === 0 && !heavyUsed ? "No slots configured" : <span className="whitespace-nowrap">{heavyUsed} of {heavyCapacity} in use</span>}>{heavyWaiting} waiting{perMachine && <p>{perMachine}</p>}</Tile>
       <Tile label="Local model" value={localValue}>{local?.leases.length ? local.leases.map(lease => `${view.titles[lease.holderThreadId] || "thread"}${lease.device ? ` · ${lease.device}` : ""}`).join(", ") : "No active jobs"}</Tile>
     </div>
+    {view.placementDay && <PlacementCard summary={view.placementDay} view={view} />}
     {[...sections].map(([name, pools]) => <section key={name} className="space-y-2">
       <h2 className="pt-2 text-sm font-medium text-muted-foreground">{name}</h2>
       <div className="grid gap-3 lg:grid-cols-2">{pools.map(pool => <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-4 p-4 sm:p-5">
@@ -147,6 +181,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
         return <li key={lease.id} className="space-y-2 py-3 first:pt-0 last:pb-0 text-sm">
           <div className="font-medium"><ThreadLink id={lease.holderThreadId} titles={view.titles} /></div>
           <p className="break-words">{lease.job}</p>
+          {lease.placeReason && <p className="text-xs text-muted-foreground">{placeText(lease, view)}</p>}
           <div role="progressbar" aria-label={`${lease.job} elapsed`} aria-valuemin={0} aria-valuemax={lease.estMs} aria-valuenow={Math.min(elapsed, lease.estMs)} aria-valuetext={`${duration(elapsed)} of ${duration(lease.estMs)}${over ? ", over estimate" : ""}, ${renewalText}${warned ? ", expiry warning sent" : ""}`} className="h-1.5 overflow-hidden rounded-full bg-muted"><div className={cn("h-full", over ? "bg-amber-500" : "bg-foreground/60")} style={{ width: `${Math.min(100, elapsed / lease.estMs * 100)}%` }} /></div>
           <p className="text-xs text-muted-foreground tabular-nums">{duration(elapsed)} of {duration(lease.estMs)} · {over && <span className={warning}>{duration(elapsed - lease.estMs)} over estimate · </span>}<span className={cn(renewalLate && warning)}>{renewalText}{warned && " · expiry warning sent"}</span></p>
           {lease.holderThreadId !== lease.ownerThreadId && <p className="text-xs text-muted-foreground">Transferred to <ThreadLink id={lease.holderThreadId} titles={view.titles} /> from <ThreadLink id={lease.ownerThreadId} titles={view.titles} /></p>}
