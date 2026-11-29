@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { StartRefusal } from "./refusal";
 
 const weekMs = 7 * 24 * 60 * 60 * 1000;
 // Once 4% of the week has elapsed, a 1-point usage change moves pace by at most 0.25.
@@ -271,7 +272,7 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     return { report, summary };
   }
   if (policy.pinned) {
-    throw new Error(`Pinned provider ${selected.providerId} meets or exceeds pace ${threshold.toFixed(2)}. Give an explicit reason in the launch request. ${summary}`);
+    throw new StartRefusal("over_pace", `Pinned provider ${selected.providerId} meets or exceeds pace ${threshold.toFixed(2)}. Give an explicit reason in the launch request. ${summary}`);
   }
 
   if (ordered) {
@@ -286,9 +287,9 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
         : row.pace !== null && row.pace >= threshold ? "at or above the pace threshold" : "insufficient quota room";
       return `${row.providerId}: ${reason}`;
     }).join("; ");
-    throw new Error(`Provider pace meets or exceeds ${threshold.toFixed(2)} for ${selected.providerId}. No eligible alternative has room (${skipped}). Give an explicit reason in the launch request. ${summary}`);
+    throw new StartRefusal("over_pace", `Provider pace meets or exceeds ${threshold.toFixed(2)} for ${selected.providerId}. No eligible alternative has room (${skipped}). Give an explicit reason in the launch request. ${summary}`);
   }
 
   const alternate = withRoom.sort((a, b) => (a.row.pace ?? Infinity) - (b.row.pace ?? Infinity))[0].row.providerId;
-  throw new Error(`Provider pace meets or exceeds ${threshold.toFixed(2)} for ${selected.providerId} while ${alternate} has room. Use ${alternate} or give an explicit reason in the launch request. ${summary}`);
+  throw new StartRefusal("over_pace", `Provider pace meets or exceeds ${threshold.toFixed(2)} for ${selected.providerId} while ${alternate} has room. Use ${alternate} or give an explicit reason in the launch request. ${summary}`);
 }

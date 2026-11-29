@@ -26,7 +26,7 @@ Builder execution:
 - stdin: one JSON object {version:1,projectId,parentThreadId}. The plugin resolves the server-installed bb CLI, adds its directory to builder PATH, sets BB_CLI to its absolute path, and resolves/logs the actual python3 executable for .py builders. It also sets BB_PROJECT_ID and BB_THREAD_ID to these resolved IDs for builder bb read commands. No caller cwd is required.
 - Servers supporting ordered provider fallback set `BB_SPAWN_GATE_ORDERED_FALLBACK=1`. Builders intended to run against older servers should emit the new policy fields only when this variable is set.
 - stdout: exactly one JSON object, UTF-8. The combined stdout/stderr limit is 1 MiB. All logs go to stderr. Exit nonzero, invalid JSON, unsupported version, unknown fields or invalid spawn values abort before mint/spawn.
-- On nonzero exit, write a JSON object with exactly one field on the first stderr line, e.g. `{"reasonCode":"missing_required_sections"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
+- On nonzero exit, write a JSON object with `reasonCode` and optional `retryable` on the first stderr line, e.g. `{"reasonCode":"missing_required_sections"}`. Codes match `^[a-z][a-z0-9_]{0,39}$`. Use a fixed code per refusal reason and write human-readable details on following lines. For report compatibility, Spawn Gate checks the last nonempty line if the first has no valid code. The report counts valid codes as `builder:<reasonCode>` and uncoded failures as `builder_error`. The caller still receives the failure diagnostic.
 - For the refusal journal, the first stderr line may use the same bounded JSON format, even when the builder exits zero. The journal stores only that structured diagnostic. It saves a card reference only when builder arguments contain a valid task key in `--card EXA-1` or `--card=EXA-1`. It discards raw stderr, arguments, stdout and briefs.
 - No mint or bb thread spawn inside the builder.
 
@@ -152,3 +152,60 @@ start result (CLI always prints this same JSON):
 - Both results include `hostId` when the request or project setting selected an execution machine.
 Existing mint input/output remains unchanged: {projectId,parentThreadId,brief} -> {token,expiresAt,prompt}.
 Enforcement is not changed by installation or start. Enable each project explicitly after its builder integration is ready.
+
+## Versioned start result
+
+RPC `start.v2` accepts the same input as `start` and returns one of:
+
+```ts
+type StartV2Result =
+  | { outcome: "success"; result: StartOutput }
+  | { outcome: "refused"; reasonCode: string; retryable: boolean; message: string };
+```
+
+`StartOutput` is the existing dry-run or real-start result. A refusal confirms
+the request stopped before minting. The message is for display. Use
+`reasonCode` and `retryable` in caller logic.
+
+Only a boundary `unknown_method` from `start.v2` permits a fallback to legacy
+`start`. Transport failures, unexpected handler errors and failed output
+validation remain RPC errors. Mint may have written an admission before
+throwing, and a spawn response can be lost after BB accepted the request.
+Reconcile ambiguous outcomes before retrying.
+
+Retryable means the same request may succeed later. Callers must bound
+retries, including when provider setup or the Slots status remains unavailable.
+The Slots check measures heavy lease support and does not report free slots.
+Both Slots preflight sites use the same classification. A legacy Slots reply
+can confirm support only for its own local host.
+
+A nonzero builder exit can declare a code and retry hint on its first stderr
+line, such as `{"reasonCode":"host_full","retryable":true}`. The result uses
+`builder:host_full`. An absent or non-boolean hint means false. The JSON
+object allows only these two keys, with normal JSON parsing semantics (last
+duplicate key wins). The builder owns the claim that rerunning is safe and
+useful. Later lines and successful exits cannot declare retryability. Reports
+also group a valid first-line code with a retry hint under `builder:<code>`,
+regardless of the hint value.
+
+| Known site or condition | reasonCode | retryable |
+| --- | --- | --- |
+| threads.get explicitly returns a structured not_found; parent belongs to another project | invalid_parent | false |
+| Start requested outside Script mode | wrong_mode | false |
+| Invalid configured script/remote/branch, no configured or project remote, unsafe/escaping/untracked script path | invalid_builder_config | false |
+| Successful default-branch discovery with no matching HEAD, verified source commit cannot be fetched from the local clone or does not match, configured script missing from the resolved checkout | builder_unavailable | false |
+| Builder executable resolution fails or process launch returns ENOENT (e.g. missing executable, interpreter or working directory) | builder_unavailable | false |
+| Process runner deadline and output cap when executing the builder itself | builder_timeout / builder_output_limit | false |
+| Builder nonzero exit with first-line code; nonzero/tool exit without a valid code | builder:<code> / builder_error | builder boolean / false |
+| Malformed or schema-invalid builder stdout; spawn parent mismatch | invalid_builder_output | false |
+| Selected provider or pinned model not in eligible list | provider_not_allowed | false |
+| Unknown or ambiguous machine selector | invalid_machine | false |
+| Known enrolled machine disconnected or inactive | machine_unavailable | true |
+| No project source on host; wrong reuse project/host, reuse not ready or path missing; different explicit host; workspace inaccessible; no Git commit; missing providerId for explicit host; unresolved hostId with no default source | invalid_placement | false |
+| Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
+| Pace policy or pinned pace rejects | over_pace | true |
+| Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
+| Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |
+| Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |
+| SDK input validation before entry | untagged definite SDK refusal | false |
+| Transient or opaque threads.get failure; other unclassified SDK/dependency, Git/bootstrap or process error; caller cancellation; SDK output failure; all failures after entering mint or sending spawn | untagged unknown | no automatic retry |

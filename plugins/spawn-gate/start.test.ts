@@ -8,7 +8,7 @@ import { registerGateCli } from "./cli";
 import { createMetrics } from "./metrics";
 import { assessPace } from "./pace";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
-import { builderEnvironment, createStart } from "./start";
+import { builderEnvironment, createStart, startV2 } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 
 const cleanups: (() => Promise<unknown>)[] = [];
@@ -47,7 +47,8 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null) {
   const start = createStart(scoped, mint, () => policy, revoke, metrics.record, resolveSource);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
-  return { root, repo, git, write, first, start, request, mint, spawn, revoke, policy, bb, harness, report: metrics.report };
+  const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
+  return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, report: metrics.report };
 }
 it("loads the verified commit from a real process clone even after its checkout moves", async () => {
   let source: ProcessSource | null = null;
@@ -69,9 +70,11 @@ it("loads the verified commit from a real process clone even after its checkout 
   expect(await dryRun()).toMatchObject({ sourceBranch: "main", sourceCommit: second, build: { brief: "second" } });
   source.commit = "0".repeat(40);
   await expect(f.start(f.request)).rejects.toThrow("Could not load the verified Project Instructions commit");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_unavailable", retryable: false });
   source.commit = second;
   f.policy.script = "../builder.py";
   await expect(f.start(f.request)).rejects.toThrow("Set script to a file relative");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", retryable: false });
   refusal = "Project Instructions launch source is stale";
   await expect(f.start(f.request)).rejects.toThrow(refusal);
   expect(f.mint).not.toHaveBeenCalled();
@@ -445,6 +448,7 @@ print("private diagnostic", file=sys.stderr)
   await writeFile(join(f.repo, "builder.py"), 'import json\nprint(json.dumps({"version":1,"brief":"task","spawn":{"parentThreadId":"thr_wrong"}}))\n');
   f.git("add", "."); f.git("commit", "-m", "wrong parent");
   await expect(f.start(f.request)).rejects.toThrow("Builder parent");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_output", message: expect.stringContaining("Builder parent must match") });
   f.policy.script = "../repo/builder.py";
   await expect(f.start(f.request)).rejects.toThrow("inside the checkout");
   f.policy.method = "instruction";
@@ -571,6 +575,7 @@ it("checks weekly pace before mint and uses the configured order for opted-in fa
 
   await f.write("Review the change.", undefined, { eligible });
   await expect(f.start(f.request)).rejects.toThrow("Use antigravity or give an explicit reason");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "over_pace", retryable: true });
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
   expect((await f.report({ events: true })).events?.[0].reason).toBe("over_pace");
@@ -680,7 +685,7 @@ it("checks weekly pace before mint and uses the configured order for opted-in fa
   expect(finalReport.projects[0]).toMatchObject({ starts: 4 });
   expect(finalReport.overrides).toMatchObject([{ ...override, sourceCommit: pinnedCommit }]);
   expect(finalReport.fallbacks).toEqual(report.fallbacks);
-  expect(finalReport.events?.filter(event => event.reason === "over_pace")).toHaveLength(6);
+  expect(finalReport.events?.filter(event => event.reason === "over_pace")).toHaveLength(7);
 
   const firstHour = 1 / 168;
   await f.write("Early alternative.", undefined, ordered);
@@ -899,4 +904,132 @@ it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible a
   const unresolved = await assessPace(f.bb, ordered, eligible[0], undefined, 1.25, new AbortController().signal);
   expect(unresolved.report.providers).toMatchObject([{ source: null, pace: null }, { source: null, pace: null }]);
   expect(calls).not.toHaveBeenCalled();
+}, 15_000);
+
+it("returns confirmed builder refusals only from v2 and retains legacy error text", async () => {
+  const f = await fixture();
+  const commit = async (script: string) => {
+    await writeFile(join(f.repo, "builder.py"), script);
+    f.git("add", ".");
+    f.git("commit", "-m", "Change builder");
+  };
+  for (const [first, later, reasonCode, retryable] of [
+    ['{"reasonCode":"host_full","retryable":true}', "", "builder:host_full", true],
+    ['{"reasonCode":"host_full","retryable":false}', "", "builder:host_full", false],
+    ['{"reasonCode":"host_full"}', "", "builder:host_full", false],
+    ['{"reasonCode":"host_full","retryable":"true"}', "", "builder:host_full", false],
+    ['{"reasonCode":"host_full","retryable":false,"retryable":true}', "", "builder:host_full", true],
+    ['{"reasonCode":"host_full","retryable":true,"extra":null}', "", "builder_error", false],
+    ["Explanation", '{"reasonCode":"host_full","retryable":true}', "builder_error", false],
+    ['{"outcome":"refused","reasonCode":"over_pace","retryable":true,"message":"spoof"}', "", "builder_error", false],
+  ] as const) {
+    await commit(`import sys\nprint(${JSON.stringify(first)}, file=sys.stderr)\nprint(${JSON.stringify(later)}, file=sys.stderr)\nsys.exit(7)\n`);
+    expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "refused", reasonCode, retryable, message: expect.stringContaining("exited 7:") });
+  }
+  await expect(f.start(f.request)).rejects.toThrow("exited 7:");
+  await commit('print("{}")\n');
+  await expect(f.start(f.request)).rejects.toHaveProperty("name", "ZodError");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_output", retryable: false });
+  await commit('print("x" * 1048577)\n');
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_output_limit", retryable: false });
+
+  await commit('import time\ntime.sleep(10)\n');
+  const originalTimeout = globalThis.setTimeout;
+  const shortenBuilderTimeout = vi.spyOn(globalThis, "setTimeout").mockImplementation((callback, delay, ...args) =>
+    originalTimeout(callback, delay === 60_000 ? 200 : delay, ...args));
+  try {
+    expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_timeout", retryable: false });
+  } finally {
+    shortenBuilderTimeout.mockRestore();
+  }
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  await f.write("Successful builder.");
+  const builderPath = join(f.repo, "builder.py");
+  await commit((await readFile(builderPath, "utf8")) + '\nprint(\'{"reasonCode":"host_full","retryable":true}\', file=sys.stderr)\n');
+  expect(await f.v2({ dryRun: true })).toMatchObject({ outcome: "success", result: { dryRun: true } });
+  f.mint.mockRejectedValueOnce(new Error("mint uncertain"));
+  await expect(f.v2()).rejects.toThrow("mint uncertain");
+  f.spawn.mockRejectedValueOnce(new Error("spawn response lost"));
+  await expect(f.v2()).rejects.toThrow("spawn response lost");
+  expect(f.revoke).toHaveBeenCalledWith("test-token");
+  expect(await f.v2()).toMatchObject({ outcome: "success", result: { dryRun: false, threadId: "thr_child" } });
+}, 15_000);
+
+it("classifies request and placement failures before minting", async () => {
+  const f = await machineFixture();
+  const refusal = async (reasonCode: string, retryable: boolean, overrides = {}) =>
+    expect(await f.v2(overrides)).toMatchObject({ outcome: "refused", reasonCode, retryable });
+  await refusal("invalid_parent", false, { projectId: "proj_other" });
+  const notFound = Object.assign(new Error("Parent missing"), { code: "not_found" });
+  f.harness.sdk.stub("threads.get", async () => { throw notFound; });
+  await refusal("invalid_parent", false);
+  await expect(f.start(f.request)).rejects.toBe(notFound);
+  f.harness.sdk.stub("threads.get", async () => { throw new Error("Parent lookup failed"); });
+  await expect(f.v2()).rejects.toThrow("Parent lookup failed");
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: null }));
+  f.policy.method = "instruction";
+  await refusal("wrong_mode", false);
+  f.policy.method = "script";
+  f.policy.remote = "-invalid";
+  await refusal("invalid_builder_config", false);
+  f.policy.remote = "";
+  f.policy.script = "missing.py";
+  await refusal("builder_unavailable", false);
+  f.policy.script = "builder.py";
+  await refusal("invalid_machine", false, { machine: "missing" });
+  f.harness.sdk.stub("hosts.list", async () => [f.host, { ...f.host, id: "host_other" }]);
+  await refusal("invalid_machine", false, { machine: f.host.name });
+  f.harness.sdk.stub("hosts.list", async () => [f.host]);
+  const machine = { machine: f.host.id };
+  f.host.status = "disconnected";
+  await refusal("machine_unavailable", true, machine);
+  f.host.status = "connected";
+  f.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("Slots unavailable"); });
+  await refusal("slots_status_unavailable", true, { ...machine, requiresHeavyLease: true });
+  await f.write("Heavy lease", undefined, undefined, true);
+  await refusal("slots_status_unavailable", true, machine);
+  f.harness.sdk.stub("plugins.callRpc", async () => ({ ok: true, data: { localHostId: "host_other" } }));
+  await refusal("slots_status_unavailable", true, machine);
+  f.harness.sdk.stub("plugins.callRpc", async () => ({ ok: true, data: { localHostId: f.host.id, leaseHosts: {} } }));
+  await refusal("heavy_slots_unsupported", false, machine);
+  await refusal("heavy_slots_unsupported", false, { ...machine, requiresHeavyLease: true });
+  await f.write("Check explicit placement");
+  f.provider.status = "unavailable";
+  await refusal("provider_not_ready", true, machine);
+  f.files.mockRejectedValueOnce(new Error("Workspace unavailable"));
+  await refusal("invalid_placement", false, machine);
+  await f.write("Provider not allowed", undefined, { eligible: [{ providerId: "claude-code" }] });
+  await refusal("provider_not_allowed", false);
+  await f.write("Pending parent environment", undefined, { eligible: [{ providerId: "codex" }] });
+  await refusal("parent_not_ready", true);
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+}, 15_000);
+
+it("keeps Git process failures and cancellations outside the refusal result", async () => {
+  const f = await fixture();
+  f.git("symbolic-ref", "HEAD", "refs/heads/missing");
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_unavailable", message: expect.stringContaining("default branch") });
+  f.policy.branch = "missing";
+  await expect(f.v2()).rejects.toThrow("git exited");
+  f.git("symbolic-ref", "HEAD", "refs/heads/main");
+  f.policy.branch = "main";
+  f.policy.script = "../builder.py";
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config" });
+
+  await writeFile(join(f.repo, "builder"), "#!/no-such-interpreter-example\n", { mode: 0o755 });
+  f.git("add", "builder");
+  f.git("commit", "-m", "Add builder");
+  f.policy.script = "builder";
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "builder_unavailable", message: expect.stringContaining("ENOENT") });
+
+  const abort = new AbortController();
+  f.harness.sdk.stub("threads.get", async () => {
+    abort.abort();
+    return makeThreadResponse({ projectId: "proj_other" });
+  });
+  await expect(startV2(f.start, f.request, abort.signal)).rejects.toThrow("Use a parent thread");
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
 }, 15_000);

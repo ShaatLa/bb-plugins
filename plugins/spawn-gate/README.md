@@ -178,6 +178,11 @@ The builder still runs on the bb server, which must be able to read its input
 files. The selected execution host is available to the builder as
 `BB_SPAWN_HOST_ID`.
 
+For RPC callers, `start.v2` returns a success or a confirmed pre-mint
+refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and
+reconcile ambiguous RPC errors before trying again. Fall back to legacy
+`start` only on `unknown_method`. See the code list in START-CONTRACT.md.
+
 ## Weekly provider pace
 
 When Tokenomos can supply a fresh, matching reading, Spawn Gate uses its

@@ -8,7 +8,7 @@ import { migrateLegacyGate } from "./migration";
 import { defaultPaceThreshold } from "./pace";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
-import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput } from "./start";
+import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Output } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
@@ -36,6 +36,7 @@ export const rpcContract = defineRpcContract({
   "config.get": { experimental_description: 'Read a project setting, e.g. {"projectId":"proj_example","key":"enabled"}. Omit key to read all fields for that project.', input: configGetInput, output: projectValues.partial() },
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}.', input: configSetInput, output: projectValues.partial() },
   start: { experimental_description: 'Run the project builder in Script mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
+  "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startInput, output: startV2Output },
   ...reportContract,
   mint: {
     experimental_description: 'After following the configured workflow, mint one admission for the same project, parent and exact brief, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","brief":"Review the proposed change."}. Submit the returned prompt verbatim once. In Script mode, start handles minting.',
@@ -166,6 +167,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       if (rules.method === "instruction") await instructionText(rules, source, context.experimental_signal);
     }),
     start: (input, context) => start(input, context.experimental_signal),
+    "start.v2": (input, context) => startV2(start, input, context.experimental_signal),
     report: metrics.report,
   }, { experimental_discoverable: true });
   bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {

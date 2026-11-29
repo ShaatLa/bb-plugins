@@ -39,6 +39,11 @@ first eligible alternative with confirmed room. See `providerPace.fallback`
 for the decision. If start refuses, use the diagnostic to check quota or give an
 explicit reason through the builder's request interface when supported.
 
+For RPC callers, `start.v2` returns a success or a confirmed pre-mint
+refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and
+reconcile ambiguous RPC errors before trying again. Fall back to legacy
+`start` only on `unknown_method`. See the code list in START-CONTRACT.md.
+
 ## Instruction mode and existing mint integrations
 
 Read and follow the current launch instructions first:

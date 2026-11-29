@@ -7,6 +7,7 @@ import { invalidBranch, isBuilderBranch } from "./branch";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
+import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
 
@@ -46,6 +47,10 @@ export const startOutput = z.discriminatedUnion("dryRun", [
   z.object({ dryRun: z.literal(true), ...resultFields, build: buildSchema }).strict(),
   z.object({ dryRun: z.literal(false), ...resultFields, threadId: text }).strict(),
 ]);
+export const startV2Output = z.discriminatedUnion("outcome", [
+  z.object({ outcome: z.literal("success"), result: startOutput }).strict(),
+  z.object({ outcome: z.literal("refused"), reasonCode: z.string(), retryable: z.boolean(), message: z.string() }).strict(),
+]);
 type Request = z.infer<typeof startInput>;
 
 async function executable(name: string, env: NodeJS.ProcessEnv, candidates: (string | undefined)[] = []) {
@@ -56,7 +61,7 @@ async function executable(name: string, env: NodeJS.ProcessEnv, candidates: (str
       if ((await stat(candidate)).isFile()) return candidate;
     } catch { /* Try the next installed executable. */ }
   }
-  throw new Error(`Cannot resolve ${name} in the bb server environment`);
+  throw new StartRefusal("builder_unavailable", `Cannot resolve ${name} in the bb server environment`);
 }
 
 export async function builderEnvironment(env: NodeJS.ProcessEnv = process.env) {
@@ -69,10 +74,12 @@ function run(command: string, args: string[], cwd: string, signal: AbortSignal, 
   return new Promise((resolve, reject) => {
     let stdout = "", stderr = "", bytes = 0;
     const child = spawn(command, args, { cwd, env, signal, stdio: ["pipe", "pipe", "pipe"] });
-    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(new Error(`${command} timed out after 60 seconds`)); }, 60_000);
+    const failed = (code: "builder_timeout" | "builder_output_limit", message: string) =>
+      diagnostics ? new StartRefusal(code, message) : new Error(message);
+    const timer = setTimeout(() => { child.kill("SIGKILL"); reject(failed("builder_timeout", `${command} timed out after 60 seconds`)); }, 60_000);
     const collect = (chunk: string, output: boolean) => {
       bytes += Buffer.byteLength(chunk, "utf8");
-      if (bytes > 1_048_576) { child.kill("SIGKILL"); reject(new Error(`${command} output exceeds 1 MiB`)); return; }
+      if (bytes > 1_048_576) { child.kill("SIGKILL"); reject(failed("builder_output_limit", `${command} output exceeds 1 MiB`)); return; }
       if (output) stdout += chunk;
       else {
         stderr += chunk;
@@ -84,22 +91,31 @@ function run(command: string, args: string[], cwd: string, signal: AbortSignal, 
     child.stdout.on("data", chunk => collect(chunk, true));
     child.stderr.on("data", chunk => collect(chunk, false));
     child.stdin.on("error", () => {}); // Early builder exit is reported by close, including stderr.
-    child.on("error", error => { clearTimeout(timer); reject(error); });
+    child.on("error", (error: NodeJS.ErrnoException) => {
+      clearTimeout(timer);
+      reject(diagnostics && error.code === "ENOENT" ? new StartRefusal("builder_unavailable", error.message) : error);
+    });
     child.on("close", code => {
       clearTimeout(timer);
       if (diagnostics) diagnostics.exitCode = code;
       if (code === 0) resolve(stdout);
-      else reject(new Error(`${command} exited ${code}: ${stderr.slice(-16_000)}`));
+      else {
+        const message = `${command} exited ${code}: ${stderr.slice(-16_000)}`;
+        const hint = diagnostics && code ? readBuilderRefusal(stderr.split("\n", 1)[0] ?? "") : undefined;
+        reject(diagnostics ? new StartRefusal(hint ? `builder:${hint.reasonCode}` : "builder_error", message, hint !== undefined && "retryable" in hint && hint.retryable === true)
+          : new Error(message));
+      }
     });
     child.stdin.end(input);
   });
 }
 
 const builderRefusal = z.object({ reasonCode: z.string().regex(/^[a-z][a-z0-9_]{0,39}$/) }).strict();
-function readBuilderReason(line: string) {
+const builderHint = builderRefusal.extend({ retryable: z.unknown().optional() });
+function readBuilderRefusal(line: string, schema: typeof builderRefusal | typeof builderHint = builderHint) {
   try {
-    const result = builderRefusal.safeParse(JSON.parse(line));
-    if (result.success) return result.data.reasonCode;
+    const result = schema.safeParse(JSON.parse(line));
+    if (result.success) return result.data;
   } catch { /* Plain stderr remains a generic builder error. */ }
 }
 
@@ -137,20 +153,26 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
-  return async (raw: Request, signal = controller.signal) => {
+  return async (raw: Request, signal = controller.signal, structured = false) => {
     signal = AbortSignal.any([controller.signal, signal]);
     const request = startInput.parse(raw);
     const mode = request.dryRun ? "dry-run" : "start";
-    let tracked = false, reason = "request_error";
+    let tracked = false, enteredMint = false, reason = "request_error";
     let sourceCommit: string | null = null;
     const diagnostics: { stderr: string; exitCode?: number | null } = { stderr: "" };
     const operation = async () => {
       signal.throwIfAborted();
-      const parent = await bb.sdk.threads.get({ threadId: request.parentThreadId });
-      if (parent.projectId !== request.projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
+      const parent = await bb.sdk.threads.get({ threadId: request.parentThreadId }).catch((error: unknown) => {
+        if (typeof error === "object" && error !== null && "code" in error && error.code === "not_found" && error instanceof Error) {
+          if (!structured) throw error;
+          throw new StartRefusal("invalid_parent", error.message);
+        }
+        throw error;
+      });
+      if (parent.projectId !== request.projectId) throw new StartRefusal("invalid_parent", "Use a parent thread in the requested project, or change projectId to match the parent");
       tracked = true;
       const rules = policy(request.projectId);
-      if (rules.method !== "script") throw new Error("start requires Script mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC");
+      if (rules.method !== "script") throw new StartRefusal("wrong_mode", "start requires Script mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC");
       const machineTarget = request.machine ?? rules.machine;
       reason = "host_error";
       const host = machineTarget ? await resolveMachine(bb.sdk, machineTarget, signal) : undefined;
@@ -158,11 +180,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
-      if (source && !isProcessPath(rules.script)) throw new Error("Set script to a file relative to the Project Instructions clone.");
-      if (!source && !isBuilderRemote(rules.remote)) throw new Error(invalidRemote);
-      if (!source && !isBuilderBranch(rules.branch)) throw new Error(invalidBranch);
+      if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the Project Instructions clone.");
+      if (!source && !isBuilderRemote(rules.remote)) throw new StartRefusal("invalid_builder_config", invalidRemote);
+      if (!source && !isBuilderBranch(rules.branch)) throw new StartRefusal("invalid_builder_config", invalidBranch);
       const remote = source?.clonePath ?? (rules.remote || project.gitRemoteUrl);
-      if (!remote || remote.startsWith("-")) throw new Error("Set Spawn Gate remote or configure a Git remote for the selected project before running start");
+      if (!remote || remote.startsWith("-")) throw new StartRefusal("invalid_builder_config", "Set Spawn Gate remote or configure a Git remote for the selected project before running start");
       const root = join(dirname(bb.storage.database().name), "checkouts", request.projectId);
       await mkdir(root, { recursive: true });
       const git = (args: string[]) => run("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args], root, signal, "", { ...process.env, GIT_TERMINAL_PROMPT: "0" });
@@ -176,7 +198,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       if (!sourceBranch) {
         const head = await git(["ls-remote", "--symref", "origin", "HEAD"]);
         const match = /^ref: refs\/heads\/([^\s]+)\s+HEAD$/m.exec(head);
-        if (!match) throw new Error("Set Spawn Gate branch or set the Git remote HEAD to its default branch, then rerun start");
+        if (!match) throw new StartRefusal("builder_unavailable", "Set Spawn Gate branch or set the Git remote HEAD to its default branch, then rerun start");
         sourceBranch = match[1];
       }
       try {
@@ -185,21 +207,21 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       } catch (error) {
         signal.throwIfAborted();
         if (!source) throw error;
-        throw new Error(`Could not load the verified Project Instructions commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
+        throw new StartRefusal("builder_unavailable", `Could not load the verified Project Instructions commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
       }
       sourceCommit = (await git(["rev-parse", "FETCH_HEAD"])).trim();
-      if (source && sourceCommit !== source.commit) throw new Error("The fetched commit differs from the verified Project Instructions commit. Refresh the process checkout and retry.");
+      if (source && sourceCommit !== source.commit) throw new StartRefusal("builder_unavailable", "The fetched commit differs from the verified Project Instructions commit. Refresh the process checkout and retry.");
       await git(["checkout", "--force", "--detach", sourceCommit]);
       await git(["clean", "-ffdx"]);
       const candidate = join(root, rules.script), lexical = relative(root, candidate);
-      if (isAbsolute(rules.script) || lexical === ".." || lexical.startsWith("../") || isAbsolute(lexical)) throw new Error("Set a repository-relative launch script inside the checkout");
+      if (isAbsolute(rules.script) || lexical === ".." || lexical.startsWith("../") || isAbsolute(lexical)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
       const script = await realpath(candidate).catch(error => {
         if (error.code !== "ENOENT") throw error;
-        throw new Error("Set script to a file on the selected builder branch, or publish the configured script there");
+        throw new StartRefusal("builder_unavailable", "Set script to a file on the selected builder branch, or publish the configured script there");
       });
       const inside = relative(await realpath(root), script);
-      if (isAbsolute(rules.script) || inside === ".." || inside.startsWith("../") || isAbsolute(inside)) throw new Error("Set a repository-relative launch script inside the checkout");
-      if (source && !isProcessPath(inside)) throw new Error("Set script to a tracked file inside the Project Instructions checkout.");
+      if (isAbsolute(rules.script) || inside === ".." || inside.startsWith("../") || isAbsolute(inside)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
+      if (source && !isProcessPath(inside)) throw new StartRefusal("invalid_builder_config", "Set script to a tracked file inside the Project Instructions checkout.");
       reason = "builder_error";
       const env = {
         ...await builderEnvironment(), BB_PROJECT_ID: request.projectId, BB_THREAD_ID: request.parentThreadId,
@@ -212,14 +234,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         JSON.stringify({ version: 1, projectId: request.projectId, parentThreadId: request.parentThreadId }) + "\n", env, diagnostics);
       reason = "invalid_builder_output";
       let parsed: unknown;
-      try { parsed = JSON.parse(stdout); } catch { throw new Error("Builder stdout must be one JSON object (v1); send logs to stderr"); }
-      const build = buildSchema.parse(parsed);
-      if (build.spawn.parentThreadId !== request.parentThreadId) throw new Error("Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
+      try { parsed = JSON.parse(stdout); } catch { throw new StartRefusal("invalid_builder_output", "Builder stdout must be one JSON object (v1); send logs to stderr"); }
+      const validated = buildSchema.safeParse(parsed);
+      if (!validated.success) {
+        if (!structured) throw validated.error;
+        throw new StartRefusal("invalid_builder_output", validated.error.message);
+      }
+      const build = validated.data;
+      if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
       const selected = build.spawn.providerId;
       const eligible = build.providerPolicy?.eligible.find(item => item.providerId === selected);
       if (build.providerPolicy && (!eligible || (build.providerPolicy.pinned && eligible.model !== build.spawn.model))) {
         reason = "provider_not_allowed";
-        throw new Error("Set spawn.providerId to an eligible provider and use its listed model for a pin. A pace reason cannot override role restrictions.");
+        throw new StartRefusal("provider_not_allowed", "Set spawn.providerId to an eligible provider and use its listed model for a pin. A pace reason cannot override role restrictions.");
       }
       if (host) {
         reason = "host_error";
@@ -232,7 +259,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         reason = "host_error";
         const parentEnvironment = parent.environmentId ? await bb.sdk.environments.get({ environmentId: parent.environmentId }) : null;
         const hostId = parentEnvironment?.hostId ?? defaultHost;
-        if (!hostId) throw new Error("Cannot resolve execution host: set hostId or configure a project default source");
+        if (!hostId) throw new StartRefusal("invalid_placement", "Cannot resolve execution host: set hostId or configure a project default source");
         target.hostId = hostId;
       }
       let providerPace: z.infer<typeof paceReport> | undefined;
@@ -245,7 +272,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           hostId = target.hostId ?? (await bb.sdk.system.config()).primaryHostId;
         } else if (!host && parent.archivedAt == null) {
           // BB places project-default children on the active parent's host.
-          if (!parent.environmentId) throw new Error("Wait for the parent environment to be ready, or specify an explicit child environment.");
+          if (!parent.environmentId) throw new StartRefusal("parent_not_ready", "Wait for the parent environment to be ready, or specify an explicit child environment.");
           hostId = (await bb.sdk.environments.get({ environmentId: parent.environmentId })).hostId;
         }
         reason = "over_pace";
@@ -281,6 +308,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       if (request.dryRun) return { dryRun: true as const, ...common, build };
       signal.throwIfAborted();
       reason = "admission_error";
+      enteredMint = true;
       const admission = await mint({ projectId: request.projectId, parentThreadId: request.parentThreadId, brief: build.brief });
       try {
         reason = "spawn_error";
@@ -306,9 +334,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       return result;
     } catch (error) {
       if (tracked) {
-        const firstCode = readBuilderReason(diagnostics.stderr.split("\n", 1)[0] ?? "");
+        const firstCode = readBuilderRefusal(diagnostics.stderr.split("\n", 1)[0] ?? "")?.reasonCode;
         if (reason === "builder_error" && diagnostics.exitCode) {
-          const code = firstCode ?? readBuilderReason(diagnostics.stderr.trimEnd().split("\n").at(-1) ?? "");
+          const code = firstCode ?? readBuilderRefusal(diagnostics.stderr.trimEnd().split("\n").at(-1) ?? "", builderRefusal)?.reasonCode;
           if (code) reason = `builder:${code}`;
         }
         // A free-form diagnostic can echo the task or a credential.
@@ -317,9 +345,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           stderr: firstCode ? JSON.stringify({ reasonCode: firstCode }) : null,
         });
       }
+      if ((!structured || enteredMint || signal.aborted) && error instanceof StartRefusal) throw new Error(error.message);
       throw error;
     } finally {
       if (queues.get(request.projectId) === next) queues.delete(request.projectId);
     }
   };
+}
+
+export async function startV2(start: ReturnType<typeof createStart>, input: Request, signal?: AbortSignal): Promise<z.infer<typeof startV2Output>> {
+  try {
+    return { outcome: "success", result: await start(input, signal, true) };
+  } catch (error) {
+    if (!(error instanceof StartRefusal)) throw error;
+    return { outcome: "refused", reasonCode: error.reasonCode, retryable: error.retryable, message: error.message };
+  }
 }

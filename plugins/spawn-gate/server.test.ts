@@ -38,6 +38,16 @@ async function setup(enabled = true, existing = false) {
     harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
   } };
 }
+it("registers start.v2 alongside the legacy start RPC", async () => {
+  const h = await setup(false);
+  const request = { projectId: PROJECT, parentThreadId: "thr_parent", args: [], dryRun: true };
+  const message = "Use a parent thread in the requested project, or change projectId to match the parent";
+  h.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_other" }));
+  await expect(h.harness.behavior.callRpc("start", request)).rejects.toThrow(message);
+  expect(await h.harness.behavior.callRpc("start.v2", request)).toEqual({
+    outcome: "refused", reasonCode: "invalid_parent", retryable: false, message,
+  });
+});
 it("defaults off and reacts to the enforcement switch", async () => {
   const h = await setup(false);
   expect((await h.check()).action).toBe("proceed");
