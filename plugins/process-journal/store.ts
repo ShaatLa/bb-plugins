@@ -5,6 +5,7 @@ import {
   type Observation, type Proposal, type Run, type State, type Transition,
 } from "./contract";
 import { proposalMissingMessage, requireCondition } from "./errors";
+import { createNoticeStore } from "./notice-actions";
 import { createReviewStore, type ReviewIdentity } from "./reviews";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { cutoff, occurrence } from "./time";
@@ -183,7 +184,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     db.prepare("INSERT INTO entries VALUES (?,?,?)").run(project, id, json(e));
     return { entry: e, proposal: first ? addProposal(project, id, { ...first, key: first.key ?? "first" }, actor, input.runId) : null };
   });
-  const update = db.transaction((i: Input<"proposal.update">, actor: string) => {
+  function editProposal(i: Input<"proposal.update">, actor: string, managerVerified = false) {
     const p = proposal(i.projectId, i.proposalId, i.revision);
     const patch = i.patch;
     requireCondition(isOpen(p.state), "closed", "Closed proposals are read-only");
@@ -195,7 +196,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     }
     const next = { ...p, ...patch };
     requireCondition(next.checkAt === null || next.checkAt < next.deadlineAt, "invalid_deadline", "Check must be before the decision deadline");
-    if (patch.managerId !== undefined) manager(p.projectId, patch.managerId);
+    if (patch.managerId !== undefined && !managerVerified) manager(p.projectId, patch.managerId);
     const changed = Object.keys(patch).filter(key => json(p[key as keyof Proposal]) !== json(next[key as keyof Proposal]));
     if (!changed.length) return p;
     const obligationChanged = ["managerId", "deadlineAt", "checkAt", "metric"].some(key => changed.includes(key));
@@ -209,7 +210,11 @@ export function createStore(db: Database, now: () => number = Date.now) {
     }
     reviews.proposalEdited(p, next, actor);
     return save({ ...next, revision: p.revision + 1, updatedAt: now() });
-  });
+  }
+  const update = db.transaction((i: Input<"proposal.update">, actor: string) => editProposal(i, actor));
+  const reassignFromNotice = (p: Proposal, managerId: string, actor: string) => editProposal({
+    projectId: p.projectId, proposalId: p.id, revision: p.revision, patch: { managerId },
+  }, actor, true);
   function measured(project: string, id: string) {
     const p = proposal(project, id);
     return Boolean(db.prepare(`SELECT 1 FROM timeline WHERE project=? AND proposal=? AND kind LIKE 'measurement:%'
@@ -405,8 +410,8 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   const reviews = createReviewStore({ db, now, entry, proposal, links, event, metricIdentity });
   return {
-    db, now, reviews, config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal,
-    update, changeState, transition, measure, recordMeasurement, comment, measured, event, events, list, listEntries, digest,
+    db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal,
+    update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, event, events, list, listEntries, digest,
     links, saveLink, adjustCheck, waitingForHypothesis, queue, pending, inFlight, effect, claim, settle, discard, ack, acknowledged,
     run, saveRun, stageRun, finishRun, listRuns, scanSchedule,
   };

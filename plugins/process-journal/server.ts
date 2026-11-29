@@ -4,6 +4,7 @@ import { methods, rpcContract, type Config, type Input, type Proposal, type Revi
 import { SecretDetectedError } from "./secret-guard";
 import { boardDisplayMigration, createStore, JournalError, requireCondition, versionOne } from "./store";
 import { deliverReviews } from "./review-delivery";
+import { createNoticeActionHandler, noticeActionContract, ownerNoticeMigration, type ManagerStatus } from "./notice-actions";
 import { reviewMigration, type ReviewIdentity } from "./reviews";
 import { createSweep, measureCommand, type Transport } from "./sweep";
 import { createWorkBoard, workBoardApi } from "./work-board";
@@ -15,7 +16,7 @@ const instructions = "Record process failures in Process Journal in the same tur
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
-  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration]);
+  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration, ownerNoticeMigration]);
   const store = createStore(db);
   const boardApi = workBoardApi(bb);
   const board = createWorkBoard(store, boardApi, p => verifyApproval(p, "hypothesis"));
@@ -33,15 +34,27 @@ export default function plugin(bb: BbPluginApi) {
   async function managerReachable(projectId: string, managerId: string) {
     return thread(managerId).then(t => reachable(t, projectId), () => false);
   }
+  function threadMissing(error: unknown) {
+    return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found";
+  }
+  async function managerStatus(projectId: string, managerId: string): Promise<ManagerStatus> {
+    try {
+      const target = await thread(managerId);
+      if (target.deletedAt) return "missing";
+      if (target.projectId !== projectId) return "wrong-project";
+      return target.archivedAt ? "archived" : "active";
+    } catch (error) {
+      if (threadMissing(error)) return "missing";
+      throw new Error("Could not verify the manager session. Try again.");
+    }
+  }
   const transport: Transport = {
     measure: async name => measureCommand((await settings.get()).metricCommands, name),
+    managerStatus,
     send: async (project, manager, message, wanted) => {
       let target: Awaited<ReturnType<typeof thread>>;
       try { target = await thread(manager); }
-      catch (error) {
-        return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found"
-          ? "unreachable" : "retry";
-      }
+      catch (error) { return threadMissing(error) ? "unreachable" : "retry"; }
       if (!wanted()) return "obsolete";
       if (!reachable(target, project)) return "unreachable";
       try {
@@ -61,6 +74,17 @@ export default function plugin(bb: BbPluginApi) {
     },
   };
   const worker = createSweep(store, transport);
+  const applyNoticeAction = createNoticeActionHandler(store, worker.ownerNoticeApplicable, managerStatus);
+  bb.rpc.register(noticeActionContract, {
+    "notice.action": async (input, { experimental_caller: caller }) => {
+      if (caller.kind !== "plugin" || caller.pluginId !== "agent-hub") {
+        throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only Agent Hub can submit a notice action." });
+      }
+      const result = await applyNoticeAction(input);
+      if (result.ok) publish(input.projectId);
+      return result;
+    },
+  });
   const rememberParent = ({ id, parentThreadId }: Awaited<ReturnType<typeof thread>>, former?: string | null) => {
     store.reviews.lineage(id, [parentThreadId, former].filter((value): value is string => !!value));
   };

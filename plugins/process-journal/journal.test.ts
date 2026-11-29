@@ -1,9 +1,11 @@
+import { randomUUID } from "node:crypto";
 import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, type Proposal } from "./contract";
 import { boardDisplayMigration, createStore, effectId, versionOne } from "./store";
 import { reviewMigration } from "./reviews";
 import { deliverReviews } from "./review-delivery";
+import { createNoticeActionHandler, noticeActions, ownerNoticeMigration } from "./notice-actions";
 import { createSweep, measureCommand, type Transport } from "./sweep";
 import { createWorkBoard, type workBoardApi } from "./work-board";
 import { boardStates } from "./states";
@@ -49,6 +51,7 @@ function setup() {
   db.exec(versionOne);
   db.exec(boardDisplayMigration);
   db.exec(reviewMigration);
+  db.exec(ownerNoticeMigration);
   const store = createStore(db, () => clock);
   store.setConfig(projectId, "managers", [manager, other]);
   store.setConfig(projectId, "defaultManager", manager);
@@ -68,7 +71,8 @@ function setup() {
 function transport(overrides: Partial<Transport> = {}) {
   return { send: vi.fn<Transport["send"]>().mockResolvedValue("sent"),
     measure: vi.fn<Transport["measure"]>().mockResolvedValue(0),
-    notice: vi.fn<Transport["notice"]>().mockResolvedValue("notice_example"), ...overrides };
+    managerStatus: vi.fn<Transport["managerStatus"]>().mockResolvedValue("active"),
+    notice: vi.fn<Transport["notice"]>().mockImplementation(async ({ tickId }) => "notice_" + tickId), ...overrides };
 }
 
 it("checks lifecycle, revision, project scope, secret guards and rollback evidence", () => {
@@ -166,6 +170,117 @@ it("wakes, escalates in order, preserves acknowledgment, and retries a notice wi
   const noticeId = effectId(projectId, unserved.id, unserved.obligation, "ownerNotice", "decision");
   expect(vi.mocked(wire.notice).mock.calls.filter(([input]) => input.tickId === noticeId)).toHaveLength(2);
   expect(store.events(projectId, unserved.id).events.some(e => e.kind === "owner-notice")).toBe(true);
+});
+
+it("reassigns through a bound owner notice and gives the new manager a fresh grace window", async () => {
+  const { db, store, add, advance } = setup();
+  const p = add();
+  const wire = transport();
+  vi.mocked(wire.managerStatus).mockResolvedValueOnce("archived");
+  const sweep = createSweep(store, wire);
+  advance(5 * minute);
+  await sweep.sweep();
+  const tickId = effectId(projectId, p.id, p.obligation, "ownerNotice", "decision");
+  const noticeId = "notice_" + tickId;
+  expect(wire.notice).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    tickId, actions: noticeActions, markdown: expect.stringContaining("assigned manager session is archived"),
+  }));
+  const assigned = "thr_unlisted";
+  expect(() => store.update({ ...ref(p), patch: { managerId: assigned } }, manager)).toThrow("configured manager");
+  const action = { projectId, noticeId, tickId, source: "process-journal", action: "assign-manager" as const,
+    attemptId: randomUUID(), value: assigned };
+  const run = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, wire.managerStatus);
+  await expect(run(action)).resolves.toEqual({ ok: true, message: "Proposal manager reassigned." });
+  const updated = store.proposal(projectId, p.id);
+  expect(updated).toMatchObject({ managerId: assigned, revision: p.revision + 1, obligation: p.obligation + 1,
+    deadlineAt: p.deadlineAt, checkAt: p.checkAt });
+  expect(store.config(projectId).managers).toEqual([manager, other]);
+  expect(store.events(projectId, p.id).events[0]).toMatchObject({ kind: "reassigned", actor: "Owner via Agent Hub" });
+  const restarted = createStore(db, store.now);
+  const lookup = vi.fn<Transport["managerStatus"]>().mockResolvedValue("missing");
+  const retry = createNoticeActionHandler(restarted, sweep.ownerNoticeApplicable, lookup);
+  await expect(retry(action)).resolves.toMatchObject({ ok: true });
+  expect(lookup).not.toHaveBeenCalled();
+  expect(restarted.proposal(projectId, p.id)).toEqual(updated);
+  vi.mocked(wire.send).mockClear();
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenCalledExactlyOnceWith(projectId, assigned, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  advance(minute);
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenLastCalledWith(projectId, assigned, expect.stringContaining("is overdue"), expect.any(Function));
+  expect(wire.notice).toHaveBeenCalledTimes(1);
+});
+
+it("records a refusal before a delayed assignment can apply, then permits a new choice", async () => {
+  const { db, store, add, advance } = setup();
+  const p = add();
+  const wire = transport();
+  const sweep = createSweep(store, wire);
+  advance(5 * minute);
+  await sweep.sweep();
+  const tickId = effectId(projectId, p.id, p.obligation, "ownerNotice", "decision");
+  const request = { projectId, tickId, noticeId: "notice_" + tickId, source: "process-journal",
+    action: "assign-manager" as const, attemptId: randomUUID(), value: other };
+  let finishLookup!: (status: "active") => void;
+  const status = vi.fn<Transport["managerStatus"]>()
+    .mockImplementationOnce(() => new Promise(resolve => { finishLookup = resolve; })).mockResolvedValueOnce("archived");
+  const act = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, status);
+  const first = act(request);
+  const refusal = await act(request);
+  expect(refusal).toMatchObject({ ok: false, message: expect.stringContaining("active session") });
+  finishLookup("active");
+  await expect(first).resolves.toEqual(refusal);
+  expect(store.proposal(projectId, p.id)).toEqual(p);
+  status.mockResolvedValue("active");
+  const resumed = createNoticeActionHandler(createStore(db, store.now), sweep.ownerNoticeApplicable, status);
+  await expect(resumed(request)).resolves.toEqual(refusal);
+  expect(status).toHaveBeenCalledTimes(2);
+  await expect(resumed({ ...request, attemptId: randomUUID() })).resolves.toMatchObject({ ok: true });
+  expect(store.proposal(projectId, p.id).managerId).toBe(other);
+});
+
+it("withdraws via an atomic owner action and keeps the original notice snapshot on delivery retry", async () => {
+  const { db, store, add, advance } = setup();
+  const p = add();
+  const editable = add();
+  const wire = transport();
+  vi.mocked(wire.managerStatus).mockResolvedValue("missing");
+  vi.mocked(wire.notice).mockImplementationOnce(async () => { throw new Error("receipt lost"); });
+  const sweep = createSweep(store, wire);
+  const act = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, wire.managerStatus);
+  const request = (proposal: Proposal, value = "The proposal is no longer needed.") => {
+    const tickId = effectId(projectId, proposal.id, proposal.obligation, "ownerNotice", "decision");
+    return { projectId, tickId, noticeId: "notice_" + tickId, source: "process-journal", action: "withdraw" as const, attemptId: randomUUID(), value };
+  };
+  await expect(act(request(p))).resolves.toMatchObject({ ok: false, message: expect.stringContaining("does not match") });
+  advance(5 * minute);
+  await sweep.sweep();
+  const firstDelivery = vi.mocked(wire.notice).mock.calls[0]![0];
+  const unbound = firstDelivery.tickId === request(p).tickId ? p : editable;
+  const live = unbound === p ? editable : p;
+  expect(firstDelivery.markdown).toContain("assigned manager session is missing");
+  const pending = request(unbound);
+  await expect(act(pending)).rejects.toThrow("receipt is still pending");
+  store.update({ ...ref(unbound), patch: { title: "Updated proposal" } }, manager);
+  advance(3 * minute);
+  await sweep.sweep();
+  await expect(act(pending)).resolves.toMatchObject({ ok: false, message: expect.stringContaining("stale") });
+  expect(store.proposal(projectId, unbound.id).state).toBe("proposed");
+  for (const value of ["  ", "two\nlines", "-----BEGIN PRIVATE KEY-----"]) {
+    await expect(act(request(live, value))).resolves.toMatchObject({ ok: false });
+  }
+  const withdrawal = request(live, "  The proposal is no longer needed.  ");
+  db.exec("CREATE TEMP TRIGGER fail_attempt BEFORE INSERT ON owner_notice_attempts BEGIN SELECT RAISE(ABORT, 'Write failed'); END;");
+  await expect(act(withdrawal)).rejects.toThrow("Write failed");
+  expect(store.proposal(projectId, live.id)).toEqual(live);
+  db.exec("DROP TRIGGER fail_attempt");
+  await expect(act(withdrawal)).resolves.toMatchObject({ ok: true });
+  await expect(act(withdrawal)).resolves.toMatchObject({ ok: true });
+  await expect(act(request(live))).resolves.toMatchObject({ ok: false, message: expect.stringContaining("closed") });
+  expect(store.proposal(projectId, live.id)).toMatchObject({ state: "withdrawn", obligation: live.obligation + 1 });
+  const events = store.events(projectId, live.id).events.filter(e => e.state === "withdrawn");
+  expect(events).toHaveLength(1);
+  expect(events[0]).toMatchObject({ actor: "Owner via Agent Hub", message: withdrawal.value.trim() });
 });
 
 it("runs a bounded numeric command and rejects nonnumeric output", async () => {
@@ -722,7 +837,16 @@ it("withdraws obsolete review reminders and falls back to a notice when the link
   expect(wire.notice).toHaveBeenCalledOnce();
   expect(wire.notice).toHaveBeenCalledWith(expect.objectContaining({
     threadId: manager, title: "Linked fix is waiting for review", markdown: expect.stringContaining("independent hypothesis approval"),
+    actions: noticeActions,
   }));
+  store.saveLink(p, { ...card, status: "todo" });
+  const tickId = effectId(projectId, p.id, p.obligation, "ownerNotice", "review");
+  const act = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, wire.managerStatus);
+  await expect(act({ projectId, tickId, noticeId: "notice_" + tickId, source: "process-journal",
+    action: "withdraw", attemptId: randomUUID(), value: "The fix is done." })).resolves.toMatchObject({
+    ok: false, message: expect.stringContaining("stale"),
+  });
+  expect(store.proposal(projectId, p.id)).toEqual(p);
 });
 
 it("opens a fresh review on reassignment while preserving the approval of a previous lifecycle stage", () => {

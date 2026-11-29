@@ -40,6 +40,17 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     await set("managers", [threadId]);
     await set("defaultManager", threadId);
     await set("enabled", true);
+    const noticeAction = {
+      projectId, source: "process-journal", tickId: "tick_example", noticeId: "notice_example",
+      action: "withdraw", value: "Canceled by owner", attemptId: "00000000-0000-4000-8000-000000000000",
+    };
+    await expect(harness.callRpc("notice.action", noticeAction)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(harness.callRpc("notice.action", noticeAction, {
+      experimental_caller: { kind: "plugin", pluginId: "work-board" },
+    })).rejects.toMatchObject({ code: "forbidden" });
+    await expect(harness.callRpc("notice.action", noticeAction, {
+      experimental_caller: { kind: "plugin", pluginId: "agent-hub" },
+    })).resolves.toMatchObject({ ok: false, message: expect.stringContaining("does not match") });
     await expect(set("scheduleManager", attached)).resolves.toBe(attached);
     await expect(set("scheduleManager", outsider)).rejects.toThrow(/active thread in this project/);
     await expect(set("defaultManager", attached)).rejects.toThrow(/must be in Managers/);

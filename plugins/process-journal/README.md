@@ -48,6 +48,8 @@ Proposal deadlines and check times use Unix milliseconds in the CLI and RPC. The
 
 A minute sweep runs checks and sends deadline reminders. If the obligation remains open, it reminds the manager and asks that thread to open an Agent Hub question. An unreachable manager or a request without acknowledgment falls back to a stable Agent Hub notice. Threads may have received a message if the plugin was interrupted before recording delivery. Look for its stable reference in the timeline before sending it manually. Notice delivery is tracked separately from question acknowledgment.
 
+With Agent Hub 0.12.0 or later, new proposal escalation notices let the owner assign another active session in the project or withdraw the proposal with a reason. Assignment preserves the dates and starts a fresh escalation grace window for the new manager. It does not change the project's manager list. If the proposal changed after the notice, open it to see the current state. Done dismisses the notice in Agent Hub. A retry after a lost response returns the recorded action result.
+
 ### Independent review
 
 The proposal manager assigns an existing independent thread in the same project. Work Board can keep using its own admissions and worktrees. A thread can review multiple proposals. The author, assigned managers and executors cannot approve the proposal. A child of the current manager can review when otherwise independent. The ancestry checks still exclude descendants of other recorded participants and of verified Work Board executors, including a manager whose work on a linked fix was previously verified.

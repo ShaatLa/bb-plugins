@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import { isOpen, type Config, type Proposal } from "./contract";
 import { proposalPath } from "./paths";
+import { noticeActions, noticeSource, type ManagerStatus } from "./notice-actions";
 import { effectId, type Effect, type EffectKind, type EffectPhase, type Store } from "./store";
 import { minute, occurrence, timeOn } from "./time";
 
@@ -31,7 +32,9 @@ export async function measureCommand(config: string, name: string) {
 type Delivery = "sent" | "unreachable" | "retry" | "uncertain" | "obsolete";
 export type Transport = {
   send: (project: string, manager: string, message: string, wanted: () => boolean) => Promise<Delivery>,
-  notice: (input: { projectId: string; threadId: string; tickId: string; source: string; title: string; markdown: string }) => Promise<string>,
+  notice: (input: { projectId: string; threadId: string; tickId: string; source: string; title: string; markdown: string;
+    actions?: (typeof noticeActions)[number][] }) => Promise<string>,
+  managerStatus: (projectId: string, threadId: string) => Promise<ManagerStatus>,
   measure: (command: string) => Promise<number>,
 };
 export function createSweep(store: Store, transport: Transport) {
@@ -49,7 +52,7 @@ export function createSweep(store: Store, transport: Transport) {
     const check = checkPending(p);
     if (check && p.checkAt! <= at) enqueue(p, p.metric.command ? "metric" : "manual", p.checkAt!, "check");
     if (p.deadlineAt <= at) enqueue(p, "wake", p.deadlineAt, "decision");
-    const due = check ? p.checkAt! : p.deadlineAt;
+    const due = store.notices.escalationDue(p, check ? p.checkAt! : p.deadlineAt);
     const phase = check ? "check" : "decision";
     const grace = cfg.graceMinutes * minute;
     if (at >= due + grace) enqueue(p, "manager", due + grace, phase);
@@ -71,7 +74,7 @@ export function createSweep(store: Store, transport: Transport) {
     const due = check ? p.checkAt! : p.deadlineAt;
     if (item.kind === "metric" || item.kind === "manual" || item.kind === "wake") return now >= due;
     if (item.kind === "manager" || item.kind === "ownerAsk") {
-      return now >= due + cfg.graceMinutes * minute * (item.kind === "ownerAsk" ? 2 : 1);
+      return now >= store.notices.escalationDue(p, due) + cfg.graceMinutes * minute * (item.kind === "ownerAsk" ? 2 : 1);
     }
     return now >= due && !store.acknowledged(p, effectId(p.projectId, p.id, p.obligation, "ownerAsk", item.phase));
   }
@@ -115,11 +118,24 @@ export function createSweep(store: Store, transport: Transport) {
     }
     if (item.kind === "ownerNotice") {
       try {
+        const status = await transport.managerStatus(p.projectId, p.managerId).catch(() => undefined);
+        const fresh = current(item);
+        const config = store.config(p.projectId);
+        if (!fresh || !config.enabled || !applicable(fresh, item, config)) {
+          if (item.phase === "review") store.discard(item.id);
+          else store.settle(item.id, "failed");
+          return;
+        }
+        const managerIssue = status === "archived" ? " The assigned manager session is archived."
+          : status === "missing" ? " The assigned manager session is missing."
+          : status === "wrong-project" ? " The assigned manager session is outside this project." : "";
+        store.notices.stage(item.id, fresh.revision);
         const notice = await transport.notice({ projectId: p.projectId, threadId: p.managerId,
-          tickId: item.id, source: "process-journal",
+          tickId: item.id, source: noticeSource, actions: [...noticeActions],
           title: item.phase === "review" ? "Linked fix is waiting for review" : "Process Journal escalation",
-          markdown: `${item.phase === "review" ? reviewBlock : "This proposal still needs attention from its manager."} ${reference}` });
+          markdown: `${item.phase === "review" ? reviewBlock : "This proposal still needs attention from its manager."}${managerIssue} ${reference}` });
         store.db.transaction(() => {
+          store.notices.bind(item.id, notice);
           if (current(item)) mark(p, "owner-notice", `Agent Hub notice ${notice} delivered · ${item.id}`);
           store.settle(item.id, "sent");
         })();
@@ -213,7 +229,7 @@ export function createSweep(store: Store, transport: Transport) {
         else if (item.phase === "review") store.discard(item.id);
         else if (p && ["manager", "ownerAsk"].includes(item.kind) && (item.phase === "decision" || checkPending(p))) {
           const due = item.phase === "check" ? p.checkAt! : p.deadlineAt;
-          store.settle(item.id, "pending", due + cfg.graceMinutes * minute * (item.kind === "ownerAsk" ? 2 : 1));
+          store.settle(item.id, "pending", store.notices.escalationDue(p, due) + cfg.graceMinutes * minute * (item.kind === "ownerAsk" ? 2 : 1));
         }
         else store.settle(item.id, "failed");
       } catch {
@@ -228,5 +244,5 @@ export function createSweep(store: Store, transport: Transport) {
       }
     }
   }
-  return { sweep, recovery };
+  return { sweep, recovery, ownerNoticeApplicable: applicable };
 }
