@@ -83,7 +83,7 @@ export function SettingsCard({ title, description, details, children, actions, s
   return (
     <section aria-labelledby={id} className="space-y-4 rounded-lg border border-border bg-background p-4" onFocus={onFocus} onBlur={onBlur} onPointerDown={onPointerDown}>
       <div className="flex flex-wrap items-center justify-between gap-2">
-        <div className="min-w-0 space-y-1">
+        <div className="min-w-0 flex-1 space-y-1">
           <div className="flex items-center gap-1">
             <h3 id={id} className="text-sm font-medium">{title}</h3>
             {details ? <InfoButton label={title}>{details}</InfoButton> : null}
