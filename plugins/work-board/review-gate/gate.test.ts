@@ -461,3 +461,74 @@ describe("PR link history", () => {
     ]);
   });
 });
+
+describe("Done gate: the statuses the owner allows an agent's Done from", () => {
+  const allow = (f: ReturnType<typeof fixture>, ids: string[]) => f.store.tasks.updateProject(f.project.id, { doneFromStatuses: ids });
+  const move = (f: ReturnType<typeof fixture>) => f.harness.callRpc("updateTask", { taskId: f.task.id, agentThreadId: MOVER, status: "done" });
+
+  it("an empty list is today's gate", () => {
+    const f = fixture();
+    const result = f.gate();
+    expect(result.decision.path).toBe("B");
+    expect(result.refusal).toContain("no approving review");
+  });
+
+  it("refuses a move from an unchosen status with the real names, before looking at any review", () => {
+    const f = fixture();
+    f.store.tasks.updateProject(f.project.id, { statuses: [{ id: "backlog", name: "Ideas" }, { id: "in_progress", name: "Doing" }, { id: "in_review", name: "Checking" }, { id: "in_testing", name: "QA" }, { id: "done", name: "Shipped" }, { id: "canceled", name: "Dropped" }], workflowPolicy: { doneStatus: "done", canceledStatus: "canceled", inProgressStatus: "in_progress", newCardStatus: "backlog" } as never });
+    allow(f, ["in_review", "in_testing"]);
+    f.approve(undefined, H1, "thr_reviewer");
+    const result = f.gate();
+    expect(result.refusal).toBe("EXA-1 cannot move to Shipped: this project allows an agent's Done only from Checking or QA, and the card is in Doing. Move it to one of them first; a recorded approving review or passing QA is still required. Otherwise the owner can move the card.");
+    expect(result.decision).toMatchObject({ path: "S", result: "refused", detail: { from: "in_progress", allowed: ["in_review", "in_testing"] } });
+  });
+
+  it("from a chosen status the review is still required, and a recorded one passes", () => {
+    const f = fixture();
+    allow(f, ["in_review"]);
+    f.store.tasks.updateTask(f.task.id, { status: "in_review", statusLog: { by: "test" } });
+    expect(f.gate().refusal).toContain("no approving review");
+    expect(f.gate().decision.path).toBe("B");
+    f.approve(undefined, H1, "thr_reviewer");
+    expect(f.gate().refusal).toBeNull();
+  });
+
+  it("a passing QA at the gate head of a delivered PR passes from a chosen status", () => {
+    const f = fixture();
+    allow(f, ["in_review"]);
+    f.addLink(12);
+    f.addSnapshot(12);
+    f.store.tasks.updateTask(f.task.id, { status: "in_review", statusLog: { by: "test" } });
+    expect(f.gate().refusal).toContain("no approval at this head");
+    f.comment({ kind: "qa", pr: 12, head: H1, verdict: "pass", thread: "thr_qa", recordedByThread: "thr_qa" });
+    expect(f.gate().refusal).toBeNull();
+  });
+
+  it("through the API: an agent is refused and recorded, the owner and Canceled are free", async () => {
+    const f = fixture();
+    allow(f, ["in_review"]);
+    await expect(move(f)).rejects.toThrow(/allows an agent's Done only from In Review, and the card is in In Progress/);
+    expect(f.decisions().map((row) => [row.path, row.result])).toEqual([["S", "refused"]]);
+    expect(f.store.tasks.getTask(f.task.id)!.status).toBe("in_progress");
+    await f.harness.callRpc("updateTask", { taskId: f.task.id, agentThreadId: MOVER, status: "canceled" });
+    expect(f.store.tasks.getTask(f.task.id)!.status).toBe("canceled");
+    const other = f.store.tasks.createTask({ projectId: f.project.id, title: "Owner card", status: "in_progress" });
+    await f.harness.callRpc("updateTask", { taskId: other.id, status: "done" });
+    expect(f.store.tasks.getTask(other.id)!.status).toBe("done");
+  });
+
+  it("a card moved in from another project arrives already in Done, so an agent's move is refused", async () => {
+    const f = fixture();
+    const shipped = { id: "shipped", name: "Shipped" };
+    f.store.tasks.updateProject(f.project.id, { statuses: [...(f.store.tasks.getProject(f.project.id)!.statuses!), shipped] });
+    const target = f.store.tasks.createProject({ name: "Target", prefix: "TGT", color: "red" });
+    f.store.tasks.updateProject(target.id, { statuses: [...(target.statuses!), shipped], workflowPolicy: { ...f.store.tasks.getProject(target.id)!.workflowPolicy, doneStatus: "shipped" } as never, doneRequiresReview: "on" });
+    f.store.tasks.updateProject(target.id, { doneFromStatuses: ["in_review"] });
+    f.store.tasks.updateTask(f.task.id, { status: "shipped", statusLog: { by: "test" } });
+    const input = { taskId: f.task.id, projectId: target.id, authorName: "Agent" };
+    await expect(f.harness.callRpc("moveTaskToProject", { ...input, agentThreadId: MOVER })).rejects.toThrow(/a card moved in from another project arrives already in Shipped/);
+    expect(f.decisions().map((row) => [row.path, row.result])).toEqual([["S", "refused"]]);
+    await f.harness.callRpc("moveTaskToProject", input);
+    expect(f.store.tasks.getTask(f.task.id)!.projectId).toBe(target.id);
+  });
+});

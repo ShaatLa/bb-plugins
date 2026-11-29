@@ -1286,6 +1286,7 @@ export function registerHandlers(
       logReceiptChange(bb, project.prefix, before?.checkReceipt ?? null, project.checkReceipt ?? null, registration);
       if (project.checkReadiness !== before?.checkReadiness) bb.log.info(`check readiness for ${project.prefix}: ${before?.checkReadiness} → ${project.checkReadiness}`);
       if (project.doneRequiresReview !== before?.doneRequiresReview) bb.log.info(`done after review for ${project.prefix}: ${before?.doneRequiresReview} → ${project.doneRequiresReview}`);
+      if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);

@@ -26,6 +26,7 @@ import { useProjects, useTasksRpc } from "../shell/data.js";
 import {
   DEFAULT_TASK_STATUSES,
   STALE_STATUSES,
+  statusLabel,
   STATUS_ICONS,
   statusIconSchema,
   taskStatusesSchema,
@@ -39,7 +40,7 @@ import { NewProjectDialog } from "./manage/new-project-dialog.js";
 import { DeleteStatusDialog, type StatusDeletion } from "./status-delete-dialog.js";
 import { deletionPlan } from "../shared/status-delete.js";
 import { resolveRoles } from "../shared/status-roles.js";
-import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy.js";
+import { effectiveInProgressStatus, getWorkflowPolicy, isClosedStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
 
 type Addition = { key: number; name: string };
 /** A status id from its name, unique among `taken`; ids are never derived any other way. */
@@ -465,6 +466,7 @@ type ProjectChanges = {
   checkReceipt?: Project["checkReceipt"];
   checkReadiness?: z.infer<typeof archiveSettingSchema>;
   doneRequiresReview?: z.infer<typeof archiveSettingSchema>;
+  doneFromStatuses?: string[];
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
   planning?: z.infer<typeof planningSchema>;
 };
@@ -544,6 +546,51 @@ function ReceiptBlock({ project, updater }: { project: Project; updater: Project
   </div>;
 }
 
+/** The Done-after-review hint with the project's real status names. */
+function doneAfterReviewHint(project: Project): string {
+  const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
+  const names = statuses.filter((status) => project.doneFromStatuses?.includes(status.id)).map((status) => status.name);
+  const from = names.length ? (names.length > 1 ? `${names.slice(0, -1).join(", ")} or ${names.at(-1)}` : names[0]) : "any status";
+  const work = effectiveInProgressStatus(project);
+  const since = work ? `an approving review recorded since it last entered ${statusLabel(work, statuses)}` : "an approving review from another session";
+  return `An agent can move a card to Done only from ${from}, and only after another session records an approving review or passing QA for each PR the card delivers, at its final head; a card without a PR needs ${since}. Your own moves are never blocked.`;
+}
+
+/** The statuses an agent may move a card to Done from: chips with × and an add select, as for the plan-gated statuses. */
+function DoneFromPicker({ project, updater }: { project: Project; updater: ProjectUpdate }) {
+  const { busy, update } = updater;
+  const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
+  const chosen = project.doneFromStatuses ?? [];
+  const chips = statuses.filter((status) => chosen.includes(status.id));
+  const options = statuses.filter((status) => !isClosedStatus(project, status.id) && !chosen.includes(status.id));
+  return (
+    <div className="space-y-1.5 pt-1" data-testid="done-from-statuses">
+      <h5 className="text-sm font-medium">Done only from</h5>
+      <div className="flex flex-wrap items-center gap-1.5">
+        {chips.map((status) => (
+          <span key={status.id} className="inline-flex h-7 items-center gap-1.5 rounded-md border border-border pl-2 pr-1 text-xs">
+            <StatusIcon status={status.id} projectId={project.id} icon={status.icon} color={status.color} />
+            {status.name}
+            <Button type="button" variant="ghost" size="icon" className="size-5" disabled={busy} aria-label={`Remove ${status.name}`}
+              onClick={() => void update({ doneFromStatuses: chosen.filter((id) => id !== status.id) })}>
+              <Icon name="X" className="size-3" />
+            </Button>
+          </span>
+        ))}
+        {options.length ? (
+          <Select value="" disabled={busy} onValueChange={(id) => void update({ doneFromStatuses: [...chosen, id] })}>
+            <SelectTrigger aria-label="Add status" className="h-7 w-auto gap-1 text-xs"><SelectValue placeholder="+ Add status" /></SelectTrigger>
+            <SelectContent>
+              {options.map((status) => <SelectItem key={status.id} value={status.id}>{status.name}</SelectItem>)}
+            </SelectContent>
+          </Select>
+        ) : null}
+        {chips.length ? null : <span className="text-xs text-muted-foreground" data-testid="done-from-any">Any status</span>}
+      </div>
+    </div>
+  );
+}
+
 function PlanningBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
   const { busy, update, run, rpc } = updater;
   const heading = useId();
@@ -602,7 +649,9 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
       <ReceiptBlock key={project.id + JSON.stringify(project.checkReceipt)} project={project} updater={updater} />
       <SwitchRow label="Done after review" checked={project.doneRequiresReview === "on"} disabled={busy}
         onChange={(on) => void update({ doneRequiresReview: on ? "on" : "off" })}
-        hint="An agent can move a card to Done only after it passed In Review or In Testing since it last entered In Progress, or after an approving review is recorded. Your own moves are never blocked." />
+        hint={doneAfterReviewHint(project)}>
+        {project.doneRequiresReview === "on" ? <DoneFromPicker project={project} updater={updater} /> : null}
+      </SwitchRow>
       {planning !== "off" ? (
         <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
           onChange={(on) => void update({ archiveReviewerOnApproval: on ? "on" : "off" })}

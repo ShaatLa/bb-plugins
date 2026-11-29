@@ -1088,3 +1088,27 @@ describe("review history", () => {
     } finally { vi.useRealTimers(); await harness.dispose(); }
   });
 });
+
+describe("doneFromStatuses", () => {
+  it("is validated against the open statuses and pruned when a status goes away or closes", async () => {
+    const { store, harness } = setup();
+    try {
+      const project = createProject(store, "EXA");
+      expect(project.doneFromStatuses).toEqual([]);
+      expect(() => store.updateProject(project.id, { doneFromStatuses: ["nope"] })).toThrow(/not an open status/);
+      expect(() => store.updateProject(project.id, { doneFromStatuses: ["done"] })).toThrow(/not an open status/);
+      expect(() => store.updateProject(project.id, { doneFromStatuses: ["canceled"] })).toThrow(/not an open status/);
+      const statuses = [...DEFAULT_TASK_STATUSES, { id: "qa_pass", name: "QA" }];
+      store.updateProject(project.id, { statuses, doneFromStatuses: ["in_review", "qa_pass"] });
+      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
+      store.updateProject(project.id, { name: "Renamed" });
+      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
+      // Deleting a chosen status drops it.
+      store.updateProject(project.id, { statuses: statuses.filter((status) => status.id !== "qa_pass") });
+      expect(store.getProject(project.id)!.doneFromStatuses).toEqual(["in_review"]);
+      // Making it a closed role drops it too.
+      store.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), doneStatus: "in_review", canceledStatus: "canceled" } });
+      expect(store.getProject(project.id)!.doneFromStatuses).toEqual([]);
+    } finally { await harness.dispose(); }
+  });
+});

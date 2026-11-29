@@ -460,6 +460,7 @@ describe("project archives", () => {
     const manifestPath = join(out, "project.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     manifest.version = 1;
     delete manifest.gitSync;
@@ -497,6 +498,7 @@ describe("project archives", () => {
     const path = join(out, "project.json");
     const manifest = JSON.parse(await readFile(path, "utf8"));
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     manifest.version = 2;
     delete manifest.gitSync;
@@ -529,8 +531,9 @@ describe("project archives", () => {
     expect(createStructuredStore(target.bb, target.store).listQuestions(source.task.id)).toContainEqual(withdrawn.question);
     const path = join(out, "project.json");
     const manifest = JSON.parse(await readFile(path, "utf8"));
-    expect(manifest.version).toBe(26);
+    expect(manifest.version).toBe(27);
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     await writeFile(path, jsonText({ ...manifest, version: 22 }));
     await expect(importProject(target.bb, target.store, out, true)).rejects.toThrow("Withdrawn questions require archive v23");
@@ -564,8 +567,9 @@ describe("project archives", () => {
     // The links need v22; a v21 snapshot without them still imports.
     const manifestPath = join(out, "project.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-    expect(manifest.version).toBe(26);
+    expect(manifest.version).toBe(27);
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     manifest.version = 21;
     await writeFile(manifestPath, jsonText(manifest));
@@ -983,7 +987,7 @@ it("exports v17 typed questions and imports v16 owner tasks as plain tasks", asy
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   const path = join(out, "tasks", `${source.task.id}.json`);
   const record = JSON.parse(await readFile(path, "utf8"));
   expect(record.task).not.toHaveProperty("executionTarget");
@@ -994,6 +998,7 @@ it("exports v17 typed questions and imports v16 owner tasks as plain tasks", asy
   await importProject(target.bb, target.store, out, false);
   expect(createStructuredStore(target.bb, target.store).listQuestions(source.task.id)).toEqual(structured.listQuestions(source.task.id));
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 16;
   await writeFile(manifestPath, jsonText(manifest));
@@ -1022,7 +1027,7 @@ it("exports plans (v18+) with every version, refuses a differing local plan with
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   const recordPath = join(out, "tasks", `${source.task.id}.json`);
   const record = JSON.parse(await readFile(recordPath, "utf8"));
   expect(record.plan).toMatchObject({ format: "markdown", version: 2, state: "in_review", body: "# Plan\n\n## Steps\n- one\n- two\n", reviewer: { kind: "thread", threadId: "thr_reviewer" }, reviewVersion: 2 });
@@ -1050,6 +1055,7 @@ it("exports plans (v18+) with every version, refuses a differing local plan with
 
   // v17 archives have no plan key: they import and leave the local plan alone.
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 17;
   await writeFile(manifestPath, jsonText(manifest));
@@ -1115,6 +1121,7 @@ it("exports v19 plan notes with their replies, refuses differing local notes wit
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 18;
   await writeFile(manifestPath, jsonText(manifest));
@@ -1146,7 +1153,7 @@ it("round-trips configurable project statuses, their order and custom task stage
   const out = join(await directory(), "statuses-v6");
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   expect(manifest.project.statuses).toEqual(statuses);
   expect(manifest.project).toMatchObject({ autoArchiveAfterDays: "14", staleIdleMinutes: "120" });
   const target = setup();
@@ -1162,6 +1169,7 @@ it("round-trips configurable project statuses, their order and custom task stage
   for (const id of manifest.taskIds) expect(await readFile(join(again, "tasks", `${id}.json`), "utf8")).toBe(await readFile(join(out, "tasks", `${id}.json`), "utf8"));
   // Earlier exporters could already write status metadata under v8.
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 8;
   for (const id of manifest.taskIds) { const taskFile = join(out, "tasks", `${id}.json`); const row = JSON.parse(await readFile(taskFile, "utf8")); delete row.dependencies; await writeFile(taskFile, jsonText(row)); }
@@ -1213,6 +1221,7 @@ async function legacySnapshot(version: 23 | 24) {
   const path = join(out, "project.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   if (version === 23) delete manifest.project.checkReadiness;
   await writeFile(path, jsonText({ ...manifest, version, schedules: f.schedules, scheduleSources: f.scheduleSources, scheduleRuns: f.scheduleRuns }));
   const recordPath = join(out, "tasks", f.template + ".json");
@@ -1260,7 +1269,7 @@ describe("retired schedule archives", () => {
       const path = join(await directory(), "snapshot");
       await exportProject(source.bb, source.store, id, path);
       const manifest = JSON.parse(await readFile(join(path, "project.json"), "utf8"));
-      expect(manifest.version).toBe(26);
+      expect(manifest.version).toBe(27);
       for (const key of ["schedules", "scheduleSources", "scheduleRuns"]) expect(manifest).not.toHaveProperty(key);
       paths.push(path);
     }
@@ -1303,11 +1312,12 @@ it("round-trips v16 current state and imports v15 without it", async () => {
   await exportProject(source.bb, source.store, source.project.id, out);
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   const target = setup();
   await importProject(target.bb, target.store, out, false);
   expect(target.store.tasks.getTask(source.task.id)).toEqual(source.store.tasks.getTask(source.task.id));
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 15;
   await writeFile(manifestPath, jsonText(manifest));
@@ -1346,6 +1356,7 @@ describe("archive v20: reviewers, review history and planning", () => {
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   delete manifest.project.checkReadiness;
   manifest.version = 19;
   delete manifest.project.planning;
@@ -1452,6 +1463,7 @@ describe("archive v20: reviewers, review history and planning", () => {
       const out = await exported(source, "v20-paused");
       await editProject(out, (manifest) => {
         delete manifest.project.doneRequiresReview;
+        delete manifest.project.doneFromStatuses;
         delete manifest.project.checkReadiness;
         manifest.version = 20;
         delete manifest.project.archiveThreadsOnClose;
@@ -1779,6 +1791,7 @@ describe("archive v20: reviewers, review history and planning", () => {
     const manifestPath = join(out, "project.json");
     const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     manifest.version = 18;
     await writeFile(manifestPath, jsonText(manifest));
@@ -1879,6 +1892,7 @@ describe("archive v21: thread-archive settings and links", () => {
     const path = join(out, "project.json");
     const manifest = JSON.parse(await readFile(path, "utf8"));
     delete manifest.project.doneRequiresReview;
+    delete manifest.project.doneFromStatuses;
     delete manifest.project.checkReadiness;
     manifest.version = 20;
     delete manifest.project.archiveThreadsOnClose;
@@ -1891,7 +1905,7 @@ describe("archive v21: thread-archive settings and links", () => {
     source.store.tasks.updateProject(source.project.id, { archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
     const out = await exportOf(source, "v21-settings");
     const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
-    expect(manifest.version).toBe(26);
+    expect(manifest.version).toBe(27);
     expect(manifest.project).toMatchObject({ archiveThreadsOnClose: "off", archiveReviewerOnApproval: "off" });
     const target = setup();
     await importProject(target.bb, target.store, out, false);
@@ -2081,6 +2095,7 @@ it("round-trips readiness on a new project and keeps local readiness on overwrit
   await restore();
   expect(readiness()).toBe("on");
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   manifest.version = 23;
   await writeFile(path, jsonText({ ...manifest, taskIds: [] }));
   await expect(restore()).rejects.toThrow(/archive v24/);
@@ -2146,12 +2161,13 @@ it("restores the switch and current status, keeping replayed approvals outside t
   expect(target.store.tasks.getProject(project.id)?.doneRequiresReview).toBe("off");
   const path = join(root, "project.json");
   const manifest = JSON.parse(await readFile(path, "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   expect(manifest.project.doneRequiresReview).toBe("on");
   manifest.version = 25;
   await writeFile(path, jsonText(manifest));
   await expect(restore()).rejects.toThrow(/requires archive v26/);
   delete manifest.project.doneRequiresReview;
+  delete manifest.project.doneFromStatuses;
   await writeFile(path, jsonText(manifest));
   const legacy = setup();
   await importProject(legacy.bb, legacy.store, root, false);
@@ -2208,7 +2224,7 @@ it("round-trips a project without todo, keeps the export version, and refuses a 
   await exportProject(f.bb, f.store, project.id, out);
   const manifestPath = join(out, "project.json");
   const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
-  expect(manifest.version).toBe(26);
+  expect(manifest.version).toBe(27);
   expect(manifest.project.statuses.map((status: { id: string }) => status.id)).not.toContain("todo");
   // a round trip into a fresh database
   const target = setup();
@@ -2235,4 +2251,70 @@ it("refuses an overwrite whose status list would strand a local card, before any
   await expect(importProject(f.bb, f.store, out, true)).rejects.toThrow("Imported workflow removes a status used by retained tasks");
   expect(f.store.tasks.getProject(project.id)!.statuses?.map((status) => status.id)).toContain("todo");
   expect(f.store.tasks.getTask(local.id)?.status).toBe("todo");
+});
+
+it("saves the statuses Done may come from in v27: restores them for a new project, keeps the local list on overwrite, refuses them below v27", async () => {
+  const source = setup();
+  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  source.store.tasks.updateProject(project.id, { doneRequiresReview: "on", doneFromStatuses: ["in_review", "todo"] });
+  const root = join(await directory(), "done-from");
+  await exportProject(source.bb, source.store, project.id, root);
+  const path = join(root, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  expect(manifest.version).toBe(27);
+  expect(manifest.project.doneFromStatuses).toEqual(["todo", "in_review"]);
+  const fresh = setup();
+  await importProject(fresh.bb, fresh.store, root, false);
+  expect(fresh.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["todo", "in_review"]);
+  // An overwrite keeps the local list.
+  fresh.store.tasks.updateProject(project.id, { doneFromStatuses: ["in_review"] });
+  await importProject(fresh.bb, fresh.store, root, true);
+  expect(fresh.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
+  // A snapshot naming a status the project does not have, or a closed one, restores without it.
+  manifest.project.doneFromStatuses = ["in_review", "gone", "done"];
+  await writeFile(path, jsonText(manifest));
+  const filtered = setup();
+  await importProject(filtered.bb, filtered.store, root, false);
+  expect(filtered.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
+  manifest.version = 26;
+  await writeFile(path, jsonText(manifest));
+  await expect(importProject(setup().bb, setup().store, root, false)).rejects.toThrow(/Done from statuses requires archive v27/);
+  delete manifest.project.doneFromStatuses;
+  await writeFile(path, jsonText(manifest));
+  const legacy = setup();
+  await importProject(legacy.bb, legacy.store, root, false);
+  expect(legacy.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual([]);
+});
+
+it("an overwrite import drops a kept Done-from status that the archive deletes or closes, and the gate and config agree", async () => {
+  const source = setup();
+  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  source.store.tasks.updateProject(project.id, { statuses: [...DEFAULT_TASK_STATUSES, { id: "qa_pass", name: "QA" }], doneRequiresReview: "on", doneFromStatuses: ["in_review", "qa_pass"] });
+  const root = join(await directory(), "done-from-overwrite");
+  await exportProject(source.bb, source.store, project.id, root);
+  const path = join(root, "project.json");
+  const original = JSON.parse(await readFile(path, "utf8"));
+  const restore = async (change: (project: Record<string, unknown>) => void) => {
+    const target = setup();
+    await importProject(target.bb, target.store, root, false);
+    expect(target.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review", "qa_pass"]);
+    const manifest = structuredClone(original);
+    change(manifest.project);
+    await writeFile(path, jsonText(manifest));
+    await importProject(target.bb, target.store, root, true);
+    await writeFile(path, jsonText(original));
+    return target;
+  };
+  const refusal = (target: Awaited<ReturnType<typeof restore>>) => {
+    const card = target.store.tasks.createTask({ projectId: project.id, title: "Card", status: "in_progress" });
+    return target.store.tasks.reviewGateRefusal(card, "done");
+  };
+  const deleted = await restore((manifestProject) => { manifestProject.statuses = DEFAULT_TASK_STATUSES; });
+  expect(deleted.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
+  expect(refusal(deleted)).toContain("only from In Review, and the card is in In Progress");
+  const closed = await restore((manifestProject) => { manifestProject.workflowPolicy = { ...(manifestProject.workflowPolicy as object), doneStatus: "qa_pass" }; });
+  expect(closed.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual(["in_review"]);
+  expect(refusal(closed)).toContain("only from In Review, and the card is in In Progress");
+  const everything = await restore((manifestProject) => { manifestProject.statuses = DEFAULT_TASK_STATUSES.filter((status) => status.id !== "in_review"); manifestProject.workflowPolicy = { ...(manifestProject.workflowPolicy as object), doneStatus: "qa_pass", reviewStatus: null, testingStatus: null }; });
+  expect(everything.store.tasks.getProject(project.id)?.doneFromStatuses).toEqual([]);
 });

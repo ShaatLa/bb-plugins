@@ -18,7 +18,7 @@ import { kindState } from "../attention/modes";
 import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PREFIX, type CheckField } from "../checks/config";
 import { checksService } from "../checks/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -30,6 +30,7 @@ const PROJECT_KEYS = {
   checkReceipt: checkReceiptSchema,
   checkReadiness: archiveSettingSchema,
   doneRequiresReview: archiveSettingSchema,
+  doneFromStatuses: doneFromStatusesSchema,
   planning: planningSchema,
 } as const;
 type ProjectKey = keyof typeof PROJECT_KEYS;
@@ -150,6 +151,21 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         // The write is refused inside its transaction when the configuration changed since `current` was read.
         const { config } = await gitSyncService(bb, store).handlers.setGitSyncConfig({ projectId, config: parsed.data, ...(expected !== undefined ? { baseConfig: current } : {}) });
         return { projectId, key, value: field === "overlapEnabled" ? overlapEnabled(config) : (config as Record<string, unknown>)[field] ?? null };
+      }
+      if (key === "doneFromStatuses") {
+        // A JSON array, or "a, b" like the git list keys; an empty value means any status.
+        const ids = value === undefined || value === null || value === "" ? [] : typeof value === "string" ? value.split(",").map((item) => item.trim()).filter(Boolean) : value;
+        const next = doneFromStatusesSchema.parse(ids);
+        const change = store.transaction(() => {
+          const before = requireProject(projectId).doneFromStatuses ?? [];
+          const updated = store.tasks.updateProject(projectId, { doneFromStatuses: next });
+          return { before, after: updated.doneFromStatuses ?? [], prefix: updated.prefix };
+        });
+        if (JSON.stringify(change.before) !== JSON.stringify(change.after)) {
+          bb.log.info(`done from statuses for ${change.prefix}: ${JSON.stringify(change.before)} → ${JSON.stringify(change.after)}`);
+          publishProjectsChanged(bb, projectId);
+        }
+        return { projectId, key, value: change.after };
       }
       // Project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);

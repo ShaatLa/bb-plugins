@@ -12,7 +12,7 @@ import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -353,6 +353,8 @@ export const projectSchema = z
     checkReceipt: checkReceiptSchema.optional(),
     checkReadiness: archiveSettingSchema.optional(),
     doneRequiresReview: archiveSettingSchema.optional(),
+    /** v27: the statuses an agent may move a card to Done from; empty or absent means any status. */
+    doneFromStatuses: doneFromStatusesSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
@@ -650,6 +652,8 @@ const updateProjectInputSchema = z
     checkReceipt: checkReceiptSchema.optional(),
     checkReadiness: archiveSettingSchema.optional(),
     doneRequiresReview: archiveSettingSchema.optional(),
+    /** v27: the statuses an agent may move a card to Done from; empty or absent means any status. */
+    doneFromStatuses: doneFromStatusesSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
@@ -668,6 +672,7 @@ const updateProjectInputSchema = z
       input.checkReceipt !== undefined ||
       input.checkReadiness !== undefined ||
       input.doneRequiresReview !== undefined ||
+      input.doneFromStatuses !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||

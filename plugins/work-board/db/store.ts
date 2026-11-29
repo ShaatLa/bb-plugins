@@ -12,10 +12,10 @@ import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, 
 import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
 import { recordPrAuthors } from "../review-gate/authors";
-import { evaluateReviewGate, recordReviewGateDecision, ReviewGateRefused, type GateAuthors, type GateDecision, type GateResult } from "../review-gate/gate";
+import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateAuthors, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -104,6 +104,7 @@ interface ProjectRow {
   check_receipt: string | null;
   check_readiness: string;
   done_requires_review: string;
+  done_from_statuses: string;
   archive_reviewer_on_approval: string;
   planning: string | null;
   plan_flags_initialized: number;
@@ -419,6 +420,7 @@ function projectFromRow(row: ProjectRow): Project {
     checkReceipt: row.check_receipt ? checkReceiptSchema.parse(JSON.parse(row.check_receipt)) : null,
     checkReadiness: archiveSettingSchema.parse(row.check_readiness),
     doneRequiresReview: archiveSettingSchema.parse(row.done_requires_review),
+    doneFromStatuses: doneFromStatusesSchema.parse(JSON.parse(row.done_from_statuses)),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
@@ -913,18 +915,26 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // Nothing is written until the whole request validates: cards still in a deleted status need a move, and a single
       // role still pointing at one needs a new value in the same request.
       policy = settleStatusDeletion(current, statuses, policy, moves);
+      // The chosen Done statuses stay valid with the new list and roles: an id that no longer exists or is now closed is dropped, and a request naming one is refused.
+      const openIds = new Set(statuses.filter((status) => !isClosedStatus({ workflowPolicy: policy, statuses }, status.id)).map((status) => status.id));
+      const requestedDoneFrom = input.doneFromStatuses === undefined ? undefined : doneFromStatusesSchema.parse(input.doneFromStatuses);
+      const invalidDoneFrom = requestedDoneFrom?.filter((id) => !openIds.has(id));
+      if (invalidDoneFrom?.length) throw new Error(`doneFromStatuses: ${invalidDoneFrom.map((id) => `\`${id}\``).join(", ")} ${invalidDoneFrom.length === 1 ? "is" : "are"} not an open status of this project (open statuses: ${[...openIds].join(", ")})`);
+      // Kept in the project's status order, so the settings, the refusal and `config get` list them alike.
+      const wantedDoneFrom = requestedDoneFrom ?? current.doneFromStatuses ?? [];
+      const doneFrom = statuses.map((status) => status.id).filter((id) => openIds.has(id) && wantedDoneFrom.includes(id));
       const folderId =
         input.folderId === undefined ? current.folderId : input.folderId;
       if (folderId !== null) requireFolder(folderId);
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string | null, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string | null, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -951,6 +961,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         input.checkReceipt === null ? null : JSON.stringify(checkReceiptSchema.parse(input.checkReceipt ?? current.checkReceipt ?? null)),
         archiveSettingSchema.parse(input.checkReadiness ?? current.checkReadiness ?? "off"),
         archiveSettingSchema.parse(input.doneRequiresReview ?? current.doneRequiresReview ?? "off"),
+        JSON.stringify(doneFrom),
         nextPlanning,
         settled.initialized ? 1 : 0,
         planningChanged ? nowIso() : (current.planningChangedAt ?? null),
@@ -1621,14 +1632,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return status !== resolveRoles(project).canceled && isClosedStatus(project, status);
   }
 
-  function reviewRoles(project: Project) {
-    const progress = effectiveInProgressStatus(project);
-    const policy = getWorkflowPolicy(project);
-    const statuses = project.statuses ?? DEFAULT_TASK_STATUSES;
-    return [...new Set([policy.reviewStatus, policy.testingStatus])].filter((id): id is string =>
-      !!id && id !== progress && !isClosedStatus(project, id) && statuses.some(status => status.id === id));
-  }
-
   /** Whether moving the card to `target` is a move into Done that this project gates. */
   function reviewGateApplies(task: Task, target: string, project = requireProject(task.projectId), source = project): boolean {
     return project.doneRequiresReview === "on" && isDone(project, target) && !isDone(source, task.status);
@@ -1639,6 +1642,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     if (!reviewGateApplies(task, target, project, source)) return null;
     const progress = effectiveInProgressStatus(project);
     const statuses = project.statuses ?? DEFAULT_TASK_STATUSES;
+    // The owner's list of statuses an agent may move a card to Done from; a card moved in from another project arrives already in Done, so it has no allowed status.
+    const allowed = project.doneFromStatuses ?? [];
+    if (allowed.length) {
+      const from = project.id === source.id ? task.status : null;
+      if (from === null || !allowed.includes(from)) {
+        return evaluateStatusGate({
+          task: { id: task.id, key: task.key }, mover: context.mover ?? null, targetLabel: statusLabel(target, statuses),
+          from, fromLabel: from === null ? null : statusLabel(from, statuses), allowed, allowedLabels: allowed.map((id) => statusLabel(id, statuses)),
+        });
+      }
+    }
     // The authors were read before this transaction: threads attached since then may be authors too, so the lookup counts as failed.
     let authors = context.authors;
     if (authors?.threads) {

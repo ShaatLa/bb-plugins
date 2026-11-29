@@ -11,7 +11,7 @@ import { TASK_DATE_FIELDS } from "../shared/task-dates.js";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy.js";
 import { isNotStarted, resolveRoles, SINGLE_ROLES, type SingleRole } from "../shared/status-roles.js";
 import { roleIsNullable } from "../shared/status-delete.js";
-import { DEFAULT_TASK_STATUSES, taskStatusesSchema } from "../shared/statuses.js";
+import { DEFAULT_TASK_STATUSES, statusLabel, taskStatusesSchema } from "../shared/statuses.js";
 import { resolve } from "node:path";
 import {
   PluginCliError,
@@ -2104,6 +2104,7 @@ export function registerTasksCli(
                 ["Idle warning (minutes)", project.staleIdleMinutes ?? "45"],
                 ["Check receipt", JSON.stringify(project.checkReceipt ?? null)],
                 ["Done after review", project.doneRequiresReview ?? "off"],
+                ["Done only from", project.doneFromStatuses?.length ? project.doneFromStatuses.map((id) => statusLabel(id, project.statuses)).join(", ") : "any status"],
                 ["Planning", project.planning ?? "off"],
                 ["Plan-gated statuses", planGatedStatuses(project).join(", ") || "-"],
                 ["Planning changed", project.planningChangedAt ? `${project.planningChangedAt}, was ${project.planningPrevious ?? "off"}` : "-"],

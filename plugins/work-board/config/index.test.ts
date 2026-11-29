@@ -132,3 +132,22 @@ it.each(["config", "panel"] as const)("logs the committed previous receipt for a
     expect(f.logs()).toHaveLength(1);
   } finally { await f.dispose(); }
 });
+
+it("doneFromStatuses: reads one key, accepts a JSON array or a list, clears with [], refuses unknown, closed and repeated ids", async () => {
+  const { harness, project, set, store } = setup();
+  try {
+    const get = () => harness.callRpc("config.get", { projectId: project.id, key: "doneFromStatuses" });
+    expect(await get()).toEqual({ projectId: project.id, values: { doneFromStatuses: [] } });
+    expect(await set("doneFromStatuses", ["in_review"])).toEqual({ projectId: project.id, key: "doneFromStatuses", value: ["in_review"] });
+    expect(await set("doneFromStatuses", "in_review, todo")).toMatchObject({ value: ["todo", "in_review"] });
+    expect(await get()).toEqual({ projectId: project.id, values: { doneFromStatuses: ["todo", "in_review"] } });
+    await expect(set("doneFromStatuses", ["nope"])).rejects.toThrow(/`nope` is not an open status/);
+    await expect(set("doneFromStatuses", "in_review,done")).rejects.toThrow(/`done` is not an open status/);
+    await expect(set("doneFromStatuses", "canceled")).rejects.toThrow(/not an open status/);
+    await expect(set("doneFromStatuses", ["in_review", "in_review"])).rejects.toThrow(/unique/);
+    expect(store.tasks.getProject(project.id)!.doneFromStatuses).toEqual(["todo", "in_review"]);
+    expect(await set("doneFromStatuses", [])).toMatchObject({ value: [] });
+    await set("doneFromStatuses", "in_review");
+    expect(await set("doneFromStatuses", "")).toMatchObject({ value: [] });
+  } finally { await harness.dispose(); }
+});

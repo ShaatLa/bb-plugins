@@ -54,6 +54,7 @@ export const archiveProjectSchema = z
       z.literal(24),
       z.literal(25),
       z.literal(26),
+      z.literal(27),
     ]),
     project: projectSchema.omit({ checkReceipt: true }),
     gitSync: gitSyncConfigSchema.optional(),
@@ -218,6 +219,8 @@ export function validateArchive(archive: ProjectArchive): void {
   const successors = new Map<string, string[]>();
   if (manifest.version < 26 && manifest.project.doneRequiresReview !== undefined)
     throw new Error("Done after review requires archive v26");
+  if (manifest.version < 27 && manifest.project.doneFromStatuses !== undefined)
+    throw new Error("Done from statuses requires archive v27");
   if (manifest.version < 24 && manifest.project.checkReadiness !== undefined)
     throw new Error("Check readiness requires archive v24");
   for (const record of records) {

@@ -886,3 +886,44 @@ it("asks only for the role when an empty status is referenced, and deletes an un
     expect(settings.queryByRole("button", { name: "Delete" })).toBeNull();
   } finally { cleanup(); await harness.dispose(); }
 });
+
+it("picks the statuses an agent's Done may come from: the picker shows only while the switch is on, saves each change, names the real statuses, and never offers closed ones", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
+    store.tasks.updateProject(alpha.id, {
+      statuses: [{ id: "backlog", name: "Ideas" }, { id: "in_progress", name: "Doing" }, { id: "in_review", name: "Checking" }, { id: "in_testing", name: "QA" }, { id: "done", name: "Shipped" }, { id: "canceled", name: "Dropped" }],
+      workflowPolicy: { doneStatus: "done", canceledStatus: "canceled", inProgressStatus: "in_progress", newCardStatus: "backlog", reviewStatus: "in_review", testingStatus: "in_testing" } as never,
+    });
+    registerTasksApi(bb, store);
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
+    const region = () => within(settings.getByRole("region", { name: "Planning" }));
+    const saved = () => store.tasks.getProject(alpha.id)?.doneFromStatuses;
+    await settings.findByRole("combobox", { name: "Mode" });
+    expect(settings.queryByTestId("done-from-statuses")).toBeNull();
+    fireEvent.click(region().getByRole("switch", { name: "Done after review" }));
+    const picker = await settings.findByTestId("done-from-statuses");
+    expect(within(picker).getByTestId("done-from-any").textContent).toBe("Any status");
+    const hint = () => region().getByText(/^An agent can move a card to Done only from/).textContent!;
+    expect(hint()).toBe("An agent can move a card to Done only from any status, and only after another session records an approving review or passing QA for each PR the card delivers, at its final head; a card without a PR needs an approving review recorded since it last entered Doing. Your own moves are never blocked.");
+    // Closed statuses are never offered.
+    fireEvent.click(within(picker).getByRole("combobox", { name: "Add status" }));
+    expect((await settings.findAllByRole("option")).map(option => option.textContent)).toEqual(["Ideas", "Doing", "Checking", "QA"]);
+    fireEvent.click(settings.getByRole("option", { name: "QA" }));
+    await waitFor(() => expect(saved()).toEqual(["in_testing"]));
+    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("combobox", { name: "Add status" }));
+    fireEvent.click(await settings.findByRole("option", { name: "Checking" }));
+    await waitFor(() => expect(saved()).toEqual(["in_review", "in_testing"]));
+    await waitFor(() => expect(hint()).toContain("only from Checking or QA, and only after"));
+    expect(within(settings.getByTestId("done-from-statuses")).queryByTestId("done-from-any")).toBeNull();
+    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("button", { name: "Remove Checking" }));
+    await waitFor(() => expect(saved()).toEqual(["in_testing"]));
+    fireEvent.click(within(settings.getByTestId("done-from-statuses")).getByRole("button", { name: "Remove QA" }));
+    await waitFor(() => expect(saved()).toEqual([]));
+    await waitFor(() => expect(hint()).toContain("only from any status"));
+    // Turning the switch off hides the picker.
+    fireEvent.click(region().getByRole("switch", { name: "Done after review" }));
+    await waitFor(() => expect(settings.queryByTestId("done-from-statuses")).toBeNull());
+  } finally { cleanup(); await harness.dispose(); }
+});

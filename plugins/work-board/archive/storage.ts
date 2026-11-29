@@ -17,7 +17,7 @@ import {
 import { createStructuredStore } from "../structured/store";
 import { createPlanStore } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
-import { ensurePlanningStatus, getWorkflowPolicy, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
+import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
   archiveProjectSchema,
@@ -62,7 +62,7 @@ export function captureProject(
     const { checkReceipt: _localValidator, ...archiveProject } = project;
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: 26,
+      version: 27,
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
       folders,
@@ -191,7 +191,7 @@ function dbRow(value: object): Row {
   return Object.fromEntries(
     Object.entries(value).map(([key, value]) => [
       key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
-      key === "statuses" || key === "workflowPolicy"
+      key === "statuses" || key === "workflowPolicy" || key === "doneFromStatuses"
         ? JSON.stringify(value)
         : typeof value === "boolean"
           ? Number(value)
@@ -390,7 +390,7 @@ export function restoreProject(
       throw new Error("Task number exceeds the supported range");
     // Planning is the owner's setting: an import never changes an existing project's. A project the import creates takes
     // the snapshot's value; a snapshot from before v20 has none, so it is inferred from its plans.
-    const { doneRequiresReview, checkReadiness, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
+    const { doneRequiresReview, doneFromStatuses, checkReadiness, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
     // The two thread-archive switches are the project owner's too: an existing project keeps its own, a project the
     // import creates takes a v21 snapshot's value, and an older snapshot has none, so the defaults (on) apply.
     const snapshotArchiveSettings = manifest.version >= 21 ? { ...(archiveThreadsOnClose === undefined ? {} : { archiveThreadsOnClose }), ...(archiveReviewerOnApproval === undefined ? {} : { archiveReviewerOnApproval }) } : {};
@@ -404,6 +404,8 @@ export function restoreProject(
     const project = {
       ...manifestProject,
       ...(currentProject ? {} : { ...snapshotArchiveSettings, doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
+      // Done-from statuses are the owner's too: an existing project keeps its own, a new one takes the snapshot's; both are filtered below to the open statuses the project ends with.
+      doneFromStatuses: currentProject ? (currentProject.doneFromStatuses ?? []) : (doneFromStatuses ?? []),
       statuses: settledStatuses,
       nextTaskNumber: Math.max(
         manifest.project.nextTaskNumber,
@@ -421,6 +423,9 @@ export function restoreProject(
       if (ensured.planningStatus !== null && getWorkflowPolicy({ workflowPolicy: policy }).planningStatus !== ensured.planningStatus)
         project.workflowPolicy = withPlanningStatus(policy, ensured.planningStatus) ?? undefined;
     }
+    // The same rule as updateProject: a chosen status the project no longer has, or that is now closed, drops out; none left means any status.
+    const resultingPolicy = project.workflowPolicy ?? currentProject?.workflowPolicy;
+    project.doneFromStatuses = project.statuses.filter((status) => project.doneFromStatuses.includes(status.id) && !isClosedStatus({ workflowPolicy: resultingPolicy, statuses: project.statuses }, status.id)).map((status) => status.id);
     plan("projects", dbRow(project), ["id"]);
     const labels = new Map(
       store.tasks.listLabels(projectId).map((label) => [label.id, label]),

@@ -41,6 +41,7 @@ export interface Project {
   checkReceipt?: ProjectContract["checkReceipt"];
   checkReadiness?: ProjectContract["checkReadiness"];
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
+  doneFromStatuses?: ProjectContract["doneFromStatuses"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
@@ -176,6 +177,7 @@ export interface UpdateProjectInput {
   checkReceipt?: ProjectContract["checkReceipt"];
   checkReadiness?: ProjectContract["checkReadiness"];
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
+  doneFromStatuses?: ProjectContract["doneFromStatuses"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   planning?: ProjectContract["planning"];
   name?: string;

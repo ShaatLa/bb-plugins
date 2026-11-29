@@ -550,7 +550,7 @@ Use `list --stale-status` to filter diagnostic warnings before pagination; `list
 
 ## Done after review
 
-Only the owner sets `doneRequiresReview` in project settings (default off). When it is on, create cards outside Done. An agent moving a card into any Done status, including from Canceled, needs a real review, not a pass through a status:
+Only the owner sets `doneRequiresReview` in project settings (default off). When it is on, create cards outside Done. If the owner chose statuses (`doneFromStatuses`; read them with `bb work-board config get doneFromStatuses --project EXA`, empty means any), your Done is allowed only from those statuses, and the refusal names them. Even from one, an agent moving a card into any Done status, including from Canceled, needs a real review, not a pass through a status:
 
 - **A card that delivers PRs** (confirmed `delivers` links, plus every PR a `merge` record names) needs, for each PR, an approving `review` (or `qa` `pass`) comment that names the PR and its gate head and comes from a thread that is neither you nor a known author of that PR. The gate head is the merged PR's final head, the head of a current open snapshot, or, with no snapshot, the head of the `merge` record. With no current snapshot (sync off or stale) the move is refused: run `bb work-board sync --project EXA` and retry. Approvals older than the last In Progress still count when they match that head.
 - **A card with no PR** needs one approving review from a thread other than you, recorded after the card last entered In Progress.

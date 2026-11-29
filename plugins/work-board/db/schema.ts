@@ -1228,6 +1228,17 @@ export const MIGRATIONS = [
    DROP TABLE queue_trial_samples;
    DROP TABLE queue_trial_scans;
    DROP TABLE queue_rollout;`,
+  // The statuses an agent may move a card to Done from (a JSON array of status ids; empty means any); the gate also records a refusal by that rule, path 'S'.
+  `ALTER TABLE projects ADD COLUMN done_from_statuses TEXT NOT NULL DEFAULT '[]';
+   ALTER TABLE review_gate_decisions RENAME TO review_gate_decisions_old;
+   DROP INDEX review_gate_decisions_task;
+   CREATE TABLE review_gate_decisions (
+     id INTEGER PRIMARY KEY AUTOINCREMENT, at TEXT NOT NULL, task_id TEXT NOT NULL, mover TEXT NOT NULL,
+     path TEXT NOT NULL CHECK (path IN ('A','B','S')), result TEXT NOT NULL CHECK (result IN ('passed','refused')), detail TEXT NOT NULL
+   );
+   INSERT INTO review_gate_decisions(id, at, task_id, mover, path, result, detail) SELECT id, at, task_id, mover, path, result, detail FROM review_gate_decisions_old;
+   DROP TABLE review_gate_decisions_old;
+   CREATE INDEX review_gate_decisions_task ON review_gate_decisions(task_id, id);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

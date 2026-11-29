@@ -36,7 +36,8 @@ export interface GateDecision {
   at: string;
   taskId: string;
   mover: string;
-  path: "A" | "B";
+  /** A: PRs the card delivers; B: a card without a PR; S: the move came from a status the project does not allow. */
+  path: "A" | "B" | "S";
   result: "passed" | "refused";
   detail: unknown;
 }
@@ -78,6 +79,27 @@ function proxyReasons(rows: EvidenceRow["evidence"][], ineligible: (thread: stri
     }
   }
   return { reasons: [...reasons], reader };
+}
+
+const listOr = (names: readonly string[]) => names.length < 2 ? names.join("") : `${names.slice(0, -1).join(", ")} or ${names.at(-1)}`;
+
+/**
+ * The status part of the Done rule: a project whose owner chose the statuses an agent may move a card to Done from refuses a move from any other.
+ * `from` is null for a card moved in from another project, which arrives already in Done. Refusals only; a move that passes goes on to `evaluateReviewGate`.
+ */
+export function evaluateStatusGate(input: {
+  task: { id: string; key: string }; mover: string | null; targetLabel: string;
+  from: string | null; fromLabel: string | null; allowed: readonly string[]; allowedLabels: readonly string[]; now?: number;
+}): GateResult {
+  const where = input.fromLabel === null
+    ? `a card moved in from another project arrives already in ${input.targetLabel}`
+    : `the card is in ${input.fromLabel}. Move it to ${input.allowed.length > 1 ? "one of them" : "it"} first`;
+  const refusal = `${input.task.key} cannot move to ${input.targetLabel}: this project allows an agent's Done only from ${listOr(input.allowedLabels)}, and ${where}; `
+    + `${input.fromLabel === null ? "the owner can still move the card" : "a recorded approving review or passing QA is still required. Otherwise the owner can move the card"}.`;
+  return {
+    refusal, clause: null,
+    decision: { at: new Date(input.now ?? Date.now()).toISOString(), taskId: input.task.id, mover: input.mover ?? "", path: "S", result: "refused", detail: { from: input.from, allowed: [...input.allowed] } },
+  };
 }
 
 /**
