@@ -1,6 +1,6 @@
 # Process Journal
 
-Record how a process failed, track proposed fixes, and decide what to keep after measuring the effect. In BB, open **Process Journal** to select a project and manager. The board groups proposal cards by **Proposed**, **Applied**, **Measuring**, **Kept** and **Reverted**. Kept and Reverted show the last three months. Open a proposal card to see the proposal and its Entry on a dedicated page. **History** also includes Withdrawn proposals.
+Record how a process failed, track proposed fixes, and decide what to keep after measuring the effect. In BB, open **Process Journal** to select a project and manager. The board groups proposal cards by **Proposed**, **Applied**, **Measuring**, **Kept** and **Reverted**. Kept and Reverted show the last three months. Open a proposal card to see its details and Entry. With the right panel open on a desktop-width window, cards open in its Journal tab and the board stays visible. **History** also includes Withdrawn proposals.
 
 ## Status display
 

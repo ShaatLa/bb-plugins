@@ -22,10 +22,14 @@ vi.stubGlobal("ResizeObserver", class {
 
 const lastRouteKey = "bb-process-journal:last-route";
 const panelModeKey = "bb-process-journal:panel-mode";
+const lastProposalKey = "bb-process-journal:last-panel-proposal";
+const initialMatchMedia = window.matchMedia;
 afterEach(() => {
   cleanup();
   window.sessionStorage.removeItem(lastRouteKey);
   window.sessionStorage.removeItem(panelModeKey);
+  window.sessionStorage.removeItem(lastProposalKey);
+  window.matchMedia = initialMatchMedia;
 });
 
 async function openSelect(trigger: HTMLElement) {
@@ -191,7 +195,11 @@ const launcherPanel: ExperimentalPanelTabs = { open: true, selectedKey: "launche
   { key: "launcher", title: "New tab", status: null, closable: true, detail: { kind: "new-tab" } },
 ] };
 
-it.each([launcherPanel, { ...emptyPanel, open: true }])("replaces a remembered launcher after restoring the proposal route (%#)", async (before) => {
+it.each([
+  { before: launcherPanel, remembered: null },
+  { before: { ...emptyPanel, open: true }, remembered: { projectId, proposalId: kept.id } },
+  { before: launcherPanel, remembered: { projectId: "proj_second", proposalId: kept.id } },
+])("restores the Journal detail tab after an open launcher or empty panel (%#)", async ({ before, remembered }) => {
   const panel = app.navPanels[0];
   const Panel = panel.component;
   const subPath = `${projectId}/${proposal.id}`;
@@ -201,6 +209,7 @@ it.each([launcherPanel, { ...emptyPanel, open: true }])("replaces a remembered l
   await first.findByRole("heading", { name: proposal.title });
   expect(sessionStorage.getItem(panelModeKey)).toBe("launcher");
   first.unmount();
+  if (remembered) sessionStorage.setItem(lastProposalKey, JSON.stringify(remembered));
 
   const openTab = vi.fn(() => true);
   const resumed = renderSlot(panel, { subPath: "" }, {
@@ -212,7 +221,7 @@ it.each([launcherPanel, { ...emptyPanel, open: true }])("replaces a remembered l
   ]));
   expect(openTab).not.toHaveBeenCalled();
   resumed.lifecycle.rerender(<Panel subPath={subPath} />);
-  expect(openTab).toHaveBeenCalledExactlyOnceWith({ tab: journalPanelTab });
+  expect(openTab).toHaveBeenCalledExactlyOnceWith({ tab: journalPanelTab, ...(remembered?.projectId === projectId && { target: remembered }) });
   expect(resumed.getByRole("heading", { name: proposal.title })).toBeTruthy();
 });
 
@@ -243,21 +252,88 @@ it.each([
   expect(openTab).not.toHaveBeenCalled();
 });
 
-it("renders the Journal tab board for the main route's project and follows a project switch", async () => {
+it("renders the scoped proposal in the Journal tab and empties it when the project changes", async () => {
   const tab = app.tabs.find(tab => tab.id === journalPanelTab.id);
   expect(tab).toMatchObject(journalPanelTab);
   const Panel = tab!.component as ComponentType<PluginNavPanelProps>;
   const next = { ...project, id: "proj_second", name: "Second project" };
   const rpc = { ...fixture(), projects: () => [project, next] };
-  const panel = renderSlot({ component: Panel }, { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
-  expect(await panel.findByRole("heading", { name: project.name })).toBeTruthy();
-  expect(await panel.findByRole("region", { name: "Status columns" })).toBeTruthy();
-  expect(rpc["proposal.detail"]).not.toHaveBeenCalled();
+  const target = { projectId, proposalId: proposal.id };
+  sessionStorage.setItem(lastProposalKey, JSON.stringify(target));
+  const panel = renderSlot({ component: Panel }, { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc,
+    experimental_fixedTabTarget: { panelId: journalPanelTab.context.panelId, tabId: journalPanelTab.id, target } });
+  expect(await panel.findByRole("heading", { name: proposal.title })).toBeTruthy();
+  expect(panel.queryByRole("region", { name: "Status columns" })).toBeNull();
+  expect(rpc.list).not.toHaveBeenCalled();
+  expect(rpc["proposal.detail"]).toHaveBeenCalledExactlyOnceWith({ projectId, proposalId: proposal.id });
   panel.lifecycle.rerender(<Panel subPath={next.id} />);
-  expect(await panel.findByRole("heading", { name: next.name })).toBeTruthy();
-  await waitFor(() => expect(rpc.list).toHaveBeenCalledWith(expect.objectContaining({ projectId: next.id })));
+  expect(await panel.findByText("Open a proposal from the board")).toBeTruthy();
+  expect(sessionStorage.getItem(lastProposalKey)).toBeNull();
+  panel.lifecycle.rerender(<Panel subPath={projectId} />);
+  expect(panel.getByText("Open a proposal from the board")).toBeTruthy();
+  expect(rpc["proposal.detail"]).toHaveBeenCalledTimes(1);
   panel.lifecycle.rerender(<Panel subPath="proj_unavailable" />);
   expect(panel.getByRole("status").textContent).toContain("This project is unavailable");
+});
+
+it("keeps the main board and its paging when opening proposals in a single right tab", async () => {
+  window.matchMedia = vi.fn(() => ({ matches: false }) as MediaQueryList);
+  const Main = app.navPanels[0].component;
+  const Detail = app.tabs.find(tab => tab.id === journalPanelTab.id)!.component as ComponentType<PluginNavPanelProps>;
+  const Surface = (props: PluginNavPanelProps) => <><Main {...props} /><Detail {...props} /></>;
+  const base = fixture();
+  const rpc = { ...base, "proposal.detail": vi.fn((raw: unknown) => ({ ...base["proposal.detail"](),
+    proposal: methods["proposal.detail"].input.parse(raw).proposalId === kept.id ? kept : proposal })) };
+  const openTab = vi.fn(() => true);
+  const screen = renderSlot({ component: Surface }, { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc,
+    experimental_panel: { getTabs: () => launcherPanel, openTab } });
+  const main = within(screen.getByRole("main"));
+  const right = within(screen.getByRole("region", { name: "Journal proposal panel" }));
+  expect(await right.findByText("Open a proposal from the board")).toBeTruthy();
+  await selectOption(await main.findByRole("combobox", { name: "Manager" }), "Quality manager");
+  fireEvent.click(await main.findByRole("button", { name: "Next" }));
+  await waitFor(() => expect(rpc.list).toHaveBeenCalledWith(expect.objectContaining({ state: "measuring", offset: 25 })));
+  const first = await main.findByRole("link", { name: new RegExp(proposal.title) });
+  fireEvent.click(first);
+  fireEvent.click(first);
+  expect(await right.findByRole("heading", { name: proposal.title })).toBeTruthy();
+  expect(openTab).toHaveBeenNthCalledWith(2, { tab: journalPanelTab, target: { projectId, proposalId: proposal.id } });
+  expect(main.getByRole("button", { name: "Previous" })).toBeTruthy();
+  expect(main.getByRole("combobox", { name: "Manager" }).textContent).toContain("Quality manager");
+  fireEvent.click(main.getByRole("button", { name: "History" }));
+  fireEvent.click(await main.findByRole("link", { name: new RegExp(kept.title) }));
+  expect(await right.findByRole("heading", { name: kept.title })).toBeTruthy();
+  expect(openTab).toHaveBeenLastCalledWith({ tab: journalPanelTab, target: { projectId, proposalId: kept.id } });
+  expect(main.getByRole("button", { name: "History" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.inspection.navigateCalls).toEqual([]);
+  fireEvent.click(right.getByRole("button", { name: "Clear proposal" }));
+  expect(right.getByText("Open a proposal from the board")).toBeTruthy();
+  expect(sessionStorage.getItem(lastProposalKey)).toBeNull();
+});
+
+it.each([
+  { width: 767, open: true, accepts: true, attempts: 0 },
+  { width: 768, open: false, accepts: true, attempts: 0 },
+  { width: 768, open: true, accepts: false, attempts: 1 },
+])("keeps main navigation for a compact, closed, or declined panel (%#)", async ({ width, open, accepts, attempts }) => {
+  window.matchMedia = vi.fn(query => ({ matches: query === "(max-width: 767px)" && width <= 767 }) as MediaQueryList);
+  const openTab = vi.fn(() => accepts);
+  const screen = renderSlot(app.navPanels[0], { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc: fixture(),
+    experimental_panel: { getTabs: () => ({ ...emptyPanel, open }), openTab } });
+  const link = await screen.findByRole("link", { name: new RegExp(proposal.title) });
+  expect(link.getAttribute("href")).toBe(proposalPath(projectId, proposal.id));
+  for (const modifiers of [{ metaKey: true }, { button: 1 }]) {
+    const defaultState: boolean[] = [];
+    document.addEventListener("click", event => { defaultState.push(event.defaultPrevented); event.preventDefault(); }, { once: true });
+    fireEvent.click(link, modifiers);
+    expect(defaultState).toEqual([false]);
+  }
+  expect(screen.inspection.navigateCalls).toEqual([]);
+  expect(openTab).not.toHaveBeenCalled();
+  fireEvent.click(link);
+  expect(openTab).toHaveBeenCalledTimes(attempts);
+  expect(screen.inspection.navigateCalls).toEqual([{ method: "toPluginPanel", path: "process-journal", options: { subPath: `${projectId}/${proposal.id}` } }]);
+  expect(sessionStorage.getItem(lastProposalKey)).toBeNull();
 });
 it.each([
   { state: "kept", board: projectId },
@@ -458,7 +534,9 @@ it("opens and pages a hidden Measuring column and returns to its list from detai
     ? { ...column, name: "Collecting evidence", visible: false, icon: "Clock" as const, color: "steelblue" as const } : column);
   const rpc = fixture();
   rpc["config.get"].mockReturnValue({ revision: 1, columns });
-  const screen = renderSlot(app.navPanels[0], { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc });
+  const openTab = vi.fn(() => true);
+  const screen = renderSlot(app.navPanels[0], { subPath: projectId }, { experimental_rpcContract: rpcContract, rpc,
+    experimental_panel: { getTabs: () => launcherPanel, openTab } });
   const hidden = await screen.findByRole("link", { name: "Hidden columns" });
   expect(screen.queryByRole("region", { name: "Collecting evidence" })).toBeNull();
   expect(hidden.getAttribute("href")).toBe(hiddenColumnsPath(projectId));
@@ -471,6 +549,9 @@ it("opens and pages a hidden Measuring column and returns to its list from detai
   await waitFor(() => expect(rpc.list).toHaveBeenCalledWith(expect.objectContaining({ withTotal: true, offset: 25 })));
   const card = await measuring.findByRole("link", { name: /Require approval/ });
   expect(card.getAttribute("href")).toBe(hiddenColumnsPath(projectId, proposal.id));
+  fireEvent.click(card);
+  expect(openTab).toHaveBeenCalledExactlyOnceWith({ tab: journalPanelTab, target: { projectId, proposalId: proposal.id } });
+  expect(screen.inspection.navigateCalls).toEqual([]);
   screen.rerender(<Journal subPath={`${projectId}/board/hidden/${proposal.id}`} />);
   expect((await screen.findByRole("link", { name: "Back to hidden columns" })).getAttribute("href")).toBe(hiddenColumnsPath(projectId));
   expect(await screen.findByText("Collecting evidence")).toBeTruthy();

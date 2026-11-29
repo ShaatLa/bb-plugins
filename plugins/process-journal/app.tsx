@@ -1,11 +1,11 @@
 import { useCallback, useEffect, useRef, useState, type ComponentPropsWithoutRef, type FormEvent, type ReactNode } from "react";
-import { definePluginApp, experimental_Icon as Icon, Markdown, useBbNavigate, useRealtime, useRpc, type PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
+import { definePluginApp, experimental_Icon as Icon, experimental_useAppPanel, experimental_useFixedTabTarget, Markdown, useBbNavigate, useRealtime, useRpc, type PluginNavPanelProps } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-contract";
 import type { methods, rpcContract } from "./contract";
 import { JournalCheckbox, JournalSelect } from "./controls";
 import { proposalMissingMessage } from "./errors";
-import { journalPanelTab, useJournalPanelReturn } from "./journal-panel";
+import { forgetPanelProposal, journalPanelTab, openJournalProposal, useJournalPanelReturn } from "./journal-panel";
 import { isOpen, states, type BoardState, type State } from "./states";
 import { hiddenColumnsPath, journalPath, proposalPath, settingsPath } from "./paths";
 import { ProposalDates } from "./proposal-dates";
@@ -97,17 +97,19 @@ function missingProposal(error: unknown) {
     || message(error) === proposalMissingMessage;
 }
 
-function JournalLink({ projectId, proposalId, hidden, ...props }: Omit<ComponentPropsWithoutRef<"a">, "href" | "onClick"> & {
-  projectId?: string; proposalId?: string; hidden?: boolean;
+function JournalLink({ projectId, proposalId, hidden, inRightPanel, ...props }: Omit<ComponentPropsWithoutRef<"a">, "href" | "onClick"> & {
+  projectId?: string; proposalId?: string; hidden?: boolean; inRightPanel?: boolean;
 }) {
   const navigate = useBbNavigate();
+  const panel = experimental_useAppPanel();
   const href = projectId && hidden ? hiddenColumnsPath(projectId, proposalId)
     : projectId && proposalId ? proposalPath(projectId, proposalId) : journalPath(projectId);
   const subPath = href.slice(journalPath().length + 1);
   return <a {...props} href={href} onClick={event => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const opened = inRightPanel && projectId && proposalId && openJournalProposal(panel, { projectId, proposalId });
     event.preventDefault();
-    navigate.toPluginPanel("process-journal", { subPath });
+    if (!opened) navigate.toPluginPanel("process-journal", { subPath });
   }} />;
 }
 
@@ -145,17 +147,17 @@ function Journal({ subPath }: PluginNavPanelProps) {
   const projectId = current?.id;
   const boardPath = projectId && (route?.hidden ? `${projectId}/board/hidden` : projectId);
   const replaceRoot = useCallback((path: string) => {
-    restorePanel(path);
+    if (projectId) restorePanel(projectId, path);
     storeLastRoute(path);
     navigate.toPluginPanel("process-journal", { subPath: path, replace: true });
-  }, [navigate, restorePanel]);
+  }, [navigate, projectId, restorePanel]);
   useEffect(() => {
     if (!projects) return;
     if (!root) {
       if (projectId) storeLastRoute(subPath);
     } else if (!restoredPath) {
       if (savedPath) storeLastRoute(null);
-      if (projectId) restorePanel();
+      if (projectId) restorePanel(projectId);
     } else if (restoredPath && !rememberedRoute?.proposalId) {
       replaceRoot(restoredPath);
     }
@@ -177,23 +179,62 @@ function Journal({ subPath }: PluginNavPanelProps) {
   </main>;
 }
 
-function JournalBoardPanel({ subPath }: PluginNavPanelProps) {
+function JournalProposalPanel({ subPath }: PluginNavPanelProps) {
   const { projects, error, stamp, refresh } = useJournalProjects();
+  const selection = experimental_useFixedTabTarget(journalPanelTab);
   const root = subPath === "" || subPath === "/";
   const route = readRoute(root ? loadLastRoute() ?? "" : subPath);
   const given = projects?.find(project => project.id === route?.projectId);
   const current = given ?? (root ? projects?.[0] : undefined);
-  return <section aria-label="Journal board panel" className="h-full min-h-0 min-w-0 overflow-auto bg-surface-recessed-solid">
+  const target = selection?.target;
+  const proposalId = target && target.projectId === current?.id ? target.proposalId : undefined;
+  const columns = useBoardDisplay(proposalId ? current?.id : undefined, stamp);
+  const viewport = useRef<HTMLElement>(null);
+  useEffect(() => {
+    if (selection && projects && selection.target.projectId !== current?.id) {
+      forgetPanelProposal(selection.target);
+      selection.clear();
+    }
+  }, [selection, projects, current?.id]);
+  useEffect(() => {
+    if (viewport.current) viewport.current.scrollTop = 0;
+  }, [proposalId, current?.id]);
+  return <section ref={viewport} aria-label="Journal proposal panel" className="h-full min-h-0 min-w-0 overflow-auto bg-surface-recessed-solid">
     {error && <p className="p-4 text-sm text-destructive" role="alert">{error} <button className={button} onClick={refresh}>Retry</button></p>}
     {!projects && !error && <p className="p-4 text-sm text-muted-foreground">Loading projects…</p>}
     {projects && !current && <p role="status" className="p-4 text-sm text-muted-foreground">This project is unavailable in Process Journal.</p>}
-    {current && projects && <Workspace key={current.id} project={current} projects={projects} stamp={stamp} refresh={refresh} inPanel />}
+    {current && (!proposalId || !selection ? <p className="p-4 text-sm text-muted-foreground">Open a proposal from the board</p> : <>
+      <div className="sticky top-0 z-10 flex min-h-11 items-center justify-end border-b border-border-hairline bg-background px-3">
+        <button type="button" aria-label="Clear proposal" title="Clear proposal"
+          className="grid size-8 place-items-center rounded-md hover:bg-state-hover focus-visible:outline focus-visible:outline-ring"
+          onClick={() => { forgetPanelProposal(selection.target); selection.clear(); }}>
+          <Icon name="X" className="size-4" />
+        </button>
+      </div>
+      <div className="p-3">
+        <ProposalDetail key={`${current.id}/${proposalId}`} project={current} id={proposalId} columns={columns ?? defaultColumns} stamp={stamp} refresh={refresh} />
+      </div>
+    </>)}
   </section>;
 }
 
-function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, stamp, refresh, onResume, inPanel = false }: {
+function useBoardDisplay(projectId: string | undefined, stamp: number) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [display, setDisplay] = useState<{ projectId: string; columns: BoardColumnDisplay[] }>();
+  useEffect(() => {
+    if (!projectId) return;
+    let active = true;
+    rpc.call("config.get", { projectId, key: "boardDisplay" }).then(raw => {
+      if (active) setDisplay({ projectId, columns: boardDisplaySchema.parse(raw).columns ?? defaultColumns });
+    }).catch(() => { if (active) setDisplay({ projectId, columns: defaultColumns }); });
+    return () => { active = false; };
+  }, [rpc, projectId, stamp]);
+  return display?.projectId === projectId ? display?.columns : undefined;
+}
+
+function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, stamp, refresh, onResume }: {
   project: Projects[number]; projects: Projects; routeProposal?: string; routeHidden?: boolean; routeRuns?: boolean; stamp: number; refresh: () => void;
-  onResume?: (available: boolean) => void; inPanel?: boolean;
+  onResume?: (available: boolean) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -201,7 +242,7 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
   const [tab, setTab] = useState<"board" | "history" | "runs">("board");
   const view = routeRuns ? "runs" : routeHidden ? "hidden" : tab;
   const inBoard = view === "board" || view === "hidden";
-  const [columns, setColumns] = useState<BoardColumnDisplay[]>();
+  const columns = useBoardDisplay(project.id, stamp);
   const display = columns ?? defaultColumns;
   const hiddenColumns = display.filter(column => !column.visible);
   const label = (state: State) => displayName(state, display);
@@ -214,14 +255,6 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
   const [digest, setDigest] = useState<Data<"digest">>();
   const [runs, setRuns] = useState<Data<"run.list">>();
   const [error, setError] = useState("");
-
-  useEffect(() => {
-    let active = true;
-    rpc.call("config.get", { projectId: project.id, key: "boardDisplay" }).then(raw => {
-      if (active) setColumns(boardDisplaySchema.parse(raw).columns ?? defaultColumns);
-    }).catch(() => { if (active) setColumns(defaultColumns); });
-    return () => { active = false; };
-  }, [rpc, project.id, stamp]);
 
   useEffect(() => {
     if (routeProposal) return;
@@ -239,10 +272,10 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
         if (active) setList(data);
       }, cause => { if (active) setError(message(cause)); });
     }
-    if (view !== "runs" && !inPanel) rpc.call("digest", target).then(data => { if (active) setDigest(data); },
+    if (view !== "runs") rpc.call("digest", target).then(data => { if (active) setDigest(data); },
       cause => { if (active) setError(message(cause)); });
     return () => { active = false; };
-  }, [rpc, view, project.id, manager, range, state, offset, stamp, routeProposal, inPanel]);
+  }, [rpc, view, project.id, manager, range, state, offset, stamp, routeProposal]);
 
   const backLabel = routeHidden ? "Back to hidden columns" : view === "history" ? "Back to history" : "Back to board";
   const toolbar = <header className="sticky top-0 z-10 flex min-h-11 flex-wrap items-center gap-x-3 gap-y-1 border-b border-border-hairline bg-background px-4 py-1.5">
@@ -273,7 +306,7 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
   function proposalCard(row: ProposalRow) {
     const p = row.proposal, late = row.overdue;
     const review = reviewBadge(p, row.review);
-    return <JournalLink key={p.id} projectId={project.id} proposalId={p.id} hidden={routeHidden}
+    return <JournalLink key={p.id} projectId={project.id} proposalId={p.id} hidden={routeHidden} inRightPanel
       className={`${cardSurface} block text-left transition-colors hover:border-input hover:bg-state-hover focus-visible:outline focus-visible:outline-ring`}>
       <strong className="block break-words text-sm font-medium leading-snug">{p.title}</strong>
       <span className="mt-1 block break-words text-xs leading-snug text-muted-foreground">{row.entry.title}</span>
@@ -290,9 +323,9 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
   }
 
   return <>
-    {inPanel ? <h2 className="px-4 pt-3 text-sm font-semibold">{project.name}</h2> : toolbar}
+    {toolbar}
     <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2 border-b border-border-hairline bg-background px-4 py-2">
-      {!inPanel && <nav className="flex max-w-full flex-wrap items-center rounded-md bg-muted p-0.5" aria-label="Journal views">
+      <nav className="flex max-w-full flex-wrap items-center rounded-md bg-muted p-0.5" aria-label="Journal views">
         {(["board", "history", "runs"] as const).map(next =>
           <button className={`rounded-sm px-2.5 py-1 text-xs font-medium focus-visible:outline focus-visible:outline-ring ${(view === next || view === "hidden" && next === "board") ? "bg-background text-foreground shadow-2xs" : "text-muted-foreground hover:text-foreground"}`} key={next} type="button"
             aria-pressed={view === next || view === "hidden" && next === "board"} onClick={() => {
@@ -302,7 +335,7 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
             }}>
             {next === "runs" ? "Review runs" : next === "history" ? "History" : "Board"}
           </button>)}
-      </nav>}
+      </nav>
       <div className="flex min-w-0 flex-wrap items-center gap-3">
         <div className={control}>
           <span>Manager</span>
@@ -317,7 +350,7 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
         {view === "board" && hiddenColumns.length > 0 && <JournalLink projectId={project.id} hidden className={button}>Hidden columns</JournalLink>}
       </div>
     </div>
-    {view !== "runs" && !inPanel && <section aria-label="Weekly digest" className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border-hairline bg-background px-4 py-2 text-xs">
+    {view !== "runs" && <section aria-label="Weekly digest" className="flex flex-wrap items-center gap-x-4 gap-y-1 border-b border-border-hairline bg-background px-4 py-2 text-xs">
       <h2 className="font-medium text-muted-foreground">Weekly digest</h2>
       <dl className="flex flex-wrap items-center gap-x-3 gap-y-1">
         {(["applied", "kept", "reverted", "overdue"] as const).map(key => <div key={key} className="flex items-center gap-1.5">
@@ -630,6 +663,6 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
 export default definePluginApp(app => {
   app.slots.settingsSection({ id: "settings", component: JournalSettings });
   app.slots.navPanel({ id: "process-journal", path: "process-journal", title: "Process Journal", icon: "process-journal/book-open", component: Journal });
-  app.slots.experimental_tab({ ...journalPanelTab, title: "Journal", icon: "process-journal/book-open", layout: "flush", component: JournalBoardPanel });
+  app.slots.experimental_tab({ ...journalPanelTab, title: "Journal", icon: "process-journal/book-open", layout: "flush", component: JournalProposalPanel });
   app.slots.experimental_tab({ ...workBoardTaskTab, title: "Work Board task", icon: "ListTodo", layout: "flush", component: WorkBoardTaskPane });
 });
