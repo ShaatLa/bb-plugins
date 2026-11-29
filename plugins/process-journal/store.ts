@@ -4,7 +4,7 @@ import {
   boardDisplaySchema, boardDisplayWriteSchema, configSchema, isOpen, type BoardLink, type Config, type Entry, type Input, type JournalEvent,
   type Observation, type Proposal, type Run, type State, type Transition,
 } from "./contract";
-import { requireCondition } from "./errors";
+import { proposalMissingMessage, requireCondition } from "./errors";
 import { createReviewStore, type ReviewIdentity } from "./reviews";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { cutoff, occurrence } from "./time";
@@ -108,7 +108,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   function proposal(project: string, id: string, revision?: number) {
     const row = findProposal(project, id);
-    requireCondition(row, "proposal_missing", "Proposal does not exist in this project");
+    requireCondition(row, "proposal_missing", proposalMissingMessage);
     requireCondition(revision === undefined || row.revision === revision, "stale_revision", "Proposal changed. Reload it and try again");
     return row;
   }

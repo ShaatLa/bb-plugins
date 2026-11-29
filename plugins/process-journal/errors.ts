@@ -1,3 +1,5 @@
+export const proposalMissingMessage = "Proposal does not exist in this project";
+
 export class JournalError extends Error {
   constructor(readonly code: string, message: string) { super(message); }
 }

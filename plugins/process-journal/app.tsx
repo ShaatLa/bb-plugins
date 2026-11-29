@@ -4,6 +4,7 @@ import type { z } from "zod";
 import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-contract";
 import type { methods, rpcContract } from "./contract";
 import { JournalCheckbox, JournalSelect } from "./controls";
+import { proposalMissingMessage } from "./errors";
 import { isOpen, states, type BoardState, type State } from "./states";
 import { hiddenColumnsPath, journalPath, proposalPath, settingsPath } from "./paths";
 import { ProposalDates } from "./proposal-dates";
@@ -76,6 +77,25 @@ function readRoute(subPath: string) {
   }
 }
 
+const lastRouteKey = "bb-process-journal:last-route";
+
+function loadLastRoute() {
+  try { return window.sessionStorage.getItem(lastRouteKey); }
+  catch { return null; }
+}
+
+function storeLastRoute(path: string | null) {
+  try {
+    if (path === null) window.sessionStorage.removeItem(lastRouteKey);
+    else window.sessionStorage.setItem(lastRouteKey, path);
+  } catch {}
+}
+
+function missingProposal(error: unknown) {
+  return (typeof error === "object" && error !== null && "code" in error && error.code === "proposal_missing")
+    || message(error) === proposalMissingMessage;
+}
+
 function JournalLink({ projectId, proposalId, hidden, ...props }: Omit<ComponentPropsWithoutRef<"a">, "href" | "onClick"> & {
   projectId?: string; proposalId?: string; hidden?: boolean;
 }) {
@@ -92,9 +112,14 @@ function JournalLink({ projectId, proposalId, hidden, ...props }: Omit<Component
 
 function Journal({ subPath }: PluginNavPanelProps) {
   const rpc = useRpc<typeof rpcContract>();
+  const navigate = useBbNavigate();
   const viewport = useRef<HTMLElement>(null);
   const [projects, setProjects] = useState<Projects>();
-  const route = readRoute(subPath);
+  const root = subPath === "" || subPath === "/";
+  const savedPath = root ? loadLastRoute() : null;
+  const rememberedRoute = savedPath ? readRoute(savedPath) : null;
+  const restoredPath = rememberedRoute?.projectId && projects?.some(p => p.id === rememberedRoute.projectId) ? savedPath : null;
+  const route = restoredPath ? rememberedRoute : readRoute(subPath);
   const [error, setError] = useState("");
   const [stamp, setStamp] = useState(0);
   const refresh = useCallback(() => setStamp(at => at + 1), []);
@@ -110,21 +135,42 @@ function Journal({ subPath }: PluginNavPanelProps) {
   }, [rpc, stamp]);
   const current = route && (route.projectId ? projects?.find(p => p.id === route.projectId) : projects?.[0]);
   const unavailable = !route || Boolean(projects && route.projectId && !current);
+  const projectId = current?.id;
+  const boardPath = projectId && (route?.hidden ? `${projectId}/board/hidden` : projectId);
+  const replaceRoot = useCallback((path: string) => {
+    storeLastRoute(path);
+    navigate.toPluginPanel("process-journal", { subPath: path, replace: true });
+  }, [navigate]);
+  useEffect(() => {
+    if (!projects) return;
+    if (!root) {
+      if (projectId) storeLastRoute(subPath);
+    } else if (savedPath && !restoredPath) {
+      storeLastRoute(null);
+    } else if (restoredPath && !rememberedRoute?.proposalId) {
+      replaceRoot(restoredPath);
+    }
+  }, [projects, root, projectId, subPath, savedPath, restoredPath, rememberedRoute?.proposalId, replaceRoot]);
+  const resumeProposal = useCallback((available: boolean) => {
+    if (restoredPath && boardPath) replaceRoot(available ? restoredPath : boardPath);
+  }, [restoredPath, boardPath, replaceRoot]);
   return <main ref={viewport} tabIndex={0} className="h-full min-h-0 w-full min-w-0 overflow-y-auto bg-surface-recessed-solid">
     {error && <p className="p-4 text-sm text-destructive" role="alert">{error} <button className={button} onClick={refresh}>Retry</button></p>}
     {!projects && !error && <p className="p-4 text-sm text-muted-foreground">Loading projects…</p>}
     {unavailable && <div className={`${panel} m-4`}>
       <p role="alert">{route ? "This project is unavailable in Process Journal." : "This Process Journal link is invalid."}</p>
-      <JournalLink className="mt-2 inline-block underline">Back to Process Journal</JournalLink>
+      <JournalLink projectId={projects?.[0]?.id} className="mt-2 inline-block underline">Back to Process Journal</JournalLink>
     </div>}
     {!unavailable && projects?.length === 0 && <p className="p-4 text-sm text-muted-foreground">Enable Process Journal for a project with <code>bb process-journal config</code>.</p>}
     {current && projects && <Workspace key={current.id} project={current} projects={projects}
-      routeProposal={route?.proposalId} routeHidden={route?.hidden} routeRuns={route?.runs} stamp={stamp} refresh={refresh} />}
+      routeProposal={route?.proposalId} routeHidden={route?.hidden} routeRuns={route?.runs} stamp={stamp} refresh={refresh}
+      onResume={restoredPath && route?.proposalId ? resumeProposal : undefined} />}
   </main>;
 }
 
-function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, stamp, refresh }: {
+function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, stamp, refresh, onResume }: {
   project: Projects[number]; projects: Projects; routeProposal?: string; routeHidden?: boolean; routeRuns?: boolean; stamp: number; refresh: () => void;
+  onResume?: (available: boolean) => void;
 }) {
   const rpc = useRpc<typeof rpcContract>();
   const navigate = useBbNavigate();
@@ -182,17 +228,17 @@ function Workspace({ project, projects, routeProposal, routeHidden, routeRuns, s
       className="inline-flex size-8 shrink-0 items-center justify-center rounded-md hover:bg-state-hover focus-visible:outline focus-visible:outline-ring pointer-coarse:size-10">
       <Icon name="ArrowLeft" className="size-4" />
     </JournalLink>}
-    <div className={control}>
+    {!routeProposal && <div className={control}>
       <span>Project</span>
       <JournalSelect label="Project" value={project.id} options={projects.map(p => ({ value: p.id, label: p.name }))}
         onChange={projectId => navigate.toPluginPanel("process-journal", { subPath: projectId })} />
-    </div>
+    </div>}
   </header>;
 
   if (routeProposal) return <>
     {toolbar}
     <div className="mx-auto max-w-5xl px-3 pb-5 pt-3 sm:px-4">
-      <ProposalDetail key={routeProposal} project={project} id={routeProposal} columns={display} stamp={stamp} refresh={refresh} />
+      <ProposalDetail key={routeProposal} project={project} id={routeProposal} columns={display} stamp={stamp} refresh={refresh} onResume={onResume} />
     </div>
   </>;
 
@@ -364,12 +410,15 @@ function Pages({ offset, next, setOffset }: { offset: number; next?: number | nu
   </div>;
 }
 
-function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Projects[number]; id: string; columns: BoardColumnDisplay[]; stamp: number; refresh: () => void }) {
+function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
+  project: Projects[number]; id: string; columns: BoardColumnDisplay[]; stamp: number; refresh: () => void;
+  onResume?: (available: boolean) => void;
+}) {
   const rpc = useRpc<typeof rpcContract>();
   const [detail, setDetail] = useState<Detail>();
   const [extra, setExtra] = useState<Detail["events"]>([]);
   const [cursor, setCursor] = useState<number | null>(null);
-  const [loadError, setLoadError] = useState("");
+  const [loadError, setLoadError] = useState<{ message: string; missing: boolean }>();
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
   const [comment, setComment] = useState("");
@@ -379,12 +428,16 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
   const ref = { projectId: project.id, proposalId: id };
   useEffect(() => {
     let active = true;
-    setLoadError("");
+    setLoadError(undefined);
     rpc.call("proposal.detail", { projectId: project.id, proposalId: id }).then(data => {
       if (active) { setDetail(data); setExtra([]); setCursor(data.nextBefore); }
-    }, cause => { if (active) setLoadError(message(cause)); });
+    }, cause => { if (active) setLoadError({ message: message(cause), missing: missingProposal(cause) }); });
     return () => { active = false; };
   }, [rpc, project.id, id, stamp]);
+  const unavailable = Boolean(detail && !isOpen(detail.proposal.state)) || loadError?.missing === true;
+  useEffect(() => {
+    if (onResume && (detail || unavailable)) onResume(!unavailable);
+  }, [onResume, detail, unavailable]);
   async function mutate(run: () => Promise<unknown>) {
     setBusy(true);
     setError("");
@@ -392,8 +445,9 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
     catch (cause) { setError(message(cause)); refresh(); }
     finally { setBusy(false); }
   }
-  if (!detail) return <section className={panel} aria-label="Proposal detail">
-    {loadError ? <p role="alert">{loadError} <button className={button} onClick={refresh}>Retry</button></p> : <p>Loading proposal…</p>}
+  if (!detail || onResume && unavailable) return <section className={panel} aria-label="Proposal detail">
+    {loadError && !(onResume && unavailable)
+      ? <p role="alert">{loadError.message} <button className={button} onClick={refresh}>Retry</button></p> : <p>Loading proposal…</p>}
   </section>;
   const { entry, proposal: p } = detail;
   const canKeep = detail.measured && detail.review?.result?.status === "approved";
@@ -435,7 +489,7 @@ function ProposalDetail({ project, id, columns, stamp, refresh }: { project: Pro
       {!detail.managerReachable && <p className="text-xs text-destructive">Assigned manager is unavailable.</p>}
     </header>
     {loadError && <p role="alert" className="mt-2 text-sm text-destructive">
-      {loadError} <button className={button} onClick={refresh}>Retry</button>
+      {loadError.message} <button className={button} onClick={refresh}>Retry</button>
     </p>}
     {error && <p role="alert" className="mt-2 text-sm text-destructive">{error}</p>}
 

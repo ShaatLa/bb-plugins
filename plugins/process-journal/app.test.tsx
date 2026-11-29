@@ -6,6 +6,7 @@ import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, rpcContract, type BoardLink, type Entry, type Proposal, type ReviewRound, type ReviewSummary } from "./contract";
 import { cardPath, hiddenColumnsPath, proposalPath, reviewRunsPath } from "./paths";
 import { workBoardKeyFromLink, workBoardTaskTab } from "./work-board-task-link";
+import { proposalMissingMessage } from "./errors";
 import { defaultColumns } from "./status-display";
 import type { BoardColumnDisplay } from "./board-display-contract";
 
@@ -16,7 +17,11 @@ vi.stubGlobal("ResizeObserver", class {
   disconnect() {}
 });
 
-afterEach(cleanup);
+const lastRouteKey = "bb-process-journal:last-route";
+afterEach(() => {
+  cleanup();
+  window.sessionStorage.removeItem(lastRouteKey);
+});
 
 async function openSelect(trigger: HTMLElement) {
   fireEvent.keyDown(trigger, { key: "ArrowDown" });
@@ -68,6 +73,8 @@ it("opens the existing proposal URL as its own page with the entry, observations
   const rpc = fixture();
   const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
   expect(await screen.findByRole("region", { name: "Proposal detail" })).toBeTruthy();
+  expect(screen.queryByRole("combobox", { name: "Project" })).toBeNull();
+  expect(screen.getByRole("link", { name: "Back to board" })).toBeTruthy();
   expect(screen.queryByRole("region", { name: "Status columns" })).toBeNull();
   expect(rpc.list).not.toHaveBeenCalled();
   const failure = within(await screen.findByRole("region", { name: "Process failure" }));
@@ -141,6 +148,115 @@ it("shows short local evidence keys and keeps ordinary links and linked fixes wo
   expect(openTab.mock.calls.map(([call]) => call)).toEqual(["EXA-1", "EXA-4", "EXA-3"].map(taskKey => ({
     tab: workBoardTaskTab, title: taskKey, params: { taskKey, threadId: managerId },
   })));
+});
+
+it("resumes the last proposal on the root without reloading its detail or changing the native panel", async () => {
+  const panel = app.navPanels[0];
+  const Panel = panel.component;
+  const subPath = `${projectId}/${proposal.id}`;
+  const viewed = renderSlot(panel, { subPath }, { experimental_rpcContract: rpcContract, rpc: fixture() });
+  await viewed.findByRole("heading", { name: proposal.title });
+  expect(sessionStorage.getItem(lastRouteKey)).toBe(subPath);
+  viewed.unmount();
+
+  const rpc = fixture();
+  const resumed = renderSlot(panel, { subPath: "" }, {
+    experimental_rpcContract: rpcContract, rpc,
+    experimental_panelTabs: { open: true, selectedKey: "terminal", tabs: [
+      { key: "terminal", title: "Fixture terminal", status: null, closable: true, detail: { kind: "terminal", terminalId: "term_example" } },
+    ] },
+  });
+  const expected = { method: "toPluginPanel", path: "process-journal", options: { subPath, replace: true } };
+  await resumed.findByRole("heading", { name: proposal.title });
+  await waitFor(() => expect(resumed.inspection.navigateCalls).toEqual([expected]));
+  resumed.lifecycle.rerender(<Panel subPath={subPath} />);
+  expect(rpc["proposal.detail"]).toHaveBeenCalledExactlyOnceWith({ projectId, proposalId: proposal.id });
+  expect(resumed.inspection.experimental_panelCalls).toEqual([]);
+  fireEvent.click(resumed.getByRole("link", { name: "Back to board" }));
+  expect(resumed.inspection.navigateCalls.at(-1)).toEqual({
+    method: "toPluginPanel", path: "process-journal", options: { subPath: projectId },
+  });
+  resumed.lifecycle.rerender(<Panel subPath={projectId} />);
+  expect(await resumed.findByRole("combobox", { name: "Project" })).toBeTruthy();
+  expect(sessionStorage.getItem(lastRouteKey)).toBe(projectId);
+});
+
+it.each([
+  { state: "kept", board: projectId },
+  { state: "withdrawn", board: projectId },
+  { state: "missing", board: projectId },
+  { state: "withdrawn", board: `${projectId}/board/hidden` },
+] as const)("returns to $board when the remembered proposal is $state", async ({ state, board }) => {
+  const rpc = fixture();
+  const detail = rpc["proposal.detail"]();
+  rpc["proposal.detail"].mockClear().mockImplementation(() => {
+    if (state === "missing") throw new Error(proposalMissingMessage);
+    return { ...detail, proposal: { ...proposal, state } };
+  });
+  sessionStorage.setItem(lastRouteKey, `${board}/${proposal.id}`);
+  const screen = renderSlot(app.navPanels[0], { subPath: "" }, { experimental_rpcContract: rpcContract, rpc });
+  await waitFor(() => expect(screen.inspection.navigateCalls.at(-1)).toEqual({
+    method: "toPluginPanel", path: "process-journal", options: { subPath: board, replace: true },
+  }));
+  expect(sessionStorage.getItem(lastRouteKey)).toBe(board);
+  expect(screen.queryByRole("heading", { name: proposal.title })).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+});
+
+it("preserves the remembered route on a transient error and allows retry", async () => {
+  const rpc = fixture();
+  rpc["proposal.detail"].mockImplementationOnce(() => { throw new Error("Temporarily unavailable"); });
+  const subPath = `${projectId}/${proposal.id}`;
+  sessionStorage.setItem(lastRouteKey, subPath);
+  const screen = renderSlot(app.navPanels[0], { subPath: "" }, { experimental_rpcContract: rpcContract, rpc });
+  expect((await screen.findByRole("alert")).textContent).toContain("Temporarily unavailable");
+  expect(screen.inspection.navigateCalls).toEqual([]);
+  expect(sessionStorage.getItem(lastRouteKey)).toBe(subPath);
+  fireEvent.click(screen.getByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(screen.inspection.navigateCalls.at(-1)).toEqual({
+    method: "toPluginPanel", path: "process-journal", options: { subPath, replace: true },
+  }));
+});
+
+it("ignores a late restore when an explicit link to a closed proposal arrives", async () => {
+  const rpc = fixture();
+  const detail = rpc["proposal.detail"]();
+  let resolve!: (value: typeof detail) => void;
+  const pending = new Promise<typeof detail>(done => { resolve = done; });
+  const getDetail = vi.fn((request: unknown) => methods["proposal.detail"].input.parse(request).proposalId === proposal.id
+    ? pending : { ...detail, proposal: kept });
+  sessionStorage.setItem(lastRouteKey, `${projectId}/${proposal.id}`);
+  const panel = app.navPanels[0];
+  const Panel = panel.component;
+  const screen = renderSlot(panel, { subPath: "" }, {
+    experimental_rpcContract: rpcContract, rpc: { ...rpc, "proposal.detail": getDetail },
+  });
+  await waitFor(() => expect(getDetail).toHaveBeenCalledTimes(1));
+  const explicit = `${projectId}/${kept.id}`;
+  screen.lifecycle.rerender(<Panel subPath={explicit} />);
+  await screen.findByRole("heading", { name: kept.title });
+  await act(async () => resolve(detail));
+  expect(screen.inspection.navigateCalls).toEqual([]);
+  expect(sessionStorage.getItem(lastRouteKey)).toBe(explicit);
+});
+
+it.each(["proj_unavailable/proposal_example", "proj_example/%ZZ"])("clears invalid saved locations (%s)", async saved => {
+  const rpc = fixture();
+  sessionStorage.setItem(lastRouteKey, saved);
+  const screen = renderSlot(app.navPanels[0], { subPath: "" }, { experimental_rpcContract: rpcContract, rpc });
+  await screen.findByRole("region", { name: "Status columns" });
+  expect(sessionStorage.getItem(lastRouteKey)).toBeNull();
+  expect(screen.queryByRole("alert")).toBeNull();
+  expect(rpc["proposal.detail"]).not.toHaveBeenCalled();
+});
+
+it("still opens the board when session storage is unavailable", async () => {
+  const read = vi.spyOn(Storage.prototype, "getItem").mockImplementation(() => { throw new Error("Storage disabled"); });
+  try {
+    const screen = renderSlot(app.navPanels[0], { subPath: "" }, { experimental_rpcContract: rpcContract, rpc: fixture() });
+    expect(await screen.findByRole("region", { name: "Status columns" })).toBeTruthy();
+    expect(screen.inspection.navigateCalls).toEqual([]);
+  } finally { read.mockRestore(); }
 });
 
 it("shows five stable columns and pages only the selected status", async () => {
@@ -223,9 +339,13 @@ it("retains history filters on the way back from a proposal", async () => {
 
 it("reports an unavailable project without querying another project's proposal", async () => {
   const rpc = fixture();
+  sessionStorage.setItem(lastRouteKey, `${projectId}/${proposal.id}`);
   const screen = renderSlot(app.navPanels[0], { subPath: `proj_missing/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
   expect((await screen.findByRole("alert")).textContent).toContain("This project is unavailable");
-  expect(screen.getByRole("link", { name: "Back to Process Journal" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("link", { name: "Back to Process Journal" }));
+  expect(screen.inspection.navigateCalls).toEqual([
+    { method: "toPluginPanel", path: "process-journal", options: { subPath: projectId } },
+  ]);
   expect(rpc.list).not.toHaveBeenCalled();
   expect(rpc["proposal.detail"]).not.toHaveBeenCalled();
 });
