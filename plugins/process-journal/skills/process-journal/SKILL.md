@@ -42,9 +42,11 @@ Read `bb process-journal config get boardDisplay --project proj_example` for the
 
 Before Applied, get an independent hypothesis approval covering the incident, fix, metric and rollback condition. Choose an existing same-project thread that did not author, manage or execute the proposal. The current manager may start the reviewer thread. Ancestry from other recorded participants or a verified Work Board executor still conflicts. Once Measuring has evidence, get a result approval before Kept. Submit exact observation IDs, including qualitative notes with links when applicable. Use the submitted snapshot, not the live metric view, when reviewing. Use the latest stage version and generation from the proposal detail. If a substantive edit invalidates a review, submit a new version. Older Applied and Measuring proposals can review the measured result using their existing experiment. Work Board reconciliation applies a completed linked fix only when its hypothesis has a current approval.
 
+A reviewer thread can review several proposals if it meets the independence rules for each. A recorded approval survives the reviewer's archival, subject to the usual validity checks.
+
 ## Escalation and scheduled reviews
 
-On a deadline message, look up the proposal and record the measure, decision or new deadline. For an owner question, first look in Agent Hub for an existing question matching the stable proposal and effect references. Use `agent_hub_ask` in the manager thread and record the returned ID with `proposal-ack` using `proposalId`, `effectId` and `questionId`. Use the associated Work Board card for owner decisions on project rules.
+On a deadline message, look up the proposal and record the measure, decision or new deadline. After recording a deadline decision, report the outcome to the owner in one line. For an owner question, first look in Agent Hub for an existing question matching the stable proposal and effect references. Use `agent_hub_ask` in the manager thread and record the returned ID with `proposal-ack` using `proposalId`, `effectId` and `questionId`. Use the associated Work Board card for owner decisions on project rules.
 
 On the proposal page, use the pencil beside the deadline or Measuring check to open its calendar in the project’s timezone. Closing the calendar saves the dates, and Escape discards the edit. A linked Work Board due date is handled by the next reconciliation.
 
