@@ -90,12 +90,12 @@ A plan needs an approval before work starts. The author names the approver when 
 
 An executor thread has one ordered queue of cards per project. The first card is current; the others read "Queued #N". Nothing orders it by itself: the executor (its own queue), the project's manager (any queue of that project) and the owner (the app) do.
 
-- CLI: `bb work-board queue list [--thread thr_…] [--project P] [--json]`, `queue add KEY --thread thr_… [--position N]`, `queue move KEY --position N`, `queue remove KEY`, `queue report --project P`.
+- CLI: `bb work-board queue list [--thread thr_…] [--project P] [--json]`, `queue add KEY --thread thr_… [--position N]`, `queue move KEY --position N`, `queue remove KEY`.
 - A queued card stays in its pre-work status (Backlog, Todo or the planning status) and is not flagged by stale-status. Only the current card may be in work, so moving a waiting card into work is refused with its place; an automatic move (PR automation, review gate) takes it out of the queue instead.
 - When the current card is closed or reaches the review status, the next card is promoted in the same write and the executor gets one message naming it. Nothing is started, moved or dispatched. The message is sent at most once per promotion; a send that fails outright is retried up to three times, and an interrupted one is not resent.
 - Every queue change and mode change is logged (who, which card, old and new position).
 - `show --json` and the card metadata carry an optional `queue: { threadId, position }`. The queue is not part of an archive export.
-- `queueMode` (`off`, `trial`, `on`; default `trial`) is the owner's, in the project settings. In a trial a stable half of the executor threads has queues (auto) and the rest does not (control); `queue report` compares stale-status flags and ordering workarounds per covered unit-day, with the limitations it cannot remove.
+- `queueMode` (`off` or `on`; default `on`) is the owner's, in the project settings. Every executor thread can have a queue; `off` refuses new queue entries in that project.
 
 ## Scheduled start of a card
 

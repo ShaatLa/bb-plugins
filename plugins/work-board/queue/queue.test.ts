@@ -3,8 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { drainQueueNotices, recoverQueueNotices } from "./notices";
-import { dropThreadQueues, queueAdd, queueArm, queueMove, queueRemove, setQueueMode } from "./store";
-import { queueReport, sampleQueueTrial } from "./trial";
+import { dropThreadQueues, queueAdd, queueMove, queueRemove, queueMode, setQueueMode } from "./store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -139,17 +138,30 @@ describe("queue store", () => {
     expect(flags().get(b.id)).toContain("no_active_thread");
   });
 
-  it("applies the trial arms and the owner modes", () => {
+  it("lets every thread queue in a project with no mode row, a stored trial or on, and refuses only when off", async () => {
     const f = setup();
-    const [auto, control] = Array.from({ length: 40 }, (_, i) => `thr_t${i}`).reduce<[string[], string[]]>((acc, id) => { acc[queueArm(f.project.id, id) === "auto" ? 0 : 1].push(id); return acc; }, [[], []]);
-    setQueueMode(f.db, f.project.id, "trial");
-    expect(() => add(f, f.card(), { threadId: control![0]!, actor: "owner" })).toThrow(/control arm of the queue trial/);
-    expect(() => add(f, f.card(), { threadId: auto![0]!, actor: "owner" })).not.toThrow();
-    setQueueMode(f.db, f.project.id, "on");
-    expect(() => add(f, f.card(), { threadId: control![0]!, actor: "owner" })).not.toThrow();
-    setQueueMode(f.db, f.project.id, "off");
+    f.db.prepare("DELETE FROM queue_modes").run();
+    const threads = Array.from({ length: 12 }, (_, i) => `thr_t${i}`);
+    for (const thread of threads) expect(() => add(f, f.card(), { threadId: thread, actor: "owner" })).not.toThrow();
+    // A row stored before the trial was removed reads as on.
+    f.db.prepare("INSERT INTO queue_modes(project_id, mode, changed_at) VALUES (?,'trial',?)").run(f.project.id, new Date().toISOString());
+    expect(queueMode(f.db, f.project.id)).toBe("on");
+    expect((await f.call("config.get", { projectId: f.project.id, key: "queueMode" })).values.queueMode).toBe("on");
+    for (const thread of threads) expect(() => add(f, f.card(), { threadId: thread, actor: "owner" })).not.toThrow();
+    await f.call("updateQueueMode", { projectId: f.project.id, mode: "off" });
     expect(() => add(f, f.card(), { actor: "owner" })).toThrow(/queue is off in this project/);
-    expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='mode' ORDER BY id").all().map((row) => row.cause)).toEqual(["trial->on", "on->trial", "trial->on", "on->off"]);
+    await f.call("updateQueueMode", { projectId: f.project.id, mode: "on" });
+    expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='mode' ORDER BY id").all().map((row) => row.cause)).toEqual(["on->off", "off->on"]);
+    await expect(f.call("updateQueueMode", { projectId: f.project.id, mode: "trial" })).rejects.toMatchObject({ issues: [{ message: "trial was removed; use on or off" }] });
+  });
+
+  it("has no trial tables and no queue report left", async () => {
+    const f = setup();
+    const tables = f.db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queue_%'").all().map((row) => row.name);
+    expect(tables).toEqual(["queue_modes"]);
+    await expect(f.call("queueReport", { projectId: f.project.id })).rejects.toThrow();
+    const result = await f.host.harness.runCli(["queue", "report", "--project", "EXA"]);
+    expect(result.exitCode).not.toBe(0);
   });
 });
 
@@ -272,143 +284,5 @@ describe("queue calls and CLI", () => {
     const f = setup();
     expect((await f.call("config.get", { projectId: f.project.id, key: "queueMode" })).values.queueMode).toBe("on");
     await expect(f.call("config.set", { projectId: f.project.id, key: "queueMode", value: "off" })).rejects.toThrow(/owner/);
-  });
-});
-
-describe("queue trial", () => {
-  const T0 = Date.parse("2026-03-10T10:00:00.000Z");
-  function trial() {
-    const f = setup();
-    setQueueMode(f.db, f.project.id, "trial");
-    // The test clock is fixed in the past: the rollout and the project start a day before it.
-    f.db.prepare("UPDATE queue_rollout SET at=?").run(new Date(T0 - 86_400_000).toISOString());
-    f.db.prepare("UPDATE projects SET created_at=? WHERE id=?").run(new Date(T0 - 86_400_000).toISOString(), f.project.id);
-    const [auto] = Array.from({ length: 40 }, (_, i) => `thr_t${i}`).filter((id) => queueArm(f.project.id, id) === "auto");
-    const [control] = Array.from({ length: 40 }, (_, i) => `thr_t${i}`).filter((id) => queueArm(f.project.id, id) === "control");
-    const link = (taskId: string, threadId: string) => f.db.prepare("INSERT INTO task_threads(id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at) VALUES (?,?,?,?,?,?,?,?)").run(`link_${taskId}_${threadId}`, taskId, threadId, "preset", "t", "idle", new Date(T0 - 86_400_000).toISOString(), new Date(T0).toISOString());
-    const cards = (threadId: string) => { const list = [f.card("in_progress"), f.card("todo")]; list.forEach((task) => link(task.id, threadId)); return list; };
-    return { f, auto: auto!, control: control!, link, cards };
-  }
-  const occurrence = (f: ReturnType<typeof setup>, taskId: string, key: string, at: number) => f.db.prepare("INSERT INTO manager_attention(id, tracker_id, task_id, task_key, kind, signal, first_seen_at, eligible_at, created_rev, rev) VALUES (?,?,?,?,?,?,?,?,1,1)").run(`occ_${taskId}_${at}`, f.project.id, taskId, key, "stale-status", "no_active_thread", new Date(at).toISOString(), new Date(at).toISOString());
-
-  it("writes coverage once per eligible unit, split at midnight, and samples each card", () => {
-    const { f, auto, cards } = trial();
-    cards(auto);
-    const lonely = f.card(); f.db.prepare("INSERT INTO task_threads(id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at) VALUES ('l1',?,?,'p','t','idle','2026-03-01T00:00:00.000Z','2026-03-01T00:00:00.000Z')").run(lonely.id, "thr_lonely");
-    const night = Date.parse("2026-03-10T23:50:00.000Z");
-    sampleQueueTrial(f.db, night);
-    sampleQueueTrial(f.db, night + 20 * 60_000);
-    const rows = f.db.prepare<[], { at: string; interval_ms: number; arm: string; mode: string }>("SELECT at, interval_ms, arm, mode FROM queue_trial_coverage ORDER BY at").all();
-    expect(rows.map((row) => [row.at, row.interval_ms])).toEqual([["2026-03-10T23:50:00.000Z", 0], ["2026-03-11T00:00:00.000Z", 600_000], ["2026-03-11T00:10:00.000Z", 600_000]]);
-    expect(rows[0]).toMatchObject({ arm: "auto", mode: "trial" });
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM queue_trial_samples").get()!.n).toBe(4);
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM queue_trial_coverage WHERE thread_id='thr_lonely'").get()!.n).toBe(0);
-  });
-
-  it("credits no coverage for the time a unit was not eligible", () => {
-    const { f, auto, cards } = trial();
-    const [, second] = cards(auto);
-    sampleQueueTrial(f.db, T0);
-    f.db.prepare("DELETE FROM task_threads WHERE task_id=?").run(second!.id);
-    sampleQueueTrial(f.db, T0 + 10 * 60_000);
-    f.db.prepare("INSERT INTO task_threads(id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at) VALUES (?,?,?,?,?,?,?,?)").run("relink", second!.id, auto, "preset", "t", "idle", new Date(T0).toISOString(), new Date(T0).toISOString());
-    sampleQueueTrial(f.db, T0 + 20 * 60_000);
-    sampleQueueTrial(f.db, T0 + 30 * 60_000);
-    const rows = f.db.prepare<[], { at: string; interval_ms: number }>("SELECT at, interval_ms FROM queue_trial_coverage ORDER BY at").all();
-    expect(rows.map((row) => [Date.parse(row.at) - T0, row.interval_ms])).toEqual([[0, 0], [20 * 60_000, 0], [30 * 60_000, 600_000]]);
-  });
-
-  it("counts only the part of a coverage interval inside the report window", () => {
-    const { f, auto, cards } = trial();
-    cards(auto);
-    sampleQueueTrial(f.db, T0);
-    sampleQueueTrial(f.db, T0 + 20 * 60_000);
-    const report = queueReport(f.db, f.project.id, { since: new Date(T0 + 10 * 60_000).toISOString(), nowMs: T0 + 60 * 60_000 }) as any;
-    expect(report.arms.auto.coveredMs).toBe(10 * 60_000);
-    // The end clips too: a window ending between two scans keeps the part before its end.
-    const ending = queueReport(f.db, f.project.id, { since: new Date(T0 - 7 * 86_400_000 + 15 * 60_000).toISOString(), nowMs: T0 + 60 * 60_000 }) as any;
-    expect(ending.arms.auto.coveredMs).toBe(15 * 60_000);
-  });
-
-  it("attributes occurrences to units deterministically, lists shared cards and unmatched ones, and reports per arm", () => {
-    const { f, auto, control, link, cards } = trial();
-    const [a1, a2] = cards(auto), [c1] = cards(control);
-    link(a1!.id, control);
-    for (let i = 0; i <= 6; i++) sampleQueueTrial(f.db, T0 + i * 10 * 60_000);
-    occurrence(f, a2!.id, a2!.key, T0 + 35 * 60_000);
-    occurrence(f, a1!.id, a1!.key, T0 + 35 * 60_000);
-    occurrence(f, c1!.id, c1!.key, T0 + 35 * 60_000 + 3 * 3_600_000);
-    // A sample taken while the card sat in another project never attributes its occurrence here.
-    f.db.prepare("INSERT INTO queue_trial_samples(at, project_id, thread_id, task_id, status, linked, queue_position) VALUES (?,?,?,?,?,?,?)")
-      .run(new Date(T0 + 3 * 3_600_000 + 30 * 60_000).toISOString(), "proj_other", auto, c1!.id, "todo", 1, null);
-    const report = queueReport(f.db, f.project.id, { nowMs: T0 + 4 * 3_600_000 }) as any;
-    expect(report.arms.auto.units).toBe(1);
-    expect(report.arms.control.units).toBe(1);
-    expect(report.primary.auto.occurrences).toBeCloseTo(1.5);
-    expect(report.primary.control.occurrences).toBeCloseTo(0.5);
-    expect(report.primary.multipleLinked.map((row: { key: string }) => row.key)).toEqual([a1!.key]);
-    expect(report.primary.withoutMultipleLinked.auto.occurrences).toBe(1);
-    expect(report.primary.unmatched.map((row: { key: string; reason: string }) => [row.key, row.reason])).toEqual([[c1!.key, "no sample within 30 minutes"]]);
-    expect(report.primary.unmatchedByArm.control).toBe(1);
-    expect(report.sensitivityQueueInclusive.auto.occurrences).toBeCloseTo(1.5);
-    expect(report.baseline.approximate).toBe(true);
-    expect(report.limitations.length).toBeGreaterThan(3);
-    expect(report.primary.auto.perUnitDay).toBeCloseTo(report.primary.auto.occurrences / report.arms.auto.unitDays);
-  });
-
-  it("counts a queued, unlinked card only in the sensitivity analysis and excludes mode-change days", () => {
-    const { f, auto, cards } = trial();
-    cards(auto);
-    const queuedOnly = f.card("todo");
-    queueAdd(f.db, { taskId: queuedOnly.id, threadId: auto, actor: "owner" });
-    sampleQueueTrial(f.db, T0);
-    sampleQueueTrial(f.db, T0 + 600_000);
-    occurrence(f, queuedOnly.id, queuedOnly.key, T0 + 700_000);
-    let report = queueReport(f.db, f.project.id, { nowMs: T0 + 3_600_000 }) as any;
-    expect(report.primary.auto.occurrences).toBe(0);
-    expect(report.primary.unmatched).toHaveLength(1);
-    expect(report.sensitivityQueueInclusive.auto.occurrences).toBe(1);
-    setQueueMode(f.db, f.project.id, "on");
-    f.db.prepare("UPDATE task_queue_log SET at=? WHERE action='mode' AND cause LIKE '%->on'").run(new Date(T0 + 1_200_000).toISOString());
-    report = queueReport(f.db, f.project.id, { nowMs: T0 + 3_600_000 }) as any;
-    expect(report.excludedDays).toEqual(["2026-03-10"]);
-    expect(report.arms.auto.unitDays).toBe(0);
-  });
-
-  it("anchors the window and the baseline to the rollout, not to the first coverage", () => {
-    const { f, auto, cards } = trial();
-    const [a] = cards(auto);
-    const rollout = T0 - 3 * 86_400_000;
-    f.db.prepare("UPDATE queue_rollout SET at=?").run(new Date(rollout).toISOString());
-    f.db.prepare("UPDATE projects SET created_at=? WHERE id=?").run(new Date(rollout - 86_400_000).toISOString(), f.project.id);
-    // Eligible units appear only three days after release; a stale occurrence in between belongs to the window.
-    occurrence(f, a!.id, a!.key, T0 - 2 * 86_400_000);
-    sampleQueueTrial(f.db, T0);
-    sampleQueueTrial(f.db, T0 + 600_000);
-    const report = queueReport(f.db, f.project.id, { nowMs: T0 + 5 * 86_400_000 }) as any;
-    expect(report.since).toBe(new Date(rollout).toISOString());
-    expect(report.until).toBe(new Date(rollout + 7 * 86_400_000).toISOString());
-    expect(report.baseline.until).toBe(report.since);
-    expect(report.baseline.from).toBe(new Date(rollout - 7 * 86_400_000).toISOString());
-    // The post-release occurrence stays out of the pre-release baseline.
-    expect(report.baseline.occurrences).toEqual({ auto: 0, control: 0 });
-    expect(report.primary.unmatched.map((row: { key: string }) => row.key)).toEqual([a!.key]);
-    // A project created after the rollout starts at its creation; --since still overrides.
-    f.db.prepare("UPDATE projects SET created_at=? WHERE id=?").run(new Date(T0 - 86_400_000).toISOString(), f.project.id);
-    expect((queueReport(f.db, f.project.id, { nowMs: T0 + 5 * 86_400_000 }) as any).since).toBe(new Date(T0 - 86_400_000).toISOString());
-    expect((queueReport(f.db, f.project.id, { since: new Date(T0).toISOString(), nowMs: T0 + 5 * 86_400_000 }) as any).since).toBe(new Date(T0).toISOString());
-  });
-
-  it("lists ordering workarounds with their rows", () => {
-    const { f, auto, cards } = trial();
-    const [a, b] = cards(auto);
-    sampleQueueTrial(f.db, T0);
-    sampleQueueTrial(f.db, T0 + 600_000);
-    f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id, created_at) VALUES (?,?,?)").run(b!.id, a!.id, new Date(T0 + 300_000).toISOString());
-    f.db.prepare("INSERT INTO pause_log(project_id, task_id, task_key, at, event, source, signal, detail) VALUES (?,?,?,?,'start','manual','manual','queued behind EXA-1')").run(f.project.id, b!.id, b!.key, new Date(T0 + 400_000).toISOString());
-    f.db.prepare("INSERT INTO pause_log(project_id, task_id, task_key, at, event, source, signal, detail) VALUES (?,?,?,?,'start','manual','manual','waiting for review')").run(f.project.id, b!.id, b!.key, new Date(T0 + 500_000).toISOString());
-    const report = queueReport(f.db, f.project.id, { nowMs: T0 + 3_600_000 }) as any;
-    expect(report.workarounds.map((row: { kind: string }) => row.kind).sort()).toEqual(["blocked-by", "pause"]);
-    expect(report.secondary.auto.count).toBe(2);
   });
 });

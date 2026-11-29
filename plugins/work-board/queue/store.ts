@@ -1,11 +1,10 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { getWorkflowPolicy, isClosedStatus, startsFromStatus } from "../shared/workflow-policy";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export type QueueMode = "off" | "trial" | "on";
-export type QueueArm = "auto" | "control";
+export type QueueMode = "off" | "on";
 export type QueuePhase = "closed" | "pre" | "work";
 
 export interface QueueEntry {
@@ -32,19 +31,9 @@ export function onNoticeQueued(listener: () => void): () => void {
   return () => { noticeListeners.delete(listener); };
 }
 
-/** A stable half of the (project, executor thread) pairs gets queues in a trial. */
-export function queueArm(projectId: string, threadId: string): QueueArm {
-  return createHash("sha256").update(`${projectId}:${threadId}`).digest()[0]! % 2 ? "auto" : "control";
-}
-
+/** `on` unless the owner turned it off; a project with no row (or a stored `trial` from before it was removed) is on. */
 export function queueMode(db: Database, projectId: string): QueueMode {
-  return db.prepare<[string], { mode: QueueMode }>("SELECT mode FROM queue_modes WHERE project_id=?").get(projectId)?.mode ?? "trial";
-}
-
-/** The arm a unit is in under the project's mode: `on` is auto everywhere. */
-export function effectiveArm(db: Database, projectId: string, threadId: string): QueueArm | "off" {
-  const mode = queueMode(db, projectId);
-  return mode === "off" ? "off" : mode === "on" ? "auto" : queueArm(projectId, threadId);
+  return db.prepare<[string], { mode: string }>("SELECT mode FROM queue_modes WHERE project_id=?").get(projectId)?.mode === "off" ? "off" : "on";
 }
 
 /** The owner's mode change, logged with its time. */
@@ -93,10 +82,8 @@ export function assertMayEdit(db: Database, projectId: string, threadId: string,
   throw new Error(`Only the executor ${threadId}${manager ? `, the project's manager ${manager}` : ""} or the owner can change this queue`);
 }
 
-function assertQueueOn(db: Database, projectId: string, threadId: string): void {
-  const arm = effectiveArm(db, projectId, threadId);
-  if (arm === "off") throw new Error("the queue is off in this project");
-  if (arm === "control") throw new Error("the queue is off for this thread (control arm of the queue trial)");
+function assertQueueOn(db: Database, projectId: string): void {
+  if (queueMode(db, projectId) === "off") throw new Error("the queue is off in this project");
 }
 
 interface Change { changeId: string; at: string; projectId: string; threadId: string; actor: string }
@@ -147,7 +134,7 @@ export function queueAdd(db: Database, input: { taskId: string; threadId: string
     if (task.archived_at) throw new Error(`${task.key} is archived`);
     if (queuePhase(zone, task.status) === "closed") throw new Error(`${task.key} is already closed`);
     assertMayEdit(db, task.project_id, input.threadId, input.actor);
-    assertQueueOn(db, task.project_id, input.threadId);
+    assertQueueOn(db, task.project_id);
     const existing = rowOf(db, task.id);
     if (existing) throw new Error(`${task.key} is already queued #${existing.position} for ${existing.thread_id}; move or remove it first`);
     const order = queueRows(db, task.project_id, input.threadId).map((row) => row.task_id);

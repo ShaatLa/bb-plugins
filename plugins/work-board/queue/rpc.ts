@@ -3,9 +3,8 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
 import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type QueueResult } from "./store";
-import { queueReport } from "./trial";
 
-type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueReport" | "updateQueueMode";
+type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode";
 
 /** The queue calls of the CLI and the app. The caller's identity is the `actor` (a thread id, or `owner` from the app). */
 // shortcut: plugin RPC carries no caller identity in this SDK, so the `actor` here is trusted like every owner-only app call
@@ -38,7 +37,6 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       publish(result, [input.taskId]);
       return result;
     },
-    queueReport: ({ projectId, since }) => queueReport(db, projectId, since ? { since } : {}),
     updateQueueMode({ projectId, mode }) {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
       setQueueMode(db, projectId, mode);

@@ -978,13 +978,9 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, actor: z.string().min(1) }).strict(),
     output: queueResultSchema,
   },
-  queueReport: {
-    input: z.object({ projectId: idSchema, since: z.string().datetime().optional() }).strict(),
-    output: z.record(z.string(), z.unknown()),
-  },
   updateQueueMode: {
-    input: z.object({ projectId: idSchema, mode: z.enum(["off", "trial", "on"]) }).strict(),
-    output: z.object({ mode: z.enum(["off", "trial", "on"]) }).strict(),
+    input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "trial" ? "trial was removed; use on or off" : undefined) }) }).strict(),
+    output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
   },
   // A card's scheduled start: at its time Work Board launches the session (Spawn Gate's start, or a preset). `actor` is a thread id, or `owner` from the app.
   scheduleStart: {

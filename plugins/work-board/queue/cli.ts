@@ -1,8 +1,7 @@
 import { cliCommand, type PluginCliContext, type PluginCliResult, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
-import { detail } from "../cli/format";
 import type { tasksRpcContract } from "../shared/contract";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueReport">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping), injected so this module never imports the big CLI file. */
 export interface QueueCliHost {
@@ -82,26 +81,6 @@ export function queueCliCommands(host: QueueCliHost) {
         await checkProject(input.options.project, task);
         const result = await domain.queueRemove({ taskId: task.id, actor: actorOf(ctx) });
         return input.options.json ? JSON.stringify(result) : `${task.key} left the queue of ${result.threadId}`;
-      }),
-    }),
-    "queue report": cliCommand({
-      summary: "Queue trial: stale-status flags and ordering workarounds per covered unit-day, with and without queues",
-      options: { project: { ...PROJECT_OPTION, required: true }, since: { type: "string", description: "Window start (ISO); default: first coverage" }, json: JSON_OPTION },
-      run: (input) => guard(async () => {
-        const project = await host.project(input.options.project);
-        const report = await domain.queueReport({ projectId: project.id, ...(input.options.since ? { since: input.options.since } : {}) });
-        if (input.options.json) return JSON.stringify(report);
-        const arms = report.arms as Record<string, { units: number; unitDays: number; coverageShare: number | null }>;
-        const primary = report.primary as Record<string, { occurrences: number; perUnitDay: number | null }>;
-        const secondary = report.secondary as Record<string, { count: number; perUnitDay: number | null }>;
-        const rate = (value: number | null | undefined) => (value == null ? "n/a" : value.toFixed(3));
-        return [
-          `Window ${String(report.since)} to ${String(report.until)}; excluded days (mode change): ${(report.excludedDays as string[]).join(", ") || "none"}`,
-          ...(["auto", "control"] as const).map((arm) => detail([[arm, `${arms[arm]!.units} units, ${arms[arm]!.unitDays.toFixed(2)} covered unit-days (coverage ${rate(arms[arm]!.coverageShare)}); stale-status ${rate(primary[arm]!.occurrences)} = ${rate(primary[arm]!.perUnitDay)}/unit-day; workarounds ${secondary[arm]!.count} = ${rate(secondary[arm]!.perUnitDay)}/unit-day`]])),
-          `Unmatched occurrences: ${JSON.stringify((report.primary as { unmatchedByArm: unknown }).unmatchedByArm)}`,
-          "Limitations:", ...(report.limitations as string[]).map((line) => `- ${line}`),
-          "Use --json for the baseline, the sensitivity results and every matched row.",
-        ].join("\n");
       }),
     }),
   };

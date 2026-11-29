@@ -188,13 +188,13 @@ function AutomaticPause({ projectId, save, value, refresh }: { projectId: string
 
 function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const mode = String(value ?? "trial");
+  const mode = String(value ?? "on");
   return <label className="flex items-center justify-between gap-3 text-sm">Work queue
     <select aria-label="Work queue" value={mode} disabled={value === undefined} onChange={event => {
-      const next = event.target.value as "off" | "trial" | "on";
+      const next = event.target.value as "off" | "on";
       void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode: next }); await refresh(); }, undefined, "queueMode");
     }} className="rounded border border-border bg-background px-2 py-1">
-      <option value="off">Off</option><option value="trial">Trial</option><option value="on">On</option>
+      <option value="off">Off</option><option value="on">On</option>
     </select>
   </label>;
 }

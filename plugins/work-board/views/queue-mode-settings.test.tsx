@@ -29,7 +29,8 @@ it("shows the work queue mode next to the automatic pause control and switches i
     });
     const select = await settings.findByLabelText("Work queue") as HTMLSelectElement;
     await waitFor(() => expect(select.disabled).toBe(false));
-    expect(select.value).toBe("trial");
+    expect(select.value).toBe("on");
+    expect(Array.from(select.options).map((option) => option.value)).toEqual(["off", "on"]);
     expect(settings.getByLabelText("Automatic pause").parentElement?.nextElementSibling).toBe(select.parentElement);
     fireEvent.change(select, { target: { value: "off" } });
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "updateQueueMode", input: { projectId: project.id, mode: "off" } }));

@@ -112,7 +112,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: "off" };
       }
-      if (key === "queueMode") throw new Error("the work queue mode (off, trial, on) is changed by the owner in the project settings");
+      if (key === "queueMode") throw new Error("the work queue mode (off, on) is changed by the owner in the project settings");
       if (ATTENTION_KEYS.includes(key)) throw new Error(ATTENTION_OWNER_ONLY);
       requireProject(projectId);
       if (key === START_ARGS_KEY) {

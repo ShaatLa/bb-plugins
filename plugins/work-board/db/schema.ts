@@ -1222,6 +1222,12 @@ export const MIGRATIONS = [
    CREATE TABLE scheduled_start_settings (project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE, args TEXT NOT NULL);`,
   // A scheduled start can name an agent (provider, model, options as JSON) instead of a preset; its mode stays 'preset', so the CHECK is unchanged.
   `ALTER TABLE scheduled_starts ADD COLUMN agent TEXT;`,
+  // The queue trial is gone: a stored 'trial' mode reads as on, and the trial's own tables have no reader or writer. The CHECK on queue_modes still accepts 'trial'; nothing writes it.
+  `UPDATE queue_modes SET mode='on' WHERE mode='trial';
+   DROP TABLE queue_trial_coverage;
+   DROP TABLE queue_trial_samples;
+   DROP TABLE queue_trial_scans;
+   DROP TABLE queue_rollout;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */
