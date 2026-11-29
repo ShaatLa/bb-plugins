@@ -85,7 +85,7 @@ type TranslationProposal = { proposalId: string; revision: number; identity: Rev
 export function createStore(db: Database, now: () => number = Date.now) {
   function config(project: string): Config {
     const row = db.prepare("SELECT body FROM config WHERE project=?").get(project);
-    return row ? parse<Config>(row) : configSchema.parse({});
+    return row ? { ...parse<Config>(row), incidentOnly: parse<Config>(row).incidentOnly ?? false } : configSchema.parse({});
   }
   const configuredProjects = () => (db.prepare("SELECT project, body FROM config ORDER BY project").all() as (Body & { project: string })[])
     .map(row => ({ projectId: row.project, config: parse<Config>(row) }));
@@ -93,11 +93,11 @@ export function createStore(db: Database, now: () => number = Date.now) {
     assertNoSecretsInValue(value, "configuration");
     const next = configSchema.parse({ ...config(project), [key]: value });
     requireCondition(!next.defaultManager || next.managers.includes(next.defaultManager), "invalid_manager", "Default manager must be in Managers");
-    requireCondition(!next.enabled || next.defaultManager, "missing_default", "Set a default manager before enabling the journal");
+    requireCondition(!next.enabled || next.incidentOnly || next.defaultManager, "missing_default", "Set a default manager before enabling the journal");
     requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager),
       "missing_schedule", "Set the scheduled skill and a manager before enabling the schedule");
     db.prepare("INSERT INTO config VALUES (?,?) ON CONFLICT(project) DO UPDATE SET body=excluded.body").run(project, json(next));
-    if (["enabled", "scheduleEnabled", "scheduleTime", "scheduleCoveredThrough", "timeZone"].includes(key)) {
+    if (["enabled", "incidentOnly", "scheduleEnabled", "scheduleTime", "scheduleCoveredThrough", "timeZone"].includes(key)) {
       db.prepare("DELETE FROM run_scans WHERE project=?").run(project);
     }
     return next[key as keyof Config];
@@ -487,7 +487,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
       .run(id, project, subject, kind, phase, obligation, at).changes;
     return { id, inserted };
   }
-  const pending = (at: number) => db.prepare("SELECT effects.* FROM effects JOIN config USING(project) WHERE status='pending' AND next<=? AND json_extract(config.body,'$.enabled')=1 ORDER BY next,id LIMIT 100").all(at) as Effect[];
+  const pending = (at: number) => db.prepare("SELECT effects.* FROM effects JOIN config USING(project) WHERE status='pending' AND next<=? AND json_extract(config.body,'$.enabled')=1 AND COALESCE(json_extract(config.body,'$.incidentOnly'),0)=0 ORDER BY next,id LIMIT 100").all(at) as Effect[];
   const inFlight = () => db.prepare("SELECT * FROM effects WHERE status='sending'").all() as Effect[];
   const effect = (id: string) => db.prepare("SELECT * FROM effects WHERE id=?").get(id) as Effect | undefined;
   const claim = (id: string) => db.prepare("UPDATE effects SET status='sending',tries=tries+1 WHERE id=? AND status='pending'").run(id).changes === 1;

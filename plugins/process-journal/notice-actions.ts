@@ -1,7 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import type { Database } from "better-sqlite3";
 import { z } from "zod";
-import type { Config, Proposal } from "./contract";
+import { automationOn, type Config, type Proposal } from "./contract";
 import { isOpen } from "./states";
 import { assertNoSecretsInValue, SecretDetectedError } from "./secret-guard";
 import type { Effect, Store } from "./store";
@@ -88,7 +88,7 @@ export function createNoticeActionHandler(
     const p = store.findProposal(item.project, item.subject);
     if (!p || !isOpen(p.state)) return "This proposal is already closed or unavailable.";
     const config = store.config(p.projectId);
-    if (!config.enabled || p.revision !== snapshot.revision || p.obligation !== item.obligation || !applicable(p, item, config)) {
+    if (!automationOn(config) || p.revision !== snapshot.revision || p.obligation !== item.obligation || !applicable(p, item, config)) {
       return "This escalation is stale. Open the proposal to see its current state.";
     }
     if (snapshot.notice === null) throw new Error("The notice receipt is still pending. Try again.");

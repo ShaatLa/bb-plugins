@@ -269,3 +269,33 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     } finally { await replacement.harness.dispose(); }
   } finally { await harness.dispose(); }
 });
+
+it("records a proposal-free incident and sends minimal instructions in incident-only mode", async () => {
+  const projectId = "proj_example", threadId = "thr_example";
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: { get: async ({ threadId: id }) => makeThreadResponse({ id, projectId }) },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  try {
+    plugin(bb);
+    const set = (id: string, key: string, value: unknown) => harness.callRpc("config.set", { projectId: id, key, value });
+    expect(await harness.callRpc("config.get", { projectId, key: "incidentOnly" })).toBe(false);
+    await expect(set(projectId, "enabled", true)).rejects.toThrow(/default manager/);
+    await set(projectId, "incidentOnly", true);
+    await set(projectId, "enabled", true);
+    const text = harness.registrations.instructionProvider!({ projectId, threadId }) as string;
+    expect(text).toBe("Record process failures in Process Journal in the same turn: title, failure, gap, links. Load the process-journal skill for commands.");
+    expect(text).not.toMatch(/proposal|deadline|review|manager/i);
+    expect(harness.registrations.instructionProvider!({ projectId: "proj_other", threadId })).toBeNull();
+    const added = await harness.runCli(["entry-add", "--input", JSON.stringify({
+      title: "Skipped check", failure: "A check was missed", gap: "Checklist had no owner" })], { projectId, threadId });
+    expect(added.exitCode, added.stdout).toBe(0);
+    expect(JSON.parse(added.stdout!)).toMatchObject({ proposal: null });
+    const listed = await harness.callRpc("entry.list", { projectId }) as { items: { title: string }[] };
+    expect(listed.items.map(item => item.title)).toEqual(["Skipped check"]);
+    await expect(harness.callRpc("entry.add", { projectId, title: "Another", failure: "Missed", gap: "No owner",
+      proposal: { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
+        deadlineAt: Date.now() + 100_000, metric: { definition: "Count misses" }, managerId: "thr_unknown" } })).rejects.toThrow();
+    await expect(set(projectId, "incidentOnly", false)).rejects.toThrow(/default manager/);
+  } finally { await harness.dispose(); }
+});

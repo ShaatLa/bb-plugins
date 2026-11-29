@@ -1,3 +1,4 @@
+import { automationOn } from "./contract";
 import { proposalPath } from "./paths";
 import { stableId, type Store } from "./store";
 import type { Transport } from "./sweep";
@@ -12,7 +13,7 @@ export async function deliverReviews(
     const { projectId, proposalId, version, generation, reviewerId } = round;
     const stage = round.snapshot.stage;
     const p = store.proposal(projectId, proposalId);
-    const wanted = () => store.config(projectId).enabled && reviews.wanted(round);
+    const wanted = () => automationOn(store.config(projectId)) && reviews.wanted(round);
     if (!wanted()) continue;
     const link = `[Open proposal](${proposalPath(projectId, proposalId)})`;
     const reference = `Review ${stage} v${version} · ${proposalId}`;

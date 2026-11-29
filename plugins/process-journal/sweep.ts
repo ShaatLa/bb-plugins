@@ -2,7 +2,7 @@ import { execFile } from "node:child_process";
 import { isAbsolute } from "node:path";
 import { promisify } from "node:util";
 import { z } from "zod";
-import { isOpen, type Config, type Proposal } from "./contract";
+import { automationOn, isOpen, type Config, type Proposal } from "./contract";
 import { proposalPath } from "./paths";
 import { noticeActions, noticeSource, type ManagerStatus } from "./notice-actions";
 import { effectId, type Effect, type EffectKind, type EffectPhase, type Store } from "./store";
@@ -121,7 +121,7 @@ export function createSweep(store: Store, transport: Transport) {
         const status = await transport.managerStatus(p.projectId, p.managerId).catch(() => undefined);
         const fresh = current(item);
         const config = store.config(p.projectId);
-        if (!fresh || !config.enabled || !applicable(fresh, item, config)) {
+        if (!fresh || !automationOn(config) || !applicable(fresh, item, config)) {
           if (item.phase === "review") store.discard(item.id);
           else store.settle(item.id, "failed");
           return;
@@ -152,7 +152,7 @@ export function createSweep(store: Store, transport: Transport) {
     const wanted = () => {
       const latest = current(item);
       const config = store.config(p.projectId);
-      return Boolean(latest && config.enabled && applicable(latest, item, config));
+      return Boolean(latest && automationOn(config) && applicable(latest, item, config));
     };
     const result = await transport.send(p.projectId, p.managerId, `${message}\n\n${reference}`, wanted);
     store.db.transaction(() => {
@@ -188,7 +188,7 @@ export function createSweep(store: Store, transport: Transport) {
       + `${digest.applied} applied, ${digest.kept} kept, ${digest.reverted} reverted, ${digest.overdue} overdue.\n`
       + "Use stable submission keys with this run ID and record the outcome with run-finish.",
       () => store.run(item.project, item.subject).status === "pending" && store.config(item.project).scheduleEnabled
-        && store.config(item.project).enabled);
+        && automationOn(store.config(item.project)));
     if (result === "retry") { retry(item); return; }
     store.db.transaction(() => {
       const current = store.run(item.project, item.subject);
@@ -203,7 +203,7 @@ export function createSweep(store: Store, transport: Transport) {
   async function sweep() {
     const at = store.now();
     for (const { projectId, config: cfg } of store.configuredProjects()) {
-      if (!cfg.enabled) continue;
+      if (!automationOn(cfg)) continue;
       for (const p of store.openProposals(projectId)) stage(p, cfg, at);
       const manager = cfg.scheduleManager ?? cfg.defaultManager;
       if (cfg.scheduleEnabled && manager && cfg.scheduleSkill) {
@@ -220,7 +220,7 @@ export function createSweep(store: Store, transport: Transport) {
     }
     for (const item of store.pending(at)) {
       const cfg = store.config(item.project);
-      if (!cfg.enabled) continue;
+      if (!automationOn(cfg)) continue;
       if (!store.claim(item.id)) continue;
       const p = current(item);
       try {

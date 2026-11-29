@@ -13,7 +13,7 @@ Supply a JSON object in `--input`. Output is JSON. Get the current revision with
 
 | Command | Input |
 | --- | --- |
-| `entry-add` | `title`, `failure`, `gap`, optional `links`, stable `key`, `runId`, and first `proposal` object. |
+| `entry-add` | `title`, `failure`, `gap`, optional `links`, stable `key`, `runId`, and an optional first `proposal` object. Omit `proposal` to record only the incident; this is the normal path in every mode. |
 | `entry-list` | Optional `unproposed`, `translationPending`, `limit` and `offset`. |
 | `entry-update` | `entryId`, entry `revision`, and `patch` with one of `title`, `failure`, `gap` or `links`. Use `[]` to clear links. Mark a faithful translation with optional `translation: true`. Reload after `stale_revision`. |
 | `entry-history` | `entryId`, optional `beforeRevision` and `limit` (1–50, default 25). Follow `nextBeforeRevision`. For a pending translation, compare `pendingTranslation.before` with the latest entry before deciding. |
@@ -33,7 +33,7 @@ Supply a JSON object in `--input`. Output is JSON. Get the current revision with
 | `digest` | Optional `managerId`. |
 | `run-list`, `run-finish` | List accepts `limit`, `offset`, and `managerId`. Finish accepts `runId`, `status` (`completed` or `failed`), and optional `note`. |
 
-A proposal object requires `title`, `hypothesis`, `rollbackCondition`, `deadlineAt` and `metric` with a `definition`. It accepts `managerId`, `links`, and a stable `key`. A metric accepts a `unit`, numeric `baseline` and `target`, or a configured metric `command` name. Include a stable `key` with each scheduled submission. Use the CLI in the run manager thread for its results and owner-question acknowledgments. The RPC caller context identifies a BB client or plugin and does not carry a manager thread.
+In an incident-only project, record each failure with one `entry-add` and no `proposal`. No proposal, deadline or review is expected. A proposal object, when you add one, requires `title`, `hypothesis`, `rollbackCondition`, `deadlineAt` and `metric` with a `definition`. It accepts `managerId`, `links`, and a stable `key`. A metric accepts a `unit`, numeric `baseline` and `target`, or a configured metric `command` name. Include a stable `key` with each scheduled submission. Use the CLI in the run manager thread for its results and owner-question acknowledgments. The RPC caller context identifies a BB client or plugin and does not carry a manager thread.
 
 ## Board display
 

@@ -100,8 +100,10 @@ const timezone = z.string().max(80).refine(value => {
   try { Temporal.Now.instant().toZonedDateTimeISO(value); return !/^[+-]/.test(value); }
   catch { return false; }
 }, "Expected an IANA timezone");
+export const automationOn = (config: { enabled: boolean; incidentOnly: boolean }) => config.enabled && !config.incidentOnly;
 export const configSchema = z.object({
   enabled: z.boolean().default(false),
+  incidentOnly: z.boolean().default(false),
   managers: z.array(managerId).max(50).refine(values => new Set(values).size === values.length).default([]),
   defaultManager: managerId.nullable().default(null),
   timeZone: timezone.default("UTC"),

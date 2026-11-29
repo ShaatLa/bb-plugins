@@ -1,6 +1,6 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
+import { automationOn, isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
 import { SecretDetectedError } from "./secret-guard";
 import { boardDisplayMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
 import { deliverReviews } from "./review-delivery";
@@ -12,6 +12,7 @@ import { createWorkBoard, workBoardApi } from "./work-board";
 type Caller = { kind: "cli"; threadId?: string } | { kind: "client" } | { kind: "plugin"; pluginId: string };
 
 const changed = "journal:changed";
+const incidentInstructions = "Record process failures in Process Journal in the same turn: title, failure, gap, links. Load the process-journal skill for commands.";
 const instructions = "Record process failures in Process Journal in the same turn. Keep each proposal's manager, next deadline, and measurement evidence current. Load the process-journal skill for commands. Handle wake-ups for your proposals and acknowledge owner questions in the journal.";
 
 export default function plugin(bb: BbPluginApi) {
@@ -123,7 +124,7 @@ export default function plugin(bb: BbPluginApi) {
       catch { bb.log.warn("Process Journal review delivery failed; it will retry"); }
       try { await worker.sweep(); } catch { bb.log.warn("Process Journal sweep failed; it will retry"); }
       for (const { projectId, config } of store.configuredProjects()) {
-        if (!config.enabled || !config.boardProject) continue;
+        if (!automationOn(config) || !config.boardProject) continue;
         try { await board.reconcile(projectId, config); }
         catch { bb.log.warn("Process Journal Work Board reconciliation failed; it will retry"); }
       }
@@ -136,6 +137,7 @@ export default function plugin(bb: BbPluginApi) {
   bb.background.service("process-journal-startup", { start: async () => { await tick(); } });
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
     const c = store.config(projectId);
+    if (c.enabled && c.incidentOnly) return incidentInstructions;
     return c.enabled && c.managers.includes(threadId) ? instructions + " Submit proposals and kept results for independent review." : null;
   });
 

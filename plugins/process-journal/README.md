@@ -34,11 +34,22 @@ bb process-journal config get --project proj_example
 | `boardProject` | Optional Work Board project ID. Use a linked or unlinked board scoped to this project. Work Board 0.108.0 or newer supplies guarded writes. |
 | `scheduleManager`, `scheduleSkill`, `scheduleTime` | Active session in the same project (defaults to the project's manager), project skill, and local time of a review. |
 | `catchUpMinutes`, `scheduleEnabled` | Frequency for checking missed runs and the schedule's independent enable switch. |
+| `incidentOnly` | Default `false`. When `true`, the project records incidents only: see Incident-only mode. |
 | `scheduleCoveredThrough` | Optional local `YYYY-MM-DD` of the last occurrence covered by an earlier workflow. The journal starts after this date. |
 
 Use **Settings → Plugins → Process Journal → Self-compound** to set the daily time and choose a skill from the run session's BB skill catalog. The time saves when you leave the field or press Enter, and a skill saves when selected or entered by exact name. **Use project’s manager** follows the project’s default manager. Turn it off and choose another active session in the project to override it. Enabling can queue the most recent eligible run immediately. **Review runs** opens the selected project's run history.
 
 The schedule queues the configured manager once for the most recent eligible local date. An active run blocks later dispatches until it has an outcome. **Review runs** shows each automatic review’s status and outcome and flags unfinished runs once another occurrence is due. The manager submits results from the assigned thread with stable keys and finishes the run. Use the local CLI to close an abandoned run with a reason.
+
+## Incident-only mode
+
+A proposal is optional in every mode. One `entry-add` with `title`, `failure`, `gap` and optional `links` and no `proposal` records an incident, and `entry-list` returns it:
+
+```sh
+bb process-journal entry-add --project proj_example --input '{"title":"Skipped check","failure":"A check was missed","gap":"The checklist had no owner"}'
+```
+
+Set `incidentOnly` to `true` for a project that wants only that. Enabling the journal then needs no default manager. Every thread in the project receives the instruction to record the incident in the same turn, with no mention of proposals, deadlines or reviews. The project gets no proposal wake-ups, escalations, metric checks, review deliveries, scheduled review runs or Work Board reconciliation, including work queued before the switch. Entries, proposals, review history and settings (including `scheduleEnabled`) are kept. An `entry-add` with a proposal still needs a valid manager and the usual proposal fields. Turning `incidentOnly` off restores the full lifecycle, and any proposal already past its deadline is handled on the next sweep; turning `enabled` on in full mode again needs a default manager. Other projects are unaffected. The board lists proposals only, so read incidents with `entry-list`.
 
 ## Lifecycle
 
