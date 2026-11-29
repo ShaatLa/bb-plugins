@@ -306,6 +306,6 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
     db.prepare(`UPDATE proposal_reviews SET body=json_set(body,'$.delivery','uncertain')
       WHERE json_extract(body,'$.delivery')='sending'`).run();
   }
-  return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, independent, entryConflict, participant, recordLinkedExecutors,
+  return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, requireTranslationResolved, independent, entryConflict, participant, recordLinkedExecutors,
     proposalEdited, retireExperiment, retireClosed, pending, wanted, save, notified, recover };
 }

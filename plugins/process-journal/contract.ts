@@ -101,6 +101,12 @@ const timezone = z.string().max(80).refine(value => {
   catch { return false; }
 }, "Expected an IANA timezone");
 export const automationOn = (config: { enabled: boolean; incidentOnly: boolean }) => config.enabled && !config.incidentOnly;
+// Effect policy: a disabled project allows nothing; incident-only allows only metric/manual checks, deadline wakes and scheduled runs.
+export function effectAllowed(config: { enabled: boolean; incidentOnly: boolean }, kind: string, phase: string) {
+  if (!config.enabled) return false;
+  if (!config.incidentOnly) return true;
+  return phase === "check" && (kind === "metric" || kind === "manual") || phase === "decision" && kind === "wake" || phase === "run" && kind === "run";
+}
 export const configSchema = z.object({
   enabled: z.boolean().default(false),
   incidentOnly: z.boolean().default(false),

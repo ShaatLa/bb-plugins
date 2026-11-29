@@ -186,7 +186,18 @@ export function createStore(db: Database, now: () => number = Date.now) {
   function checkFuture(at: number) {
     requireCondition(at > now(), "invalid_deadline", "The deadline must be in the future");
   }
+  function requireCreator(project: string, actor: string) {
+    const c = config(project);
+    requireCondition(!(c.enabled && c.incidentOnly) || c.managers.includes(actor), "invalid_actor",
+      "In an incident-only project, create records from a configured manager thread after discussing them with the owner");
+  }
+  // Re-read from config on every call: the proposal's own manager, still configured, in an enabled incident-only project.
+  function incidentManager(p: Proposal, actor: string) {
+    const c = config(p.projectId);
+    return c.enabled && c.incidentOnly && actor === p.managerId && c.managers.includes(actor);
+  }
   function addProposal(project: string, entryId: string, data: Input<"proposal.add">["proposal"], actor: string, runId?: string) {
+    requireCreator(project, actor);
     entry(project, entryId);
     const { key, managerId, ...fields } = data;
     requireCondition(!runId || key, "missing_key", "Provide a stable proposal key for scheduled review submissions");
@@ -209,6 +220,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     addProposal(input.projectId, input.entryId, input.proposal, actor, input.runId));
   const addEntry = db.transaction((input: Input<"entry.add">, actor: string) => {
     const { projectId: project, key, proposal: first, ...fields } = input;
+    requireCreator(project, actor);
     requireCondition(!input.runId || key, "missing_key", "Provide a stable entry key for scheduled review submissions");
     const id = key ? stableId(project, "entry", input.runId ?? "", key) : randomUUID();
     if (input.runId) requireCondition(run(project, input.runId).managerId === actor, "invalid_actor", "Only the scheduled manager can submit results");
@@ -380,10 +392,13 @@ export function createStore(db: Database, now: () => number = Date.now) {
     if ((state === "kept" || state === "reverted") && !emergency) {
       requireCondition(measured(p.projectId, p.id), "no_measurement", "Record a measurement before deciding");
     }
-    if (state === "applied") reviews.guard(p, "hypothesis", identity, actor);
-    if (state === "kept") {
-      reviews.guard(p, "result", identity);
-      if (!reviews.summary(p).legacy || hypothesis) reviews.guard(p, "hypothesis", hypothesis);
+    if ((state === "applied" || state === "kept") && incidentManager(p, actor)) reviews.requireTranslationResolved(p);
+    else {
+      if (state === "applied") reviews.guard(p, "hypothesis", identity, actor);
+      if (state === "kept") {
+        reviews.guard(p, "result", identity);
+        if (!reviews.summary(p).legacy || hypothesis) reviews.guard(p, "hypothesis", hypothesis);
+      }
     }
     if (state === "applied" || state === "measuring") reviews.participant(p, actor);
     if (!isOpen(state)) reviews.retireClosed(p);
@@ -487,7 +502,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
       .run(id, project, subject, kind, phase, obligation, at).changes;
     return { id, inserted };
   }
-  const pending = (at: number) => db.prepare("SELECT effects.* FROM effects JOIN config USING(project) WHERE status='pending' AND next<=? AND json_extract(config.body,'$.enabled')=1 AND COALESCE(json_extract(config.body,'$.incidentOnly'),0)=0 ORDER BY next,id LIMIT 100").all(at) as Effect[];
+  const pending = (at: number) => db.prepare("SELECT effects.* FROM effects JOIN config USING(project) WHERE status='pending' AND next<=? AND json_extract(config.body,'$.enabled')=1 AND (COALESCE(json_extract(config.body,'$.incidentOnly'),0)=0 OR (effects.phase IN ('check','decision','run') AND ((effects.kind IN ('metric','manual') AND effects.phase='check') OR (effects.kind='wake' AND effects.phase='decision') OR (effects.kind='run' AND effects.phase='run')))) ORDER BY next,id LIMIT 100").all(at) as Effect[];
   const inFlight = () => db.prepare("SELECT * FROM effects WHERE status='sending'").all() as Effect[];
   const effect = (id: string) => db.prepare("SELECT * FROM effects WHERE id=?").get(id) as Effect | undefined;
   const claim = (id: string) => db.prepare("UPDATE effects SET status='sending',tries=tries+1 WHERE id=? AND status='pending'").run(id).changes === 1;
@@ -560,7 +575,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   const reviews = createReviewStore({ db, now, entry, reviewEntry, entryHashesEquivalent, proposal, links, event, metricIdentity });
   return {
-    db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal,
+    db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal, incidentManager, requireCreator,
     updateEntry: updateEntry.immediate, entryHistory, reviewableTranslation, reviewTranslations: reviewTranslations.immediate,
     update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, event, events, list, listEntries, digest,
     links, saveLink, adjustCheck, waitingForHypothesis, queue, pending, inFlight, effect, claim, settle, discard, ack, acknowledged,

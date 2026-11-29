@@ -1146,99 +1146,337 @@ it("enables incident-only mode without a manager but keeps the schedule validati
   expect(store.config(projectId)).toMatchObject({ enabled: true, incidentOnly: false });
 });
 
-it("stages and delivers no proposal work in incident-only mode, then resumes it in full mode", async () => {
-  const { db, store, add, advance } = setup();
-  const p = add();
-  const stale = store.queue(projectId, p.id, p.obligation, "wake", store.now(), "decision").id;
-  const wire = transport();
-  const sweep = createSweep(store, wire);
-  store.setConfig(projectId, "incidentOnly", true);
-  advance(5 * minute);
-  await sweep.sweep();
-  expect(wire.send).not.toHaveBeenCalled();
-  expect(wire.notice).not.toHaveBeenCalled();
-  expect(store.effect(stale)?.status).toBe("pending");
-  expect(db.prepare("SELECT COUNT(*) AS count FROM effects WHERE project=?").get(projectId)).toEqual({ count: 1 });
-  expect(store.proposal(projectId, p.id).state).toBe("proposed");
-  store.setConfig(projectId, "incidentOnly", false);
-  await sweep.sweep();
-  expect(wire.send).toHaveBeenCalledWith(projectId, manager, expect.stringContaining("deadline has arrived"), expect.any(Function));
-  expect(store.effect(stale)?.status).toBe("sent");
+const incident = (store: ReturnType<typeof createStore>) => store.setConfig(projectId, "incidentOnly", true);
+const applying = (store: ReturnType<typeof createStore>) =>
+  ({ state: "applied" as const, deadlineAt: store.now() + 20 * minute, reason: "Owner approved goal EXA-1" });
+
+it("creates records in incident-only mode only from a configured manager thread", () => {
+  const { store, add } = setup();
+  const entry = { projectId, title: "Skipped check", failure: "One check was skipped", gap: "No owner" };
+  const input = (proposal?: object) => methods["entry.add"].input.parse({ ...entry, ...(proposal ? { proposal } : {}) });
+  expect(store.addEntry(input(), "thr_stranger").entry.createdBy).toBe("thr_stranger");
+  const existing = add();
+  incident(store);
+  for (const actor of ["thr_stranger", "Local operator", "BB client", "Plugin example"]) {
+    expect(() => store.addEntry(input(), actor)).toThrow("configured manager");
+    expect(() => store.addEntry(input({ title: "Assign owner", hypothesis: "Helps", rollbackCondition: "Wrong",
+      deadlineAt: store.now() + minute, metric }), actor)).toThrow("configured manager");
+    expect(() => store.insertProposal({ projectId, entryId: existing.entryId, proposal: { title: "Second", hypothesis: "Helps",
+      rollbackCondition: "Wrong", deadlineAt: store.now() + minute, metric, links: [] } }, actor)).toThrow("configured manager");
+  }
+  expect(store.addEntry(input(), manager).proposal).toBeNull();
+  expect(add({ title: "Created by a manager" }, other).title).toBe("Created by a manager");
+  store.setConfig(projectId, "enabled", false);
+  expect(store.addEntry(input(), "thr_stranger").entry.createdBy).toBe("thr_stranger");
 });
 
-it("ignores a delivery callback after incident-only mode is turned on", async () => {
-  const { store, add, advance } = setup();
+it.each(["kept", "reverted"] as const)("moves an owner-approved proposal to %s without review rounds and keeps its audit", end => {
+  const { store, add } = setup();
+  incident(store);
   const p = add();
-  const toggled = transport({ send: vi.fn<Transport["send"]>(async (_project, _thread, _message, wanted) => {
-    expect(wanted()).toBe(true);
-    store.setConfig(projectId, "incidentOnly", true);
+  const applied = store.transition({ ...ref(p), transition: applying(store) }, manager);
+  const measuring = store.transition({ ...ref(applied), transition: { state: "measuring", reason: "Check results",
+    checkAt: store.now() + minute, deadlineAt: store.now() + 10 * minute } }, manager);
+  expect(() => store.transition({ ...ref(measuring), transition: { state: end, reason: "No data" } }, manager)).toThrow("measurement");
+  const observed = store.measure({ ...ref(measuring), observation: { note: "Zero missed checks" } }, manager);
+  expect(store.transition({ ...ref(observed), transition: { state: end, reason: "Owner approved result EXA-1" } }, manager).state).toBe(end);
+  expect(store.reviews.summary(p)).toMatchObject({ hypothesis: null, result: null });
+  expect(store.events(projectId, p.id).events.filter(event => event.kind === "transition").map(event => [event.actor, event.message]))
+    .toEqual(expect.arrayContaining([[manager, "Owner approved goal EXA-1"], [manager, "Owner approved result EXA-1"]]));
+});
+
+it.each([
+  ["another listed manager", (_store: ReturnType<typeof createStore>) => other],
+  ["a non-manager thread", () => "thr_stranger"],
+  ["the BB client", () => "BB client"],
+  ["a manager removed from the configuration", (store: ReturnType<typeof createStore>) => {
+    store.setConfig(projectId, "defaultManager", other);
+    store.setConfig(projectId, "managers", [other]);
+    return manager;
+  }],
+  ["full mode", (store: ReturnType<typeof createStore>) => { store.setConfig(projectId, "incidentOnly", false); return manager; }],
+  ["a disabled project", (store: ReturnType<typeof createStore>) => { store.setConfig(projectId, "enabled", false); return manager; }],
+])("still requires the hypothesis approval for %s", (_name, prepare) => {
+  const { store, add } = setup();
+  incident(store);
+  const p = add();
+  const actor = prepare(store);
+  expect(() => store.transition({ ...ref(p), transition: applying(store) }, actor)).toThrow("independent approval");
+});
+
+it("keeps the pending-translation guard for an own-manager transition", () => {
+  const { store, add } = setup();
+  incident(store);
+  const p = add();
+  store.updateEntry({ projectId, entryId: p.entryId, revision: 1, patch: { gap: "Lista sin responsable" }, translation: true }, manager);
+  expect(() => store.transition({ ...ref(store.proposal(projectId, p.id)), transition: applying(store) }, manager)).toThrow("translation");
+});
+
+it("stages only deadline wakes and checks in incident-only mode and keeps queued forbidden effects pending", async () => {
+  const { db, store, add, advance } = setup();
+  const p = add();
+  incident(store);
+  const queued = (kind: Parameters<typeof store.queue>[3], phase: Parameters<typeof store.queue>[5]) =>
+    store.queue(projectId, p.id, p.obligation, kind, store.now(), phase).id;
+  const forbidden = [queued("manager", "decision"), queued("ownerNotice", "decision"), queued("wake", "review")];
+  const wire = transport();
+  const sweep = createSweep(store, wire);
+  advance(5 * minute);
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenCalledExactlyOnceWith(projectId, manager, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  expect(wire.notice).not.toHaveBeenCalled();
+  expect(forbidden.map(id => store.effect(id)?.status)).toEqual(["pending", "pending", "pending"]);
+  expect(db.prepare("SELECT COUNT(*) AS count FROM effects WHERE kind IN ('manager','ownerAsk','ownerNotice')").get()).toEqual({ count: 2 });
+  store.setConfig(projectId, "incidentOnly", false);
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenCalledWith(projectId, manager, expect.stringContaining("is overdue"), expect.any(Function));
+  expect(store.effect(forbidden[0]!)?.status).toBe("sent");
+});
+
+it("keeps a proposal's work for later while its manager is not configured in incident-only mode", async () => {
+  const { db, store, add, advance } = setup();
+  const p = add({ managerId: other });
+  store.setConfig(projectId, "managers", [manager]);
+  incident(store);
+  const wire = transport();
+  const sweep = createSweep(store, wire);
+  const wake = effectId(projectId, p.id, p.obligation, "wake", "decision");
+  advance(2 * minute);
+  await sweep.sweep();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT COUNT(*) AS count FROM effects WHERE subject=?").get(p.id)).toEqual({ count: 0 });
+  store.setConfig(projectId, "managers", [manager, other]);
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenCalledExactlyOnceWith(projectId, other, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  expect(store.effect(wake)?.status).toBe("sent");
+
+  const full = setup();
+  const q = full.add({ managerId: other });
+  full.store.setConfig(projectId, "managers", [manager]);
+  incident(full.store);
+  const fullWire = transport();
+  full.advance(2 * minute);
+  await createSweep(full.store, fullWire).sweep();
+  expect(fullWire.send).not.toHaveBeenCalled();
+  full.store.setConfig(projectId, "incidentOnly", false);
+  await createSweep(full.store, fullWire).sweep();
+  expect(fullWire.send).toHaveBeenCalledWith(projectId, other, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  expect(full.store.effect(effectId(projectId, q.id, q.obligation, "wake", "decision"))?.status).toBe("sent");
+});
+
+it("re-pends queued and in-flight work when the manager leaves the configuration, then delivers it on return", async () => {
+  const { store, add, advance } = setup();
+  const p = add({ managerId: other });
+  incident(store);
+  const wake = store.queue(projectId, p.id, p.obligation, "wake", store.now(), "decision").id;
+  const away = () => store.setConfig(projectId, "managers", [manager]);
+  const back = () => store.setConfig(projectId, "managers", [manager, other]);
+  away();
+  const wire = transport();
+  const sweep = createSweep(store, wire);
+  advance(2 * minute);
+  await sweep.sweep();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect(store.effect(wake)?.status).toBe("pending");
+  back();
+  advance(6 * minute);
+  const inFlight = transport({ send: vi.fn<Transport["send"]>(async (_project, _thread, _message, wanted) => {
+    away();
     expect(wanted()).toBe(false);
     return "obsolete";
   }) });
-  advance(minute);
-  await createSweep(store, toggled).sweep();
-  expect(toggled.send).toHaveBeenCalledTimes(1);
-  expect(store.effect(effectId(projectId, p.id, p.obligation, "wake", "decision"))?.status).toBe("failed");
-  expect(store.proposal(projectId, p.id).state).toBe("proposed");
+  await createSweep(store, inFlight).sweep();
+  expect(inFlight.send).toHaveBeenCalledTimes(1);
+  expect(store.effect(wake)?.status).toBe("pending");
+  back();
+  advance(6 * minute);
+  await sweep.sweep();
+  expect(wire.send).toHaveBeenCalledWith(projectId, other, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  expect(store.effect(wake)?.status).toBe("sent");
 });
 
-it("suppresses scheduled review runs and review delivery in incident-only mode", async () => {
-  const { store, add, setTime } = setup();
-  store.setConfig(projectId, "scheduleSkill", "example-review");
-  store.setConfig(projectId, "scheduleEnabled", true);
-  store.setConfig(projectId, "incidentOnly", true);
+it.each(["restored", "full mode"])("keeps a queued metric check and wake pending without their manager, then runs them when %s", async how => {
+  const { store, add, measuring, advance } = setup();
+  const p = measuring(add({ metric: { ...metric, command: "count" } }));
+  incident(store);
+  const metricId = store.queue(projectId, p.id, p.obligation, "metric", store.now(), "check").id;
+  const wakeId = store.queue(projectId, p.id, p.obligation, "wake", store.now(), "decision").id;
+  store.setConfig(projectId, "defaultManager", null);
+  store.setConfig(projectId, "managers", [other]);
   const wire = transport();
-  const list = () => store.listRuns(methods["run.list"].input.parse({ projectId })).items;
-  setTime(Date.parse("2026-11-01T05:30:00Z"));
+  advance(9 * minute);
   await createSweep(store, wire).sweep();
-  expect(list()).toEqual([]);
-  expect(store.config(projectId)).toMatchObject({ scheduleEnabled: true, scheduleSkill: "example-review" });
-  store.setConfig(projectId, "incidentOnly", false);
+  expect(wire.measure).not.toHaveBeenCalled();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect([metricId, wakeId].map(id => store.effect(id)?.status)).toEqual(["pending", "pending"]);
+  if (how === "restored") store.setConfig(projectId, "managers", [manager, other]);
+  else { store.setConfig(projectId, "defaultManager", other); store.setConfig(projectId, "incidentOnly", false); }
+  advance(5 * minute);
   await createSweep(store, wire).sweep();
-  expect(list()).toHaveLength(1);
-
-  const p = add();
-  requestReview(store, p, "hypothesis");
-  store.setConfig(projectId, "incidentOnly", true);
-  const delivery = transport();
-  await deliverReviews(store, delivery, async () => true);
-  expect(delivery.send).not.toHaveBeenCalled();
-  expect(delivery.notice).not.toHaveBeenCalled();
-  store.setConfig(projectId, "incidentOnly", false);
-  await deliverReviews(store, delivery, async () => true);
-  expect(delivery.send).toHaveBeenCalledTimes(1);
+  expect(wire.measure).toHaveBeenCalledOnce();
+  expect(store.measured(projectId, p.id)).toBe(true);
+  expect(wire.send).toHaveBeenCalledWith(projectId, manager, expect.stringContaining("deadline has arrived"), expect.any(Function));
+  expect([metricId, wakeId].map(id => store.effect(id)?.status)).toEqual(["sent", "sent"]);
 });
 
-it("refuses a stale owner-notice action after incident-only mode is turned on", async () => {
+it("fails queued work for a stale obligation or a disabled project even when its manager is missing", async () => {
   const { store, add, advance } = setup();
   const p = add();
+  incident(store);
+  const wake = store.queue(projectId, p.id, p.obligation, "wake", store.now(), "decision").id;
+  const stale = store.queue(projectId, p.id, p.obligation, "manual", store.now(), "check").id;
+  store.setConfig(projectId, "defaultManager", null);
+  store.setConfig(projectId, "managers", [other]);
   const wire = transport();
-  const sweep = createSweep(store, wire);
-  advance(5 * minute);
-  await sweep.sweep();
-  const tickId = effectId(projectId, p.id, p.obligation, "ownerNotice", "decision");
-  store.setConfig(projectId, "incidentOnly", true);
-  const run = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, wire.managerStatus);
-  await expect(run({ projectId, noticeId: "notice_" + tickId, tickId, source: "process-journal", action: "withdraw",
-    attemptId: randomUUID(), value: "Not needed" })).resolves.toMatchObject({ ok: false, message: expect.stringContaining("stale") });
-  expect(store.proposal(projectId, p.id).state).toBe("proposed");
+  advance(2 * minute);
+  await createSweep(store, wire).sweep();
+  expect(store.effect(wake)?.status).toBe("pending");
+  expect(store.effect(stale)?.status).toBe("failed");
+  store.setConfig(projectId, "enabled", false);
+  advance(10 * minute);
+  await createSweep(store, wire).sweep();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect(store.effect(wake)?.status).toBe("pending");
 });
 
+it("re-pends an in-flight metric when its manager leaves the configuration and measures after the return", async () => {
+  const { store, add, measuring, advance } = setup();
+  const p = measuring(add({ metric: { ...metric, command: "count" } }));
+  incident(store);
+  advance(minute);
+  const away = vi.fn(async () => { store.setConfig(projectId, "defaultManager", null); store.setConfig(projectId, "managers", [other]); return 0; });
+  await createSweep(store, transport({ measure: away })).sweep();
+  const metricId = effectId(projectId, p.id, p.obligation, "metric", "check");
+  expect(store.measured(projectId, p.id)).toBe(false);
+  expect(store.effect(metricId)?.status).toBe("pending");
+  store.setConfig(projectId, "managers", [manager, other]);
+  advance(6 * minute);
+  await createSweep(store, transport()).sweep();
+  expect(store.measured(projectId, p.id)).toBe(true);
+  expect(store.effect(metricId)?.status).toBe("sent");
+});
 
-it.each([false, true])("ignores an in-flight metric after incident-only is enabled (failure=%s)", async failure => {
+it("does not stage an owner notice when an allowed wake is unreachable in incident-only mode", async () => {
+  const { store, add, advance } = setup();
+  const p = add();
+  incident(store);
+  const wire = transport({ send: vi.fn<Transport["send"]>().mockResolvedValue("unreachable") });
+  advance(10 * minute);
+  await createSweep(store, wire).sweep();
+  expect(wire.send).toHaveBeenCalledTimes(1);
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "ownerNotice", "decision"))).toBeUndefined();
+  expect(wire.notice).not.toHaveBeenCalled();
+  const late = setup();
+  const q = late.add();
+  const toggled = transport({ send: vi.fn<Transport["send"]>(async () => { incident(late.store); return "unreachable"; }) });
+  late.advance(minute);
+  await createSweep(late.store, toggled).sweep();
+  expect(late.store.effect(effectId(projectId, q.id, q.obligation, "ownerNotice", "decision"))).toBeUndefined();
+});
+
+it("stops an escalation sent in full mode when incident-only mode is turned on during the send", async () => {
+  const { store, add, advance } = setup();
+  const p = add();
+  const wire = transport({ send: vi.fn<Transport["send"]>(async (_project, _thread, message, wanted) => {
+    if (!message.includes("is overdue")) return "sent";
+    incident(store);
+    expect(wanted()).toBe(false);
+    return "obsolete";
+  }) });
+  advance(3 * minute);
+  await createSweep(store, wire).sweep();
+  expect(wire.send).toHaveBeenCalledTimes(2);
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "manager", "decision"))?.status).toBe("failed");
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "ownerAsk", "decision"))?.status).toBe("pending");
+});
+
+it.each([false, true])("commits an in-flight metric in incident-only mode (failure=%s)", async failure => {
+  const { store, add, measuring, advance } = setup();
+  const p = measuring(add({ metric: { ...metric, command: "count" } }));
+  advance(minute);
+  const wire = transport({ measure: vi.fn(async () => {
+    incident(store);
+    if (failure) throw new Error("Metric unavailable");
+    return 0;
+  }) });
+  await createSweep(store, wire).sweep();
+  expect(store.measured(projectId, p.id)).toBe(!failure);
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "metric", "check"))?.status).toBe(failure ? "failed" : "sent");
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "manual", "check"))?.status === undefined).toBe(!failure);
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "ownerNotice", "check"))).toBeUndefined();
+});
+
+it.each([false, true])("drops an in-flight metric when the project is disabled (failure=%s)", async failure => {
   const { store, add, measuring, advance } = setup();
   const p = measuring(add({ metric: { ...metric, command: "count" } }));
   advance(minute);
   const before = store.events(projectId, p.id).events;
   const wire = transport({ measure: vi.fn(async () => {
-    store.setConfig(projectId, "incidentOnly", true);
+    store.setConfig(projectId, "enabled", false);
     if (failure) throw new Error("Metric unavailable");
     return 0;
   }) });
   await createSweep(store, wire).sweep();
-  expect(wire.measure).toHaveBeenCalledOnce();
   expect(store.measured(projectId, p.id)).toBe(false);
   expect(store.events(projectId, p.id).events).toEqual(before);
   expect(store.effect(effectId(projectId, p.id, p.obligation, "metric", "check"))?.status).toBe("failed");
   expect(store.effect(effectId(projectId, p.id, p.obligation, "manual", "check"))).toBeUndefined();
+});
+
+it("runs scheduled reviews in incident-only mode with an owner-discussion prompt and keeps the full-mode prompt", async () => {
+  const { store, setTime } = setup();
+  store.setConfig(projectId, "scheduleSkill", "example-review");
+  store.setConfig(projectId, "scheduleEnabled", true);
+  incident(store);
+  const list = () => store.listRuns(methods["run.list"].input.parse({ projectId })).items;
+  setTime(Date.parse("2026-11-01T05:30:00Z"));
+  const wire = transport();
+  await createSweep(store, wire).sweep();
+  const [run] = list();
+  expect(store.effect(effectId(projectId, run!.id, 1, "run", "run"))?.status).toBe("sent");
+  expect(wire.send).toHaveBeenCalledExactlyOnceWith(projectId, manager,
+    expect.stringContaining("only if you already discussed it with the owner"), expect.any(Function));
+  const full = setup();
+  full.store.setConfig(projectId, "scheduleSkill", "example-review");
+  full.store.setConfig(projectId, "scheduleEnabled", true);
+  full.setTime(Date.parse("2026-11-01T05:30:00Z"));
+  const fullWire = transport();
+  await createSweep(full.store, fullWire).sweep();
+  expect(vi.mocked(fullWire.send).mock.calls[0]![2]).toContain("Use stable submission keys with this run ID and record the outcome with run-finish.");
+});
+
+it("sends a scheduled run only to the current schedule manager in incident-only mode", async () => {
+  const { store } = setup();
+  store.setConfig(projectId, "scheduleSkill", "example-review");
+  store.setConfig(projectId, "scheduleEnabled", true);
+  incident(store);
+  store.stageRun(projectId, "2026-11-01", manager, "example-review");
+  store.setConfig(projectId, "scheduleManager", other);
+  const wire = transport();
+  await createSweep(store, wire).sweep();
+  expect(wire.send).not.toHaveBeenCalled();
+  expect(store.listRuns(methods["run.list"].input.parse({ projectId })).items[0]).toMatchObject({ status: "failed" });
+});
+
+it("suppresses review delivery and refuses stale owner-notice actions in incident-only mode", async () => {
+  const { store, add, advance } = setup();
+  const p = add();
+  requestReview(store, p, "hypothesis");
+  const wire = transport();
+  const sweep = createSweep(store, wire);
+  advance(5 * minute);
+  await sweep.sweep();
+  const tickId = effectId(projectId, p.id, p.obligation, "ownerNotice", "decision");
+  incident(store);
+  const delivery = transport();
+  await deliverReviews(store, delivery, async () => true);
+  expect(delivery.send).not.toHaveBeenCalled();
+  expect(delivery.notice).not.toHaveBeenCalled();
+  const run = createNoticeActionHandler(store, sweep.ownerNoticeApplicable, wire.managerStatus);
+  await expect(run({ projectId, noticeId: "notice_" + tickId, tickId, source: "process-journal", action: "withdraw",
+    attemptId: randomUUID(), value: "Not needed" })).resolves.toMatchObject({ ok: false, message: expect.stringContaining("stale") });
+  expect(store.proposal(projectId, p.id).state).toBe("proposed");
+  store.setConfig(projectId, "incidentOnly", false);
+  await deliverReviews(store, delivery, async () => true);
+  expect(delivery.send).toHaveBeenCalledTimes(1);
 });

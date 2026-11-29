@@ -12,7 +12,8 @@ import { createWorkBoard, workBoardApi } from "./work-board";
 type Caller = { kind: "cli"; threadId?: string } | { kind: "client" } | { kind: "plugin"; pluginId: string };
 
 const changed = "journal:changed";
-const incidentInstructions = "Record process failures in Process Journal in the same turn: title, failure, gap, links. Load the process-journal skill for commands.";
+const ordinaryIncidentInstructions = "Do not write to Process Journal; report a process failure to your manager";
+const managerIncidentInstructions = "Record Process Journal entries and goal proposals only after discussing them with the owner. Load the process-journal skill for commands.";
 const instructions = "Record process failures in Process Journal in the same turn. Keep each proposal's manager, next deadline, and measurement evidence current. Load the process-journal skill for commands. Handle wake-ups for your proposals and acknowledge owner questions in the journal.";
 
 export default function plugin(bb: BbPluginApi) {
@@ -137,7 +138,7 @@ export default function plugin(bb: BbPluginApi) {
   bb.background.service("process-journal-startup", { start: async () => { await tick(); } });
   bb.agents.contributeInstructions(({ projectId, threadId }) => {
     const c = store.config(projectId);
-    if (c.enabled && c.incidentOnly) return incidentInstructions;
+    if (c.enabled && c.incidentOnly) return c.managers.includes(threadId) ? managerIncidentInstructions : ordinaryIncidentInstructions;
     return c.enabled && c.managers.includes(threadId) ? instructions + " Submit proposals and kept results for independent review." : null;
   });
 
@@ -217,6 +218,7 @@ export default function plugin(bb: BbPluginApi) {
       return result;
     },
     "entry.add": (i: Input<"entry.add">, caller: Caller) => write(i, caller, async actor => {
+      store.requireCreator(i.projectId, actor);
       if (i.proposal) {
         await validManager(i.projectId, i.proposal.managerId ?? store.config(i.projectId).defaultManager);
         await commandConfigured(i.proposal.metric);
@@ -236,6 +238,7 @@ export default function plugin(bb: BbPluginApi) {
       return store.reviewTranslations(i, actor, new Map(verified));
     }),
     "proposal.add": (i: Input<"proposal.add">, caller: Caller) => write(i, caller, async actor => {
+      store.requireCreator(i.projectId, actor);
       await validManager(i.projectId, i.proposal.managerId ?? store.config(i.projectId).defaultManager);
       await commandConfigured(i.proposal.metric);
       return store.insertProposal(i, actor);
@@ -249,7 +252,8 @@ export default function plugin(bb: BbPluginApi) {
     "proposal.transition": (i: Input<"proposal.transition">, caller: Caller) => write(i, caller, async actor => {
       const p = store.proposal(i.projectId, i.proposalId, i.revision);
       const stage = i.transition.state === "applied" ? "hypothesis" : i.transition.state === "kept" ? "result" : null;
-      const identity = stage ? await verifyApproval(p, stage) : undefined;
+      const bypass = store.incidentManager(p, actor);
+      const identity = stage && !bypass ? await verifyApproval(p, stage) : undefined;
       const hypothesis = stage === "result" && identity ? await verifyApproval(p, "hypothesis") : undefined;
       return store.transition(i, actor, identity, hypothesis);
     }),

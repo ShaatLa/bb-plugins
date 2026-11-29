@@ -270,32 +270,86 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
   } finally { await harness.dispose(); }
 });
 
-it("records a proposal-free incident and sends minimal instructions in incident-only mode", async () => {
-  const projectId = "proj_example", threadId = "thr_example";
+it("sends split incident-only instructions and creates records only from a configured manager thread", async () => {
+  const projectId = "proj_example", threadId = "thr_example", ordinary = "thr_ordinary";
   const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
     threads: { get: async ({ threadId: id }) => makeThreadResponse({ id, projectId }) },
   } });
   harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  const add = { title: "Skipped check", failure: "A check was missed", gap: "Checklist had no owner" };
+  const proposal = { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
+    deadlineAt: Date.now() + 100_000, metric: { definition: "Count misses" } };
   try {
     plugin(bb);
-    const set = (id: string, key: string, value: unknown) => harness.callRpc("config.set", { projectId: id, key, value });
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    const text = (id: string) => harness.registrations.instructionProvider!({ projectId, threadId: id });
     expect(await harness.callRpc("config.get", { projectId, key: "incidentOnly" })).toBe(false);
-    await expect(set(projectId, "enabled", true)).rejects.toThrow(/default manager/);
-    await set(projectId, "incidentOnly", true);
-    await set(projectId, "enabled", true);
-    const text = harness.registrations.instructionProvider!({ projectId, threadId }) as string;
-    expect(text).toBe("Record process failures in Process Journal in the same turn: title, failure, gap, links. Load the process-journal skill for commands.");
-    expect(text).not.toMatch(/proposal|deadline|review|manager/i);
+    await expect(set("enabled", true)).rejects.toThrow(/default manager/);
+    await set("incidentOnly", true);
+    await set("enabled", true);
+    expect(text(threadId)).toBe("Do not write to Process Journal; report a process failure to your manager");
+    await set("managers", [threadId]);
+    expect(text(threadId)).toBe("Record Process Journal entries and goal proposals only after discussing them with the owner. Load the process-journal skill for commands.");
+    expect(text(ordinary)).toBe("Do not write to Process Journal; report a process failure to your manager");
     expect(harness.registrations.instructionProvider!({ projectId: "proj_other", threadId })).toBeNull();
-    const added = await harness.runCli(["entry-add", "--input", JSON.stringify({
-      title: "Skipped check", failure: "A check was missed", gap: "Checklist had no owner" })], { projectId, threadId });
+    const cli = (input: object, actor?: string) => harness.runCli(["entry-add", "--input", JSON.stringify(input)],
+      actor ? { projectId, threadId: actor } : { projectId });
+    const added = await cli(add, threadId);
     expect(added.exitCode, added.stdout).toBe(0);
     expect(JSON.parse(added.stdout!)).toMatchObject({ proposal: null });
+    for (const denied of [await cli(add, ordinary), await cli(add), await cli({ ...add, proposal })]) {
+      expect(denied.exitCode).toBe(1);
+      expect(JSON.parse(denied.stdout!)).toMatchObject({ error: { code: "invalid_actor" } });
+    }
+    await expect(harness.callRpc("entry.add", { projectId, ...add })).rejects.toThrow(/configured manager/);
+    await expect(harness.callRpc("entry.add", { projectId, ...add }, { experimental_caller: { kind: "plugin", pluginId: "example" } }))
+      .rejects.toThrow(/configured manager/);
     const listed = await harness.callRpc("entry.list", { projectId }) as { items: { title: string }[] };
-    expect(listed.items.map(item => item.title)).toEqual(["Skipped check"]);
-    await expect(harness.callRpc("entry.add", { projectId, title: "Another", failure: "Missed", gap: "No owner",
-      proposal: { title: "Assign owner", hypothesis: "Assignment helps", rollbackCondition: "Wrong owner",
-        deadlineAt: Date.now() + 100_000, metric: { definition: "Count misses" }, managerId: "thr_unknown" } })).rejects.toThrow();
-    await expect(set(projectId, "incidentOnly", false)).rejects.toThrow(/default manager/);
+    expect(listed.items).toHaveLength(1);
+    await set("defaultManager", threadId);
+    await set("incidentOnly", false);
+    expect(text(ordinary)).toBeNull();
+    expect(text(threadId)).toBe("Record process failures in Process Journal in the same turn. Keep each proposal's manager, next deadline, and measurement evidence current. Load the process-journal skill for commands. Handle wake-ups for your proposals and acknowledge owner questions in the journal. Submit proposals and kept results for independent review.");
+    await expect(harness.callRpc("entry.add", { projectId, ...add })).resolves.toBeTruthy();
+  } finally { await harness.dispose(); }
+});
+
+it("advances an own proposal in incident-only mode without verifying a reviewer", async () => {
+  const projectId = "proj_example", threadId = "thr_example", reviewerId = "thr_reviewer";
+  const requested: string[] = [];
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: { get: async ({ threadId: id }) => { requested.push(id); return makeThreadResponse({ id, projectId }); } },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  try {
+    plugin(bb);
+    const set = (key: string, value: unknown) => harness.callRpc("config.set", { projectId, key, value });
+    await set("managers", [threadId]);
+    await set("defaultManager", threadId);
+    await set("enabled", true);
+    async function cli(command: string, input: unknown, actor = threadId) {
+      const result = await harness.runCli([command, "--input", JSON.stringify(input)], { projectId, threadId: actor });
+      return { exitCode: result.exitCode, body: JSON.parse(result.stdout!) };
+    }
+    async function approved(title: string) {
+      const { body } = await cli("entry-add", { title, failure: "Skipped", gap: "No owner", proposal: { title: "Assign owner",
+        hypothesis: "Assignment helps", rollbackCondition: "Wrong owner", deadlineAt: Date.now() + 100_000, metric: { definition: "Count" } } });
+      const ref = { proposalId: body.proposal.id, revision: 1 };
+      await cli("review-assign", { ...ref, reviewerId, generation: 0, reason: "Independent reviewer" });
+      await cli("review-submit", { ...ref, generation: 1, baseVersion: 0, submission: { stage: "hypothesis" } });
+      const decided = await cli("review-decide", { proposalId: ref.proposalId, generation: 1, version: 1, stage: "hypothesis",
+        verdict: "approved", feedback: "Checked" }, reviewerId);
+      expect(decided.exitCode, JSON.stringify(decided.body)).toBe(0);
+      return { ...ref, transition: { state: "applied", reason: "Owner approved goal EXA-1", deadlineAt: Date.now() + 100_000 } };
+    }
+    const full = await approved("Full mode");
+    requested.length = 0;
+    expect(await cli("proposal-transition", full)).toMatchObject({ exitCode: 0, body: { state: "applied" } });
+    expect(requested).toContain(reviewerId);
+    const incident = await approved("Incident mode");
+    await set("incidentOnly", true);
+    requested.length = 0;
+    expect(await cli("proposal-transition", incident)).toMatchObject({ exitCode: 0, body: { state: "applied" } });
+    expect(requested).not.toContain(reviewerId);
   } finally { await harness.dispose(); }
 });
