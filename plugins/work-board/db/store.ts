@@ -2598,6 +2598,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     ).all(...taskIds).map((row) => [row.id, { projectId: row.project_id, status: row.status, lastActivityAt: row.at }]));
   }
 
+  /** The threads linked only as a parent fallback (the archived worker's parent), never a session the card chose. */
+  function parentFallbackThreadIds(taskId: string): Set<string> {
+    return new Set(db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND link_origin='parent'").all(taskId).map((row) => row.thread_id));
+  }
+
   function listTaskThreadsForProject(projectId: string): TaskThread[] {
     return db
       .prepare<[string], TaskThreadRow>(
@@ -2969,6 +2974,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     listTaskThreadsByThreadId,
     listLifecycleTaskThreads,
     listTaskThreads,
+    parentFallbackThreadIds,
     listTaskThreadsForProject,
     listTaskThreadsForTasks,
     listTaskActivity,

@@ -914,15 +914,48 @@ describe("refresh first, capped sweep and early delivery", () => {
 });
 
 describe("recipients", () => {
-  it("follows an archived worker to its parent and records a card without a session", async () => {
+  const notes = (f: ReturnType<typeof setup>, taskId: string) => f.store.tasks.listComments(taskId).filter((comment) => comment.body.includes("No live session to tell"));
+
+  it("tells a live lead, and records a card without a session on the card", async () => {
     const f = setup();
     const task = f.card();
     const lonely = f.card("Lonely", "in_review", "");
     await f.sync(green());
-    f.threads.threads.set("thr_worker", { archived: true, parent: "thr_parent" });
     await f.sync(red(b));
-    expect(f.to("thr_parent")).toEqual([`${task.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`]);
+    expect(f.to("thr_worker")).toEqual([`${task.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`]);
+    expect(notes(f, task.id)).toEqual([]);
     expect(f.deliveries().find((row) => row.task_id === lonely.id)).toMatchObject({ state: "no_recipient" });
+    expect(notes(f, lonely.id)).toHaveLength(1);
+    expect(notes(f, lonely.id)[0]!.body).toContain(`${lonely.key} · PR #7 CI red`);
+  });
+
+  it("does not follow an archived worker to the parent that was attached as a fallback link", async () => {
+    const f = setup();
+    const task = f.card();
+    await f.sync(green());
+    f.threads.threads.set("thr_worker", { archived: true, parent: "thr_parent" });
+    f.threads.threads.set("thr_parent", { status: "active" });
+    await f.sync(red(b));
+    expect(f.to("thr_parent")).toEqual([]);
+    expect(f.to("thr_worker")).toEqual([]);
+    expect(f.deliveries().find((row) => row.task_id === task.id)).toMatchObject({ state: "no_recipient" });
+    expect(notes(f, task.id)).toHaveLength(1);
+    await f.sync(red(c)); // the next event is dropped the same way, once each
+    expect(f.to("thr_parent")).toEqual([]);
+    expect(notes(f, task.id)).toHaveLength(2);
+  });
+
+  it("does not follow an archived designated owner to its parent either, and records the event on the card", async () => {
+    const f = setup();
+    const task = f.card("Owned", "in_review", "thr_author");
+    await f.sync(green());
+    expect(await f.harness.runCli(["pr", "link", task.key, "--url", URL, "--owner", "self"], { threadId: "thr_author" })).toMatchObject({ exitCode: 0 });
+    f.threads.threads.set("thr_author", { archived: true, parent: "thr_lead" });
+    f.threads.threads.set("thr_lead", { status: "active" });
+    await f.sync(red(b));
+    expect(f.to("thr_lead")).toEqual([]);
+    expect(f.deliveries().find((row) => row.task_id === task.id)).toMatchObject({ state: "no_recipient" });
+    expect(notes(f, task.id)).toHaveLength(1);
   });
 
   it("sends a done card only merge and post-merge events", async () => {
@@ -1504,7 +1537,7 @@ describe("PR message recipient", () => {
     for (const id of ["thr_s1", "thr_s2", "thr_c1", "thr_c2", "thr_n1", "thr_n2"]) expect(f.to(id)).toEqual([]);
   });
 
-  it("delivers held rows at once to an owner named with --owner, keeps the owner on relinks and rediscovery, and follows an archived owner to its parent", async () => {
+  it("delivers held rows at once to an owner named with --owner, and keeps the owner on relinks and rediscovery", async () => {
     const f = setup(), w = world(f);
     const task = f.card("Owned", "in_review", "thr_author");
     attach(f, task.id, "thr_reviewer");
@@ -1531,8 +1564,10 @@ describe("PR message recipient", () => {
     f.threads.threads.set("thr_author", { archived: true, parent: "thr_lead" });
     record(f, red(x));
     await f.events.drain();
-    expect(f.to("thr_lead")).toEqual([text(task.key, "eeeeeee")]);
+    // An archived owner hands over to nobody: not its parent, and not the reviewer either.
+    expect(f.to("thr_lead")).toEqual([]);
     expect(f.to("thr_reviewer")).toEqual([]);
+    expect(rows(f).at(-1)).toMatchObject({ state: "no_recipient" });
     expect(owner()).toBe("thr_author");
   });
 

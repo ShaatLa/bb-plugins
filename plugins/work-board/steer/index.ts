@@ -193,8 +193,8 @@ export async function deliverCommentToLatestAgent(
   }
 }
 
-/** The first candidate that can take a message; `candidates` grows with the parents of archived ones. Throws when a read fails. */
-export async function firstReachable(bb: BbPluginApi, candidates: string[], at: { threadId?: string } = {}, skipMissing = false): Promise<string | undefined> {
+/** The first candidate that can take a message; `candidates` grows with the parents of archived ones unless `climb` is false. Throws when a read fails. */
+export async function firstReachable(bb: BbPluginApi, candidates: string[], at: { threadId?: string } = {}, skipMissing = false, climb = true): Promise<string | undefined> {
   for (const threadId of candidates) {
     at.threadId = threadId;
     let thread: Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
@@ -208,7 +208,7 @@ export async function firstReachable(bb: BbPluginApi, candidates: string[], at: 
     if (isSideChatShapedThread(thread)) continue;
     if (thread.archivedAt != null || thread.deletedAt != null) {
       // An archived asker's work moved up to its parent, so the message follows it there.
-      if (thread.parentThreadId && !candidates.includes(thread.parentThreadId)) candidates.push(thread.parentThreadId);
+      if (climb && thread.parentThreadId && !candidates.includes(thread.parentThreadId)) candidates.push(thread.parentThreadId);
       continue;
     }
     if (thread.status === "stopping") continue;
@@ -224,11 +224,12 @@ export async function firstReachable(bb: BbPluginApi, candidates: string[], at: 
 export type PrRecipient = { threadId: string; linked?: string[] } | "hold" | undefined;
 
 /**
- * The session a PR message goes to: the explicitly designated owner when reachable (an archived one hands over to its parent), else
- * the card's only linked thread, else the one root of the card's session tree, else the one linked thread whose environment is on
- * the PR after a complete lookup. Anything else holds: a reviewer that checked out the branch, or a lookup that could not finish,
- * must not take the author's messages. `onPr` returns the linked threads on the PR, or null when the lookup is incomplete.
- * Throws when a thread read or the reconcile fails, so the row backs off.
+ * The session a PR message goes to: the card's lead, never through a parent. That is the explicitly designated owner when live, else the
+ * card's only linked thread, else the one root of the card's session tree, else the one linked thread whose environment is on the PR
+ * after a complete lookup. A thread counts only if it is live itself (an archived one does not hand over to its parent), and a link
+ * that is only a parent fallback is no candidate. Anything else holds: a reviewer that checked out the branch, or a lookup that could
+ * not finish, must not take the author's messages. `undefined` means no live lead: the message is not sent to anyone else. `onPr` returns
+ * the linked threads on the PR, or null when the lookup is incomplete. Throws when a thread read or the reconcile fails, so the row backs off.
  */
 export async function resolvePrRecipient(
   bb: BbPluginApi,
@@ -237,12 +238,14 @@ export async function resolvePrRecipient(
   pr: { ownerThreadId?: string; onPr: (threadIds: string[]) => Promise<Set<string> | null> },
 ): Promise<PrRecipient> {
   if (pr.ownerThreadId) {
-    const owner = await firstReachable(bb, [pr.ownerThreadId], {}, true);
-    if (owner) return { threadId: owner };
+    const owner = await firstReachable(bb, [pr.ownerThreadId], {}, true, false);
+    return owner ? { threadId: owner } : undefined;
   }
   // Reconciling first detaches archived threads (and attaches the parent fallback), so the count below is of live links.
   const reachable = (await reconcileTaskThreadsStrict(bb, store, taskId)).map((link) => link.threadId);
-  const linked = store.listTaskThreads(taskId).map((link) => link.threadId);
+  const all = store.listTaskThreads(taskId).map((link) => link.threadId);
+  const fallback = store.parentFallbackThreadIds(taskId);
+  const linked = all.filter((threadId) => !fallback.has(threadId));
   if (!linked.length) return undefined;
   let chosen = linked.length === 1 ? linked[0] : await treeRoot(bb, linked);
   if (!chosen) {
@@ -252,8 +255,8 @@ export async function resolvePrRecipient(
   if (!chosen) return "hold";
   // A stopping session is still the one the message belongs to, so the row waits for it instead of going elsewhere.
   if (!reachable.includes(chosen)) throw new Error(`Thread ${chosen} is stopping`);
-  const threadId = await firstReachable(bb, [chosen], {}, true);
-  return threadId ? { threadId, linked: [...linked].sort() } : undefined;
+  const threadId = await firstReachable(bb, [chosen], {}, true, false);
+  return threadId ? { threadId, linked: [...all].sort() } : undefined;
 }
 
 /**

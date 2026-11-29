@@ -629,7 +629,14 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
         if (recipient === "hold" || !recipient) {
           const settled = db.transaction(() => {
             if (!unchanged()) return false;
-            if (!recipient) return void own(row.id, ["claimed"], "no_recipient"), true;
+            if (!recipient) {
+              // No live lead: nobody else is told (not a parent, not the manager); the event is written on the card once instead.
+              if (own(row.id, ["claimed"], "no_recipient")) {
+                const task = tasks.getTask(row.task_id);
+                if (task) tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `${prEventText(row.kind, JSON.parse(row.payload), task.key)} No live session to tell.` });
+              }
+              return true;
+            }
             const until = row.held_until ? Date.parse(row.held_until) : Date.parse(row.created_at) + HOLD_MS;
             if (Date.now() >= until) return ambiguous(), true;
             own(row.id, ["claimed"], "awaiting_owner", {
