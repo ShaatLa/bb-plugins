@@ -40,6 +40,10 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     await set("managers", [threadId]);
     await set("defaultManager", threadId);
     await set("enabled", true);
+    await expect(set("scheduleManager", attached)).resolves.toBe(attached);
+    await expect(set("scheduleManager", outsider)).rejects.toThrow(/active thread in this project/);
+    await expect(set("defaultManager", attached)).rejects.toThrow(/must be in Managers/);
+    await expect(set("scheduleManager", null)).resolves.toBeNull();
     const configBefore = await harness.callRpc("config.get", { projectId });
     const readDisplay = () => harness.callRpc("config.get", { projectId, key: "boardDisplay" });
     const setDisplay = (expectedRevision: number) => set("boardDisplay", { expectedRevision, columns: null });

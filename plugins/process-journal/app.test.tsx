@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { act, cleanup, fireEvent, screen as documentScreen, waitFor, within } from "@testing-library/react";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, rpcContract, type Entry, type Proposal, type ReviewRound, type ReviewSummary } from "./contract";
 import { hiddenColumnsPath, proposalPath, reviewRunsPath } from "./paths";
@@ -8,6 +9,11 @@ import { defaultColumns } from "./status-display";
 import type { BoardColumnDisplay } from "./board-display-contract";
 
 Element.prototype.scrollIntoView ??= () => {};
+vi.stubGlobal("ResizeObserver", class {
+  observe() {}
+  unobserve() {}
+  disconnect() {}
+});
 
 afterEach(cleanup);
 
@@ -456,32 +462,55 @@ it("keeps invalid drafts, rejects stale revisions and preserves an untouched che
 
 it("uses existing config writes for schedule time, skill, and the enabled flag", async () => {
   const configSet = vi.fn((request: unknown) => methods["config.set"].input.parse(request).value);
+  const commands = vi.fn(async () => ({ commands: [
+    { name: "example-compound", source: "skill" as const, origin: "project" as const, description: "Review improvements", argumentHint: null },
+    { name: "weekly-review", source: "skill" as const, origin: "project" as const, description: null, argumentHint: null },
+    { name: "example-command", source: "command" as const, origin: "project" as const, description: null, argumentHint: null },
+  ] }));
   const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
     projects: () => [project],
     "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null } : configSchema.parse({
       enabled: true, defaultManager: managerId, managers: [managerId], scheduleTime: "02:00",
     }),
     "config.set": configSet,
+  }, sdk: {
+    threads: { get: async () => makeThreadResponse({ id: managerId, projectId, title: "Release manager", environmentId: "env_example", providerId: "codex" }) },
+    projects: { commands },
   } });
   const section = within(await screen.findByRole("region", { name: "Self-compound" }));
-  const scheduleSwitch = await section.findByRole("switch", { name: "Scheduled runs", checked: false }) as HTMLButtonElement;
+  const scheduleSwitch = await section.findByRole("switch", { name: "Enable Self-compound", checked: false }) as HTMLButtonElement;
   expect(scheduleSwitch.disabled).toBe(true);
   expect(section.getByText("Release manager")).toBeTruthy();
   expect(section.getByRole("link", { name: "Review runs" }).getAttribute("href")).toBe(reviewRunsPath(projectId));
-  fireEvent.change(section.getByLabelText("Daily local time"), { target: { value: "03:30" } });
-  fireEvent.click(section.getByRole("button", { name: "Save time" }));
+  const time = section.getByLabelText("Daily local time");
+  fireEvent.change(time, { target: { value: "03:30" } });
+  fireEvent.blur(time);
   await waitFor(() => expect(configSet).toHaveBeenCalledWith({ projectId, key: "scheduleTime", value: "03:30" }));
-  fireEvent.change(section.getByLabelText("Project skill"), { target: { value: "example-compound" } });
-  fireEvent.click(section.getByRole("button", { name: "Save skill" }));
+  const skill = section.getByRole("combobox", { name: "Project skill" }) as HTMLInputElement;
+  await waitFor(() => expect(skill.disabled).toBe(false));
+  expect(skill.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.focus(skill);
+  expect(skill.getAttribute("aria-expanded")).toBe("true");
+  fireEvent.change(skill, { target: { value: "unlisted" } });
+  fireEvent.blur(skill);
+  expect((await section.findByRole("alert")).textContent).toBe("Choose an available skill.");
+  expect(configSet).toHaveBeenCalledTimes(1);
+  fireEvent.change(skill, { target: { value: "example" } });
+  expect(section.queryByRole("option", { name: /example-command/ })).toBeNull();
+  fireEvent.click(await section.findByRole("option", { name: /example-compound/ }));
+  await waitFor(() => expect(scheduleSwitch.disabled).toBe(false));
+  fireEvent.change(skill, { target: { value: "weekly-review" } });
+  fireEvent.blur(skill);
   await waitFor(() => expect(scheduleSwitch.disabled).toBe(false));
   expect(section.getByText(/queue the latest eligible run immediately/)).toBeTruthy();
   fireEvent.click(scheduleSwitch);
-  expect(await section.findByRole("switch", { name: "Scheduled runs", checked: true })).toBe(scheduleSwitch);
+  expect(await section.findByRole("switch", { name: "Enable Self-compound", checked: true })).toBe(scheduleSwitch);
   fireEvent.click(scheduleSwitch);
-  expect(await section.findByRole("switch", { name: "Scheduled runs", checked: false })).toBe(scheduleSwitch);
+  expect(await section.findByRole("switch", { name: "Enable Self-compound", checked: false })).toBe(scheduleSwitch);
   expect((await section.findByRole("status")).textContent).toBe("Self-compound disabled.");
   expect(configSet.mock.calls.map(([call]) => call)).toEqual([
     { projectId, key: "scheduleTime", value: "03:30" }, { projectId, key: "scheduleSkill", value: "example-compound" },
+    { projectId, key: "scheduleSkill", value: "weekly-review" },
     { projectId, key: "scheduleEnabled", value: true }, { projectId, key: "scheduleEnabled", value: false },
   ]);
 });
@@ -499,8 +528,47 @@ it("ignores a late schedule read from another project and explains the missing r
   expect(await screen.findByDisplayValue("05:00")).toBeTruthy();
   await act(async () => { resolveFirst(configSchema.parse({ scheduleTime: "08:00", defaultManager: managerId })); });
   expect(screen.queryByDisplayValue("08:00")).toBeNull();
-  expect((screen.getByRole("switch", { name: "Scheduled runs", checked: false }) as HTMLButtonElement).disabled).toBe(true);
-  expect(screen.getByText("Unassigned")).toBeTruthy();
+  expect((screen.getByRole("switch", { name: "Enable Self-compound", checked: false }) as HTMLButtonElement).disabled).toBe(true);
+  expect(screen.getByText("No project manager configured.")).toBeTruthy();
+});
+
+it("searches active project sessions and restores the default schedule manager", async () => {
+  const alternate = makeThreadResponse({ id: "thr_schedule", projectId, title: "Nightly session", environmentId: "env_nightly", providerId: "codex" });
+  const manager = makeThreadResponse({ id: managerId, projectId, title: "Release manager", environmentId: "env_example", providerId: "codex" });
+  const elsewhere = makeThreadResponse({ id: "thr_elsewhere", projectId: "proj_other", title: "Other nightly session" });
+  const archived = makeThreadResponse({ id: "thr_archived", projectId, title: "Archived nightly session", archivedAt: 1 });
+  const list = vi.fn(async () => [manager, alternate, elsewhere, archived].map(thread => ({
+    ...thread,
+    activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 },
+    environmentBranchName: null, environmentHostId: null, environmentIsWorktree: null,
+    environmentName: null, environmentPath: null, environmentProviderId: null,
+    environmentWorkspaceDisplayKind: "other" as const, hasPendingInteraction: false,
+    runtime: { displayStatus: "idle" as const }, pinSortKey: null, queuedWork: "none" as const,
+  })));
+  const commands = vi.fn(async () => ({ commands: [] }));
+  const set = vi.fn(() => null);
+  const screen = renderSlot(app.settingsSections[0], {}, { experimental_rpcContract: rpcContract, rpc: {
+    projects: () => [project],
+    "config.get": request => methods["config.get"].input.parse(request).key === "boardDisplay" ? { revision: 0, columns: null }
+      : configSchema.parse({ enabled: true, defaultManager: managerId, managers: [managerId] }),
+    "config.set": set,
+  }, sdk: { threads: { list, get: async ({ threadId }) => threadId === alternate.id ? alternate : manager }, projects: { commands } } });
+  const useDefault = await screen.findByRole("switch", { name: "Use project's manager", checked: true });
+  fireEvent.click(useDefault);
+  expect(set).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Run session" }));
+  const search = await documentScreen.findByRole("combobox", { name: "Search sessions" });
+  fireEvent.change(search, { target: { value: "nightly" } });
+  expect(list).toHaveBeenCalledWith(expect.objectContaining({ projectId, archived: false }));
+  expect(documentScreen.queryByRole("option", { name: /Other nightly|Archived nightly|Release manager/ })).toBeNull();
+  fireEvent.click(await documentScreen.findByRole("option", { name: "Nightly session" }));
+  await waitFor(() => expect(set).toHaveBeenCalledWith({ projectId, key: "scheduleManager", value: alternate.id }));
+  await waitFor(() => expect(commands).toHaveBeenCalledWith({ projectId, environmentId: "env_nightly", provider: "codex" }));
+  fireEvent.click(useDefault);
+  expect(await screen.findByRole("switch", { name: "Use project's manager", checked: true })).toBe(useDefault);
+  expect(set.mock.calls).toEqual([
+    [{ projectId, key: "scheduleManager", value: alternate.id }], [{ projectId, key: "scheduleManager", value: null }],
+  ]);
 });
 
 it("opens Review runs directly for the configured project", async () => {

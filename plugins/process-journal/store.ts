@@ -72,9 +72,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   function setConfig(project: string, key: string, value: unknown) {
     assertNoSecretsInValue(value, "configuration");
     const next = configSchema.parse({ ...config(project), [key]: value });
-    for (const manager of [next.defaultManager, next.scheduleManager]) {
-      requireCondition(!manager || next.managers.includes(manager), "invalid_manager", "Default and scheduled managers must be in Managers");
-    }
+    requireCondition(!next.defaultManager || next.managers.includes(next.defaultManager), "invalid_manager", "Default manager must be in Managers");
     requireCondition(!next.enabled || next.defaultManager, "missing_default", "Set a default manager before enabling the journal");
     requireCondition(!next.scheduleEnabled || next.scheduleSkill && (next.scheduleManager || next.defaultManager),
       "missing_schedule", "Set the scheduled skill and a manager before enabling the schedule");

@@ -32,11 +32,11 @@ bb process-journal config get --project proj_example
 | `timeZone`, `checkTime` | Project timezone and the local check time used for a date-only Work Board edit. |
 | `graceMinutes`, `appliedMinutes` | Time between escalations and the initial deadline after Work Board confirms a fix. |
 | `boardProject` | Optional Work Board project ID. Use a linked or unlinked board scoped to this project. Work Board 0.108.0 or newer supplies guarded writes. |
-| `scheduleManager`, `scheduleSkill`, `scheduleTime` | Manager (defaults to the project's default manager), project skill, and local time of a review. |
+| `scheduleManager`, `scheduleSkill`, `scheduleTime` | Active session in the same project (defaults to the project's manager), project skill, and local time of a review. |
 | `catchUpMinutes`, `scheduleEnabled` | Frequency for checking missed runs and the schedule's independent enable switch. |
 | `scheduleCoveredThrough` | Optional local `YYYY-MM-DD` of the last occurrence covered by an earlier workflow. The journal starts after this date. |
 
-Use **Settings → Plugins → Process Journal → Self-compound** to set the daily time and the project skill that supplies the launch instructions. Save the skill and configure an effective manager before enabling the schedule. Enabling can queue the most recent eligible run immediately. **Review runs** in the settings opens the selected project's run history.
+Use **Settings → Plugins → Process Journal → Self-compound** to set the daily time and choose a skill from the run session's BB skill catalog. The time saves when you leave the field or press Enter, and a skill saves when selected or entered by exact name. **Use project’s manager** follows the project’s default manager. Turn it off and choose another active session in the project to override it. Enabling can queue the most recent eligible run immediately. **Review runs** opens the selected project's run history.
 
 The schedule queues the configured manager once for the most recent eligible local date. An active run blocks later dispatches until it has an outcome. **Review runs** shows each automatic review’s status and outcome and flags unfinished runs once another occurrence is due. The manager submits results from the assigned thread with stable keys and finishes the run. Use the local CLI to close an abandoned run with a reason.
 

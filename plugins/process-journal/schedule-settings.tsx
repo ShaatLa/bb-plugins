@@ -1,25 +1,41 @@
-import { useEffect, useId, useState } from "react";
+import { useEffect, useState } from "react";
 import { UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
-import type { Config, rpcContract } from "./contract";
+import { configSchema, type Config, type rpcContract } from "./contract";
 import { reviewRunsPath } from "./paths";
+import { scheduleInput, ScheduleSkillPicker, ScheduleThreadPicker, useScheduleCatalog } from "./schedule-pickers";
 
-const input = "min-w-0 rounded-md border border-border bg-background px-2.5 py-1.5 text-sm focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring";
-const button = `${input} hover:bg-muted disabled:opacity-50`;
 const message = (error: unknown) => error instanceof Error ? error.message : "The request failed";
-type ScheduleKey = "scheduleTime" | "scheduleSkill" | "scheduleEnabled";
+type ScheduleKey = "scheduleTime" | "scheduleSkill" | "scheduleEnabled" | "scheduleManager";
+
+function ScheduleSwitch({ label, checked, disabled, onChange }: {
+  label: string; checked: boolean; disabled: boolean; onChange: (checked: boolean) => void;
+}) {
+  const state = checked ? "checked" : "unchecked";
+  return <button type="button" role="switch" aria-label={label} aria-checked={checked} data-state={state} disabled={disabled}
+    className="inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-transparent shadow-xs transition-colors duration-150 outline-none hover:duration-0 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-foreground data-[state=unchecked]:border-input data-[state=unchecked]:bg-muted"
+    onClick={() => onChange(!checked)}>
+    <span aria-hidden data-state={state}
+      className="pointer-events-none block size-3 rounded-full bg-background transition-transform data-[state=checked]:translate-x-3 data-[state=unchecked]:bg-foreground" />
+  </button>;
+}
 
 export function ScheduleSettings({ projectId, managers }: {
   projectId: string; managers: { id: string; name: string }[];
 }) {
   const rpc = useRpc<typeof rpcContract>();
-  const switchId = useId();
   const [config, setConfig] = useState<Config>();
   const [time, setTime] = useState("");
   const [skill, setSkill] = useState("");
+  const [chooseSession, setChooseSession] = useState(false);
   const [busy, setBusy] = useState<ScheduleKey>();
   const [error, setError] = useState<{ key?: ScheduleKey; message: string }>();
   const [notice, setNotice] = useState("");
   const [attempt, setAttempt] = useState(0);
+  const runner = config?.scheduleManager ?? config?.defaultManager ?? null;
+  const catalog = useScheduleCatalog(projectId, runner);
+  const sessionName = catalog?.title ?? managers.find(candidate => candidate.id === runner)?.name ?? runner;
+  const skills = catalog?.skills;
+  const hasSavedSkill = skills?.some(candidate => candidate.name === config?.scheduleSkill) ?? false;
   useEffect(() => {
     let active = true;
     setError(undefined);
@@ -36,13 +52,17 @@ export function ScheduleSettings({ projectId, managers }: {
 
   async function save<K extends ScheduleKey>(key: K, value: Config[K]) {
     if (busy || !config) return;
+    if (config[key] === value) {
+      setError(current => current?.key === key ? undefined : current);
+      return;
+    }
     setBusy(key);
     setError(undefined);
     setNotice("");
     try {
       await rpc.call("config.set", { projectId, key, value });
       setConfig(current => current && { ...current, [key]: value });
-      if (key === "scheduleSkill") setSkill(String(value ?? ""));
+      if (key === "scheduleManager") setChooseSession(false);
       setNotice(key === "scheduleEnabled" ? (value ? "Self-compound enabled." : "Self-compound disabled.") : "Saved self-compound setting.");
     } catch (cause) {
       setError({ key, message: message(cause) });
@@ -51,64 +71,88 @@ export function ScheduleSettings({ projectId, managers }: {
     }
   }
 
-  const manager = config?.scheduleManager ?? config?.defaultManager;
-  const managerName = managers.find(candidate => candidate.id === manager)?.name ?? manager;
-  const switchState = config?.scheduleEnabled ? "checked" : "unchecked";
+  function commitTime(value: string) {
+    if (!configSchema.shape.scheduleTime.safeParse(value).success) {
+      setError({ key: "scheduleTime", message: "Enter a valid time." });
+      return;
+    }
+    void save("scheduleTime", value);
+  }
+
+  function commitSkill(value: string) {
+    const name = value.trim();
+    if (!name) {
+      if (config?.scheduleEnabled) {
+        setError({ key: "scheduleSkill", message: "Choose a skill while the schedule is enabled." });
+      } else void save("scheduleSkill", null);
+      return;
+    }
+    const matched = skills?.find(candidate => candidate.name === name);
+    if (!matched) {
+      setError({ key: "scheduleSkill", message: "Choose an available skill." });
+      return;
+    }
+    setSkill(matched.name);
+    void save("scheduleSkill", matched.name);
+  }
+
   function fieldError(key?: ScheduleKey) {
     return error && error.key === key ? <p role="alert" className="text-xs text-destructive">{error.message}</p> : null;
   }
 
+  const skillUnavailable = !!config?.scheduleSkill && !!skills && !hasSavedSkill;
+  const canEnable = !!runner && hasSavedSkill && skill === config?.scheduleSkill && !chooseSession;
   return <section aria-label="Self-compound" className="space-y-3 rounded-lg border border-border bg-card p-4">
-    <div className="flex flex-wrap items-center justify-between gap-2">
+    <div className="flex items-center justify-between gap-2">
       <h2 className="text-sm font-semibold">Self-compound</h2>
-      <UrlLink href={reviewRunsPath(projectId)} className="text-sm underline">Review runs</UrlLink>
+      {config && <ScheduleSwitch label="Enable Self-compound" checked={config.scheduleEnabled}
+        disabled={!!busy || !config.scheduleEnabled && !canEnable} onChange={value => void save("scheduleEnabled", value)} />}
     </div>
     {fieldError()}
     {!config && (error
-      ? <button className={button} type="button" onClick={() => setAttempt(value => value + 1)}>Reload schedule</button>
+      ? <button className={`${scheduleInput} hover:bg-state-hover`} type="button" onClick={() => setAttempt(value => value + 1)}>Reload schedule</button>
       : <p className="text-sm text-muted-foreground">Loading schedule…</p>)}
     {config && <>
-      <dl className="flex flex-wrap gap-x-6 gap-y-2 text-sm">
-        <div><dt className="text-xs text-muted-foreground">Project timezone</dt><dd>{config.timeZone}</dd></div>
-        <div><dt className="text-xs text-muted-foreground">Run manager</dt><dd className="break-all">{managerName ?? "Unassigned"}</dd></div>
-      </dl>
-      <form className="space-y-1" onSubmit={event => { event.preventDefault(); void save("scheduleTime", time); }}>
-        <div className="flex flex-wrap items-end gap-2">
-          <label className="flex flex-col gap-1 text-xs">Daily local time
-            <input className={input} type="time" required disabled={!!busy} value={time} onChange={event => setTime(event.target.value)} />
-          </label>
-          <button type="submit" className={button} disabled={!!busy || time === config.scheduleTime}>Save time</button>
-        </div>
+      {!config.scheduleEnabled && canEnable && <p className="text-xs text-muted-foreground">Enabling can queue the latest eligible run immediately.</p>}
+      {fieldError("scheduleEnabled")}
+      <div className="space-y-1">
+        <label className="flex w-fit flex-col gap-1 text-xs">Daily local time
+          <input className={scheduleInput} type="time" disabled={!!busy} value={time}
+            onChange={event => setTime(event.target.value)} onBlur={event => commitTime(event.currentTarget.value)}
+            onKeyDown={event => { if (event.key === "Enter") event.currentTarget.blur(); }} />
+        </label>
         {fieldError("scheduleTime")}
-      </form>
-      <form className="space-y-1" onSubmit={event => { event.preventDefault(); void save("scheduleSkill", skill.trim() || null); }}>
-        <div className="flex flex-wrap items-end gap-2">
-          <label className="flex flex-col gap-1 text-xs">Project skill
-            <input className={input} disabled={!!busy} value={skill} onChange={event => setSkill(event.target.value)} />
-          </label>
-          <button type="submit" className={button} disabled={!!busy || (skill.trim() || null) === config.scheduleSkill}>Save skill</button>
-        </div>
-        <p className="text-xs text-muted-foreground">The named project skill supplies the launch instructions.</p>
-        {fieldError("scheduleSkill")}
-      </form>
+      </div>
+      <div className="space-y-1">
+        <ScheduleSkillPicker value={skill} skills={skills} disabled={!!busy || !skills}
+          invalid={error?.key === "scheduleSkill" || skillUnavailable}
+          onChange={value => { setSkill(value); setError(current => current?.key === "scheduleSkill" ? undefined : current); }}
+          onCommit={commitSkill} />
+        {fieldError("scheduleSkill") ?? (skillUnavailable || catalog?.error
+          ? <p role="alert" className="text-xs text-destructive">{catalog?.error ?? "The saved skill is unavailable in this session."}</p>
+          : <p className="text-xs text-muted-foreground">The named project skill supplies the launch instructions.</p>)}
+      </div>
       <div className="space-y-1">
         <div className="flex items-center justify-between gap-3">
-          <label htmlFor={switchId} className="text-sm">Scheduled runs</label>
-          <button id={switchId} type="button" role="switch" aria-checked={config.scheduleEnabled} data-state={switchState}
-            aria-describedby={config.scheduleEnabled ? undefined : `${switchId}-hint`}
-            className="inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-transparent shadow-xs transition-colors duration-150 outline-none hover:duration-0 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-foreground data-[state=unchecked]:border-input data-[state=unchecked]:bg-muted"
-            disabled={!!busy || !config.scheduleEnabled && !(config.scheduleSkill && manager)}
-            onClick={() => void save("scheduleEnabled", !config.scheduleEnabled)}>
-            <span aria-hidden data-state={switchState}
-              className="pointer-events-none block size-3 rounded-full bg-background transition-transform data-[state=checked]:translate-x-3 data-[state=unchecked]:bg-foreground" />
-          </button>
+          <span className="text-sm">Use project’s manager</span>
+          <ScheduleSwitch label="Use project's manager" checked={!config.scheduleManager && !chooseSession} disabled={!!busy}
+            onChange={useDefault => {
+              if (!useDefault) setChooseSession(true);
+              else if (config.scheduleManager) void save("scheduleManager", null);
+              else setChooseSession(false);
+            }} />
         </div>
-        {!config.scheduleEnabled && <p id={`${switchId}-hint`} className="text-xs text-muted-foreground">
-          {config.scheduleSkill && manager ? "Enabling can queue the latest eligible run immediately." : "Save a project skill and configure a run manager before enabling."}
-        </p>}
-        {fieldError("scheduleEnabled")}
+        {config.scheduleManager || chooseSession
+          ? <ScheduleThreadPicker projectId={projectId} label={config.scheduleManager ? sessionName ?? "Choose a session" : "Choose a session"}
+              disabled={!!busy} onPick={id => void save("scheduleManager", id)} />
+          : <p className="text-xs text-muted-foreground">{sessionName ?? "No project manager configured."}</p>}
+        {chooseSession && !config.scheduleManager && <p className="text-xs text-muted-foreground">The project manager stays assigned until you choose a session.</p>}
+        {fieldError("scheduleManager")}
       </div>
       {notice && <p role="status" className="text-sm text-muted-foreground">{notice}</p>}
     </>}
+    <div className="border-t border-border-hairline pt-3">
+      <UrlLink href={reviewRunsPath(projectId)} className="text-sm underline">Review runs</UrlLink>
+    </div>
   </section>;
 }
