@@ -162,6 +162,9 @@ describe("queue store", () => {
     await expect(f.call("queueReport", { projectId: f.project.id })).rejects.toThrow();
     const result = await f.host.harness.runCli(["queue", "report", "--project", "EXA"]);
     expect(result.exitCode).not.toBe(0);
+    const help = await f.host.harness.runCli(["queue", "--help"]);
+    expect(JSON.stringify(help)).toContain("remove");
+    expect(JSON.stringify(help)).not.toMatch(/report|trial/);
   });
 });
 

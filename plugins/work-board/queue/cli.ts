@@ -37,7 +37,6 @@ export function queueCliCommands(host: QueueCliHost) {
       ["add", "Put a card into a thread's queue (appends unless --position)"],
       ["move", "Move a queued card to another place"],
       ["remove", "Take a card out of its queue"],
-      ["report", "Compare cards with and without queues (the trial)"],
     ]),
     "queue list": cliCommand({
       summary: "Show an executor thread's queue in order",
