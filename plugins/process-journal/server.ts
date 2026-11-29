@@ -1,8 +1,8 @@
 import { cliCommand, defineCli, experimental_PluginRpcRefusal, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
+import { isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
 import { SecretDetectedError } from "./secret-guard";
-import { boardDisplayMigration, createStore, JournalError, requireCondition, versionOne } from "./store";
+import { boardDisplayMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActionContract, ownerNoticeMigration, type ManagerStatus } from "./notice-actions";
 import { reviewMigration, type ReviewIdentity } from "./reviews";
@@ -16,7 +16,7 @@ const instructions = "Record process failures in Process Journal in the same tur
 
 export default function plugin(bb: BbPluginApi) {
   const db = bb.storage.database();
-  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration, ownerNoticeMigration]);
+  bb.storage.migrate(db, [versionOne, boardDisplayMigration, reviewMigration, ownerNoticeMigration, entryEditMigration]);
   const store = createStore(db);
   const boardApi = workBoardApi(bb);
   const board = createWorkBoard(store, boardApi, p => verifyApproval(p, "hypothesis"));
@@ -102,7 +102,7 @@ export default function plugin(bb: BbPluginApi) {
     requireCondition(lineage, "reviewer_unverified", "Reviewer ancestry is unavailable");
     store.reviews.lineage(reviewerId, lineage.ancestorIds);
   }
-  async function verifyReviewer(p: Proposal, reviewerId: string, active: boolean): Promise<ReviewIdentity> {
+  async function verifyReviewer(p: Proposal, reviewerId: string, active: boolean, recordEvidence = true): Promise<ReviewIdentity> {
     const links = store.links(p.projectId, p.id).map(link => link.taskId).sort();
     try {
       const [, ...attachments] = await Promise.all([
@@ -116,7 +116,7 @@ export default function plugin(bb: BbPluginApi) {
       ] as const);
       // The attachment RPC exposes preset names, which cannot establish executor roles.
       const executors = attachments.flatMap(({ taskThreads }) => taskThreads.map(row => row.threadId));
-      store.reviews.recordLinkedExecutors(p, executors);
+      if (recordEvidence) store.reviews.recordLinkedExecutors(p, executors);
       return { reviewerId, links, executors };
     } catch (error) {
       if (error instanceof JournalError) throw error;
@@ -238,6 +238,18 @@ export default function plugin(bb: BbPluginApi) {
       return store.addEntry(i, actor);
     }),
     "entry.list": (i: Input<"entry.list">) => store.listEntries(i),
+    "entry.update": (i: Input<"entry.update">, caller: Caller) => write(i, caller, actor => store.updateEntry(i, actor)),
+    "entry.history": (i: Input<"entry.history">) => store.entryHistory(i),
+    "entry.reviewTranslations": (i: Input<"entry.reviewTranslations">, caller: Caller) => write(i, caller, async actor => {
+      requireCondition(actor.startsWith("thr_"), "invalid_actor", "Confirm translations from an independent project thread");
+      const linked = i.translations.map(item => ({ entryId: item.entryId,
+        proposals: store.reviewableTranslation(i.projectId, item).linked.filter(p => isOpen(p.state)) }));
+      if (linked.every(row => row.proposals.length === 0)) await verifyLineage(i.projectId, actor, true);
+      const verified = await Promise.all(linked.map(async ({ entryId, proposals }) => [entryId,
+        await Promise.all(proposals.map(async p => ({ proposalId: p.id, revision: p.revision, identity: await verifyReviewer(p, actor, true, false) }))),
+      ] as const));
+      return store.reviewTranslations(i, actor, new Map(verified));
+    }),
     "proposal.add": (i: Input<"proposal.add">, caller: Caller) => write(i, caller, async actor => {
       await validManager(i.projectId, i.proposal.managerId ?? store.config(i.projectId).defaultManager);
       await commandConfigured(i.proposal.metric);
@@ -303,7 +315,14 @@ export default function plugin(bb: BbPluginApi) {
       key, async (input: never, context: { experimental_caller: Exclude<Caller, { kind: "cli" }> }) => {
         try { return await fn(input, context.experimental_caller); }
         catch (error) {
-          if (error instanceof JournalError && (error.code === "review_required" || key.startsWith("review."))) {
+          if (error instanceof JournalError && ["entry.update", "entry.history", "entry.reviewTranslations"].includes(key)) {
+            throw new experimental_PluginRpcRefusal({
+              code: error.code === "entry_missing" ? "not_found" :
+                ["stale_revision", "stale_review", "translation_not_pending"].includes(error.code) ? "conflict" : "forbidden",
+              message: error.message, issues: [{ message: error.code }],
+            });
+          }
+          if (error instanceof JournalError && (["review_required", "translation_pending"].includes(error.code) || key.startsWith("review."))) {
             throw new experimental_PluginRpcRefusal({
               code: ["invalid_actor", "reviewer_conflict"].includes(error.code) ? "forbidden" : "conflict",
               message: error.message, issues: [{ message: error.code }],
@@ -328,9 +347,14 @@ export default function plugin(bb: BbPluginApi) {
       : known ? (error as Error).message : "Operation failed. Check the configuration and try again.";
     return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: { code, message } }) };
   }
+  const entryCommandHelp: Record<string, string> = {
+    "entry.update": "Edit one entry field with a revision check (entryId, revision, patch)",
+    "entry.history": "Read entry edit history (entryId, optional beforeRevision and limit)",
+    "entry.reviewTranslations": "Confirm or reject a batch of pending entry translations from an independent project thread",
+  };
   const commands = Object.fromEntries(Object.entries(methods).filter(([key]) => !key.startsWith("config.")).map(([key, method]) => [
     key.replaceAll(".", "-").replace(/[A-Z]/g, letter => "-" + letter.toLowerCase()),
-    cliCommand({ summary: `Process Journal ${key}`, options: { project, input, json }, async run(i, ctx) {
+    cliCommand({ summary: entryCommandHelp[key] ?? `Process Journal ${key}`, options: { project, input, json }, async run(i, ctx) {
       try {
         const args = z.record(z.string(), z.unknown()).parse(JSON.parse(i.options.input ?? "{}"));
         const parsed = method.input.parse(key === "projects" ? args : { ...args, projectId: i.options.project ?? ctx.projectId ?? args.projectId });

@@ -46,7 +46,7 @@ const now = Date.now();
 const project = { id: projectId, name: "Example project", timeZone: "UTC",
   managers: [{ id: managerId, name: "Release manager", reachable: true }, { id: other, name: "Quality manager", reachable: true }] };
 const entry: Entry = { id: "entry_example", projectId, title: "Missed approval", failure: "No approval before release",
-  gap: "The checklist accepted a pending approval", links: [], createdAt: now, createdBy: managerId };
+  gap: "The checklist accepted a pending approval", links: [], revision: 1, createdAt: now, createdBy: managerId };
 const proposal: Proposal = { id: "proposal_example", entryId: entry.id, projectId, title: "Require approval", hypothesis: "Require review before release",
   rollbackCondition: "Review time exceeds the limit", links: [], metric: { definition: "Count misses", unit: "misses", baseline: 2, target: 0 },
   managerId, state: "measuring", checkAt: now - 10000, deadlineAt: now - 2000, revision: 4, obligation: 3, createdAt: now, updatedAt: now };
@@ -76,6 +76,60 @@ const fixture = () => ({
       observation: { value: 0, note: "**Verified evidence**" }, unit: "misses" }] })),
   "proposal.update": vi.fn(() => ({ ...proposal, managerId: other, revision: 5 })),
   "proposal.transition": vi.fn(() => ({ ...proposal, state: "kept" as const, revision: 6 })),
+});
+
+it("autosaves a marked entry translation and loads the audit history on demand", async () => {
+  const newTitle = "Revisión omitida";
+  const rpc = { ...fixture(), "entry.update": vi.fn(() => ({ ...entry, title: newTitle, revision: 2, translationPending: true })),
+    "entry.history": vi.fn(() => ({ nextBeforeRevision: null, items: [{ revision: 2, at: now, actor: "BB client",
+      field: "title", previous: entry.title, value: newTitle, translation: true }],
+      pendingTranslation: { baseRevision: 1, revision: 2, before: { title: entry.title, failure: entry.failure, gap: entry.gap, links: [] } } })) };
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+  const section = within(await screen.findByRole("region", { name: "Process failure" }));
+  fireEvent.click(section.getByRole("button", { name: "Edit entry title" }));
+  const title = section.getByRole("textbox", { name: "Entry title" });
+  fireEvent.change(title, { target: { value: newTitle } });
+  const translation = section.getByRole("checkbox", { name: "This is a translation" });
+  fireEvent.blur(title, { relatedTarget: translation });
+  expect(rpc["entry.update"]).not.toHaveBeenCalled();
+  fireEvent.click(translation);
+  fireEvent.blur(translation);
+  expect(await section.findByRole("heading", { name: newTitle })).toBeTruthy();
+  expect(section.getByRole("status").textContent).toContain("Translation pending");
+  expect(rpc["entry.update"]).toHaveBeenCalledExactlyOnceWith({ projectId, entryId: entry.id, revision: 1,
+    patch: { title: newTitle }, translation: true });
+  fireEvent.click(section.getByRole("button", { name: "Edit failure description" }));
+  const failure = section.getByRole("textbox", { name: "Failure description" });
+  fireEvent.change(failure, { target: { value: "Temporary draft" } });
+  fireEvent.keyDown(failure, { key: "Escape" });
+  expect(section.queryByRole("textbox", { name: "Failure description" })).toBeNull();
+  expect(rpc["entry.update"]).toHaveBeenCalledTimes(1);
+  expect(rpc["entry.history"]).not.toHaveBeenCalled();
+  fireEvent.click(section.getByText("Entry history"));
+  const comparison = within(await section.findByRole("region", { name: "Pending translation comparison" }));
+  expect(comparison.getByText(entry.title)).toBeTruthy();
+  expect(comparison.getByText(newTitle)).toBeTruthy();
+  expect(rpc["entry.history"]).toHaveBeenCalledWith(expect.objectContaining({ projectId, entryId: entry.id, limit: 25 }));
+});
+
+it("keeps the draft on an entry edit conflict without resubmitting it against a newer revision", async () => {
+  const rpc = { ...fixture(), "entry.update": vi.fn(async () => { throw new Error("Entry changed. Reload it and try again"); }) };
+  const refreshed = { ...rpc["proposal.detail"](), entry: { ...entry, gap: "Updated by another editor", revision: 2 } };
+  const screen = renderSlot(app.navPanels[0], { subPath: `${projectId}/${proposal.id}` }, { experimental_rpcContract: rpcContract, rpc });
+  const section = within(await screen.findByRole("region", { name: "Process failure" }));
+  fireEvent.click(section.getByRole("button", { name: "Edit process gap" }));
+  const gap = section.getByRole("textbox", { name: "Process gap" }) as HTMLTextAreaElement;
+  fireEvent.change(gap, { target: { value: "Local draft" } });
+  fireEvent.keyDown(gap, { key: "Enter", ctrlKey: true });
+  expect((await section.findByRole("alert")).textContent).toContain("Entry changed");
+  rpc["proposal.detail"].mockReturnValue(refreshed);
+  fireEvent.click(section.getByRole("button", { name: "Reload entry" }));
+  expect(await section.findByText(refreshed.entry.gap)).toBeTruthy();
+  expect(gap.value).toBe("Local draft");
+  fireEvent.blur(gap);
+  expect(rpc["entry.update"]).toHaveBeenCalledExactlyOnceWith({ projectId, entryId: entry.id, revision: 1, patch: { gap: "Local draft" } });
+  fireEvent.click(section.getByRole("button", { name: "Discard draft" }));
+  expect(section.queryByRole("textbox", { name: "Process gap" })).toBeNull();
 });
 
 it("opens the existing proposal URL as its own page with the entry, observations and revision-checked actions", async () => {

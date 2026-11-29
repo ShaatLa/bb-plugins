@@ -31,10 +31,22 @@ const check = z.object({ checkAt: time, deadlineAt: time }).strict();
 const proposalCreate = proposalFields.extend({
   links: proposalFields.shape.links.default([]), managerId: managerId.optional(), deadlineAt: time, key: id.optional(),
 }).strict();
+const entryLinks = z.array(link).max(20);
+const entryFields = z.object({ title, failure: text, gap: text, links: entryLinks });
+const entryRef = scope.extend({ entryId: id });
 export const entrySchema = scope.extend({
-  id, title, failure: text, gap: text, links: z.array(link).max(20),
-  createdAt: time, createdBy: z.string(), runId: id.optional(),
+  ...entryFields.shape, id, revision, createdAt: time, createdBy: z.string(), runId: id.optional(),
+  translationPending: z.literal(true).optional(),
 });
+const entryAudit = z.object({ revision, at: time, actor: z.string() });
+const translationMark = z.literal(true).optional();
+const translationVerdict = z.enum(["confirmed", "rejected"]);
+const entryEditSchema = z.discriminatedUnion("field", [
+  entryAudit.extend({ field: z.enum(["title", "failure", "gap"]), previous: text, value: text, translation: translationMark }),
+  entryAudit.extend({ field: z.literal("links"), previous: entryLinks, value: entryLinks, translation: translationMark }),
+  entryAudit.extend({ field: z.literal("translation"), verdict: translationVerdict, feedback: text.optional() }),
+]);
+const pendingTranslation = z.object({ baseRevision: revision, revision, before: entryFields });
 export const proposalSchema = proposalFields.extend({
   id, entryId: id, projectId: id, managerId, state, revision, obligation: revision,
   deadlineAt: time, checkAt: time.nullable(), createdAt: time, updatedAt: time,
@@ -124,11 +136,20 @@ export const methods = {
   "config.get": action(scope.extend({ key: keyName.optional() }), z.unknown()),
   "config.set": action(scope.extend({ key: keyName, value: z.unknown() }), z.unknown()),
   "entry.add": action(scope.extend({
-    title, failure: text, gap: text, links: z.array(link).max(20).default([]),
+    ...entryFields.shape, links: entryLinks.default([]),
     key: id.optional(), runId: id.optional(), proposal: proposalCreate.optional(),
   }), z.object({ entry: entrySchema, proposal: proposalSchema.nullable() })),
-  "entry.list": action(scope.extend({ ...pagination, unproposed: z.boolean().optional() }),
+  "entry.list": action(scope.extend({ ...pagination, unproposed: z.boolean().optional(), translationPending: z.boolean().optional() }),
     z.object({ items: z.array(entrySchema), nextOffset: z.number().int().nullable() })),
+  "entry.update": action(entryRef.extend({ revision, translation: translationMark, patch: entryFields.partial().strict()
+    .refine(patch => Object.keys(patch).length === 1 && Object.values(patch)[0] !== undefined, "Edit exactly one entry field") }), entrySchema),
+  "entry.history": action(entryRef.extend({ beforeRevision: revision.optional(), limit: pagination.limit }),
+    z.object({ items: z.array(entryEditSchema), nextBeforeRevision: revision.nullable(), pendingTranslation: pendingTranslation.optional() })),
+  "entry.reviewTranslations": action(scope.extend({
+    translations: z.array(z.object({ entryId: id, revision, verdict: translationVerdict }).strict()).min(1).max(25)
+      .refine(items => new Set(items.map(item => item.entryId)).size === items.length, "Choose each entry once"),
+    feedback: text.optional(),
+  }), z.object({ entries: z.array(entrySchema) })),
   "proposal.add": action(scope.extend({ entryId: id, proposal: proposalCreate, runId: id.optional() }), proposalSchema),
   "proposal.update": action(edit.extend({ patch: proposalFields.partial().extend({
     managerId: managerId.optional(), checkAt: time.optional(), deadlineAt: time.optional(),
@@ -173,6 +194,9 @@ export const methods = {
 };
 export const rpcContract = defineRpcContract(methods);
 export type Entry = z.infer<typeof entrySchema>;
+export type EntryEdit = z.infer<typeof entryEditSchema>;
+export type EntryFields = z.infer<typeof entryFields>;
+export type PendingTranslation = z.infer<typeof pendingTranslation>;
 export type Proposal = z.infer<typeof proposalSchema>;
 export type JournalEvent = z.infer<typeof eventSchema>;
 export type BoardLink = z.infer<typeof boardLinkSchema>;

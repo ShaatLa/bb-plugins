@@ -211,6 +211,7 @@ export function createWorkBoard(
           if (current.state !== "proposed" || current.revision !== p.revision
             || store.config(projectId).boardProject !== cfg.boardProject
             || store.links(projectId, p.id).map(l => l.taskId).join() !== links.map(l => l.taskId).join()) return;
+          if (store.entry(projectId, current.entryId).translationPending) return;
           if (store.waitingForHypothesis(current)) {
             store.queue(projectId, p.id, current.obligation, "manager", store.now(), "review");
             return;

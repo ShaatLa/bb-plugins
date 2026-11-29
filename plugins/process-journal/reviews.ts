@@ -42,6 +42,8 @@ type StoreParts = {
   db: Database;
   now: () => number;
   entry: (project: string, id: string) => Entry;
+  reviewEntry: (project: string, id: string) => Entry;
+  entryHashesEquivalent: (project: string, entry: string, a: string, b: string) => boolean;
   proposal: (project: string, id: string, revision?: number) => Proposal;
   links: (project: string, id: string) => BoardLink[];
   metricIdentity: (p: Proposal) => string;
@@ -53,15 +55,24 @@ type Work = { round: ReviewRound; next: number; notice: number };
 const hash = (value: unknown) => createHash("sha256").update(JSON.stringify(value)).digest("hex");
 const executorEvidence = (thread: string) => `Verified linked fix executor: ${thread}`;
 
-export function createReviewStore({ db, now, entry, proposal, links, metricIdentity, event }: StoreParts) {
+function entrySnapshot(source: Entry) {
+  return { id: source.id, title: source.title, failure: source.failure, gap: source.gap,
+    links: [...new Set(source.links)].sort() };
+}
+
+export function entryContentChanged(previous: Entry, next: Entry) {
+  return entryFingerprint(previous) !== entryFingerprint(next);
+}
+export const entryFingerprint = (entry: Entry) => hash(entrySnapshot(entry));
+
+export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEquivalent, proposal, links, metricIdentity, event }: StoreParts) {
   function experiment(p: Proposal) {
-    const source = entry(p.projectId, p.entryId);
+    const source = reviewEntry(p.projectId, p.entryId);
     const { definition, unit, baseline, target, command } = p.metric;
     return {
       title: p.title, hypothesis: p.hypothesis, rollbackCondition: p.rollbackCondition,
       metric: { definition, unit, baseline, target, command }, links: [...new Set(p.links)].sort(),
-      entry: { id: source.id, title: source.title, failure: source.failure, gap: source.gap,
-        links: [...new Set(source.links)].sort() },
+      entry: entrySnapshot(source),
     };
   }
   function legacy(p: Proposal) {
@@ -128,18 +139,30 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
     requireCondition(!conflicts(p, identity.reviewerId, additional), "reviewer_conflict",
       "Choose a reviewer independent of the author, managers and executors");
   }
+  function independentOfEditors(reviewerId: string, actors: string[]) {
+    const related = db.prepare(`WITH RECURSIVE ancestry(thread) AS (
+      SELECT @reviewer UNION SELECT a.parent FROM proposal_review_ancestry a JOIN ancestry x ON x.thread=a.child
+    ) SELECT 1 FROM ancestry WHERE thread IN (SELECT value FROM json_each(@actors))`).get({ reviewer: reviewerId, actors: JSON.stringify(actors) });
+    requireCondition(!related, "reviewer_conflict", "Choose a reviewer independent of the entry author and translation editors");
+  }
+  function requireTranslationResolved(p: Proposal) {
+    requireCondition(!entry(p.projectId, p.entryId).translationPending, "translation_pending", "The entry translation needs independent confirmation");
+  }
   function hypothesisApproval(p: Proposal): ReviewRound | null {
     const round = latest(p, "hypothesis");
     return round?.status === "approved" && currentRound(p, round) ? round : null;
   }
   function currentRound(p: Proposal, round: ReviewRound): boolean {
-    if (hash(round.snapshot.experiment) !== hash(experiment(p))) return false;
+    const current = experiment(p);
+    const reviewed = round.snapshot.experiment;
+    if (hash(reviewed) !== hash(current) &&
+      (hash({ ...reviewed, entry: current.entry }) !== hash(current) ||
+        !entryHashesEquivalent(p.projectId, p.entryId, hash(reviewed.entry), hash(current.entry)))) return false;
     if (isOpen(p.state) && conflicts(p, round.reviewerId)) return false;
     if (round.snapshot.stage === "hypothesis") return true;
-    if (round.snapshot.hypothesisHash !== hash(round.snapshot.experiment)) return false;
     const approval = hypothesisApproval(p);
-    return approval ? round.snapshot.hypothesisVersion === approval.version
-      : legacy(p) && round.snapshot.hypothesisVersion === null;
+    return approval ? round.snapshot.hypothesisVersion === approval.version && round.snapshot.hypothesisHash === approval.hash
+      : legacy(p) && round.snapshot.hypothesisVersion === null && round.snapshot.hypothesisHash === hash(reviewed);
   }
   function summary(p: Proposal): ReviewSummary {
     const reviewer = assignment(p);
@@ -166,11 +189,13 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
       participant(next, previous.managerId);
       participant(next, next.managerId);
     }
-    if (hash(experiment(previous)) === hash(experiment(next))) return;
-    participant(next, actor);
-    db.prepare("DELETE FROM proposal_review_legacy WHERE project=? AND proposal=?").run(next.projectId, next.id);
-    retire(next, "hypothesis");
-    retire(next, "result");
+    if (hash(experiment(previous)) !== hash(experiment(next))) retireExperiment(next, actor);
+  }
+  function retireExperiment(p: Proposal, actor?: string) {
+    if (actor) participant(p, actor);
+    db.prepare("DELETE FROM proposal_review_legacy WHERE project=? AND proposal=?").run(p.projectId, p.id);
+    retire(p, "hypothesis");
+    retire(p, "result");
   }
   function submitSnapshot(
     p: Proposal, current: Assignment, actor: string, snapshot: ReviewRound["snapshot"], version: number,
@@ -206,6 +231,7 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
   const submit = db.transaction((i: Input<"review.submit">, actor: string, identity: ReviewIdentity, hypothesis?: ReviewIdentity) => {
     const p = proposal(i.projectId, i.proposalId, i.revision);
     requireCondition(isOpen(p.state) && p.managerId === actor, "invalid_actor", "Submit a review from the proposal manager thread");
+    requireTranslationResolved(p);
     const current = assignment(p);
     const stage = i.submission.stage;
     const previous = latest(p, stage);
@@ -249,6 +275,7 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
     "stale_review", "The submitted review is no longer pending");
     requireCondition(current.reviewerId === actor && identity.reviewerId === actor,
       "invalid_actor", "Only the assigned reviewer can record a verdict from their thread");
+    requireTranslationResolved(p);
     independent(p, identity);
     if (i.stage === "result" && (hypothesisApproval(p) || !legacy(p))) guard(p, "hypothesis", hypothesis);
     assertNoSecretsInValue(i.feedback, "review feedback");
@@ -260,6 +287,7 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
     return round?.status === "approved" && currentRound(p, round) ? round : null;
   }
   function guard(p: Proposal, stage: ReviewStage, identity?: ReviewIdentity, actor?: string) {
+    requireTranslationResolved(p);
     const approved = approval(p, stage);
     requireCondition(approved && identity?.reviewerId === approved.reviewerId && identity.version === approved.version,
       "review_required", `An independent approval of the current ${stage} is required`);
@@ -291,5 +319,5 @@ export function createReviewStore({ db, now, entry, proposal, links, metricIdent
       WHERE json_extract(body,'$.delivery')='sending'`).run();
   }
   return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, independent, lineage, participant, recordLinkedExecutors,
-    proposalEdited, retireClosed, pending, wanted, save, notified, recover };
+    independentOfEditors, proposalEdited, retireExperiment, retireClosed, pending, wanted, save, notified, recover };
 }

@@ -96,3 +96,11 @@ bb process-journal fix-create --project proj_example --input '{"proposalId":"pro
 ```
 
 See [the Process Journal skill](skills/process-journal/SKILL.md) for mutation payloads.
+
+Use the pencil beside a field in the proposal's Process failure section to edit its entry. Leaving the field saves it. Entry history shows who edited each field and its earlier values. An entry shared by several proposals updates on all of them.
+
+With `entry-update` (`entry.update` over RPC), pass the entry revision and one field in `patch`. Start from the revision returned by `entry-list` or `proposal-detail` (1 for existing unedited entries). If the write returns `stale_revision`, reload and check the current value before reapplying. `entry-history` (`entry.history`) returns revisions newest first with the prior and updated values. Follow `nextBeforeRevision` as `beforeRevision` to page.
+
+A material entry edit advances the linked open proposals' revisions and supersedes pending and approved review rounds. Applied and Measuring proposals need a current independent hypothesis approval before result review or Kept. The edit preserves proposal dates, state and observations. Closed proposals retain the recorded review snapshots and verdicts.
+
+Mark a faithful translation in the editor or set `translation: true` in `entry-update`. The entry displays its revised text and pending confirmation. It keeps the earlier approvals and legacy exemptions while approval-dependent actions wait. An independent project thread can list pending entries with `entry-list --input '{"translationPending":true}'`, compare the current values to `pendingTranslation.before` in `entry-history`, and confirm or reject up to 25 entries in one `entry-review-translations` call. Confirmed translations carry reviews forward. Rejected translations keep the edited text and follow the material-edit review rules.

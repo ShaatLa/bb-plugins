@@ -1,7 +1,51 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { expect, it } from "vitest";
-import type { Proposal } from "./contract";
+import type { Entry, Proposal } from "./contract";
 import plugin from "./server";
+
+it("edits entries through CLI and RPC with scoped actor and conflict errors", async () => {
+  const projectId = "proj_example", threadId = "thr_example", reviewerId = "thr_reviewer";
+  const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
+    threads: {
+      get: async ({ threadId: id }) => makeThreadResponse({ id, projectId: [threadId, reviewerId].includes(id) ? projectId : "proj_other" }),
+      experimental_listAncestors: async ({ threadIds }) => ({ threads: threadIds.map(id => ({ threadId: id, ancestorIds: [] })) }),
+    },
+  } });
+  harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
+  try {
+    plugin(bb);
+    await harness.callRpc("config.set", { projectId, key: "managers", value: [threadId] });
+    await harness.callRpc("config.set", { projectId, key: "defaultManager", value: threadId });
+    await harness.callRpc("config.set", { projectId, key: "enabled", value: true });
+    const { entry } = await harness.callRpc("entry.add", { projectId, title: "Missed check", failure: "Skipped", gap: "No owner" }) as { entry: Entry };
+    const update = { entryId: entry.id, revision: 1, patch: { failure: "Check was skipped" } };
+    const editAs = (actor: string) => harness.runCli(["entry-update", "--input", JSON.stringify(update)], { projectId, threadId: actor });
+    const denied = await editAs("thr_other");
+    expect(JSON.parse(denied.stdout!)).toMatchObject({ error: { code: "invalid_actor" } });
+    const accepted = await editAs(threadId);
+    expect(accepted.exitCode).toBe(0);
+    expect(JSON.parse(accepted.stdout!)).toMatchObject({ id: entry.id, revision: 2, failure: "Check was skipped" });
+    await expect(harness.callRpc("entry.update", { projectId, ...update })).rejects.toMatchObject({ code: "conflict", issues: [{ message: "stale_revision" }] });
+    await expect(harness.callRpc("entry.update", { projectId, ...update, revision: 2, patch: { gap: "No checklist owner" } }))
+      .resolves.toMatchObject({ revision: 3 });
+    const history = await harness.runCli(["entry-history", "--input", JSON.stringify({ entryId: entry.id, limit: 2 })], { projectId });
+    expect(JSON.parse(history.stdout!)).toMatchObject({ nextBeforeRevision: null, items: [
+      { revision: 3, actor: "BB client", field: "gap", previous: "No owner", value: "No checklist owner" },
+      { revision: 2, actor: threadId, field: "failure", previous: "Skipped", value: "Check was skipped" },
+    ] });
+    await expect(harness.callRpc("entry.history", { projectId: "proj_other", entryId: entry.id })).rejects
+      .toMatchObject({ code: "not_found", issues: [{ message: "entry_missing" }] });
+    await expect(harness.callRpc("entry.update", { projectId, entryId: entry.id, revision: 3, translation: true,
+      patch: { gap: "Lista sin responsable" } })).resolves.toMatchObject({ revision: 4, translationPending: true });
+    const batch = { translations: [{ entryId: entry.id, revision: 4, verdict: "confirmed" }] };
+    await expect(harness.callRpc("entry.reviewTranslations", { projectId, ...batch })).rejects.toMatchObject({ code: "forbidden" });
+    const review = (actor: string) => harness.runCli(["entry-review-translations", "--input", JSON.stringify(batch)], { projectId, threadId: actor });
+    const verdict = await review(reviewerId);
+    expect(verdict.exitCode, verdict.stdout).toBe(0);
+    expect(JSON.parse(verdict.stdout!).entries[0]).toMatchObject({ id: entry.id, revision: 5, gap: "Lista sin responsable" });
+    expect(JSON.parse(verdict.stdout!).entries[0]).not.toHaveProperty("translationPending");
+  } finally { await harness.dispose(); }
+});
 
 it("shares config, authenticated CLI attribution, persisted state and RPC reads", async () => {
   const projectId = "proj_example", threadId = "thr_example";

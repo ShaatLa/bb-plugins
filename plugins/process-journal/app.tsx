@@ -4,6 +4,7 @@ import type { z } from "zod";
 import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-contract";
 import type { methods, rpcContract } from "./contract";
 import { JournalCheckbox, JournalSelect } from "./controls";
+import { EntryEditor } from "./entry-editor";
 import { proposalMissingMessage } from "./errors";
 import { forgetPanelProposal, journalPanelTab, openJournalProposal, useJournalPanelReturn } from "./journal-panel";
 import { isOpen, states, type BoardState, type State } from "./states";
@@ -506,7 +507,7 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
       ? <p role="alert">{loadError.message} <button className={button} onClick={refresh}>Retry</button></p> : <p>Loading proposal…</p>}
   </section>;
   const { entry, proposal: p } = detail;
-  const canKeep = detail.measured && detail.review?.result?.status === "approved";
+  const canKeep = !entry.translationPending && detail.measured && detail.review?.result?.status === "approved";
   const edit = { ...ref, revision: p.revision };
   const timeline = [...detail.events, ...extra];
   const observations = timeline.filter(event => event.observation);
@@ -553,15 +554,8 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
       <div className="min-w-0 space-y-3">
         <section className={detailPanel} aria-label="Process failure">
           <h3 className={detailHeading}>Process failure</h3>
-          <div className={`${detailText} space-y-1`}>
-            <h4 className="font-medium">{entry.title}</h4>
-            <Markdown content={entry.failure} />
-          </div>
-          <div className={detailCallout}>
-            <h4 className="font-medium">Process gap</h4>
-            <div className={detailText}><Markdown content={entry.gap} /></div>
-          </div>
-          <ProposalEvidenceLinks links={entry.links} threadId={p.managerId} />
+          <EntryEditor key={entry.id} entry={entry} date={date} refresh={refresh}
+            renderLinks={links => <ProposalEvidenceLinks links={links} threadId={p.managerId} />} />
         </section>
         <section className={detailPanel} aria-label="Fix hypothesis">
           <h3 className={detailHeading}>Fix hypothesis</h3>
@@ -614,7 +608,8 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
             onClick={() => setDecision("reverted")}>Revert</button>
         </div>
         {p.state === "measuring" && detail.measured && !canKeep &&
-          <p className="mt-2 text-xs text-muted-foreground">An independent result approval is required to keep this proposal.</p>}
+          <p className="mt-2 text-xs text-muted-foreground">{entry.translationPending
+            ? "Confirm the entry translation before keeping this proposal." : "An independent result approval is required to keep this proposal."}</p>}
         {decision && <div className="mt-2 space-y-2">
           <label className="block">Reason
             <textarea className={`${input} mt-1 block w-full`} required maxLength={8000} value={reason} onChange={event => setReason(event.target.value)} />

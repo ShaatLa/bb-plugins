@@ -1,12 +1,12 @@
 import { createHash, randomUUID } from "node:crypto";
 import type { Database } from "better-sqlite3";
 import {
-  boardDisplaySchema, boardDisplayWriteSchema, configSchema, isOpen, type BoardLink, type Config, type Entry, type Input, type JournalEvent,
-  type Observation, type Proposal, type Run, type State, type Transition,
+  boardDisplaySchema, boardDisplayWriteSchema, configSchema, isOpen, type BoardLink, type Config, type Entry, type EntryEdit, type Input, type JournalEvent,
+  type Observation, type PendingTranslation, type Proposal, type Run, type State, type Transition,
 } from "./contract";
 import { proposalMissingMessage, requireCondition } from "./errors";
 import { createNoticeStore } from "./notice-actions";
-import { createReviewStore, type ReviewIdentity } from "./reviews";
+import { createReviewStore, entryContentChanged, entryFingerprint, type ReviewIdentity } from "./reviews";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { cutoff, occurrence } from "./time";
 
@@ -59,9 +59,28 @@ export type Effect = {
   next: number; status: "pending" | "sending" | "sent" | "uncertain" | "failed"; tries: number;
 };
 
+export const entryEditMigration = `
+CREATE TABLE IF NOT EXISTS entry_edits (
+  project TEXT NOT NULL, entry TEXT NOT NULL, revision INTEGER NOT NULL, body TEXT NOT NULL,
+  PRIMARY KEY(project,entry,revision)
+);
+CREATE TABLE IF NOT EXISTS entry_pending_translations (
+  project TEXT NOT NULL, entry TEXT NOT NULL, body TEXT NOT NULL, PRIMARY KEY(project,entry)
+);
+CREATE TABLE IF NOT EXISTS entry_review_hashes (
+  project TEXT NOT NULL, entry TEXT NOT NULL, hash TEXT NOT NULL, PRIMARY KEY(project,entry,hash)
+);
+`;
+
+function readEntry(row: unknown): Entry {
+  const body = parse<Entry>(row);
+  return { ...body, revision: body.revision ?? 1 };
+}
+
 export { JournalError, requireCondition } from "./errors";
 
 type EventData = Omit<JournalEvent, "seq" | "at">;
+type TranslationProposal = { proposalId: string; revision: number; identity: ReviewIdentity };
 
 export function createStore(db: Database, now: () => number = Date.now) {
   function config(project: string): Config {
@@ -101,7 +120,27 @@ export function createStore(db: Database, now: () => number = Date.now) {
   function entry(project: string, id: string) {
     const row = db.prepare("SELECT body FROM entries WHERE project=? AND id=?").get(project, id);
     requireCondition(row, "entry_missing", "Entry does not exist in this project");
-    return parse<Entry>(row);
+    return readEntry(row);
+  }
+  function pendingTranslation(e: Entry): PendingTranslation | undefined {
+    if (!e.translationPending) return undefined;
+    const row = db.prepare("SELECT body FROM entry_pending_translations WHERE project=? AND entry=?").get(e.projectId, e.id);
+    requireCondition(row, "translation_not_pending", "The pending translation record is unavailable");
+    return { ...parse<Omit<PendingTranslation, "revision">>(row), revision: e.revision };
+  }
+  function reviewEntry(project: string, id: string) {
+    const current = entry(project, id);
+    return { ...current, ...pendingTranslation(current)?.before };
+  }
+  function entryHashesEquivalent(project: string, id: string, a: string, b: string) {
+    if (a === b) return true;
+    const row = db.prepare("SELECT count(*) AS count FROM entry_review_hashes WHERE project=? AND entry=? AND hash IN (?, ?)")
+      .get(project, id, a, b) as { count: number };
+    return row.count === 2;
+  }
+  function entryProposals(project: string, id: string) {
+    return db.prepare("SELECT body FROM proposals WHERE project=? AND json_extract(body,'$.entryId')=? ORDER BY id")
+      .all(project, id).map(parse<Proposal>);
   }
   function findProposal(project: string, id: string) {
     const row = db.prepare("SELECT body FROM proposals WHERE project=? AND id=?").get(project, id);
@@ -176,13 +215,126 @@ export function createStore(db: Database, now: () => number = Date.now) {
     if (previous) {
       const created = db.prepare(`SELECT body FROM proposals WHERE project=? AND json_extract(body,'$.entryId')=?
         ORDER BY updated,id LIMIT 1`).get(project, id);
-      return { entry: parse<Entry>(previous), proposal: created ? parse<Proposal>(created) : null };
+      return { entry: readEntry(previous), proposal: created ? parse<Proposal>(created) : null };
     }
     if (input.runId) ensureActiveRun(project, input.runId, actor);
     assertNoSecretsInValue(input, "entry");
-    const e = { ...fields, id, projectId: project, createdAt: now(), createdBy: actor };
+    const e = { ...fields, id, projectId: project, revision: 1, createdAt: now(), createdBy: actor };
     db.prepare("INSERT INTO entries VALUES (?,?,?)").run(project, id, json(e));
     return { entry: e, proposal: first ? addProposal(project, id, { ...first, key: first.key ?? "first" }, actor, input.runId) : null };
+  });
+  function saveEntry(e: Entry, audit: EntryEdit) {
+    db.prepare("UPDATE entries SET body=? WHERE project=? AND id=?").run(json(e), e.projectId, e.id);
+    db.prepare("INSERT INTO entry_edits VALUES (?,?,?,?)").run(e.projectId, e.id, e.revision, json(audit));
+  }
+  function clearPending(e: Entry) {
+    delete e.translationPending;
+    db.prepare("DELETE FROM entry_pending_translations WHERE project=? AND entry=?").run(e.projectId, e.id);
+  }
+  function clearEntryEquivalence(e: Entry) {
+    db.prepare("DELETE FROM entry_review_hashes WHERE project=? AND entry=?").run(e.projectId, e.id);
+  }
+  function translationEditors(e: Entry, baseRevision: number) {
+    const rows = db.prepare(`SELECT DISTINCT json_extract(body,'$.actor') AS actor FROM entry_edits
+      WHERE project=? AND entry=? AND revision>? AND json_extract(body,'$.translation')=1`)
+      .all(e.projectId, e.id, baseRevision) as { actor: string }[];
+    return rows.map(row => row.actor);
+  }
+  function recordEntryChange(linked: Proposal[], audit: EntryEdit, change: Pick<JournalEvent, "kind" | "message">,
+    revisionChanged: boolean, materialEditors?: string[]) {
+    for (const p of linked) {
+      event(p.projectId, p.id, { ...change, actor: audit.actor }, audit.at);
+      if (revisionChanged && isOpen(p.state)) {
+        if (materialEditors) {
+          for (const editor of materialEditors) reviews.participant(p, editor);
+          reviews.retireExperiment(p);
+        }
+        save({ ...p, revision: p.revision + 1, updatedAt: audit.at });
+      }
+    }
+  }
+  const updateEntry = db.transaction((i: Input<"entry.update">, actor: string) => {
+    const { projectId, entryId, patch } = i;
+    const previous = entry(projectId, entryId);
+    requireCondition(previous.revision === i.revision, "stale_revision", "Entry changed. Reload it and try again");
+    assertNoSecretsInValue(patch, "entry");
+    const next = { ...previous, ...patch };
+    const field = Object.keys(patch)[0] as Exclude<EntryEdit["field"], "translation">;
+    if (json(previous[field]) === json(next[field])) return previous;
+    const at = now();
+    next.revision++;
+    const auditData = { revision: next.revision, at, actor, ...(i.translation ? { translation: true as const } : {}) };
+    const audit: EntryEdit = field === "links" ? { ...auditData, field, previous: previous.links, value: next.links }
+      : { ...auditData, field, previous: previous[field], value: next[field] };
+    const material = entryContentChanged(previous, next);
+    let materialEditors: string[] | undefined;
+    if (material && i.translation && !previous.translationPending) {
+      const { title, failure, gap, links } = previous;
+      db.prepare("INSERT INTO entry_pending_translations VALUES (?,?,?)").run(projectId, entryId,
+        json({ baseRevision: previous.revision, before: { title, failure, gap, links } }));
+      next.translationPending = true;
+    } else if (material && !i.translation) {
+      const pending = pendingTranslation(previous);
+      materialEditors = pending ? [actor, ...translationEditors(previous, pending.baseRevision)] : [actor];
+      if (pending) clearPending(next);
+      clearEntryEquivalence(next);
+    }
+    saveEntry(next, audit);
+    const description = i.translation ? `Updated entry ${field} as translation` : `Updated entry ${field}`;
+    recordEntryChange(entryProposals(projectId, entryId), audit,
+      { kind: "entry_updated", message: `${description} (revision ${next.revision})` }, material, materialEditors);
+    return next;
+  });
+  function entryHistory(i: Input<"entry.history">) {
+    const pending = pendingTranslation(entry(i.projectId, i.entryId));
+    const rows = db.prepare(`SELECT body FROM entry_edits WHERE project=? AND entry=?
+      AND (? IS NULL OR revision<?) ORDER BY revision DESC LIMIT ?`)
+      .all(i.projectId, i.entryId, i.beforeRevision ?? null, i.beforeRevision ?? null, i.limit + 1).map(parse<EntryEdit>);
+    const items = rows.slice(0, i.limit);
+    return { items, nextBeforeRevision: rows.length > i.limit ? items.at(-1)!.revision : null, ...(pending && { pendingTranslation: pending }) };
+  }
+  function reviewableTranslation(project: string, item: Input<"entry.reviewTranslations">["translations"][number]) {
+    const current = entry(project, item.entryId);
+    requireCondition(current.revision === item.revision, "stale_revision", "Entry changed. Reload it and try again");
+    const pending = pendingTranslation(current);
+    requireCondition(pending, "translation_not_pending", "The entry has no pending translation");
+    return { current, pending, linked: entryProposals(project, item.entryId) };
+  }
+  const reviewTranslations = db.transaction((i: Input<"entry.reviewTranslations">, actor: string, verified: Map<string, TranslationProposal[]>) => {
+    assertNoSecretsInValue(i.feedback, "translation review");
+    const checked = i.translations.map(item => {
+      const scope = reviewableTranslation(i.projectId, item);
+      const open = scope.linked.filter(p => isOpen(p.state));
+      const identities = verified.get(item.entryId);
+      requireCondition(identities && identities.length === open.length, "stale_review", "Linked proposals changed. Reload the translation");
+      const editors = translationEditors(scope.current, scope.pending.baseRevision);
+      reviews.independentOfEditors(actor, [scope.current.createdBy, ...editors]);
+      for (const p of open) {
+        const verified = identities.find(candidate => candidate.proposalId === p.id);
+        requireCondition(verified && p.revision === verified.revision && verified.identity.reviewerId === actor,
+          "stale_review", "Linked proposals changed. Reload the translation");
+        reviews.independent(p, verified.identity);
+      }
+      return { ...scope, editors, verdict: item.verdict };
+    });
+    const at = now();
+    return { entries: checked.map(({ current, pending, linked, editors, verdict }) => {
+      const next = { ...current, revision: current.revision + 1 };
+      clearPending(next);
+      if (verdict === "confirmed") {
+        const remember = db.prepare("INSERT OR IGNORE INTO entry_review_hashes VALUES (?,?,?)");
+        remember.run(i.projectId, next.id, entryFingerprint({ ...current, ...pending.before }));
+        remember.run(i.projectId, next.id, entryFingerprint(current));
+      } else {
+        clearEntryEquivalence(next);
+      }
+      const audit = { revision: next.revision, at, actor, field: "translation", verdict, ...(i.feedback && { feedback: i.feedback }) } as const;
+      saveEntry(next, audit);
+      const message = `Entry translation ${verdict} (revision ${next.revision})`;
+      recordEntryChange(linked, audit, { kind: "entry_translation", message: i.feedback ? `${message}\n${i.feedback}` : message },
+        true, verdict === "rejected" ? editors : undefined);
+      return next;
+    }) };
   });
   function editProposal(i: Input<"proposal.update">, actor: string, managerVerified = false) {
     const p = proposal(i.projectId, i.proposalId, i.revision);
@@ -272,8 +424,10 @@ export function createStore(db: Database, now: () => number = Date.now) {
   function listEntries(i: Input<"entry.list">) {
     const rows = db.prepare(`SELECT e.body FROM entries e WHERE e.project=? AND
       (?=0 OR NOT EXISTS(SELECT 1 FROM proposals p WHERE p.project=e.project AND json_extract(p.body,'$.entryId')=e.id))
+      AND (? IS NULL OR COALESCE(json_extract(e.body,'$.translationPending'),0)=?)
       ORDER BY json_extract(e.body,'$.createdAt') DESC,e.id LIMIT ? OFFSET ?`)
-      .all(i.projectId, Number(Boolean(i.unproposed)), i.limit + 1, i.offset).map(parse<Entry>);
+      .all(i.projectId, Number(Boolean(i.unproposed)), i.translationPending === undefined ? null : Number(i.translationPending),
+        Number(i.translationPending ?? false), i.limit + 1, i.offset).map(readEntry);
     return { items: rows.slice(0, i.limit), nextOffset: rows.length > i.limit ? i.offset + i.limit : null };
   }
   function list(i: Input<"list">) {
@@ -295,7 +449,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     const count = i.withTotal ? db.prepare(`SELECT COUNT(*) AS total ${from}`).get(args) as { total: number } : undefined;
     return { ...count, timeZone: c.timeZone, items: rows.slice(0, i.limit).map(row => {
       const proposal = parse<Proposal>(row);
-      return { proposal, entry: JSON.parse(row.entry) as Entry, nextAt: row.nextAt, review: reviews.summary(proposal),
+      return { proposal, entry: readEntry({ body: row.entry }), nextAt: row.nextAt, review: reviews.summary(proposal),
         overdue: isOpen(proposal.state) && row.nextAt <= at };
     }), nextOffset: rows.length > i.limit ? i.offset + i.limit : null };
   }
@@ -327,7 +481,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
     return save({ ...p, checkAt: at, revision: p.revision + 1, obligation: p.obligation + 1, updatedAt: now() });
   }
   function waitingForHypothesis(p: Proposal) {
-    if (p.state !== "proposed" || reviews.approval(p, "hypothesis")) return false;
+    if (p.state !== "proposed" || entry(p.projectId, p.entryId).translationPending || reviews.approval(p, "hypothesis")) return false;
     const cards = links(p.projectId, p.id);
     return cards.length > 0 && cards.every(card => card.status === "Done" || card.status.endsWith(" · PR merged"));
   }
@@ -408,9 +562,10 @@ export function createStore(db: Database, now: () => number = Date.now) {
     db.prepare("INSERT INTO run_scans VALUES (?,?) ON CONFLICT(project) DO UPDATE SET at=excluded.at").run(project, at);
     return true;
   }
-  const reviews = createReviewStore({ db, now, entry, proposal, links, event, metricIdentity });
+  const reviews = createReviewStore({ db, now, entry, reviewEntry, entryHashesEquivalent, proposal, links, event, metricIdentity });
   return {
     db, now, reviews, notices: createNoticeStore(db), config, configuredProjects, setConfig, boardDisplay, setBoardDisplay: setBoardDisplay.immediate, entry, findProposal, proposal, openProposals, linkedProposals, addEntry, insertProposal,
+    updateEntry: updateEntry.immediate, entryHistory, reviewableTranslation, reviewTranslations: reviewTranslations.immediate,
     update, reassignFromNotice, changeState, transition, measure, recordMeasurement, comment, measured, event, events, list, listEntries, digest,
     links, saveLink, adjustCheck, waitingForHypothesis, queue, pending, inFlight, effect, claim, settle, discard, ack, acknowledged,
     run, saveRun, stageRun, finishRun, listRuns, scanSchedule,
