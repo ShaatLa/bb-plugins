@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { Config, rpcContract } from "./contract";
 import { reviewRunsPath } from "./paths";
@@ -12,6 +12,7 @@ export function ScheduleSettings({ projectId, managers }: {
   projectId: string; managers: { id: string; name: string }[];
 }) {
   const rpc = useRpc<typeof rpcContract>();
+  const switchId = useId();
   const [config, setConfig] = useState<Config>();
   const [time, setTime] = useState("");
   const [skill, setSkill] = useState("");
@@ -52,6 +53,7 @@ export function ScheduleSettings({ projectId, managers }: {
 
   const manager = config?.scheduleManager ?? config?.defaultManager;
   const managerName = managers.find(candidate => candidate.id === manager)?.name ?? manager;
+  const switchState = config?.scheduleEnabled ? "checked" : "unchecked";
   function fieldError(key?: ScheduleKey) {
     return error && error.key === key ? <p role="alert" className="text-xs text-destructive">{error.message}</p> : null;
   }
@@ -90,11 +92,18 @@ export function ScheduleSettings({ projectId, managers }: {
         {fieldError("scheduleSkill")}
       </form>
       <div className="space-y-1">
-        <button type="button" className={button} disabled={!!busy || !config.scheduleEnabled && !(config.scheduleSkill && manager)}
-          onClick={() => void save("scheduleEnabled", !config.scheduleEnabled)}>
-          {config.scheduleEnabled ? "Disable scheduled runs" : "Enable scheduled runs"}
-        </button>
-        {!config.scheduleEnabled && <p className="text-xs text-muted-foreground">
+        <div className="flex items-center justify-between gap-3">
+          <label htmlFor={switchId} className="text-sm">Scheduled runs</label>
+          <button id={switchId} type="button" role="switch" aria-checked={config.scheduleEnabled} data-state={switchState}
+            aria-describedby={config.scheduleEnabled ? undefined : `${switchId}-hint`}
+            className="inline-flex h-4 w-7 shrink-0 cursor-pointer items-center rounded-full border border-transparent shadow-xs transition-colors duration-150 outline-none hover:duration-0 focus-visible:ring-2 focus-visible:ring-ring focus-visible:ring-offset-2 focus-visible:ring-offset-background disabled:cursor-not-allowed disabled:opacity-50 data-[state=checked]:bg-foreground data-[state=unchecked]:border-input data-[state=unchecked]:bg-muted"
+            disabled={!!busy || !config.scheduleEnabled && !(config.scheduleSkill && manager)}
+            onClick={() => void save("scheduleEnabled", !config.scheduleEnabled)}>
+            <span aria-hidden data-state={switchState}
+              className="pointer-events-none block size-3 rounded-full bg-background transition-transform data-[state=checked]:translate-x-3 data-[state=unchecked]:bg-foreground" />
+          </button>
+        </div>
+        {!config.scheduleEnabled && <p id={`${switchId}-hint`} className="text-xs text-muted-foreground">
           {config.scheduleSkill && manager ? "Enabling can queue the latest eligible run immediately." : "Save a project skill and configure a run manager before enabling."}
         </p>}
         {fieldError("scheduleEnabled")}

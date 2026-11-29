@@ -464,8 +464,8 @@ it("uses existing config writes for schedule time, skill, and the enabled flag",
     "config.set": configSet,
   } });
   const section = within(await screen.findByRole("region", { name: "Self-compound" }));
-  const enable = await section.findByRole("button", { name: "Enable scheduled runs" }) as HTMLButtonElement;
-  expect(enable.disabled).toBe(true);
+  const scheduleSwitch = await section.findByRole("switch", { name: "Scheduled runs", checked: false }) as HTMLButtonElement;
+  expect(scheduleSwitch.disabled).toBe(true);
   expect(section.getByText("Release manager")).toBeTruthy();
   expect(section.getByRole("link", { name: "Review runs" }).getAttribute("href")).toBe(reviewRunsPath(projectId));
   fireEvent.change(section.getByLabelText("Daily local time"), { target: { value: "03:30" } });
@@ -473,12 +473,12 @@ it("uses existing config writes for schedule time, skill, and the enabled flag",
   await waitFor(() => expect(configSet).toHaveBeenCalledWith({ projectId, key: "scheduleTime", value: "03:30" }));
   fireEvent.change(section.getByLabelText("Project skill"), { target: { value: "example-compound" } });
   fireEvent.click(section.getByRole("button", { name: "Save skill" }));
-  await waitFor(() => expect(enable.disabled).toBe(false));
+  await waitFor(() => expect(scheduleSwitch.disabled).toBe(false));
   expect(section.getByText(/queue the latest eligible run immediately/)).toBeTruthy();
-  fireEvent.click(enable);
-  const disable = await section.findByRole("button", { name: "Disable scheduled runs" }) as HTMLButtonElement;
-  await waitFor(() => expect(disable.disabled).toBe(false));
-  fireEvent.click(disable);
+  fireEvent.click(scheduleSwitch);
+  expect(await section.findByRole("switch", { name: "Scheduled runs", checked: true })).toBe(scheduleSwitch);
+  fireEvent.click(scheduleSwitch);
+  expect(await section.findByRole("switch", { name: "Scheduled runs", checked: false })).toBe(scheduleSwitch);
   expect((await section.findByRole("status")).textContent).toBe("Self-compound disabled.");
   expect(configSet.mock.calls.map(([call]) => call)).toEqual([
     { projectId, key: "scheduleTime", value: "03:30" }, { projectId, key: "scheduleSkill", value: "example-compound" },
@@ -499,7 +499,7 @@ it("ignores a late schedule read from another project and explains the missing r
   expect(await screen.findByDisplayValue("05:00")).toBeTruthy();
   await act(async () => { resolveFirst(configSchema.parse({ scheduleTime: "08:00", defaultManager: managerId })); });
   expect(screen.queryByDisplayValue("08:00")).toBeNull();
-  expect((screen.getByRole("button", { name: "Enable scheduled runs" }) as HTMLButtonElement).disabled).toBe(true);
+  expect((screen.getByRole("switch", { name: "Scheduled runs", checked: false }) as HTMLButtonElement).disabled).toBe(true);
   expect(screen.getByText("Unassigned")).toBeTruthy();
 });
 
