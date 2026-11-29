@@ -1223,3 +1223,22 @@ it("refuses a stale owner-notice action after incident-only mode is turned on", 
     attemptId: randomUUID(), value: "Not needed" })).resolves.toMatchObject({ ok: false, message: expect.stringContaining("stale") });
   expect(store.proposal(projectId, p.id).state).toBe("proposed");
 });
+
+
+it.each([false, true])("ignores an in-flight metric after incident-only is enabled (failure=%s)", async failure => {
+  const { store, add, measuring, advance } = setup();
+  const p = measuring(add({ metric: { ...metric, command: "count" } }));
+  advance(minute);
+  const before = store.events(projectId, p.id).events;
+  const wire = transport({ measure: vi.fn(async () => {
+    store.setConfig(projectId, "incidentOnly", true);
+    if (failure) throw new Error("Metric unavailable");
+    return 0;
+  }) });
+  await createSweep(store, wire).sweep();
+  expect(wire.measure).toHaveBeenCalledOnce();
+  expect(store.measured(projectId, p.id)).toBe(false);
+  expect(store.events(projectId, p.id).events).toEqual(before);
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "metric", "check"))?.status).toBe("failed");
+  expect(store.effect(effectId(projectId, p.id, p.obligation, "manual", "check"))).toBeUndefined();
+});

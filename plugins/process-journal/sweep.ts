@@ -105,8 +105,13 @@ export function createSweep(store: Store, transport: Transport) {
       try { value = z.number().parse(await transport.measure(p.metric.command!)); }
       catch { /* Output and process diagnostics can contain credentials. */ }
       store.db.transaction(() => {
+        const config = store.config(p.projectId);
+        if (!automationOn(config)) {
+          store.settle(item.id, "failed");
+          return;
+        }
         const fresh = current(item);
-        if (fresh && applicable(fresh, item, cfg)) {
+        if (fresh && applicable(fresh, item, config)) {
           if (value === undefined) {
             mark(fresh, "metric-failed", "Metric command failed or returned invalid output. A manual observation is needed.");
             enqueue(fresh, "manual", store.now(), "check");
