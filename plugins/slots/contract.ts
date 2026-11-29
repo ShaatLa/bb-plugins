@@ -59,12 +59,17 @@ export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];
 /** A use's own local reason: the wrapper's, or the server's for a project policy or a plain local acquire. */
 export type UseWhy = WrapperReason | "project" | "direct";
-export const PLACE_REASON_TEXT: Record<PlaceReason, string> = {
-  preferred: "preferred host", direct: "plain lease, not slots-run", flag: "slots-run --local", "not-git": "not in a git worktree",
-  "outside-path": "argument outside the worktree", "setup-failed": "remote setup failed", "docker-clock": "Docker clock skew",
-  "held-lease": "joined a held lease", needs: "preferred host lacks a tool", project: "project placement is local",
-  "prefer-busy": "preferred host had no room", "prefer-offline": "preferred host disconnected", "no-prefer": "no preferred host",
-};
+/** A placement reason in plain words; `prefer` names the preferred machine. */
+export function placeReasonText(reason: PlaceReason, prefer = "the preferred machine"): string {
+  const text: Record<PlaceReason, string> = {
+    preferred: prefer === "the preferred machine" ? "sent to the preferred machine" : `sent to ${prefer}, the preferred machine`, direct: "took a slot without slots-run",
+    flag: "asked to run here (slots-run --local)", "not-git": "not in a git worktree", "outside-path": "used a file outside its worktree",
+    "setup-failed": `could not be set up on ${prefer}`, "docker-clock": `${prefer}'s Docker clock was off or could not be checked`, "held-lease": "ran in a slot its thread already held here",
+    needs: `${prefer} lacks a tool it needs`, project: "its project is set to run here", "prefer-busy": `${prefer} could not take it at the time`,
+    "prefer-offline": `${prefer} was offline`, "no-prefer": "no preferred machine is set up",
+  };
+  return text[reason];
+}
 export interface Use { id: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
   /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
   clock?: "pending" | "done" }
@@ -125,6 +130,8 @@ export interface AuditEvent {
 export interface PlacementSummary {
   since: number; until: number; total: number; avoidable: number;
   hosts: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
+  /** The preferred host in force at every counted run; absent when none was set or it changed within the window. */
+  preferHost?: string;
 }
 export interface UsageSubject { key: string; threadIds: string[]; ancestorThreadIds?: string[]; cores: number }
 export interface WatchState {

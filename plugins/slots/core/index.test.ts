@@ -1042,6 +1042,18 @@ describe("heavy run placement", () => {
     // A pending retry: the attempt counts as remote until the retry is recorded.
     expect(placementSummary(events.slice(0, 1), 0, 50, voidedRuns(events.slice(0, 1)))).toMatchObject({ total: 1, hosts: { r: 1 } });
   });
+
+  it("names the preferred host of a window only when every counted run had the same one", () => {
+    const run = (n: number, preferHost?: string) => ({ seq: n, at: n, type: "place" as const, hostId: "h", threadId: "t", placement: "local" as const, placeReason: "direct" as const, ...(preferHost ? { preferHost } : {}) });
+    const none = new Set<string>();
+    expect(placementSummary([run(1, "r"), run(2, "r")], 0, 10, none).preferHost).toBe("r");
+    // Changed within the window, or unset for some runs: no single name is true for all of them.
+    expect(placementSummary([run(1, "r"), run(2, "s")], 0, 10, none).preferHost).toBeUndefined();
+    expect(placementSummary([run(1, "r"), run(2)], 0, 10, none).preferHost).toBeUndefined();
+    expect(placementSummary([run(1)], 0, 10, none).preferHost).toBeUndefined();
+    // Only counted runs decide: one outside the window does not.
+    expect(placementSummary([run(1, "s"), run(5, "r")], 3, 10, none).preferHost).toBe("r");
+  });
 });
 
 describe("Docker clock hold", () => {

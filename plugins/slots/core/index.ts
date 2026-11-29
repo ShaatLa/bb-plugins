@@ -1,7 +1,7 @@
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, PLACE_REASON_TEXT,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
@@ -131,15 +131,19 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
 export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
 export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
   const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, reasons: {}, byHost: {} };
+  const prefers = new Set<string>();
   for (const e of events) {
     if (e.type !== "place" || !e.hostId || !e.placeReason || e.at < since || e.at >= until || (e.useId && voided.has(e.useId))) continue;
     summary.total++;
+    prefers.add(e.preferHost ?? "");
     if (e.avoidable) summary.avoidable++;
     summary.hosts[e.hostId] = (summary.hosts[e.hostId] ?? 0) + 1;
     summary.reasons[e.placeReason] = (summary.reasons[e.placeReason] ?? 0) + 1;
     const byHost = summary.byHost[e.hostId] ??= {};
     byHost[e.placeReason] = (byHost[e.placeReason] ?? 0) + 1;
   }
+  const [prefer] = prefers;
+  if (prefers.size === 1 && prefer) summary.preferHost = prefer;
   return summary;
 }
 /** Local reasons a caller, the observer or Slots could change; `held-lease` only for a plain lease. */
@@ -271,7 +275,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}) });
     (state.placeOutbox ??= []).push(structuredClone(event));
     if (spare) observer(lease.hostId, "avoidable-local", { title: "Heavy work ran off the preferred host", lines: [{ value: lease.job }, { label: "Thread", value: `\`${threadId}\`` },
-      { label: "Reason", value: `\`${reason}\` · ${PLACE_REASON_TEXT[reason]}` }, { label: "Lease", value: `\`${lease.id}\`${use ? ` · use \`${use.id}\`` : ""} on \`${lease.hostId}\`` },
+      { label: "Reason", value: `\`${reason}\` · ${placeReasonText(reason, prefer)}` }, { label: "Lease", value: `\`${lease.id}\`${use ? ` · use \`${use.id}\`` : ""} on \`${lease.hostId}\`` },
       { label: "Preferred host", value: `\`${prefer}\` had ${spare} free heavy slot${spare === 1 ? "" : "s"}` }], hint: FIX[reason] }, threadId);
   };
   const findUse = (useId: string) => {

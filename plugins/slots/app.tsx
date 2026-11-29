@@ -7,7 +7,7 @@ import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { plural } from "./lib/plural";
 import { cn } from "./lib/utils";
 import type { AuditEvent, Lease, PlaceReason, PlacementSummary, PoolSnapshot, StatusView } from "./contract";
-import { DEFAULT_SETTINGS, PLACE_REASON_TEXT, presenceText } from "./contract";
+import { DEFAULT_SETTINGS, placeReasonText, presenceText } from "./contract";
 import { SlotsSettings } from "./settings";
 import { useStatus } from "./use-status";
 
@@ -65,16 +65,22 @@ function machineState(view: StatusView) {
 }
 
 const machine = (view: StatusView, hostId: string) => hostId === view.localHostId ? "This Mac" : view.leaseHosts?.[hostId]?.name ?? hostId;
-/** Lease row line, e.g. `Here because: slots-run --local · runs: joined a held lease ×2`. */
+/** Name of the preferred machine recorded with the run, never the current setting: it may have changed since. */
+const preferName = (view: StatusView, hostId?: string) => hostId ? machine(view, hostId) : undefined;
+/** Lease row line, e.g. `Why here: asked to run here (slots-run --local) · +2 runs: ran in a slot its thread already held here`. */
 export function placeText(lease: Lease, view: StatusView) {
   if (!lease.placeReason) return "";
-  const head = lease.placeReason === "preferred" ? `On ${machine(view, lease.hostId)}: preferred host` : `Here because: ${PLACE_REASON_TEXT[lease.placeReason]}`;
+  const prefer = preferName(view, lease.preferHost);
+  const head = lease.placeReason === "preferred" ? `Sent to ${machine(view, lease.hostId)}, the preferred machine` : `Why here: ${placeReasonText(lease.placeReason, prefer)}`;
   const others = new Map<PlaceReason, number>();
   for (const use of lease.uses ?? []) if (use.placeReason && use.placeReason !== lease.placeReason) others.set(use.placeReason, (others.get(use.placeReason) ?? 0) + 1);
-  return [head, ...[...others].map(([reason, n]) => `runs: ${PLACE_REASON_TEXT[reason]} ×${n}`)].join(" · ");
+  return [head, ...[...others].map(([reason, n]) => `+${plural(n, "run")}: ${placeReasonText(reason, prefer)}`)].join(" · ");
 }
 const byCount = <K extends string>(counts: Partial<Record<K, number>>) => (Object.entries(counts) as [K, number][]).sort((a, b) => b[1] - a[1]);
 function PlacementCard({ summary, view }: { summary: PlacementSummary; view: StatusView }) {
+  const prefer = preferName(view, summary.preferHost);
+  // A machine where every run went as the preferred one needs no list: its bar already says so.
+  const explained = byCount(summary.hosts).filter(([hostId]) => Object.keys(summary.byHost[hostId] ?? {}).some(reason => reason !== "preferred"));
   return <Card role="region" aria-label="Heavy work in the last 24 hours" className="space-y-3 p-4 sm:p-5">
     <h2 className="text-sm font-medium">Heavy work · last 24 h</h2>
     {summary.total === 0 ? <p className={empty}>No heavy runs in the last 24 hours.</p> : <>
@@ -83,12 +89,25 @@ function PlacementCard({ summary, view }: { summary: PlacementSummary; view: Sta
         return <li key={hostId} className="space-y-1">
           <div className="flex items-baseline justify-between gap-2"><span className="font-medium">{machine(view, hostId)}</span><span className="tabular-nums">{plural(runs, "run")} · {share}%</span></div>
           <div role="img" aria-label={`${share}% of heavy runs`} className="h-1.5 rounded-full bg-muted"><div className="h-full rounded-full bg-primary" style={{ width: `${share}%` }} /></div>
-          <p className="text-xs text-muted-foreground">{byCount(summary.byHost[hostId] ?? {}).map(([reason, n]) => `${PLACE_REASON_TEXT[reason]} ${n}`).join(" · ")}</p>
         </li>;
       })}</ul>
-      <p className="text-xs text-muted-foreground">{summary.avoidable ? `${plural(summary.avoidable, "run")} could have gone to the preferred host while it had room.` : "No avoidable runs off the preferred host."}</p>
+      {explained.map(([hostId, runs]) => <div key={hostId} className="space-y-1">
+        <h3 className="text-xs font-medium">Why {plural(runs, "run")} ran on {machine(view, hostId)}</h3>
+        <ul aria-label={`Why runs ran on ${machine(view, hostId)}`} className="space-y-0.5 text-xs text-muted-foreground">{byCount(summary.byHost[hostId] ?? {}).map(([reason, n]) => <li key={reason} className="flex gap-2">
+          <span className="w-8 shrink-0 text-right tabular-nums">{n}</span><span>{placeReasonText(reason, prefer)}</span>
+        </li>)}</ul>
+      </div>)}
+      {/* An avoidable run had a preferred machine with room, so both sentences hold whether that machine was unset or changed. */}
+      {explained.length > 0 && <p className="text-xs text-muted-foreground">{summary.avoidable ? `${summary.avoidable} of them could have run on ${prefer ?? "the preferred machine"}: it had a free slot at the time.` : "None of them were counted as avoidable."}</p>}
     </>}
   </Card>;
+}
+const CLOCK_TEXT = { "in-range": "within the limit", synced: "fixed", "still-skewed": "still off after the fix", failed: "fix failed", skipped: "not fixed",
+  unconfirmed: "fix not confirmed, machine on hold", confirmed: "earlier fix confirmed", released: "hold released by hand" } as const;
+/** A measured VM-minus-host range in µs, e.g. `90.6–91.1 ms ahead`. */
+function skewText([low, high]: [number, number]) {
+  const ms = (us: number) => Math.abs(us / 1000).toFixed(1), signed = (us: number) => `${us < 0 ? "−" : "+"}${ms(us)}`;
+  return low >= 0 ? `${ms(low)}–${ms(high)} ms ahead` : high <= 0 ? `${ms(high)}–${ms(low)} ms behind` : `off by ${signed(low)}..${signed(high)} ms`;
 }
 export function eventSentence(event: AuditEvent, view: StatusView) {
   const title = event.threadId ? view.titles[event.threadId] || "A thread" : "A thread";
@@ -97,28 +116,32 @@ export function eventSentence(event: AuditEvent, view: StatusView) {
   switch (event.type) {
     case "request": return `${title} asked for a ${resource}${request ? ` (${duration(request.estMs)})` : ""}`;
     case "grant": return `${title} got a ${resource}`;
-    case "release": return `Lease released${event.reason === "archived" || event.reason === "deleted" ? ` — thread ${event.reason}` : ""}`;
-    case "expire": return "Lease expired";
-    case "warn": return "Expiry warning sent";
-    case "revoke": return "Lease revoked";
+    case "release": return `${title} ${event.leaseId ? `released its ${resource}` : `withdrew its request for a ${resource}`}${event.reason === "archived" || event.reason === "deleted" ? ` — thread ${event.reason}` : ""}`;
+    case "expire": return `${title}: ${resource} expired`;
+    case "warn": return `${title}: expiry warning sent`;
+    case "revoke": return `${title}: ${resource} revoked`;
     case "transfer": return event.reason === "returned-to-owner" ? `${title} got their slot back` : `Slot transferred to ${title}`;
     case "prioritize": return `Priority updated for ${title}`;
     case "capacity": return `Capacity set to ${event.reason && /^\d+$/.test(event.reason) ? plural(Number(event.reason), "slot") : "a new limit"}`;
-    case "port": return `Port ${event.port ?? ""} leased`;
-    case "port-release": return `Port ${event.port ?? ""} released`;
+    case "port": return `${title} took port ${event.port ?? ""}`;
+    case "port-release": return `${title} released port ${event.port ?? ""}`;
     case "unleased-load": return "High checkout load without a heavy slot";
     case "idle-lease": return "Heavy slot held while its checkout stayed idle";
-    case "use-expired": return "A wrapped run stopped renewing; its use expired";
+    case "use-expired": return event.threadId && view.titles[event.threadId] ? `A run of ${title} stopped reporting; Slots ended it` : "A run stopped reporting; Slots ended it";
     case "use-dropped": return "A lent slot returned to its owner; the borrower's runs were dropped";
     case "unclaimed": return "Slot released because no run claimed it";
     case "gate": return "Machine checked";
-    case "placement-digest": return "Daily heavy-work digest sent to the manager";
+    case "placement-digest": return "Daily heavy-work summary sent to the manager";
     case "clock-resync": {
-      const skew = (r?: [number, number]) => r ? r.map(us => `${us >= 0 ? "+" : "−"}${Math.abs(us / 1000).toFixed(1)}`).join("..") + " ms" : "";
-      const c = event.clock;
-      return `${machine(view, event.hostId ?? view.localHostId)} clock resync: ${[skew(c?.beforeUs), skew(c?.afterUs)].filter(Boolean).join(" → ")}${c?.beforeUs ? ", " : ""}${c?.result ?? "checked"}`;
+      const c = event.clock, where = machine(view, event.hostId ?? view.localHostId);
+      const result = !c ? "checked" : c.result === "synced" && c.afterUs ? `fixed, now ${skewText(c.afterUs)}` : c.result === "skipped" && c.detail ? `not fixed (${c.detail})` : CLOCK_TEXT[c.result];
+      return `${where} Docker clock${c?.beforeUs ? ` was ${skewText(c.beforeUs)}` : ""}: ${result}`;
     }
-    case "place": return `${title} ran heavy work on ${machine(view, event.hostId ?? view.localHostId)}${event.placeReason ? `: ${PLACE_REASON_TEXT[event.placeReason]}` : ""}${event.avoidable ? " (avoidable)" : ""}`;
+    case "place": {
+      const where = machine(view, event.hostId ?? view.localHostId), prefer = preferName(view, event.preferHost);
+      if (event.placeReason === "preferred") return `${title} started heavy work on ${where}, the preferred machine`;
+      return `${title} started heavy work on ${where}${event.placeReason ? `: ${placeReasonText(event.placeReason, prefer)}` : ""}${event.avoidable && prefer ? ` · ${prefer} had a free slot` : ""}`;
+    }
   }
 }
 
@@ -146,7 +169,9 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   const spare = Object.entries(view.hostSettings).filter(([hostId, host]) => hostId !== view.localHostId && host.connected !== false)
     .map(([hostId]) => ({ hostId, pool: view.pools.find(pool => pool.hostId === hostId && pool.pool === "heavy") }))
     .map(({ hostId, pool }) => ({ hostId, free: pool && pool.mode?.admitting !== false ? pool.capacity - pool.leases.length : 0 })).filter(host => host.free > 0);
-  const events = view.audit.filter(event => event.type !== "gate").sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, 15);
+  // A heavy grant and its `place` come from one apply (same lease, same time); the `place` line says both.
+  const placed = new Set(view.audit.filter(event => event.type === "place").map(event => `${event.leaseId}@${event.at}`));
+  const events = view.audit.filter(event => event.type !== "gate" && !(event.type === "grant" && placed.has(`${event.leaseId}@${event.at}`))).sort((a, b) => b.at - a.at || b.seq - a.seq).slice(0, 15);
   return <>
     {view.settingsWarnings?.map(message => <p key={message} role="alert" className="text-sm text-amber-700 dark:text-amber-400">{message}</p>)}
     <div className="grid grid-cols-2 gap-3 xl:grid-cols-[2fr_1fr_1fr]">

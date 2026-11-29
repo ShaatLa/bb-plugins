@@ -2,7 +2,7 @@
 import { act, cleanup, fireEvent, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { DEFAULT_SETTINGS, SLOTS_CHANGED, type StatusView } from "./contract";
+import { DEFAULT_SETTINGS, SLOTS_CHANGED, type AuditEvent, type StatusView } from "./contract";
 
 // jsdom has no scrollIntoView; the bb Select calls it on open.
 Element.prototype.scrollIntoView ??= () => {};
@@ -142,21 +142,30 @@ test("formats event sentences and compact durations", async () => {
   for (const [type, reason, text] of [
     ["grant", undefined, "QA checks got a heavy slot"],
     ["request", undefined, "QA checks asked for a heavy slot (3m)"],
-    ["release", "archived", "Lease released — thread archived"],
+    ["release", "archived", "QA checks released its heavy slot — thread archived"],
     ["capacity", "1", "Capacity set to 1 slot"],
-    ["warn", undefined, "Expiry warning sent"],
-    ["port", undefined, "Port 41000 leased"],
+    ["warn", undefined, "QA checks: expiry warning sent"],
+    ["port", undefined, "QA checks took port 41000"],
     ["transfer", "from holder-id", "Slot transferred to QA checks"],
-    ["expire", undefined, "Lease expired"],
-    ["revoke", undefined, "Lease revoked"],
+    ["expire", undefined, "QA checks: heavy slot expired"],
+    ["revoke", undefined, "QA checks: heavy slot revoked"],
     ["prioritize", "high", "Priority updated for QA checks"],
-    ["port-release", undefined, "Port 41000 released"],
+    ["port-release", undefined, "QA checks released port 41000"],
     ["unleased-load", undefined, "High checkout load without a heavy slot"],
     ["idle-lease", undefined, "Heavy slot held while its checkout stayed idle"],
-    ["use-expired", undefined, "A wrapped run stopped renewing; its use expired"],
+    ["use-expired", undefined, "A run of QA checks stopped reporting; Slots ended it"],
+    ["placement-digest", undefined, "Daily heavy-work summary sent to the manager"],
     ["use-dropped", undefined, "A lent slot returned to its owner; the borrower's runs were dropped"],
     ["unclaimed", undefined, "Slot released because no run claimed it"],
   ] as const) expect(eventSentence({ ...base, type, reason, port: 41000 }, fixture)).toBe(text);
+  expect(eventSentence({ ...base, type: "release", leaseId: undefined }, fixture)).toBe("QA checks withdrew its request for a heavy slot");
+  expect(eventSentence({ ...base, type: "use-expired", threadId: undefined }, fixture)).toBe("A run stopped reporting; Slots ended it");
+  const clock = (clock: AuditEvent["clock"]) => eventSentence({ ...base, type: "clock-resync", clock }, fixture);
+  expect(clock({ result: "skipped", beforeUs: [90_639, 91_141], detail: "resync off" })).toBe("This Mac Docker clock was 90.6–91.1 ms ahead: not fixed (resync off)");
+  expect(clock({ result: "still-skewed", beforeUs: [-91_141, -90_639] })).toBe("This Mac Docker clock was 90.6–91.1 ms behind: still off after the fix");
+  expect(clock({ result: "in-range", beforeUs: [-500, 800] })).toBe("This Mac Docker clock was off by −0.5..+0.8 ms: within the limit");
+  expect(clock({ result: "synced", beforeUs: [-82_000, -81_500], afterUs: [300, 800] })).toBe("This Mac Docker clock was 81.5–82.0 ms behind: fixed, now 0.3–0.8 ms ahead");
+  expect(clock({ result: "released" })).toBe("This Mac Docker clock: hold released by hand");
   const slot = render();
   const summary = await slot.findByText("Recent activity · 2");
   fireEvent.click(summary);
@@ -640,20 +649,56 @@ test("shows why each heavy lease runs where it does and the last 24 h share per 
   const heavy = fixture.pools[0];
   const lease = { ...heavy.leases[0], placement: "local" as const, placeReason: "flag" as const, preferHost: "host_example",
     uses: [{ id: "use-1", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "flag" as const }, { id: "use-2", threadId: "holder", startedAt: at, expiresAt: at + 60_000, placeReason: "held-lease" as const }] };
-  const view: StatusView = { ...fixture, leaseHosts: { laptop: { pools: ["heavy"], name: null }, host_example: { pools: ["heavy"], name: "Studio" } },
+  // The current setting names another machine: every label must use the host recorded with the runs.
+  const view: StatusView = { ...fixture, hostSettings: { laptop: { ...DEFAULT_SETTINGS, preferHost: "host_other" } as StatusView["hostSettings"][string] },
+    leaseHosts: { laptop: { pools: ["heavy"], name: null }, host_example: { pools: ["heavy"], name: "Studio" } },
     pools: [{ ...heavy, leases: [lease] }, ...fixture.pools.slice(1)],
-    audit: [...fixture.audit, { seq: 4, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", placement: "local", placeReason: "flag", avoidable: true, useId: "use-1" }],
-    placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
+    audit: [...fixture.audit,
+      { seq: 4, at, type: "grant", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-1" },
+      { seq: 5, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-1", placement: "local", placeReason: "flag", preferHost: "host_example", avoidable: true, useId: "use-1" },
+      { seq: 6, at: at - 1000, type: "grant", hostId: "laptop", threadId: "urgent", pool: "local-model", leaseId: "lease-m" }],
+    placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, preferHost: "host_example", hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
       byHost: { laptop: { flag: 2, "docker-clock": 1 }, host_example: { preferred: 1 } } } };
   const slot = render(() => ({ ok: true, data: view }));
-  expect(await slot.findByText("Here because: slots-run --local · runs: joined a held lease ×1")).toBeTruthy();
+  expect(await slot.findByText("Why here: asked to run here (slots-run --local) · +1 run: ran in a slot its thread already held here")).toBeTruthy();
   const day = await slot.findByRole("region", { name: "Heavy work in the last 24 hours" });
   expect(day.textContent).toContain("This Mac3 runs · 75%");
-  expect(day.textContent).toContain("slots-run --local 2 · Docker clock skew 1");
   expect(day.textContent).toContain("Studio1 run · 25%");
-  expect(day.textContent).toContain("2 runs could have gone to the preferred host while it had room.");
   expect(within(day).getByRole("img", { name: "75% of heavy runs" })).toBeTruthy();
-  expect((await slot.findByText("QA checks ran heavy work on This Mac: slots-run --local (avoidable)"))).toBeTruthy();
+  expect(within(day).getByText("Why 3 runs ran on This Mac")).toBeTruthy();
+  expect(within(day).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2asked to run here (slots-run --local)1Studio's Docker clock was off or could not be checked");
+  expect(within(day).queryByRole("list", { name: "Why runs ran on Studio" })).toBeNull();
+  expect(day.textContent).toContain("2 of them could have run on Studio: it had a free slot at the time.");
+  fireEvent.click(slot.getByText(/^Recent activity/));
+  expect(slot.getByText("QA checks started heavy work on This Mac: asked to run here (slots-run --local) · Studio had a free slot")).toBeTruthy();
+  expect(slot.queryByText("QA checks got a heavy slot")).toBeNull();
+  expect(slot.getByText("Browser tests got a local model slot")).toBeTruthy();
+  cleanup();
+  // Zero avoidable is a count: busy, offline and project-local runs are not avoidable, yet nothing says they had to stay.
+  const zero = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, avoidable: 0, hosts: { laptop: 3, host_example: 1 },
+    reasons: { "prefer-busy": 1, "prefer-offline": 1, project: 1, preferred: 1 }, byHost: { laptop: { "prefer-busy": 1, "prefer-offline": 1, project: 1 }, host_example: { preferred: 1 } } } } }));
+  const zeroDay = await zero.findByRole("region", { name: "Heavy work in the last 24 hours" });
+  expect(within(zeroDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("1Studio could not take it at the time1Studio was offline1its project is set to run here");
+  expect(zeroDay.textContent).toContain("None of them were counted as avoidable.");
+  expect(zeroDay.textContent).not.toContain("could have run");
+  cleanup();
+  const remoteOnly = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 1, avoidable: 0, hosts: { host_example: 1 }, reasons: { preferred: 1 }, byHost: { host_example: { preferred: 1 } } } } }));
+  const remoteDay = await remoteOnly.findByRole("region", { name: "Heavy work in the last 24 hours" });
+  expect(remoteDay.textContent).not.toContain("Why");
+  expect(remoteDay.textContent).not.toContain("avoidable");
+  cleanup();
+  // The preferred machine changed within the window: neutral words, no name.
+  const { preferHost: _recorded, ...mixed } = view.placementDay!;
+  const changed = render(() => ({ ok: true, data: { ...view, placementDay: mixed } }));
+  const changedDay = await changed.findByRole("region", { name: "Heavy work in the last 24 hours" });
+  expect(within(changedDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2asked to run here (slots-run --local)1the preferred machine's Docker clock was off or could not be checked");
+  expect(changedDay.textContent).toContain("2 of them could have run on the preferred machine: it had a free slot at the time.");
+  cleanup();
+  // No preferred machine at all: nothing was avoidable, and the count still reads true.
+  const unset = render(() => ({ ok: true, data: { ...view, placementDay: { ...mixed, avoidable: 0, total: 2, hosts: { laptop: 2 }, reasons: { "no-prefer": 2 }, byHost: { laptop: { "no-prefer": 2 } } } } }));
+  const unsetDay = await unset.findByRole("region", { name: "Heavy work in the last 24 hours" });
+  expect(within(unsetDay).getByRole("list", { name: "Why runs ran on This Mac" }).textContent).toBe("2no preferred machine is set up");
+  expect(unsetDay.textContent).toContain("None of them were counted as avoidable.");
   cleanup();
   const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0 } } }));
   expect(await none.findByText("No heavy runs in the last 24 hours.")).toBeTruthy();
