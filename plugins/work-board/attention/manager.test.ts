@@ -21,7 +21,7 @@ const notFound = () => Object.assign(new Error("no such thread"), { code: "threa
 const signals = (f: Fixture, channel = "settings:changed") => f.harness.realtimeSignals.filter((signal: { channel: string }) => signal.channel === channel).length;
 const tick = () => new Promise((resolve) => setTimeout(resolve, 5));
 const gate = () => { let release!: () => void; const promise = new Promise<void>((resolve) => { release = resolve; }); return { promise, release }; };
-const eligibleCard = (f: Fixture, title = "Stale") => { const task = f.card(title); f.makeEligible(); return task; };
+const eligibleCard = (f: Fixture, title = "Stale") => { const task = f.blocker(title); f.makeEligible(); return task; };
 
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; });
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
@@ -259,7 +259,7 @@ describe("live with an unusable manager", () => {
     await f.service.drain();
     expect(f.attempts()).toHaveLength(0);
     expect(f.threads.sends).toBe(0);
-    expect(f.occurrences()).toHaveLength(1);
+    expect(f.occurrences().filter((o) => o.signal === "closed_unmerged_pr")).toHaveLength(1);
     expect((await settings(f)).managerWarning).toBe("The manager session is archived; notices are not being sent");
     expect(await modes(f)).toMatchObject({ effective: { mode: "live" }, switchingOff: false });
     f.threads.threads.set("thr_next", {});

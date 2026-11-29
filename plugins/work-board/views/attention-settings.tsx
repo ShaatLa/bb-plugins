@@ -12,7 +12,7 @@ import { useThreadNames } from "../components/thread-names.js";
 import { useOrderClock, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { InfoButton, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card.js";
 
-const SUMMARY = "Work Board messages the manager thread about tasks that look stuck:";
+const SUMMARY = "Work Board watches for tasks that look stuck. Only a PR closed without merging reaches the manager; the other stale states show on the board:";
 const CONDITIONS = [
   ["In progress", "no working session"],
   ["In review", "no open pull request, and none merged in the last 2 hours"],
@@ -135,13 +135,13 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
 
 function AutomaticPause({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const mode = String(value ?? "off");
+  const mode = value === "on" || value === "ab" ? "on" : "off"; // a stored A/B trial reads as On
   return <label className="flex items-center justify-between gap-3 text-sm">Automatic pause
     <select aria-label="Automatic pause" value={mode} disabled={value === undefined} onChange={event => {
-      const next = event.target.value as "off" | "ab" | "on";
+      const next = event.target.value as "off" | "on";
       void save.track(async () => { await rpc.call("updatePauseMode", { projectId, mode: next }); await refresh(); }, undefined, "autoPause");
     }} className="rounded border border-border bg-background px-2 py-1">
-      <option value="off">Off</option><option value="ab">A/B test</option><option value="on">On</option>
+      <option value="off">Off</option><option value="on">On</option>
     </select>
   </label>;
 }
@@ -206,9 +206,9 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
           <div className="flex flex-col gap-3 rounded-lg border border-border px-4 py-3 sm:flex-row sm:items-center sm:justify-between">
             <div className="min-w-0 space-y-1">
               <h4 className="text-sm font-medium">Manager thread</h4>
-              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives stale-status notices and repository check reports.
+              <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives a PR closed without merging and failed repository check runs.
                 <InfoButton label="the manager thread">
-                  <p>Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches in Git and pull requests are on.</p>
+                  <p>Receives, for this project, a notice when a linked PR was closed without merging, and a report when a repository check run fails (exit code 2 or higher, a timeout or an unreadable root). Other stale states show on the board and reach the card's own session.</p>
                   <p>Changes follow an owner-only convention and are logged.</p>
                 </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">
@@ -229,6 +229,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
             <DisclosureSummary className="py-2.5 pl-3 pr-20">
               <span className="min-w-0 space-y-0.5">
                 <span className="block"><span className="font-medium">Stale-status notices</span> · <span data-testid="attention-sender">{switching ? "Switching off" : mode === "live" ? "On" : "Off"}</span></span>
+                <span className="block text-xs text-muted-foreground" data-testid="attention-scope">Only a PR closed without merging is sent.</span>
                 {onHint ? <span id={switchHint} className="block text-xs text-muted-foreground" data-testid="attention-hint">{onHint}</span> : null}
                 {settings.managerWarning ? <span className="block text-xs text-amber-600 dark:text-amber-400" data-testid="attention-manager-warning">{settings.managerWarning}</span> : null}
                 {unresolved ? <span className="block text-xs text-amber-600 dark:text-amber-400" data-testid="attention-unknown-count">{unresolved} {unresolved === 1 ? "notice" : "notices"} with an unknown outcome need your decision</span> : null}

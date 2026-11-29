@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
-import { endPauses, expireDuePauses, pauseArm, startSignalPause, type PauseRow } from "./store";
+import { endPauses, expireDuePauses, pauseMode, startSignalPause, type PauseRow } from "./store";
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { doneSql } from "../db/status-sql";
 import { drainPauseExpiryNotices } from "./expiry";
@@ -34,9 +34,8 @@ export async function sweepPauseSignals(bb: BbPluginApi): Promise<void> {
     for (const original of cards) {
       const card = currentCards.get(original.id);
       if (!card || card.archived || card.project_id !== original.project_id || !policies.has(card.project_id) || !inPilotScope(policies.get(card.project_id)!, card.status)) continue;
-      const mode = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(card.project_id)?.mode ?? "off";
-      if (mode === "off") continue;
-      const applied = mode === "on" || pauseArm(card.id) === "auto";
+      if (pauseMode(db, card.project_id) === "off") continue;
+      const applied = true;
       for (const [signal, present] of [["held", card.held], ["owner_question", card.waiting_owner]] as const) {
         const existing = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND signal=?").get(card.id, signal);
         if (present && !existing) {

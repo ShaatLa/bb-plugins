@@ -5,6 +5,9 @@ import type { ReportChanges } from "./reports";
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export interface Receipt { mode: "inline" | "queued" | "appended" | "notice"; id: string }
+/** A failure episode: opened by the first failed run, closed by the next run that exits 0 or 1. */
+export interface OwedFailure { id: string; at: number; exit: number; body: string; closed?: boolean; report?: string }
+export interface AlertEpisode { key: string; at: number; state: "pending" | "staged" | "sent" | "unknown" | "waived"; report?: string }
 interface Baseline { fingerprint: string; manager?: string }
 
 /** The status of one tracker's runner. JSON in one row; every writer runs under the tracker's single-flight tick. */
@@ -13,7 +16,17 @@ export interface State {
   bbProjectId?: string;
   tickId?: string;
   lastRun?: number;
-  lastDecision?: { at: number; decision: "deliver" | "remind" | "skip-unchanged" | "quiet"; reasons: string[] };
+  lastDecision?: { at: number; decision: "deliver" | "remind" | "skip-unchanged" | "quiet" | "findings"; reasons: string[] };
+  /** What the last run below exit 2 reported (new or changed findings included): shown in the status, never sent to the manager. */
+  findings?: { at: number; exit: number; body: string };
+  /** The alert keys (`<kind> <text>`) the last run printed: a key that is new in the next run opens an episode in the outbox. */
+  alertKeys?: string[];
+  /** The durable alert outbox: one episode per new key, kept until it is sent, unknown or waived, even if its key disappears from later runs. */
+  alertOutbox?: AlertEpisode[];
+  /** The open failure episode: its id, start, latest diagnostics and the manager it was reported to (none while unreported). Closed by a run that exits 0 or 1. */
+  currentFailure?: { id: string; at: number; body: string; manager?: string };
+  /** Failure episodes the manager has not been told of, each with its own diagnostics; they stay when the episode closes and go out, with the pending alerts, in the next report the single slot takes. */
+  owedFailures?: OwedFailure[];
   nextRun?: number;
   exitCode?: number | null;
   /** The most recent execution failure: a refresh or the script. A delivery that cannot complete is `deliveryError`, kept apart. */

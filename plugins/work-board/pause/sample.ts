@@ -1,13 +1,12 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
-import { pauseArm } from "./store";
 import { planningStatusOf } from "../shared/workflow-policy";
 
 /** A run marker records even a project with no cards, so the report can measure outages. */
 export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
   const db = bb.storage.database();
   const now = new Date(nowMs).toISOString();
-  const projects = db.prepare<[], { project_id: string; mode: string }>("SELECT project_id,mode FROM pause_modes WHERE mode IN ('ab','on')").all();
+  const projects = db.prepare<[], { project_id: string; mode: string }>("SELECT project_id,mode FROM pause_modes WHERE mode IN ('ab','on')").all(); // a stored `ab` is read as on
   db.transaction(() => {
     const policies = projectPolicies(db);
     for (const project of projects) {
@@ -24,7 +23,7 @@ export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
         const comment = db.prepare<[string, string], { found: number }>("SELECT 1 AS found FROM comments WHERE task_id=? AND kind IN ('agent','user') AND created_at>? LIMIT 1").get(card.id, cutoff);
         const worked = Boolean(working || comment || (prior && prior.status !== card.status));
         db.prepare<(string | number)[]>("INSERT OR IGNORE INTO pause_samples(at,project_id,task_id,arm,status,in_scope,held,waiting_owner,paused,worked) VALUES (?,?,?,?,?,?,?,?,?,?)")
-          .run(now, project.project_id, card.id, project.mode === 'on' ? 'auto' : pauseArm(card.id), card.status, inPilotScope(policy, card.status) && !card.held && !card.ongoing ? 1 : 0, card.held, card.waiting_owner, card.paused, worked ? 1 : 0);
+          .run(now, project.project_id, card.id, 'auto', card.status, inPilotScope(policy, card.status) && !card.held && !card.ongoing ? 1 : 0, card.held, card.waiting_owner, card.paused, worked ? 1 : 0);
       }
     }
     const cutoff = new Date(nowMs - 30 * 86400_000).toISOString();

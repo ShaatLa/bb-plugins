@@ -1,11 +1,11 @@
-import { createHash } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { pauseMode } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-export function treatment(db: Database, projectId: string, taskId: string): boolean {
-  const mode = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode ?? "off";
+/** Every card of a project with automatic pause on is treated (the A/B split was ended), when stale-status notices are live. */
+export function treatment(db: Database, projectId: string, _taskId?: string): boolean {
   const live = db.prepare<[string], { effective_mode: string; requested_mode: string | null }>("SELECT effective_mode,requested_mode FROM attention_modes WHERE tracker_id=? AND kind='stale-status'").get(projectId);
-  return live?.effective_mode === "live" && live.requested_mode === null && (mode === "on" || (mode === "ab" && createHash("sha256").update(taskId).digest()[0]! % 2 === 1));
+  return live?.effective_mode === "live" && live.requested_mode === null && pauseMode(db, projectId) === "on";
 }
 /** Reconcile unclaimed open occurrences inside the transaction that changes a mode. */
 export function transitionExecutors(db: Database, projectId: string): void {

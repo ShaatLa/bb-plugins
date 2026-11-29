@@ -18,7 +18,7 @@ export function checksCliCommands(bb: BbPluginApi, host: ChecksCliHost) {
   const service = checksService(bb);
   return {
     checks: host.group("checks", "Repository checks: status, a manual run, and run statistics", [
-      ["status", "Last and next run, exit, failure stage, pending report and delivery"],
+      ["status", "Last and next run, exit, findings, failure stage, pending report and delivery. Only a failed run is sent to the manager; findings are shown here"],
       ["run", "Refresh the checkout and run the script once; never delivers or changes state"],
       ["stats", "Scheduled-run statistics for the last 1-30 days"],
     ]),
@@ -35,9 +35,11 @@ export function checksCliCommands(bb: BbPluginApi, host: ChecksCliHost) {
           ["Draining", String(status.draining)],
           ["Manager", status.manager ?? "(unset)"],
           ["Last run", when(status.lastRun)],
-          ["Last decision", status.lastDecision ? `${status.lastDecision.decision === "skip-unchanged" ? "skipped (unchanged)" : status.lastDecision.decision === "deliver" ? `staged (${status.lastDecision.reasons.join(", ")})` : status.lastDecision.decision === "remind" ? "reminder staged" : "quiet"} · ${when(status.lastDecision.at)}` : "-"],
+          ["Last decision", status.lastDecision ? `${status.lastDecision.decision === "skip-unchanged" ? "skipped (unchanged)" : status.lastDecision.decision === "deliver" ? `staged (${status.lastDecision.reasons.join(", ")})` : status.lastDecision.decision === "remind" ? "reminder staged" : status.lastDecision.decision === "findings" ? "findings (shown here, not sent)" : "quiet"} · ${when(status.lastDecision.at)}` : "-"],
           ["Next run", when(status.nextRun)],
           ["Exit", String(status.exitCode ?? "-")],
+          ["Alerts", status.alerts.length ? status.alerts.map((alert) => `${alert.state}: ${alert.key}`).join("\n") : "-"],
+          ["Findings", status.findings ? `${when(status.findings.at)}, exit ${status.findings.exit}\n${status.findings.body.trimEnd()}` : "-"],
           ["Failure stage", status.failureStage ?? "-"],
           ["Error", status.error ?? "-"],
           ["Delivery error", status.deliveryError ?? "-"],

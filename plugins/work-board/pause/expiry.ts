@@ -17,4 +17,6 @@ function noticeText(db: Database, row: PauseNoticeRow, why: Why): string {
 }
 
 /** Sends what the expired manual pauses owe. One pass at a time, so a row is never claimed twice; failures are logged, never thrown. */
-export const drainPauseExpiryNotices = createOnceNotices<PauseNoticeRow>({ table: "pause_expiry_notices", key: "pause_id", order: "expired_at", label: "Pause expiry notice", marker: row => markerOf(row.pause_id), text: noticeText });
+export const drainPauseExpiryNotices = createOnceNotices<PauseNoticeRow>({ table: "pause_expiry_notices", key: "pause_id", order: "expired_at", label: "Pause expiry notice", marker: row => markerOf(row.pause_id), text: noticeText,
+  // An owner-set pause that runs out goes to the manager, who acts for the owner; a thread-set one that nobody can be told about is written on the card.
+  managerFallback: row => row.setter === "owner" });

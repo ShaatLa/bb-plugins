@@ -10,6 +10,8 @@ export const ATTENTION_KIND = "stale-status";
 /** Whether a card's status is in the pilot scope of its project: the `pilotStatuses` role (default: In progress, review, testing and bugfix); other statuses stay out of scope. */
 export const inPilotScope = (policy: WorkflowPolicy, status: string): boolean => resolveRoles({ workflowPolicy: policy }).pilot.includes(status);
 export const PILOT_SIGNALS = ["no_active_thread", "no_open_pr", "pr_state_unavailable", "closed_unmerged_pr"] as const;
+/** The signals the manager is told about: a linked PR closed without merging is a blocker. The other three are still observed and shown, and reach the card's own session through the executor reminder. */
+export const MANAGER_SIGNALS = ["closed_unmerged_pr"] as const;
 export const ATTENTION_SIGNALS = [...PILOT_SIGNALS, "no_merge_or_outcome"] as const;
 export type AttentionSignal = (typeof ATTENTION_SIGNALS)[number];
 export type SignalValidity = "valid" | "unknown";

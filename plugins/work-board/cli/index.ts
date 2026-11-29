@@ -1044,23 +1044,6 @@ export function registerTasksCli(
             return lines.join("\n") || "No pause history.";
           }); },
         }),
-        "pause report": cliCommand({
-          summary: "Compare automatic pause against control", options: { project: REQUIRED_PROJECT_OPTION, since: { type: "string", description: "Window start (ISO)" }, until: { type: "string", description: "Window end (ISO)" }, json: JSON_OPTION },
-          run(input, ctx) { return guard(async () => {
-            const project = await requiredProject(domain, ctx, input.options.project);
-            const result = await domain.pauseReport({ projectId: project.id, since: input.options.since, until: input.options.until });
-            if (input.options.json) return JSON.stringify(result);
-            const arms = result.arms as Record<string, { cardDays: number; notices: number; noiseRate: number | null; unnecessary: number; matureNotices: number; censoredNotices: number; episodes: number; misses: number; unknownEpisodes: number; censoredEpisodes: number; totalUnflaggedMs: number; longestUnflaggedMs: number; executor: Record<string, number>; closedBeforeManager: number; controlBackgroundNotices: number }>;
-            const window = result.window as { since: string; until: string; abMs: number; outsideAbMs: number; unsampledMs: number };
-            return [
-              `A/B window: ${window.since} to ${window.until}; A/B ${(window.abMs / 86400000).toFixed(2)} days; outside A/B ${(window.outsideAbMs / 3600000).toFixed(1)}h; unsampled ${(window.unsampledMs / 3600000).toFixed(1)}h`,
-              ...Object.entries(arms).map(([name, arm]) => `${name}: ${arm.cardDays.toFixed(2)} card-days, ${arm.notices} notices, rate ${arm.noiseRate?.toFixed(3) ?? "n/a"}/card-day; unnecessary ${arm.unnecessary}/${arm.matureNotices} (${arm.censoredNotices} censored); episodes ${arm.episodes}, misses ${arm.misses}, unknown ${arm.unknownEpisodes}, censored ${arm.censoredEpisodes}, unflagged ${(arm.totalUnflaggedMs / 3600000).toFixed(2)}h total / ${(arm.longestUnflaggedMs / 3600000).toFixed(2)}h longest; executor ${JSON.stringify(arm.executor)}, cleared before manager ${arm.closedBeforeManager}, control background notices ${arm.controlBackgroundNotices}`),
-              `Pause diagnostics: ${JSON.stringify(result.diagnostics)}`,
-              `Verdict: ${result.verdict} (minimum 7 days, ≤10% unsampled, ≥20 control notices, auto rate ≤60% of control, ≤1 extra miss and longest miss ≤8h)`,
-              String(result.limitations),
-            ].join("\n");
-          }); },
-        }),
         ...scheduleCliCommands({
           domain, guard, task: (address) => resolveTask(domain, address), project: (address) => resolveProject(domain, address), fail: (message) => new CliError(message),
           preset: async (address) => resolvePreset(await listPresets(domain), address),

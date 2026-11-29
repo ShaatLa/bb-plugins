@@ -11,7 +11,7 @@ it("records short turns and ignores pause bookkeeping as work", async () => {
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const link = store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "ab");
+  setPauseMode(db, project.id, "on");
   const now = Date.now();
   samplePauses(bb, now - 600_000);
   startManualPause(db, task.id, "Waiting", 60_000, "thr_example");
@@ -24,10 +24,8 @@ it("records short turns and ignores pause bookkeeping as work", async () => {
   await harness.dispose();
 });
 
-it("excludes Planning and ongoing epics while counting an idle In Progress card as a miss", async () => {
+it("excludes Planning and ongoing epics from the samples", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  const { pauseReport } = await import("./report");
-  const { pauseArm } = await import("./store");
   const store = createStore(bb);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   store.tasks.updateProject(project.id, { planning: "optional" });
@@ -37,7 +35,7 @@ it("excludes Planning and ongoing epics while counting an idle In Progress card 
   const label = store.tasks.createLabel({ projectId: project.id, name: "ongoing", color: "blue" });
   store.tasks.addTaskLabel(epic.id, label.id);
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "ab");
+  setPauseMode(db, project.id, "on");
   const end = Date.now(), start = end - 2 * 3600_000, work = start - 8 * 3600_000;
   db.prepare("UPDATE pause_log SET at=? WHERE project_id=? AND event='mode'").run(new Date(work).toISOString(), project.id);
   for (let at = work; at < end; at += 600_000) samplePauses(bb, at);
@@ -45,9 +43,5 @@ it("excludes Planning and ongoing epics while counting an idle In Progress card 
   expect(db.prepare("SELECT in_scope FROM pause_samples WHERE task_id=? LIMIT 1").get(epic.id)).toEqual({ in_scope: 0 });
   expect(store.tasks.staleStatusObservations(project.id, [task.id])[0]).toMatchObject({ inScope: false });
   expect(store.tasks.staleStatusObservations(project.id, [progress.id])[0]).toMatchObject({ inScope: true, signals: { no_active_thread: { present: true } } });
-  const report = () => pauseReport(db, project.id, new Date(start).toISOString(), new Date(end).toISOString(), end);
-  expect(report().arms[pauseArm(progress.id)].misses).toBe(1);
-  db.prepare("DELETE FROM pause_samples WHERE task_id=?").run(progress.id);
-  expect(report().arms.control.misses + report().arms.auto.misses).toBe(0);
   await harness.dispose();
 });

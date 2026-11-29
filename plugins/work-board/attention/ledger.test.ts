@@ -193,8 +193,8 @@ describe("in-transaction ledger", () => {
     const f = setup();
     fixtures.push(f);
     await goLive(f);
-    const task = f.card("Quick");
-    accept(f, f.occurrences()[0].id);
+    const task = f.blocker("Quick");
+    accept(f, f.occurrences().find((o) => o.signal === "closed_unmerged_pr").id);
     f.store.tasks.updateTask(task.id, { status: "todo" });
     f.store.tasks.updateTask(task.id, { status: "in_progress" });
     f.makeEligible();

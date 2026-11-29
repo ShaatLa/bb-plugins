@@ -16,7 +16,9 @@ import { scanArchivedWorktrees, scanTuning, type ScanProject } from "./archived-
 import { formatNotification } from "./notification";
 import { agentHubEnabled, callNotice, choosePayload, classifyNoticeError, noticeTitle, type NoticeReply } from "./notice";
 import { assertNoOtherOwner, isDraining, owners, runs, stateMismatch } from "./ownership";
-import { reportContents, staleStatusKind } from "./reports";
+import { parseAlert, reportContents, splitFindings, staleStatusKind } from "./reports";
+import { openEpisodes } from "./alerts";
+import type { AlertEpisode, OwedFailure } from "./store";
 import { CheckoutRefreshError, execute, KILL_GRACE_MS, GIT_TIMEOUT_MS } from "./runner";
 import { checksStore, type AttemptRow, type NoticeRow, type State } from "./store";
 
@@ -105,6 +107,29 @@ function createService(bb: BbPluginApi) {
 
   // ---- delivery -------------------------------------------------------------------------------------------------
 
+  // ---- the alert outbox ----------------------------------------------------------------------------------------
+
+  /** An episode the manager has not been told of: waiting for the slot, or staged in a report that was not accepted and whose outcome is not unknown. */
+  const alertUnsent = (episode: AlertEpisode) => episode.state === "pending" || (episode.state === "staged" && !reportUnknown(episode.report));
+  const reportUnknown = (reportId: string | undefined) => !!reportId && (db.prepare<[string, string], { n: number }>("SELECT (SELECT COUNT(*) FROM checks_attempts WHERE report_id = ? AND outcome = 'unknown') + (SELECT COUNT(*) FROM checks_notice_attempts WHERE report_id = ? AND outcome = 'unknown') AS n").get(reportId, reportId)!.n > 0);
+  /** Closed episodes are history: the newest few stay for the status. */
+  const pruneOutbox = (outbox: AlertEpisode[]) => { const closed = outbox.filter((episode) => episode.state !== "pending" && episode.state !== "staged"); const drop = new Set(closed.slice(0, Math.max(0, closed.length - 20))); return outbox.filter((episode) => !drop.has(episode)); };
+  /** The accepted report's episodes are sent; the state is a copy that is published only after the commit. */
+  const settleEpisodes = (state: State, reportId: string, to: AlertEpisode["state"]) => { state.alertOutbox = state.alertOutbox?.map((episode) => (episode.report === reportId && episode.state === "staged" ? { ...episode, state: to } : episode)); };
+
+  /**
+   * The accepted (or waived) report's failure episodes are reported. "Reported to the manager" is set only on the open current episode, and only if it is
+   * one of them: a closed episode never suppresses a later one. A staged failure report without episodes (written before them) covers the open one.
+   */
+  const settleFailures = (state: State, reportId: string, code: number, fingerprint: string, manager: string | undefined) => {
+    const mine = (state.owedFailures ?? []).filter((episode) => episode.report === reportId);
+    state.owedFailures = state.owedFailures?.filter((episode) => episode.report !== reportId);
+    const current = state.currentFailure;
+    if (!current || !(mine.some((episode) => episode.id === current.id) || (!mine.length && code >= 2))) return;
+    current.manager = manager;
+    state.lastFailure = { fingerprint, ...(manager ? { manager } : {}) };
+  };
+
   /**
    * Durable delivery: promote the candidate, clear the pending report and record the delivery, in one transaction. First confirmed
    * receipt wins. The new state is built on a copy and published into the caller's object only after the commit, so a failed
@@ -127,13 +152,13 @@ function createService(bb: BbPluginApi) {
       const code = row.pending_exit ?? 0;
       const { fingerprint, changes } = reportContents(code, row.pending_body ?? "");
       next = structuredClone(state);
+      settleEpisodes(next, row.report_id, "sent");
       // The baseline belongs to the manager this attempt was sent to, not to whatever the setting says now.
-      if (code >= 2) next.lastFailure = { fingerprint, manager: attempt.manager_thread_id };
-      else next.lastReport = { fingerprint, changes, at: Date.now(), manager: attempt.manager_thread_id };
+      settleFailures(next, row.report_id, code, fingerprint, attempt.manager_thread_id);
+      if (code < 2) next.lastReport = { fingerprint, changes, at: Date.now(), manager: attempt.manager_thread_id };
       next.deliveredAt = Date.now(); next.deliveredTickId = row.pending_tick ?? undefined; next.deliveredReportId = row.report_id;
       next.deliveredTo = attempt.manager_thread_id;
       // The paths of the delivered report are reported now, in the same transaction as the promotion.
-      if (next.pendingWorktrees) { next.reportedWorktrees = [...new Set([...(next.reportedWorktrees ?? []), ...next.pendingWorktrees])]; next.pendingWorktrees = undefined; }
       next.receipt = { mode: receipt.outcome, id: receipt.outcome === "inline" ? receipt.inlineEventRef : receipt.queuedMessageId };
       // The delivery problem this acceptance resolves goes; an execution failure (script or refresh) stays.
       next.deliveryError = null; next.managerError = null; next.pushError = null; next.fallbackReason = null;
@@ -169,11 +194,11 @@ function createService(bb: BbPluginApi) {
       const { fingerprint, changes } = reportContents(code, row.pending_body ?? "");
       const manager = notice.manager_thread_id ? { manager: notice.manager_thread_id } : {};
       next = structuredClone(state);
-      if (code >= 2) next.lastFailure = { fingerprint, ...manager };
-      else next.lastReport = { fingerprint, changes, at: Date.now(), ...manager };
+      settleEpisodes(next, row.report_id, "sent");
+      settleFailures(next, row.report_id, code, fingerprint, notice.manager_thread_id ?? undefined);
+      if (code < 2) next.lastReport = { fingerprint, changes, at: Date.now(), ...manager };
       next.deliveredAt = Date.now(); next.deliveredTickId = row.pending_tick ?? undefined; next.deliveredReportId = row.report_id;
       next.deliveredTo = "agent-hub";
-      if (next.pendingWorktrees) { next.reportedWorktrees = [...new Set([...(next.reportedWorktrees ?? []), ...next.pendingWorktrees])]; next.pendingWorktrees = undefined; }
       next.receipt = { mode: "notice", id: reply.id };
       next.deliveryError = null; next.pushError = null;
       store.promote(notice.tracker_id, row.report_id);
@@ -405,16 +430,6 @@ function createService(bb: BbPluginApi) {
 
   // ---- running --------------------------------------------------------------------------------------------------
 
-  /** The generation of the latest switch-off of stale-status notices whose current stale-status lines the runner has not sent since, or null. */
-  const unconsumedRollback = (trackerId: string): number | null => db.prepare<[string, string, string], { generation: number | null }>(
-    `SELECT MAX(generation) AS generation FROM attention_acks WHERE tracker_id=? AND kind=? AND direction='to_shadow'
-     AND generation > COALESCE((SELECT consumed_generation FROM checks_stale_rollback WHERE tracker_id=?), 0)`,
-  ).get(trackerId, ATTENTION_KIND, trackerId)?.generation ?? null;
-  // Conditional, so two overlapping ticks cannot both consume one return.
-  const consumeRollback = (trackerId: string, generation: number) => db.prepare<[string, number]>(
-    "INSERT INTO checks_stale_rollback (tracker_id, consumed_generation) VALUES (?, ?) ON CONFLICT(tracker_id) DO UPDATE SET consumed_generation=excluded.consumed_generation WHERE consumed_generation < excluded.consumed_generation",
-  ).run(trackerId, generation);
-
   /** Runs the script; also returns the bb project it read (null when the lookup failed), which the worktree scan reuses. */
   async function runScript(trackerId: string, link: string, config: ChecksConfig, manager: string, committed: Buffer | null) {
     let project: ScanProject | null = null;
@@ -473,11 +488,9 @@ function createService(bb: BbPluginApi) {
 
       const pending = await processPending(trackerId, link, state, tickId);
       controller.signal.throwIfAborted();
-      if (pending.status === "blocked") {
-        state.deliveryError = pending.error ?? state.deliveryError ?? null;
-        store.save(trackerId, state);
-        return;
-      }
+      // A busy slot keeps its own recovery and retry; the script still runs on schedule, so a failure or alert that comes and goes meanwhile is recorded and sent once the slot frees.
+      const busy = pending.status === "blocked";
+      if (busy) state.deliveryError = pending.error ?? state.deliveryError ?? null;
       const draft = readDraft(db, trackerId);
       if (!draft.enabled) { store.save(trackerId, state); return; }
       // A pending delivery was retried above, at the normal cadence; only a new run waits for the refresh backoff.
@@ -492,11 +505,9 @@ function createService(bb: BbPluginApi) {
       const { result, refreshFailed, project } = await runScript(trackerId, link, config, manager, committed);
       controller.signal.throwIfAborted();
       // Archived worktrees are scanned after the script, also after a failed one; the project is the one the script run read.
-      let scanFailed = false;
       const worktrees = project ? await scanArchivedWorktrees(bb, project, state.reportedWorktrees ?? [], state.lastMeasuredWorktree, state.worktreeRootFailures ?? [], AbortSignal.any([controller.signal, AbortSignal.timeout(scanTuning.deadlineMs)])).catch((error) => {
         controller.signal.throwIfAborted();
         bb.log.warn(`Archived worktree scan failed for ${trackerId}: ${String(error)}`);
-        scanFailed = true;
         return null;
       }) : null;
       if (worktrees) { state.lastMeasuredWorktree = worktrees.lastMeasuredPath; state.worktreeRootFailures = worktrees.failures.length ? worktrees.failures : undefined; for (const { level, message } of worktrees.notes) bb.log[level](message); }
@@ -512,13 +523,6 @@ function createService(bb: BbPluginApi) {
       // A dropped finding is no diagnostic: exit 1 with nothing else left is a quiet run.
       if (code === 1 && report.dropped && !report.items.size && !report.diagnostics) { code = 0; report = reportContents(0, report.body); }
       const output = report.body;
-      // After a return from live, the current stale-status lines are sent as new: live kept them from the manager, while the baseline may still hold them.
-      const rollback = live ? null : unconsumedRollback(trackerId);
-      // Only a successful judgement resends and consumes the return; a failed run, or a scan that failed, timed out, is still outstanding
-      // or was incomplete, leaves both to the next tick, so a lasting failure wakes the manager once, on recovery. A scan that cannot
-      // run here (no host or storage) returns null and does not block it.
-      const consume = rollback !== null && code < 2 && !scanFailed && worktrees?.complete !== false;
-      const resendStale = consume && [...report.items.values()].includes(staleStatusKind);
       state.exitCode = code;
       state.refreshFailures = refreshFailed ? (state.refreshFailures ?? 0) + 1 : 0;
       state.refreshRetryAt = refreshFailed ? Date.now() + Math.min(interval * 2 ** Math.min(state.refreshFailures - 1, 6), Math.max(interval, MAX_REFRESH_BACKOFF_MS)) : undefined;
@@ -527,47 +531,66 @@ function createService(bb: BbPluginApi) {
       state.error = code >= 2 ? result.output : null;
       history.result(trackerId, link, tickId, now, report.items, refreshFailed ? "refresh" : code >= 2 ? "script" : undefined);
 
-      const lastReport = state.lastReport?.manager === manager ? state.lastReport : undefined;
-      const previous = lastReport?.changes;
-      const sameUnknown = !!lastReport && !previous && lastReport.fingerprint === report.fingerprint;
-      const waitingChanged = code < 2 && !sameUnknown && report.changes.waiting !== (previous?.waiting ?? "");
-      const knownItems = new Set(previous?.noteworthy);
-      const newAnswer = [...report.items].some(([id, kind]) => kind === "ANSWER" && !sameUnknown && !knownItems.has(id));
-      const oldActions = previous?.actions;
-      const actionsAdded = !sameUnknown && report.changes.actions.some((id) => !(oldActions ?? []).includes(id));
-      const actionsRemoved = !!oldActions && oldActions.some((id) => !report.changes.actions.includes(id));
-      const upgrade = !!previous && !oldActions && (!!report.changes.noteworthy.length || !!report.changes.waiting || !!previous.noteworthy.length || !!previous.waiting);
-      const changedFailure = state.lastFailure?.manager !== manager || state.lastFailure?.fingerprint !== report.fingerprint;
-      const changedDiagnostic = code === 1 && !report.items.size && lastReport?.fingerprint !== report.fingerprint;
-      const fingerprintChanged = !!lastReport && !previous && code < 2 && lastReport.fingerprint !== report.fingerprint;
-      const reasons = [actionsAdded && "actions-added", actionsRemoved && "actions-removed", waitingChanged && "waiting", newAnswer && "answer", changedDiagnostic && "diagnostic", !!newWorktrees && "worktrees", resendStale && "live-return", result.snapshot !== null && !committed && "first-candidate", fingerprintChanged && "unknown-baseline", upgrade && "upgrade-baseline"].filter((reason): reason is string => !!reason);
+      // The manager hears about a failed run (exit 2 or higher, a timeout or an unreadable root) once per failure episode, which ends with the next run that
+      // exits 0 or 1, and about each ALERT episode. Every other finding (exit 1, ACTION, ANSWER, WAIT, STATE, archived worktrees) is written to the status only.
+      const parts = splitFindings(output);
       const hasItems = [...report.items.values()].some((kind) => kind === "ANSWER" || kind === "WAIT" || kind.startsWith("ACTION"));
-      const remind = code < 2 && !reasons.length && hasItems && !!lastReport && config.reminderHours > 0 && now - lastReport.at >= config.reminderHours * 3600_000;
-      const notify = code >= 2 ? changedFailure || !!newWorktrees : reasons.length > 0 || remind;
-      if (code < 2) state.lastDecision = { at: now, decision: remind ? "remind" : notify ? "deliver" : hasItems ? "skip-unchanged" : "quiet", reasons: remind ? [] : reasons };
-      // Any run below 2 ends a failure streak, even when it sends nothing: the same failure after a quiet success notifies again.
-      if (code < 2) state.lastFailure = undefined;
-      let delivery: Outcome = { status: "none" };
+      const staged0 = store.delivery(trackerId);
+      // A failed run opens the failure episode if none is open, and the episode is owed to the manager (a different manager starts its own). The episode closes
+      // with the next run that exits 0 or 1, but stays owed until a report that holds it is accepted: a later failure is a new episode, never part of a closed one.
+      const owedFailures = state.owedFailures ?? [];
+      const diagnostics = parts.diagnostics.some((line) => line.trim()) ? `${parts.diagnostics.join("\n")}\n` : "";
+      if (code >= 2) {
+        // A staged failure report written before episodes existed covers the open one; so does an old baseline.
+        const covered = (staged0?.report_id && (staged0.pending_exit ?? 0) >= 2 && !owedFailures.some((episode) => episode.report === staged0.report_id)) || (!state.currentFailure && !!state.lastFailure && state.lastFailure.manager === manager);
+        const open = state.currentFailure;
+        if (!open || (open.manager !== manager && !owedFailures.some((episode) => episode.id === open.id))) {
+          const id = randomUUID();
+          state.currentFailure = { id, at: open?.at ?? now, body: diagnostics };
+          if (!covered) owedFailures.push({ id, at: now, exit: code, body: diagnostics });
+          else state.currentFailure.manager = manager;
+        } else open.body = diagnostics;
+        state.owedFailures = owedFailures;
+      }
+      // The alert outbox: a key present now and not in the previous run opens an episode, unless an unsent one with that key exists (a reappearance joins it).
+      // An episode stays until it is sent, unknown or waived, even when its key disappears: a short-lived failure still reaches the manager.
+      const outbox = openEpisodes(state.alertOutbox ?? [], state.alertKeys ?? [], parts.alerts, now, alertUnsent);
+      state.alertKeys = parts.alerts;
+      const annotated = output.trimEnd().split(/\r?\n/).flatMap((line) => { const alert = parseAlert(line); return !alert ? [line] : "invalid" in alert ? [`${alert.invalid}  [unknown alert kind]`] : []; });
+      const findingsBody = `${annotated.join("\n")}\n`;
+      if (code < 2) {
+        state.findings = hasItems || code === 1 || parts.invalid.length ? { at: now, exit: code, body: findingsBody } : undefined;
+        // The episode closes; an unreported one stays owed and is sent as recovered.
+        for (const episode of owedFailures) if (episode.id === state.currentFailure?.id) episode.closed = true;
+        state.currentFailure = undefined;
+        state.lastFailure = undefined;
+      }
+      let delivery: Outcome = busy ? pending : { status: "none" };
+      if (code >= 2 && (parts.findings.length || parts.invalid.length)) state.findings = { at: now, exit: code, body: `${[...parts.findings, ...parts.invalid.map((line) => `${line}  [unknown alert kind]`)].join("\n")}\n` };
+      // The single staged-report slot: when it is free, what is owed (the failure of the episode and every pending alert) goes out as one report.
+      const owed = outbox.filter((episode) => episode.state === "pending");
+      const notify = !busy && !staged0?.report_id && (owedFailures.some((episode) => !episode.report) || owed.length > 0);
+      state.lastDecision = code < 2 ? { at: now, decision: notify && owed.length ? "deliver" : hasItems || code === 1 ? "findings" : "quiet", reasons: notify && owed.length ? ["alert"] : [] } : state.lastDecision;
       if (notify) {
-        // A report already being sent from an unknown baseline always says when the Waiting list is empty.
-        let body = (waitingChanged || fingerprintChanged || (!!lastReport && !previous && code < 2)) && !report.changes.waiting ? `${output.trimEnd()}\nSTATE Waiting list is clear.\n` : output;
-        // Only a run below 2 shows what the Actions are; a failed run proves nothing about them.
-        if (code < 2 && (actionsRemoved || (upgrade && !report.changes.actions.length && !!previous?.noteworthy.length)) && !report.changes.actions.length) body = `${body.trimEnd()}\nSTATE Actions list is clear.\n`;
-        if (remind) body = `${body.trimEnd()}\nSTATE Unchanged since ${new Date(lastReport!.at).toISOString().slice(11, 16)} UTC; reminder every ${config.reminderHours} h.\n`;
-        // The pending paths are saved with the report and published into the live state only after the commit.
-        const staged: State = { ...state, pendingWorktrees: newWorktrees };
+        const reportId = randomUUID();
+        const failures = owedFailures.filter((episode) => !episode.report);
+        const headed = failures.length > 1 || failures.some((episode) => episode.closed);
+        const failureText = failures.map((episode, index) => `${headed ? `Failure${failures.length > 1 ? ` ${index + 1}` : ""}${episode.closed ? " (recovered)" : ""}:\n` : ""}${episode.body}`).join("");
+        const body = `${failureText}${owed.map((episode) => `ALERT ${episode.key}\n`).join("")}`;
+        for (const episode of outbox) if (episode.state === "pending") { episode.state = "staged"; episode.report = reportId; }
+        state.alertOutbox = pruneOutbox(outbox);
+        for (const episode of failures) episode.report = reportId;
+        state.owedFailures = owedFailures;
+        const staged: State = { ...state };
         db.transaction(() => {
-          store.stage(trackerId, { reportId: randomUUID(), project: link, exit: code, tick: tickId, body, snapshot: result.snapshot });
+          store.stage(trackerId, { reportId, project: link, exit: failures.length ? Math.max(...failures.map((episode) => episode.exit)) : 1, tick: tickId, body, snapshot: failures.some((episode) => !episode.closed) && code >= 2 ? result.snapshot : null });
           store.save(trackerId, staged);
-          if (consume) consumeRollback(trackerId, rollback!);
         })();
-        state.pendingWorktrees = newWorktrees;
         delivery = await processPending(trackerId, link, state, tickId);
         controller.signal.throwIfAborted();
       } else {
+        state.alertOutbox = pruneOutbox(outbox);
         if (code !== 0 || hasItems || result.snapshot !== null) history.suppress(tickId);
-        // Nothing staged: no stale-status line is current, so there is nothing to resend.
-        if (consume) consumeRollback(trackerId, rollback!);
       }
       // A report still pending is retried at the normal cadence, whatever the refresh deadline says.
       if (state.refreshRetryAt && !store.delivery(trackerId)?.report_id) state.nextRun = state.refreshRetryAt;
@@ -687,6 +710,29 @@ function createService(bb: BbPluginApi) {
     return { ok: true as const };
   }
 
+  /** The owner's Waive: the report whose delivery is unknown is given up, never sent again; its alert episodes become waived and its failure counts as reported. */
+  function waive(trackerId: string) {
+    const { link } = tracker(trackerId);
+    if (running(trackerId)) throw new Error("A check is running for this project; waive in a moment.");
+    const row = store.delivery(trackerId);
+    if (!row?.report_id || !link || row.pending_project !== link) throw new Error("No report is pending for this project.");
+    if (!store.attempts(trackerId, row.report_id, ["unknown"]).length && !store.notices(trackerId, row.report_id, ["unknown"]).length) throw new Error("Waive applies only to a report whose delivery outcome is unknown.");
+    const reportId = row.report_id;
+    db.transaction(() => {
+      store.supersedeOpen(trackerId, reportId);
+      store.supersedeOpenNotices(trackerId, reportId);
+      const state = store.state(trackerId);
+      settleEpisodes(state, reportId, "waived");
+      settleFailures(state, reportId, row.pending_exit ?? 0, "", configuredManager(db, trackerId) ?? undefined);
+      state.deliveryError = null; state.nextRun = Date.now();
+      store.save(trackerId, state);
+      db.prepare("UPDATE checks_delivery SET report_id = NULL, pending_project = NULL, pending_exit = NULL, pending_tick = NULL, pending_body = NULL, pending_snapshot = NULL, pending_at = NULL WHERE tracker_id = ? AND report_id = ?").run(trackerId, reportId);
+    })();
+    bb.log.info(`repository checks for ${trackerId}: report ${reportId} waived`);
+    changed(trackerId);
+    return { ok: true as const };
+  }
+
   /** The owner's reset of stored state (status, committed snapshot, staged report, attempts); refused while the runner owns it. */
   function reset(trackerId: string) {
     const { link } = tracker(trackerId);
@@ -726,7 +772,7 @@ function createService(bb: BbPluginApi) {
     return {
       trackerId, prefix, bbProjectId: link, config: effectiveConfig(draft), enabledChangedAt: draft.enabledChangedAt, enabledPrevious: draft.enabledPrevious,
       manager: configuredManager(db, trackerId), draining, ownedByOtherTracker: other ?? null,
-      lastDecision: state.lastDecision, lastRun: state.lastRun ?? null, nextRun: draft.enabled || draining ? state.nextRun ?? Date.now() : null, tickId: state.tickId ?? null,
+      lastDecision: state.lastDecision, findings: state.findings ?? null, alerts: (state.alertOutbox ?? []).map((episode) => ({ key: episode.key, at: episode.at, state: episode.state === "staged" && reportUnknown(episode.report) ? "unknown" as const : episode.state })), lastRun: state.lastRun ?? null, nextRun: draft.enabled || draining ? state.nextRun ?? Date.now() : null, tickId: state.tickId ?? null,
       exitCode: state.exitCode ?? null, error: state.error ?? null,
       // A report that cannot be delivered is the current problem, whatever the last run did; an unknown outcome blocks until Retry.
       failureStage: pending && state.deliveryError ? ("delivery" as const) : state.failureStage ?? null,
@@ -754,7 +800,34 @@ function createService(bb: BbPluginApi) {
     }
   }
 
+  /**
+   * The manager hears only about a failed run now. A report an older version staged for a run below exit 2 (findings) and never sent is not sent
+   * after the upgrade: its text moves into the status as the findings, and the delivery is cleared. A report with an attempt or a notice that is
+   * `sending` or `unknown` may exist already, so it is left to the existing recovery; a failed run's report is left as it is.
+   */
+  function discardLegacyFindings(): number {
+    let count = 0;
+    for (const row of db.prepare<[], { tracker_id: string }>("SELECT tracker_id FROM checks_delivery WHERE report_id IS NOT NULL AND COALESCE(pending_exit, 0) < 2").all()) {
+      db.transaction(() => {
+        const delivery = store.delivery(row.tracker_id);
+        if (!delivery?.report_id || (delivery.pending_exit ?? 0) >= 2) return;
+        // An alert report is a current report, not a leftover: its body is ALERT lines.
+        if ((delivery.pending_body ?? "").split(/\r?\n/).some((line) => { const alert = parseAlert(line); return !!alert && "key" in alert; })) return;
+        if (store.attempts(row.tracker_id, delivery.report_id, ["sending", "unknown"]).length || store.notices(row.tracker_id, delivery.report_id, ["sending", "unknown"]).length) return;
+        const state = store.state(row.tracker_id);
+        state.findings = { at: Date.parse(delivery.pending_at ?? "") || Date.now(), exit: delivery.pending_exit ?? 0, body: delivery.pending_body ?? "" };
+        state.deliveryError = null; state.managerError = null; state.fallbackReason = null; state.pushError = null;
+        store.save(row.tracker_id, state);
+        db.prepare("UPDATE checks_delivery SET report_id = NULL, pending_project = NULL, pending_exit = NULL, pending_tick = NULL, pending_body = NULL, pending_snapshot = NULL, pending_at = NULL WHERE tracker_id = ? AND report_id = ?").run(row.tracker_id, delivery.report_id);
+        count++;
+      })();
+    }
+    if (count) bb.log.info(`Checks: ${count} staged report(s) of findings were not sent; they are shown in the checks status`);
+    return count;
+  }
+
   function register() {
+    discardLegacyFindings();
     bb.background.schedule("checks", "* * * * *", runDue);
     // Recover due ticks if the host cron dispatcher stalls; nextRun and the run lock prevent repeats.
     bb.background.service("checks-due", {
@@ -773,7 +846,7 @@ function createService(bb: BbPluginApi) {
   }
 
   return {
-    register, runDue, scheduledTick, manualRun, status, stats,
-    setEnabled, setField, setFields, retry, reset, configValues, fieldKeys: CHECK_FIELDS,
+    register, discardLegacyFindings, runDue, scheduledTick, manualRun, status, stats,
+    setEnabled, setField, setFields, retry, waive, reset, configValues, fieldKeys: CHECK_FIELDS,
   };
 }

@@ -1,6 +1,5 @@
 import { logReceiptChange } from "../checks/receipt-log";
-import { endPauses, pauseArm, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
-import { pauseReport } from "../pause/report";
+import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
 import { registeredValidator } from "../checks/receipt-registry";
@@ -1091,7 +1090,6 @@ export function registerHandlers(
     return { changed };
   }
   return {
-    pauseReport: ({ projectId, since, until }) => pauseReport(bb.storage.database(), projectId, since, until),
     updatePauseMode: ({ projectId, mode }) => {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
       setPauseMode(bb.storage.database(), projectId, mode);
@@ -1117,8 +1115,7 @@ export function registerHandlers(
       const db = bb.storage.database();
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error("Task not found");
-      const mode = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(task.projectId)?.mode ?? "off";
-      const automatic = mode === "off" ? "off in this project" : mode === "on" || pauseArm(taskId) === "auto" ? "on for this card" : "off for this card (control arm)";
+      const automatic = pauseMode(db, task.projectId) === "off" ? "off in this project" : "on for this card";
       const pauses = db.prepare<[string, string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) ORDER BY started_at").all(taskId, new Date().toISOString()).map(row => ({ id: row.id, source: row.source, signal: row.signal, threadId: row.thread_id, reason: row.reason, startedAt: row.started_at, until: row.until }));
       return { pauses, automatic };
     },

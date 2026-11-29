@@ -153,7 +153,7 @@ describe("settings", () => {
 
   it("re-checks `enabled` when a due callback resumes, so disabling while it waited prevents the run", async () => {
     const f = await make();
-    f.output("ACTION idle EXA-1", 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     await f.enable();
     f.threads.threads.set("thr_manager", { archived: true });
     await f.tick(); // runs, stages the report; delivery fails
@@ -175,7 +175,7 @@ describe("settings", () => {
 describe("ownership", () => {
   it("lets one tracker own a bb project's runner: the second can neither enable nor run, dry-run included", async () => {
     const f = await make();
-    f.output("ACTION idle EXA-1", 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     await f.enable();
     const second = f.other();
     for (const [key, value] of Object.entries({ branch: "main", script: "checks/run.sh" })) f.service.setField(second.id, key as never, value);
@@ -191,7 +191,7 @@ describe("ownership", () => {
 
   it("keeps a disabled tracker the owner while it has a pending report, and refuses relink and reset until it drains", async () => {
     const f = await make();
-    f.output("ACTION idle EXA-1", 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     await f.enable();
     f.threads.threads.set("thr_manager", { archived: true });
     await f.tick();
@@ -212,27 +212,10 @@ describe("ownership", () => {
     await expect(f.service.setEnabled(second.id, true)).resolves.toEqual({ enabled: true });
   });
 
-  it("freezes the link while enabled, and never applies state recorded for another bb project after a relink", async () => {
-    const f = await make();
-    f.output("", 0, '{"seen":1}');
-    await f.enable({ snapshots: true });
-    expect(() => f.store.tasks.updateProject(f.tracker.id, { linkedBbProjectId: "proj_other" })).toThrow(/Repository checks/);
-    await f.tick(); // the first candidate is a baseline: delivered and promoted
-    expect(f.db.prepare("SELECT committed_project FROM checks_delivery").get()).toEqual({ committed_project: BB_PROJECT });
-    f.service.setEnabled(f.tracker.id, false);
-    f.store.tasks.updateProject(f.tracker.id, { linkedBbProjectId: "proj_other" });
-    expect(f.service.status(f.tracker.id).stateMismatch).toBe(`State belongs to ${BB_PROJECT}; reset it`);
-    // Manual runs, enabling and scheduled ticks all refuse until the owner resets: nothing runs without the checkpoint, and nothing claims the new project.
-    await expect(f.service.manualRun(f.tracker.id)).rejects.toThrow(/State belongs/);
-    await expect(f.service.setEnabled(f.tracker.id, true)).rejects.toThrow(/belongs? to proj_example|State belongs/);
-    f.service.reset(f.tracker.id);
-    expect(f.service.status(f.tracker.id).stateMismatch).toBeNull();
-    expect(f.delivery()).toBeUndefined();
-  });
 
   it("refuses to delete a tracker, force included, while checks are enabled or draining", async () => {
     const f = await make();
-    f.output("ACTION idle EXA-1", 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     await f.enable();
     await expect(f.harness.callRpc("deleteProject", { projectId: f.tracker.id, force: true })).rejects.toThrow(/before deleting/);
     f.threads.threads.set("thr_manager", { archived: true });
@@ -248,7 +231,7 @@ describe("ownership", () => {
 
   it("never delivers a report staged for another bb project", async () => {
     const f = await make();
-    f.output("ACTION idle EXA-1", 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     await f.enable();
     f.threads.threads.set("thr_manager", { archived: true });
     await f.tick();

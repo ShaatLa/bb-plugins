@@ -51,24 +51,20 @@ it("keeps a resumed background run latched until its counts clear", async () => 
   await harness.dispose();
 });
 
-it("logs control signals without applying them and preserves state on a failed read", async () => {
+it("reads a stored ab as on, applies the signal pause and preserves state on a failed read", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
-  const { pauseArm } = await import("./store");
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
-  let task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
-  while (pauseArm(task.id) !== "control") task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
+  const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   const db = bb.storage.database();
-  setPauseMode(db, project.id, "ab");
-  harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
+  db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'ab', ?)").run(project.id, new Date().toISOString());
+  harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } } as never]);
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 0 });
-  expect(store.tasks.staleStatusFlags([task.id]).get(task.id)).toEqual(["no_active_thread"]);
-  expect(store.tasks.listComments(task.id)).toHaveLength(0);
+  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 1 });
   harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 0 });
+  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 1 });
   await harness.dispose();
 });
 

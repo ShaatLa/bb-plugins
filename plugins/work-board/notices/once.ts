@@ -42,6 +42,8 @@ export interface OnceNotices<Row extends NoticeRow> {
   text(db: Database, row: Row, why: Why): string;
   /** The row goes to the project's manager thread itself when it is live, never to an ancestor and never to the setter; otherwise it is written on the card. */
   managerOnly?: boolean;
+  /** Whether a row whose setter and ancestors cannot be told falls back to the project's manager (default yes); false writes it on the card instead. */
+  managerFallback?(row: Row): boolean;
   /** Asked right before a `pending` or failed row is claimed, with no wait in between: true cancels the row, which is then never sent. */
   stale?(db: Database, row: Row): boolean;
 }
@@ -73,6 +75,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       const found = await firstReachable(bb, [row.setter], {}, true);
       if (found) return { threadId: found, why: found === row.setter ? "" : "archived" };
     }
+    if (config.managerFallback && !config.managerFallback(row)) return undefined;
     const manager = managerOf(db, row.project_id);
     const found = manager ? await firstReachable(bb, [manager], {}, true) : undefined;
     return found ? { threadId: found, why: row.setter === "owner" ? "owner" : "none" } : undefined;

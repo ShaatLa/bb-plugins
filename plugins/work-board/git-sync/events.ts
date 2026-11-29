@@ -13,8 +13,9 @@ import { createGitSyncStore } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type PrEventKind = "ci" | "queue_removed" | "merged" | "deployed" | "deploy_wait_ended";
-export type PrEventSettings = { events: "on" | "off"; manager: "on" | "off" };
-export const PR_EVENT_KEYS = { prEvents: "events", prEventsManager: "manager" } as const;
+export type PrEventSettings = { events: "on" | "off" };
+/** The per-project switch; the copy to the manager (`prEventsManager`) was removed and `config.set` refuses it. */
+export const PR_EVENT_KEYS = { prEvents: "events" } as const;
 
 const DAY = 86_400_000;
 const DELIVERY_RETENTION_MS = 30 * DAY;
@@ -59,7 +60,7 @@ type EnvironmentRead = (wait: boolean) => Promise<Environments | null>;
 const LOOKUP_PENDING = new Error("Environment lookup still running");
 
 export function prEventSettings(db: Database, projectId: string): PrEventSettings {
-  return db.prepare<[string], PrEventSettings>("SELECT events, manager FROM pr_event_settings WHERE project_id=?").get(projectId) ?? { events: "on", manager: "off" };
+  return db.prepare<[string], PrEventSettings>("SELECT events FROM pr_event_settings WHERE project_id=?").get(projectId) ?? { events: "on" };
 }
 export function setPrEventSetting(db: Database, projectId: string, key: keyof typeof PR_EVENT_KEYS, value: unknown): "on" | "off" {
   if (value !== "on" && value !== "off") throw new Error(`Invalid value for ${key}: use on or off`);
@@ -133,7 +134,6 @@ function eligibleLinks(db: Database, tasks: TasksStore, projectId: string, remot
 
 /** Record one event once and its delivery rows for the links eligible right now; runs inside the caller's transaction. True when it added a delivery row. */
 function emit(db: Database, tasks: TasksStore, projectId: string, remoteId: string, identity: string, kind: PrEventKind, onceKey: string, payload: Payload) {
-  const settings = prEventSettings(db, projectId);
   const id = randomUUID(), now = new Date().toISOString();
   const inserted = db.prepare<[string, string, string, string, string, string, string, string]>(
     "INSERT OR IGNORE INTO pr_events(id, project_id, remote_id, identity, kind, once_key, payload, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
@@ -144,8 +144,8 @@ function emit(db: Database, tasks: TasksStore, projectId: string, remoteId: stri
   );
   let added = false;
   for (const taskId of eligibleLinks(db, tasks, projectId, remoteId, identity, kind)) {
+    // Only the card's working session is told (a lead that is itself the manager gets its own message as the session). The manager copy was removed.
     added = add.run(randomUUID(), id, taskId, "session", now, now).changes > 0 || added;
-    if (settings.manager === "on") added = add.run(randomUUID(), id, taskId, "manager", now, now).changes > 0 || added;
   }
   return added;
 }
@@ -283,9 +283,22 @@ export function prEventService(bb: BbPluginApi, tasks: TasksStore) {
   return found;
 }
 
+/**
+ * The copy of PR messages to the manager was removed. A manager-role delivery that was never sent (`pending`, waiting for its owner, or
+ * claimed before any transport) is deleted at startup, one log line each; one in `sending` or `unknown` is left to the existing settle path,
+ * so a message that may exist is neither resent nor duplicated.
+ */
+export function dropManagerDeliveries(db: Database, log: (message: string) => void): number {
+  const rows = db.prepare<[], { id: string; task_id: string; state: string }>("SELECT id, task_id, state FROM pr_event_deliveries WHERE role='manager' AND (state IN ('pending','awaiting_owner','failed') OR (state='claimed' AND transport_started_at IS NULL))").all();
+  const remove = db.prepare<[string]>("DELETE FROM pr_event_deliveries WHERE id=?");
+  for (const row of rows) { remove.run(row.id); log(`PR events: dropped the unsent manager copy (${row.state}) of delivery ${row.id} for card ${row.task_id}`); }
+  return rows.length;
+}
+
 /** Exported so tests can run two independent drainers against one database; production code uses `prEventService`. */
 export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
   const db = bb.storage.database();
+  dropManagerDeliveries(db, (message) => bb.log.info(message));
   const iso = () => new Date().toISOString();
   // Fences this instance's claims: another drainer recovers them only once the lease has run out.
   const owner = randomUUID();
@@ -489,7 +502,7 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     const config = createGitSyncStore(db).config(row.project_id);
     const settings = prEventSettings(db, row.project_id);
     if (!config.enabled || settings.events !== "on") return "off";
-    if (row.role === "manager" && settings.manager !== "on") return "manager_off";
+    if (row.role === "manager") return "manager_off";
     if (!tasks.getTask(row.task_id)) return "card_gone";
     return eligibleLinks(db, tasks, row.project_id, row.remote_id, row.identity, row.kind).includes(row.task_id) ? null : "not_eligible";
   }

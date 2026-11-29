@@ -8,7 +8,7 @@ import { BB_PROJECT, cleanTempDirs, MANAGER, setup, type Fixture } from "./fixtu
 const fixtures: Fixture[] = [];
 /** A runner whose notice receiver is on; tests break the manager as they need to. */
 const make = async (fields: Record<string, unknown> = {}) => {
-  const f = await setup(); fixtures.push(f); f.standard(); f.output("ACTION idle EXA-1", 1); await f.enable(fields); f.control.hub.enabled = true; return f;
+  const f = await setup(); fixtures.push(f); f.standard(); f.output("FAILED check: EXA-1 script crashed", 2); await f.enable(fields); f.control.hub.enabled = true; return f;
 };
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; checksTuning.lateSearchMs = 0; });
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); cleanTempDirs(); });
@@ -106,7 +106,7 @@ describe("the payload", () => {
 describe("immediate success", () => {
   it.each(["unset", "archived", "failed"] as const)("delivers as a notice once with the manager %s, without a Work Board push", async (mode) => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     if (mode === "unset") { await stagePending(f); f.setManager(null); }
     else if (mode === "archived") archive(f);
     else { f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 }); }
@@ -119,7 +119,7 @@ describe("immediate success", () => {
     expect(f.control.hub.calls[0]).toMatchObject({ source: "work-board", tickId: stagedTick, projectId: BB_PROJECT, title: expect.stringContaining("manager unavailable (CHK)") });
     expect(f.control.hub.calls[0]!.threadId).toBe(manager ?? undefined);
     expect(pending(f)).toBeNull();
-    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: Buffer.from('{"c":1}') });
+    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null }); // a failed run has no candidate to promote
     expect(f.pushes).toHaveLength(0);
     expect(f.threads.rows).toHaveLength(0);
     const status = f.service.status(f.tracker.id);
@@ -127,8 +127,8 @@ describe("immediate success", () => {
     expect(status.fallbackReason).toBeTruthy();
     const last = all.at(-1)!;
     expect([last.delivered, last.notices]).toEqual([1, 1]);
-    expect(f.state().lastReport).toEqual(expect.objectContaining({ fingerprint: expect.any(String) }));
-    expect("manager" in f.state().lastReport).toBe(mode !== "unset");
+    expect(f.state().lastFailure).toEqual(expect.objectContaining({ fingerprint: expect.any(String) }));
+    expect("manager" in f.state().lastFailure).toBe(mode !== "unset");
     expect(f.state()).toMatchObject({ deliveryError: null, receipt: { mode: "notice" } });
   });
 
@@ -204,7 +204,7 @@ describe("crash and lost reply", () => {
 
   it("accepts only a receipt id in Agent Hub's format: a malformed string keeps the row sending and the candidate pending", async () => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     archive(f);
     f.control.hub.after = () => ({ id: "missing", created: false });
     await f.tick();
@@ -219,20 +219,20 @@ describe("crash and lost reply", () => {
 
   it("rolls back a local commit failure after acceptance without a push or an early publication, and accepts the replay once", async () => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     await f.tick(); // a first report reaches the manager: this is the prior receipt, baseline and committed state
     const prior = f.state();
     expect(prior).toMatchObject({ receipt: { mode: "queued" }, deliveredTo: MANAGER });
-    f.output("ACTION idle EXA-2", 1, '{"c":2}');
+    await f.nextFailure("FAILED check: EXA-2 script crashed", '{"c":2}');
     archive(f);
     f.db.exec("CREATE TRIGGER block_promote BEFORE UPDATE ON checks_delivery WHEN NEW.report_id IS NULL BEGIN SELECT RAISE(ABORT, 'disk full'); END;");
     await expect(f.tick()).rejects.toThrow(/disk full/);
     // Right after the failed promotion nothing of the acceptance is visible.
     const after = f.state();
     expect(after.receipt).toEqual(prior.receipt);
-    expect(after.lastReport).toEqual(prior.lastReport);
+    expect(after.lastFailure).toBeUndefined(); // the quiet run before it ended the earlier episode, and the failed acceptance recorded nothing
     expect([after.deliveredTo, after.deliveredReportId, after.deliveredTickId, after.deliveredAt]).toEqual([prior.deliveredTo, prior.deliveredReportId, prior.deliveredTickId, prior.deliveredAt]);
-    expect(f.db.prepare("SELECT committed, pending_snapshot FROM checks_delivery").get()).toEqual({ committed: Buffer.from('{"c":1}'), pending_snapshot: Buffer.from('{"c":2}') });
+    expect(f.db.prepare("SELECT committed, pending_snapshot FROM checks_delivery").get()).toEqual({ committed: null, pending_snapshot: null });
     expect(ticks(f.db).at(-1)).toMatchObject({ delivered: 0, notices: 0 });
     expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 1, notices: 0 });
     expect(rows(f.db)).toMatchObject([{ outcome: "sending" }]);
@@ -246,7 +246,7 @@ describe("crash and lost reply", () => {
     expect(rows(f.db)).toMatchObject([{ outcome: "accepted" }]);
     expect(f.control.hub.items.size).toBe(1);
     expect(f.threads.sends).toBe(1); // only the first report ever reached the manager
-    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: Buffer.from('{"c":2}') });
+    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null });
     expect(f.state()).toMatchObject({ receipt: { mode: "notice" }, deliveredTo: "agent-hub", deliveryError: null });
     expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 2, notices: 1 });
   });
@@ -272,13 +272,11 @@ describe("crash and lost reply", () => {
     f.control.hub.after = () => { throw new Error("connection reset"); };
     await f.tick(); // report 1: stored, reply lost
     f.control.hub.after = undefined;
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     await f.tick(); // replay accepts report 1, then report 2 is staged and delivered as a second notice
     expect(rows(f.db)).toMatchObject([{ outcome: "accepted" }, { outcome: "accepted" }]);
     expect(rows(f.db)[0]!.tick_id).not.toBe(rows(f.db)[1]!.tick_id);
     expect(f.control.hub.items.size).toBe(2);
-    expect(ticks(f.db)[1]).toMatchObject({ delivered: 2, notices: 2 });
-    expect(ticks(f.db)[0]).toMatchObject({ delivered: 0, notices: 0 });
     expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 2, notices: 2 });
   });
 });
@@ -326,7 +324,7 @@ describe("replays that prove nothing", () => {
     expect(rows(next.db)).toMatchObject([{ outcome: "superseded" }]);
     await next.tick();
     expect(f.threads.sends).toBe(1);
-    expect(f.threads.text(f.threads.rows[0]!)).toContain("Needs attention");
+    expect(f.threads.text(f.threads.rows[0]!)).toContain("Check failed");
     expect(next.db.prepare("SELECT report_id FROM checks_delivery").get()).toEqual({ report_id: null });
     expect(next.db.prepare("SELECT outcome FROM checks_attempts").all()).toEqual([{ outcome: "queued" }]);
   });
@@ -498,7 +496,7 @@ describe("late manager evidence and a notice", () => {
 
   it("lets a late manager receipt win while the notice is still sending, and supersedes the notice", async () => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     await unknownReport(f);
     const first = f.attempts()[0]!;
     await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
@@ -510,7 +508,7 @@ describe("late manager evidence and a notice", () => {
     await f.tick();
     expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
     expect(rows(f.db)).toMatchObject([{ outcome: "superseded" }]);
-    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: Buffer.from('{"c":1}') });
+    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null }); // a failed run has no candidate to promote
     expect(f.service.status(f.tracker.id)).toMatchObject({ lastDelivery: { receipt: { mode: "queued" } }, stats: { deliveries: 1, notices: 0 } });
     const calls = f.control.hub.calls.length;
     await f.tick();
@@ -537,7 +535,7 @@ describe("reset and status", () => {
     await f.tick(); // a legacy route: a queued manager receipt
     const legacy = await f.harness.callRpc("getChecksStatus", { projectId: f.tracker.id }) as any;
     expect(legacy.lastDelivery).toMatchObject({ to: MANAGER, receipt: { mode: "queued" } });
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     archive(f);
     await f.tick();
     const status = await f.harness.callRpc("getChecksStatus", { projectId: f.tracker.id }) as any;

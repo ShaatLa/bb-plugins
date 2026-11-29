@@ -64,11 +64,11 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     const section = await settings.findByRole("region", { name: "Manager" });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Off"));
     // The write RPC cannot tell the owner from an agent, so the copy must not promise that agents are kept out.
-    expect(section.textContent).toContain("Receives stale-status notices and repository check reports.");
+    expect(section.textContent).toContain("Receives a PR closed without merging and failed repository check runs.");
     fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
     expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
-    expect(within(document.body).getByText("Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches in Git and pull requests are on.")).toBeTruthy();
+    expect(within(document.body).getByText("Receives, for this project, a notice when a linked PR was closed without merging, and a report when a repository check run fails (exit code 2 or higher, a timeout or an unreadable root). Other stale states show on the board and reach the card's own session.")).toBeTruthy();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(section.querySelector("details")!.open).toBe(false);
     // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.
@@ -216,7 +216,7 @@ it("shows On and Switching off with their copy, offers Send again only when the 
     expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("true");
     expect(noticesSwitch(section)).toHaveProperty("disabled", false);
     // An unknown notice whose card is still stale and past its grace can be sent again.
-    db.prepare("INSERT INTO manager_attention(id, tracker_id, task_id, task_key, kind, signal, first_seen_at, eligible_at, created_rev, rev) VALUES ('o1', ?, 'task_example', 'ALP-1', 'stale-status', 'no_active_thread', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', 1, 1)").run(project.id);
+    db.prepare("INSERT INTO manager_attention(id, tracker_id, task_id, task_key, kind, signal, first_seen_at, eligible_at, created_rev, rev) VALUES ('o1', ?, 'task_example', 'ALP-1', 'stale-status', 'closed_unmerged_pr', '2000-01-01T00:00:00.000Z', '2000-01-01T00:00:00.000Z', 1, 1)").run(project.id);
     db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, outcome, rev) VALUES ('a1', ?, 'stale-status', 1, 'b1', 'thr_example', 'manager', ?, 'unknown', 2)").run(project.id, new Date().toISOString());
     db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', 'o1')").run();
     await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });

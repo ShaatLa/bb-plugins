@@ -1,4 +1,4 @@
-import { createHash, randomUUID } from "node:crypto";
+import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { notifyAttentionChanged, touchAttention } from "../attention/ledger";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -12,16 +12,15 @@ export interface PauseRow {
   id: string; task_id: string; source: string; signal: string; thread_id: string;
   reason: string; started_at: string; until: string | null; applied: number; coverage_started_at?: string | null;
 }
-export function pauseArm(taskId: string): "control" | "auto" {
-  return createHash("sha256").update(taskId).digest()[0]! % 2 ? "auto" : "control";
+/** Automatic pause in a project: On or Off. The A/B trial was ended, so a stored `ab` reads as `on`. */
+export function pauseMode(db: Database, projectId: string): "off" | "on" {
+  const mode = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode;
+  return mode === "on" || mode === "ab" ? "on" : "off";
 }
 function context(db: Database, taskId: string) {
   const task = db.prepare<[string], { project_id: string; key: string }>("SELECT t.project_id, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(taskId);
   if (!task) throw new Error("Task not found");
   return task;
-}
-function loggedArm(db: Database, projectId: string, taskId: string): "control" | "auto" {
-  return db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode === "on" ? "auto" : pauseArm(taskId);
 }
 function comment(db: Database, taskId: string, body: string, at: string) {
   db.prepare<[string, string, string, string]>("INSERT INTO comments(id, task_id, kind, author_name, body, created_at) VALUES (?, ?, 'system', 'Work Board', ?, ?)").run(createUlid(), taskId, body, at);
@@ -43,7 +42,7 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
     const previous = reason === "takeover" ? JSON.stringify([...new Set([...threads, row.thread_id])].filter(id => id !== actor)) : null;
     db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,end_reason,thread_id,previous_threads,arm,applied,until,detail,signal_thread_id,pause_started_at,coverage_started_at) VALUES (?,?,?,?,'end',?,?,?,?,?,?,?,?,?,?,?,?)")
       // A manual end row describes its whole pause, so the report never needs the (prunable) start row.
-      .run(task.project_id, taskId, task.key, at, row.source, row.signal, reason, actor, previous, loggedArm(db, task.project_id, taskId), row.applied, row.until, row.reason, row.thread_id, row.signal === "manual" ? row.started_at : null, row.signal === "manual" ? coverageOf(db, row) : null);
+      .run(task.project_id, taskId, task.key, at, row.source, row.signal, reason, actor, previous, "auto", row.applied, row.until, row.reason, row.thread_id, row.signal === "manual" ? row.started_at : null, row.signal === "manual" ? coverageOf(db, row) : null);
     if (row.applied) comment(db, taskId, `Resumed: ${reason.replaceAll("_", " ")} by ${actor} (pause: ${row.reason})`, at);
   }
   touchAttention(db, [taskId]);
@@ -56,11 +55,11 @@ export function startSignalPause(db: Database, taskId: string, signal: "backgrou
   db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied) VALUES (?,?,'auto',?,?,?,?,?,?)")
     .run(randomUUID(), taskId, signal, threadId, reason, at, until, applied ? 1 : 0);
   db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,signal_thread_id) VALUES (?,?,?,?,'start','auto',?,?,?,?,?,?,?)")
-    .run(task.project_id, taskId, task.key, at, signal, threadId, loggedArm(db, task.project_id, taskId), applied ? 1 : 0, until, reason, threadId);
+    .run(task.project_id, taskId, task.key, at, signal, threadId, "auto", applied ? 1 : 0, until, reason, threadId);
   if (applied) comment(db, taskId, `Paused automatically: ${reason}${until ? `, until ${until}` : ""}`, at);
   touchAttention(db, [taskId]);
 }
-export function setPauseMode(db: Database, projectId: string, mode: "off" | "ab" | "on"): void {
+export function setPauseMode(db: Database, projectId: string, mode: "off" | "on"): void {
   db.transaction(() => {
     const previous = db.prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode ?? "off";
     if (previous === mode) return;
@@ -164,7 +163,7 @@ export function startManualPause(db: Database, taskId: string, reason: string, d
     const until = new Date(Date.parse(at) + durationMs).toISOString();
     const row: PauseRow = { id: randomUUID(), task_id: taskId, source: "manual", signal: "manual", thread_id: actor, reason: clean, started_at: at, until, applied: 1, coverage_started_at: inherited ?? at };
     db.prepare<(string | number | null)[]>("INSERT INTO task_pauses(id,task_id,source,signal,thread_id,reason,started_at,until,applied,coverage_started_at) VALUES (?,?,?,?,?,?,?,?,?,?)").run(row.id, taskId, row.source, row.signal, row.thread_id, row.reason, row.started_at, row.until, row.applied, row.coverage_started_at!);
-    db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,coverage_started_at) VALUES (?,?,?,?,'start','manual','manual',?,?,1,?,?,?)").run(task.project_id, taskId, task.key, at, actor, loggedArm(db, task.project_id, taskId), until, clean, row.coverage_started_at!);
+    db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,coverage_started_at) VALUES (?,?,?,?,'start','manual','manual',?,?,1,?,?,?)").run(task.project_id, taskId, task.key, at, actor, "auto", until, clean, row.coverage_started_at!);
     comment(db, taskId, `Paused by ${actor}: ${clean}, until ${until}`, at);
     touchAttention(db, [taskId]);
     return row;

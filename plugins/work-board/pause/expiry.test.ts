@@ -69,19 +69,25 @@ it("goes to the live parent of an archived setter, and on to the grandparent", a
   expect(f.to("thr_parent")).toHaveLength(0);
 });
 
-it("goes to the manager when no thread of the chain is live, the setter is gone or the setter is the owner", async () => {
+it("goes to the manager only for a pause the owner set; a thread-set pause nobody can be told about is written on the card", async () => {
   const f = fixture();
+  // The setter is archived and has no live parent: no fallback to the manager.
   f.threads.threads.set("thr_setter", { archived: true });
   await f.expire();
-  expect(f.to(MANAGER)[0]).toContain("archived or gone and no live parent was found");
+  expect(f.to(MANAGER)).toHaveLength(0);
+  expect(f.notice().state).toBe("on_card");
+  expect(f.comments()).toHaveLength(1);
+  expect(f.comments()[0]).toContain("waiting for a release");
   f.db.prepare("DELETE FROM pause_expiry_notices").run();
   f.threads.requests.length = 0;
+  // A setter the platform reports as gone is the same.
   const real = f.threads.sdk.threads.get;
   f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (args.threadId === "thr_missing") throw Object.assign(new Error("gone"), { code: "thread_not_found" }); return real(args); });
   await f.expire("thr_missing");
-  expect(f.to(MANAGER)).toHaveLength(1);
+  expect(f.to(MANAGER)).toHaveLength(0);
   f.db.prepare("DELETE FROM pause_expiry_notices").run();
   f.threads.requests.length = 0;
+  // The owner's pause that runs out is the manager's to act on.
   await f.expire("owner");
   expect(f.to(MANAGER)).toHaveLength(1);
   expect(f.to(MANAGER)[0]).toContain("set by the owner");

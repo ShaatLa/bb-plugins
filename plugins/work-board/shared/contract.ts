@@ -970,13 +970,9 @@ const startLogRowSchema = z.object({ id: z.number().int(), taskId: z.string().nu
 const scheduleResultSchema = z.object({ scheduledStart: scheduledStartSchema }).strict();
 
 export const tasksRpcContract = {
-  pauseReport: {
-    input: z.object({ projectId: idSchema, since: z.string().datetime().optional(), until: z.string().datetime().optional() }).strict(),
-    output: z.record(z.string(), z.unknown()),
-  },
   updatePauseMode: {
-    input: z.object({ projectId: idSchema, mode: z.enum(["off", "ab", "on"]) }).strict(),
-    output: z.object({ mode: z.enum(["off", "ab", "on"]) }).strict(),
+    input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
+    output: z.object({ mode: z.enum(["off", "on"]) }).strict(),
   },
   // The manual work queue of an executor thread: an ordered list of cards; the first is current.
   queueList: {

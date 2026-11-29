@@ -4,6 +4,35 @@ import { createHash } from "node:crypto";
 export const summaryLine = /^(?:checks|sweep): (\d+) threads, (\d+) cards checked, (\d+) actions$/;
 export const archivedWorktreeKind = "ACTION archived-worktree";
 export const staleStatusKind = "ACTION stale-status";
+/** The four kinds of finding the owner allows to reach the manager: READY, a blocker, a failed session, waiting on the owner. */
+export const ALERT_KINDS = ["ready", "blocker", "failed", "owner"] as const;
+export const MAX_ALERT_LENGTH = 500;
+/**
+ * `ALERT <kind> <text>`: a known kind and 1 to 500 characters of trimmed text. The result is the dedupe key `<kind> <text>`; an ALERT line with any other
+ * kind, or no text, is `invalid` (it is not sent and shows in the status); any other line is undefined.
+ */
+export function parseAlert(line: string): { key: string } | { invalid: string } | undefined {
+  const match = /^ALERT(?:\s+(\S+))?(?:\s+(.*))?$/.exec(line);
+  if (!match) return undefined;
+  const kind = match[1] ?? "", text = (match[2] ?? "").trim();
+  return (ALERT_KINDS as readonly string[]).includes(kind) && text && text.length <= MAX_ALERT_LENGTH ? { key: `${kind} ${text}` } : { invalid: line.trim().slice(0, 200) };
+}
+/** A line the report parser reads as a finding (an item, the summary, a STATE line, an alert line); every other line is a diagnostic. */
+export const isFindingLine = (line: string) => summaryLine.test(line) || /^(ANSWER|ACTION|WAIT|STATE) \S/.test(line) || parseAlert(line) !== undefined;
+/**
+ * A run's output split into its findings (valid alert lines excluded), its alert keys (each once, in order), its invalid alert lines and its
+ * diagnostics, each keeping the script's order.
+ */
+export function splitFindings(output: string): { findings: string[]; alerts: string[]; invalid: string[]; diagnostics: string[] } {
+  const findings: string[] = [], diagnostics: string[] = [], invalid: string[] = [], alerts = new Set<string>();
+  for (const line of output.trimEnd().split(/\r?\n/)) {
+    const alert = parseAlert(line);
+    if (alert && "key" in alert) alerts.add(alert.key);
+    else if (alert) invalid.push(alert.invalid);
+    else (isFindingLine(line) ? findings : diagnostics).push(line);
+  }
+  return { findings, alerts: [...alerts], invalid, diagnostics };
+}
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 
 /**
@@ -18,6 +47,7 @@ export function reportContents(exitCode: number, output: string, options: { drop
   let dropped = 0;
   for (const line of output.trimEnd().split(/\r?\n/)) {
     kept.push(line);
+    if (parseAlert(line) !== undefined) continue; // an alert is neither an item nor a diagnostic of the report
     if (summaryLine.test(line) || /^STATE Unchanged since \d{2}:\d{2} UTC; reminder every \d+ h\.$/.test(line)) continue;
     const entry = /^(ANSWER|ACTION|WAIT|STATE) (\S.*)$/.exec(line);
     if (!entry) {

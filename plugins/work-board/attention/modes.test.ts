@@ -118,7 +118,7 @@ describe("turning off", () => {
     const task = f.card("Undecided");
     f.makeEligible();
     insertAttempt(f, "undecided", "unknown", f.occurrences().find((o) => o.task_id === task.id).id);
-    f.card("In flight");
+    f.blocker("In flight");
     f.makeEligible();
     let release!: () => void;
     f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });
@@ -212,7 +212,7 @@ describe("legacy Shadow rows", () => {
     await vi.waitFor(() => expect(f.attempts()[0]).toMatchObject({ attempt_id: "a1", outcome: "queued" }));
     expect(f.harness.registrations.schedules.map((schedule: { name: string }) => schedule.name)).toContain("attention-reconcile");
     // Delivery goes on with the same manager.
-    const fresh = f.card("New");
+    const fresh = f.blocker("New");
     f.makeEligible();
     await f.harness.runSchedule("attention-reconcile");
     expect(sent(f)).toContain(fresh.key);

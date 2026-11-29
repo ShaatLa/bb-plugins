@@ -1,4 +1,4 @@
-import { archivedWorktreeKind, summaryLine } from "./reports";
+import { archivedWorktreeKind, isFindingLine, parseAlert, summaryLine } from "./reports";
 
 const sections = { ANSWER: "Owner answers", ACTION: "Actions", WAIT: "Waiting", STATE: "State changes" };
 const taskKey = "[A-Z][A-Z0-9]{0,9}-\\d+";
@@ -45,13 +45,20 @@ export function formatNotification(status: number, output: string) {
   const lines = output.split(/\r?\n/);
   const worktreePrefix = `${archivedWorktreeKind} `;
   const worktrees = lines.filter((line) => line.startsWith(worktreePrefix));
+  // Alerts: one item per alert, with its kind. A report of alerts alone is titled "Repository checks alert"; a failure report carries them as a block.
+  const alertItems = [...new Set(lines.flatMap((line) => { const alert = parseAlert(line); return alert && "key" in alert ? alert.key : []; }))]
+    .map((key) => { const space = key.indexOf(" "); return `- \`${key.slice(0, space)}\` · ${formatReference(key.slice(space + 1))}`; }).join("\n");
   if (status >= 2) {
+    // A failure report carries the failure and its diagnostics only; archived worktrees are findings and stay in the status.
     const blocks = [`\`Check failed\` (exit ${status})`];
-    if (worktrees.length) blocks.push(`**Archived worktrees**\n\n${worktrees.map((line) => `- ${formatReference(line.slice(worktreePrefix.length))}`).join("\n")}`);
-    const diagnostics = lines.filter((line) => !line.startsWith(worktreePrefix)).join("\n").trimEnd();
+    const diagnostics = lines.filter((line) => !isFindingLine(line)).join("\n").trimEnd();
     if (diagnostics.trim()) blocks.push(outputBlock(diagnostics));
+    // The failure and the pending alerts are sections of one report.
+    if (alertItems) blocks.push(`**Alerts**\n\n${alertItems}`);
     return blocks.join("\n\n");
   }
+  // A report of alerts alone: one item per alert.
+  if (alertItems) return `\`Repository checks alert\`\n\n${alertItems}`;
   const title = status === 1 ? "Needs attention" : "Check complete";
   const blocks = [`\`${title}\``];
   const groups = new Map<string, string[]>();

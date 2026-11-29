@@ -18,7 +18,7 @@ Element.prototype.setPointerCapture ??= () => {};
 const app = await loadPluginApp(() => import("../app"));
 afterEach(() => { cleanup(); window.localStorage.clear(); });
 
-it("switches the two PR message settings one key at a time, survives a reload and a rejection, and never applies a write to another project", async () => {
+it("switches the PR lifecycle setting one key at a time, survives a reload and a rejection, and never applies a write to another project", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -39,25 +39,17 @@ it("switches the two PR message settings one key at a time, survives a reload an
     const options = { rpc, sdk: { threads: { list: async () => [] } } };
     let settings = renderSlot(app.settingsSections[0]!, {}, options);
     const lifecycle = () => settings.getByRole("switch", { name: "PR lifecycle messages" });
-    const copy = () => settings.getByRole("switch", { name: "Copy PR messages to the manager" });
-    // Defaults: lifecycle messages on, the manager copy off; each switch is described by its hint.
+    // Default: lifecycle messages on; the switch is described by its hint. There is no copy switch for the manager any more.
     await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
     expect(lifecycle().getAttribute("aria-checked")).toBe("true");
-    expect(copy().getAttribute("aria-checked")).toBe("false");
+    expect(settings.queryByRole("switch", { name: "Copy PR messages to the manager" })).toBeNull();
     expect(document.getElementById(lifecycle().getAttribute("aria-describedby")!)?.textContent).toMatch(/pull request/);
-    fireEvent.click(copy());
-    await waitFor(() => expect(prEventSettings(db, alpha.id).manager).toBe("on"));
-    await waitFor(() => expect(copy().getAttribute("aria-checked")).toBe("true"));
     fireEvent.click(lifecycle());
     await waitFor(() => expect(prEventSettings(db, alpha.id).events).toBe("off"));
     await waitFor(() => expect(lifecycle().getAttribute("aria-checked")).toBe("false"));
     expect(settings.rpcCalls.filter((call) => call.method === "config.set").map((call) => call.input)).toEqual([
-      { projectId: alpha.id, key: "prEventsManager", value: "on" },
       { projectId: alpha.id, key: "prEvents", value: "off" },
     ]);
-    // Copies need the messages themselves: the copy switch waits for the lifecycle switch and says so.
-    expect(copy()).toHaveProperty("disabled", true);
-    expect(document.getElementById(copy().getAttribute("aria-describedby")!)?.textContent).toBe("Turn on PR lifecycle messages to copy them to the manager.");
     // A rejection keeps the stored value, says why and offers Retry.
     reject = true;
     fireEvent.click(lifecycle());
@@ -67,13 +59,11 @@ it("switches the two PR message settings one key at a time, survives a reload an
     reject = false;
     fireEvent.click(within(settings.getByRole("region", { name: "Git and pull requests" })).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(prEventSettings(db, alpha.id).events).toBe("on"));
-    await waitFor(() => expect(copy()).toHaveProperty("disabled", false));
     // A reload reads the stored values back.
     cleanup();
     settings = renderSlot(app.settingsSections[0]!, {}, options);
     await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
     expect(lifecycle().getAttribute("aria-checked")).toBe("true");
-    expect(copy().getAttribute("aria-checked")).toBe("true");
     // A write still pending when the project changes lands on its own project and never shows on the next one.
     let open!: () => void;
     gate = new Promise((resolve) => { open = resolve; });
@@ -118,38 +108,6 @@ it("never lets a PR settings read that started before a write reverse the switch
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("drops a failed copy of PR messages on Retry once PR lifecycle messages were turned off, instead of writing it", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
-    rpc["config.set"] = async (input) => {
-      if ((input as { key: string }).key === "prEventsManager") throw new Error("Setting refused");
-      return harness.callRpc("config.set", input);
-    };
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const section = await settings.findByRole("region", { name: "Git and pull requests" });
-    const lifecycle = () => within(section).getByRole("switch", { name: "PR lifecycle messages" });
-    const copy = () => within(section).getByRole("switch", { name: "Copy PR messages to the manager" });
-    await waitFor(() => expect(copy().hasAttribute("disabled")).toBe(false));
-    fireEvent.click(copy());
-    const status = () => within(section).getByTestId("pr-save-status");
-    await waitFor(() => expect(status().textContent).toMatch(/^Failed: Setting refused/));
-    fireEvent.click(lifecycle());
-    await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));
-    await waitFor(() => expect(copy()).toHaveProperty("disabled", true));
-    const managerWrites = () => settings.rpcCalls.filter((call) => call.method === "config.set" && (call.input as { key: string }).key === "prEventsManager");
-    expect(managerWrites()).toHaveLength(1);
-    fireEvent.click(within(status()).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(status().textContent).toBe("Saved"));
-    expect(managerWrites()).toHaveLength(1);
-    expect(prEventSettings(bb.storage.database(), project.id).manager).toBe("off");
-  } finally { cleanup(); await harness.dispose(); }
-});
-
 // A project with the Git card and the PR block, over the real RPCs; `overrides` replaces single methods.
 async function openCards(overrides: Record<string, (input: unknown, call: (input: unknown) => unknown) => unknown> = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -168,10 +126,9 @@ async function openCards(overrides: Record<string, (input: unknown, call: (input
   const interval = () => git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
   await waitFor(() => expect((interval().closest("fieldset") as HTMLFieldSetElement).disabled).toBe(false));
   const lifecycle = () => git.getByRole("switch", { name: "PR lifecycle messages" });
-  const copy = () => git.getByRole("switch", { name: "Copy PR messages to the manager" });
   await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
   const calls = (method: string) => settings.rpcCalls.filter((call) => call.method === method);
-  return { bb, harness, store, project, settings, card, git, interval, lifecycle, copy, calls, db: bb.storage.database() };
+  return { bb, harness, store, project, settings, card, git, interval, lifecycle, calls, db: bb.storage.database() };
 }
 // Leaving the interval for `next` as a click does: the pointer goes down on it, the field blurs, then it takes focus.
 const clickFrom = (field: HTMLElement, next: HTMLElement) => {
@@ -191,7 +148,7 @@ it("keeps the pull request switches in the Git card and only the pause and queue
     expect(manager.queryByRole("switch", { name: /PR/ })).toBeNull();
     expect(manager.queryByText("Pull request messages")).toBeNull();
     expect(f.git.getByRole("heading", { name: "Pull request messages" })).toBeTruthy();
-    expect(f.copy()).toBeTruthy();
+    expect(f.git.queryByRole("switch", { name: "Copy PR messages to the manager" })).toBeNull();
   } finally { cleanup(); await f.harness.dispose(); }
 });
 

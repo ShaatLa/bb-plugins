@@ -131,3 +131,24 @@ export function setNotice(db: Database, row: Pick<NoticeRow, "episodeId" | "trig
   db.prepare("UPDATE plan_debt_notices SET state = ?, attempts = attempts + ?, last_error = ?, updated_at = ? WHERE episode_id = ? AND trigger = ? AND destination = ?")
     .run(state, options.attempt ? 1 : 0, options.error ?? null, new Date().toISOString(), row.episodeId, row.trigger, row.destination);
 }
+
+/**
+ * The 24 h reminder no longer goes to the project's manager, so an older version's unsent rows (`pending` or `failed`) are settled by one rule: a row
+ * stays only if its destination is linked to the card now (`task_threads`), and every other one is deleted, one log line each. A manager that is linked
+ * to the card now is a current executor and may get it; an executor unlinked since no longer works on the card and is not reminded; a manager never
+ * linked is dropped. History cannot prove who was an executor when the event was expanded, so none is consulted. The table's state check has no
+ * cancellation value, hence deletion. A `sending` or `unknown` row is left to the settle path, so an uncertain delivery is neither resent nor
+ * duplicated. Only events created before the upgrade can have such a row.
+ */
+export function dropManagerCopies(db: Database, tasks: { getTask(id: string): { key: string } | undefined }, log: (message: string) => void): number {
+  const rows = db.prepare<[], { episode_id: number; destination: string; task_id: string; state: string }>(
+    `SELECT n.episode_id, n.destination, e.task_id, n.state FROM plan_debt_notices n JOIN plan_debt_episodes e ON e.id = n.episode_id
+     WHERE n.trigger = '24h' AND n.state IN ('pending', 'failed')
+       AND NOT EXISTS (SELECT 1 FROM task_threads l WHERE l.task_id = e.task_id AND l.thread_id = n.destination)`).all();
+  const remove = db.prepare("DELETE FROM plan_debt_notices WHERE episode_id = ? AND trigger = '24h' AND destination = ?");
+  for (const row of rows) {
+    remove.run(row.episode_id, row.destination);
+    log(`Plan debt: dropped the unsent 24 h reminder row for ${row.destination} on ${tasks.getTask(row.task_id)?.key ?? row.task_id} (${row.state}): it is not linked to the card`);
+  }
+  return rows.length;
+}

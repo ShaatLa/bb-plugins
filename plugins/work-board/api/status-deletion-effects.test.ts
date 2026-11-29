@@ -70,7 +70,7 @@ describe("pilot scope and stale-status scope", () => {
     const cards = new Map(all.map((status) => [status, f.store.tasks.createTask({ projectId: f.project.id, title: status, status })]));
     const inScope = (taskId: string) => f.store.tasks.staleStatusObservations(f.project.id, [taskId])[0]!.inScope;
     for (const [status, card] of cards) expect({ status, scope: inScope(card.id) }).toEqual({ status, scope: pilot.includes(status) });
-    setPauseMode(f.db, f.project.id, "ab");
+    setPauseMode(f.db, f.project.id, "on");
     samplePauses(f.bb, Date.now());
     const sampled = f.db.prepare<[], { status: string; in_scope: number }>("SELECT status, in_scope FROM pause_samples").all();
     // pause samples cover pilot statuses and the planning status only; each sampled pilot card is in scope

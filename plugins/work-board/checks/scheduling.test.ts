@@ -129,43 +129,7 @@ describe("scheduling", () => {
     expect(f.state().refreshRetryAt).toBeUndefined();
   });
 
-  it("keeps the normal retry deadline while a report is pending, whatever the refresh deadline, through the due-time gate", async () => {
-    const f = await make({ intervalMinutes: 10 });
-    f.control.remote = "file:///nonexistent/one";
-    await f.tick(); // the first refresh failure is reported and delivered
-    expect(f.attempts()).toHaveLength(1);
-    f.db.prepare("UPDATE checks_state SET value = json_remove(value, '$.refreshRetryAt')").run();
-    f.control.remote = "file:///nonexistent/two";
-    f.threads.threads.set(MANAGER, { archived: true });
-    await f.tick(); // a different failure, and the manager rejects it
-    const minutes = (at: number) => Math.round((at - Date.now()) / 60_000);
-    expect([minutes(f.state().refreshRetryAt), minutes(f.state().nextRun)]).toEqual([20, 10]);
-    f.threads.threads.set(MANAGER, {});
-    vi.useFakeTimers({ toFake: ["Date"] });
-    try {
-      vi.setSystemTime(Date.now() + 10 * 60_000 + 5000);
-      await f.service.runDue();
-    } finally { vi.useRealTimers(); }
-    expect(f.attempts().filter((a) => ["queued", "appended"].includes(a.outcome as string))).toHaveLength(2);
-    expect(f.service.status(f.tracker.id).pending).toBeNull();
-  });
 
-  it("scopes statistics and first-seen items to the linked bb project, so a relink and reset never mix them", async () => {
-    const f = await make();
-    f.output(idle("EXA-1"), 1);
-    await f.tick();
-    await f.tick();
-    expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ projectId: "proj_example", ticks: 2, executed: 2, repeats: 1, newItems: { "ACTION no-active-thread": 1 } });
-    f.service.setEnabled(f.tracker.id, false);
-    f.store.tasks.updateProject(f.tracker.id, { linkedBbProjectId: "proj_other" });
-    f.service.reset(f.tracker.id);
-    expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ projectId: "proj_other", ticks: 0, executed: 0, repeats: 0, newItems: {} });
-    await f.service.setEnabled(f.tracker.id, true);
-    f.control.remote = f.repo.url;
-    await f.tick();
-    // The identical finding is first seen in the new project: no repeat, one new item, one tick.
-    expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ ticks: 1, executed: 1, repeats: 0, newItems: { "ACTION no-active-thread": 1 } });
-  });
 
   it("records a timeout and an output over 1 MB as exit-2 script failures", async () => {
     const f = await make({ timeoutSeconds: 1 });
@@ -204,21 +168,6 @@ describe("stats and status", () => {
     expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ ticks: 2, executed: 1, refreshFailures: 1, scriptFailures: 0 });
   });
 
-  it("keeps the staged tick apart from the retry tick, and a tick that only fails to deliver is not executed", async () => {
-    const f = await make();
-    f.output(idle("EXA-1"), 1);
-    f.threads.threads.set(MANAGER, { archived: true });
-    await f.tick(); // t1: runs, stages, delivery fails
-    await f.tick(); // t2: only retries the pending report, which fails again
-    f.threads.threads.set(MANAGER, {});
-    await f.tick(); // t3: the retry is accepted, then the script runs again
-    const rows = ticks(f);
-    expect(rows.map((t) => [t.executed, t.delivered, t.delivery_failed])).toEqual([[1, 0, 1], [0, 0, 0], [1, 1, 0]]);
-    const status = f.service.status(f.tracker.id);
-    expect(status.lastDelivery).toMatchObject({ tickId: rows[0]!.tick, to: MANAGER, receipt: { mode: "queued" } });
-    expect(status.stats).toMatchObject({ ticks: 3, executed: 2, deliveries: 1, deliveryFailures: 1, suppressedReports: 1 });
-    expect(status).toMatchObject({ exitCode: 1, failureStage: null, pending: null, awaitingRetry: false, error: null, lastRun: expect.any(Number), nextRun: expect.any(Number) });
-  });
 
   it("counts an item once per fingerprint per tick, and new items only when first seen in the window", async () => {
     const f = await make();
@@ -233,20 +182,10 @@ describe("stats and status", () => {
     expect(f.service.stats(f.tracker.id, 7).newItems).toEqual({ "ACTION no-active-thread": 1, ANSWER: 1 });
   });
 
-  it("does not count a fully quiet no-op as a suppressed report", async () => {
-    const f = await make();
-    f.output("", 0);
-    await f.tick();
-    expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ executed: 1, suppressedReports: 0 });
-    f.output("WAIT EXA-1: blocker EXA-2", 0);
-    await f.tick();
-    await f.tick();
-    expect(f.service.stats(f.tracker.id, 1)).toMatchObject({ suppressedReports: 1 });
-  });
 
   it("publishes background tick changes on the settings channel only, and explicit commands on projects:changed", async () => {
     const f = await make();
-    f.output(idle("EXA-1"), 1);
+    f.output("FAILED check: EXA-1 script crashed", 2);
     const count = (channel: string) => f.harness.realtimeSignals.filter((signal: { channel: string }) => signal.channel === channel).length;
     f.harness.realtimeSignals.length = 0;
     await f.tick();
@@ -271,14 +210,4 @@ describe("stats and status", () => {
     expect(await explicit(() => f.harness.callRpc("resetChecksState", { projectId: f.tracker.id }))).toEqual([1, 0]);
   });
 
-  it("serves status and stats through the CLI", async () => {
-    const f = await make();
-    f.output(idle("EXA-1"), 1);
-    await f.tick();
-    const status = JSON.parse((await f.harness.runCli(["checks", "status", "--project", "CHK", "--json"])).stdout!);
-    expect(status).toMatchObject({ prefix: "CHK", bbProjectId: "proj_example", manager: MANAGER, exitCode: 1, lastDelivery: { to: MANAGER } });
-    expect((await f.harness.runCli(["checks", "status", "--project", "CHK"])).stdout).toMatch(/Last delivery\s+\S+ to thr_manager \(queued\)/);
-    expect(JSON.parse((await f.harness.runCli(["checks", "stats", "--project", "CHK", "--days", "7", "--json"])).stdout!)).toMatchObject({ days: 7, ticks: 1, deliveries: 1 });
-    expect((await f.harness.runCli(["checks", "stats", "--project", "CHK", "--days", "31"])).exitCode).toBe(1);
-  });
 });

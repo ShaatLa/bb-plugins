@@ -5,7 +5,7 @@ import { historyLimits, receiptPolling } from "../steer";
 import { prSnapshotSchema, type PrSnapshot } from "../shared/git-sync";
 import { createGitSyncService } from "./service";
 import { createGithubClient, GithubError, type DeployRun, type FailedChecks, type QueueEvent, type QueueTimeline } from "./github";
-import { claimLease, ciVerdict, createPrEventService, deployBudgets, environmentLookup, pairRemoval, prEventService, prEventText, recordPrEvents, setPrEventSetting } from "./events";
+import { claimLease, ciVerdict, createPrEventService, deployBudgets, dropManagerDeliveries, environmentLookup, pairRemoval, prEventService, prEventText, recordPrEvents, setPrEventSetting } from "./events";
 import { createGitSyncStore } from "./store";
 
 const URL = "https://github.com/owner/repo/pull/7";
@@ -934,22 +934,30 @@ describe("recipients", () => {
     expect(f.deliveries().map((row) => row.kind)).toEqual(["merged"]);
   });
 
-  it("copies to the manager when on, once per thread, and skips an unusable manager", async () => {
+  it("creates no manager row with the old copy setting stored on, and a lead that is itself the manager gets its own message", async () => {
     const f = setup();
-    setPrEventSetting(f.db, f.tracker.id, "prEventsManager", "on");
+    f.db.prepare("INSERT INTO pr_event_settings(project_id, events, manager) VALUES (?, 'on', 'on') ON CONFLICT(project_id) DO UPDATE SET manager='on'").run(f.tracker.id);
     const task = f.card();
-    const shared = f.card("Managed", "in_review", MANAGER);
+    const lead = f.card("Led by the manager", "in_review", MANAGER);
     await f.sync(green());
     await f.sync(red(b));
-    expect(f.to(MANAGER).sort()).toEqual([`${shared.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`, `${task.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`].sort());
-    expect(f.deliveries().filter((row) => row.task_id === shared.id).map((row) => row.state)).toEqual(["sent", "skipped:same_thread"]);
-    f.threads.threads.set(MANAGER, { archived: true });
-    await f.sync(green(b));
-    expect(f.to("thr_worker")).toHaveLength(2);
-    expect(f.deliveries().filter((row) => row.role === "manager").map((row) => row.state)).toContain("skipped:archived");
-    setPrEventSetting(f.db, f.tracker.id, "prEventsManager", "off");
-    await f.sync(red(c));
-    expect(f.deliveries().filter((row) => row.role === "manager")).toHaveLength(4);
+    expect(f.deliveries().filter((row) => row.role === "manager")).toEqual([]);
+    expect(f.to(MANAGER)).toEqual([`${lead.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`]);
+    expect(f.to("thr_worker")).toContain(`${task.key} · PR #7 CI red on bbbbbbb: failed lint, unit-tests.`);
+  });
+
+  it("drops manager copies that were never sent at startup, one log line each, and leaves a sending or unknown one to the settle path", () => {
+    const f = setup();
+    const task = f.card();
+    const now = new Date().toISOString();
+    for (const [id, state, started] of [["d1", "pending", null], ["d2", "awaiting_owner", null], ["d3", "claimed", null], ["d4", "sending", now], ["d5", "unknown", now], ["d6", "sent", now]] as const) {
+      f.db.prepare("INSERT INTO pr_events(id, project_id, remote_id, identity, kind, once_key, payload, created_at) VALUES (?, ?, 'r', 'owner/repo#7', 'ci', ?, '{}', ?)").run(`ev_${id}`, f.tracker.id, `k_${id}`, now);
+      f.db.prepare("INSERT INTO pr_event_deliveries(id, event_id, task_id, role, state, created_at, updated_at, transport_started_at) VALUES (?, ?, ?, 'manager', ?, ?, ?, ?)").run(id, `ev_${id}`, task.id, state, now, now, started);
+    }
+    const log: string[] = [];
+    expect(dropManagerDeliveries(f.db, (message) => log.push(message))).toBe(3);
+    expect(log).toHaveLength(3);
+    expect(f.db.prepare<[], { id: string }>("SELECT id FROM pr_event_deliveries ORDER BY id").all().map((row) => row.id)).toEqual(["d4", "d5", "d6"]);
   });
 
   it("gives each card on a shared worker its own message, and skips excluded and unlinked links", async () => {
@@ -1402,13 +1410,12 @@ describe("lifecycle", () => {
     expect(f.db.prepare("SELECT (SELECT COUNT(*) FROM pr_event_state) + (SELECT COUNT(*) FROM pr_events) AS n").get()).toEqual({ n: 0 });
     f.service.remember(task.id, URL, "manual", { role: "related", part: null });
     await f.sync(green(c));
-    setPrEventSetting(f.db, f.tracker.id, "prEventsManager", "on");
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_event_state").get()).toEqual({ n: 1 });
     f.store.tasks.deleteProject(f.tracker.id);
     expect(f.db.prepare("SELECT (SELECT COUNT(*) FROM pr_event_state) + (SELECT COUNT(*) FROM pr_event_settings) + (SELECT COUNT(*) FROM pr_events) AS n").get()).toEqual({ n: 0 });
   });
 
-  it("lists a card's events in the CLI and reads and sets the two keys one at a time", async () => {
+  it("lists a card's events in the CLI and reads and sets the key one at a time", async () => {
     const f = setup();
     const task = f.card();
     await f.sync(green());
@@ -1416,9 +1423,13 @@ describe("lifecycle", () => {
     const listed = JSON.parse((await f.harness.runCli(["pr", "events", task.key, "--json"])).stdout);
     expect(listed.events).toMatchObject([{ kind: "ci", role: "session", state: "sent", threadId: "thr_worker", pr: "owner/repo#7" }]);
     const get = async (key: string) => JSON.parse((await f.harness.runCli(["config", "get", key, "--project", "ATT", "--json"])).stdout).values[key];
-    expect([await get("prEvents"), await get("prEventsManager")]).toEqual(["on", "off"]);
-    await f.harness.runCli(["config", "set", "prEventsManager", "on", "--project", "ATT"]);
-    expect(await get("prEventsManager")).toBe("on");
+    expect(await get("prEvents")).toBe("on");
+    const listedKeys = Object.keys(JSON.parse((await f.harness.runCli(["config", "get", "--project", "ATT", "--json"])).stdout).values);
+    expect(listedKeys).toContain("prEvents");
+    expect(listedKeys).not.toContain("prEventsManager");
+    const refused = await f.harness.runCli(["config", "set", "prEventsManager", "on", "--project", "ATT"]);
+    expect(refused.exitCode).not.toBe(0);
+    expect(refused.stderr + refused.stdout).toMatch(/PR copies to the manager were removed/);
   });
 });
 

@@ -197,6 +197,13 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
   const setMode = (mode: "off" | "live") => call("updateAttentionMode", { projectId: tracker.id, mode });
   const card = (title: string, status: "in_progress" | "in_review" | "in_testing" | "done" | "todo" = "in_progress", extra: Record<string, unknown> = {}) =>
     store.tasks.createTask({ projectId: tracker.id, title, status, ...extra });
+  let prNumber = 0;
+  /** A card the manager is told about: its linked PR was closed without merging (the only signal that reaches the manager). */
+  const blocker = (title: string, status: "in_progress" | "in_review" | "in_testing" | "done" | "todo" = "in_progress", extra: Record<string, unknown> = {}) => {
+    const task = card(title, status, extra);
+    linkPr(task.id, ++prNumber + 9000, "closed");
+    return task;
+  };
   const occurrences = (all = false) => db.prepare<[string], any>(`SELECT * FROM manager_attention WHERE tracker_id=? ${all ? "" : "AND cleared_at IS NULL"} ORDER BY created_rev`).all(tracker.id);
   const attempts = () => db.prepare<[string], any>("SELECT * FROM attention_attempts WHERE tracker_id=? ORDER BY started_at, rev").all(tracker.id);
   /** Make every open occurrence past its grace period. */
@@ -208,7 +215,7 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
     if (state !== "missing") db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?, ?, ?, ?)").run(tracker.id, identity, state === "failed" ? null : JSON.stringify({ state }), state === "failed" ? "refresh failed" : null);
     touchAttention(db, [taskId]);
   };
-  return { ...host, bb, store, db, tracker, threads, service, call, setMode, card, occurrences, attempts, makeEligible, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
+  return { ...host, bb, store, db, tracker, threads, service, call, setMode, card, blocker, occurrences, attempts, makeEligible, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
 }
 
 /** Turn notices on: effective at once. */

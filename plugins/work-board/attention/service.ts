@@ -7,7 +7,7 @@ import { publishProjectsChanged, publishSettingsChanged } from "../api";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { bumpRev, CURRENT_KEY_SQL, onAttentionChanged, onTrackerDirty, scanTracker } from "./ledger";
 import { completeTransition, configuredManager, getModeRow, kindState, normalizeLegacyModes, requestMode, type AttentionMode, type KindState } from "./modes";
-import { ATTENTION_KIND, PILOT_SIGNALS } from "./observe";
+import { ATTENTION_KIND, MANAGER_SIGNALS, PILOT_SIGNALS } from "./observe";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 
@@ -175,11 +175,11 @@ function createService(bb: BbPluginApi) {
    * Occurrences a drain may claim now: open, unbaselined, valid, past grace and with no blocking attempt or recent failure. `except`
    * names an undecided unknown attempt whose own items do not block, so its Send again can be judged.
    */
-  function claimable(trackerId: string, at: number, upcoming = false, except: string | null = null): { id: string; task_key: string; signal: string; eligible_at: string }[] {
+  function claimable(trackerId: string, at: number, upcoming = false, except: string | null = null, signals: readonly string[] = MANAGER_SIGNALS): { id: string; task_key: string; signal: string; eligible_at: string }[] {
     const rows = db.prepare<[string, string, string, string | null], { id: string; task_key: string; signal: string; eligible_at: string }>(
       `SELECT o.id, ${CURRENT_KEY_SQL} AS task_key, o.signal, o.eligible_at FROM manager_attention o
        WHERE o.tracker_id=? AND o.kind=? AND o.cleared_at IS NULL AND o.sweep_baselined_generation IS NULL AND o.eligible_at${upcoming ? ">" : "<="}?
-       AND o.signal IN (${PILOT_SIGNALS.map((signal) => `'${signal}'`).join(", ")})
+       AND o.signal IN (${signals.map((signal) => `'${signal}'`).join(", ")})
        AND COALESCE(o.executor_state,'') NOT IN ('pending','sending')
        AND NOT EXISTS (SELECT 1 FROM attention_unknown u WHERE u.tracker_id=o.tracker_id AND u.kind=o.kind AND u.task_id=o.task_id AND u.signal=o.signal)
        AND NOT EXISTS (SELECT 1 FROM attention_withdrawals w WHERE w.occurrence_id=o.id AND w.state='pending')
@@ -333,7 +333,8 @@ function createService(bb: BbPluginApi) {
     }
     await recover(trackerId, true);
     await drainExecutors(trackerId);
-    if (!claimable(trackerId, Date.now()).length) return;
+    // Linked sessions that wait for capacity are looked at whenever any observed signal is due, so the executor's reminder is judged on fresh state; only a PR closed without merging is then claimed for the manager.
+    if (!claimable(trackerId, Date.now(), false, null, PILOT_SIGNALS).length) return;
     // Only a verified, usable manager receives claims; otherwise the open occurrences stay pending and the lookup is retried next pass.
     const lookup = await lookupManager(configuredManager(db, trackerId));
     if (lookup.status !== "usable") return;
@@ -489,9 +490,27 @@ function createService(bb: BbPluginApi) {
   }
   const log = (message: string) => bb.log.info(message);
 
+  /**
+   * The manager is told only about a PR closed without merging. Items of the other signals that an older version had put in an attempt that
+   * is `claimed` but not yet sending are withdrawn (done), so they are never sent and the executor reminder is no longer gated by them. An
+   * attempt already `sending` or `unknown` is left to the existing recovery: a message that may exist is never resent. Unclaimed items need
+   * nothing: the claim no longer selects their signals.
+   */
+  function withdrawDroppedSignals(): number {
+    const dropped = db.prepare<[], { attempt_id: string; occurrence_id: string }>(
+      `SELECT i.attempt_id, i.occurrence_id FROM attention_attempt_items i JOIN attention_attempts a ON a.attempt_id=i.attempt_id JOIN manager_attention o ON o.id=i.occurrence_id
+       WHERE a.outcome='claimed' AND o.signal NOT IN (${MANAGER_SIGNALS.map((signal) => `'${signal}'`).join(", ")})`).all();
+    const at = nowIso();
+    let count = 0;
+    for (const item of dropped) count += db.prepare<[string, string, string]>("INSERT OR IGNORE INTO attention_withdrawals(attempt_id, occurrence_id, state, at, reason) VALUES (?,?,'done',?,'only a PR closed without merging reaches the manager')").run(item.attempt_id, item.occurrence_id, at).changes;
+    if (count) log(`attention: ${count} stale-status item(s) of a signal that no longer reaches the manager were withdrawn before sending`);
+    return count;
+  }
+
   function register() {
     // Before the startup reconciliation and the first drain, so no legacy Shadow row is ever read as live.
     normalizeLegacyModes(db);
+    withdrawDroppedSignals();
     db.prepare<[string, string]>("UPDATE manager_attention SET executor_state='unknown', executor_at=?, eligible_at=MAX(eligible_at,?) WHERE executor_state='sending'").run(nowIso(), new Date(Date.now() + 600_000).toISOString());
     const stops = [onAttentionChanged(notifyChanged), onTrackerDirty(scheduleScan)];
     // The settings follow the configured manager: an event for any other thread changes nothing.

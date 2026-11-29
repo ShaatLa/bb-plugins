@@ -100,11 +100,11 @@ describe("C1.6 moving a family", () => {
 describe("C1.7 the eligibility timer", () => {
   it("counts only occurrences that could actually be claimed", async () => {
     const f = await make("live");
-    f.card("Accepted and still open");
-    accept(f, f.occurrences()[0].id);
+    f.blocker("Accepted and still open");
+    accept(f, f.occurrences().find((o) => o.signal === "closed_unmerged_pr").id);
     f.makeEligible();
     expect(f.service.nextEligibleDelay()).toBeNull();
-    f.card("Waiting for grace");
+    f.blocker("Waiting for grace");
     const delay = f.service.nextEligibleDelay();
     expect(delay).toBeGreaterThan(60_000);
     expect(delay).toBeLessThanOrEqual(10 * 60_000);
@@ -128,7 +128,7 @@ describe("C1.8 late receipts", () => {
 
   it("still records a receipt that arrives after a waiver and a switch-off", async () => {
     const f = await make("live");
-    f.card("Lost");
+    f.blocker("Lost");
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
@@ -603,7 +603,7 @@ describe("C7 ranges and the delivery path", () => {
   it("C7.4: a stalled queue read in the delivery path ends at its timeout, through drain and switch-off", async () => {
     historyLimits.readTimeoutMs = 30;
     const f = await make("live");
-    f.card("Stalled before any write");
+    f.blocker("Stalled before any write");
     f.makeEligible();
     f.threads.queueHang = true;
     const started = Date.now();
@@ -617,7 +617,7 @@ describe("C7 ranges and the delivery path", () => {
 
     // A re-read that stalls after an ambiguous update keeps the outcome unknown instead of holding the transport.
     const g = await make("live");
-    g.card("Stalled after an update");
+    g.blocker("Stalled after an update");
     g.threads.addRow(MANAGER, "earlier notice");
     g.makeEligible();
     g.threads.dropRowOnUpdate = true;
@@ -667,7 +667,7 @@ describe("C1.11 mode changes through another handle", () => {
 describe("C1.13 task keys", () => {
   it("follows a prefix rename in the delivered notice", async () => {
     const f = await make("live");
-    const task = f.card("Renamed");
+    const task = f.blocker("Renamed");
     f.store.tasks.updateProject(f.tracker.id, { prefix: "REN" });
     const key = f.store.tasks.getTask(task.id)!.key;
     expect(key.startsWith("REN-")).toBe(true);

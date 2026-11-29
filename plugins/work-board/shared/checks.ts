@@ -23,6 +23,10 @@ export const checksStatusSchema = z.object({
   nextRun: z.number().nullable(),
   tickId: z.string().nullable(),
   exitCode: z.number().nullable(),
+  /** What the last run below exit 2 reported, new or changed findings included. It is shown, never sent to the manager. */
+  /** The alert outbox: each episode with its key (`<kind> <text>`), when it opened and its state (pending, staged, sent, unknown or waived). */
+  alerts: z.array(z.object({ key: z.string(), at: z.number(), state: z.enum(["pending", "staged", "sent", "unknown", "waived"]) })),
+  findings: z.object({ at: z.number(), exit: z.number(), body: z.string() }).nullable(),
   failureStage: z.enum(["refresh", "script", "delivery"]).nullable(),
   error: z.string().nullable(),
   deliveryError: z.string().nullable(),
@@ -68,5 +72,7 @@ export const checksUiMethods = {
   },
   updateChecksEnabled: { input: z.object({ projectId: trackerProjectId, enabled: z.boolean() }).strict(), output: z.object({ enabled: z.boolean() }) },
   retryChecksReport: { input: z.object({ projectId: trackerProjectId }).strict(), output: z.object({ ok: z.literal(true) }) },
+  /** Gives up a report whose delivery outcome is unknown: it is not sent again, and its alert episodes become waived. */
+  waiveChecksReport: { input: z.object({ projectId: trackerProjectId }).strict(), output: z.object({ ok: z.literal(true) }) },
   resetChecksState: { input: z.object({ projectId: trackerProjectId }).strict(), output: z.object({ ok: z.literal(true) }) },
 };

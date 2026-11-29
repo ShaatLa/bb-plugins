@@ -14,13 +14,13 @@ afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispos
 describe("recipient", () => {
   it("sends only to the Work Board manager: no other plugin is asked, an archived manager gets no parent fallback, and no manager means no claim", async () => {
     const f = await live();
-    f.card("One");
+    f.blocker("One");
     f.makeEligible();
     await f.service.drain();
     expect(f.attempts().at(-1)).toMatchObject({ recipient_thread_id: MANAGER, recipient_source: "manager" });
     // The manager's parent exists, yet it is not consulted.
     f.threads.threads.set(MANAGER, { archived: true, parent: "thr_parent" });
-    f.card("Two");
+    f.blocker("Two");
     f.makeEligible();
     const count = f.attempts().length;
     await f.service.drain();
@@ -28,7 +28,7 @@ describe("recipient", () => {
     expect(f.threads.pluginCalls).toBe(0);
     // Nothing is sent to the parent either after the setting is cleared.
     f.db.prepare("UPDATE attention_manager SET manager=NULL").run();
-    f.card("Three");
+    f.blocker("Three");
     f.makeEligible();
     await f.service.drain();
     expect(f.attempts()).toHaveLength(count);
@@ -46,7 +46,7 @@ describe("recipient", () => {
 });
 
 describe("claims", () => {
-  it("clears a newly waiting card before claim, and notifies if the read fails", async () => {
+  it("clears a newly waiting card before claim, and sends the manager nothing when the read fails: only a closed PR reaches it", async () => {
     const f = await live();
     const task = f.card("Wait");
     const link = f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", title: "Worker", presetName: "Attached", liveStatus: "idle" });
@@ -61,7 +61,9 @@ describe("claims", () => {
     f.harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     f.makeEligible();
     await f.service.drain();
-    expect(f.attempts()).toHaveLength(1);
+    expect(f.occurrences().map((row) => row.signal)).toContain("no_active_thread");
+    expect(f.attempts()).toHaveLength(0);
+    expect(f.threads.sends).toBe(0);
   });
 
   it("keeps a pending linked session active until it fails or is detached", async () => {
@@ -79,7 +81,7 @@ describe("claims", () => {
   });
   it("claims once for two overlapping drains", async () => {
     const f = await live();
-    f.card("Once");
+    f.blocker("Once");
     f.makeEligible();
     await Promise.all([f.service.drainTracker(f.tracker.id), f.service.drainTracker(f.tracker.id)]);
     expect(f.attempts()).toHaveLength(1);
@@ -88,7 +90,7 @@ describe("claims", () => {
 
   it("lets a batch claimed before a switch-off settle before notices are off", async () => {
     const f = await live();
-    f.card("Racing");
+    f.blocker("Racing");
     f.makeEligible();
     let release!: () => void;
     f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });
@@ -103,7 +105,7 @@ describe("claims", () => {
 
   it("claims nothing in a safety drain while an attempt is unknown", async () => {
     const f = await live();
-    f.card("Unknown");
+    f.blocker("Unknown");
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
@@ -117,9 +119,9 @@ describe("claims", () => {
 
   it("retries after a restart that came after the claim but before transport", async () => {
     const f = await live();
-    f.card("Interrupted");
+    f.blocker("Interrupted");
     f.makeEligible();
-    const id = f.occurrences()[0].id;
+    const id = f.occurrences().find((o) => o.signal === "closed_unmerged_pr").id;
     f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, outcome, rev) VALUES ('a1', ?, 'stale-status', 2, 'b1', ?, 'manager', '2000-01-01T00:00:00.000Z', 'claimed', 90)").run(f.tracker.id, MANAGER);
     f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', ?)").run(id);
     await f.service.drain();
@@ -127,21 +129,22 @@ describe("claims", () => {
     expect(f.threads.sends).toBe(1);
   });
 
-  it("never claims an occurrence whose signal is unknown", async () => {
+  it("never claims an occurrence whose signal is unknown, and never sends a state the manager no longer hears about", async () => {
     const f = await live();
     const task = f.card("Review", "in_review");
     f.linkPr(task.id, 1, "failed");
     f.makeEligible();
     await f.service.drain();
-    expect(sent(f)).toContain("could not be read");
-    expect(sent(f)).not.toContain("no open PR");
+    expect(f.occurrences().map((row) => row.signal)).toContain("pr_state_unavailable");
+    expect(f.attempts()).toHaveLength(0);
+    expect(sent(f)).toBe("");
   });
 });
 
 describe("disposition", () => {
   it("shows a tolerated loss as waived_loss, never accepted, and retires its occurrence when notices turn off", async () => {
     const f = await live();
-    const task = f.card("Lost");
+    const task = f.blocker("Lost");
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
@@ -157,7 +160,7 @@ describe("disposition", () => {
 
   it("records a delayed inline event during a drain and claims nothing for it", async () => {
     const f = await live();
-    f.card("Inline");
+    f.blocker("Inline");
     f.makeEligible();
     f.threads.sendMode = "inline";
     f.threads.acceptInline = false;
@@ -171,8 +174,8 @@ describe("disposition", () => {
 
   it("offers Send again only while notices are on and the notice still has a card to send, and refuses it otherwise", async () => {
     const f = await live();
-    const cleared = f.card("Cleared");
-    const kept = f.card("Kept");
+    const cleared = f.blocker("Cleared");
+    const kept = f.blocker("Kept");
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
@@ -200,7 +203,7 @@ describe("disposition", () => {
 
   it("records evidence that arrives after an owner resolution, so a retried occurrence shows two accepted attempts", async () => {
     const f = await live();
-    f.card("Twice");
+    f.blocker("Twice");
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
@@ -220,10 +223,10 @@ describe("disposition", () => {
 
   it("appends a second batch to the queued notice of the first, giving two attempts with one queuedMessageId", async () => {
     const f = await live();
-    f.card("First");
+    f.blocker("First");
     f.makeEligible();
     await f.service.drain();
-    f.card("Second");
+    f.blocker("Second");
     f.makeEligible();
     await f.service.drain();
     const attempts = f.attempts();
@@ -234,7 +237,7 @@ describe("disposition", () => {
 
   it("settles a sending attempt from the persisted recipient's queue after a restart", async () => {
     const f = await live();
-    const task = f.card("Crashed");
+    const task = f.blocker("Crashed");
     const id = f.occurrences().find((o) => o.task_id === task.id).id;
     f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, transport_started_at, outcome, rev) VALUES ('a1', ?, 'stale-status', 2, 'batch-x', ?, 'manager', ?, ?, 'sending', 90)").run(f.tracker.id, MANAGER, new Date().toISOString(), new Date().toISOString());
     f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', ?)").run(id);

@@ -1,3 +1,4 @@
+import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerLifecycle } from "../lifecycle";
@@ -284,14 +285,24 @@ it("holds an attempt carrying a reminder when the gate cannot read its database,
   await f.dispose();
 });
 
+/**
+ * A manager notice as an older version queued it: every card is in progress with no active thread. The manager is told only about a PR closed
+ * without merging now, so the batch is stored directly; the dispatch gate still has to withdraw such a notice when a card clears.
+ */
+function legacyBatch(f: Fixture, cards: { id: string; key: string }[]) {
+  const batch = randomUUID(), attempt = randomUUID();
+  const lines = cards.map((card) => `- [${card.key}](/plugins/work-board/work-board/task/${card.key}): in progress with no active thread`);
+  const row = f.threads.addRow("thr_manager", `[bb message from plugin:work-board]\n\n${lines.join("\n")}\n\n<!-- work-board-attention:${batch} -->`, "work-board");
+  const rev = (f.db.prepare("UPDATE attention_rev SET rev = rev + 1 WHERE tracker_id=? RETURNING rev").get(f.tracker.id) as { rev: number }).rev;
+  const at = new Date().toISOString();
+  f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, transport_started_at, outcome, queued_message_id, accepted_at, rev) VALUES (?, ?, 'stale-status', 1, ?, 'thr_manager', 'manager', ?, ?, 'queued', ?, ?, ?)").run(attempt, f.tracker.id, batch, at, at, row.id, at, rev);
+  for (const occurrence of f.occurrences().filter((o) => cards.some((card) => card.id === o.task_id) && o.signal === "no_active_thread")) f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(attempt, occurrence.id);
+  return row;
+}
 async function managerBatch(f: Fixture, count = 1) {
   await goLive(f);
   const cards = Array.from({ length: count }, (_, n) => f.card(`Card ${n}`));
-  f.makeEligible();
-  await f.service.drain();
-  const row = f.threads.rows.find(r => r.threadId === "thr_manager" && r.content[0]!.text.includes("work-board-attention:"))!;
-  expect(row).toBeDefined();
-  return { cards, row };
+  return { cards, row: legacyBatch(f, cards) };
 }
 
 it("rechecks every dispatch and withdraws a mixed batch when a card clears", async () => {
@@ -311,7 +322,8 @@ it("rechecks every dispatch and withdraws a mixed batch when a card clears", asy
   await vi.waitFor(() => expect(f.threads.rows).not.toContain(row));
   expect(f.db.prepare("SELECT state FROM attention_withdrawals").all()).toEqual([{ state: "done" }, { state: "done" }]);
   await f.service.drain();
-  expect(f.threads.rows.some(r => r.threadId === "thr_manager" && r.content[0]!.text.includes(cards[1]!.key))).toBe(true);
+  // The withdrawn card is still stale, but the manager is no longer told about it: nothing is sent again.
+  expect(f.threads.rows.some(r => r.threadId === "thr_manager" && r.content[0]!.text.includes(cards[1]!.key))).toBe(false);
   await f.dispose();
 });
 
@@ -408,7 +420,7 @@ it.each(["missing", "delivered", "unreadable"] as const)("recovers a pending wit
   expect(rows).toEqual(mode === "delivered" ? [] : [{ state: mode === "missing" ? "done" : "pending" }]);
   if (mode === "missing") {
     await f.service.drain();
-    expect(f.threads.rows.some(r => r.threadId === "thr_manager")).toBe(true);
+    expect(f.threads.rows.some(r => r.threadId === "thr_manager")).toBe(false);
   }
   await f.dispose();
 });
@@ -476,11 +488,8 @@ it("does not reuse a single-batch proof for a dispatch with two batches", async 
   const { cards, row } = await managerBatch(f);
   f.store.tasks.upsertTaskThread({ taskId: cards[0]!.id, threadId: "thr_worker", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   f.threads.dispatchRow(row);
-  f.card("Second");
-  f.makeEligible();
-  await f.service.drain();
-  const second = f.threads.rows.find(r => r.threadId === "thr_manager" && r.id !== row.id)!;
-  expect(second).toBeDefined();
+  const second = legacyBatch(f, [f.card("Second")]);
+  expect(second.id).not.toBe(row.id);
   let waiting = false;
   let release!: () => void;
   let block = false;

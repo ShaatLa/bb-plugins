@@ -81,16 +81,31 @@ it("retires pending occurrences when attention leaves live mode", async () => {
   await f.dispose();
 });
 
-it("reconciles an open occurrence from a withdrawn manager batch", async () => {
-  const f = setup();
+/** An attempt an older version left for the card's first occurrence, in the given outcome. */
+function leftAttempt(f: ReturnType<typeof setup>, occurrenceId: string, outcome: "claimed" | "sending" | "unknown") {
+  const attempt = `a_${outcome}`;
+  const rev = (f.db.prepare("UPDATE attention_rev SET rev = rev + 1 WHERE tracker_id=? RETURNING rev").get(f.tracker.id) as { rev: number }).rev;
+  f.db.prepare("INSERT INTO attention_attempts(attempt_id, tracker_id, kind, generation, batch_id, recipient_thread_id, recipient_source, started_at, outcome, rev) VALUES (?, ?, 'stale-status', 1, ?, 'thr_manager', 'manager', ?, ?, ?)").run(attempt, f.tracker.id, `b_${outcome}`, new Date().toISOString(), outcome, rev);
+  f.db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES (?, ?)").run(attempt, occurrenceId);
+  return attempt;
+}
+
+it("releases the executor gate of an occurrence in an attempt the startup withdrew, and keeps an unknown attempt's gated", async () => {
+  const f = setup(undefined, { start: false });
   await goLive(f);
-  const task = f.card("Example");
-  f.makeEligible();
-  await f.service.drain();
-  const attempt = f.attempts()[0];
-  const occurrence = f.occurrences()[0];
-  f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'done',?,'stale batch')").run(attempt.attempt_id, occurrence.id, new Date().toISOString());
+  const [claimed, uncertain] = [f.card("Claimed"), f.card("Uncertain")];
+  const occurrenceOf = (taskId: string) => f.occurrences().find(o => o.task_id === taskId && o.signal === "no_active_thread");
+  leftAttempt(f, occurrenceOf(claimed.id).id, "claimed");
+  leftAttempt(f, occurrenceOf(uncertain.id).id, "unknown");
+  f.start(); // the startup withdraws the claimed attempt's item
+  expect(f.db.prepare("SELECT state, reason FROM attention_withdrawals").all()).toEqual([{ state: "done", reason: "only a PR closed without merging reaches the manager" }]);
   setPauseMode(f.db, f.tracker.id, "on");
-  expect(f.occurrences().find(o => o.task_id === task.id).executor_state).toBe("pending");
+  expect(occurrenceOf(claimed.id).executor_state).toBe("pending");
+  expect(occurrenceOf(uncertain.id).executor_state).toBeNull();
+  // Once the uncertain attempt is withdrawn too, the occurrence is eligible at the next transition.
+  f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'done',?,'resolved')").run("a_unknown", occurrenceOf(uncertain.id).id, new Date().toISOString());
+  setPauseMode(f.db, f.tracker.id, "off");
+  setPauseMode(f.db, f.tracker.id, "on");
+  expect(occurrenceOf(uncertain.id).executor_state).toBe("pending");
   await f.dispose();
 });

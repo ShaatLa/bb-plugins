@@ -3,7 +3,7 @@ import type { tasksRpcContract } from "../shared/contract";
 import { checksService } from "./service";
 
 /** The owner's calls from the settings UI. `enabled` is written only here: `config set` refuses it. */
-export function checksUiHandlers(bb: BbPluginApi): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getChecksStatus" | "updateChecksSetting" | "checks.configPatch" | "updateChecksEnabled" | "retryChecksReport" | "resetChecksState"> {
+export function checksUiHandlers(bb: BbPluginApi): Pick<PluginRpcHandlers<typeof tasksRpcContract>, "getChecksStatus" | "updateChecksSetting" | "checks.configPatch" | "updateChecksEnabled" | "retryChecksReport" | "waiveChecksReport" | "resetChecksState"> {
   const service = checksService(bb);
   return {
     getChecksStatus: ({ projectId }) => service.status(projectId),
@@ -11,6 +11,7 @@ export function checksUiHandlers(bb: BbPluginApi): Pick<PluginRpcHandlers<typeof
     "checks.configPatch"({ projectId, patch }) { service.setFields(projectId, patch); return { ok: true as const }; },
     updateChecksEnabled: ({ projectId, enabled }) => service.setEnabled(projectId, enabled),
     retryChecksReport: ({ projectId }) => service.retry(projectId),
+    waiveChecksReport: ({ projectId }) => service.waive(projectId),
     resetChecksState: ({ projectId }) => service.reset(projectId),
   };
 }

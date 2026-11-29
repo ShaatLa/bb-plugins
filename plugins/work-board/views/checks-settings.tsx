@@ -108,8 +108,8 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
   const shown = (key: Key) => drafts[key] ?? stored(key);
   const save: SaveStatus = { saving: saving.status.saving + (writing ? 1 : 0), saved: saving.status.saved || saved, failures: { ...saving.status.failures, ...failures } };
   return (
-    <SettingsCard title="Repository checks" description="Run the check script on a schedule; findings go to the manager." save={save}
-      details={<p>Run the repository check script on a schedule and send its findings to the manager thread. Checks fetch from the bb project's Git remote, unless Repository is set. The script path is relative to that checkout.</p>}>
+    <SettingsCard title="Repository checks" description="Run the check script on a schedule; failed runs reach the manager." save={save}
+      details={<p>Run the repository check script on a schedule. Findings stay in the status below; the manager thread hears only about a failed run (exit code 2 or higher, a timeout or an unreadable root), once per failure episode. Checks fetch from the bb project's Git remote, unless Repository is set. The script path is relative to that checkout.</p>}>
       {query.error && !status ? <p className="text-xs text-destructive">{query.error}</p> : null}
       {status ? (
         <>
@@ -149,6 +149,8 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
           </div>
           <div className="space-y-1 text-xs" data-testid="checks-status">
             <p>Last run {when(status.lastRun)} · next run {when(status.nextRun)} · exit {status.exitCode ?? "–"}{status.failureStage ? ` · ${status.failureStage} failure` : ""}</p>
+            {status.alerts.length ? <div data-testid="checks-alerts" className="text-amber-600 dark:text-amber-400"><p className="font-medium">Alerts</p><ul className="list-disc pl-4">{status.alerts.map((alert) => <li key={`${alert.at}-${alert.key}`}>{alert.state}: {alert.key}</li>)}</ul></div> : null}
+            {status.findings ? <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-xs" data-testid="checks-findings" aria-label="Findings of the last run">{status.findings.body.trimEnd()}</pre> : null}
             {status.error ? <p className="text-destructive">{status.error}</p> : null}
             {status.deliveryError && !status.blocked ? <p className="text-destructive">{status.deliveryError}</p> : null}
             {status.lastDelivery ? <p>Last report {when(status.lastDelivery.at)} to {deliveredTo ? names.get(deliveredTo) ?? deliveredTo : "no manager"} ({status.lastDelivery.receipt?.mode ?? "recorded"})</p> : null}
@@ -161,8 +163,9 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
               </p>
             ) : null}
             {status.awaitingRetry ? (
-              <p className="flex flex-wrap items-center gap-2" data-testid="checks-retry">{status.blocked}. Work Board cannot tell whether the report reached the manager / Agent Hub. Retry sends it to the manager and may duplicate it.
+              <p className="flex flex-wrap items-center gap-2" data-testid="checks-retry">{status.blocked}. Work Board cannot tell whether the report reached the manager / Agent Hub. Retry sends it to the manager and may duplicate it; Waive gives it up.
                 <Button size="sm" className="h-7 px-2.5" variant="outline" disabled={busy} onClick={() => void run("retryReport", () => rpc.call("retryChecksReport", { projectId }))}>Retry</Button>
+                <Button size="sm" className="h-7 px-2.5" variant="outline" disabled={busy} onClick={() => void run("waiveReport", () => rpc.call("waiveChecksReport", { projectId }))}>Waive</Button>
               </p>
             ) : null}
           </div>

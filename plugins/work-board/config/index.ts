@@ -10,7 +10,7 @@ import { gitSyncService } from "../git-sync/service";
 import { createGitSyncStore } from "../git-sync/store";
 import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared/git-sync";
 import { ATTENTION_OWNER_ONLY } from "../shared/attention";
-import { setPauseMode } from "../pause/store";
+import { pauseMode, setPauseMode } from "../pause/store";
 import { queueMode } from "../queue/store";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
@@ -64,11 +64,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       "git.overlapEnabled": overlapEnabled(git),
       ...checksService(bb).configValues(projectId),
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
-      autoPause: bb.storage.database().prepare<[string], { mode: string }>("SELECT mode FROM pause_modes WHERE project_id=?").get(projectId)?.mode ?? "off",
+      autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
-      prEventsManager: prEventSettings(bb.storage.database(), projectId).manager,
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };
   };
@@ -83,6 +82,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
     async "config.set"({ projectId, key, value, expected }: { projectId: string; key: string; value?: unknown; expected?: unknown }) {
+      if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       requireKey(key);
       if (expected !== undefined && !key.startsWith("git.")) throw new Error(`expected applies to git.* keys only, not ${key}`);
       if (key === "checkReceipt") {
@@ -107,6 +107,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "checkReadiness") throw new Error(READINESS_OWNER_ONLY);
       if (key === "doneRequiresReview") throw new Error(DONE_REVIEW_OWNER_ONLY);
       if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
+      if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
       if (key === "autoPause" && value === "off") {
         requireProject(projectId);
         setPauseMode(bb.storage.database(), projectId, "off");

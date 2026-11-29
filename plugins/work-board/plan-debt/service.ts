@@ -1,11 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { configuredManager } from "../attention/modes";
 import type { TasksStore } from "../db";
 import { linkedThreads, threadActivity } from "../plans/notice";
 import { errorMessage } from "../shared/errors";
 import { planDebtNotice } from "../shared/plan-debt";
 import { deliverWithReceipt, searchAttentionMarker, type Receipt } from "../steer";
-import { expandEvent, openEpisodeDebt, repairPlanDebt, setNotice, setNoticeCursor, unexpandedEvents, unsentNotices, writeDueReminders, type NoticeRow } from "./store";
+import { dropManagerCopies, expandEvent, openEpisodeDebt, repairPlanDebt, setNotice, setNoticeCursor, unexpandedEvents, unsentNotices, writeDueReminders, type NoticeRow } from "./store";
 import type { HistoryCursor } from "../steer";
 
 const instances = new WeakMap<BbPluginApi, ReturnType<typeof createService>>();
@@ -32,15 +31,14 @@ function createService(bb: BbPluginApi, tasks: TasksStore) {
   };
 
   /**
-   * Each committed event becomes one notice row per destination: the card's active executors, plus the manager for the 24 h reminder. The
-   * first expansion fixes the candidates (the linked threads and the manager at that time); a thread whose state cannot be read stays
-   * pending and is the only thing a later drain looks up again, so nobody is added or replaced after the fact.
+   * Each committed event becomes one notice row per destination: the card's active executors. The manager is not a destination: the 24 h
+   * reminder is for the sessions that can write the plan. The first expansion fixes the candidates (the linked threads at that time); a
+   * thread whose state cannot be read stays pending and is the only thing a later drain looks up again, so nobody is added or replaced after the fact.
    */
   async function expand() {
     for (const event of unexpandedEvents(db)) {
       const first = event.candidates === null;
       const candidates = first ? linkedThreads(tasks, event.taskId) : event.candidates!;
-      const manager = first && event.trigger === "24h" ? configuredManager(db, event.projectId) : null;
       const destinations = new Set<string>();
       const pending: string[] = [];
       for (const threadId of candidates) {
@@ -48,8 +46,6 @@ function createService(bb: BbPluginApi, tasks: TasksStore) {
         if (state === "active") destinations.add(threadId);
         else if (state === "unknown") pending.push(threadId);
       }
-      if (manager) destinations.add(manager);
-      // A thread already chosen for delivery (a linked manager whose lookup failed) is not also an outstanding lookup.
       const outstanding = pending.filter((threadId) => !destinations.has(threadId));
       if (outstanding.length) bb.log.warn(`Plan debt ${event.trigger} reminder of ${event.taskId}: could not read ${outstanding.join(", ")}; it will be retried`);
       expandEvent(db, event.episodeId, event.trigger, [...destinations], outstanding);
@@ -115,5 +111,5 @@ function createService(bb: BbPluginApi, tasks: TasksStore) {
       for (const notice of unsentNotices(db)) if (notice.state !== "pending") bb.log.warn(`Plan debt notice ${notice.trigger} to ${notice.destination} is ${notice.state}${notice.lastError ? `: ${notice.lastError}` : ""}`);
     }).catch((error) => bb.log.warn(`Plan debt scan failed: ${errorMessage(error)}`));
 
-  return { drain, scan, register: () => bb.background.schedule("plan-debt", "*/10 * * * *", scan) };
+  return { drain, scan, register: () => { dropManagerCopies(db, tasks, (message) => bb.log.info(message)); bb.background.schedule("plan-debt", "*/10 * * * *", scan); } };
 }

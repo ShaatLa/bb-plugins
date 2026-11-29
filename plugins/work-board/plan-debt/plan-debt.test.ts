@@ -9,7 +9,7 @@ import { deliverWithReceipt, historyLimits, receiptPolling } from "../steer";
 import { createGitSyncStore } from "../git-sync/store";
 import { prLinkSchema, prSnapshotSchema } from "../shared/git-sync";
 import { planDebtService } from "./service";
-import { openPlanDebt } from "./store";
+import { dropManagerCopies, openPlanDebt } from "./store";
 
 const owner: PlanAuthor = { kind: "person", threadId: null, name: "Owner" };
 const author: PlanAuthor = { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" };
@@ -196,7 +196,7 @@ describe("episodes", () => {
 });
 
 describe("the 24 h reminder", () => {
-  it("goes to an active executor and the manager once, and not again on the next scan", async () => {
+  it("goes to an active executor once, never to the manager, and not again on the next scan", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id);
@@ -207,26 +207,25 @@ describe("the 24 h reminder", () => {
     await f.service.scan();
     await f.service.scan();
     expect(f.reminders("thr_worker")).toHaveLength(1);
-    expect(f.reminders(MANAGER)).toHaveLength(1);
+    expect(f.reminders(MANAGER)).toEqual([]);
     expect(f.reminders("thr_worker")[0]).toContain("bb work-board plan submit ATT-1");
-    // The same message for every role: the debt and the command to clear it.
-    expect(f.reminders(MANAGER)[0]).toContain("bb work-board plan submit ATT-1");
-    expect(f.reminders(MANAGER)[0]).not.toContain("reminded");
-    expect(f.notices().map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect(f.notices()).toMatchObject([{ destination: "thr_worker", state: "sent" }]);
   });
 
   it("retries only the destination that failed", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id);
+    f.executor(task.id, "thr_second");
     f.require();
     f.age(25);
-    const failing = f.failSendsTo(MANAGER, 400);
+    const failing = f.failSendsTo("thr_second", 400);
     await f.service.scan();
-    expect(f.notices()).toMatchObject([{ destination: "thr_worker", state: "sent", attempts: 1 }, { destination: MANAGER, state: "failed", attempts: 1 }]);
+    const byDestination = () => Object.fromEntries(f.notices().map((row) => [row.destination, [row.state, row.attempts]]));
+    expect(byDestination()).toEqual({ thr_worker: ["sent", 1], thr_second: ["failed", 1] });
     failing.restore();
     await f.service.scan();
-    expect(f.notices()).toMatchObject([{ destination: "thr_worker", state: "sent", attempts: 1 }, { destination: MANAGER, state: "sent", attempts: 2 }]);
+    expect(byDestination()).toEqual({ thr_worker: ["sent", 1], thr_second: ["sent", 2] });
     expect(f.reminders("thr_worker")).toHaveLength(1);
   });
 
@@ -241,22 +240,7 @@ describe("the 24 h reminder", () => {
     expect(f.reminders(MANAGER)[0]).toContain("Submit the plan for review");
   });
 
-  it("leaves one notice and no pending lookup when the manager is a linked thread whose lookup fails", async () => {
-    const f = setupDebt();
-    const task = f.card("Debt");
-    f.executor(task.id, MANAGER);
-    f.require();
-    f.age(25);
-    const get = f.threads.sdk.threads.get;
-    f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (args.threadId === MANAGER) throw new Error("host unreachable"); return get(args as never); });
-    await f.service.scan();
-    await f.service.scan();
-    expect(f.reminders(MANAGER)).toHaveLength(1);
-    expect(f.notices()).toMatchObject([{ destination: MANAGER, state: "sent" }]);
-    expect((await f.cli("show", task.key, "--json")).planDebt.pendingLookups).toEqual([]);
-  });
-
-  it("keeps the wording of a retry when the link of its executor is gone, and does not change it for an idle linked manager", async () => {
+  it("keeps the wording of a retry when the link of its executor is gone", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id);
@@ -268,7 +252,8 @@ describe("the 24 h reminder", () => {
     failing.restore();
     await f.service.scan();
     expect(f.reminders("thr_worker")).toHaveLength(1);
-    expect(f.reminders("thr_worker")[0]).toBe(f.reminders(MANAGER)[0]!.replace(/<!-- .* -->/, f.reminders("thr_worker")[0]!.match(/<!-- .* -->/)![0]));
+    expect(f.reminders("thr_worker")[0]).toContain("bb work-board plan submit ATT-1");
+    expect(f.reminders(MANAGER)).toEqual([]);
   });
 
   it("tells only the executors when no manager is set", async () => {
@@ -290,7 +275,7 @@ describe("the 24 h reminder", () => {
     f.age(25);
     await Promise.all([f.service.scan(), f.service.scan(), f.service.drain()]);
     expect(f.reminders("thr_worker")).toHaveLength(1);
-    expect(f.reminders(MANAGER)).toHaveLength(1);
+    expect(f.reminders(MANAGER)).toEqual([]);
   });
 
   it("reminds again in a new episode", async () => {
@@ -306,7 +291,7 @@ describe("the 24 h reminder", () => {
     f.age(25);
     await f.service.scan();
     expect(f.reminders("thr_worker")).toHaveLength(2);
-    expect(f.notices().filter((row) => row.trigger === "24h")).toHaveLength(4);
+    expect(f.notices().filter((row) => row.trigger === "24h")).toHaveLength(2);
   });
 
   it("stops the unsent rows when the episode closes", async () => {
@@ -413,7 +398,7 @@ describe("a decision answered", () => {
     expect(f.notices().find((row) => row.trigger.startsWith("answer:"))).toMatchObject({ state: "failed", attempts: 1 });
     failing.restore();
     await f.service.drain();
-    expect(f.notices().map((row) => [row.trigger.split(":")[0], row.destination, row.state, row.attempts])).toEqual([["24h", "thr_worker", "sent", 1], ["24h", MANAGER, "sent", 1], ["answer", "thr_worker", "sent", 2]]);
+    expect(f.notices().map((row) => [row.trigger.split(":")[0], row.destination, row.state, row.attempts])).toEqual([["24h", "thr_worker", "sent", 1], ["answer", "thr_worker", "sent", 2]]);
   });
 });
 
@@ -590,7 +575,7 @@ describe("reminder delivery", () => {
     let outage = true;
     f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (outage && args.threadId === "thr_two") throw new Error("host unreachable"); return get(args as never); });
     await f.service.scan();
-    expect(f.reminders(MANAGER)).toHaveLength(1);
+    expect(f.reminders(MANAGER)).toEqual([]);
     expect(f.reminders("thr_one")).toHaveLength(1);
     expect((await f.cli("show", task.key, "--json")).planDebt.pendingLookups).toMatchObject([{ trigger: "24h", threads: ["thr_two"] }]);
     // Between drains the manager is replaced and a new worker attaches.
@@ -601,7 +586,7 @@ describe("reminder delivery", () => {
     expect(f.reminders("thr_two")).toHaveLength(1);
     expect(f.reminders("thr_manager2")).toEqual([]);
     expect(f.reminders("thr_new")).toEqual([]);
-    expect(f.reminders(MANAGER)).toHaveLength(1);
+    expect(f.reminders(MANAGER)).toEqual([]);
     expect((await f.cli("show", task.key, "--json")).planDebt.pendingLookups).toEqual([]);
   });
 
@@ -654,5 +639,86 @@ describe("answer attachments and PR renames", () => {
     await f.service.drain();
     expect(f.db.prepare("SELECT trigger FROM plan_debt_events").all()).toHaveLength(1);
     expect(f.reminders("thr_worker")).toHaveLength(1);
+  });
+});
+
+describe("the manager copy of the 24 h reminder before the upgrade", () => {
+  /** A card whose 24 h event an older version expanded with the manager as a destination, in the given state. */
+  const preUpgrade = (f: ReturnType<typeof setupDebt>, title: string, state: string, options: { executor?: string } = {}) => {
+    const task = f.card(title);
+    f.executor(task.id, options.executor ?? "thr_worker");
+    return { task, state };
+  };
+  const expandOld = (f: ReturnType<typeof setupDebt>, cards: { task: { id: string }; state: string }[]) => {
+    f.require();
+    f.age(25);
+    for (const { task, state } of cards) {
+      f.db.prepare("INSERT INTO plan_debt_events(episode_id, trigger, created_at, expanded, candidates) SELECT id, '24h', ?, 1, '[]' FROM plan_debt_episodes WHERE task_id=?").run(new Date().toISOString(), task.id);
+      const episode = f.db.prepare<[string], { id: number }>("SELECT id FROM plan_debt_episodes WHERE task_id=?").get(task.id)!.id;
+      f.db.prepare("INSERT INTO plan_debt_notices(episode_id, trigger, destination, marker, state, updated_at) VALUES (?, '24h', ?, ?, ?, ?)").run(episode, MANAGER, `<!-- work-board-plan-debt:${task.id}-${state} -->`, state, new Date().toISOString());
+    }
+  };
+  const managerRows = (f: ReturnType<typeof setupDebt>) => f.notices().filter((row) => row.destination === MANAGER).map((row) => row.state).sort();
+
+  it("expands a 24 h event after the upgrade with no manager row", async () => {
+    const f = setupDebt();
+    const task = f.card("Debt");
+    f.executor(task.id);
+    f.require();
+    f.age(25);
+    await f.service.scan();
+    expect(f.notices().map((row) => row.destination)).toEqual(["thr_worker"]);
+  });
+
+  it("deletes a pending and a failed manager row, once, with a log line each, and never sends them", async () => {
+    const f = setupDebt();
+    const cards = [preUpgrade(f, "One", "pending"), preUpgrade(f, "Two", "failed", { executor: "thr_two" })];
+    expandOld(f, cards);
+    const log: string[] = [];
+    expect(dropManagerCopies(f.db, f.store.tasks, (message) => log.push(message))).toBe(2);
+    expect(log).toHaveLength(2);
+    expect(managerRows(f)).toEqual([]);
+    await f.service.scan();
+    expect(f.reminders(MANAGER)).toEqual([]);
+    expect(dropManagerCopies(f.db, f.store.tasks, () => {})).toBe(0);
+  });
+
+  it("keeps a row whose thread is also one of the card's executors, and delivers it once", async () => {
+    const f = setupDebt();
+    expandOld(f, [preUpgrade(f, "Shared", "pending", { executor: MANAGER })]);
+    expect(dropManagerCopies(f.db, f.store.tasks, () => {})).toBe(0);
+    await f.service.scan();
+    expect(f.reminders(MANAGER)).toHaveLength(1);
+    await f.service.scan();
+    expect(f.reminders(MANAGER)).toHaveLength(1);
+  });
+
+  it("leaves a sending and an unknown manager row to the settle path: not deleted, not sent again", async () => {
+    const f = setupDebt();
+    expandOld(f, [preUpgrade(f, "One", "sending"), preUpgrade(f, "Two", "unknown", { executor: "thr_two" })]);
+    expect(dropManagerCopies(f.db, f.store.tasks, () => {})).toBe(0);
+    await f.service.scan();
+    expect(managerRows(f)).toEqual(["unknown", "unknown"]);
+    expect(f.reminders(MANAGER)).toEqual([]);
+  });
+
+  it("keeps a row for a manager linked to the card now, and deletes an unlinked former executor's and a never-linked old manager's", async () => {
+    const f = setupDebt();
+    const linkedManager = preUpgrade(f, "Linked", "pending", { executor: MANAGER });
+    const unlinked = preUpgrade(f, "Unlinked", "pending", { executor: "thr_former" });
+    const never = preUpgrade(f, "Never", "pending", { executor: "thr_other" });
+    expandOld(f, [linkedManager, unlinked, never]);
+    // The expansion gave each card a row for MANAGER; the first card's manager is linked now (it was linked after expansion).
+    f.db.prepare("DELETE FROM task_threads WHERE task_id=?").run(unlinked.task.id); // thr_former was unlinked since
+    const episode = (taskId: string) => f.db.prepare<[string], { id: number }>("SELECT id FROM plan_debt_episodes WHERE task_id=?").get(taskId)!.id;
+    f.db.prepare("INSERT INTO plan_debt_notices(episode_id, trigger, destination, marker, state, updated_at) VALUES (?, '24h', 'thr_former', 'm-former', 'pending', ?)").run(episode(unlinked.task.id), new Date().toISOString());
+    // The manager changed twice since: the first manager is neither the current nor the previous one.
+    f.db.prepare("UPDATE attention_manager SET manager='thr_manager2', previous=?").run(MANAGER);
+    f.db.prepare("UPDATE attention_manager SET manager='thr_manager3', previous='thr_manager2'").run();
+    const log: string[] = [];
+    expect(dropManagerCopies(f.db, f.store.tasks, (message) => log.push(message))).toBe(3);
+    expect(log).toHaveLength(3);
+    // Kept: the row of the card whose linked thread is that manager.
+    expect(f.db.prepare<[], { task_id: string; destination: string }>("SELECT e.task_id, n.destination FROM plan_debt_notices n JOIN plan_debt_episodes e ON e.id=n.episode_id").all()).toEqual([{ task_id: linkedManager.task.id, destination: MANAGER }]);
   });
 });

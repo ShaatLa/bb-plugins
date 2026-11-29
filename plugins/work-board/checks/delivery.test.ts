@@ -8,7 +8,7 @@ vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 }); // real git and sh
 
 const fixtures: Fixture[] = [];
 const make = async (fields: Record<string, unknown> = {}) => {
-  const f = await setup(); fixtures.push(f); f.standard(); f.output("ACTION idle EXA-1", 1); await f.enable(fields); return f;
+  const f = await setup(); fixtures.push(f); f.standard(); f.output("FAILED check: EXA-1 script crashed", 2); await f.enable(fields); return f;
 };
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; checksTuning.lateSearchMs = 0; });
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); cleanTempDirs(); });
@@ -32,7 +32,7 @@ describe("receipts", () => {
   it("queues a new row, then appends to it while it is still queued", async () => {
     const f = await make();
     await f.tick();
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     await f.tick();
     expect(accepted(f).map((a) => a.outcome)).toEqual(["queued", "appended"]);
     expect(f.threads.rows).toHaveLength(1);
@@ -43,7 +43,7 @@ describe("receipts", () => {
   it("treats an append whose update reply was lost as appended, found by re-reading the row", async () => {
     const f = await make();
     await f.tick();
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     f.threads.updateLost = true;
     await f.tick();
     expect(accepted(f).map((a) => a.outcome)).toEqual(["queued", "appended"]);
@@ -59,7 +59,7 @@ describe("receipts", () => {
     expect(first).toMatchObject({ outcome: "sending", pending_since: expect.any(String) });
     await f.tick(); // no second attempt while the first may still be accepted
     expect(f.attempts()).toHaveLength(1);
-    expect(f.runs()).toBe(1);
+    expect(f.runs()).toBe(2); // the script keeps running on schedule; nothing is staged or sent while the slot is busy
     const request = f.threads.requestOnly(`Needs attention\n\n${first.marker}`);
     await f.tick();
     expect(pendingId(f)).toBeTruthy(); // requested but not accepted yet
@@ -89,7 +89,7 @@ describe("definite failure and uncertainty", () => {
   it.each([403, 413, 429])("treats a definite %i on an append as failed, pushes, and appends on the next tick", async (status) => {
     const f = await make();
     await f.tick();
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     f.threads.updateRejection = Object.assign(new Error("rejected"), { status });
     await f.tick();
     expect(f.attempts().at(-1)).toMatchObject({ outcome: "failed" });
@@ -109,30 +109,32 @@ describe("definite failure and uncertainty", () => {
     await expect(f.tick()).rejects.toThrow(/disk full/);
     expect(pendingId(f)).toBeTruthy();
     expect(f.attempts()).toMatchObject([{ outcome: "sending" }]);
-    expect(f.state().lastReport).toBeUndefined();
+    expect(f.state().lastFailure).toBeUndefined();
     expect(f.state().deliveredAt).toBeUndefined();
-    expect(f.service.status(f.tracker.id)).toMatchObject({ error: null, deliveryError: expect.stringContaining("disk full"), failureStage: "delivery" });
+    expect(f.service.status(f.tracker.id)).toMatchObject({ error: expect.stringContaining("script crashed"), deliveryError: expect.stringContaining("disk full"), failureStage: "delivery" });
     // Disabled, the runner still drains the accepted report; the commit error it left goes with the acceptance.
     f.service.setEnabled(f.tracker.id, false);
     f.db.exec("DROP TRIGGER fail_promote");
     await f.tick();
     expect(f.threads.sends).toBe(1);
     expect(accepted(f)).toHaveLength(1);
-    expect(f.state().lastReport).toMatchObject({ manager: MANAGER });
-    expect(f.service.status(f.tracker.id)).toMatchObject({ pending: null, error: null, deliveryError: null, failureStage: null });
+    expect(f.state().lastFailure).toMatchObject({ manager: MANAGER });
+    expect(f.service.status(f.tracker.id)).toMatchObject({ pending: null, error: expect.stringContaining("script crashed"), deliveryError: null, failureStage: "script" });
   });
 
   it("clears the delivery error and stage an acceptance resolves, on a disabled drain and under refresh backoff, and keeps an independent failure", async () => {
     const f = await make();
     f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
     await f.tick();
-    expect(f.service.status(f.tracker.id)).toMatchObject({ failureStage: "delivery", error: null, deliveryError: expect.stringContaining("forbidden") });
+    expect(f.service.status(f.tracker.id)).toMatchObject({ failureStage: "delivery", error: expect.stringContaining("script crashed"), deliveryError: expect.stringContaining("forbidden") });
     f.service.setEnabled(f.tracker.id, false);
     f.threads.sendMode = "queue";
     await f.tick(); // the scheduler drains it in the background
-    expect(f.service.status(f.tracker.id)).toMatchObject({ pending: null, failureStage: null, error: null, deliveryError: null, managerError: null });
+    expect(f.service.status(f.tracker.id)).toMatchObject({ pending: null, failureStage: "script", error: expect.stringContaining("script crashed"), deliveryError: null, managerError: null });
     // Under a refresh backoff the same clearing holds, and an exit-2 report keeps its execution diagnostic.
     await f.service.setEnabled(f.tracker.id, true);
+    f.output("", 0);
+    await f.tick(); // a quiet run ends the failure episode
     f.control.remote = "file:///nonexistent/example";
     f.threads.updateRejection = Object.assign(new Error("forbidden"), { status: 403 }); // the append is rejected
     await f.tick();
@@ -220,7 +222,7 @@ describe("definite failure and uncertainty", () => {
     f.db.prepare("UPDATE checks_attempts SET recovery_cursor = json_set(recovery_cursor, '$.errors.since', ?)").run(new Date(Date.now() - 31 * 60_000).toISOString());
     await f.tick();
     expect(f.attempts()[0]).toMatchObject({ outcome: "unknown", error: expect.stringContaining("History unreadable") });
-    expect(f.delivery()).toMatchObject({ pending_body: "ACTION idle EXA-1\n" });
+    expect(f.delivery()).toMatchObject({ pending_body: "FAILED check: EXA-1 script crashed\n" });
     // Retry is the one owner action; a late receipt of the old attempt wins if it arrives first.
     f.threads.eventsFail = false;
     land(f, f.attempts()[0]!);
@@ -250,10 +252,10 @@ describe("definite failure and uncertainty", () => {
     const first = f.attempts()[0]!;
     land(f, first); // the first report's late receipt
     f.threads.sendMode = "queue";
-    f.output("ACTION idle EXA-2", 1);
+    await f.nextFailure("FAILED check: EXA-2 script crashed");
     await f.tick(); // delivers the first, then runs again: the second is appended to the same row
     f.threads.updateRejection = Object.assign(new Error("socket closed"), {});
-    f.output("ACTION idle EXA-3", 1);
+    await f.nextFailure("FAILED check: EXA-3 script crashed");
     await f.tick(); // the third cannot be appended: unknown, while the row holds only the earlier markers
     const third = f.attempts().at(-1)!;
     expect(third.outcome).toBe("sending");
@@ -300,7 +302,7 @@ describe("retry", () => {
 
   it("lets the first confirmed receipt win, including the superseded attempt's, and ignores the retry's", async () => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     await unknownReport(f);
     const first = f.attempts()[0]!;
     await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
@@ -313,7 +315,7 @@ describe("retry", () => {
     expect(accepted(f)).toMatchObject([{ attempt_id: first.attempt_id }]);
     expect(f.attempts()[1]).toMatchObject({ outcome: "superseded" });
     expect(f.attempts()).toHaveLength(2);
-    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: Buffer.from('{"c":1}') });
+    expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null }); // a failed run has no candidate to promote
     land(f, retry);
     await f.tick();
     expect(accepted(f)).toHaveLength(1);
@@ -322,7 +324,7 @@ describe("retry", () => {
 
   it("delivers a one-shot finding the next run no longer prints", async () => {
     const f = await make();
-    f.output("ANSWER EXA-7 owner: ship it", 1);
+    f.output("FAILED check: EXA-7 owner: ship it", 2);
     await unknownReport(f);
     f.output("", 0); // the next run prints nothing
     await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
@@ -352,7 +354,8 @@ describe("manager", () => {
     expect(f.threads.sends).toBe(0); // the live parent is not a fallback
     expect(f.attempts()).toHaveLength(0);
     await f.tick();
-    expect(f.runs()).toBe(1); // nothing new runs while a report is pending
+    expect(f.runs()).toBe(2); // the script keeps running while a report is pending; the pending report is neither replaced nor resent
+    expect(pendingId(f)).toBe(staged);
     f.setManager("thr_second");
     await f.tick();
     expect(f.attempts()).toMatchObject([{ report_id: staged, manager_thread_id: "thr_second", outcome: "queued" }]);
@@ -415,7 +418,7 @@ describe("manager", () => {
     land(f, f.attempts()[0]!);
     await f.tick();
     expect(pendingId(f)).toBeNull();
-    expect(f.state().lastReport).toMatchObject({ manager: MANAGER });
+    expect(f.state().lastFailure).toMatchObject({ manager: MANAGER });
     expect(f.state().error).toMatch(/Manager is unset/);
   });
 
@@ -432,76 +435,6 @@ describe("manager", () => {
 });
 
 describe("restart and manual runs", () => {
-
-  it("keeps the delivery receipt and reminder clock unchanged until a staged report is accepted", async () => {
-    const f = await make({ reminderHours: 2 });
-    await f.tick();
-    // Moved an hour back, so an acceptance that left the old time would be caught.
-    const shift = (ms: number) => { const state = f.state(); state.lastReport.at -= ms; f.db.prepare("UPDATE checks_state SET value = ? WHERE tracker_id = ?").run(JSON.stringify(state), f.tracker.id); return state.lastReport.at; };
-    const previous = shift(3600_000);
-    const receipt = f.service.status(f.tracker.id).lastDelivery;
-    f.output("ACTION idle EXA-2", 1);
-    f.threads.updateRejection = Object.assign(new Error("forbidden"), { status: 403 });
-    await f.tick();
-    expect(f.delivery()?.report_id).toBeTruthy();
-    expect(f.state().lastReport.at).toBe(previous);
-    expect(f.service.status(f.tracker.id).lastDelivery).toEqual(receipt);
-    expect(f.service.status(f.tracker.id).lastDecision).toMatchObject({ decision: "deliver", reasons: expect.arrayContaining(["actions-added"]) });
-    expect((await f.harness.runCli(["checks", "status", "--project", "CHK"])).stdout).toMatch(/Last decision\s+staged \(actions-added[,)]/);
-    await f.tick();
-    expect(f.state().lastReport.at).toBe(previous);
-    expect(f.service.status(f.tracker.id).lastDelivery).toEqual(receipt);
-    f.threads.updateRejection = undefined;
-    await f.tick();
-    expect(f.service.status(f.tracker.id).lastDelivery?.reportId).not.toBe(receipt?.reportId);
-    const accepted = f.state().lastReport.at;
-    expect(accepted).toBeGreaterThan(previous + 3_000_000);
-    // The reminder counts from the acceptance: not due just before two hours from it, due at two hours.
-    shift(2 * 3600_000 - 60_000);
-    await f.tick();
-    expect(f.service.status(f.tracker.id).lastDecision?.decision).toBe("skip-unchanged");
-    shift(60_000);
-    await f.tick();
-    expect(f.service.status(f.tracker.id).lastDecision?.decision).toBe("remind");
-  });
-
-  it("fires a reminder from the persisted delivery time after restart", async () => {
-    const f = await make({ reminderHours: 2 });
-    await f.tick();
-    const state = f.state(); state.lastReport.at -= 2 * 3600_000;
-    f.db.prepare("UPDATE checks_state SET value = ? WHERE tracker_id = ?").run(JSON.stringify(state), f.tracker.id);
-    const next = await f.harness.lifecycle.reload(async (bb) => {
-      const { createStore, registerTasksApi } = await import("../api");
-      const { registerChecks } = await import("./rpc");
-      registerTasksApi(bb, createStore(bb)); registerChecks(bb);
-    });
-    fixtures.splice(fixtures.indexOf(f), 1, { ...f, dispose: () => next.harness.dispose() } as Fixture);
-    const { checksService } = await import("./service");
-    const service = checksService(next.bb);
-    await service.scheduledTick(f.tracker.id);
-    expect(service.status(f.tracker.id).lastDecision?.decision).toBe("remind");
-    expect(f.sent()).toContain("reminder every 2 h");
-    const saved = JSON.parse(next.bb.storage.database().prepare<[string], { value: string }>("SELECT value FROM checks_state WHERE tracker_id = ?").get(f.tracker.id)!.value);
-    expect(saved.lastReport.at).toBeGreaterThan(state.lastReport.at);
-  });
-
-  it("retains the delivered baseline and reminder clock across a restart", async () => {
-    const f = await make();
-    f.output("ACTION idle EXA-1", 1);
-    await f.tick();
-    const last = f.state().lastReport.at;
-    const next = await f.harness.lifecycle.reload(async (bb) => {
-      const { createStore, registerTasksApi } = await import("../api");
-      const { registerChecks } = await import("./rpc");
-      registerTasksApi(bb, createStore(bb)); registerChecks(bb);
-    });
-    const { checksService } = await import("./service");
-    const service = checksService(next.bb);
-    await service.scheduledTick(f.tracker.id);
-    expect(service.status(f.tracker.id).lastDecision?.decision).toBe("skip-unchanged");
-    expect(JSON.parse(next.bb.storage.database().prepare<[string], { value: string }>("SELECT value FROM checks_state WHERE tracker_id = ?").get(f.tracker.id)!.value).lastReport.at).toBe(last);
-    fixtures.splice(fixtures.indexOf(f), 1, { ...f, dispose: () => next.harness.dispose() } as Fixture);
-  });
 
   it("retries a pending report before any rerun, across a restart", async () => {
     const f = await make();
@@ -524,7 +457,7 @@ describe("restart and manual runs", () => {
 
   it("never stages, delivers, promotes or counts on a manual run, dry-run included, and never retries a pending report", async () => {
     const f = await make({ snapshots: true });
-    f.output("ACTION idle EXA-1", 1, '{"c":1}');
+    f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
     f.threads.threads.set(MANAGER, { archived: true });
     await f.tick();
     f.threads.threads.set(MANAGER, {});
@@ -532,7 +465,7 @@ describe("restart and manual runs", () => {
     const before = snapshot();
     const result = await f.harness.runCli(["checks", "run", "--project", "CHK", "--dry-run", "--json"]);
     expect(result.exitCode).toBe(0);
-    expect(JSON.parse(result.stdout!)).toMatchObject({ exitCode: 1, manual: true, output: "ACTION idle EXA-1\n" });
+    expect(JSON.parse(result.stdout!)).toMatchObject({ exitCode: 2, manual: true, output: "FAILED check: EXA-1 script crashed\n" });
     expect(f.runs()).toBe(2);
     expect(f.threads.sends).toBe(0);
     expect(snapshot()).toEqual(before);
