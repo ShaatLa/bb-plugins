@@ -47,6 +47,8 @@ Before Applied, get an independent hypothesis approval covering the incident, fi
 
 A reviewer thread can review several proposals if it meets the independence rules for each. A recorded approval survives the reviewer's archival, subject to the usual validity checks.
 
+For translation review, compare the reviewer's thread ID with the entry author and pending translation editors. Linked open proposals also apply their proposal-review rules. Work Board's `Parent thread` fallback is skipped when collecting new linked-fix executor evidence.
+
 ## Escalation and scheduled reviews
 
 On a deadline message, look up the proposal and record the measure, decision or new deadline. After recording a deadline decision, report the outcome to the owner in one line. For an owner question, first look in Agent Hub for an existing question matching the stable proposal and effect references. Use `agent_hub_ask` in the manager thread and record the returned ID with `proposal-ack` using `proposalId`, `effectId` and `questionId`. Use the associated Work Board card for owner decisions on project rules.

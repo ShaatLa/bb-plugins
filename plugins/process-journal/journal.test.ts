@@ -216,8 +216,8 @@ it("atomically reviews entries with mixed outcomes and refuses stale or conflict
   const translations = [{ entryId: p.entryId, revision: 2, verdict: "rejected" },
     { entryId: orphan.id, revision: 2, verdict: "confirmed" }] as const;
   const decision = methods["entry.reviewTranslations"].input.parse({ projectId, translations, feedback: "Checked the original and the edit" });
-  store.reviews.lineage("thr_translation_child", [other]);
-  for (const conflict of [manager, other, "thr_translation_child"]) {
+  store.reviews.lineage(translatorReviewer, [manager, other]);
+  for (const conflict of [manager, other]) {
     expect(() => store.reviewTranslations(decision, conflict, verified(conflict))).toThrow("independent");
   }
   expect(() => store.reviewTranslations(decision, translatorReviewer, verified(translatorReviewer, [translatorReviewer]))).toThrow("independent");

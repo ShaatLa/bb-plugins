@@ -308,7 +308,8 @@ export function createStore(db: Database, now: () => number = Date.now) {
       const identities = verified.get(item.entryId);
       requireCondition(identities && identities.length === open.length, "stale_review", "Linked proposals changed. Reload the translation");
       const editors = translationEditors(scope.current, scope.pending.baseRevision);
-      reviews.independentOfEditors(actor, [scope.current.createdBy, ...editors]);
+      requireCondition(actor !== scope.current.createdBy && !editors.includes(actor), "reviewer_conflict",
+        "Choose a reviewer independent of the entry author and translation editors");
       for (const p of open) {
         const verified = identities.find(candidate => candidate.proposalId === p.id);
         requireCondition(verified && p.revision === verified.revision && verified.identity.reviewerId === actor,

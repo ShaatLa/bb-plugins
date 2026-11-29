@@ -139,12 +139,6 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
     requireCondition(!conflicts(p, identity.reviewerId, additional), "reviewer_conflict",
       "Choose a reviewer independent of the author, managers and executors");
   }
-  function independentOfEditors(reviewerId: string, actors: string[]) {
-    const related = db.prepare(`WITH RECURSIVE ancestry(thread) AS (
-      SELECT @reviewer UNION SELECT a.parent FROM proposal_review_ancestry a JOIN ancestry x ON x.thread=a.child
-    ) SELECT 1 FROM ancestry WHERE thread IN (SELECT value FROM json_each(@actors))`).get({ reviewer: reviewerId, actors: JSON.stringify(actors) });
-    requireCondition(!related, "reviewer_conflict", "Choose a reviewer independent of the entry author and translation editors");
-  }
   function requireTranslationResolved(p: Proposal) {
     requireCondition(!entry(p.projectId, p.entryId).translationPending, "translation_pending", "The entry translation needs independent confirmation");
   }
@@ -319,5 +313,5 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
       WHERE json_extract(body,'$.delivery')='sending'`).run();
   }
   return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, independent, lineage, participant, recordLinkedExecutors,
-    independentOfEditors, proposalEdited, retireExperiment, retireClosed, pending, wanted, save, notified, recover };
+    proposalEdited, retireExperiment, retireClosed, pending, wanted, save, notified, recover };
 }

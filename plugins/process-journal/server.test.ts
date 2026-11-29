@@ -7,7 +7,10 @@ it("edits entries through CLI and RPC with scoped actor and conflict errors", as
   const projectId = "proj_example", threadId = "thr_example", reviewerId = "thr_reviewer";
   const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
     threads: {
-      get: async ({ threadId: id }) => makeThreadResponse({ id, projectId: [threadId, reviewerId].includes(id) ? projectId : "proj_other" }),
+      get: async ({ threadId: id }) => makeThreadResponse({
+        id, projectId: [threadId, reviewerId].includes(id) ? projectId : "proj_other",
+        parentThreadId: id === threadId ? reviewerId : null,
+      }),
       experimental_listAncestors: async ({ threadIds }) => ({ threads: threadIds.map(id => ({ threadId: id, ancestorIds: [] })) }),
     },
   } });
@@ -19,7 +22,8 @@ it("edits entries through CLI and RPC with scoped actor and conflict errors", as
     await harness.callRpc("config.set", { projectId, key: "enabled", value: true });
     const { entry } = await harness.callRpc("entry.add", { projectId, title: "Missed check", failure: "Skipped", gap: "No owner" }) as { entry: Entry };
     const update = { entryId: entry.id, revision: 1, patch: { failure: "Check was skipped" } };
-    const editAs = (actor: string) => harness.runCli(["entry-update", "--input", JSON.stringify(update)], { projectId, threadId: actor });
+    const editAs = (actor: string, input: unknown = update) =>
+      harness.runCli(["entry-update", "--input", JSON.stringify(input)], { projectId, threadId: actor });
     const denied = await editAs("thr_other");
     expect(JSON.parse(denied.stdout!)).toMatchObject({ error: { code: "invalid_actor" } });
     const accepted = await editAs(threadId);
@@ -35,8 +39,10 @@ it("edits entries through CLI and RPC with scoped actor and conflict errors", as
     ] });
     await expect(harness.callRpc("entry.history", { projectId: "proj_other", entryId: entry.id })).rejects
       .toMatchObject({ code: "not_found", issues: [{ message: "entry_missing" }] });
-    await expect(harness.callRpc("entry.update", { projectId, entryId: entry.id, revision: 3, translation: true,
-      patch: { gap: "Lista sin responsable" } })).resolves.toMatchObject({ revision: 4, translationPending: true });
+    const translation = await editAs(threadId, { entryId: entry.id, revision: 3, translation: true,
+      patch: { gap: "Lista sin responsable" } });
+    expect(translation.exitCode, translation.stdout).toBe(0);
+    expect(JSON.parse(translation.stdout!)).toMatchObject({ revision: 4, translationPending: true });
     const batch = { translations: [{ entryId: entry.id, revision: 4, verdict: "confirmed" }] };
     await expect(harness.callRpc("entry.reviewTranslations", { projectId, ...batch })).rejects.toMatchObject({ code: "forbidden" });
     const review = (actor: string) => harness.runCli(["entry-review-translations", "--input", JSON.stringify(batch)], { projectId, threadId: actor });
@@ -51,17 +57,20 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
   const projectId = "proj_example", threadId = "thr_example";
   const reviewerId = "thr_reviewer", outsider = "thr_outside", unknown = "thr_unknown";
   const attached = "thr_attached", executorChild = "thr_executor_child";
+  const translator = "thr_translator";
   let reviewerArchived = false;
+  let translatorArchived = false;
   let linkedExecutors = [attached];
   const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
     threads: {
       get: async ({ threadId }) => makeThreadResponse({
         id: threadId, projectId: threadId === outsider ? "proj_other" : projectId, title: "Example thread",
-        archivedAt: threadId === reviewerId && reviewerArchived ? Date.now() : null,
+        archivedAt: (threadId === reviewerId && reviewerArchived) || (threadId === translator && translatorArchived)
+          ? Date.now() : null,
       }),
       experimental_listAncestors: async ({ threadIds }) => ({
         threads: threadIds.filter(id => id !== unknown && !(id === reviewerId && reviewerArchived)).map(id => ({
-          threadId: id, ancestorIds: id === reviewerId ? [threadId] : id === executorChild ? [attached, threadId] : [],
+          threadId: id, ancestorIds: id === reviewerId || id === translator ? [threadId] : id === executorChild ? [attached, threadId] : [],
         })),
       }),
     },
@@ -73,7 +82,10 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
       case "listProjects": return { projects: [{ id: card.projectId, linkedBbProjectId: projectId }] };
       case "getTask":
       case "getTaskByKey": return { task: card };
-      case "listTaskThreads": return { taskThreads: linkedExecutors.map(threadId => ({ threadId, presetName: "Parent thread" })) };
+      case "listTaskThreads": return { taskThreads: [
+        { threadId, presetName: "Parent thread" },
+        ...linkedExecutors.map(executor => ({ threadId: executor, presetName: "Attached" })),
+      ] };
       case "listTaskPullRequests": return { pullRequests: [], unavailableThreadIds: [] };
       default: throw new Error(`Unexpected RPC: ${method}`);
     }
@@ -170,8 +182,28 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     reviewerArchived = true;
     const applied = await cli("proposal-transition", apply);
     expect(applied).toMatchObject({ exitCode: 0, body: { state: "applied" } });
+    const edit = await cli("entry-update", {
+      entryId: applied.body.entryId, revision: 1, patch: { failure: "Se omitió una comprobación" }, translation: true,
+    }, translator);
+    expect(edit).toMatchObject({ exitCode: 0, body: { revision: 2, translationPending: true } });
+    const batch = { translations: [{ entryId: applied.body.entryId, revision: 2, verdict: "confirmed" }] };
+    for (const actor of [threadId, translator]) {
+      expect(await cli("entry-review-translations", batch, actor)).toMatchObject({
+        exitCode: 1, body: { error: { code: "reviewer_conflict", message: "Choose a reviewer independent of the entry author and translation editors" } },
+      });
+    }
+    translatorArchived = true;
+    reviewerArchived = false;
+    expect(await cli("entry-review-translations", batch, reviewerId)).toMatchObject({
+      exitCode: 0, body: { entries: [{ id: applied.body.entryId, revision: 3 }] },
+    });
+    const afterTranslation = await harness.callRpc("proposal.detail", { projectId, proposalId: ref.proposalId }) as {
+      proposal: Proposal; events: { message: string }[]; review: { hypothesis: { status: string } };
+    };
+    expect(afterTranslation.review.hypothesis.status).toBe("approved");
+    expect(afterTranslation.events.map(event => event.message)).not.toContain(`Verified linked fix executor: ${threadId}`);
     const measuring = await cli("proposal-transition", {
-      ...ref, revision: applied.body.revision, transition: {
+      ...ref, revision: afterTranslation.proposal.revision, transition: {
         state: "measuring", reason: "Observe the result", checkAt: Date.now() + 30_000, deadlineAt: Date.now() + 100_000,
       },
     });

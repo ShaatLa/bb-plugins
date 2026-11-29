@@ -114,8 +114,7 @@ export default function plugin(bb: BbPluginApi) {
           return boardApi.executors(id);
         }),
       ] as const);
-      // The attachment RPC exposes preset names, which cannot establish executor roles.
-      const executors = attachments.flatMap(({ taskThreads }) => taskThreads.map(row => row.threadId));
+      const executors = attachments.flat();
       if (recordEvidence) store.reviews.recordLinkedExecutors(p, executors);
       return { reviewerId, links, executors };
     } catch (error) {
@@ -244,7 +243,6 @@ export default function plugin(bb: BbPluginApi) {
       requireCondition(actor.startsWith("thr_"), "invalid_actor", "Confirm translations from an independent project thread");
       const linked = i.translations.map(item => ({ entryId: item.entryId,
         proposals: store.reviewableTranslation(i.projectId, item).linked.filter(p => isOpen(p.state)) }));
-      if (linked.every(row => row.proposals.length === 0)) await verifyLineage(i.projectId, actor, true);
       const verified = await Promise.all(linked.map(async ({ entryId, proposals }) => [entryId,
         await Promise.all(proposals.map(async p => ({ proposalId: p.id, revision: p.revision, identity: await verifyReviewer(p, actor, true, false) }))),
       ] as const));
