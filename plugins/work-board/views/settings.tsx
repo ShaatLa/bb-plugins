@@ -1,5 +1,4 @@
 import { GitSyncSettings } from "./git-sync-settings";
-import { formatRelativeTime } from "./activity/time.js";
 import { GeneralSettings } from "./general-settings";
 import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
 import { SETTINGS_MARKER, useHideNativeSettings } from "./native-settings";
@@ -445,7 +444,6 @@ function StatusesBlock({ project }: { project: Project }) {
   // Drafts the owner left behind (a name not saved, a status not added) reopen the editor.
   const [editing, setEditing] = useState(store.pending);
   const [asking, setAsking] = useState(false);
-  const heading = useId();
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
   const unadded = drafts.additions.filter((row) => row.name.trim()).length;
   const closeEditor = () => {
@@ -456,9 +454,8 @@ function StatusesBlock({ project }: { project: Project }) {
   };
   const done = () => (unadded ? setAsking(true) : closeEditor());
   return (
-    <section aria-labelledby={heading} className="space-y-3">
-      <div className="flex flex-wrap items-center justify-between gap-2">
-        <h4 id={heading} className="text-sm font-medium">Statuses</h4>
+    <div className="space-y-3">
+      <div className="flex flex-wrap items-center justify-end gap-2">
         <Button size="sm" variant="outline" className="h-7 px-2.5" aria-expanded={editing}
           aria-label={editing ? "Done editing statuses" : "Edit statuses"} onClick={() => (editing ? done() : setEditing(true))}>
           {editing ? "Done" : "Edit"}
@@ -486,7 +483,62 @@ function StatusesBlock({ project }: { project: Project }) {
         </div>
       ) : null}
       <StatusFailures project={project} />
-    </section>
+    </div>
+  );
+}
+
+/** What keeps a list from being saved as it stands, in one short line; null when the rows and the add row are fine. */
+function listProblem(values: string[], draft: string, noun: string): string | null {
+  const trimmed = values.map((value) => value.trim());
+  if (trimmed.includes("")) return "Remove the empty row or enter a value";
+  const repeated = trimmed.find((value, index) => trimmed.indexOf(value) !== index);
+  if (repeated !== undefined) return `Duplicate ${noun}: ${repeated}`;
+  return draft.trim() ? `Add or clear the new ${noun} first` : null;
+}
+
+/** Link hosts or wrappers: one row per value, × removes it, the add row takes Enter or ✓. Nothing is dropped except by ×. */
+function ValueList({ label, noun, values, draft, problem, onValues, onDraft }: {
+  label: string; noun: string; values: string[]; draft: string; problem: string | null; onValues: (values: string[]) => void; onDraft: (draft: string) => void;
+}) {
+  const [refusal, setRefusal] = useState<"empty" | "duplicate" | null>(null);
+  const add = () => {
+    const value = draft.trim();
+    if (!value) return setRefusal("empty");
+    if (values.some((entry) => entry.trim() === value)) return setRefusal("duplicate");
+    onValues([...values, value]);
+    onDraft("");
+    setRefusal(null);
+  };
+  // The refusal is judged against the rows as they are now: once its cause is gone, the real reason shows.
+  const note = refusal === "duplicate" && values.some((entry) => entry.trim() === draft.trim()) ? "Already in the list"
+    : refusal === "empty" && !draft.trim() ? `Enter a ${noun} first` : problem;
+  return (
+    <div role="group" aria-label={label} className="space-y-1.5">
+      <span className="block">{label}</span>
+      {values.length ? (
+        <ul className="space-y-1">
+          {values.map((value, index) => (
+            <li key={index} className="flex items-center gap-1.5">
+              <Input aria-label={`${label} ${index + 1}`} className="h-7 min-w-0 flex-1 text-xs" value={value}
+                onChange={(event) => onValues(values.map((entry, at) => (at === index ? event.target.value : entry)))} />
+              <Button type="button" variant="ghost" size="icon" className="size-7" aria-label={`Remove ${value.trim() || "empty row"}`}
+                onClick={() => onValues(values.filter((_, at) => at !== index))}>
+                <Icon name="X" className="size-3.5" />
+              </Button>
+            </li>
+          ))}
+        </ul>
+      ) : null}
+      <div className="flex items-center gap-1.5">
+        <Input aria-label={`New ${noun}`} placeholder={`New ${noun}`} className="h-7 min-w-0 flex-1 text-xs" value={draft}
+          onChange={(event) => { setRefusal(null); onDraft(event.target.value); }}
+          onKeyDown={(event) => { if (event.key === "Enter" && !event.nativeEvent.isComposing) { event.preventDefault(); add(); } }} />
+        <Button type="button" variant="ghost" size="icon" className="size-7" aria-label={`Add ${noun}`} disabled={!draft.trim()} onClick={add}>
+          <Icon name="Check" className="size-3.5" />
+        </Button>
+      </div>
+      {note ? <p className="text-xs text-muted-foreground" data-testid={`${noun}-list-note`}>{note}</p> : null}
+    </div>
   );
 }
 
@@ -497,8 +549,12 @@ function ReceiptBlock({ project, updater }: { project: Project; updater: Project
   const [hint, setHint] = useState(saved?.hint ?? "");
   const [timeout, setTimeoutSeconds] = useState(String(saved?.timeoutSeconds ?? 60));
   const [pattern, setPattern] = useState(saved?.linkPathPattern ?? "");
-  const [wrappers, setWrappers] = useState(saved?.linkWrappers?.join("\n") ?? "");
-  const [hosts, setHosts] = useState(saved?.linkHosts?.join("\n") ?? "");
+  const [wrappers, setWrappers] = useState(saved?.linkWrappers ?? []);
+  const [wrapperDraft, setWrapperDraft] = useState("");
+  const [hosts, setHosts] = useState(saved?.linkHosts ?? []);
+  const [hostDraft, setHostDraft] = useState("");
+  const wrapperProblem = listProblem(wrappers, wrapperDraft, "wrapper");
+  const hostProblem = listProblem(hosts, hostDraft, "host");
   return <div className="space-y-2">
     <SwitchRow label="Check receipt" checked={enabled} disabled={updater.busy}
       onChange={async on => {
@@ -514,12 +570,13 @@ function ReceiptBlock({ project, updater }: { project: Project; updater: Project
       <label>Receipt timeout (seconds)<Input type="number" min={5} max={300} value={timeout} onChange={e => setTimeoutSeconds(e.target.value)} /></label>
       <label>Receipt production hint<Input value={hint} onChange={e => setHint(e.target.value)} /></label>
       <label>Link path pattern<Input value={pattern} onChange={e => setPattern(e.target.value)} /></label>
-      <label>Link wrappers (one per line)<textarea className="block w-full rounded border" value={wrappers} onChange={e => setWrappers(e.target.value)} /></label>
-      <label>Link hosts (one per line)<textarea className="block w-full rounded border" value={hosts} onChange={e => setHosts(e.target.value)} /></label>
-      <Button size="sm" disabled={!validatorId || !hint} onClick={() => void updater.update({ checkReceipt: {
+      <ValueList label="Link wrappers" noun="wrapper" values={wrappers} draft={wrapperDraft} problem={wrapperProblem} onValues={setWrappers} onDraft={setWrapperDraft} />
+      <ValueList label="Link hosts" noun="host" values={hosts} draft={hostDraft} problem={hostProblem} onValues={setHosts} onDraft={setHostDraft} />
+      {/* The same rows are sent, so a pending or invalid value is never left out or written by accident. */}
+      <Button size="sm" disabled={!validatorId || !hint || Boolean(wrapperProblem || hostProblem)} onClick={() => void updater.update({ checkReceipt: {
         validatorId, hint, timeoutSeconds: Number(timeout), ...(pattern ? { linkPathPattern: pattern } : {}),
-        ...(wrappers.trim() ? { linkWrappers: wrappers.trim().split(/\r?\n/).map(line => line.trim()) } : {}),
-        ...(hosts.trim() ? { linkHosts: hosts.trim().split(/\r?\n/).map(line => line.trim()) } : {}),
+        ...(wrappers.length ? { linkWrappers: wrappers.map(value => value.trim()) } : {}),
+        ...(hosts.length ? { linkHosts: hosts.map(value => value.trim()) } : {}),
       } })}>Save check receipt</Button>
     </fieldset>}
   </div>;
@@ -572,7 +629,6 @@ function DoneFromPicker({ project, updater }: { project: Project; updater: Proje
 
 function PlanningBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
   const { busy, update, run, rpc } = updater;
-  const heading = useId();
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
   // The canceled status can never be plan-gated, so it is never offered.
   const canceledId = resolveRoles(project).canceled;
@@ -582,8 +638,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
     (latest) => latest.map((status) => (status.id === id ? { ...status, requiresApprovedPlan: on } : status))));
   const planning = project.planning ?? "off";
   return (
-    <section aria-labelledby={heading} className="space-y-3 border-t border-border pt-4">
-      <h4 id={heading} className="text-sm font-medium">Planning</h4>
+    <div className="space-y-3">
       <SelectRow label="Mode" value={planning} disabled={busy} onChange={(value) => void update({ planning: value })}
         options={[["off", "Off"], ["optional", "Optional"], ["required", "Required"]]}
         hint="Whether tasks use plans and their review."
@@ -591,11 +646,6 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           <p>Off hides plans for this project (existing plans are kept). Optional turns on plans and their review. Required keeps a task out of the statuses below until its plan is approved; epics are exempt.</p>
           <p>Only you change the planning mode and the statuses that need an approved plan; agents cannot.</p>
         </>} />
-      {project.planningChangedAt ? (
-        <p className="text-xs text-muted-foreground" data-testid="planning-changed">
-          Changed <time dateTime={project.planningChangedAt} title={project.planningChangedAt}>{formatRelativeTime(project.planningChangedAt, Date.now())}</time>, was {project.planningPrevious ?? "off"}
-        </p>
-      ) : null}
       {planning === "required" ? (
         <div className="space-y-2" data-testid="plan-gated-statuses">
           <h5 className="text-sm font-medium">Statuses that need an approved plan</h5>
@@ -625,6 +675,21 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           </p>
         </div>
       ) : null}
+      {planning !== "off" ? (
+        <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
+          onChange={(on) => void update({ archiveReviewerOnApproval: on ? "on" : "off" })}
+          hint="Archive a dedicated plan reviewer thread after approval."
+          details="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
+      ) : null}
+    </div>
+  );
+}
+
+/** What an agent records before it asks for a check and what it needs before Done. */
+function ReviewBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
+  const { busy, update } = updater;
+  return (
+    <div className="space-y-3">
       <SwitchRow label="Check readiness" checked={project.checkReadiness === "on"} disabled={busy}
         onChange={(on) => void update({ checkReadiness: on ? "on" : "off" })}
         hint="Agents record a smoke test before asking you to check."
@@ -636,13 +701,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         details={doneAfterReviewHint(project)}>
         {project.doneRequiresReview === "on" ? <DoneFromPicker project={project} updater={updater} /> : null}
       </SwitchRow>
-      {planning !== "off" ? (
-        <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}
-          onChange={(on) => void update({ archiveReviewerOnApproval: on ? "on" : "off" })}
-          hint="Archive a dedicated plan reviewer thread after approval."
-          details="A reviewer thread submitted with --dedicated-reviewer is archived after it approves a plan. A reused thread is never archived." />
-      ) : null}
-    </section>
+    </div>
   );
 }
 
@@ -681,24 +740,42 @@ function ActivitySection({ project, onSaved }: SectionProps) {
   );
 }
 
-function WorkflowSection({ project, onSaved }: SectionProps) {
+function StatusesSection({ project }: SectionProps) {
+  return (
+    <SettingsCard title="Statuses" description="Task statuses with their order, icons and colors.">
+      <StatusesBlock project={project} />
+    </SettingsCard>
+  );
+}
+
+function PlanningSection({ project, onSaved }: SectionProps) {
   const updater = useProjectUpdate(project, onSaved);
   return (
-    <SettingsCard title="Workflow" description="Task statuses and which ones need an approved plan." save={updater.status}>
-      <StatusesBlock project={project} />
+    <SettingsCard title="Planning" description="Whether tasks use plans, and which statuses need an approved one." save={updater.status}>
       <PlanningBlock project={project} updater={updater} />
+    </SettingsCard>
+  );
+}
+
+function ReviewSection({ project, onSaved }: SectionProps) {
+  const updater = useProjectUpdate(project, onSaved);
+  return (
+    <SettingsCard title="Checks and review" description="What agents record before a check and need before Done." save={updater.status}>
+      <ReviewBlock project={project} updater={updater} />
     </SettingsCard>
   );
 }
 
 /** The project sections in page order. Add a section by adding one entry; it receives the selected project. */
 const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] = [
-  { id: "workflow", Section: WorkflowSection },
+  { id: "statuses", Section: StatusesSection },
+  { id: "planning", Section: PlanningSection },
+  { id: "review", Section: ReviewSection },
+  { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
+  { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
+  { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
   { id: "archiving", Section: ArchivingSection },
   { id: "activity", Section: ActivitySection },
-  { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
-  { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
-  { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
 ];
 
 function TasksSettingsContent() {

@@ -120,55 +120,14 @@ function ManagerPicker({ projectId, value, disabled, onChange }: {
   );
 }
 
-const PR_SWITCHES = [
-  { key: "prEvents", label: "PR lifecycle messages", hint: "Message the working session about its pull request.",
-    details: "Message the task's working session about its pull request: CI results, merge-queue removal, the merge and the first successful post-merge run." },
-  { key: "prEventsManager", label: "Copy PR messages to the manager", hint: "Also send those messages to the manager thread." },
-] as const;
-const PR_MANAGER_NEEDS_EVENTS = "Turn on PR lifecycle messages to copy them to the manager.";
-type PrKey = (typeof PR_SWITCHES)[number]["key"];
-
-/** Two per-project keys, read and written one at a time through `config.get`/`config.set`; stored as "on" or "off". */
-function PrMessages({ projectId, save }: { projectId: string; save: ReturnType<typeof useSaveStatus> }) {
-  const rpc = useTasksRpc();
+/** Automatic pause and the work queue: two per-project settings read together through `config.get`. */
+function ManagerControls({ projectId, save }: { projectId: string; save: ReturnType<typeof useSaveStatus> }) {
   const stamp = useOrderClock();
   const query = useTasksQuery((client) => { const readAt = stamp(); return client.call("config.get", { projectId }).then((data) => ({ ...data, readAt })); }, ["projects:changed"], [projectId]);
-  // Acknowledged values win over every read that started before the write, including one that fails.
-  const [acknowledged, setAcknowledged] = useState<Partial<Record<PrKey, { value: unknown; at: number }>>>({});
-  const value = (key: PrKey) => {
-    const ack = acknowledged[key];
-    return ack && ack.at > (query.data?.readAt ?? 0) ? ack.value : query.data?.values[key];
-  };
-  const latestValue = useRef(value);
-  latestValue.current = value;
-  const [busy, setBusy] = useState(false);
-  // A Retry runs later: a copy whose lifecycle messages were turned off meanwhile is dropped, not written.
-  const retry = (key: PrKey, on: boolean) => {
-    if (key === "prEventsManager" && latestValue.current("prEvents") !== "on") save.forget(key);
-    else void write(key, on);
-  };
-  const write = async (key: PrKey, on: boolean) => {
-    setBusy(true);
-    await save.track(async () => {
-      const result = await rpc.call("config.set", { projectId, key, value: on ? "on" : "off" });
-      const at = stamp();
-      setAcknowledged((current) => ({ ...current, [key]: { value: result.value, at } }));
-      await query.refresh();
-    }, () => retry(key, on), key);
-    setBusy(false);
-  };
-  // Copies exist only of messages that are sent, so the copy switch waits for the lifecycle switch.
-  const eventsOff = value("prEvents") !== "on";
   return (
     <div className="space-y-3">
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
-      <h4 className="text-sm font-medium">Pull request messages</h4>
-      {PR_SWITCHES.map(({ key, label, hint, ...rest }) => {
-        const needsEvents = key === "prEventsManager" && eventsOff;
-        return <SwitchRow key={key} label={label} hint={needsEvents ? PR_MANAGER_NEEDS_EVENTS : hint} details={"details" in rest ? rest.details : undefined} disabled={busy || !query.data || needsEvents}
-          checked={value(key) === "on"} onChange={(on) => void write(key, on)} />;
-      })}
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
     </div>
   );
@@ -240,7 +199,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
     : !settings.linkedBbProjectId ? "Link this project to a BB project to turn notices on."
     : !current ? "Choose a manager thread to turn notices on." : null;
   return (
-    <SettingsCard title="Manager" description="Manager thread, stale-status notices and pull request messages." save={save}>
+    <SettingsCard title="Manager" description="Manager thread, stale-status notices, automatic pause and work queue." save={save}>
       {query.error && !settings ? <p className="text-xs text-destructive" data-testid="attention-load-error">{query.error}</p> : null}
       {settings ? (
         <>
@@ -249,7 +208,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               <h4 className="text-sm font-medium">Manager thread</h4>
               <p className="flex items-center gap-1 text-xs text-muted-foreground">Receives stale-status notices and repository check reports.
                 <InfoButton label="the manager thread">
-                  <p>Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.</p>
+                  <p>Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches in Git and pull requests are on.</p>
                   <p>Changes follow an owner-only convention and are logged.</p>
                 </InfoButton></p>
               {settings.managerChangedAt ? <p className="text-xs text-muted-foreground">
@@ -263,7 +222,6 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
           </div>
           <ManagerChangeDialog change={confirming} from={currentNames.get(current) ?? current} onCancel={() => setConfirming(null)}
             onConfirm={(next) => { setConfirming(null); void saveManager(next); }} />
-          <PrMessages projectId={projectId} save={saving} />
           {/* The switch sits on the summary row but outside the summary, so it never toggles the disclosure and is not
               nested in the summary's button. */}
           <div className="relative">
@@ -314,6 +272,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
             checked={mode === "live" && !switching} disabled={busy || switching || (mode === "off" && onHint !== null)}
             onCheckedChange={(on) => void setMode(on ? "live" : "off")} />
           </div>
+          <ManagerControls projectId={projectId} save={saving} />
         </>
       ) : null}
     </SettingsCard>

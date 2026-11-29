@@ -490,7 +490,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     await settings.findByRole("combobox", { name: "Mode" });
     // The project cards come in this order, inside the Project group.
     const cards = (group: string) => within(settings.getByRole("region", { name: group })).getAllByRole("heading", { level: 3 }).map(node => node.textContent);
-    expect(cards("Project")).toEqual(["Workflow", "Archiving", "Activity and notifications", "Manager", "Git and pull requests", "Repository checks"]);
+    expect(cards("Project")).toEqual(["Statuses", "Planning", "Checks and review", "Repository checks", "Git and pull requests", "Manager", "Archiving", "Activity and notifications"]);
     expect(region().getByRole("heading", { name: "Planning" })).toBeTruthy();
     // The owner-only line covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
     fireEvent.click(region().getByRole("button", { name: "About Mode" }));
@@ -500,9 +500,10 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     expect(within(settings.getByRole("region", { name: "Archiving" })).getAllByRole("combobox").map(box => box.getAttribute("aria-label"))).toEqual(["Archive completed tasks after"]);
     expect(within(settings.getByRole("region", { name: "Activity and notifications" })).getAllByRole("combobox").map(box => box.getAttribute("aria-label"))).toEqual(["Flag idle threads after", "Notify me of status changes"]);
     expect(mode().textContent).toContain("Off");
-    fireEvent.click(region().getByRole("switch", { name: "Check readiness" }));
+    const review = () => within(settings.getByRole("region", { name: "Checks and review" }));
+    fireEvent.click(review().getByRole("switch", { name: "Check readiness" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.checkReadiness).toBe("on"));
-    fireEvent.click(region().getByRole("switch", { name: "Done after review" }));
+    fireEvent.click(review().getByRole("switch", { name: "Done after review" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.doneRequiresReview).toBe("on"));
     // The reviewer switch is shown only while planning is not Off.
     expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" })).toBeNull();
@@ -513,10 +514,9 @@ it("lets the owner pick each planning mode for the selected project, and the cho
       await waitFor(() => expect(region().queryByRole("switch", { name: "Archive the plan reviewer after approval" }) !== null).toBe(value !== "off"));
     }
     expect(store.tasks.getProject(beta.id)?.planning).toBe("off");
-    // The control shows when planning last changed and what it was before.
-    const changed = await region().findByTestId("planning-changed");
-    expect(changed.textContent).toMatch(/^Changed .*, was off$/);
-    expect(changed.querySelector("time")!.getAttribute("datetime")).toBe(store.tasks.getProject(alpha.id)!.planningChangedAt);
+    // The mode has no "Changed … was …" line: the stored change time stays out of the page.
+    expect(settings.queryByTestId("planning-changed")).toBeNull();
+    expect(region().queryByText(/^Changed /)).toBeNull();
     // A fresh render (a reload) reads the saved mode back.
     cleanup();
     const reloaded = renderSlot(app.settingsSections[0]!, {}, { rpc });
@@ -666,7 +666,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 6 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 8 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     if (sections) expect(sections.className).not.toMatch(/\b(bg-|border|p-|px-|py-|rounded)/);
     fireEvent.click(manage);
@@ -800,7 +800,7 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id)).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
     expect(await burst("settings:changed", "tracker_other")).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null)).toEqual(["config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "listProjects"]);
+    expect(await burst("projects:changed", null)).toEqual(["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -818,16 +818,98 @@ it("reopens every receipt policy field saved for the project", async () => {
     registerTasksApi(bb,store);
     const rpc=Object.fromEntries(Object.keys(tasksRpcContract).map(method=>[method,(input:unknown)=>harness.callRpc(method,input)]));
     const show=()=>renderSlot(app.settingsSections[0]!,{},{rpc});
-    const fields={"Registered validator ID":"preview","Receipt timeout (seconds)":"45","Receipt production hint":"make receipt","Link path pattern":"^/canvas/","Link wrappers (one per line)":"/_frame?src\n/view?url","Link hosts (one per line)":"127.0.0.1\nlocalhost"};
+    const fields={"Registered validator ID":"preview","Receipt timeout (seconds)":"45","Receipt production hint":"make receipt","Link path pattern":"^/canvas/"};
+    const add=(noun:string,value:string)=>{ fireEvent.change(panel.getByLabelText(`New ${noun}`),{target:{value}}); fireEvent.click(panel.getByRole("button",{name:`Add ${noun}`})); };
     const panel=show();
     fireEvent.click(await panel.findByRole("switch",{name:"Check receipt"}));
     for(const [name,value] of Object.entries(fields)) fireEvent.change(panel.getByLabelText(name),{target:{value}});
+    for(const [noun,value] of [["wrapper","/_frame?src"],["wrapper","/view?url"],["host","127.0.0.1"],["host","localhost"]] as const) add(noun,value);
     fireEvent.click(panel.getByRole("button",{name:"Save check receipt"}));
     await waitFor(()=>expect(store.tasks.getProject(project.id)?.checkReceipt?.linkWrappers).toEqual(["/_frame?src","/view?url"]));
     expect(store.tasks.getProject(project.id)?.checkReceipt?.linkHosts).toEqual(["127.0.0.1","localhost"]);
     cleanup();
     const reloaded=show();
     for(const [name,value] of Object.entries(fields)) expect(((await reloaded.findByLabelText(name)) as HTMLInputElement).value).toBe(value);
+    for(const [name,value] of [["Link wrappers 1","/_frame?src"],["Link wrappers 2","/view?url"],["Link hosts 1","127.0.0.1"],["Link hosts 2","localhost"]]) expect(((await reloaded.findByLabelText(name)) as HTMLInputElement).value).toBe(value);
+  } finally {
+    home.mockRestore();
+    rmSync(dir, { recursive: true, force: true });
+    cleanup();
+    await harness.dispose();
+  }
+});
+
+it.each([["wrapper", "Link wrappers", "linkWrappers"], ["host", "Link hosts", "linkHosts"]] as const)("keeps the %s rows exactly as saved: Save waits for a pending, empty or duplicate value, and × is the only way to drop one", async (noun, label, field) => {
+  // A wrapper is a path with a query parameter; a host is a bare name.
+  const [one, two] = noun === "wrapper" ? ["/one?src", "/two?url"] : ["one.example", "two.example"];
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const dir = mkdtempSync(join(os.tmpdir(), "receipt-rows-"));
+  const home = vi.spyOn(os, "homedir").mockReturnValue(dir);
+  try {
+    mkdirSync(join(dir, ".bb"));
+    writeFileSync(join(dir, ".bb", "work-board-receipt-validators.json"), JSON.stringify({ preview: { argv: ["/opt/validation/check"], cwd: "/opt/validation" } }));
+    const store = createStore(bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    registerTasksApi(bb, store);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const panel = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    fireEvent.click(await panel.findByRole("switch", { name: "Check receipt" }));
+    fireEvent.change(panel.getByLabelText("Registered validator ID"), { target: { value: "preview" } });
+    fireEvent.change(panel.getByLabelText("Receipt production hint"), { target: { value: "make receipt" } });
+    const save = () => panel.getByRole("button", { name: "Save check receipt" }) as HTMLButtonElement;
+    const note = () => panel.queryByTestId(`${noun}-list-note`)?.textContent ?? null;
+    const draft = () => panel.getByLabelText(`New ${noun}`) as HTMLInputElement;
+    const row = (index: number) => panel.getByLabelText(`${label} ${index}`) as HTMLInputElement;
+    const stored = () => store.tasks.getProject(project.id)?.checkReceipt?.[field];
+    expect(save().disabled).toBe(false);
+    // A value typed in the add row but not added is never left out silently.
+    fireEvent.change(draft(), { target: { value: one } });
+    expect(save().disabled).toBe(true);
+    expect(note()).toBe(`Add or clear the new ${noun} first`);
+    fireEvent.keyDown(draft(), { key: "Enter" });
+    expect(row(1).value).toBe(one);
+    expect(draft().value).toBe("");
+    expect(save().disabled).toBe(false);
+    expect(note()).toBeNull();
+    // A duplicate is not added and says why; clearing the add row lets Save through again.
+    fireEvent.change(draft(), { target: { value: ` ${one} ` } });
+    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
+    expect(note()).toBe("Already in the list");
+    expect(panel.queryByLabelText(`${label} 2`)).toBeNull();
+    expect(save().disabled).toBe(true);
+    // Once the matching row is gone the refusal no longer holds: the note is the pending-add reason.
+    fireEvent.click(panel.getByRole("button", { name: `Remove ${one}` }));
+    expect(note()).toBe(`Add or clear the new ${noun} first`);
+    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
+    expect(row(1).value).toBe(one);
+    expect(note()).toBeNull();
+    fireEvent.change(draft(), { target: { value: " "+one+" " } });
+    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
+    expect(note()).toBe("Already in the list");
+    fireEvent.change(draft(), { target: { value: "" } });
+    expect(save().disabled).toBe(false);
+    // An empty value is not added either.
+    fireEvent.keyDown(draft(), { key: "Enter" });
+    expect(note()).toBe(`Enter a ${noun} first`);
+    fireEvent.change(draft(), { target: { value: two } });
+    fireEvent.click(panel.getByRole("button", { name: `Add ${noun}` }));
+    expect(row(2).value).toBe(two);
+    // A row edited to empty, or to a copy of another, blocks Save until it is fixed.
+    fireEvent.change(row(2), { target: { value: "  " } });
+    expect(save().disabled).toBe(true);
+    expect(note()).toBe("Remove the empty row or enter a value");
+    fireEvent.change(row(2), { target: { value: ` ${one}` } });
+    expect(save().disabled).toBe(true);
+    expect(note()).toBe(`Duplicate ${noun}: ${one}`);
+    fireEvent.change(row(2), { target: { value: ` ${two} ` } });
+    expect(save().disabled).toBe(false);
+    fireEvent.click(save());
+    await waitFor(() => expect(stored()).toEqual([one, two]));
+    // × is the only way to drop a value: removing both leaves the list out of the saved receipt.
+    fireEvent.click(await panel.findByRole("button", { name: `Remove ${one}` }));
+    fireEvent.click(panel.getByRole("button", { name: `Remove ${two}` }));
+    fireEvent.click(save());
+    await waitFor(() => expect(stored()).toBeUndefined());
   } finally {
     home.mockRestore();
     rmSync(dir, { recursive: true, force: true });
@@ -904,7 +986,7 @@ it("picks the statuses an agent's Done may come from: the picker shows only whil
     });
     registerTasksApi(bb, store);
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
-    const region = () => within(settings.getByRole("region", { name: "Planning" }));
+    const region = () => within(settings.getByRole("region", { name: "Checks and review" }));
     const saved = () => store.tasks.getProject(alpha.id)?.doneFromStatuses;
     await settings.findByRole("combobox", { name: "Mode" });
     expect(settings.queryByTestId("done-from-statuses")).toBeNull();

@@ -43,10 +43,11 @@ export function useSaveStatus() {
   return { status, busy: status.saving > 0, track, forget };
 }
 
-function SaveIndicator({ status }: { status: SaveStatus }) {
+/** The Saving…, Saved or Failed line of one set of controls; a card shows its own in its header. */
+export function SaveIndicator({ status, testId = "save-status" }: { status: SaveStatus; testId?: string }) {
   const failures = Object.entries(status.failures).filter((entry): entry is [string, Failure] => entry[1] !== undefined);
   if (failures.length) return (
-    <span role="alert" className="flex flex-col items-end gap-1 text-xs text-destructive" data-testid="save-status">
+    <span role="alert" className="flex flex-col items-end gap-1 text-xs text-destructive" data-testid={testId}>
       {failures.map(([key, failure]) => (
         <span key={key} className="flex flex-wrap items-center gap-1">
           Failed: {failure.error}
@@ -56,7 +57,7 @@ function SaveIndicator({ status }: { status: SaveStatus }) {
     </span>
   );
   if (!status.saving && !status.saved) return null;
-  return <span role="status" className="text-xs text-muted-foreground" data-testid="save-status">{status.saving ? "Saving…" : "Saved"}</span>;
+  return <span role="status" className="text-xs text-muted-foreground" data-testid={testId}>{status.saving ? "Saving…" : "Saved"}</span>;
 }
 
 /** The full explanation of a setting, behind an ⓘ button, so the line under the setting can stay short. It opens on click or tap. */

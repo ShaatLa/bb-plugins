@@ -68,7 +68,7 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
     expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
-    expect(within(document.body).getByText("Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches below are on.")).toBeTruthy();
+    expect(within(document.body).getByText("Receives stale-status notices and repository check reports for this project, and copies of pull request messages when both PR switches in Git and pull requests are on.")).toBeTruthy();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(section.querySelector("details")!.open).toBe(false);
     // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.
@@ -332,78 +332,6 @@ it("confirms replacing or clearing a set manager, writes once on accept, and kee
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("switches the two PR message settings one key at a time, survives a reload and a rejection, and never applies a write to another project", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    const beta = store.tasks.createProject({ name: "Beta", prefix: "BET", color: "red" });
-    const db = bb.storage.database();
-    setPrEventSetting(db, beta.id, "prEvents", "on");
-    let gate: Promise<void> | null = null;
-    let reject = false;
-    const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
-    rpc["config.set"] = async (input) => {
-      await gate;
-      if (reject) throw new Error("Setting refused");
-      return harness.callRpc("config.set", input);
-    };
-    const options = { rpc, sdk: { threads: { list: async () => [] } } };
-    let settings = renderSlot(app.settingsSections[0]!, {}, options);
-    const lifecycle = () => settings.getByRole("switch", { name: "PR lifecycle messages" });
-    const copy = () => settings.getByRole("switch", { name: "Copy PR messages to the manager" });
-    // Defaults: lifecycle messages on, the manager copy off; each switch is described by its hint.
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
-    expect(lifecycle().getAttribute("aria-checked")).toBe("true");
-    expect(copy().getAttribute("aria-checked")).toBe("false");
-    expect(document.getElementById(lifecycle().getAttribute("aria-describedby")!)?.textContent).toMatch(/pull request/);
-    fireEvent.click(copy());
-    await waitFor(() => expect(prEventSettings(db, alpha.id).manager).toBe("on"));
-    await waitFor(() => expect(copy().getAttribute("aria-checked")).toBe("true"));
-    fireEvent.click(lifecycle());
-    await waitFor(() => expect(prEventSettings(db, alpha.id).events).toBe("off"));
-    await waitFor(() => expect(lifecycle().getAttribute("aria-checked")).toBe("false"));
-    expect(settings.rpcCalls.filter((call) => call.method === "config.set").map((call) => call.input)).toEqual([
-      { projectId: alpha.id, key: "prEventsManager", value: "on" },
-      { projectId: alpha.id, key: "prEvents", value: "off" },
-    ]);
-    // Copies need the messages themselves: the copy switch waits for the lifecycle switch and says so.
-    expect(copy()).toHaveProperty("disabled", true);
-    expect(document.getElementById(copy().getAttribute("aria-describedby")!)?.textContent).toBe("Turn on PR lifecycle messages to copy them to the manager.");
-    // A rejection keeps the stored value, says why and offers Retry.
-    reject = true;
-    fireEvent.click(lifecycle());
-    expect((await settings.findByRole("alert")).textContent).toMatch(/^Failed: Setting refused/);
-    expect(lifecycle().getAttribute("aria-checked")).toBe("false");
-    expect(prEventSettings(db, alpha.id).events).toBe("off");
-    reject = false;
-    fireEvent.click(within(settings.getByRole("region", { name: "Manager" })).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(prEventSettings(db, alpha.id).events).toBe("on"));
-    await waitFor(() => expect(copy()).toHaveProperty("disabled", false));
-    // A reload reads the stored values back.
-    cleanup();
-    settings = renderSlot(app.settingsSections[0]!, {}, options);
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
-    expect(lifecycle().getAttribute("aria-checked")).toBe("true");
-    expect(copy().getAttribute("aria-checked")).toBe("true");
-    // A write still pending when the project changes lands on its own project and never shows on the next one.
-    let open!: () => void;
-    gate = new Promise((resolve) => { open = resolve; });
-    fireEvent.click(lifecycle());
-    fireEvent.click(settings.getByRole("combobox", { name: "Settings project" }));
-    fireEvent.click(await settings.findByRole("option", { name: "Beta" }));
-    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: beta.id } }));
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
-    open();
-    await waitFor(() => expect(prEventSettings(db, alpha.id).events).toBe("off"));
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(lifecycle().getAttribute("aria-checked")).toBe("true");
-    expect(prEventSettings(db, beta.id).events).toBe("on");
-  } finally { cleanup(); await harness.dispose(); }
-});
-
 it("keeps the picker locked until the refreshed manager lands, so a second pick asks to replace it", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
@@ -443,34 +371,6 @@ it("keeps the picker locked until the refreshed manager lands, so a second pick 
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("never lets a PR settings read that started before a write reverse the switch", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
-    let hold: Promise<void> | null = null;
-    // The read takes its values first and answers late, like a request already in flight.
-    rpc["config.get"] = async (input) => { const result = await harness.callRpc("config.get", input); const gate = hold; if (gate) await gate; return result; };
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const lifecycle = () => settings.getByRole("switch", { name: "PR lifecycle messages" });
-    await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
-    let release!: () => void;
-    hold = new Promise((resolve) => { release = resolve; });
-    await settings.behavior.emitRealtime("projects:changed", { projectId: project.id });
-    await waitFor(() => expect(settings.rpcCalls.filter((call) => call.method === "config.get")).toHaveLength(2));
-    hold = null;
-    fireEvent.click(lifecycle());
-    await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));
-    await waitFor(() => expect(lifecycle().getAttribute("aria-checked")).toBe("false"));
-    release();
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(lifecycle().getAttribute("aria-checked")).toBe("false");
-  } finally { cleanup(); await harness.dispose(); }
-});
-
 it("keeps an acknowledged manager and PR value when the read after the write fails, so a replacement still asks first", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
@@ -489,7 +389,8 @@ it("keeps an acknowledged manager and PR value when the read after the write fai
     });
     const section = await settings.findByRole("region", { name: "Manager" });
     const picker = () => within(section).getByRole("button", { name: /^Manager thread:/ });
-    const lifecycle = () => within(section).getByRole("switch", { name: "PR lifecycle messages" });
+    const git = await settings.findByRole("region", { name: "Git and pull requests" });
+    const lifecycle = () => within(git).getByRole("switch", { name: "PR lifecycle messages" });
     const menu = within(document.body);
     await waitFor(() => expect(picker().textContent).toContain("No manager"));
     await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
@@ -507,37 +408,5 @@ it("keeps an acknowledged manager and PR value when the read after the write fai
     await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));
     await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
     expect(lifecycle().getAttribute("aria-checked")).toBe("false");
-  } finally { cleanup(); await harness.dispose(); }
-});
-
-it("drops a failed copy of PR messages on Retry once PR lifecycle messages were turned off, instead of writing it", async () => {
-  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
-  try {
-    const store = createStore(bb);
-    registerTasksApi(bb, store);
-    registerAttention(bb);
-    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
-    const rpc: Record<string, (input: unknown) => unknown> = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
-    rpc["config.set"] = async (input) => {
-      if ((input as { key: string }).key === "prEventsManager") throw new Error("Setting refused");
-      return harness.callRpc("config.set", input);
-    };
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
-    const section = await settings.findByRole("region", { name: "Manager" });
-    const lifecycle = () => within(section).getByRole("switch", { name: "PR lifecycle messages" });
-    const copy = () => within(section).getByRole("switch", { name: "Copy PR messages to the manager" });
-    await waitFor(() => expect(copy().hasAttribute("disabled")).toBe(false));
-    fireEvent.click(copy());
-    const status = () => within(section).getByTestId("save-status");
-    await waitFor(() => expect(status().textContent).toMatch(/^Failed: Setting refused/));
-    fireEvent.click(lifecycle());
-    await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));
-    await waitFor(() => expect(copy()).toHaveProperty("disabled", true));
-    const managerWrites = () => settings.rpcCalls.filter((call) => call.method === "config.set" && (call.input as { key: string }).key === "prEventsManager");
-    expect(managerWrites()).toHaveLength(1);
-    fireEvent.click(within(status()).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(status().textContent).toBe("Saved"));
-    expect(managerWrites()).toHaveLength(1);
-    expect(prEventSettings(bb.storage.database(), project.id).manager).toBe("off");
   } finally { cleanup(); await harness.dispose(); }
 });

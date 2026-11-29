@@ -10,6 +10,7 @@ import { Icon } from "@/components/ui/icon";
 import { TagInput } from "../components/tag-input";
 import { DisclosureSummary } from "../components/disclosure";
 import { InfoButton, NOT_SAVED, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
+import { PrMessages } from "./pr-messages";
 
 type OverlapRule = NonNullable<GitSyncConfig["overlapRules"]>[number];
 /**
@@ -542,6 +543,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
           {message}
         </p>
       ) : null}
+      <PrMessages projectId={projectId} />
     </SettingsCard>
   );
 }
