@@ -20,7 +20,7 @@ Set the native `preferHost` setting to a configured host ID to try it first for 
 Use `--local` only when the command needs something available only on this Mac, such as local state, a running service, or a path outside the worktree; run test suites, type checks, and builds without it so they can move to another machine.
 Use `--needs go,docker,chrome,playwright,node,bun` to require installed tools.
 Use `--check-docker-clock` for jobs comparing the remote host's clock with
-Docker. The entire measured range must fit within ±20 ms by default
+Docker. The VM must not be measurably behind the host (a range across zero may still trail by about 1 ms), and its lead must stay within 20 ms by default
 (`bb slots config get dockerClockSkewLimitMs`). The operator prepares
 `debian:bookworm-slim` with a one-time `docker pull` in the remote host's
 local Docker context. The probe uses Perl `Time::HiRes` and the cached image.

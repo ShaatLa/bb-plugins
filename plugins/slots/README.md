@@ -133,8 +133,12 @@ installed tools. Set the inventory with `bb plugin config slots set machineTools
 `--anywhere`. Commands with absolute path arguments outside the worktree stay local.
 
 For tests that compare host time with a database in Docker, add
-`--check-docker-clock` to allow remote execution only when the measured Docker
-clock range fits within ±20 ms. Change the limit in Slots settings or with
+`--check-docker-clock` to allow remote execution only when the Docker VM is not
+measurably behind the host and leads it by at most 20 ms: a measured range wholly behind the
+host (upper bound below zero) stays local, a range across zero goes remote (the VM
+may then trail by up to the probe window, about 1 ms), and a lead beyond the
+limit, or a range across it, stays local. A database in the VM must not run behind
+the host, while a small lead is harmless. Change the lead limit in Slots settings or with
 `bb slots config set dockerClockSkewLimitMs <milliseconds>`. The check uses the
 selected host's local Docker context. The host operator needs to run
 `docker pull debian:bookworm-slim` once in that context and provide Perl with
