@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { leaveQueue, managerOf, START_QUEUE, zoneOf } from "../queue/store";
+import { queueStartBlocksSchedule, inFlightQueueStart } from "../queue/queue-starts";
+import { leaveQueue, managerOf, notifyQueueChanged, rowOf, START_QUEUE, zoneOf } from "../queue/store";
 import type { StartAgent } from "../shared/contract";
 import { isDoneIn } from "../db/status-sql";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -91,6 +92,13 @@ export function assertMayEdit(db: Database, start: ScheduledStart, actor: string
   throw new Error(`Only the setter (${start.setter}), the project's manager or the owner may change this scheduled start`);
 }
 
+/** A card waiting in a queue is scheduled by the project's manager or the owner only: the schedule is their deferred start, never an agent's move-on. */
+function assertMayScheduleQueued(db: Database, taskId: string, key: string, actor: string): void {
+  const place = rowOf(db, taskId);
+  if (!place || actor === "owner" || actor === managerOf(db, place.project_id)) return;
+  throw new Error(`${key} is queued ${place.thread_id === START_QUEUE ? "in the start queue" : `for ${place.thread_id}`}; only the manager or the owner can schedule it`);
+}
+
 export interface NewStart { taskId: string; startAt: string; launch: Launch; setter: string; parentThreadId: string }
 export function insertStart(db: Database, input: NewStart): ScheduledStart {
   return db.transaction(() => {
@@ -99,6 +107,9 @@ export function insertStart(db: Database, input: NewStart): ScheduledStart {
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be scheduled`);
     const previous = db.prepare<[string], { state: StartState }>("SELECT state FROM scheduled_starts WHERE task_id=? AND state IN ('scheduled','launching','unknown')").get(input.taskId);
     if (previous) throw new Error(previous.state === "unknown" ? `${card.key} has a start whose outcome is unknown: resolve the previous start first (schedule resolve)` : `${card.key} already has a scheduled start: use schedule change or schedule cancel`);
+    assertMayScheduleQueued(db, input.taskId, card.key, input.setter);
+    const blocked = queueStartBlocksSchedule(db, input.taskId, card.key);
+    if (blocked) throw new Error(blocked);
     assertTarget(input.launch);
     const at = new Date().toISOString(), id = randomUUID();
     db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,parent_thread_id,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'scheduled',?,?,?)")
@@ -127,6 +138,8 @@ export function claimManualStart(db: Database, input: NewStart): ScheduledStart 
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
     const blockers = unfinishedPredecessors(db, input.taskId);
     if (blockers.length) throw new Error(`${card.key} is blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}; only Done predecessors let it start`);
+    const sending = inFlightQueueStart(db, input.taskId);
+    if (sending) throw new Error(`a start for ${card.key} to ${sending.thread_id} is ${sending.state === "sending" ? "in progress" : "unconfirmed"}; wait for it or resolve it first (bb work-board start ${card.key} --resolve sent|not-sent)`);
     const at = new Date().toISOString(), id = randomUUID();
     try {
       db.prepare<(string | null)[]>("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,preset_id,agent,extra_instructions,setter,state,launch_id,attempted_at,parent_thread_id,manual,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,'launching',?,?,?,1,?,?)")
@@ -153,6 +166,9 @@ export function changeStart(db: Database, id: string, actor: string, change: { s
     assertMayEdit(db, before, actor);
     const card = cardFacts(db, before.taskId)!;
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived`);
+    assertMayScheduleQueued(db, before.taskId, card.key, actor);
+    const blocked = queueStartBlocksSchedule(db, before.taskId, card.key);
+    if (blocked) throw new Error(blocked);
     const launch = change.launch;
     if (launch) assertTarget(launch);
     const at = new Date().toISOString();
@@ -175,6 +191,8 @@ export function cancelStart(db: Database, id: string, actor: string, reason?: st
     if (!result.changes) refusedBecause(db, id, "cancel");
     const start = getStart(db, id)!;
     recordEvent(db, start, cardFacts(db, start.taskId)!.key, "canceled", actor, { ...(reason ? { reason } : {}) }, `Scheduled start canceled by ${actor}${reason ? `: ${reason}` : ""}`, at);
+    // A queued card that no longer has a scheduled start can start: the queue's first card is looked at again.
+    notifyQueueChanged(start.projectId);
     return start;
   })();
 }
@@ -182,7 +200,7 @@ export function cancelStart(db: Database, id: string, actor: string, reason?: st
 /** The oldest due start becomes `launching`, or undefined; `skip` holds starts already handled in this pass. A cancel or change that committed first leaves nothing to claim. */
 export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = new Set()): ScheduledStart | undefined {
   return db.transaction(() => {
-    const due = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid LIMIT 1`).get(now, ...skip);
+    const due = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? AND NOT EXISTS (SELECT 1 FROM queue_starts q WHERE q.task_id=scheduled_starts.task_id AND q.state IN ('sending','unknown')) ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid LIMIT 1`).get(now, ...skip);
     if (!due) return undefined;
     const claimed = db.prepare<[string, string, string, string]>("UPDATE scheduled_starts SET state='launching', attempted_at=?, launch_id=?, updated_at=? WHERE id=? AND state='scheduled'").run(now, randomUUID(), now, due.id);
     if (!claimed.changes) return undefined;
@@ -203,9 +221,10 @@ export function releaseClaim(db: Database, id: string, policyError: string): voi
   db.prepare<[string, string, string]>("UPDATE scheduled_starts SET state='scheduled', policy_error=?, updated_at=? WHERE id=? AND state='launching'").run(policyError, new Date().toISOString(), id);
 }
 
-/** A launched card is started: it leaves the project's start queue (an executor queue keeps its own rules). */
-function leaveStartQueue(db: Database, taskId: string): void {
-  if (db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_queue WHERE task_id=? AND thread_id=?").get(taskId, START_QUEUE)) leaveQueue(db, taskId, { cause: "started", actor: "Work Board" });
+/** A launched card is started: it leaves its queue (the start queue as started, an executor's as scheduled) and the next card moves up. The executor is not messaged. */
+function leaveStartedQueue(db: Database, taskId: string): void {
+  const place = rowOf(db, taskId);
+  if (place) leaveQueue(db, taskId, { cause: place.thread_id === START_QUEUE ? "started" : "scheduled", actor: "Work Board" });
 }
 
 export type Outcome =
@@ -232,7 +251,8 @@ export function recordOutcome(db: Database, id: string, from: "launching" | "unk
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
     const event: StartEvent = outcome.state === "launched" ? outcome.event ?? "launched" : outcome.state === "canceled" ? "canceled" : outcome.state;
     recordEvent(db, start, key, event, actor, { ...launchDetail(start), ...(outcome.state === "launched" ? { threadId: outcome.threadId } : { error: outcome.error }), ...(failed && outcome.reasonCode ? { reasonCode: outcome.reasonCode } : {}) }, options.quiet ? null : OUTCOME_COMMENT(key, outcome), at);
-    if (outcome.state === "launched") leaveStartQueue(db, start.taskId);
+    if (outcome.state === "launched") leaveStartedQueue(db, start.taskId);
+    else notifyQueueChanged(start.projectId);
     if (NOTICE_KINDS.has(outcome.state) && !options.quiet) {
       db.prepare<string[]>("INSERT INTO scheduled_start_notices(notice_id,start_id,project_id,task_id,task_key,setter,kind,detail,created_at,state) VALUES (?,?,?,?,?,?,?,?,?,'pending')")
         .run(randomUUID(), id, start.projectId, start.taskId, key, start.setter, outcome.state, (outcome as { error: string }).error, at);
@@ -253,7 +273,8 @@ export function resolveStart(db: Database, id: string, actor: string, result: { 
     db.prepare<(string | null)[]>("UPDATE scheduled_starts SET state=?, thread_id=?, error=?, updated_at=? WHERE id=?").run(launched ? "launched" : "canceled", launched ? result.launched : null, launched ? null : "Marked as not launched", at, id);
     const start = getStart(db, id)!;
     const key = cardFacts(db, start.taskId)?.key ?? start.taskId;
-    if (launched) leaveStartQueue(db, start.taskId);
+    if (launched) leaveStartedQueue(db, start.taskId);
+    else notifyQueueChanged(start.projectId);
     recordEvent(db, start, key, "resolved", actor, launched ? { threadId: result.launched } : { launched: false }, launched ? `Scheduled start resolved by ${actor}: launched ${result.launched}` : `Scheduled start resolved by ${actor}: nothing was launched`, at);
     return start;
   })();

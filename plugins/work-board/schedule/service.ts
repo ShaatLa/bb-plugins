@@ -3,7 +3,8 @@ import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { DelegationError, agentTarget, dispatchToTarget, handlers as delegationHandlers, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
-import { managerOf } from "../queue/store";
+import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
+import { managerOf, rowOf, START_QUEUE } from "../queue/store";
 import type { tasksRpcContract, ScheduledStartInfo, StartAgent } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink } from "../shared/task-link";
@@ -17,7 +18,7 @@ import {
 import { parseStartTime, splitArgs, withoutFinalPeriod } from "./when";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-type Names = "scheduleStart" | "startNow" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "checkScheduledStart" | "listScheduledStartLog";
+type Names = "scheduleStart" | "startNow" | "resolveQueueStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "scheduleOptions" | "checkScheduledStart" | "listScheduledStartLog";
 
 /** The builder arguments of the bb-plugins convention; a project with another builder sets `scheduledStartArgs`. */
 export const DEFAULT_START_ARGS = "--card {key} --role impl";
@@ -124,6 +125,12 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       return { scheduledStart: toInfo(db, start) };
     },
     async startNow({ taskId, launch: input, actor }) {
+      const queued = rowOf(db, taskId);
+      const executor = queued && queued.thread_id !== START_QUEUE ? queued.thread_id : undefined;
+      // The first card of an executor queue goes to that session: no launch, no arguments, no scheduled-start row. A plain `gate` start
+      // (what the CLI sends for `start KEY`) means the same for a card in an executor queue.
+      if (input.kind === "thread" || (executor && input.kind === "gate" && !input.args?.length)) return { queueStart: await startQueuedCard(bb, store, { taskId, actor }) };
+      if (executor) throw new Error(`${cardFacts(db, taskId)?.key ?? taskId} is queued for ${executor}: the session already exists, so no builder arguments or agent apply. Start it with bb work-board start ${cardFacts(db, taskId)?.key ?? taskId}, or take it out of the queue first`);
       const ctx = await context(taskId);
       const { card } = ctx;
       if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
@@ -143,6 +150,9 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       await attachLaunched(bb, store, db);
       publish(taskId, start.projectId);
       return { scheduledStart: toInfo(db, getStart(db, start.id)!) };
+    },
+    async resolveQueueStart({ taskId, outcome, actor }) {
+      return { queueStart: await resolveQueueStart(bb, store, { taskId, outcome, actor }) };
     },
     async changeScheduledStart({ taskId, at, launch: input, actor }) {
       const before = activeStart(db, taskId);
@@ -263,6 +273,7 @@ async function launch(bb: BbPluginApi, store: TasksApiStore, db: Database, start
     const result = await dispatchToTarget(bb, store, {
       taskId: start.taskId, parentThreadId: parent,
       extraInstructions: [start.extraInstructions, markerOf(start.launchId!)].filter(Boolean).join("\n\n"),
+      statusCause: start.manual ? undefined : "scheduled",
     }, target);
     recordOutcome(db, start.id, "launching", { state: "launched", threadId: result.threadId });
     markAttached(db, start.id);

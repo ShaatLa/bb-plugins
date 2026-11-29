@@ -395,7 +395,7 @@ export function agentTarget(agent: { providerId: string; model: string; reasonin
 export async function dispatchToTarget(
   bb: BbPluginApi,
   store: TasksApiStore,
-  input: { taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined },
+  input: { taskId: string; extraInstructions?: string | undefined; parentThreadId?: string | undefined; parentNotifications?: "auto" | "stuck" | "off" | undefined; statusCause?: string | undefined },
   target: DispatchTarget,
 ): Promise<{ threadId: string }> {
   const task = requireTask(store.tasks, input.taskId);
@@ -471,7 +471,7 @@ export async function dispatchToTarget(
     const inProgress = effectiveInProgressStatus(freshProject);
     if (startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
     else if (startsFromStatus(freshProject, current.status) && inProgress) {
-      store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: `dispatched to ${target.name}` } });
+      store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: input.statusCause ?? `dispatched to ${target.name}` } });
     }
 
     createSystemComment(store.tasks, {
@@ -507,89 +507,141 @@ export async function dispatchToTarget(
   return { threadId: thread.id };
 }
 
+/**
+ * Moves a card that has not started to In Progress, unless its plan is not approved (then it stays where it is). The card and its
+ * project are read again, so a card that moved on meanwhile is left alone. Call it inside the transaction of the change that caused it.
+ */
+export function moveToInProgress(tasks: TasksStore, taskId: string, cause: string): "moved" | "gated" | "left" {
+  const current = tasks.getTask(taskId);
+  const project = current && tasks.getProject(current.projectId);
+  const target = project && effectiveInProgressStatus(project);
+  if (!current || !project || !target || !startsFromStatus(project, current.status)) return "left";
+  if (tasks.planGate(current, target)) return "gated";
+  tasks.updateTask(taskId, { status: target, statusLog: { by: "Work Board", cause } });
+  return "moved";
+}
+
+/** What a caller of `delegateToExistingThread` can observe of the send: an error before `beforeSend` proves nothing was sent, one after `afterSend` that it was. */
+export interface ExistingThreadHooks {
+  beforeSend?(): void;
+  afterSend?(): void;
+  /** Inside the same transaction as the card's link and status move: a failure there rolls all of it back. */
+  inTransaction?(): void;
+  /** Read inside that transaction, before the link and the move: false leaves the card alone (only `inTransaction` and `onStale` run). */
+  mayMove?(): boolean;
+  onStale?(): void;
+}
+
+export async function delegateToExistingThread(
+  bb: BbPluginApi,
+  store: TasksApiStore,
+  input: { taskId: string; threadId: string; extraInstructions?: string | undefined },
+  hooks: ExistingThreadHooks = {},
+): Promise<{ threadId: string }> {
+  const task = requireTask(store.tasks, input.taskId);
+  if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
+  const project = requireProject(store.tasks, task.projectId);
+  const thread = await bb.sdk.threads.get({ threadId: input.threadId });
+  if (
+    thread.deletedAt != null ||
+    thread.archivedAt != null ||
+    thread.status === "stopping"
+  ) {
+    throw new Error(
+      "Choose a thread that is not archived, deleted, or stopping",
+    );
+  }
+  const comments = store.tasks.listComments(task.id);
+  const planWarning = createPlanStore(bb.storage.database(), store.tasks).advisoryFor(task);
+  const prompt = buildSeedPrompt({
+    blockedBy: createDependencyStore(bb.storage.database(), store.tasks).blockers([task.id]).get(task.id),
+    questions: createStructuredStore(bb, store).listQuestions(task.id),
+    planWarning,
+    task,
+    project,
+    subtasks:
+      task.type === "epic"
+        ? store.tasks.listTasks({ epicId: task.id })
+        : store.tasks.listSubtasks(task.id),
+    epic: taskEpic(store.tasks, task),
+    attachments: collectAttachments(store.tasks, task.id, comments),
+    recentComments: comments.slice(-5),
+    presetInstructions: "",
+    extraInstructions: input.extraInstructions,
+  });
+  hooks.beforeSend?.();
+  const delivery = await bb.sdk.threads.send({
+    threadId: thread.id,
+    mode: "queue-if-active",
+    input: [{ type: "text", text: withPluginHeader(bb.pluginId, prompt), mentions: [] }],
+  });
+  hooks.afterSend?.();
+  await recordExistingDispatch(bb, store, task, thread, { delivery, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}) });
+  return { threadId: thread.id };
+}
+
+type ThreadRecord = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
+/**
+ * What a delivery to an existing thread leaves on the card, in one transaction: the link, the move to In Progress (not with an unapproved
+ * plan) and the comment, with `inTransaction` beside them. Then the closure, the advisory and the events. The one path of a send and of a late confirmation.
+ */
+export async function recordExistingDispatch(
+  bb: BbPluginApi,
+  store: TasksApiStore,
+  task: Task,
+  thread: ThreadRecord,
+  options: { delivery?: { delivery?: string; queuedMessage?: { id: string } } | undefined; noticeSkippedMove: boolean; inTransaction?: () => void; mayMove?: () => boolean; onStale?: () => void },
+): Promise<void> {
+  let skippedMove = false;
+  let stale = false;
+  let lateClosure: string | null = null;
+  store.transaction(() => {
+    // The card may have moved on while the send was in flight: then only the caller's own record is written and the card is not touched.
+    if (options.mayMove && !options.mayMove()) { stale = true; options.inTransaction?.(); options.onStale?.(); return; }
+    const link = store.tasks.upsertTaskThread({
+      taskId: task.id,
+      threadId: thread.id,
+      linkOrigin: "delegate_existing",
+      presetName: "Existing thread",
+      title: truncateToWidth(
+        thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task),
+        MAX_DELEGATED_THREAD_TITLE_WIDTH,
+      ),
+      liveStatus: taskThreadLiveStatus(thread),
+    });
+    // The send took time: the card and the project are read again here, so a card canceled meanwhile stays canceled.
+    // A card whose plan is not approved stays where it is; the seed prompt carries the plan warning.
+    skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
+    options.inTransaction?.();
+    createSystemComment(store.tasks, {
+      taskId: task.id,
+      presetName: "Existing thread",
+      threadId: thread.id,
+      body: `Dispatched to existing thread ${thread.title ?? thread.titleFallback ?? thread.id}`,
+    });
+    lateClosure = snapshotLateLink(store.tasks, task.id, link, false, "delegate_existing");
+  });
+  if (stale) {
+    publishTasksChanged(bb, task.id, (store.tasks.getTask(task.id) ?? task).projectId);
+    publishCommentsChanged(bb, task.id);
+    return;
+  }
+  await store.closures.lateLink(lateClosure, thread.id);
+  if (skippedMove && options.noticeSkippedMove) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id);
+  if (options.delivery?.delivery === "queued" && options.delivery.queuedMessage)
+    activityService(bb, store).queued(task.id, thread.id, options.delivery.queuedMessage.id);
+  publishThreadsChanged(bb, task.id);
+  // The card may have changed projects during the dispatch: subscribers of its committed project hear about it.
+  publishTasksChanged(bb, task.id, (store.tasks.getTask(task.id) ?? task).projectId);
+  publishCommentsChanged(bb, task.id);
+}
+
 export function handlers(
   bb: BbPluginApi,
   store: TasksApiStore,
 ): PluginRpcHandlers<typeof delegationRpcContract> {
   return {
-    async delegateToThread(input) {
-      const task = requireTask(store.tasks, input.taskId);
-      if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
-      const project = requireProject(store.tasks, task.projectId);
-      const thread = await bb.sdk.threads.get({ threadId: input.threadId });
-      if (
-        thread.deletedAt != null ||
-        thread.archivedAt != null ||
-        thread.status === "stopping"
-      ) {
-        throw new Error(
-          "Choose a thread that is not archived, deleted, or stopping",
-        );
-      }
-      const comments = store.tasks.listComments(task.id);
-      const planWarning = createPlanStore(bb.storage.database(), store.tasks).advisoryFor(task);
-      const prompt = buildSeedPrompt({
-        blockedBy: createDependencyStore(bb.storage.database(), store.tasks).blockers([task.id]).get(task.id),
-        questions: createStructuredStore(bb, store).listQuestions(task.id),
-        planWarning,
-        task,
-        project,
-        subtasks:
-          task.type === "epic"
-            ? store.tasks.listTasks({ epicId: task.id })
-            : store.tasks.listSubtasks(task.id),
-        epic: taskEpic(store.tasks, task),
-        attachments: collectAttachments(store.tasks, task.id, comments),
-        recentComments: comments.slice(-5),
-        presetInstructions: "",
-        extraInstructions: input.extraInstructions,
-      });
-      const delivery = await bb.sdk.threads.send({
-        threadId: thread.id,
-        mode: "queue-if-active",
-        input: [{ type: "text", text: withPluginHeader(bb.pluginId, prompt), mentions: [] }],
-      });
-      let skippedMove = false;
-      let lateClosure: string | null = null;
-      store.transaction(() => {
-        const link = store.tasks.upsertTaskThread({
-          taskId: task.id,
-          threadId: thread.id,
-          linkOrigin: "delegate_existing",
-          presetName: "Existing thread",
-          title: truncateToWidth(
-            thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task),
-            MAX_DELEGATED_THREAD_TITLE_WIDTH,
-          ),
-          liveStatus: taskThreadLiveStatus(thread),
-        });
-        // The send above took time: the card and the project are read again here, so a card canceled meanwhile stays canceled.
-        // A card whose plan is not approved stays where it is; the seed prompt carries the plan warning.
-        const current = store.tasks.getTask(task.id) ?? task;
-        const currentProject = store.tasks.getProject(current.projectId) ?? project;
-        const target = effectiveInProgressStatus(currentProject);
-        if (startsFromStatus(currentProject, current.status) && target) {
-          if (store.tasks.planGate(current, target)) skippedMove = true;
-          else store.tasks.updateTask(task.id, { status: target, statusLog: { by: "Work Board", cause: "dispatched to an existing thread" } });
-        }
-        createSystemComment(store.tasks, {
-          taskId: task.id,
-          presetName: "Existing thread",
-          threadId: thread.id,
-          body: `Dispatched to existing thread ${thread.title ?? thread.titleFallback ?? thread.id}`,
-        });
-        lateClosure = snapshotLateLink(store.tasks, task.id, link, false, "delegate_existing");
-      });
-      await store.closures.lateLink(lateClosure, thread.id);
-      if (skippedMove && !planWarning) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id);
-      if (delivery?.delivery === "queued")
-        activityService(bb, store).queued(task.id, thread.id, delivery.queuedMessage.id);
-      publishThreadsChanged(bb, task.id);
-      // The card may have changed projects during the dispatch: subscribers of its committed project hear about it.
-      publishTasksChanged(bb, task.id, (store.tasks.getTask(task.id) ?? task).projectId);
-      publishCommentsChanged(bb, task.id);
-      return { threadId: thread.id };
-    },
+    delegateToThread: (input) => delegateToExistingThread(bb, store, input),
     async delegate(input) {
       return dispatchToTarget(bb, store, input, presetTarget(bb, requirePreset(store.tasks, input.presetId)));
     },

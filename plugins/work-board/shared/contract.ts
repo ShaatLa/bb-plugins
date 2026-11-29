@@ -961,8 +961,11 @@ const startLaunchInputSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("preset"), presetId: idSchema, brief: z.string().max(20_000).optional() }).strict(),
   z.object({ kind: z.literal("agent"), brief: z.string().max(20_000).optional(), ...startAgentSchema.shape }).strict(),
 ]);
-/** A start now launches through Spawn Gate's builder or an agent; a preset is only for a scheduled start. */
-const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[2]]);
+/** A start now launches through Spawn Gate's builder or an agent (a preset is only for a scheduled start), or, for the first card of an executor queue, sends the card to that session (`thread`, no arguments). */
+const startNowLaunchSchema = z.discriminatedUnion("kind", [startLaunchInputSchema.options[0], startLaunchInputSchema.options[2], z.object({ kind: z.literal("thread") }).strict()]);
+/** A manual start of a queued card to its executor session: `sent`, a definite `failed`, or an `unknown` outcome that only a person resolves. */
+export const queueStartSchema = z.object({ id: z.string(), taskId: idSchema, threadId: z.string(), state: z.enum(["sending", "sent", "failed", "unknown"]), error: z.string().optional() }).strict();
+export type QueueStartInfo = z.infer<typeof queueStartSchema>;
 const startLogRowSchema = z.object({ id: z.number().int(), taskId: z.string().nullable(), taskKey: z.string().nullable(), projectId: z.string().nullable(), startId: z.string().nullable(), at: z.string(), event: z.string(), actor: z.string().nullable(), detail: z.record(z.string(), z.unknown()) }).strict();
 const scheduleResultSchema = z.object({ scheduledStart: scheduledStartSchema }).strict();
 
@@ -1006,7 +1009,12 @@ export const tasksRpcContract = {
   // Start now: validates the launch, then runs a start due this moment through the same launch path; the answer is the start's final state.
   startNow: {
     input: z.object({ taskId: idSchema, launch: startNowLaunchSchema, actor: z.string().min(1) }).strict(),
-    output: scheduleResultSchema,
+    output: z.union([scheduleResultSchema, z.object({ queueStart: queueStartSchema }).strict()]),
+  },
+  // The answer to a start to a session whose outcome is unknown: it arrived (`sent`) or it did not (`not-sent`).
+  resolveQueueStart: {
+    input: z.object({ taskId: idSchema, outcome: z.enum(["sent", "not-sent"]), actor: z.string().min(1) }).strict(),
+    output: z.object({ queueStart: queueStartSchema }).strict(),
   },
   changeScheduledStart: {
     input: z.object({ taskId: idSchema, at: z.string().min(1).optional(), launch: startLaunchInputSchema.optional(), actor: z.string().min(1) }).strict(),

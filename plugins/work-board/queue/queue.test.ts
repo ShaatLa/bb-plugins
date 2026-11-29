@@ -2,7 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
-import { drainQueueNotices, recoverQueueNotices } from "./notices";
+import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
 import { dropThreadQueues, queueAdd, queueMove, queueRemove, queueMode, setQueueMode } from "./store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
@@ -158,7 +158,7 @@ describe("queue store", () => {
   it("has no trial tables and no queue report left", async () => {
     const f = setup();
     const tables = f.db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queue_%'").all().map((row) => row.name);
-    expect(tables).toEqual(["queue_modes"]);
+    expect(tables).toEqual(["queue_modes", "queue_starts"]);
     await expect(f.call("queueReport", { projectId: f.project.id })).rejects.toThrow();
     const result = await f.host.harness.runCli(["queue", "report", "--project", "EXA"]);
     expect(result.exitCode).not.toBe(0);
@@ -168,78 +168,47 @@ describe("queue store", () => {
   });
 });
 
-describe("next-card notice", () => {
-  it("promotes in the closing transaction and delivers one message that starts nothing", async () => {
+describe("no next-card notice", () => {
+  const notices = (f: ReturnType<typeof setup>) => f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_notices").get()!.n;
+  it("promotes in the closing transaction and writes no notice and sends nothing", async () => {
     const f = setup();
     const [a, b, c] = [f.card(), f.card(), f.card()];
     add(f, a); add(f, b); add(f, c);
     f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });
     expect(f.positions().map((row) => [row.key, row.position])).toEqual([["EXA-2", 1], ["EXA-3", 2]]);
-    const pending = f.db.prepare<[], { state: string; from_task: string; to_task: string }>("SELECT state, from_task, to_task FROM task_queue_notices").all();
-    expect(pending).toEqual([{ state: "pending", from_task: a.id, to_task: b.id }]);
     await drainQueueNotices(f.host.bb);
-    await drainQueueNotices(f.host.bb);
-    expect(f.sent).toHaveLength(1);
-    expect(f.sent[0]!.threadId).toBe(EXEC);
-    expect(f.sent[0]!.text).toContain("EXA-1 left work (Done). Next in your queue: EXA-2 ·");
-    expect(f.sent[0]!.text).toContain("(/plugins/work-board/work-board/task/EXA-2)");
-    expect(f.sent[0]!.text).toContain("Nothing was started or moved.");
+    expect(notices(f)).toBe(0);
+    expect(f.sent).toEqual([]);
     expect(f.store.tasks.getTask(b.id)!.status).toBe("todo");
-    // A duplicate status event finds the card gone from the queue and writes no second row.
     f.store.tasks.updateTask(a.id, { status: "canceled", statusLog: { by: "Owner" } });
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_notices").get()!.n).toBe(1);
+    expect(notices(f)).toBe(0);
   });
 
-  it("promotes on the review status, on every path, and sends nothing for an empty queue", async () => {
+  it("promotes on the review status and on every path without a notice", async () => {
     const f = setup();
     const [a, b] = [f.card("in_progress"), f.card()];
     add(f, a); add(f, b);
     f.store.tasks.updateTask(a.id, { status: "in_review", statusLog: { by: "Work Board", cause: "PR ready" } });
     expect(f.positions()).toEqual([{ key: "EXA-2", position: 1 }]);
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_notices").get()!.n).toBe(1);
     f.store.tasks.updatePosition(b.id, { status: "done", statusLog: { by: "Owner" } });
-    expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_notices").get()!.n).toBe(1);
     await drainQueueNotices(f.host.bb);
-    expect(f.sent).toHaveLength(1);
+    expect(notices(f)).toBe(0);
+    expect(f.sent).toEqual([]);
   });
 
-  it("still delivers after a drain that found nothing", async () => {
+  it("retires notices that were still pending or failed once at startup, keeps them, and never sends them", async () => {
     const f = setup();
     const [a, b] = [f.card(), f.card()];
+    const insert = f.db.prepare<(string | number)[]>("INSERT INTO task_queue_notices(id, project_id, thread_id, from_task, to_task, created_at, state, attempts, from_key, reason) VALUES (?,?,?,?,?,?,?,?,?,?)");
+    for (const [id, state, attempts] of [["n1", "pending", 0], ["n2", "failed", 1], ["n3", "sent", 1], ["n4", "unknown", 1]] as const) insert.run(id, f.project.id, EXEC, a.id, b.id, "2026-01-01T00:00:00.000Z", state, attempts, "EXA-1", "Done");
+    expect(retireQueueNotices(f.db)).toBe(2);
     await drainQueueNotices(f.host.bb);
-    add(f, a); add(f, b);
-    f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });
-    await drainQueueNotices(f.host.bb);
-    expect(f.sent).toHaveLength(1);
-  });
-
-  it("retries a definite failure up to the cap, and never resends an interrupted one", async () => {
-    let failing = true;
-    const f = setup({ sendFails: () => failing });
-    const [a, b] = [f.card(), f.card()];
-    add(f, a); add(f, b);
-    f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });
-    await drainQueueNotices(f.host.bb);
-    expect(f.db.prepare("SELECT state, attempts FROM task_queue_notices").get()).toEqual({ state: "failed", attempts: 1 });
-    failing = false;
-    await drainQueueNotices(f.host.bb);
-    expect(f.sent).toHaveLength(1);
-    expect(f.db.prepare("SELECT state, attempts FROM task_queue_notices").get()).toEqual({ state: "sent", attempts: 2 });
-    // A row left `sending` by a crash becomes unknown and is not sent again.
-    f.db.prepare("UPDATE task_queue_notices SET state='sending'").run();
+    expect(f.sent).toEqual([]);
+    expect(f.db.prepare("SELECT id, state, attempts FROM task_queue_notices ORDER BY id").all()).toEqual([{ id: "n1", state: "pending", attempts: 3 }, { id: "n2", state: "failed", attempts: 3 }, { id: "n3", state: "sent", attempts: 1 }, { id: "n4", state: "unknown", attempts: 1 }]);
+    expect(retireQueueNotices(f.db)).toBe(0);
+    // A row an older version left `sending` is still recovered as unknown and not sent.
+    f.db.prepare("UPDATE task_queue_notices SET state='sending' WHERE id='n3'").run();
     expect(recoverQueueNotices(f.db)).toBe(1);
-    await drainQueueNotices(f.host.bb);
-    expect(f.sent).toHaveLength(1);
-    expect(f.db.prepare("SELECT state FROM task_queue_notices").get()).toEqual({ state: "unknown" });
-  });
-
-  it("two transitions on one queue give two promotions in order", () => {
-    const f = setup();
-    const [a, b, c] = [f.card(), f.card(), f.card()];
-    add(f, a); add(f, b); add(f, c);
-    f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });
-    f.store.tasks.updateTask(b.id, { status: "done", statusLog: { by: "Owner" } });
-    expect(f.db.prepare<[], { from_task: string; to_task: string }>("SELECT from_task, to_task FROM task_queue_notices ORDER BY created_at, rowid").all()).toEqual([{ from_task: a.id, to_task: b.id }, { from_task: b.id, to_task: c.id }]);
   });
 });
 
@@ -261,7 +230,7 @@ describe("queue calls and CLI", () => {
     const added = await f.call("queueAdd", { taskId: task.id, threadId: EXEC, actor: EXEC });
     expect(added.position).toBe(1);
     const meta = await f.call("listTaskCardMeta", { taskIds: [task.id] });
-    expect(meta.metadata[0].queue).toEqual({ kind: "executor", threadId: EXEC, position: 1 });
+    expect(meta.metadata[0].queue).toEqual({ kind: "executor", threadId: EXEC, position: 1, waiting: { reason: "no_manager", detail: "No manager to remind" } });
   });
 
   it("lists, adds, moves and removes through the CLI and shows the queue in show --json", async () => {
@@ -275,7 +244,7 @@ describe("queue calls and CLI", () => {
     expect(listed.queues[0].entries.map((entry: { key: string; position: number }) => [entry.key, entry.position])).toEqual([["EXA-1", 1], ["EXA-2", 2]]);
     expect((await run(["queue", "list"])).stdout).toContain("Current  EXA-1");
     expect((await run(["queue", "move", b.key, "--position", "1"])).exitCode).toBe(0);
-    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ kind: "executor", threadId: EXEC, position: 2 });
+    expect(JSON.parse((await run(["show", a.key, "--json"])).stdout).queue).toEqual({ kind: "executor", threadId: EXEC, position: 2, waiting: { reason: "behind_head", detail: "waiting behind EXA-2" } });
     const refused = await run(["queue", "move", a.key, "--position", "1"], { BB_THREAD_ID: OTHER });
     expect(refused.exitCode).not.toBe(0);
     expect((await run(["queue", "remove", a.key])).stdout).toContain("left the queue");

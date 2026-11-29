@@ -607,7 +607,7 @@ function TaskDetail({
     <TaskSessions key={task.id} task={task} threads={threads.data ?? []} pullRequests={pullRequests.data?.pullRequests} unavailableThreadIds={pullRequests.data?.unavailableThreadIds ?? []} />
     {!task.archivedAt ? <>
       <QueueBlock key={`queue-${task.id}`} taskId={task.id} projectId={task.projectId} queue={activity.data?.queue} />
-      <ScheduleBlock key={`start-${task.id}`} taskId={task.id} projectId={task.projectId} taskKey={task.key} start={activity.data?.scheduledStart} />
+      <ScheduleBlock key={`start-${task.id}`} taskId={task.id} projectId={task.projectId} taskKey={task.key} start={activity.data?.scheduledStart} queuedForExecutor={activity.data?.queue?.kind === "executor"} />
     </> : null}
     <PausedBlock key={task.id} pauses={shownPauses(activity.data?.pauses, activity.data?.blockedBy)} details={pauseDetailsFor(pauseDetails, task.id)} names={pauseDetails.data?.names} questions={questions.data} resume={async () => { await rpc.call("resumeTask", { taskId: task.id, actor: "owner" }); await pauseDetails.refresh(); }} extend={async (reason, durationMs) => { await rpc.call("pauseTask", { taskId: task.id, reason, durationMs, actor: "owner" }); await pauseDetails.refresh(); }} onError={push} />
     {!task.archivedAt ? <div className="mb-4">

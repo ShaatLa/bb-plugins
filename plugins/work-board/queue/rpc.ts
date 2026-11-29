@@ -2,7 +2,7 @@ import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
-import { startQueueWaiting } from "./start-queue";
+import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
 import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
 type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode";
@@ -22,10 +22,9 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
   return {
     async queueList({ threadId, projectId, start }) {
       const queues = listQueue(db, { threadId, ...(projectId ? { projectId } : {}), ...(start ? { start } : {}) });
-      // Why a start-queue card waits is computed now, from the database and one cached capacity read per project.
+      // Why a queued card waits is computed now, from the database (a start queue's also from one cached capacity read per project).
       const withWaiting = async (queue: ProjectQueue): Promise<ProjectQueue> => {
-        if (queue.kind !== "start") return queue;
-        const waiting = await startQueueWaiting(bb, queue.projectId);
+        const waiting = queue.kind === "start" ? await startQueueWaiting(bb, queue.projectId) : await executorQueueWaiting(bb, queue.projectId);
         return { ...queue, entries: queue.entries.map((entry) => ({ ...entry, ...(waiting.has(entry.taskId) ? { waiting: waiting.get(entry.taskId)! } : {}) })) };
       };
       return { queues: await Promise.all(queues.map(withWaiting)) };

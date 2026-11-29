@@ -34,20 +34,13 @@ type Zone = { statuses: { id: string; requiresApprovedPlan?: boolean }[] | null;
 
 const nowIso = () => new Date().toISOString();
 
-// A start-queue change (or any status change in a project that has one) asks for a fresh look at the queue's head.
-const startQueueListeners = new Set<(projectId: string) => void>();
-export function onStartQueueChanged(listener: (projectId: string) => void): () => void {
-  startQueueListeners.add(listener);
-  return () => { startQueueListeners.delete(listener); };
+// A queue change (or any status change in a project that has a queue) asks for a fresh look at the queues' heads: a head that can start reminds the manager.
+const queueListeners = new Set<(projectId: string) => void>();
+export function onQueueChanged(listener: (projectId: string) => void): () => void {
+  queueListeners.add(listener);
+  return () => { queueListeners.delete(listener); };
 }
-const startQueueChanged = (projectId: string) => { setTimeout(() => { for (const listener of startQueueListeners) listener(projectId); }, 0); };
-
-// A promotion's notice row is delivered after its transaction commits; a rolled-back row is simply not found by the drain.
-const noticeListeners = new Set<() => void>();
-export function onNoticeQueued(listener: () => void): () => void {
-  noticeListeners.add(listener);
-  return () => { noticeListeners.delete(listener); };
-}
+export const notifyQueueChanged = (projectId: string) => { setTimeout(() => { for (const listener of queueListeners) listener(projectId); }, 0); };
 
 /** `on` unless the owner turned it off; a project with no row (or a stored `trial` from before it was removed) is on. */
 export function queueMode(db: Database, projectId: string): QueueMode {
@@ -86,7 +79,15 @@ function taskFacts(db: Database, taskId: string): TaskFacts {
 
 const queueRows = (db: Database, projectId: string, threadId: string) =>
   db.prepare<[string, string], QueueRow>("SELECT * FROM task_queue WHERE project_id=? AND thread_id=? ORDER BY position").all(projectId, threadId);
-const rowOf = (db: Database, taskId: string) => db.prepare<[string], QueueRow>("SELECT * FROM task_queue WHERE task_id=?").get(taskId);
+export const rowOf = (db: Database, taskId: string) => db.prepare<[string], QueueRow>("SELECT * FROM task_queue WHERE task_id=?").get(taskId);
+
+/** The change that put the card into the queue it is in now: a reorder keeps it, leaving and coming back makes a new one. */
+export function currentStay(db: Database, taskId: string): { stay: string; threadId: string } | undefined {
+  const row = rowOf(db, taskId);
+  if (!row) return undefined;
+  const add = db.prepare<[string, string], { change_id: string }>("SELECT change_id FROM task_queue_log WHERE task_id=? AND thread_id=? AND action='add' ORDER BY id DESC LIMIT 1").get(taskId, row.thread_id);
+  return add ? { stay: add.change_id, threadId: row.thread_id } : undefined;
+}
 
 export function managerOf(db: Database, projectId: string): string | null {
   return db.prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null;
@@ -128,7 +129,7 @@ function applyOrder(db: Database, change: Change, order: string[], primary: { ta
     else if (old !== position) logRow(db, change, taskId, shiftAction, "shift", old, position);
   });
   if (primary.action === "remove") logRow(db, change, primary.taskId, "remove", primary.cause, before.get(primary.taskId) ?? null, null);
-  if (change.threadId === START_QUEUE) startQueueChanged(change.projectId);
+  notifyQueueChanged(change.projectId);
 }
 
 /** Waiting cards (positions 2 and up) stay in a pre-work status; only the first card may be in work. */
@@ -205,23 +206,16 @@ export function queueRemove(db: Database, input: { taskId: string; actor: string
 }
 
 /**
- * The card leaves its queue because of what happened to it (closed, review, archived, deleted, moved, or an automatic
- * status change). With `left`, a card that was current also writes the next-card notice row in the same transaction.
+ * The card leaves its queue because of what happened to it (closed, review, archived, deleted, moved, scheduled, or an automatic
+ * status change) and the next card moves up. Nobody is messaged: the manager is reminded when the new first card can start (start-queue.ts).
  */
-export function leaveQueue(db: Database, taskId: string, input: { cause: string; actor: string; left?: string }): { noticeId: string | null } {
-  return db.transaction(() => {
+export function leaveQueue(db: Database, taskId: string, input: { cause: string; actor: string }): void {
+  db.transaction(() => {
     const row = rowOf(db, taskId);
-    if (!row) return { noticeId: null };
+    if (!row) return;
     const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: row.project_id, threadId: row.thread_id, actor: input.actor };
     const order = queueRows(db, row.project_id, row.thread_id).map((entry) => entry.task_id).filter((id) => id !== taskId);
     applyOrder(db, change, order, { taskId, action: "remove", cause: input.cause });
-    // The start queue has no current card to hand over from: the manager's reminder (start-queue.ts) covers its next head.
-    if (input.left === undefined || row.position !== 1 || order.length === 0 || row.thread_id === START_QUEUE) return { noticeId: null };
-    const id = randomUUID();
-    db.prepare<string[]>("INSERT INTO task_queue_notices(id, project_id, thread_id, from_task, to_task, created_at, state, attempts, from_key, reason) VALUES (?,?,?,?,?,?,'pending',0,?,?)")
-      .run(id, row.project_id, row.thread_id, taskId, order[0]!, change.at, taskFacts(db, taskId).key, input.left);
-    setTimeout(() => { for (const listener of noticeListeners) listener(); }, 0);
-    return { noticeId: id };
   })();
 }
 
@@ -240,11 +234,11 @@ export function dropThreadQueues(db: Database, threadId: string, cause: string):
  * status, ends its place and promotes the next card; a waiting card cannot enter work: a user path is refused, an
  * automatic path takes the card out of the queue with its cause.
  */
-export function onStatusChange(db: Database, taskId: string, to: string, how: { automatic: boolean; by: string; cause?: string; label: string }): void {
+export function onStatusChange(db: Database, taskId: string, to: string, how: { automatic: boolean; by: string; cause?: string }): void {
   const row = rowOf(db, taskId);
   const projectId = row?.project_id ?? db.prepare<[string], { project_id: string }>("SELECT project_id FROM tasks WHERE id=?").get(taskId)?.project_id;
-  // Any status change may unblock the start queue's head (a predecessor reaching Done): look again.
-  if (projectId && db.prepare<[string, string], { one: number }>("SELECT 1 AS one FROM task_queue WHERE project_id=? AND thread_id=? LIMIT 1").get(projectId, START_QUEUE)) startQueueChanged(projectId);
+  // Any status change may unblock a queue's head (a predecessor reaching Done): look again.
+  if (projectId && db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_queue WHERE project_id=? LIMIT 1").get(projectId)) notifyQueueChanged(projectId);
   if (!row) return;
   const task = taskFacts(db, taskId);
   const zone = zoneOf(db, row.project_id);
@@ -255,8 +249,8 @@ export function onStatusChange(db: Database, taskId: string, to: string, how: { 
     return;
   }
   const review = to === getWorkflowPolicy(zone).reviewStatus;
-  if (phase === "closed") leaveQueue(db, taskId, { cause: "closed", actor: how.by, left: how.label });
-  else if (row.position === 1 && review) leaveQueue(db, taskId, { cause: "review", actor: how.by, left: how.label });
+  if (phase === "closed") leaveQueue(db, taskId, { cause: "closed", actor: how.by });
+  else if (row.position === 1 && review) leaveQueue(db, taskId, { cause: "review", actor: how.by });
   else if (phase === "work" && row.position >= 2) {
     if (!how.automatic)
       throw new Error(`${task.key} is queued #${row.position} for ${ownerName(row.thread_id)} and cannot start yet. Bring it to the front with bb work-board queue move ${task.key} --position 1 (the card now first must leave work), or take it out with bb work-board queue remove ${task.key}.`);

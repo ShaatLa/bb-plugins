@@ -1,24 +1,30 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
-import { drainQueueNotices, recoverQueueNotices } from "./notices";
+import { sweepQueueStarts } from "./executor-start";
+import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
+import { recoverQueueStarts } from "./queue-starts";
 import { sweepStartQueues } from "./start-queue";
-import { dropThreadQueues, onNoticeQueued, onStartQueueChanged } from "./store";
+import { dropThreadQueues, onQueueChanged } from "./store";
 
 /** Starts the queue's delivery; the queue itself is written by the store and the queue calls. */
-export function registerQueue(bb: BbPluginApi, _store: TasksApiStore): void {
+export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
   const db = bb.storage.database();
   const drain = () => { void drainQueueNotices(bb).catch((error: unknown) => bb.log.warn(`next-card notices failed: ${String(error)}`)); };
   const interrupted = recoverQueueNotices(db);
   if (interrupted) bb.log.warn(`${interrupted} next-card notice(s) were interrupted by a restart; their delivery is unknown and they are not resent`);
-  bb.onDispose(onNoticeQueued(drain));
+  const retired = retireQueueNotices(db);
+  if (retired) bb.log.info(`${retired} unsent next-card notice(s) were retired: the manager starts the next card now`);
   drain();
+  // A start to a session left `sending` by a restart lost its outcome: it is `unknown`, never sent again by itself, and found by its marker.
+  const lost = recoverQueueStarts(db);
+  if (lost) bb.log.warn(`${lost} start(s) to a session were interrupted by a restart; their delivery is unknown and they are not resent`);
   bb.background.schedule("queue-scan", "*/10 * * * *", () => {
     return drainQueueNotices(bb);
   });
-  // The start queue: its head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
-  const sweepStart = () => sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId));
-  bb.onDispose(onStartQueueChanged(() => { void sweepStart(); }));
+  // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
+  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId)); await sweepQueueStarts(bb, store); };
+  bb.onDispose(onQueueChanged(() => { void sweepStart(); }));
   bb.background.schedule("start-queue", "* * * * *", sweepStart);
   void sweepStart();
   // An executor thread that is archived or deleted leaves nobody to work its queue: the cards leave it.

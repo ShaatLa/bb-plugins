@@ -81,3 +81,24 @@ bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   # a project wit
 - A "not now" refusal (provider pace, provider or parent not ready) is never retried by itself:
   run `start` again when it is ready.
 - A card that enters work leaves the start queue on its own.
+
+## Executor queues: the manager starts the next card
+
+An executor session's queue is ordered by the executor, the manager or the owner; the first card is
+current. Nothing in it starts by itself and the session is never told its next card: when the
+current card reaches review or closes, the next one is promoted and the project's manager is
+reminded once (when it can start: not started, every predecessor Done, no scheduled start). If you
+are the manager, start it:
+
+```sh
+bb work-board start EXA-2                  # sends the card to that session; it moves to In Progress once the send is confirmed
+bb work-board start EXA-2 --resolve sent   # or not-sent: answer a start whose outcome is unknown
+```
+
+- `start` on a card that is first in an executor queue takes no builder arguments and no `--agent`:
+  the session exists. It refuses a card that is not first, blocked, closed, in work or scheduled.
+- If the outcome is unknown (a send whose delivery could not be seen, or a restart), nothing is sent
+  again by itself: look in the session, then `--resolve sent|not-sent`.
+- Only the manager or the owner can schedule a card that is queued; a scheduled start launches a new
+  session at its time and the card leaves the queue with cause `scheduled`.
+- As an executor you are not messaged about the next card: look at `queue list` or ask the manager.

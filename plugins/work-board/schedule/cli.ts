@@ -3,7 +3,7 @@ import type { ScheduledStartInfo, tasksRpcContract } from "../shared/contract";
 import { describeAgent } from "./store";
 import { formatStartTime } from "./when";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "scheduleStart" | "startNow" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "listScheduledStartLog">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "scheduleStart" | "startNow" | "resolveQueueStart" | "changeScheduledStart" | "cancelScheduledStart" | "resolveScheduledStart" | "getScheduledStart" | "listScheduledStartLog">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping, files), injected so this module never imports the big CLI file. */
 export interface ScheduleCliHost {
@@ -27,6 +27,7 @@ const PRESET = { type: "string", placeholder: "name-or-id", description: "Launch
 const AGENT = { type: "string", placeholder: "provider/model", description: "Launch this provider and model itself in the project's default environment (for a project without Spawn Gate's Script mode), e.g. codex/gpt-5; the model must be one the provider lists" } as const;
 const REASONING = { type: "string", placeholder: "level", description: "With --agent: the reasoning level (default: the model's own)" } as const;
 const PERMISSION = { type: "string", placeholder: "mode", description: "With --agent: accept-edits, auto or full (default auto)" } as const;
+const RESOLVE = { type: "string", placeholder: "sent|not-sent", description: "Answer an earlier start to a session whose outcome is unknown: sent (it arrived) or not-sent (it did not; a new start is allowed)" } as const;
 const BRIEF_FILE = { type: "string", placeholder: "path", description: "Preset or agent launch only: extra brief text for the session, read from this UTF-8 file" } as const;
 export const actorOf = (ctx: PluginCliContext) => ctx.threadId ?? process.env.BB_THREAD_ID ?? "owner";
 
@@ -114,19 +115,29 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
         "The launch is validated first (Spawn Gate's dry run, or the agent catalog); nothing is stored if it is refused. Then the same launch path as a scheduled start runs it, so the admission, pace and provider rules apply and the outcome is launched, refused or unknown.",
         "It never retries by itself: a refusal that only says \"not now\" (pace, provider or parent not ready) is returned to you, and you decide when to run it again. A card with an unfinished predecessor, a scheduled start or a closed status is refused.",
         "The usual way to use it is after the manager's reminder that the head of the start queue can start. Start does not check capacity: bb holds the turn when the host is full.",
+        "A card that is first in an executor session's queue is not launched: start EXA-2 sends it to that session (nothing else is sent), and moves it to In Progress once the send is confirmed. It takes no builder arguments and no --agent. A send whose outcome is unknown is never repeated by itself: after checking the session, answer it with --resolve sent|not-sent.",
         "Example: bb work-board start EXA-1                       (the project's builder arguments)",
+        "         bb work-board start EXA-2                       (first in an executor's queue: sent to that session)",
+        "         bb work-board start EXA-2 --resolve sent        (answer an unknown start to a session)",
         "         bb work-board start EXA-1 -- --card EXA-1 --role impl --machine m1",
         "         bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script mode)",
       ].join("\n"),
       positionals: [KEY],
       passthrough: true,
-      options: { agent: AGENT, reasoning: REASONING, permission: PERMISSION, "brief-file": BRIEF_FILE, json: JSON_OPTION },
+      options: { agent: AGENT, reasoning: REASONING, permission: PERMISSION, "brief-file": BRIEF_FILE, resolve: RESOLVE, json: JSON_OPTION },
       run: (input, ctx) => guard(async () => {
         const task = await host.task(input.positionals["key-or-id"]);
+        if (input.options.resolve) {
+          if (input.options.resolve !== "sent" && input.options.resolve !== "not-sent") throw host.fail("--resolve takes sent or not-sent");
+          if (input.options.agent || input.passthrough.length) throw host.fail("--resolve answers an earlier start; it takes no launch options");
+          const { queueStart } = await domain.resolveQueueStart({ taskId: task.id, outcome: input.options.resolve, actor: actorOf(ctx) });
+          return input.options.json ? JSON.stringify({ key: task.key, queueStart }) : `${task.key}: the start to ${queueStart.threadId} is now ${queueStart.state === "sent" ? "recorded as sent" : "recorded as not sent; a new start is allowed"}.`;
+        }
         const launch = (await launchFromOptions(host, ctx, { gate: !input.options.agent, agent: input.options.agent, reasoning: input.options.reasoning, permission: input.options.permission, briefFile: input.options["brief-file"] }, input.passthrough, true))!;
         if (launch.kind === "preset") throw host.fail("start launches through Spawn Gate or --agent, not a preset");
-        const { scheduledStart } = await domain.startNow({ taskId: task.id, launch, actor: actorOf(ctx) });
-        return input.options.json ? JSON.stringify({ key: task.key, scheduledStart }) : startNowText(task.key, scheduledStart);
+        const result = await domain.startNow({ taskId: task.id, launch, actor: actorOf(ctx) });
+        if ("queueStart" in result) return input.options.json ? JSON.stringify({ key: task.key, queueStart: result.queueStart }) : `Started ${task.key}: sent to ${result.queueStart.threadId}, the session whose queue it is first in. Nothing else was sent.`;
+        return input.options.json ? JSON.stringify({ key: task.key, scheduledStart: result.scheduledStart }) : startNowText(task.key, result.scheduledStart);
       }),
     }),
     "schedule show": cliCommand({

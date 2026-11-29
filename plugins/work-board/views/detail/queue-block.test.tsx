@@ -61,3 +61,21 @@ it("shows a refusal of the start queue inline", async () => {
   fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
   expect((await screen.findByRole("alert")).textContent).toContain("only a card that has not started");
 });
+
+it("offers Start now for the first card of an executor's queue that can start, and sends it to the session as the owner", async () => {
+  handlers.queueList = () => ({ queues: [{ projectId: "proj_t", kind: "executor", threadId: "thr_exec", entries: [entry("t0", 1, { waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }] });
+  handlers.startNow = () => ({ queueStart: { id: "qs", taskId: "t0", threadId: "thr_exec", state: "sent" } });
+  render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 1, waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }} />);
+  await waitFor(() => expect(screen.getByRole("region", { name: "Queue" }).textContent).toContain("ready — start it with bb work-board start EXA-1"));
+  fireEvent.click(screen.getByRole("button", { name: "Start now" }));
+  await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t0", launch: { kind: "thread" }, actor: "owner" }]));
+});
+
+it("has no Start now for the current card, a blocked card or a card behind the first", async () => {
+  for (const [position, waiting] of [[1, undefined], [1, { reason: "blocked", detail: "blocked by EXA-9 (in_progress)" }], [2, { reason: "behind_head", detail: "waiting behind EXA-1" }]] as const) {
+    const view = render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position, ...(waiting ? { waiting } : {}) }} />);
+    await waitFor(() => expect(view.container.textContent).toContain("Name of thr_exec"));
+    expect(screen.queryByRole("button", { name: "Start now" })).toBeNull();
+    cleanup();
+  }
+});

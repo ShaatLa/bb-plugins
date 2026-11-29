@@ -13,6 +13,7 @@ const clock = (iso: string) => new Date(iso).toLocaleTimeString([], { hour: "2-d
 /**
  * The card's place in a work queue as its own section, built like Sessions: the title and the icons to join, move or leave on one line, the place below.
  * An executor's queue shows its thread; the project's start queue shows why the card is not started yet (capacity changes without events, so it is read again every minute).
+ * The first card of an executor's queue that can start has a Start now: it sends the card to that session (nothing starts by itself).
  */
 export function QueueBlock({ taskId, projectId, queue }: { taskId: string; projectId: string; queue?: CardQueue }) {
   const rpc = useTasksRpc();
@@ -33,6 +34,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
   const mine = queues.data?.find((item) => item.kind === queue?.kind && item.threadId === queue?.threadId);
   const entry = mine?.entries.find((item) => item.taskId === taskId);
   const waiting = entry?.waiting ?? queue?.waiting;
+  const startsHere = queue?.kind === "executor" && queue.position === 1 && waiting && waiting.reason !== "blocked" && waiting.reason !== "scheduled";
   return (
     <section aria-label="Queue" className="mb-2 rounded-md border border-border px-3 py-2 text-xs">
       <div className="flex items-center gap-2">
@@ -44,6 +46,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
               <IconButton label="Move down in the start queue" icon="ArrowDown" disabled={busy || (mine ? queue.position >= mine.entries.length : false)} onClick={() => void act(() => rpc.call("queueMove", { taskId, position: queue.position + 1, actor: "owner" }))} />
             </>
           ) : null}
+          {startsHere ? <IconButton label="Start now" icon="Play" disabled={busy} onClick={() => void act(() => rpc.call("startNow", { taskId, launch: { kind: "thread" }, actor: "owner" }))} /> : null}
           {queue ? (
             <IconButton label="Remove from queue" icon="Trash2" disabled={busy} onClick={() => void act(() => rpc.call("queueRemove", { taskId, actor: "owner" }))} />
           ) : (
@@ -60,7 +63,12 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
             <div title="The project's start queue">{`Start queue · ${mine ? `${queue.position} of ${mine.entries.length}` : `#${queue.position}`}`}</div>
             {waiting ? <div className="text-muted-foreground [overflow-wrap:anywhere]">{waiting.detail}{waiting.readAt ? ` · read ${clock(waiting.readAt)}` : ""}</div> : null}
           </>
-        ) : queue?.threadId ? <QueuePlace queue={queue} threadId={queue.threadId} total={mine?.entries.length} /> : <span className="text-muted-foreground">None</span>}
+        ) : queue?.threadId ? (
+          <>
+            <QueuePlace queue={queue} threadId={queue.threadId} total={mine?.entries.length} />
+            {waiting ? <div className="text-muted-foreground [overflow-wrap:anywhere]">{waiting.detail}</div> : null}
+          </>
+        ) : <span className="text-muted-foreground">None</span>}
         {error ? <p role="alert" className="text-destructive [overflow-wrap:anywhere]">{error}</p> : null}
       </div>
       {choosing ? <ThreadChooserDialog kind="queue" taskId={taskId} projectId={projectId} onClose={() => setChoosing(false)} /> : null}

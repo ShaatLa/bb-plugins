@@ -36,7 +36,7 @@ export function queueCliCommands(host: QueueCliHost) {
     if (address && (await host.project(address)).id !== task.projectId) throw host.fail(`${task.key} is not in project ${address}; a card joins only the queue of its own project`);
   };
   return {
-    queue: host.group("queue", "The manual work queue of an executor thread: the first card is current, the rest wait", [
+    queue: host.group("queue", "The manual work queue of an executor thread: the first card is current, the rest wait; nothing starts by itself, the manager is reminded and starts the next card", [
       ["list", "Show a thread's queue, or with --start the project's start queue, per project"],
       ["add", "Put a card into a thread's queue, or with --start the project's start queue (appends unless --position)"],
       ["move", "Move a queued card to another place"],

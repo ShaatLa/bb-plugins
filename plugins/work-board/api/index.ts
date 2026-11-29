@@ -27,7 +27,7 @@ import { projectConfigHandlers } from "../config";
 import { queueHandlers } from "../queue/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
-import { startQueueWaitingFor } from "../queue/start-queue";
+import { queueWaitingFor } from "../queue/start-queue";
 import { queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
 import { checksUiHandlers } from "../checks/rpc";
@@ -1857,7 +1857,7 @@ export function registerHandlers(
       const scopedActivity = await activityService(bb, store).metadata(ids, discoveryComplete, allLinks);
       const blockedBy = dependencies.blockers(ids);
       const places = queuePlaces(bb.storage.database(), ids);
-      const startWaiting = places.size ? await startQueueWaitingFor(bb, [...places].filter(([, place]) => place.kind === "start").map(([id]) => id)) : new Map();
+      const startWaiting = places.size ? await queueWaitingFor(bb, [...places.keys()]) : new Map();
       const starts = startsForCards(bb.storage.database(), ids);
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();

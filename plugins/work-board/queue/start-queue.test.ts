@@ -101,7 +101,7 @@ describe("head and waiting reasons", () => {
     const blocker = f.card("Open", "in_progress"), canceled = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Gone", status: "canceled" });
     for (const card of [a, b, c, d]) await startAdd(f, card);
     dependsOn(f, a, blocker);
-    await f.schedule("+10m", f.gate, "thr_setter", b.id);
+    await f.schedule("+10m", f.gate, MANAGER, b.id);
     expect(startQueueHead(startQueueCards(f.db, f.tracker.id))?.key).toBe(c.key);
     expect(await waiting(f)).toEqual({ [a.key]: "blocked", [b.key]: "scheduled", [c.key]: "ready", [d.key]: "behind_head" });
     expect(keys(f)).toEqual([a.key, b.key, c.key, d.key]);
@@ -358,7 +358,7 @@ describe("the reminder", () => {
     f.db.prepare("DELETE FROM task_start_reminders").run();
     f.db.prepare("DELETE FROM task_dependencies").run();
     pending(f, a);
-    await f.schedule("+10m", f.gate, "thr_setter", a.id);
+    await f.schedule("+10m", f.gate, MANAGER, a.id);
     await drainStartReminders(f.bb);
     expect(reminderRows(f)[0]!.state).toBe("canceled");
     expect(reminders(f)).toHaveLength(0);

@@ -44,7 +44,7 @@ function agentLine(start: ScheduledStartInfo, providers: ReturnType<typeof usePr
  * The card's scheduled start as its own section, built like Sessions: the title with its icons on one line, then at most two lines
  * (the time, the agent) and, while editing, the form at full width. After a launch the body shows the session, or why the start did not happen.
  */
-export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: string; projectId: string; taskKey: string; start?: CardScheduledStart }) {
+export function ScheduleBlock({ taskId, projectId, taskKey, start, queuedForExecutor = false }: { taskId: string; projectId: string; taskKey: string; start?: CardScheduledStart; queuedForExecutor?: boolean }) {
   const rpc = useTasksRpc();
   const open = useOpenThread();
   const { providers } = useProviders();
@@ -88,7 +88,7 @@ export function ScheduleBlock({ taskId, projectId, taskKey, start }: { taskId: s
               <IconButton label="Cancel scheduled start" icon="X" disabled={busy} onClick={() => void run(() => rpc.call("cancelScheduledStart", { taskId, actor: "owner" }))} />
             </>
           ) : null}
-          {canAdd ? <IconButton label="Start now" icon="Play" onClick={() => { setValue(BLANK_START); setNow(true); setEditing(true); }} /> : null}
+          {canAdd && !queuedForExecutor ? <IconButton label="Start now" icon="Play" onClick={() => { setValue(BLANK_START); setNow(true); setEditing(true); }} /> : null}
           {canAdd ? <IconButton label="Schedule a start" icon="Clock" onClick={() => { setValue(BLANK_START); setNow(false); setEditing(true); }} /> : null}
         </span>
       </div>

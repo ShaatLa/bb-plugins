@@ -1703,7 +1703,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function queueStatusGate(task: Task, status: string, log: StatusLog | undefined): void {
     if (status === task.status) return;
     const automatic = log === undefined || log.by === "Work Board";
-    queueStatusChange(db, task.id, status, { automatic, by: log?.by ?? "Work Board", ...(log?.cause ? { cause: log.cause } : {}), label: statusLabel(status, requireProject(task.projectId).statuses) });
+    queueStatusChange(db, task.id, status, { automatic, by: log?.by ?? "Work Board", ...(log?.cause ? { cause: log.cause } : {}) });
   }
   /**
    * `relocation` marks a status move made by a status deletion, run after the new list, policy and flags are written: it
@@ -1900,7 +1900,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       const updatedAt = nowIso();
       const moved = moving.map((task, index) => {
         endPauses(db, task.id, agentThreadId && !getTaskThreadByThreadId(task.id, agentThreadId) ? "takeover" : "status_change", agentThreadId ?? "owner");
-        leaveQueue(db, task.id, { cause: "moved", actor: agentThreadId ?? "owner", left: "moved to another project" });
+        leaveQueue(db, task.id, { cause: "moved", actor: agentThreadId ?? "owner" });
         const number = target.nextTaskNumber + index;
         const sourceLabels = listLabelsForTask(task.id);
         recordAlias.run(source.prefix, task.number, task.id);
@@ -2069,7 +2069,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const timestamp = nowIso();
     const changed = family.filter(task => archived ? !task.archivedAt : Boolean(task.archivedAt));
     const update = db.prepare<[string | null, string, string]>("UPDATE tasks SET archived_at = ?, updated_at = ? WHERE id = ?");
-    for (const task of changed) { update.run(archived ? timestamp : null, timestamp, task.id); if (archived) leaveQueue(db, task.id, { cause: "archived", actor: "Work Board", left: "archived" }); syncPlanDebt(db, task.id); }
+    for (const task of changed) { update.run(archived ? timestamp : null, timestamp, task.id); if (archived) leaveQueue(db, task.id, { cause: "archived", actor: "Work Board" }); syncPlanDebt(db, task.id); }
     return changed.map(task => requireTask(task.id));
   });
 
@@ -2102,7 +2102,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     if (scheduleTemplate.get(id))
       throw new Error("This card was a schedule template and keeps its schedule history. Archive it instead; a card that is not finished needs Done or Canceled first.");
     return db.transaction(() => {
-      leaveQueue(db, id, { cause: "deleted", actor: "Work Board", left: "deleted" });
+      leaveQueue(db, id, { cause: "deleted", actor: "Work Board" });
       return db.prepare<[string]>("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;
     })();
   }

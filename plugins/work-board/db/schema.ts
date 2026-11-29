@@ -1249,6 +1249,15 @@ export const MIGRATIONS = [
      attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT, attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT
    );
    CREATE UNIQUE INDEX one_start_reminder ON task_start_reminders(task_id, stay_id) WHERE state<>'canceled';`,
+  // The manual start of a card to the session whose queue it is first in (queue/executor-start.ts): one row per start, claimed before the send.
+  // One live start per card and stay, and at most one in flight (sending or unknown) per card in any stay.
+  `CREATE TABLE queue_starts (
+     id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE, project_id TEXT NOT NULL, stay TEXT NOT NULL, thread_id TEXT NOT NULL,
+     state TEXT NOT NULL CHECK(state IN ('sending','sent','failed','unknown')), marker TEXT NOT NULL, actor TEXT NOT NULL, error TEXT,
+     surfaced INTEGER NOT NULL DEFAULT 0, attempted_at TEXT NOT NULL, created_at TEXT NOT NULL, updated_at TEXT NOT NULL
+   );
+   CREATE UNIQUE INDEX one_queue_start_per_stay ON queue_starts(task_id, stay) WHERE state IN ('sending','sent','unknown');
+   CREATE UNIQUE INDEX one_queue_start_in_flight ON queue_starts(task_id) WHERE state IN ('sending','unknown');`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

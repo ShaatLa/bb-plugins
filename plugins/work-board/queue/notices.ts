@@ -14,6 +14,14 @@ export function recoverQueueNotices(db: Database): number {
   return db.prepare("UPDATE task_queue_notices SET state='unknown' WHERE state='sending'").run().changes;
 }
 
+/**
+ * An executor queue hands nothing over by itself any more: the manager is reminded and starts the next card. A next-card notice still
+ * `pending` or `failed` from before is retired once, its attempts set to the cap so the drain never sends it. Nothing is deleted.
+ */
+export function retireQueueNotices(db: Database): number {
+  return db.prepare<[number, number]>("UPDATE task_queue_notices SET attempts=? WHERE state IN ('pending','failed') AND attempts<?").run(QUEUE_NOTICE_ATTEMPTS, QUEUE_NOTICE_ATTEMPTS).changes;
+}
+
 function claim(db: Database, skip: ReadonlySet<string>): NoticeRow | undefined {
   return db.transaction(() => {
     const row = db.prepare<[number], NoticeRow>("SELECT id, thread_id, to_task, from_key, reason FROM task_queue_notices WHERE state IN ('pending','failed') AND attempts<? ORDER BY created_at, rowid").all(QUEUE_NOTICE_ATTEMPTS).find((candidate) => !skip.has(candidate.id));
