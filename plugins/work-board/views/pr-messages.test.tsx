@@ -178,6 +178,11 @@ it("keeps the PR switches writable while a Git save is in flight and while the G
     await waitFor(() => expect(prEventSettings(f.db, f.project.id).events).toBe("off"));
     release();
     await waitFor(() => expect(createGitSyncStore(f.db).config(f.project.id).pollMinutes).toBe(9));
+    // The save has finished in the form too (unlocked, showing the saved value) before the next edit starts.
+    await waitFor(() => {
+      expect((f.interval().closest("fieldset") as HTMLFieldSetElement).disabled).toBe(false);
+      expect((f.interval() as HTMLInputElement).value).toBe("9");
+    });
     // Another editor changes the Git settings: the draft is refused and the conflict stays, yet the PR switches write.
     fireEvent.change(f.interval(), { target: { value: "7" } });
     await f.harness.callRpc("config.set", { projectId: f.project.id, key: "git.repositories", value: ["example/service"] });

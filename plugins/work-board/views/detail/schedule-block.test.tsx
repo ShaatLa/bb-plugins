@@ -46,6 +46,13 @@ beforeEach(() => {
 afterEach(cleanup);
 const block = (start?: Record<string, unknown>) => render(<ScheduleBlock taskId="t1" projectId="proj_t" taskKey="EXA-1" start={start as never} />);
 
+/** The form's submit button: it stays disabled until the launch options have loaded, so a click waits for it to be enabled. */
+const enabled = (name: string) => waitFor(() => {
+  const button = screen.getAllByRole("button", { name }).at(-1) as HTMLButtonElement;
+  expect(button.disabled).toBe(false);
+  return button;
+});
+
 const TIME = new Date(AT).toLocaleString([], { dateStyle: "medium", timeStyle: "short" });
 
 it("shows a Spawn Gate start as its time and Spawn Gate only, with the setter in the tooltip, and cancels it", async () => {
@@ -268,7 +275,7 @@ it("starts now through the same form without the time field, and shows who start
   expect(screen.queryByLabelText("Start time")).toBeNull();
   fireEvent.change(screen.getByLabelText("Launch arguments"), { target: { value: "--card EXA-1 --role impl" } });
   handlers.getScheduledStart = () => ({ scheduledStart: info({ state: "launched", threadId: "thr_new", manual: true, setter: "owner" }) });
-  fireEvent.click(screen.getByRole("button", { name: "Start now" }));
+  fireEvent.click(await enabled("Start now"));
   await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t1", actor: "owner", launch: { kind: "gate", args: ["--card", "EXA-1", "--role", "impl"] } }]));
   expect((await screen.findByRole("region", { name: "Start" })).textContent).toContain("Started now by the owner: Launched Name of thr_new");
 });
@@ -280,7 +287,7 @@ it("shows a \"not now\" answer as a refused start the person can try again", asy
   fireEvent.click(await screen.findByRole("button", { name: "Start now" }));
   await screen.findByLabelText("Launch arguments");
   handlers.getScheduledStart = () => ({ scheduledStart: info({ state: "refused", error: "not now: Provider pace is over its limit", manual: true }) });
-  fireEvent.click(screen.getAllByRole("button", { name: "Start now" }).at(-1)!);
+  fireEvent.click(await enabled("Start now"));
   await waitFor(() => expect(calls.some(([method]) => method === "startNow")).toBe(true));
   expect((await screen.findByRole("status")).textContent).toContain("not now: Provider pace is over its limit");
   expect(screen.getByRole("button", { name: "Start now" })).toBeTruthy();
