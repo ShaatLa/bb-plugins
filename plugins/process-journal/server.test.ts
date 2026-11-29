@@ -11,7 +11,6 @@ it("edits entries through CLI and RPC with scoped actor and conflict errors", as
         id, projectId: [threadId, reviewerId].includes(id) ? projectId : "proj_other",
         parentThreadId: id === threadId ? reviewerId : null,
       }),
-      experimental_listAncestors: async ({ threadIds }) => ({ threads: threadIds.map(id => ({ threadId: id, ancestorIds: [] })) }),
     },
   } });
   harness.sdk.stub("projects.get", async ({ projectId: id }) => ({ id, name: "Example" }) as never);
@@ -55,24 +54,22 @@ it("edits entries through CLI and RPC with scoped actor and conflict errors", as
 
 it("shares config, authenticated CLI attribution, persisted state and RPC reads", async () => {
   const projectId = "proj_example", threadId = "thr_example";
-  const reviewerId = "thr_reviewer", outsider = "thr_outside", unknown = "thr_unknown";
-  const attached = "thr_attached", executorChild = "thr_executor_child";
+  const reviewerId = "thr_executor_child", outsider = "thr_outside", unknown = "thr_unknown";
+  const attached = "thr_attached";
   const translator = "thr_translator";
   let reviewerArchived = false;
   let translatorArchived = false;
   let linkedExecutors = [attached];
   const { bb, harness } = createFakePluginHost({ pluginId: "process-journal", sdk: {
     threads: {
-      get: async ({ threadId }) => makeThreadResponse({
-        id: threadId, projectId: threadId === outsider ? "proj_other" : projectId, title: "Example thread",
-        archivedAt: (threadId === reviewerId && reviewerArchived) || (threadId === translator && translatorArchived)
-          ? Date.now() : null,
-      }),
-      experimental_listAncestors: async ({ threadIds }) => ({
-        threads: threadIds.filter(id => id !== unknown && !(id === reviewerId && reviewerArchived)).map(id => ({
-          threadId: id, ancestorIds: id === reviewerId || id === translator ? [threadId] : id === executorChild ? [attached, threadId] : [],
-        })),
-      }),
+      get: async ({ threadId: id }) => {
+        if (id === unknown) throw new Error("Unknown thread");
+        return makeThreadResponse({
+          id, projectId: id === outsider ? "proj_other" : projectId, title: "Example thread",
+          parentThreadId: id === reviewerId ? attached : id === translator ? threadId : null,
+          archivedAt: (id === reviewerId && reviewerArchived) || (id === translator && translatorArchived) ? Date.now() : null,
+        });
+      },
     },
   } });
   harness.sdk.stub("projects.get", async ({ projectId }) => ({ id: projectId, name: "Example" }) as never);
@@ -84,7 +81,7 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
       case "getTaskByKey": return { task: card };
       case "listTaskThreads": return { taskThreads: [
         { threadId, presetName: "Parent thread" },
-        ...linkedExecutors.map(executor => ({ threadId: executor, presetName: "Attached" })),
+        ...linkedExecutors.map(executor => ({ threadId: executor, presetName: executor === attached ? "Parent thread" : "Attached" })),
       ] };
       case "listTaskPullRequests": return { pullRequests: [], unavailableThreadIds: [] };
       default: throw new Error(`Unexpected RPC: ${method}`);
@@ -167,11 +164,9 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     });
     await set("boardProject", card.projectId);
     expect(await cli("fix-link", { ...ref, taskKey: card.key })).toMatchObject({ exitCode: 0 });
-    for (const candidate of [attached, executorChild]) {
-      expect(await cli("review-assign", { ...assign, reviewerId: candidate })).toMatchObject({
-        exitCode: 1, body: { error: { code: "reviewer_conflict" } },
-      });
-    }
+    expect(await cli("review-assign", { ...assign, reviewerId: attached })).toMatchObject({
+      exitCode: 1, body: { error: { code: "reviewer_conflict" } },
+    });
     expect(await cli("review-assign", { ...assign, reviewerId })).toMatchObject({ exitCode: 0, body: { generation: 1 } });
     expect(await cli("review-submit", { ...ref, generation: 1, baseVersion: 0, submission: { stage: "hypothesis" } }))
       .toMatchObject({ exitCode: 0, body: { version: 1, status: "pending" } });
@@ -201,7 +196,12 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
       proposal: Proposal; events: { message: string }[]; review: { hypothesis: { status: string } };
     };
     expect(afterTranslation.review.hypothesis.status).toBe("approved");
-    expect(afterTranslation.events.map(event => event.message)).not.toContain(`Verified linked fix executor: ${threadId}`);
+    expect(afterTranslation.events.map(event => event.message)).toEqual(expect.arrayContaining([
+      `Verified linked fix executor: ${threadId}`, `Verified linked fix executor: ${attached}`,
+    ]));
+    translatorArchived = false;
+    expect(await cli("review-assign", { ...assign, revision: afterTranslation.proposal.revision, generation: 1, reviewerId: translator }))
+      .toMatchObject({ exitCode: 1, body: { error: { code: "reviewer_conflict" } } });
     const measuring = await cli("proposal-transition", {
       ...ref, revision: afterTranslation.proposal.revision, transition: {
         state: "measuring", reason: "Observe the result", checkAt: Date.now() + 30_000, deadlineAt: Date.now() + 100_000,
@@ -229,7 +229,7 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     })).toMatchObject({ exitCode: 0, body: { state: "kept" } });
     const persisted = await harness.callRpc("proposal.detail", { projectId, proposalId: created.proposal.id });
 
-    // The manager becomes an executor after the manager-started reviewer has approved.
+    // The reviewer later becomes an executor on a linked fix.
     reviewerArchived = false;
     const second = await cli("entry-add", entryInput);
     expect(second.exitCode).toBe(0);
@@ -241,7 +241,7 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     expect(await cli("review-decide", { ...verdict, proposalId: secondRef.proposalId }, reviewerId))
       .toMatchObject({ exitCode: 0, body: { status: "approved" } });
     reviewerArchived = true;
-    linkedExecutors = [attached, threadId];
+    linkedExecutors = [attached, reviewerId];
     expect(await cli("proposal-transition", { ...apply, ...secondRef })).toMatchObject({
       exitCode: 1, body: { error: { code: "review_required" } },
     });
@@ -249,7 +249,7 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     expect(await harness.callRpc("proposal.detail", secondDetail)).toMatchObject({
       proposal: { state: "proposed" }, review: { hypothesis: { status: "superseded" } },
       events: expect.arrayContaining([{ kind: "review", actor: "Work Board",
-        message: `Verified linked fix executor: ${threadId}`, at: expect.any(Number), seq: expect.any(Number) }]),
+        message: `Verified linked fix executor: ${reviewerId}`, at: expect.any(Number), seq: expect.any(Number) }]),
     });
     linkedExecutors = [attached];
     const failed = await harness.runCli(["list", "--project", "bad/project"]);

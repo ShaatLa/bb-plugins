@@ -52,9 +52,9 @@ With Agent Hub 0.12.0 or later, new proposal escalation notices let the owner as
 
 ### Independent review
 
-The proposal manager assigns an existing independent thread in the same project. Work Board can keep using its own admissions and worktrees. A thread can review multiple proposals. The author, assigned managers and executors cannot approve the proposal. A child of the current manager can review when otherwise independent. The ancestry checks still exclude descendants of other recorded participants and of verified Work Board executors, including a manager whose work on a linked fix was previously verified.
+The proposal manager assigns an existing independent thread in the same project. A thread can review multiple proposals. The entry author, anyone who has a recorded translation edit for the entry, the manager, recorded proposal participants and verified linked Work Board executors cannot review. The reviewer can be an ancestor or descendant of any of those threads.
 
-Work Board attachments marked `Parent thread` are skipped when collecting linked-fix executor evidence. Previously recorded executor evidence remains on the proposal.
+All attachments returned for linked Work Board fix cards count as executor evidence, including those with the `Parent thread` preset name. The attachment API can return a worker with that name. Previously recorded executor evidence remains on the proposal.
 
 1. The manager runs `review-assign` with `proposalId`, `revision`, `reviewerId`, `generation` (initially zero) and `reason`.
 2. The manager runs `review-submit` with `proposalId`, `revision`, the assignment `generation`, the stage's `baseVersion` (initially zero) and `submission: {"stage":"hypothesis"}`. For a result, use `"stage":"result"` with a `conclusion` and `observationIds` (event sequence numbers from `proposal-detail`).
@@ -105,6 +105,6 @@ With `entry-update` (`entry.update` over RPC), pass the entry revision and one f
 
 A material entry edit advances the linked open proposals' revisions and supersedes pending and approved review rounds. Applied and Measuring proposals need a current independent hypothesis approval before result review or Kept. The edit preserves proposal dates, state and observations. Closed proposals retain the recorded review snapshots and verdicts.
 
-Mark a faithful translation in the editor or set `translation: true` in `entry-update`. The entry displays its revised text and pending confirmation. It keeps the earlier approvals and legacy exemptions while approval-dependent actions wait. An independent project thread can list pending entries with `entry-list --input '{"translationPending":true}'`, compare the current values to `pendingTranslation.before` in `entry-history`, and confirm or reject up to 25 entries in one `entry-review-translations` call. Confirmed translations carry reviews forward. Rejected translations keep the edited text and follow the material-edit review rules.
+Mark a faithful translation in the editor or set `translation: true` in `entry-update`. The entry displays its revised text and pending confirmation. It keeps the earlier approvals and legacy exemptions while approval-dependent actions wait. An independent project thread can list pending entries with `entry-list --input '{"translationPending":true}'`, compare the current values to `pendingTranslation.before` in `entry-history`, and confirm or reject up to 25 entries in one `entry-review-translations` call. Confirmed translations carry forward reviews by eligible reviewers. Rejected translations keep the edited text and follow the material-edit review rules.
 
-Translation reviewers must be active threads in the entry's project. The entry author and anyone who edited the pending translation are excluded by thread ID alone. When an entry has open proposals, the reviewer also needs to meet each proposal's review rules above.
+Translation reviewers must be active threads in the entry's project. The entry author and anyone who has a recorded translation edit for the entry are excluded by thread ID. When an entry has open proposals, the reviewer also needs to meet each proposal's review rules above.

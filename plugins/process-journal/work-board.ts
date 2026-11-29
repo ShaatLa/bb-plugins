@@ -33,12 +33,8 @@ export function workBoardApi(bb: BbPluginApi) {
     projects: () => call("listProjects", {}, projectList),
     task: (id: string) => call("getTask", { taskId: id }, read),
     byKey: (key: string) => call("getTaskByKey", { taskKey: key }, read),
-    executors: async (id: string) => {
-      const { taskThreads } = await call("listTaskThreads", { taskId: id, reconcile: false },
-        z.object({ taskThreads: z.array(z.object({ threadId: z.string(), presetName: z.string() })) }));
-      // Work Board uses this preset for parent-only fallback attachments.
-      return taskThreads.filter(row => row.presetName !== "Parent thread").map(row => row.threadId);
-    },
+    executors: (id: string) => call("listTaskThreads", { taskId: id, reconcile: false },
+      z.object({ taskThreads: z.array(z.object({ threadId: z.string() })) })),
     pullRequests: (id: string) => call("listTaskPullRequests", { taskId: id }, pullRequests),
     create: (input: { projectId: string; idempotencyKey: string; title: string; description: string; dueDate: string | null }) =>
       call("createTask", input, mutation),

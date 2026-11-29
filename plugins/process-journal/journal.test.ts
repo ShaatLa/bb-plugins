@@ -216,7 +216,6 @@ it("atomically reviews entries with mixed outcomes and refuses stale or conflict
   const translations = [{ entryId: p.entryId, revision: 2, verdict: "rejected" },
     { entryId: orphan.id, revision: 2, verdict: "confirmed" }] as const;
   const decision = methods["entry.reviewTranslations"].input.parse({ projectId, translations, feedback: "Checked the original and the edit" });
-  store.reviews.lineage(translatorReviewer, [manager, other]);
   for (const conflict of [manager, other]) {
     expect(() => store.reviewTranslations(decision, conflict, verified(conflict))).toThrow("independent");
   }
@@ -826,30 +825,36 @@ it("gates Applied on the approved content and records changes requested and Russ
   expect(store.reviews.approval(rescheduled, "hypothesis")?.version).toBe(2);
 });
 
-it("blocks author descendants and linked executors, and reassigns pending review explicitly", () => {
-  const { store, add } = setup();
+it("allows a participant's child and refuses direct conflicts when assigning a pending review", () => {
+  const { db, store, add } = setup();
   const author = "thr_author";
-  const p = add({}, author);
-  const child = "thr_child", root = "thr_intermediate", executor = "thr_executor";
-  store.reviews.lineage(child, [root]);
-  store.reviews.lineage(root, [author]);
-  store.reviews.lineage(child, [replacement]);
+  const initial = add({}, author);
+  const p = store.insertProposal(methods["proposal.add"].input.parse({
+    projectId, entryId: initial.entryId, proposal: {
+      title: "Check the reminder", hypothesis: initial.hypothesis, metric, deadlineAt: initial.deadlineAt,
+      rollbackCondition: initial.rollbackCondition,
+    },
+  }), manager);
+  const child = "thr_child", participant = "thr_participant", executor = "thr_executor";
+  store.reviews.participant(p, participant);
+  db.prepare("INSERT INTO proposal_review_ancestry VALUES (?,?)").run(child, participant);
   const assign = (reviewerId: string, generation = 0) => ({
     ...ref(p), reviewerId, generation, reason: "Independent reviewer",
   });
-  for (const candidate of [manager, author, child]) {
+  for (const candidate of [manager, author, participant]) {
     expect(() => store.reviews.assign(assign(candidate), manager, identity(store, p, candidate))).toThrow("independent");
   }
   expect(() => store.reviews.assign(assign(executor), manager, { ...identity(store, p, executor), executors: [executor] }))
     .toThrow("independent");
-  const first = requestReview(store, p, "hypothesis");
+  const first = requestReview(store, p, "hypothesis", child);
+  expect(first).toMatchObject({ reviewerId: child, status: "pending" });
   expect(() => store.reviews.assign(assign(replacement, first.generation), other, identity(store, p, replacement)))
     .toThrow("manager thread");
   const changed = store.reviews.assign(assign(replacement, first.generation), manager, identity(store, p, replacement));
   expect(changed.hypothesis).toEqual({ version: 2, status: "pending" });
   expect(store.reviews.rounds(p).find(round => round.version === 1)?.status).toBe("superseded");
   expect(() => store.reviews.decide({ projectId, proposalId: p.id, stage: "hypothesis", version: first.version,
-    generation: first.generation, verdict: "approved", feedback: "Old reviewer" }, reviewer, identity(store, p)))
+    generation: first.generation, verdict: "approved", feedback: "Old reviewer" }, child, identity(store, p, child)))
     .toThrow("no longer pending");
   const second = add();
   expect(requestReview(store, second, "hypothesis", replacement)).toMatchObject({

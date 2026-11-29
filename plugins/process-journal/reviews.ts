@@ -102,10 +102,6 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
     if (!actor.startsWith("thr_")) return;
     db.prepare("INSERT OR IGNORE INTO proposal_review_executors VALUES (?,?,?)").run(p.projectId, p.id, actor);
   }
-  function lineage(child: string, ancestors: string[]) {
-    const insert = db.prepare("INSERT OR IGNORE INTO proposal_review_ancestry VALUES (?,?)");
-    for (const parent of new Set(ancestors)) if (child !== parent) insert.run(child, parent);
-  }
   const recordLinkedExecutors = db.transaction((p: Proposal, executors: string[]) => {
     if (!executors.length) return;
     const known = db.prepare(`SELECT 1 FROM timeline WHERE project=? AND proposal=? AND kind='review'
@@ -118,19 +114,17 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
       }
     }
   });
+  function entryConflict(e: Entry, reviewerId: string) {
+    if (e.createdBy === reviewerId) return true;
+    return !!db.prepare(`SELECT 1 FROM entry_edits WHERE project=? AND entry=?
+      AND json_extract(body,'$.translation')=1 AND json_extract(body,'$.actor')=? LIMIT 1`)
+      .get(e.projectId, e.id, reviewerId);
+  }
   function conflicts(p: Proposal, reviewerId: string, additional?: string) {
-    if (reviewerId === p.managerId) return true;
-    // The manager is recorded as a participant even when they only assigned the work.
-    return !!db.prepare(`WITH RECURSIVE ancestry(thread) AS (
-      SELECT @reviewer UNION SELECT a.parent FROM proposal_review_ancestry a JOIN ancestry x ON x.thread=a.child
-    ) SELECT 1 FROM ancestry WHERE (thread <> @manager OR EXISTS (
-      SELECT 1 FROM timeline WHERE project=@project AND proposal=@proposal AND kind='review'
-        AND json_extract(body,'$.actor')='Work Board' AND json_extract(body,'$.message')=@managerEvidence
-    )) AND (thread = @executor OR thread IN (
-      SELECT thread FROM proposal_review_executors WHERE project=@project AND proposal=@proposal
-    ))`)
-      .get({ reviewer: reviewerId, manager: p.managerId, managerEvidence: executorEvidence(p.managerId),
-        executor: additional ?? "", project: p.projectId, proposal: p.id });
+    return reviewerId === p.managerId || reviewerId === additional
+      || entryConflict(entry(p.projectId, p.entryId), reviewerId)
+      || !!db.prepare("SELECT 1 FROM proposal_review_executors WHERE project=? AND proposal=? AND thread=?")
+        .get(p.projectId, p.id, reviewerId);
   }
   function independent(p: Proposal, identity: ReviewIdentity, additional?: string) {
     const current = links(p.projectId, p.id).map(link => link.taskId).sort();
@@ -312,6 +306,6 @@ export function createReviewStore({ db, now, entry, reviewEntry, entryHashesEqui
     db.prepare(`UPDATE proposal_reviews SET body=json_set(body,'$.delivery','uncertain')
       WHERE json_extract(body,'$.delivery')='sending'`).run();
   }
-  return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, independent, lineage, participant, recordLinkedExecutors,
+  return { assign, submit, decide, summary, rounds, assignment, latest, approval, guard, independent, entryConflict, participant, recordLinkedExecutors,
     proposalEdited, retireExperiment, retireClosed, pending, wanted, save, notified, recover };
 }

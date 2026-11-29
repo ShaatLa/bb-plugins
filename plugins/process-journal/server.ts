@@ -85,28 +85,11 @@ export default function plugin(bb: BbPluginApi) {
       return result;
     },
   });
-  const rememberParent = ({ id, parentThreadId }: Awaited<ReturnType<typeof thread>>, former?: string | null) => {
-    store.reviews.lineage(id, [parentThreadId, former].filter((value): value is string => !!value));
-  };
-  bb.events.on("thread.created", ({ thread }) => rememberParent(thread));
-  bb.events.on("experimental_thread.parentChanged", ({ thread, previousParentThreadId }) => rememberParent(thread, previousParentThreadId));
-
-  async function verifyLineage(projectId: string, reviewerId: string, active: boolean) {
-    const target = await thread(reviewerId);
-    requireCondition(target.projectId === projectId && (!active || reachable(target, projectId)),
-      "reviewer_unverified", "Reviewer must be an eligible project thread");
-    // A recorded verdict already has verified ancestry. Archiving may detach the thread.
-    if (!active && target.archivedAt != null) return;
-    const ancestry = await bb.sdk.threads.experimental_listAncestors({ threadIds: [reviewerId] });
-    const lineage = ancestry.threads.find(candidate => candidate.threadId === reviewerId);
-    requireCondition(lineage, "reviewer_unverified", "Reviewer ancestry is unavailable");
-    store.reviews.lineage(reviewerId, lineage.ancestorIds);
-  }
   async function verifyReviewer(p: Proposal, reviewerId: string, active: boolean, recordEvidence = true): Promise<ReviewIdentity> {
     const links = store.links(p.projectId, p.id).map(link => link.taskId).sort();
     try {
-      const [, ...attachments] = await Promise.all([
-        verifyLineage(p.projectId, reviewerId, active),
+      const [target, ...attachments] = await Promise.all([
+        thread(reviewerId),
         ...links.map(async id => {
           const { task } = await boardApi.task(id);
           requireCondition(task?.projectId === store.config(p.projectId).boardProject,
@@ -114,12 +97,14 @@ export default function plugin(bb: BbPluginApi) {
           return boardApi.executors(id);
         }),
       ] as const);
-      const executors = attachments.flat();
+      requireCondition(target.projectId === p.projectId && (!active || reachable(target, p.projectId)),
+        "reviewer_unverified", "Reviewer must be an eligible project thread");
+      const executors = attachments.flatMap(({ taskThreads }) => taskThreads.map(row => row.threadId));
       if (recordEvidence) store.reviews.recordLinkedExecutors(p, executors);
       return { reviewerId, links, executors };
     } catch (error) {
       if (error instanceof JournalError) throw error;
-      throw new JournalError("reviewer_unverified", "Could not verify reviewer and linked-thread ancestry. Try again");
+      throw new JournalError("reviewer_unverified", "Could not verify the reviewer or linked Work Board threads. Try again");
     }
   }
   async function verifyApproval(p: Proposal, stage: ReviewStage) {

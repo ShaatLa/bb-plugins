@@ -17,7 +17,7 @@ Supply a JSON object in `--input`. Output is JSON. Get the current revision with
 | `entry-list` | Optional `unproposed`, `translationPending`, `limit` and `offset`. |
 | `entry-update` | `entryId`, entry `revision`, and `patch` with one of `title`, `failure`, `gap` or `links`. Use `[]` to clear links. Mark a faithful translation with optional `translation: true`. Reload after `stale_revision`. |
 | `entry-history` | `entryId`, optional `beforeRevision` and `limit` (1–50, default 25). Follow `nextBeforeRevision`. For a pending translation, compare `pendingTranslation.before` with the latest entry before deciding. |
-| `entry-review-translations` | From an independent active project thread, pass `translations` (1–25 items with `entryId`, entry `revision` and `verdict` of `confirmed` or `rejected`) and optional `feedback`. A confirmed translation preserves approvals. A rejected translation follows the ordinary material-edit review rules. |
+| `entry-review-translations` | From an independent active project thread, pass `translations` (1–25 items with `entryId`, entry `revision` and `verdict` of `confirmed` or `rejected`) and optional `feedback`. A confirmed translation preserves approvals by eligible reviewers. A rejected translation follows the ordinary material-edit review rules. |
 | `proposal-add` | `entryId`, `proposal`, optional `runId`. |
 | `list` | Optional `managerId`, `state`, `view` (`board` or `history`), `range` (`week`, `month`, `quarter`), `overdue`, `limit` and `offset`. Follow `nextOffset`. |
 | `proposal-detail` | `proposalId` and optional timeline cursor `before`. |
@@ -43,11 +43,11 @@ Read `bb process-journal config get boardDisplay --project proj_example` for the
 
 ## Independent review
 
-Before Applied, get an independent hypothesis approval covering the incident, fix, metric and rollback condition. Choose an existing same-project thread that did not author, manage or execute the proposal. The current manager may start the reviewer thread. Ancestry from other recorded participants or a verified Work Board executor still conflicts. Once Measuring has evidence, get a result approval before Kept. Submit exact observation IDs, including qualitative notes with links when applicable. Use the submitted snapshot, not the live metric view, when reviewing. Use the latest stage version and generation from the proposal detail. If a substantive edit invalidates a review, submit a new version. Older Applied and Measuring proposals can review the measured result using their existing experiment. Work Board reconciliation applies a completed linked fix only when its hypothesis has a current approval.
+Before Applied, get an independent hypothesis approval covering the incident, fix, metric and rollback condition. Choose an existing active same-project thread. Exclude the entry author, anyone with a recorded translation edit for the entry, the manager, recorded proposal participants and verified linked Work Board executors. Ancestors and descendants are eligible when their own thread ID does not conflict. Once Measuring has evidence, get a result approval before Kept. Submit exact observation IDs, including qualitative notes with links when applicable. Use the submitted snapshot, not the live metric view, when reviewing. Use the latest stage version and generation from the proposal detail. If a substantive edit invalidates a review, submit a new version. Older Applied and Measuring proposals can review the measured result using their existing experiment. Work Board reconciliation applies a completed linked fix only when its hypothesis has a current approval.
 
 A reviewer thread can review several proposals if it meets the independence rules for each. A recorded approval survives the reviewer's archival, subject to the usual validity checks.
 
-For translation review, compare the reviewer's thread ID with the entry author and pending translation editors. Linked open proposals also apply their proposal-review rules. Work Board's `Parent thread` fallback is skipped when collecting new linked-fix executor evidence.
+For translation review, compare the reviewer's thread ID with the entry author and anyone with a recorded translation edit. Linked open proposals also apply their proposal-review rules. All linked Work Board fix attachments count as executor evidence regardless of preset name.
 
 ## Escalation and scheduled reviews
 
