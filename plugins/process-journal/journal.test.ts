@@ -3,7 +3,7 @@ import Database from "better-sqlite3";
 import { afterEach, expect, it, vi } from "vitest";
 import { configSchema, methods, type Proposal } from "./contract";
 import { boardDisplayMigration, createStore, effectId, entryEditMigration, versionOne } from "./store";
-import { reviewMigration } from "./reviews";
+import { entryFingerprint, reviewMigration } from "./reviews";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActions, ownerNoticeMigration } from "./notice-actions";
 import { createSweep, measureCommand, type Transport } from "./sweep";
@@ -163,10 +163,11 @@ it("audits a shared entry atomically and supersedes only open proposals' materia
   expect(store.reviews.summary(store.proposal(projectId, next.id)).hypothesis?.status).toBe("superseded");
 });
 
-it("carries approved hypothesis and result snapshots through two verified translations", () => {
+it.each(["confirmed", "rejected"] as const)("requires fresh proposal review after a translation is %s", verdict => {
   const { db, store, measuring, add } = setup();
   const measured = store.measure({ ...ref(measuring(add())), observation: { value: 0 } }, manager);
   const result = approve(store, measured, "result");
+  db.prepare("INSERT INTO proposal_review_legacy VALUES (?,?)").run(projectId, measured.id);
   const original = store.entry(projectId, measured.entryId);
   const currentProposal = () => store.proposal(projectId, measured.id);
   const edit = (revision: number, failure: string) => store.updateEntry({ projectId, entryId: original.id,
@@ -183,22 +184,48 @@ it("carries approved hypothesis and result snapshots through two verified transl
   expect(() => requestReview(store, pending, "hypothesis")).toThrow("translation needs independent confirmation");
   expect(() => store.transition({ ...ref(pending), transition: { state: "kept", reason: "Keep this fix" } }, manager,
     result, hypothesisIdentity(store, pending))).toThrow("translation needs independent confirmation");
-  const accepted = confirmEntry(store, original.id, secondField.revision, [pending]);
+  const accepted = confirmEntry(store, original.id, secondField.revision, [pending], verdict);
   expect(accepted.translationPending).toBeUndefined();
-  const spelling = edit(accepted.revision, "Se saltó una comprobación");
-  expect(store.reviews.approval(currentProposal(), "result")?.version).toBe(result.version);
-  confirmEntry(store, original.id, spelling.revision, [currentProposal()]);
   const restarted = createStore(db, store.now);
   const after = currentProposal();
-  expect(restarted.reviews.approval(after, "hypothesis")?.snapshot.experiment.entry.failure).toBe(original.failure);
-  expect(restarted.reviews.approval(after, "result")).toMatchObject({ version: result.version, snapshot: { hypothesisVersion: 1 } });
-  expect(after).toMatchObject({ obligation: measured.obligation, deadlineAt: measured.deadlineAt, checkAt: measured.checkAt });
-  const anotherResult = requestReview(restarted, after, "result");
-  expect(anotherResult.snapshot.experiment.entry.failure).toBe(spelling.failure);
-  expect(createStore(db, store.now).reviews.summary(after).result?.status).toBe("pending");
-  store.updateEntry({ projectId, entryId: original.id, revision: spelling.revision + 1,
-    patch: { failure: original.failure } }, other);
-  expect(restarted.reviews.summary(currentProposal())).toMatchObject({ hypothesis: { status: "superseded" }, result: { status: "superseded" } });
+  expect(after).toMatchObject({ state: "measuring", revision: pending.revision + 1, obligation: measured.obligation,
+    deadlineAt: measured.deadlineAt, checkAt: measured.checkAt });
+  expect(restarted.reviews.summary(after)).toMatchObject({
+    legacy: false, hypothesis: { status: "superseded" }, result: { status: "superseded", version: result.version },
+  });
+  expect(restarted.reviews.latest(after, "hypothesis")).toMatchObject({
+    verdict: "approved", snapshot: { experiment: { entry: { failure: original.failure } } },
+  });
+  expect(restarted.measured(projectId, after.id)).toBe(true);
+  expect(() => requestReview(restarted, after, "result")).toThrow("independent approval");
+  expect(approve(restarted, after, "hypothesis").version).toBe(2);
+  const newResult = requestReview(restarted, after, "result");
+  expect(newResult.snapshot).toMatchObject({
+    experiment: { entry: { failure: accepted.failure, gap: accepted.gap } }, hypothesisVersion: 2,
+    observations: [{ observation: { value: 0 } }],
+  });
+});
+
+it("honors equivalence from an older release until a new translation is decided", () => {
+  const { db, store, add } = setup();
+  const proposal = add();
+  approve(store, proposal, "hypothesis");
+  const original = store.entry(projectId, proposal.entryId);
+  const edit = (revision: number, failure: string) => store.updateEntry({ projectId, entryId: original.id,
+    revision, patch: { failure }, translation: true }, other);
+  const previousTranslation = edit(1, "Se omitió una comprobación");
+  const remember = db.prepare("INSERT INTO entry_review_hashes VALUES (?,?,?)");
+  remember.run(projectId, original.id, entryFingerprint(original));
+  remember.run(projectId, original.id, entryFingerprint(previousTranslation));
+  db.prepare("UPDATE entries SET body=json_remove(body,'$.translationPending') WHERE project=? AND id=?").run(projectId, original.id);
+  db.prepare("DELETE FROM entry_pending_translations WHERE project=? AND entry=?").run(projectId, original.id);
+  const reopened = createStore(db, store.now);
+  const current = () => reopened.proposal(projectId, proposal.id);
+  expect(reopened.reviews.approval(current(), "hypothesis")?.version).toBe(1);
+  const nextTranslation = edit(previousTranslation.revision, original.failure);
+  confirmEntry(reopened, original.id, nextTranslation.revision, [current()]);
+  expect(reopened.reviews.latest(current(), "hypothesis")).toMatchObject({ status: "superseded", verdict: "approved" });
+  expect(db.prepare("SELECT hash FROM entry_review_hashes WHERE project=? AND entry=?").all(projectId, original.id)).toEqual([]);
 });
 
 it("atomically reviews entries with mixed outcomes and refuses stale or conflicted batches", () => {
@@ -534,6 +561,9 @@ it("recovers a fix create after response loss and applies a proposal once on con
   await board.reconcile(projectId, store.config(projectId));
   expect(store.proposal(projectId, p.id).state).toBe("proposed");
   confirmEntry(store, p.entryId, pending.revision, [store.proposal(projectId, p.id)]);
+  await board.reconcile(projectId, store.config(projectId));
+  expect(store.proposal(projectId, p.id).state).toBe("proposed");
+  approve(store, store.proposal(projectId, p.id), "hypothesis");
   await board.reconcile(projectId, store.config(projectId));
   await board.reconcile(projectId, store.config(projectId));
   expect(store.proposal(projectId, p.id).state).toBe("applied");
@@ -961,9 +991,7 @@ it("upgrades existing experiments without changing their proposal bodies or requ
   approve(upgraded, measured, "result");
   const translation = upgraded.updateEntry({ projectId, entryId: p.entryId, revision: 1, translation: true,
     patch: { gap: "La lista no tenía responsable" } }, manager);
-  const confirmed = confirmEntry(upgraded, p.entryId, translation.revision, [upgraded.proposal(projectId, p.id)]);
-  expect(upgraded.reviews.summary(upgraded.proposal(projectId, p.id))).toMatchObject({ legacy: true, result: { status: "approved" } });
-  upgraded.updateEntry({ projectId, entryId: p.entryId, revision: confirmed.revision, patch: { gap: "Earlier checklist omitted a step" } }, manager);
+  confirmEntry(upgraded, p.entryId, translation.revision, [upgraded.proposal(projectId, p.id)]);
   const current = upgraded.proposal(projectId, p.id);
   expect(upgraded.reviews.summary(current)).toMatchObject({ legacy: false, result: { status: "superseded" } });
   expect(() => requestReview(upgraded, current, "result")).toThrow("independent approval");

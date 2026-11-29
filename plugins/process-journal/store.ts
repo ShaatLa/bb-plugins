@@ -6,7 +6,7 @@ import {
 } from "./contract";
 import { proposalMissingMessage, requireCondition } from "./errors";
 import { createNoticeStore } from "./notice-actions";
-import { createReviewStore, entryContentChanged, entryFingerprint, type ReviewIdentity } from "./reviews";
+import { createReviewStore, entryContentChanged, type ReviewIdentity } from "./reviews";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { cutoff, occurrence } from "./time";
 
@@ -134,6 +134,7 @@ export function createStore(db: Database, now: () => number = Date.now) {
   }
   function entryHashesEquivalent(project: string, id: string, a: string, b: string) {
     if (a === b) return true;
+    // A prior release could carry approval across confirmed translations.
     const row = db.prepare("SELECT count(*) AS count FROM entry_review_hashes WHERE project=? AND entry=? AND hash IN (?, ?)")
       .get(project, id, a, b) as { count: number };
     return row.count === 2;
@@ -316,24 +317,18 @@ export function createStore(db: Database, now: () => number = Date.now) {
           "stale_review", "Linked proposals changed. Reload the translation");
         reviews.independent(p, verified.identity);
       }
-      return { ...scope, editors, verdict: item.verdict };
+      return { current: scope.current, linked: scope.linked, editors, verdict: item.verdict };
     });
     const at = now();
-    return { entries: checked.map(({ current, pending, linked, editors, verdict }) => {
+    return { entries: checked.map(({ current, linked, editors, verdict }) => {
       const next = { ...current, revision: current.revision + 1 };
       clearPending(next);
-      if (verdict === "confirmed") {
-        const remember = db.prepare("INSERT OR IGNORE INTO entry_review_hashes VALUES (?,?,?)");
-        remember.run(i.projectId, next.id, entryFingerprint({ ...current, ...pending.before }));
-        remember.run(i.projectId, next.id, entryFingerprint(current));
-      } else {
-        clearEntryEquivalence(next);
-      }
+      clearEntryEquivalence(next);
       const audit = { revision: next.revision, at, actor, field: "translation", verdict, ...(i.feedback && { feedback: i.feedback }) } as const;
       saveEntry(next, audit);
       const message = `Entry translation ${verdict} (revision ${next.revision})`;
       recordEntryChange(linked, audit, { kind: "entry_translation", message: i.feedback ? `${message}\n${i.feedback}` : message },
-        true, verdict === "rejected" ? editors : undefined);
+        true, editors);
       return next;
     }) };
   });

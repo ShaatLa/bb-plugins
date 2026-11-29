@@ -195,13 +195,18 @@ it("shares config, authenticated CLI attribution, persisted state and RPC reads"
     const afterTranslation = await harness.callRpc("proposal.detail", { projectId, proposalId: ref.proposalId }) as {
       proposal: Proposal; events: { message: string }[]; review: { hypothesis: { status: string } };
     };
-    expect(afterTranslation.review.hypothesis.status).toBe("approved");
+    expect(afterTranslation.review.hypothesis.status).toBe("superseded");
     expect(afterTranslation.events.map(event => event.message)).toEqual(expect.arrayContaining([
       `Verified linked fix executor: ${threadId}`, `Verified linked fix executor: ${attached}`,
     ]));
     translatorArchived = false;
     expect(await cli("review-assign", { ...assign, revision: afterTranslation.proposal.revision, generation: 1, reviewerId: translator }))
       .toMatchObject({ exitCode: 1, body: { error: { code: "reviewer_conflict" } } });
+    expect(await cli("review-submit", {
+      ...ref, revision: afterTranslation.proposal.revision, generation: 1, baseVersion: 1, submission: { stage: "hypothesis" },
+    })).toMatchObject({ exitCode: 0, body: { version: 2, status: "pending" } });
+    expect(await cli("review-decide", { ...verdict, version: 2 }, reviewerId))
+      .toMatchObject({ exitCode: 0, body: { status: "approved" } });
     const measuring = await cli("proposal-transition", {
       ...ref, revision: afterTranslation.proposal.revision, transition: {
         state: "measuring", reason: "Observe the result", checkAt: Date.now() + 30_000, deadlineAt: Date.now() + 100_000,

@@ -4,7 +4,7 @@ import type { z } from "zod";
 import { boardDisplaySchema, type BoardColumnDisplay } from "./board-display-contract";
 import type { methods, rpcContract } from "./contract";
 import { JournalCheckbox, JournalSelect } from "./controls";
-import { EntryEditor } from "./entry-editor";
+import { EntryDetail } from "./entry-detail";
 import { proposalMissingMessage } from "./errors";
 import { forgetPanelProposal, journalPanelTab, openJournalProposal, useJournalPanelReturn } from "./journal-panel";
 import { isOpen, states, type BoardState, type State } from "./states";
@@ -554,7 +554,7 @@ function ProposalDetail({ project, id, columns, stamp, refresh, onResume }: {
       <div className="min-w-0 space-y-3">
         <section className={detailPanel} aria-label="Process failure">
           <h3 className={detailHeading}>Process failure</h3>
-          <EntryEditor key={entry.id} entry={entry} date={date} refresh={refresh}
+          <EntryDetail key={entry.id} entry={entry} date={date}
             renderLinks={links => <ProposalEvidenceLinks links={links} threadId={p.managerId} />} />
         </section>
         <section className={detailPanel} aria-label="Fix hypothesis">

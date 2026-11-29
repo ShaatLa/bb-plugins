@@ -17,7 +17,7 @@ Supply a JSON object in `--input`. Output is JSON. Get the current revision with
 | `entry-list` | Optional `unproposed`, `translationPending`, `limit` and `offset`. |
 | `entry-update` | `entryId`, entry `revision`, and `patch` with one of `title`, `failure`, `gap` or `links`. Use `[]` to clear links. Mark a faithful translation with optional `translation: true`. Reload after `stale_revision`. |
 | `entry-history` | `entryId`, optional `beforeRevision` and `limit` (1–50, default 25). Follow `nextBeforeRevision`. For a pending translation, compare `pendingTranslation.before` with the latest entry before deciding. |
-| `entry-review-translations` | From an independent active project thread, pass `translations` (1–25 items with `entryId`, entry `revision` and `verdict` of `confirmed` or `rejected`) and optional `feedback`. A confirmed translation preserves approvals by eligible reviewers. A rejected translation follows the ordinary material-edit review rules. |
+| `entry-review-translations` | From an independent active project thread, pass `translations` (1–25 items with `entryId`, entry `revision` and `verdict` of `confirmed` or `rejected`) and optional `feedback`. Either verdict supersedes earlier reviews on linked open proposals. The manager submits a fresh hypothesis review. |
 | `proposal-add` | `entryId`, `proposal`, optional `runId`. |
 | `list` | Optional `managerId`, `state`, `view` (`board` or `history`), `range` (`week`, `month`, `quarter`), `overdue`, `limit` and `offset`. Follow `nextOffset`. |
 | `proposal-detail` | `proposalId` and optional timeline cursor `before`. |
