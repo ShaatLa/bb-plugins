@@ -44,3 +44,10 @@ it.each([
  if(!animated) expect(slot.container.querySelector('[class^="ar-"]')).toBeNull();
  vi.unstubAllGlobals();
 });
+// Without its own layout root the robot's frames lay out the whole page (measured: several times the CPU).
+it('the robot is its own layout root, sized on the wrapper', () => {
+ const slot = renderSlot({ component: () => <RobotLoader className="h-8" label="Working" activity="wait" /> }, {});
+ const wrapper = slot.getByRole('img', { name: 'Working' });
+ expect(wrapper.className.split(' ')).toEqual(expect.arrayContaining(['block', 'aspect-[44/28]', '[contain:strict]', 'h-8']));
+ expect(wrapper.querySelector('svg')!.getAttribute('class')).toBe('size-full overflow-visible');
+});

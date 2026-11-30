@@ -401,8 +401,10 @@ export function RobotLoader({ className = 'h-5', label = 'Still working', activi
   const current = useContext(ActivityContext), shown = activity ?? current;
   // The fix scene picks its tool once per robot, at random.
   const [fix] = useState<'hammer' | 'wrench'>(() => Math.random() < .5 ? 'hammer' : 'wrench');
-  return <span role="img" aria-label={label} data-activity={shown} data-animated={animated} className="inline-flex items-center">
-    <svg aria-hidden viewBox="-10 -6 44 28" className={`w-auto overflow-visible ${className}`} fill="none" stroke="currentColor" strokeWidth=".9" strokeLinecap="round" strokeLinejoin="round">
+  // Blink lays SVG transforms out, so each animation frame would lay out the whole page; a sized block with
+  // contain: strict is its own layout root and keeps that work to the robot. Every scene stays inside the viewBox.
+  return <span role="img" aria-label={label} data-activity={shown} data-animated={animated} className={`block aspect-[44/28] [contain:strict] ${className}`}>
+    <svg aria-hidden viewBox="-10 -6 44 28" className="size-full overflow-visible" fill="none" stroke="currentColor" strokeWidth=".9" strokeLinecap="round" strokeLinejoin="round">
       {animated ? <><style>{css}</style><Scene activity={shown} fix={fix} /></> : <g>{front}</g>}
     </svg></span>;
 }
