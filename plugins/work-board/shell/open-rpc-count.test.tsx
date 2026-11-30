@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, waitFor } from "@testing-library/react";
+import { cleanup } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -16,6 +16,8 @@ afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
+const QUIET_MS = 300;
+
 /** Opens a page of a project with a few cards and counts what the page asks the server for while it opens. */
 async function openAndCount(subPath: (projectId: string, taskKey: string) => string) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -26,18 +28,30 @@ async function openAndCount(subPath: (projectId: string, taskKey: string) => str
   const task = store.tasks.createTask({ projectId: project.id, title: "Open work", status: "todo" });
   store.tasks.createTask({ projectId: project.id, title: "More work", status: "todo" });
   const calls: { method: string; key: string }[] = [];
+  let pending = 0;
+  let lastCallAt = Date.now();
   // A server answers in milliseconds, not instantly: components that mount together overlap on the same read.
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, async (input: unknown) => {
     calls.push({ method, key: JSON.stringify([method, input]) });
-    await new Promise((resolve) => setTimeout(resolve, 60));
-    return harness.callRpc(method, input);
+    lastCallAt = Date.now();
+    pending++;
+    try {
+      await new Promise((resolve) => setTimeout(resolve, 60));
+      return await harness.callRpc(method, input);
+    } finally {
+      pending--;
+      lastCallAt = Date.now();
+    }
   }]));
   const sdk = { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_example" }), list: async () => [] } };
   const slot = renderSlot(app.navPanels[0]!, { subPath: subPath(project.id, task.key) }, { rpc, sdk, experimental_panel: { openTab: () => true } });
   await slot.findAllByText("Open work");
-  // Let every read of the open settle, including the ones that wait for another read.
-  let seen = -1;
-  await waitFor(() => { const before = seen; seen = calls.length; expect(seen).toBe(before); }, { interval: 300, timeout: 8000 });
+  // The open is over when nothing is in flight and nothing has been asked or answered for a quiet period: later reads wait for earlier ones.
+  const deadline = Date.now() + 15_000;
+  while (pending > 0 || Date.now() - lastCallAt < QUIET_MS) {
+    if (Date.now() > deadline) throw new Error(`the open did not settle: ${pending} reads pending`);
+    await new Promise((resolve) => setTimeout(resolve, 50));
+  }
   return calls;
 }
 
@@ -48,11 +62,12 @@ const sameReads = (calls: { method: string; key: string }[]) => {
 };
 
 it.each([
-  ["board", (projectId: string) => `${projectId}?view=board`],
-  ["task panel", (_projectId: string, taskKey: string) => `task/${taskKey}`],
-])("opening the %s asks for each read once", async (_name, subPath) => {
+  // The board asks for the queue once: the board and its header menu share one read. A task opened without a queue asks for none.
+  ["board", (projectId: string) => `${projectId}?view=board`, 1],
+  ["task panel", (_projectId: string, taskKey: string) => `task/${taskKey}`, 0],
+])("opening the %s asks for each read once", async (_name, subPath, queueReads) => {
   const calls = await openAndCount(subPath);
-  // The queue is one read, shared by the board, the header menu and the card block; a task list is read once per query.
-  expect(calls.filter((call) => call.method === "queueList").length).toBeLessThanOrEqual(1);
+  expect(calls.filter((call) => call.method === "queueList").length).toBe(queueReads);
+  // A task list is read once per query.
   expect(sameReads(calls.filter((call) => call.method === "queueList" || call.method === "listTasks"))).toEqual([]);
 });

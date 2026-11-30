@@ -5,13 +5,15 @@ import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 
 const app = await loadPluginApp(() => import("../app"));
 const { useTasksQuery, useTasksRpc } = await import("./data.js");
-const { TasksRefreshProvider } = await import("./refresh.js");
+const { TasksRefreshProvider, useTasksRefresh } = await import("./refresh.js");
 afterEach(() => cleanup());
 
 let rpc: ReturnType<typeof useTasksRpc>;
+let refresh: () => void;
 /** Mounts the shared read cache and a query that listens to both channels under test. */
 function Probe() {
   rpc = useTasksRpc();
+  refresh = useTasksRefresh().refresh;
   useTasksQuery(async () => 1, ["comments:changed", "settings:changed"]);
   return null;
 }
@@ -53,17 +55,43 @@ describe("shared reads", () => {
     expect(await overlappingReads(() => rpc.call("listLocks", { projectId: "p" }))).toBe(1);
   });
 
-  it("hands a settled queue read to the same read a beat later, until an event or a write clears it", async () => {
-    let calls = 0;
+  /** Mounts the queue read under test; `queueList` counts the reads that reach the server. */
+  async function queueMount() {
+    cleanup();
+    let reads = 0;
     const slot = renderSlot({ ...app.navPanels[0]!, component: Mounted }, { subPath: "" }, {
-      rpc: { queueList: async () => { calls++; return { queues: [] }; }, getChecksStatus: async () => ({}) } as never,
+      rpc: {
+        queueList: async () => { reads++; return { queues: [] }; },
+        queueAdd: async () => ({}),
+        getChecksStatus: async () => ({}),
+      } as never,
     });
     await waitFor(() => expect(rpc).toBeDefined());
-    await rpc.call("queueList", { projectId: "p" });
-    await rpc.call("queueList", { projectId: "p" });
-    expect(calls).toBe(1);
-    slot.emitRealtime("tasks:changed", { taskId: "x" });
-    await rpc.call("queueList", { projectId: "p" });
-    expect(calls).toBe(2);
+    const read = () => rpc.call("queueList", { projectId: "p" });
+    await read();
+    await read();
+    expect(reads).toBe(1);
+    return { slot, read, reads: () => reads };
+  }
+
+  it("hands a settled queue read to the same read a beat later", async () => {
+    const { read, reads } = await queueMount();
+    await read();
+    expect(reads()).toBe(1);
+  });
+
+  it.each([
+    ["an event", (mounted: Awaited<ReturnType<typeof queueMount>>) => mounted.slot.emitRealtime("tasks:changed", { taskId: "x" })],
+    ["a write", (mounted: Awaited<ReturnType<typeof queueMount>>) => rpc.call("queueAdd" as never, { taskId: "t", start: true, actor: "a" } as never)],
+    ["a manual refresh", async () => { refresh(); }],
+    ["a reconnect", async (mounted: Awaited<ReturnType<typeof queueMount>>) => {
+      await mounted.slot.behavior.setRealtimeConnectionState("connecting");
+      await mounted.slot.behavior.setRealtimeConnectionState("connected");
+    }],
+  ])("does not serve a settled queue read after %s", async (_name, invalidate) => {
+    const mounted = await queueMount();
+    await invalidate(mounted);
+    await mounted.read();
+    expect(mounted.reads()).toBeGreaterThan(1);
   });
 });
