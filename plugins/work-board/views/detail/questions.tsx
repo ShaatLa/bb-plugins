@@ -323,7 +323,6 @@ function QuestionAnswer({
     >
       <legend className="max-w-full p-0 text-sm font-medium break-words">
         <LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">{question.kind === "check" ? "Check" : "Decision"}</span>
-        {question.spec ? <span className="ml-1 rounded border px-1 text-xs text-muted-foreground">Understanding</span> : null}
       </legend>
       {question.steps.length ? (
         <ol aria-label="How to check" className="list-decimal space-y-1 pl-6 text-sm">
@@ -347,7 +346,7 @@ function QuestionAnswer({
             checked={selected.includes(option.id)}
             onChange={(event) => {
               // A check keeps its comment next to the verdict; a single-choice decision is an option or text, not both.
-              if (question.mode === "single" && question.kind !== "check" && !question.spec) { setOther(false); setText(""); }
+              if (question.mode === "single" && question.kind !== "check") { setOther(false); setText(""); }
               setSelected(
                 question.mode === "single"
                   ? [option.id]
@@ -381,7 +380,7 @@ function QuestionAnswer({
           onChange={(event) => {
             setText(event.target.value);
             setOther(Boolean(event.target.value.trim()));
-            if (question.mode === "single" && question.kind !== "check" && !question.spec) setSelected([]);
+            if (question.mode === "single" && question.kind !== "check") setSelected([]);
           }}
         />
         <div className="flex px-1.5 pb-1.5">

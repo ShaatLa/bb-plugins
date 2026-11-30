@@ -680,8 +680,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
       {planning !== "off" ? (
         <SwitchRow label="Spec confirmation and plan freeze" checked={project.strictPlanning === "on"} disabled={busy}
           onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
-          hint="Agents confirm their understanding before review; approved plans are frozen."
-          details="With this on, an agent posts an understanding question and submits the plan for review only after you confirm it. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (accepted only after you confirm a new understanding question)." />
+          hint="Agents need your Recap confirmation before review; approved plans are frozen." details="With this on, a plan starts with a Recap section that you confirm in the Plan card before an agent can submit it for review. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved, and the Recap is confirmed again before a full review)." />
       ) : null}
       {planning !== "off" ? (
         <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}

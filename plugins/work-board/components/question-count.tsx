@@ -3,6 +3,8 @@ import { useEffect, useRef, useMemo } from "react";
 import { taskBatches } from "../shell/task-batches";
 import { signalTaskIds } from "../shell/signal-scheduler";
 import { useTasksQuery, type TasksRpc } from "../shell/data";
+import { RECAP_WAITING_REASON, taskPlanHref } from "../shared/task-link";
+import { useOpenPlan } from "../views/plan/open";
 import { Icon } from "@/components/ui/icon";
 
 async function readCounts(rpc: TasksRpc, ids: readonly string[]) {
@@ -54,16 +56,52 @@ export function useQuestionCounts(tasks: readonly Task[], enabled = true, projec
   };
 }
 
+/** The reason a card waits on the owner while the lead asked for the Recap to be confirmed, with a link to the Plan card to act on it. */
+export function RecapRequest({ taskKey }: { taskKey: string }) {
+  const openPlan = useOpenPlan();
+  return (
+    <a
+      href={taskPlanHref(taskKey)}
+      data-testid="recap-request"
+      title={`${RECAP_WAITING_REASON}: open the plan of ${taskKey}`}
+      className="inline-flex shrink-0 items-center gap-1 px-1.5 py-px text-xs text-warning underline-offset-2 hover:underline"
+      onPointerDown={(event) => event.stopPropagation()}
+      onClick={(event) => {
+        event.preventDefault();
+        event.stopPropagation();
+        openPlan(taskKey);
+      }}
+    >
+      <Icon name="FileText" fallback="File" className="size-3" aria-hidden />
+      {RECAP_WAITING_REASON}
+    </a>
+  );
+}
+
 export function QuestionCount({
   count = 0,
   title,
   kinds,
+  recap,
+  taskKey,
+  recapLink = true,
 }: {
   count?: number;
   title?: string;
   kinds?: { decisions: number; checks: number };
+  /** The card has an open request to confirm the Recap; it is counted once in `count`. */
+  recap?: boolean;
+  taskKey?: string;
+  /** False inside a button: the request is not counted as a question, and its link is rendered by the caller beside the button (a link must not sit in a button). */
+  recapLink?: boolean;
 }) {
   if (!count) return null;
+  if (recap && taskKey) return (
+    <>
+      {recapLink ? <RecapRequest taskKey={taskKey} /> : null}
+      <QuestionCount kinds={kinds} count={count - 1} title={title} />
+    </>
+  );
   if (kinds && (kinds.decisions || kinds.checks)) return (
     <>
       {kinds.decisions > 0 && <QuestionCount count={kinds.decisions} title={title ?? `${kinds.decisions} open decisions`} />}

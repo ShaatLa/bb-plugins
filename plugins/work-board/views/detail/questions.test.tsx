@@ -324,24 +324,6 @@ describe("question and evidence UI", () => {
     expect(store.tasks.listTasks({ waitingOnOwner: true }).map(t => t.id)).toContain(task.id);
   });
 
-  it("marks an understanding question and lets the owner confirm it with a remark", async () => {
-    const { task, rpc, structured } = setup();
-    await structured.handlers.createQuestion({ kind: "decision", spec: true, askedByThread: null, taskId: task.id, prompt: "You get one table.", mode: "single", options: [] });
-    const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
-    const group = await slot.findByRole("group", { name: /You get one table\./ });
-    expect(within(group).getByText("Understanding")).toBeTruthy();
-    fireEvent.click(within(group).getByRole("radio", { name: "Confirm" }));
-    fireEvent.change(within(group).getByRole("textbox", { name: "Your answer" }), { target: { value: "Mind the rollout." } });
-    // The option stays selected next to the remark, like a check's verdict.
-    expect((within(group).getByRole("radio", { name: "Confirm" }) as HTMLInputElement).checked).toBe(true);
-    fireEvent.click(within(group).getByRole("button", { name: "Save answer" }));
-    await waitFor(() => {
-      const [saved] = structured.listQuestions(task.id);
-      expect(saved).toMatchObject({ spec: true, answerText: "Mind the rollout.", answeredBy: "You" });
-      expect(saved!.selectedOptionIds).toEqual([saved!.options[0]!.id]);
-    });
-  });
-
   it("saves an allowed custom answer and restores it in the card", async () => {
     const { task, rpc, structured } = setup();
     await structured.handlers.createQuestion({ kind: "decision", askedByThread: null,

@@ -16,11 +16,6 @@ export const READINESS_OWNER_ONLY = "check readiness is changed by the owner in 
 export const doneFromStatusesSchema = z.array(z.string().trim().min(1)).max(50).refine((ids) => new Set(ids).size === ids.length, { message: "status ids must be unique" });
 export const DONE_REVIEW_OWNER_ONLY = "done after review is changed by the owner in the project settings";
 export const READINESS_HINT = "This project checks readiness before owner checks: smoke-test what you send";
-/** The two option labels of an understanding question: `[confirm, correct]`. The first one confirms, by position. */
-export const specLabelsSchema = z
-  .tuple([z.string().trim().min(1).max(60), z.string().trim().min(1).max(60)])
-  .refine(([confirm, correct]) => confirm !== correct, { message: "the two labels must differ" });
-export const DEFAULT_SPEC_LABELS: [string, string] = ["Confirm", "Correct"];
 export const STRICT_PLANNING_OWNER_ONLY = "strict planning is turned off by the owner in the project settings";
 export const PLANNING_OWNER_ONLY = "planning is changed by the owner in the project settings";
 /** Automation switches of the closed-card thread handling; both default to on. */

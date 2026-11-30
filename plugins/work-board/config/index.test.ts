@@ -162,14 +162,3 @@ it("lets an agent turn strictPlanning on and refuses turning it off, as an owner
     expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
   } finally { await harness.dispose(); }
 });
-
-it("sets specLabels as two distinct labels and refuses anything else", async () => {
-  const { harness, set, store, project } = setup();
-  try {
-    expect(store.tasks.getProject(project.id)?.specLabels).toEqual(["Confirm", "Correct"]);
-    expect(await set("specLabels", ["Yes", "Not quite"])).toMatchObject({ value: ["Yes", "Not quite"] });
-    for (const bad of [["Only"], ["A", "A"], ["A", " "], ["A", "B", "C"], ["A", "x".repeat(61)], "Yes", null])
-      await expect(set("specLabels", bad)).rejects.toThrow();
-    expect(store.tasks.getProject(project.id)?.specLabels).toEqual(["Yes", "Not quite"]);
-  } finally { await harness.dispose(); }
-});

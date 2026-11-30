@@ -55,5 +55,3 @@ Waiting on me means a live unfinished task with at least one unanswered question
 
 Archive v17 removes the task execution and requester fields. Question records add kind (decision/check) and askedByThread (thread ID or null), including history snapshots. Imports v1–v16 discard the old task fields and default questions to decision with no asking thread. No questions are created by the database migration.
 
-
-`question add KEY --spec --prompt "…"` asks an understanding question (strict planning): a decision whose two options are the project's `specLabels` (default Confirm and Correct; the first confirms) and that only the owner answers; it is shown with an "Understanding" tag and `spec: true` in `question list --json`. It cannot be combined with `--kind check`, `--supersedes`, `--option` or `--multiple`. See "Strict planning" in `references/plans.md`.

@@ -12,7 +12,7 @@ import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, specLabelsSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -198,7 +198,7 @@ const readinessInputs = {
 const questionStateSchema = z
   .object({
     kind: z.enum(["decision", "check"]).default("decision"),
-    /** An understanding question: a decision with the fixed options Confirm and Correct that only the owner answers. */
+    /** Legacy: understanding questions of release 0.126.0 keep the flag and read as plain decisions (an answer may carry an option and a remark). */
     spec: z.boolean().optional(),
     askedByThread: evidenceThreadSchema.nullable().default(null),
     prompt: nonBlankStringSchema.max(10_000),
@@ -359,8 +359,6 @@ export const projectSchema = z
     doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
-    /** v28: the two option labels of an understanding question; the first confirms. */
-    specLabels: specLabelsSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
@@ -662,8 +660,6 @@ const updateProjectInputSchema = z
     doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
-    /** v28: the two option labels of an understanding question; the first confirms. */
-    specLabels: specLabelsSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
@@ -684,7 +680,6 @@ const updateProjectInputSchema = z
       input.doneRequiresReview !== undefined ||
       input.doneFromStatuses !== undefined ||
       input.strictPlanning !== undefined ||
-      input.specLabels !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
@@ -791,6 +786,21 @@ export const planVersionSchema = z
 export const planReviewerSchema = z
   .object({ kind: z.enum(["owner", "thread"]), threadId: z.string().regex(/^thr_/).nullable().default(null) })
   .strict();
+/** The owner's confirmation of the plan's Recap section. `confirmed` means the stored hash equals the hash of the current recap text. */
+export const planRecapSchema = z
+  .object({
+    present: z.boolean(),
+    confirmed: z.boolean(),
+    confirmedVersion: z.number().int().min(1).nullable(),
+    confirmedAt: z.string().nullable(),
+    confirmedBy: z.string().nullable(),
+    /** When the Recap was first confirmed; set once and never cleared, whatever happens to the confirmation later. */
+    firstConfirmedAt: z.string().nullable(),
+    /** The lead's refused submit asked the owner to confirm it and has not been answered yet. */
+    requested: z.boolean(),
+  })
+  .strict();
+export type PlanRecap = z.infer<typeof planRecapSchema>;
 export const taskPlanHeadSchema = z
   .object({
     taskId: idSchema,
@@ -806,8 +816,10 @@ export const taskPlanHeadSchema = z
     approvedVersion: z.number().int().min(1).nullable().default(null),
     /** When that approval happened; null before the first approval, and for a plan whose approval time could not be recovered. */
     approvedAt: z.string().nullable().default(null),
-    /** The confirming understanding question of the first accepted `scope` edit since the current approval; every approval clears it. It makes the review a full one. */
-    scopeQuestionId: z.string().nullable().default(null),
+    /** When the first `scope` edit since the current approval was saved; every approval clears it. While set, the Recap must be confirmed again before a submit. */
+    scopeChangedAt: z.string().nullable().default(null),
+    /** The Recap state in a project with strict planning; null when strict planning is off. */
+    recap: planRecapSchema.nullable().default(null),
     /** The version of the first approval; set once and never moved. */
     firstApprovedVersion: z.number().int().min(1).nullable().default(null),
   })
@@ -825,8 +837,8 @@ export const planReviewSchema = z
     decidedBy: z.string().nullable(),
   })
   .strict();
-const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "plan_scope", "spec_unconfirmed"] as const;
-/** What happened to the notice of a refused scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none). */
+const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "recap_unconfirmed"] as const;
+/** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none). */
 export const scopeNoticeSchema = z
   .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none"]), reason: z.string().optional() })
   .strict();
@@ -835,8 +847,6 @@ const planErrorSchema = z
   .object({
     code: z.enum(planErrorCodes),
     message: z.string(),
-    /** Only on `plan_scope`. */
-    notice: scopeNoticeSchema.optional(),
   })
   .strict();
 const planMutationResultSchema = z.discriminatedUnion("ok", [
@@ -1267,6 +1277,8 @@ export const tasksRpcContract = {
               decisions: z.number().int().nonnegative().default(0),
               checks: z.number().int().nonnegative().default(0),
               waitingOnOwner: z.boolean().default(false),
+              /** An open request for the owner to confirm the plan's Recap; it is counted in `unanswered` and in `waitingOnOwner`. */
+              recapRequested: z.boolean().default(false),
               newestUnansweredAt: z.string().nullable().default(null),
             })
             .strict(),
@@ -1281,8 +1293,6 @@ export const tasksRpcContract = {
         authorName: nonBlankStringSchema.optional(),
         taskId: idSchema,
         kind: z.enum(["decision", "check"]).default("decision"),
-        /** An understanding question (decision only; fixed options Confirm and Correct). */
-        spec: z.boolean().optional(),
         askedByThread: evidenceThreadSchema.nullable().default(null),
         prompt: nonBlankStringSchema.max(10_000),
         steps: z.array(nonBlankStringSchema.max(500)).max(10).optional(),
@@ -1311,7 +1321,7 @@ export const tasksRpcContract = {
         authorName: nonBlankStringSchema.default("You"),
         /** Set by the CLI: a clear of a check in a project that checks readiness is refused, read inside the answer write. */
         refuseReadinessClear: z.boolean().optional(),
-        /** Set by the CLI when it runs in a thread: only the owner answers an understanding question. */
+        /** Set by the CLI when it runs in a thread: only the owner answers a stored understanding question (`spec: true`). */
         agentAnswer: z.boolean().optional(),
       })
       .strict(),
@@ -1466,6 +1476,14 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, author: planAuthorSchema, note: z.string().max(PLAN_NOTE_BODY_MAX).optional() }).strict(),
     output: planReviewResultSchema,
   },
+  // The owner confirms the Recap of the current version; an agent author is refused.
+  confirmPlanRecap: {
+    input: z.object({ taskId: idSchema, version: z.number().int().min(1), author: planAuthorSchema }).strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, delivered: z.enum(["sent", "failed"]).nullable(), threadId: z.string().nullable() }).strict(),
+      z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
+    ]),
+  },
   saveTaskPlan: {
     input: savePlanInputSchema,
     output: z.discriminatedUnion("ok", [
@@ -1478,8 +1496,8 @@ export const tasksRpcContract = {
           movedTo: z.object({ status: z.string(), label: z.string() }).strict().nullable().default(null),
           /** Set when an agent saved a `defect` fix of a frozen plan: the approved version it goes back to review against. */
           defectFixOf: z.number().int().min(1).nullable().default(null),
-          /** Set when an agent saved a `scope` change of a frozen plan after the owner confirmed a newer understanding question; the notice is the manager's. */
-          scopeAfter: z.object({ questionId: idSchema, notice: scopeNoticeSchema }).strict().nullable().default(null),
+          /** Set when an agent saved a `scope` change of a frozen plan; the notice is the manager's. */
+          scopeChange: z.object({ notice: scopeNoticeSchema }).strict().nullable().default(null),
         })
         .strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),

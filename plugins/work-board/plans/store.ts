@@ -1,13 +1,12 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
-import { questionSchema, type PlanAuthor, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
-import { specAnswerLabels, specConfirmed } from "../shared/spec-question";
-import { acceptedScopeQuestion } from "./scope-accept";
+import { questionSchema, type PlanAuthor, type PlanRecap, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
+import { recapHash } from "./recap";
 import { assertNoSecrets } from "../shared/secret-guard.js";
 import { isNotStarted } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
-import { DEFAULT_SPEC_LABELS, planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
+import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
@@ -23,7 +22,7 @@ import {
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "plan_scope" | "spec_unconfirmed";
+export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "recap_unconfirmed";
 
 /** A refused plan write; the message is written for the agent that has to react to it. */
 export class PlanError extends Error {
@@ -53,7 +52,14 @@ interface PlanRow extends AuthorColumns {
   review_version: number | null;
   approved_version: number | null;
   approved_at: string | null;
-  scope_question: string | null;
+  scope_changed_at: string | null;
+  recap_confirmed_hash: string | null;
+  recap_confirmed_version: number | null;
+  recap_confirmed_at: string | null;
+  recap_confirmed_by: string | null;
+  recap_first_confirmed_at: string | null;
+  recap_requested_version: number | null;
+  recap_requested_by: string | null;
   first_approved_version: number | null;
 }
 interface ReviewRow {
@@ -80,9 +86,16 @@ interface VersionRow extends AuthorColumns {
   created_at: string;
 }
 
-/** One task's plan as stored in an export: the current plan plus every version with its body. */
-export interface CapturedPlan extends Omit<TaskPlanHead, "taskId"> {
+/** One task's plan as stored in an export: the current plan plus every version with its body, and the recap confirmation columns. */
+export interface CapturedPlan extends Omit<TaskPlanHead, "taskId" | "recap"> {
   body: string;
+  recapConfirmedHash: string | null;
+  recapConfirmedVersion: number | null;
+  recapConfirmedAt: string | null;
+  recapConfirmedBy: string | null;
+  recapFirstConfirmedAt: string | null;
+  recapRequestedVersion: number | null;
+  recapRequestedBy: string | null;
   versions: Array<PlanVersion & { body: string }>;
 }
 
@@ -98,7 +111,12 @@ export function assertPlanning(tasks: TasksStore, task: { projectId: string }): 
 }
 
 const author = (row: AuthorColumns): PlanAuthor => ({ kind: row.author_kind, threadId: row.author_thread, name: row.author_name });
-const headOf = (row: PlanRow): TaskPlanHead => ({
+/** Whether the owner's confirmation counts: the stored hash is the hash of the current recap text, and no scope change came after it. */
+function recapConfirmed(row: PlanRow): boolean {
+  const hash = recapHash(row.body);
+  return hash !== null && hash === row.recap_confirmed_hash && (row.scope_changed_at === null || (row.recap_confirmed_at ?? "") > row.scope_changed_at);
+}
+const baseHead = (row: PlanRow, recap: PlanRecap | null): TaskPlanHead => ({
   taskId: row.task_id,
   format: row.format,
   version: row.version,
@@ -110,7 +128,8 @@ const headOf = (row: PlanRow): TaskPlanHead => ({
   reviewVersion: row.review_version,
   approvedVersion: row.approved_version,
   approvedAt: row.approved_at,
-  scopeQuestionId: row.scope_question,
+  scopeChangedAt: row.scope_changed_at,
+  recap,
   firstApprovedVersion: row.first_approved_version,
 });
 const reviewOf = (row: ReviewRow): PlanReview => ({
@@ -144,8 +163,15 @@ const capturedOf = (row: PlanRow, versions: VersionRow[]): CapturedPlan => ({
   reviewVersion: row.review_version,
   approvedVersion: row.approved_version,
   approvedAt: row.approved_at,
-  scopeQuestionId: row.scope_question,
   firstApprovedVersion: row.first_approved_version,
+  scopeChangedAt: row.scope_changed_at,
+  recapConfirmedHash: row.recap_confirmed_hash,
+  recapConfirmedVersion: row.recap_confirmed_version,
+  recapConfirmedAt: row.recap_confirmed_at,
+  recapConfirmedBy: row.recap_confirmed_by,
+  recapFirstConfirmedAt: row.recap_first_confirmed_at,
+  recapRequestedVersion: row.recap_requested_version,
+  recapRequestedBy: row.recap_requested_by,
   versions: versions.map((version) => ({ ...versionOf(version), body: version.body })),
 });
 
@@ -165,16 +191,31 @@ export function deriveApprovedVersions(
   return { approvedVersion: latest?.version ?? null, approvedAt: latest?.decidedAt ?? null, firstApprovedVersion: lowest };
 }
 
-/** Why a plan cannot be submitted in a project with strict planning, or null: the card's latest understanding question must be confirmed. */
-export function specRefusal(db: Database, taskKey: string, taskId: string, confirm: string): { code: "spec_unconfirmed"; message: string } | null {
+/**
+ * The legacy pass of release 0.126.0: the card's latest `spec` question (highest id, withdrawn ones count) is confirmed, that is its
+ * first option is selected. Read at submit time; nothing was migrated. It covers the first approval only.
+ */
+export function legacySpecConfirmed(db: Database, taskId: string): boolean {
   const row = db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE task_id = ? AND json_extract(payload, '$.spec') = 1 ORDER BY id DESC LIMIT 1").get(taskId);
-  const ask = `bb work-board question add ${taskKey} --spec --prompt "…", then submit after the owner answers ${confirm}.`;
-  if (!row)
-    return { code: "spec_unconfirmed", message: `${taskKey}: confirm your understanding with the owner before you submit the plan. Post one question: bb work-board question add ${taskKey} --spec --prompt "<what the owner gets and sees; out of scope; assumptions>" (each open choice is a separate question add), then submit after the owner answers ${confirm}.` };
+  if (!row) return false;
   const question = questionSchema.parse(JSON.parse(row.payload));
-  if (question.withdrawnAt) return { code: "spec_unconfirmed", message: `${taskKey}: your latest understanding question ${question.id} was withdrawn. Post a new one: ${ask}` };
-  if (!specConfirmed(question)) return { code: "spec_unconfirmed", message: `${taskKey}: the owner did not confirm your understanding in ${question.id} (answer: ${specAnswerLabels(question)}). Post a new one with the corrections: ${ask}` };
-  return null;
+  return !question.withdrawnAt && question.options.length > 0 && question.selectedOptionIds.includes(question.options[0]!.id);
+}
+
+/**
+ * Why a plan of a strict project cannot be submitted, or null. The gate applies until the plan has been approved once, and again while
+ * a `scope` change since the approval is pending; the Recap must be confirmed (after that scope change, when there is one).
+ */
+export function recapRefusal(row: PlanRow, taskKey: string): string | null {
+  if (row.first_approved_version !== null && row.scope_changed_at === null) return null;
+  if (recapHash(row.body) === null)
+    return `${taskKey}: the plan has no Recap section. Add it at the top: bb work-board plan edit ${taskKey} --section "Recap" --file recap.md --base-version ${row.version} --summary "Recap" (what the owner gets and sees; out of scope; assumptions), then submit again: the owner confirms it in the Plan card.`;
+  if (recapConfirmed(row)) return null;
+  const unconfirmed = `the owner has not confirmed the Recap of plan v${row.version} yet.`;
+  const lead = row.scope_changed_at !== null
+    ? `${taskKey}: the plan has a scope change since the approval of v${row.approved_version}; the owner confirms its Recap first. ${unconfirmed[0]!.toUpperCase()}${unconfirmed.slice(1)}`
+    : `${taskKey}: ${unconfirmed}`;
+  return `${lead} Work Board asked the owner to confirm it in the Plan card and tells you when it is confirmed; then run bb work-board plan submit ${taskKey} --reviewer <thread>.`;
 }
 
 export function createPlanStore(db: Database, tasks: TasksStore) {
@@ -190,6 +231,22 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     return task;
   }
   const planRow = (taskId: string) => db.prepare<[string], PlanRow>("SELECT * FROM task_plans WHERE task_id = ?").get(taskId);
+  /** The Recap state of a plan in a project with strict planning; null when strict planning is off. */
+  function recapState(row: PlanRow): PlanRecap | null {
+    const task = tasks.getTask(row.task_id);
+    if (!task || tasks.getProject(task.projectId)?.strictPlanning !== "on") return null;
+    const confirmed = recapConfirmed(row);
+    return {
+      present: recapHash(row.body) !== null,
+      confirmed,
+      confirmedVersion: row.recap_confirmed_version,
+      confirmedAt: row.recap_confirmed_at,
+      confirmedBy: row.recap_confirmed_by,
+      firstConfirmedAt: row.recap_first_confirmed_at,
+      requested: row.recap_requested_version !== null && !confirmed,
+    };
+  }
+  const headOf = (row: PlanRow): TaskPlanHead => baseHead(row, recapState(row));
   const versionRow = (taskId: string, version: number) =>
     db.prepare<[string, number], VersionRow>("SELECT * FROM task_plan_versions WHERE task_id = ? AND version = ?").get(taskId, version);
 
@@ -228,15 +285,12 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const by = input.author;
     // A plan approved in a project with strict planning is frozen for agents, which declare each change as a defect fix or a scope change.
     const approvedFrom = current?.approved_version ?? null;
-    const strictProject = tasks.getProject(task.projectId);
-    const frozen = approvedFrom !== null && by.kind === "agent" && strictProject?.strictPlanning === "on";
+    const frozen = approvedFrom !== null && by.kind === "agent" && tasks.getProject(task.projectId)?.strictPlanning === "on";
     if (frozen && !input.editKind)
-      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; accepted only after the owner confirms a new understanding question).`);
-    // --- scope accepted after a newer confirmed understanding question (revert: make `scopeAfter` null) ---
-    const scopeAfter = frozen && input.editKind === "scope" ? acceptedScopeQuestion(db, input.taskId, current!.approved_at) : null;
-    if (frozen && input.editKind === "scope" && !scopeAfter)
-      throw new PlanError("plan_scope", `${task.key} plan v${approvedFrom} is approved and frozen: scope changes are refused. Put the new part into the next PR of this card, or take it back to the owner as a new understanding question (bb work-board question add ${task.key} --spec …) and retry with --kind scope after the owner answers ${(strictProject?.specLabels ?? DEFAULT_SPEC_LABELS)[0]}.`);
-    const defectOf = frozen && !scopeAfter ? approvedFrom : null;
+      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; the owner re-confirms the Recap before the review).`);
+    // A scope change is saved; the Recap must then be confirmed again, after it, before the plan goes to review.
+    const scopeChange = frozen && input.editKind === "scope";
+    const defectOf = frozen && !scopeChange ? approvedFrom : null;
     if (!current) {
       if (input.baseVersion !== 0)
         throw new PlanError("plan_conflict", `${task.key} has no plan yet, so the base version must be 0 (you passed ${input.baseVersion})`);
@@ -295,8 +349,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
        ON CONFLICT (task_id) DO UPDATE SET version = excluded.version, body = excluded.body, state = excluded.state,
          updated_at = excluded.updated_at, author_kind = excluded.author_kind, author_thread = excluded.author_thread, author_name = excluded.author_name`,
     ).run(input.taskId, version, body, state, createdAt, by.kind, by.threadId, by.name);
-    // The first accepted scope edit since the approval fixes the review mode; later question changes cannot undo it.
-    if (scopeAfter) db.prepare("UPDATE task_plans SET scope_question = COALESCE(scope_question, ?) WHERE task_id = ?").run(scopeAfter, input.taskId);
+    // Every scope change restarts the re-confirmation of the Recap (the time of the latest one counts), and a changed recap text asks the owner afresh.
+    if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ? WHERE task_id = ?").run(createdAt, input.taskId);
+    if (current && recapHash(body) !== recapHash(current.body)) db.prepare("UPDATE task_plans SET recap_requested_version = NULL, recap_requested_by = NULL WHERE task_id = ?").run(input.taskId);
     syncPlanDebt(db, input.taskId);
 
     closePendingReview(db, input.taskId, "superseded", by.name);
@@ -310,7 +365,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     comment(
       input.taskId,
       by,
-      [`Plan v${version} by ${by.name}: ${summary}`, kind, ...(defectOf === null ? [] : [`defect fix of approved v${defectOf}`]), ...(scopeAfter ? [`scope change of approved v${approvedFrom} after ${scopeAfter}`] : []), `+${added} −${removed} lines`, ...(resetState ? [`state ${current!.state} → draft`] : [])].join(" · "),
+      [`Plan v${version} by ${by.name}: ${summary}`, kind, ...(defectOf === null ? [] : [`defect fix of approved v${defectOf}`]), ...(scopeChange ? [`scope change of approved v${approvedFrom}`] : []), `+${added} −${removed} lines`, ...(resetState ? [`state ${current!.state} → draft`] : [])].join(" · "),
     );
     // The first version of a plan moves a Backlog or Todo card into the planning status, in this same write. A card that is
     // further along, closed or archived stays; so does one whose target is not valid now or is gated.
@@ -322,7 +377,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       tasks.updateTask(task.id, { status: planning, statusLog: { by: "Work Board", cause: "plan v1 written" } });
       movedTo = { status: planning, label: statusLabel(planning, project!.statuses) };
     }
-    return { plan: headOf(planRow(input.taskId)!), version: versionOf(versionRow(input.taskId, version)!), movedTo, defectFixOf: defectOf, scopeFrom: scopeAfter ? { questionId: scopeAfter, approved: approvedFrom! } : null };
+    return { plan: headOf(planRow(input.taskId)!), version: versionOf(versionRow(input.taskId, version)!), movedTo, defectFixOf: defectOf, scopeFrom: scopeChange ? { approved: approvedFrom! } : null };
   });
 
   function changeState(taskId: string, state: PlanState, by: PlanAuthor, text: string) {
@@ -366,11 +421,11 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan to submit; create it with \`bb work-board plan set ${task.key} --base-version 0\``);
     const refused = submitRefusal(db, task.key, taskId);
     if (refused) throw new PlanError("plan_state", refused);
-    const strict = tasks.getProject(task.projectId);
-    // The gate applies until the plan has been approved once; after that a resubmit needs no understanding question.
-    if (strict?.strictPlanning === "on" && row.first_approved_version === null) {
-      const unconfirmed = specRefusal(db, task.key, taskId, (strict.specLabels ?? DEFAULT_SPEC_LABELS)[0]);
-      if (unconfirmed) throw new PlanError(unconfirmed.code, unconfirmed.message);
+    // The Recap gate: until the plan has been approved once, and again while a scope change since the approval is pending.
+    if (tasks.getProject(task.projectId)?.strictPlanning === "on") {
+      const unconfirmed = recapRefusal(row, task.key);
+      // A plan never approved also passes with a confirmed understanding question of release 0.126.0, and needs no Recap for that.
+      if (unconfirmed && !(row.first_approved_version === null && legacySpecConfirmed(db, taskId))) throw new PlanError("recap_unconfirmed", unconfirmed);
     }
     if (row.state === "approved") throw new PlanError("plan_state", `Plan v${row.version} is already approved; a new version returns it to draft`);
     if (row.state === "changes_requested")
@@ -413,9 +468,36 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const text = { in_review: "submitted for review", approved: "approved", changes_requested: "changes requested" }[state];
     if (state === "in_review") startReview(taskId, row.version, null, by);
     else closePendingReview(db, taskId, state, by.name);
-    if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_question = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
+    if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, recap_requested_version = NULL, recap_requested_by = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
     return { ...changeState(taskId, state, by, text), changed: true };
   });
+
+  /**
+   * The owner confirms the Recap of the current version. Refused for an agent, for a version that is not current and for a plan with no
+   * Recap section. A repeat of a confirmation that still holds changes nothing. Returns the thread whose submit asked for it, if any.
+   */
+  const confirmRecap = db.transaction((taskId: string, version: number, by: PlanAuthor) => {
+    const task = requireEditable(taskId);
+    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner confirms the Recap, in the Plan card`);
+    const row = planRow(taskId);
+    if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan`);
+    if (row.version !== version) throw new PlanError("plan_conflict", `The plan changed: current version is v${row.version}, but you confirmed the Recap of v${version}. Read the new version and confirm again.`);
+    const hash = recapHash(row.body);
+    if (hash === null) throw new PlanError("plan_invalid", `${task.key} plan v${row.version} has no Recap section to confirm`);
+    if (recapConfirmed(row)) return { plan: headOf(row), requestedBy: null, taskKey: task.key, changed: false };
+    const now = new Date().toISOString();
+    db.prepare("UPDATE task_plans SET recap_confirmed_hash = ?, recap_confirmed_version = ?, recap_confirmed_at = ?, recap_confirmed_by = ?, recap_first_confirmed_at = COALESCE(recap_first_confirmed_at, ?), recap_requested_version = NULL, recap_requested_by = NULL WHERE task_id = ?").run(hash, row.version, now, by.name, now, taskId);
+    comment(taskId, by, `Recap of plan v${row.version} confirmed by ${by.name}`);
+    return { plan: headOf(planRow(taskId)!), requestedBy: row.recap_requested_version === null ? null : (row.recap_requested_by ?? null), taskKey: task.key, changed: true };
+  });
+
+  /** A refused submit asked the owner to confirm the Recap: the card waits on the owner until it is confirmed, and the submitter is told then. */
+  function requestRecap(taskId: string, byThread: string | null): boolean {
+    const row = planRow(taskId);
+    if (!row || recapHash(row.body) === null || recapConfirmed(row)) return false;
+    db.prepare("UPDATE task_plans SET recap_requested_version = ?, recap_requested_by = ? WHERE task_id = ?").run(row.version, byThread, taskId);
+    return true;
+  }
 
   /** Review attempts without the planning check, for export and import. */
   const captureReviews = (taskId: string): PlanReview[] => db.prepare<[string], ReviewRow>("SELECT * FROM task_plan_reviews WHERE task_id = ? ORDER BY id").all(taskId).map(reviewOf);
@@ -520,9 +602,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     for (const v of plan.versions)
       insertVersion.run(taskId, v.version, v.body, v.baseVersion, v.op, v.target, v.summary, v.author.kind, v.author.threadId, v.author.name, v.added, v.removed, v.createdAt);
     db.prepare(
-      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, scope_question, first_approved_version)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.scopeQuestionId, plan.firstApprovedVersion);
+      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_confirmed_hash, recap_confirmed_version, recap_confirmed_at, recap_confirmed_by, recap_first_confirmed_at, recap_requested_version, recap_requested_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapConfirmedHash, plan.recapConfirmedVersion, plan.recapConfirmedAt, plan.recapConfirmedBy, plan.recapFirstConfirmedAt, plan.recapRequestedVersion, plan.recapRequestedBy);
     syncPlanDebt(db, taskId);
   }
 
@@ -551,7 +633,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   /** Whether the plan's review is paused on an open owner decision; derived from the live decisions. */
   const paused = (taskId: string): boolean => isPaused(db, taskId);
 
-  return { head, get, paused, listVersions, save, submit, setState, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
+  return { head, get, paused, listVersions, save, submit, setState, confirmRecap, requestRecap, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
 }
 
 export type PlanStore = ReturnType<typeof createPlanStore>;

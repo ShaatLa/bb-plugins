@@ -1276,6 +1276,17 @@ export const MIGRATIONS = [
      first_approved_version = CASE WHEN state = 'approved'
        THEN COALESCE((SELECT MIN(r.version) FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved'), version)
        ELSE (SELECT MIN(r.version) FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved') END;`,
+  // The Recap in the plan (replaces the understanding question): the owner's confirmation of its text, the lead's open request for it,
+  // and the first scope change since the approval. A plan that was left with an accepted scope change in 0.126.0 starts its re-confirmation here.
+  `ALTER TABLE task_plans ADD COLUMN scope_changed_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_confirmed_hash TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_confirmed_version INTEGER;
+   ALTER TABLE task_plans ADD COLUMN recap_confirmed_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_confirmed_by TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_first_confirmed_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_requested_version INTEGER;
+   ALTER TABLE task_plans ADD COLUMN recap_requested_by TEXT;
+   UPDATE task_plans SET scope_changed_at = COALESCE(approved_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE scope_question IS NOT NULL;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

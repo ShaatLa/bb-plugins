@@ -19,7 +19,7 @@ import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
-import { noticeScopeChange, refuseScopeChange } from "../plans/scope-notice";
+import { noticeScopeChange } from "../plans/scope-notice";
 import { actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
@@ -1148,15 +1148,28 @@ export function registerHandlers(
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
       const result = planWrite(() => plans.save(input));
-      if (!result.ok && result.error.code === "plan_scope") return refuseScopeChange(bb, store, input, result.error, plans.head(input.taskId)!.approvedVersion!);
       if (!result.ok) return result;
       const { scopeFrom, ...saved } = result;
       if (before === "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: saved.plan.version, state: saved.plan.state, reason: "a new version was saved", changedBy: input.author.threadId });
       if (!scopeFrom) return saved;
-      // The scope change was saved after a newer confirmation; the manager is told what happened.
-      const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved, acceptedAfter: scopeFrom.questionId });
-      return { ...saved, scopeAfter: { questionId: scopeFrom.questionId, notice } };
+      // The scope change is saved; the manager is told what happened.
+      const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved });
+      return { ...saved, scopeChange: { notice } };
+    },
+    confirmPlanRecap: async ({ taskId, version, author }) => {
+      const result = planWrite(() => plans.confirmRecap(taskId, version, author));
+      if (!result.ok) return result;
+      const { plan, requestedBy, taskKey, changed } = result;
+      if (!changed || !requestedBy) return { ok: true as const, plan, delivered: null, threadId: null };
+      // Best effort: the card comment is already written, and a failed message changes nothing.
+      const text = `${taskKey} · the owner confirmed the Recap of plan v${plan.version}. Submit it now: bb work-board plan submit ${taskKey} --reviewer <thread>`;
+      try {
+        return { ok: true as const, plan, delivered: (await notifyThread(bb, requestedBy, text)) ? ("sent" as const) : ("failed" as const), threadId: requestedBy };
+      } catch (error) {
+        bb.log.warn(`failed to tell ${requestedBy} that the Recap of ${taskKey} was confirmed: ${errorMessage(error)}`);
+        return { ok: true as const, plan, delivered: "failed" as const, threadId: requestedBy };
+      }
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
@@ -1173,16 +1186,20 @@ export function registerHandlers(
       const thread = chosen === "owner" ? null : chosen;
       const problem = thread ? await reviewerProblem(bb, thread, task?.key ?? taskId) : null;
       const result = planWrite(() => plans.submit(taskId, author, thread, problem, reviewer === undefined ? (latest ?? null) : null, dedicatedReviewer === true));
-      if (!result.ok) return result;
+      if (!result.ok) {
+        // A refused submit for an unconfirmed Recap asks the owner to confirm it: the card waits on the owner and the submitter is told then.
+        if (result.error.code === "recap_unconfirmed" && plans.requestRecap(taskId, author.threadId)) publishTasksChanged(bb, taskId, task!.projectId);
+        return result;
+      }
       if (!thread) return { ...result, delivered: null, deliveryHint: null };
       const text = buildReviewRequestMessage({
         taskKey: task!.key,
         version: result.plan.version,
         decidedVersion: plans.lastDecidedVersion(taskId, thread),
         blockingNotes: planNotes.blockingCount(taskId),
-        // A defect fix of a frozen plan goes back as the diff from its approved version.
+        // A change of a frozen plan goes back as the diff from its approved version (a full review after a scope change).
         approvedVersion: store.tasks.getProject(task!.projectId)?.strictPlanning === "on" ? result.plan.approvedVersion : null,
-        scopeQuestionId: store.tasks.getProject(task!.projectId)?.strictPlanning === "on" ? result.plan.scopeQuestionId : null,
+        scopeChanged: result.plan.scopeChangedAt !== null,
       });
       const wake = await wakeReviewer(bb, { taskId, taskKey: task!.key, threadId: thread, text });
       return { ...result, delivered: wake.delivered, deliveryHint: wake.hint };

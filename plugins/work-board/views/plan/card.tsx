@@ -4,7 +4,8 @@ import type { Task } from "../../shared/contract.js";
 import { taskPlanMarkdownLink } from "../../shared/task-link.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { ActorLabel, ThreadChip } from "../../components/thread-chip.js";
-import { usePlanning, usePlanOverview } from "./data.js";
+import { usePlanBody, usePlanning, usePlanOverview } from "./data.js";
+import { RecapBlock } from "./recap-block.js";
 import { useOpenPlan } from "./open.js";
 import { PlanStateChip } from "./state-chip.js";
 import { Button } from "@/components/ui/button";
@@ -25,6 +26,7 @@ export function PlanCard({ task }: { task: Task }) {
     return () => window.clearTimeout(timer);
   }, [copied]);
   const plan = overview.data?.plan ?? null;
+  const planBody = usePlanBody(plan?.recap?.present ? task.id : null, plan?.version ?? null);
   const last = overview.data?.versions.at(-1);
   const copyLink = async () => {
     try {
@@ -44,7 +46,8 @@ export function PlanCard({ task }: { task: Task }) {
   const frame = "relative rounded-lg border bg-card p-3 shadow-2xs";
   if (planning === undefined || planning === "off") return null;
   return (
-    <section aria-label="Plan" className="my-4">
+    <section aria-label="Plan" className="my-4 space-y-3">
+      {plan ? <RecapBlock taskId={task.id} version={plan.version} body={planBody.body} recap={plan.recap} readOnly={Boolean(task.archivedAt)} /> : null}
       {overview.data === undefined ? (
         <div className={cn(frame, "border-border")}>
           {overview.error ? <p role="alert" className="text-sm text-destructive">{overview.error}</p> : <p className="text-sm text-muted-foreground">Loading plan…</p>}

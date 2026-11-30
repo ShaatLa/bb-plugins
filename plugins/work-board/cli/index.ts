@@ -79,7 +79,7 @@ import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
 import { exportProject, importProject } from "../archive";
 import { evidenceFlags, evidenceIndex, evidenceText } from "../structured/evidence";
-import { taskMarkdownLink } from "../shared/task-link";
+import { RECAP_WAITING_REASON, taskMarkdownLink, taskPlanHref } from "../shared/task-link";
 import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
 import { checksCliCommands } from "../checks/cli";
@@ -1365,10 +1365,6 @@ export function registerTasksCli(
           options: {
             ...READINESS_OPTIONS,
             kind: { type: "enum", values: ["decision", "check"] as const, description: "Question type (default decision); a check is refused while the card has plan debt. When an existing check's state changed, do not add a parallel check: edit it while it is open, --reopen it when its prompt and steps are unchanged, or replace it with --supersedes" },
-            spec: {
-              type: "boolean",
-              description: "Ask an understanding question: what the owner gets and sees, what is out of scope, the assumptions. It is a decision with the fixed options Confirm and Correct, and only the owner answers it. In a project with strict planning the plan is submitted only after the owner answers Confirm. Not with --kind check, --supersedes, --option or --multiple",
-            },
             supersedes: {
               type: "string",
               description: "ID of the check on this card this new --kind check replaces because its state changed (a prompt link or step changed); requires --supersedes-revision. The old check closes and keeps its answer and remark. Start the new prompt with what changed since the previous check.",
@@ -1441,7 +1437,6 @@ export function registerTasksCli(
                 tasksRpcContract.createQuestion.input.parse({
                   taskId: task.id,
                   kind: input.options.kind ?? "decision",
-                  ...(input.options.spec ? { spec: true } : {}),
                   askedByThread: ctx.threadId ?? process.env.BB_THREAD_ID ?? null,
                   prompt: input.options.prompt,
                   authorName: taskAuthor(ctx),
@@ -1567,7 +1562,7 @@ export function registerTasksCli(
                   revision: input.options.revision,
                   authorName: taskAuthor(ctx),
                   ...(input.options.clear ? { refuseReadinessClear: true } : {}),
-                  // An agent never answers an understanding question: only the owner confirms it.
+                  // An agent never answers an understanding question: only the owner's answer can unlock the legacy pass.
                   ...(ctx.threadId ?? process.env.BB_THREAD_ID ? { agentAnswer: true } : {}),
                 }),
               );
@@ -2097,7 +2092,6 @@ export function registerTasksCli(
                 ["Done only from", project.doneFromStatuses?.length ? project.doneFromStatuses.map((id) => statusLabel(id, project.statuses)).join(", ") : "any status"],
                 ["Planning", project.planning ?? "off"],
                 ["Strict planning", project.strictPlanning ?? "off"],
-                ["Spec labels", (project.specLabels ?? ["Confirm", "Correct"]).join(" / ")],
                 ["Plan-gated statuses", planGatedStatuses(project).join(", ") || "-"],
                 ["Planning changed", project.planningChangedAt ? `${project.planningChangedAt}, was ${project.planningPrevious ?? "off"}` : "-"],
                 ["Next task", `${project.prefix}-${project.nextTaskNumber}`],
@@ -2939,12 +2933,14 @@ export function registerTasksCli(
                   (row) => [row.taskId, threadHealthJson(row.threadHealth, Date.now())],
                 ),
               );
-              const waiting = new Map((await domain.questionCounts({ taskIds: result.tasks.map(task => task.id) })).counts.map(row => [row.taskId, row.waitingOnOwner]));
+              const counts = new Map((await domain.questionCounts({ taskIds: result.tasks.map(task => task.id) })).counts.map(row => [row.taskId, row]));
               const tasks = [];
               for (const task of result.tasks) {
                 tasks.push({
                   ...task,
-                  waitingOnOwner: waiting.get(task.id) ?? false,
+                  waitingOnOwner: counts.get(task.id)?.waitingOnOwner ?? false,
+                  // The lead asked the owner to confirm the plan's Recap: the reason and the link to act on it.
+                  ...(counts.get(task.id)?.recapRequested ? { recapRequested: true, waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : { recapRequested: false }),
                   labels: task.labelIds.map(
                     (id) => labelById.get(id)?.name ?? id,
                   ),
@@ -2974,6 +2970,7 @@ export function registerTasksCli(
                   "STALE STATUS",
                   "BLOCKED BY",
                   "ADVISORIES",
+                  "WAITING ON ME",
                 ],
                 tasks.map((task) => [
                   task.key,
@@ -2986,6 +2983,7 @@ export function registerTasksCli(
                   task.staleStatusFlags.join(", ") || "-",
                   task.blockedBy.map(blocker => blocker.key).join(", ") || "-",
                   task.advisories.map(item => item.kind === "merged-predecessor" ? `Check ${item.predecessor.key}: merged PR #${item.pr.number}` : item.kind === "plan-debt" ? "Plan debt" : "No live session").join("; ") || "-",
+                  task.recapRequested ? `${RECAP_WAITING_REASON}: ${taskPlanHref(task.key)}` : "-",
                 ]),
                 "No tasks.",
               );
@@ -3116,14 +3114,14 @@ export function registerTasksCli(
                   planDebt,
                   pauses,
                   automaticPause: automatic,
-                  task: { ...task, waitingOnOwner: waiting },
+                  task: { ...task, waitingOnOwner: waiting || Boolean(taskPlan?.recap?.requested), ...(taskPlan?.recap?.requested ? { waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : {}) },
                   ...(cardMeta.queue ? { queue: cardMeta.queue } : {}),
                   ...(cardMeta.scheduledStart ? { scheduledStart: cardMeta.scheduledStart } : {}),
                   link: taskMarkdownLink(task.key),
                   startHint: hint,
                   planning,
                   ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") } : {}),
-                  plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeQuestionId: taskPlan.scopeQuestionId, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
+                  plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, recap: taskPlan.recap, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
                   project,
                   labels,
                   subtasks: task.type === "epic" ? [] : subtasks,

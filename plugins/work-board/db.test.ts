@@ -93,7 +93,7 @@ describe("tasks storage", () => {
         { state: "draft", version: 1, approved: [], expected: [null, null, null] },
       ];
       db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 1);
       const tasks = cases.map((entry, index) => {
         const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
         db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
@@ -105,6 +105,28 @@ describe("tasks storage", () => {
       createTasksStore(db);
       tasks.forEach((task, index) =>
         expect(db.prepare<[string], { approved_version: number | null; first_approved_version: number | null; approved_at: string | null }>("SELECT approved_version, first_approved_version, approved_at FROM task_plans WHERE task_id = ?").get(task.id)).toEqual({ approved_version: cases[index]!.expected[0], first_approved_version: cases[index]!.expected[1], approved_at: cases[index]!.expected[2] }));
+    } finally { await harness.dispose(); }
+  });
+
+  it("starts the re-confirmation of a plan that a release left with an accepted scope change", async () => {
+    const { db, store, harness } = setup();
+    try {
+      const project = createProject(store, "EXA");
+      db.exec("ALTER TABLE task_plans DROP COLUMN scope_changed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_hash; ALTER TABLE task_plans DROP COLUMN recap_confirmed_version; ALTER TABLE task_plans DROP COLUMN recap_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_by; ALTER TABLE task_plans DROP COLUMN recap_first_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_requested_version; ALTER TABLE task_plans DROP COLUMN recap_requested_by;");
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      const pending = store.createTask({ projectId: project.id, title: "Pending scope" });
+      const plain = store.createTask({ projectId: project.id, title: "Plain" });
+      const insert = db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, approved_at, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, '2026-01-01T00:00:00.000Z', ?)");
+      insert.run(pending.id, "01EXAMPLEQUESTION");
+      insert.run(plain.id, null);
+      // An approval time that could not be recovered falls back to the time of the upgrade.
+      const unknown = store.createTask({ projectId: project.id, title: "Unknown approval time" });
+      db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, ?)").run(unknown.id, "01EXAMPLEQUESTION");
+      createTasksStore(db);
+      const row = (id: string) => db.prepare("SELECT scope_changed_at, recap_confirmed_hash, recap_requested_version FROM task_plans WHERE task_id = ?").get(id);
+      expect(row(pending.id)).toEqual({ scope_changed_at: "2026-01-01T00:00:00.000Z", recap_confirmed_hash: null, recap_requested_version: null });
+      expect((row(unknown.id) as { scope_changed_at: string }).scope_changed_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
+      expect(row(plain.id)).toEqual({ scope_changed_at: null, recap_confirmed_hash: null, recap_requested_version: null });
     } finally { await harness.dispose(); }
   });
 

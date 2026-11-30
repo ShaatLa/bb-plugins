@@ -56,8 +56,10 @@ export const archiveProjectSchema = z
       z.literal(26),
       z.literal(27),
       z.literal(28),
+      z.literal(29),
     ]),
-    project: projectSchema.omit({ checkReceipt: true }),
+    // `specLabels` was a v28 field; it is read and ignored.
+    project: projectSchema.omit({ checkReceipt: true }).extend({ specLabels: z.array(z.string()).optional() }),
     gitSync: gitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
@@ -85,9 +87,18 @@ export const archivePlanSchema = z
     /** v28: the version the plan was last approved at, and the one of its first approval; null before the first approval. */
     approvedVersion: z.number().int().min(1).nullable().optional(),
     approvedAt: z.string().nullable().optional(),
-    /** v28: the confirming understanding question of an accepted scope edit awaiting approval; v<28 has none. */
+    /** v28 only: the confirming understanding question of an accepted scope edit awaiting approval; it became `scopeChangedAt` in v29. */
     scopeQuestionId: z.string().nullable().optional(),
     firstApprovedVersion: z.number().int().min(1).nullable().optional(),
+    /** v29: the first scope change since the current approval, the owner's confirmation of the Recap (its text hash, version, time and name) and the open request for it. */
+    scopeChangedAt: z.string().nullable().optional(),
+    recapConfirmedHash: z.string().nullable().optional(),
+    recapConfirmedVersion: z.number().int().min(1).nullable().optional(),
+    recapConfirmedAt: z.string().nullable().optional(),
+    recapConfirmedBy: z.string().nullable().optional(),
+    recapFirstConfirmedAt: z.string().nullable().optional(),
+    recapRequestedVersion: z.number().int().min(1).nullable().optional(),
+    recapRequestedBy: z.string().nullable().optional(),
     versions: z.array(planVersionSchema.extend({ body: z.string() }).strict()).min(1),
   })
   .strict();
@@ -267,11 +278,21 @@ export function validateArchive(archive: ProjectArchive): void {
     }
     if (record.plan) {
       const { versions } = record.plan;
-      const { approvedVersion, approvedAt, firstApprovedVersion, scopeQuestionId } = record.plan;
-      if (manifest.version < 28 && (approvedVersion !== undefined || approvedAt !== undefined || firstApprovedVersion !== undefined || scopeQuestionId !== undefined))
+      const { approvedVersion, approvedAt, firstApprovedVersion, scopeQuestionId, ...rest } = record.plan;
+      const recapFields = [rest.scopeChangedAt, rest.recapConfirmedHash, rest.recapConfirmedVersion, rest.recapConfirmedAt, rest.recapConfirmedBy, rest.recapFirstConfirmedAt, rest.recapRequestedVersion, rest.recapRequestedBy];
+      if (manifest.version < 28 && (approvedVersion !== undefined || approvedAt !== undefined || firstApprovedVersion !== undefined))
         throw new Error("Plan approved versions require archive v28");
-      if (manifest.version >= 28 && (approvedVersion === undefined || approvedAt === undefined || firstApprovedVersion === undefined || scopeQuestionId === undefined))
-        throw new Error("Archive v28 requires approvedVersion, approvedAt, firstApprovedVersion and scopeQuestionId on a plan");
+      if (manifest.version < 29 && (recapFields.some((field) => field !== undefined)))
+        throw new Error("The Recap confirmation of a plan requires archive v29");
+      if (manifest.version < 28 && scopeQuestionId !== undefined) throw new Error("Plan approved versions require archive v28");
+      if (manifest.version >= 28 && (approvedVersion === undefined || approvedAt === undefined || firstApprovedVersion === undefined))
+        throw new Error("Archive v28 requires approvedVersion, approvedAt and firstApprovedVersion on a plan");
+      if (manifest.version === 28 && scopeQuestionId === undefined) throw new Error("Archive v28 requires scopeQuestionId on a plan");
+      if (manifest.version >= 29 && (scopeQuestionId !== undefined || recapFields.some((field) => field === undefined)))
+        throw new Error("Archive v29 requires scopeChangedAt and the recap fields on a plan, and no scopeQuestionId");
+      if (rest.scopeChangedAt != null && approvedVersion == null) throw new Error(`Plan of ${record.task.id} has a scope change but was never approved`);
+      if ((rest.recapConfirmedVersion ?? 0) > record.plan.version || (rest.recapRequestedVersion ?? 0) > record.plan.version)
+        throw new Error(`Plan recap versions of ${record.task.id} do not fit its versions`);
       if ((approvedVersion ?? 0) > record.plan.version || (firstApprovedVersion ?? 0) > (approvedVersion ?? 0) || (firstApprovedVersion == null) !== (approvedVersion == null))
         throw new Error(`Plan approved versions of ${record.task.id} do not fit its versions`);
       if (versions.some((version, index) => version.version !== index + 1))
