@@ -34,3 +34,15 @@ it('draws a ::task directive as a card with the task title and status name, link
   expect(slot.container.textContent).toContain('Todo'); expect(slot.container.textContent).not.toContain('::task');
   expect(slot.container.querySelector('a')?.getAttribute('href')).toBe('/plugins/work-board/work-board/task/EXA-4');
 });
+
+it('links bare task keys of connected projects and leaves code, links, URLs, paths and look-alikes as written', async () => {
+  const { linkTaskKeys } = await import('./task-links');
+  const link = (key: string) => `[${key}](/plugins/work-board/work-board/task/${key})`;
+  expect(linkTaskKeys('EXA-1 and EXA-2.', [])).toBe('EXA-1 and EXA-2.');
+  expect(linkTaskKeys('**EXA-1**: done (EXA-2), GPT-5, UTF-8, XEXA-3, EXA-4a', ['EXA'])).toBe(`**${link('EXA-1')}**: done (${link('EXA-2')}), GPT-5, UTF-8, XEXA-3, EXA-4a`);
+  const kept = ['`EXA-1`', '``a `EXA-1` b``', '[EXA-1](/x)', '![EXA-1](a.png)', '[see EXA-1][ref]', '[ref]: https://example.com/EXA-1', '<https://example.com/EXA-1>', 'https://example.com/?task=EXA-1', 'www.example.com/EXA-1', '/plugins/work-board/work-board/task/EXA-1/plan', 'docs/EXA-1.md', '<!-- EXA-1 -->'];
+  for (const text of kept) expect(linkTaskKeys(text, ['EXA'])).toBe(text);
+  expect(linkTaskKeys('EXA-1\n```\nEXA-2\n```\n~~~~md\nEXA-3\n~~~\nstill code EXA-4\n~~~~\nEXA-5', ['EXA'])).toBe(`${link('EXA-1')}\n\`\`\`\nEXA-2\n\`\`\`\n~~~~md\nEXA-3\n~~~\nstill code EXA-4\n~~~~\n${link('EXA-5')}`);
+  expect(linkTaskKeys('Text\n\n    code EXA-1\n\n- item\n\n    more EXA-2\n  1. sub EXA-3', ['EXA'])).toBe(`Text\n\n    code EXA-1\n\n- item\n\n    more ${link('EXA-2')}\n  1. sub ${link('EXA-3')}`);
+  expect(linkTaskKeys('A `EXA-1\n\nEXA-2` b', ['EXA'])).toBe(`A \`${link('EXA-1')}\n\n${link('EXA-2')}\` b`);
+});

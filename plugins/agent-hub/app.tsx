@@ -11,7 +11,7 @@ import { AgentHubContacts } from './contacts';
 import { CONTACT_SELECTED, ContactPageProvider, requestJump, threadLink, useContactPage, useContactSelection, useSidebarContacts } from './open-chat';
 import { defaultAnswer } from './contract';
 import { InfoTab, DiffTab, WorkBoardTab, requestWorkBoardTask, workBoardTask } from './chat-tabs';
-import { taskKeyRegex } from './task-links';
+import { taskKeyRegex, useWorkBoard } from './task-links';
 import { Component, Fragment, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { definePluginApp, experimental_saveFile, experimental_resolveThreadStatus, experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon, experimental_ThreadTitleText as ThreadTitleText, experimental_ImageLightbox as ImageLightbox, experimental_ThreadStatusGlyph as ThreadStatusGlyph, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useSidebarThreads, experimental_useProviders, experimental_useAppPanel, experimental_usePanelTabs, experimental_useRpcRefresh, useComposer } from '@get-bb/plugin-sdk/app';
@@ -145,11 +145,7 @@ export const RefreshContext = createContext<(() => void) | null>(null);
 // A chat answers its open questions at once: the question leaves the stack and shows answered while bb delivers the reply.
 export type Answering = { answered: ReadonlyMap<string, string>; failed: ReadonlyMap<string, string>; answer: (id: string, text: string) => void; fail: (id: string, error: string) => void };
 export const AnsweringContext = createContext<Answering | null>(null);
-// A chat shares one workBoardProjects query: a query of its own in every card and mention re-renders each on every fetch.
-export const useWorkBoardQuery = () => useQuery({ contract: rpcContract, method: 'workBoardProjects', input: {} }).data;
-// The context is undefined only outside a chat; null means the chat's query has no data yet.
-export const WorkBoardContext = createContext<ReturnType<typeof useWorkBoardQuery> | null | undefined>(undefined);
-export const useWorkBoard = () => { const shared = useContext(WorkBoardContext), own = shared === undefined ? useWorkBoardQuery() : undefined; return shared === undefined ? own : shared ?? undefined; };
+export { WorkBoardContext, useWorkBoardQuery } from './task-links';
 
 function ReadTicks({ at }: { at: number }) {
   const label = `Read ${new Date(at).toLocaleString()}`;

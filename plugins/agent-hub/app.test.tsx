@@ -620,6 +620,13 @@ it('links task keys of known Work Board projects in user questions', async () =>
   await waitFor(() => expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent)).toContain('[ACM-5](/plugins/work-board/work-board/task/ACM-5)'));
   expect(slot.getAllByTestId('bb-markdown').map(node => node.textContent).filter(text => /ACM|GPT/.test(text!))).toEqual(['[ACM-5](/plugins/work-board/work-board/task/ACM-5)', '[ACM-9](/plugins/work-board/work-board/task/ACM-9)']);
 });
+it('links task keys of connected Work Board projects in an agent question, but not in code or an existing link', async () => {
+  const { ItemCard } = await import('./app');
+  const question = 'Approve EXA-12, not `EXA-13`, [EXA-14 notes](/plugins/work-board/work-board/task/EXA-14/plan), GPT-5 or UTF-8.';
+  const ask = { ...item, id: 'ans_ask', kind: 'for_me' as const, status: 'open' as const, question, answer: null };
+  const slot = renderSlot({ component: () => <ul><ItemCard item={ask} chat compact /></ul> }, {}, { rpc: { workBoardProjects: () => ({ available: true, projects: [{ id: 'p', name: 'Example', prefix: 'EXA' }] }) } });
+  await waitFor(() => expect(slot.container.querySelector('[data-agent-body] [data-testid="bb-markdown"]')?.textContent).toBe('Approve [EXA-12](/plugins/work-board/work-board/task/EXA-12), not `EXA-13`, [EXA-14 notes](/plugins/work-board/work-board/task/EXA-14/plan), GPT-5 or UTF-8.'));
+});
 it('shows the walking robot instead of the waiting label', async () => {
   const { slot } = await setup({ list: () => ({ items: [{ ...item, status: 'waiting', answer: null }], nextCursor: null }) });
   await waitFor(() => expect(slot.getByRole('img', { name: 'Waiting for the answer' })).toBeTruthy());

@@ -2,6 +2,7 @@ import { Fragment, useEffect, useId, useRef, useState } from 'react';
 import { Markdown, UrlLink, experimental_Icon as Icon, experimental_useRpcQuery as useQuery, useBbNavigate, useSdk } from '@get-bb/plugin-sdk/app';
 import { z } from 'zod';
 import { rpcContract } from './contract';
+import { linkTaskKeys, useWorkBoard } from './task-links';
 
 // bb's chat shows inline-vis pages (an ::inline-vis{file="…"} directive, or an ```inline-vis fenced page) through the
 // built-in inline-vis plugin, but the Markdown bb lends plugins leaves them as text. The chat here splits them out and
@@ -120,6 +121,7 @@ export function TaskCard({ taskKey }: { taskKey: string }) {
 }
 
 export function AgentMarkdown({ content, threadId }: { content: string; threadId: string }) {
-  if (!content.includes('inline-vis') && !content.includes('::task{')) return <LocalLinks threadId={threadId}><Markdown content={content} /></LocalLinks>;
-  return <LocalLinks threadId={threadId}>{splitInlineVis(content).map((segment, i) => <Fragment key={i}>{segment.kind === 'markdown' ? <Markdown content={segment.text} /> : segment.kind === 'page' ? <Page html={segment.html} /> : segment.kind === 'task' ? <TaskCard taskKey={segment.key} /> : <FilePage threadId={threadId} file={segment.file} source={segment.source} />}</Fragment>)}</LocalLinks>;
+  const prefixes = useWorkBoard()?.projects.map(p => p.prefix) ?? [], markdown = (text: string) => <Markdown content={linkTaskKeys(text, prefixes)} />;
+  if (!content.includes('inline-vis') && !content.includes('::task{')) return <LocalLinks threadId={threadId}>{markdown(content)}</LocalLinks>;
+  return <LocalLinks threadId={threadId}>{splitInlineVis(content).map((segment, i) => <Fragment key={i}>{segment.kind === 'markdown' ? markdown(segment.text) : segment.kind === 'page' ? <Page html={segment.html} /> : segment.kind === 'task' ? <TaskCard taskKey={segment.key} /> : <FilePage threadId={threadId} file={segment.file} source={segment.source} />}</Fragment>)}</LocalLinks>;
 }
