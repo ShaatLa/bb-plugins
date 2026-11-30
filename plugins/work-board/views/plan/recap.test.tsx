@@ -57,12 +57,28 @@ describe("Recap block", () => {
     fireEvent.click(recap.getByRole("button", { name: "Confirm recap" }));
     await waitFor(() => expect(createPlanStore(host.db, host.store.tasks).head(host.task.id)!.recap!.confirmed).toBe(true));
     await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
-    await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Confirmed by You · /));
-    expect(recap.getByRole("button", { name: "Confirm recap" })).toHaveProperty("disabled", true);
+    await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^You · /));
+    // Confirmed folds to one line with a badge in place of the button; a click opens it again and another closes it.
+    expect(recap.getByTestId("recap-badge").textContent).toBe("Confirmed");
+    expect(recap.queryByRole("button", { name: "Confirm recap" })).toBeNull();
+    const body = recap.getByTestId("recap-body");
+    expect(body.getAttribute("aria-hidden")).toBe("true");
+    expect(body.style.gridTemplateRows).toBe("0fr");
+    const line = recap.getByRole("button", { expanded: false });
+    fireEvent.click(line);
+    // The height animates from 0fr to 1fr, and not under reduced motion.
+    expect(body.getAttribute("aria-hidden")).toBe("false");
+    expect(body.style.gridTemplateRows).toBe("1fr");
+    expect(body.className).toContain("transition-[grid-template-rows]");
+    expect(body.className).toContain("motion-reduce:transition-none");
+    expect(body.textContent).toContain("You get one table. Out of scope: the UI.");
+    expect(line.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(line);
+    expect(body.getAttribute("aria-hidden")).toBe("true");
     expect(recap.queryByText(/waiting for you/)).toBeNull();
     cleanup();
     const other = tab(host);
-    expect((await block(other)).getByTestId("recap-state").textContent).toMatch(/^Confirmed by You · /);
+    expect((await block(other)).getByTestId("recap-state").textContent).toMatch(/^You · /);
   });
 
   it("says Changed since the confirmation when the recap text changes, and keeps the confirmation through another section's edit", async () => {
@@ -70,7 +86,7 @@ describe("Recap block", () => {
     expect(await host.harness.callRpc("confirmPlanRecap", { taskId: host.task.id, version: 1, author: { kind: "person", threadId: null, name: "You" } })).toMatchObject({ ok: true });
     await host.save({ baseVersion: 1, body: BODY.replace("- one", "- one\n- two"), summary: "Steps" });
     const slot = card(host);
-    expect((await block(slot)).getByTestId("recap-state").textContent).toMatch(/^Confirmed by You/);
+    expect((await block(slot)).getByTestId("recap-state").textContent).toMatch(/^You · /);
     await host.save({ baseVersion: 2, body: BODY.replace("one table", "two tables"), summary: "Recap" });
     await host.harness.callRpc("listTaskPlanVersions", { taskId: host.task.id });
     await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
