@@ -795,17 +795,20 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     });
     await settings.findByTestId("attention-sender");
     await settings.findByTestId("checks-status");
-    const burst = async (channel: "settings:changed" | "projects:changed", projectId: string | null) => {
+    // The refreshes the signal must cause arrive (awaited, not timed), then a quiet period shows nothing more follows.
+    const burst = async (channel: "settings:changed" | "projects:changed", projectId: string | null, expected: string[]) => {
       await new Promise((resolve) => setTimeout(resolve, 300));
       const from = settings.rpcCalls.length;
+      const methods = () => settings.rpcCalls.slice(from).map((call) => call.method).sort();
       await settings.behavior.emitRealtime(channel, { projectId });
+      await waitFor(() => expect(methods()).toEqual(expected), { timeout: 5000 });
       await new Promise((resolve) => setTimeout(resolve, 600));
-      return settings.rpcCalls.slice(from).map((call) => call.method).sort();
+      return methods();
     };
-    expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id)).toEqual(["getAttentionSettings", "getChecksStatus"]);
+    expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
-    expect(await burst("settings:changed", "tracker_other")).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null)).toEqual(["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "listProjects"]);
+    expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "listProjects"])).toEqual(["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 

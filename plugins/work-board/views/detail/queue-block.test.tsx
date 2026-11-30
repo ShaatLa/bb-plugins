@@ -47,6 +47,8 @@ it("moves and removes a start-queue card as the owner and joins the start queue 
   fireEvent.click(screen.getByRole("button", { name: "Move up in the start queue" }));
   await waitFor(() => expect(calls).toContainEqual(["queueMove", { taskId: "t1", position: 1, actor: "owner" }]));
   expect((screen.getByRole("button", { name: "Move down in the start queue" }) as HTMLButtonElement).disabled).toBe(true);
+  // The buttons stay disabled while the move and the refresh after it are in flight.
+  await waitFor(() => expect((screen.getByRole("button", { name: "Remove from queue" }) as HTMLButtonElement).disabled).toBe(false));
   fireEvent.click(screen.getByRole("button", { name: "Remove from queue" }));
   await waitFor(() => expect(calls).toContainEqual(["queueRemove", { taskId: "t1", actor: "owner" }]));
   cleanup();

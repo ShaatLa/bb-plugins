@@ -96,8 +96,11 @@ it("never lets a PR settings read that started before a write reverse the switch
     await waitFor(() => expect(lifecycle().hasAttribute("disabled")).toBe(false));
     let release!: () => void;
     hold = new Promise((resolve) => { release = resolve; });
+    const reads = () => settings.rpcCalls.filter((call) => call.method === "config.get").length;
+    const before = reads();
     await settings.behavior.emitRealtime("projects:changed", { projectId: project.id });
-    await waitFor(() => expect(settings.rpcCalls.filter((call) => call.method === "config.get")).toHaveLength(2));
+    // The refresh started after the hold is in flight (the first loads may still add reads of their own, so the count is not exact).
+    await waitFor(() => expect(reads()).toBeGreaterThan(before));
     hold = null;
     fireEvent.click(lifecycle());
     await waitFor(() => expect(prEventSettings(bb.storage.database(), project.id).events).toBe("off"));

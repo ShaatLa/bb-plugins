@@ -63,6 +63,8 @@ describe("closed New task / New project dialogs", () => {
     const before = reads();
     listed = [{ ...projectA, name: "Renamed while closed" }];
     await slot.behavior.emitRealtime("projects:changed", {});
+    // The refresh's reads arrive (awaited, not timed); the quiet period then shows the closed dialogs add none.
+    await waitFor(() => expect({ projects: reads().projects - before.projects, labels: reads().labels - before.labels }).toEqual(EXPECTED_DELTA), { timeout: 5000 });
     await new Promise((resolve) => setTimeout(resolve, 300));
     const after = reads();
     // Reads by the shell, top bar and list themselves; the closed dialogs add none (calibrated on the fixed code).
