@@ -27,4 +27,6 @@ Before starting a task, read its dependencies with \`bb work-board dependency li
 
 When you need the owner, ask on the task, not in chat, with \`bb work-board question add KEY --kind decision|check\`.
 
+In a project with strict planning, confirm your understanding with \`question add KEY --spec\` before \`plan submit\`, and declare each change to an approved plan with \`--kind defect|scope\`.
+
 Open the work-board skill before you take, plan, hand off or ask the owner on a task.`;

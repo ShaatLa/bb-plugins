@@ -424,6 +424,7 @@ type ProjectChanges = {
   doneRequiresReview?: z.infer<typeof archiveSettingSchema>;
   doneFromStatuses?: string[];
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
+  strictPlanning?: z.infer<typeof archiveSettingSchema>;
   planning?: z.infer<typeof planningSchema>;
 };
 
@@ -675,6 +676,12 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
             Without an approved plan a task stays in: {unmarked.map((status) => status.name).join(", ")}
           </p>
         </div>
+      ) : null}
+      {planning !== "off" ? (
+        <SwitchRow label="Spec confirmation and plan freeze" checked={project.strictPlanning === "on"} disabled={busy}
+          onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
+          hint="Agents confirm their understanding before review; approved plans are frozen."
+          details="With this on, an agent posts an understanding question and submits the plan for review only after you confirm it. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (accepted only after you confirm a new understanding question)." />
       ) : null}
       {planning !== "off" ? (
         <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}

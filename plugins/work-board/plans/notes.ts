@@ -289,7 +289,7 @@ export function createPlanNoteStore(db: Database, tasks: TasksStore, head: (task
     const text = note?.trim() || undefined;
     assertNoSecrets(text, "plan approval note");
     const now = new Date().toISOString();
-    db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ? WHERE task_id = ?").run(now, taskId);
+    db.prepare("UPDATE task_plans SET state = 'approved', updated_at = ?, approved_version = ?, approved_at = ?, scope_question = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(now, plan.version, now, plan.version, taskId);
     syncPlanDebt(db, taskId);
     closePendingReview(db, taskId, "approved", reviewerVersion === undefined ? by.name : by.threadId!);
     // A dedicated reviewer that approved is archived on its first idle after this turn (when the project allows it).

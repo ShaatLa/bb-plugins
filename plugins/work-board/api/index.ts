@@ -19,6 +19,7 @@ import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
+import { noticeScopeChange, refuseScopeChange } from "../plans/scope-notice";
 import { actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopyMessage, buildStateChangeMessage, buildReviewRequestMessage, orderNotes, type PlanNoteKind } from "../shared/plan-notes";
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
@@ -1147,9 +1148,15 @@ export function registerHandlers(
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
       const result = planWrite(() => plans.save(input));
-      if (result.ok && before === "approved")
-        await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: result.plan.version, state: result.plan.state, reason: "a new version was saved", changedBy: input.author.threadId });
-      return result;
+      if (!result.ok && result.error.code === "plan_scope") return refuseScopeChange(bb, store, input, result.error, plans.head(input.taskId)!.approvedVersion!);
+      if (!result.ok) return result;
+      const { scopeFrom, ...saved } = result;
+      if (before === "approved")
+        await noticeLeftApproved(bb, store.tasks, { taskId: input.taskId, version: saved.plan.version, state: saved.plan.state, reason: "a new version was saved", changedBy: input.author.threadId });
+      if (!scopeFrom) return saved;
+      // The scope change was saved after a newer confirmation; the manager is told what happened.
+      const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved, acceptedAfter: scopeFrom.questionId });
+      return { ...saved, scopeAfter: { questionId: scopeFrom.questionId, notice } };
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
@@ -1173,6 +1180,9 @@ export function registerHandlers(
         version: result.plan.version,
         decidedVersion: plans.lastDecidedVersion(taskId, thread),
         blockingNotes: planNotes.blockingCount(taskId),
+        // A defect fix of a frozen plan goes back as the diff from its approved version.
+        approvedVersion: store.tasks.getProject(task!.projectId)?.strictPlanning === "on" ? result.plan.approvedVersion : null,
+        scopeQuestionId: store.tasks.getProject(task!.projectId)?.strictPlanning === "on" ? result.plan.scopeQuestionId : null,
       });
       const wake = await wakeReviewer(bb, { taskId, taskKey: task!.key, threadId: thread, text });
       return { ...result, delivered: wake.delivered, deliveryHint: wake.hint };
@@ -1285,6 +1295,7 @@ export function registerHandlers(
       if (project.checkReadiness !== before?.checkReadiness) bb.log.info(`check readiness for ${project.prefix}: ${before?.checkReadiness} → ${project.checkReadiness}`);
       if (project.doneRequiresReview !== before?.doneRequiresReview) bb.log.info(`done after review for ${project.prefix}: ${before?.doneRequiresReview} → ${project.doneRequiresReview}`);
       if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
+      if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);

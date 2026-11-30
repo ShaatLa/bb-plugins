@@ -76,7 +76,7 @@ it("round-trips archive v12, rejects bad graphs, and preserves links on legacy i
   source.dependencies.add(source.b.id, source.a.id);
   const capture = captureProject(source.bb, source.store, source.project.id);
   const archive = { manifest: capture.manifest, records: capture.records.map(record => archiveTaskSchema.parse(record)) };
-  expect(archive.manifest.version).toBe(27);
+  expect(archive.manifest.version).toBe(28);
   const targetHost = createFakePluginHost({ pluginId: "work-board" });
   hosts.push(targetHost);
   const targetStore = createStore(targetHost.bb);
@@ -87,6 +87,8 @@ it("round-trips archive v12, rejects bad graphs, and preserves links on legacy i
   legacy.manifest.version = 11;
   delete legacy.manifest.project.doneRequiresReview;
   delete legacy.manifest.project.doneFromStatuses;
+  delete legacy.manifest.project.strictPlanning;
+  delete legacy.manifest.project.specLabels;
   delete legacy.manifest.project.checkReadiness;
   for (const record of legacy.records) { delete record.dependencies; delete record.related; }
   restoreProject(target.bb, target.store, legacy, new Map(), true);

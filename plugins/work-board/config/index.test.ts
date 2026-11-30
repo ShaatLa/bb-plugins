@@ -151,3 +151,25 @@ it("doneFromStatuses: reads one key, accepts a JSON array or a list, clears with
     expect(await set("doneFromStatuses", "")).toMatchObject({ value: [] });
   } finally { await harness.dispose(); }
 });
+
+it("lets an agent turn strictPlanning on and refuses turning it off, as an owner-only change", async () => {
+  const { harness, set, store, project } = setup();
+  try {
+    expect(await set("strictPlanning", "on")).toMatchObject({ value: "on" });
+    expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
+    await expect(set("strictPlanning", "off")).rejects.toThrow("strict planning is turned off by the owner in the project settings");
+    await expect(set("strictPlanning", "maybe")).rejects.toThrow();
+    expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
+  } finally { await harness.dispose(); }
+});
+
+it("sets specLabels as two distinct labels and refuses anything else", async () => {
+  const { harness, set, store, project } = setup();
+  try {
+    expect(store.tasks.getProject(project.id)?.specLabels).toEqual(["Confirm", "Correct"]);
+    expect(await set("specLabels", ["Yes", "Not quite"])).toMatchObject({ value: ["Yes", "Not quite"] });
+    for (const bad of [["Only"], ["A", "A"], ["A", " "], ["A", "B", "C"], ["A", "x".repeat(61)], "Yes", null])
+      await expect(set("specLabels", bad)).rejects.toThrow();
+    expect(store.tasks.getProject(project.id)?.specLabels).toEqual(["Yes", "Not quite"]);
+  } finally { await harness.dispose(); }
+});

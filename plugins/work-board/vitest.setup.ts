@@ -5,6 +5,9 @@ import { resetQuerySnapshotStateForTest } from "./shell/query-snapshot";
 import { afterEach, beforeEach, vi } from "vitest";
 import { resetDraftStores } from "./views/settings-drafts";
 
+// Tests never inherit the thread of the session that runs them; a test that needs one sets it with vi.stubEnv.
+delete process.env.BB_THREAD_ID;
+
 if (typeof window !== "undefined") installTestPluginRuntime();
 
 // Most tests render text outside a slot and never mention a card key; shell/task-keys.test.tsx unmocks the real lookup.

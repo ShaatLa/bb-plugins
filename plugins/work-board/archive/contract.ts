@@ -55,6 +55,7 @@ export const archiveProjectSchema = z
       z.literal(25),
       z.literal(26),
       z.literal(27),
+      z.literal(28),
     ]),
     project: projectSchema.omit({ checkReceipt: true }),
     gitSync: gitSyncConfigSchema.optional(),
@@ -81,6 +82,12 @@ export const archivePlanSchema = z
     /** v20: who approves the plan; older archives and plans have the owner. */
     reviewer: planReviewerSchema.default({ kind: "owner", threadId: null }),
     reviewVersion: z.number().int().min(1).nullable().default(null),
+    /** v28: the version the plan was last approved at, and the one of its first approval; null before the first approval. */
+    approvedVersion: z.number().int().min(1).nullable().optional(),
+    approvedAt: z.string().nullable().optional(),
+    /** v28: the confirming understanding question of an accepted scope edit awaiting approval; v<28 has none. */
+    scopeQuestionId: z.string().nullable().optional(),
+    firstApprovedVersion: z.number().int().min(1).nullable().optional(),
     versions: z.array(planVersionSchema.extend({ body: z.string() }).strict()).min(1),
   })
   .strict();
@@ -221,9 +228,13 @@ export function validateArchive(archive: ProjectArchive): void {
     throw new Error("Done after review requires archive v26");
   if (manifest.version < 27 && manifest.project.doneFromStatuses !== undefined)
     throw new Error("Done from statuses requires archive v27");
+  if (manifest.version < 28 && (manifest.project.strictPlanning !== undefined || manifest.project.specLabels !== undefined))
+    throw new Error("Strict planning requires archive v28");
   if (manifest.version < 24 && manifest.project.checkReadiness !== undefined)
     throw new Error("Check readiness requires archive v24");
   for (const record of records) {
+    if (manifest.version < 28 && record.questions.some(q => q.spec !== undefined || q.history.some(h => h.spec !== undefined)))
+      throw new Error("Understanding questions require archive v28");
     if (manifest.version < 24 && record.questions.some(q => q.beyondDesign !== undefined || q.history.some(h => h.beyondDesign !== undefined)))
       throw new Error("Beyond the design requires archive v24");
     if (manifest.version >= 12 && !record.dependencies) throw new Error("Archive v12 requires dependencies");
@@ -256,6 +267,13 @@ export function validateArchive(archive: ProjectArchive): void {
     }
     if (record.plan) {
       const { versions } = record.plan;
+      const { approvedVersion, approvedAt, firstApprovedVersion, scopeQuestionId } = record.plan;
+      if (manifest.version < 28 && (approvedVersion !== undefined || approvedAt !== undefined || firstApprovedVersion !== undefined || scopeQuestionId !== undefined))
+        throw new Error("Plan approved versions require archive v28");
+      if (manifest.version >= 28 && (approvedVersion === undefined || approvedAt === undefined || firstApprovedVersion === undefined || scopeQuestionId === undefined))
+        throw new Error("Archive v28 requires approvedVersion, approvedAt, firstApprovedVersion and scopeQuestionId on a plan");
+      if ((approvedVersion ?? 0) > record.plan.version || (firstApprovedVersion ?? 0) > (approvedVersion ?? 0) || (firstApprovedVersion == null) !== (approvedVersion == null))
+        throw new Error(`Plan approved versions of ${record.task.id} do not fit its versions`);
       if (versions.some((version, index) => version.version !== index + 1))
         throw new Error(`Plan versions of ${record.task.id} must be numbered 1..${versions.length}`);
       const last = versions.at(-1)!;

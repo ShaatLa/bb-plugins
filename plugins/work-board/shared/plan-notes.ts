@@ -198,13 +198,17 @@ export function buildReviewResumedMessage(input: { taskKey: string; version: num
 export function buildOwnerReviewSettledMessage(input: { taskKey: string; version: number }): string {
   return `${input.taskKey} plan v${input.version}: the owner's decision is settled; the owner reviews the plan.`;
 }
-export function buildReviewRequestMessage(input: { taskKey: string; version: number; /** The version this reviewer itself decided on last, if any. */ decidedVersion: number | null; blockingNotes: number }): string {
-  const { taskKey: key, version, decidedVersion } = input;
+export function buildReviewRequestMessage(input: { taskKey: string; version: number; /** The version this reviewer itself decided on last, if any. */ decidedVersion: number | null; blockingNotes: number; /** The approved version of a frozen plan; set when this submission is a defect fix of it. */ approvedVersion?: number | null; /** The understanding question the owner confirmed after the approval, when this submission is a scope change of it. */ scopeQuestionId?: string | null }): string {
+  const { taskKey: key, version, decidedVersion, approvedVersion, scopeQuestionId } = input;
   return [
     `${key} · plan v${version} submitted for your review`,
     "",
     "You are the reviewer of this plan. Review it until nothing is left to fix, then approve it.",
-    decidedVersion === null
+    approvedVersion != null && approvedVersion < version && scopeQuestionId
+      ? `Scope change of approved v${approvedVersion} after the owner confirmed ${scopeQuestionId}: review the whole plan; what changed: bb work-board plan diff ${key} --from ${approvedVersion} --to ${version}`
+      : approvedVersion != null && approvedVersion < version
+      ? `Defect fix of approved v${approvedVersion}: review only the diff from it: bb work-board plan diff ${key} --from ${approvedVersion} --to ${version}`
+      : decidedVersion === null
       ? `You have not decided on an earlier version: review the whole plan.`
       : `You last decided on v${decidedVersion}. What changed: bb work-board plan diff ${key} --from ${decidedVersion} --to ${version}`,
     `Reviewer notes that block approval: ${input.blockingNotes}${input.blockingNotes ? ` (bb work-board plan notes ${key} --all)` : ""}`,

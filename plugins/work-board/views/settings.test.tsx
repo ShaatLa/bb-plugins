@@ -524,6 +524,26 @@ it("lets the owner pick each planning mode for the selected project, and the cho
   } finally { cleanup(); await harness.dispose(); }
 });
 
+it("lets the owner turn strict planning on and off in the Planning section", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
+    store.tasks.updateProject(alpha.id, { planning: "optional" });
+    registerTasksApi(bb, store);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Spec confirmation and plan freeze" });
+    await settings.findByRole("combobox", { name: "Mode" });
+    expect(strict().getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(strict());
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("on"));
+    await waitFor(() => expect(strict().getAttribute("aria-checked")).toBe("true"));
+    fireEvent.click(strict());
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("off"));
+  } finally { cleanup(); await harness.dispose(); }
+});
+
 it("lets the owner switch the two thread-archive settings, each in its own section", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

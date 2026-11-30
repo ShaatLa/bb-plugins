@@ -154,7 +154,7 @@ it("exports both scopes in v7 and restores archive timestamps while importing ol
   f.store.tasks.setTaskArchived(f.done.id, true);
   const capture = captureProject(f.bb, f.store, f.project.id);
   const records = await archiveRecords(f.store, capture, async () => {});
-  expect(capture.manifest.version).toBe(27);
+  expect(capture.manifest.version).toBe(28);
   expect(records).toHaveLength(2);
   const dest = createFakePluginHost({ pluginId: "work-board" });
   hosts.push(dest);
@@ -172,6 +172,8 @@ it("exports both scopes in v7 and restores archive timestamps while importing ol
   const { gitSync, ...legacyManifest } = structuredClone(capture.manifest);
   delete legacyManifest.project.doneRequiresReview;
   delete legacyManifest.project.doneFromStatuses;
+  delete legacyManifest.project.strictPlanning;
+  delete legacyManifest.project.specLabels;
   delete legacyManifest.project.checkReadiness;
   const legacyRecords = records.map(({ pullRequests, dependencies, ...record }) => record);
   expect(() =>

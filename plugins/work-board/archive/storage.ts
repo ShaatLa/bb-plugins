@@ -15,10 +15,10 @@ import {
   assertNoSecretsInValue,
 } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
-import { createPlanStore } from "../plans/store";
+import { createPlanStore, deriveApprovedVersions } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
-import { planningOn } from "../shared/project-settings";
+import { DEFAULT_SPEC_LABELS, planningOn } from "../shared/project-settings";
 import {
   archiveProjectSchema,
   archivePlanSchema,
@@ -62,7 +62,7 @@ export function captureProject(
     const { checkReceipt: _localValidator, ...archiveProject } = project;
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: 27,
+      version: 28,
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
       folders,
@@ -191,7 +191,7 @@ function dbRow(value: object): Row {
   return Object.fromEntries(
     Object.entries(value).map(([key, value]) => [
       key.replace(/[A-Z]/g, (letter) => `_${letter.toLowerCase()}`),
-      key === "statuses" || key === "workflowPolicy" || key === "doneFromStatuses"
+      key === "statuses" || key === "workflowPolicy" || key === "doneFromStatuses" || key === "specLabels"
         ? JSON.stringify(value)
         : typeof value === "boolean"
           ? Number(value)
@@ -280,7 +280,7 @@ export function restoreProject(
     const planOf = (record: (typeof records)[number]) => (manifest.version >= 18 ? record.plan ?? null : undefined);
     // Archives before v20 carry no reviewer (the parser reads it as the owner), so they are compared without it.
     const planKey = (plan: ReturnType<typeof archivePlanSchema.parse> | null) =>
-      JSON.stringify(manifest.version >= 20 || !plan ? plan : { ...plan, reviewer: undefined, reviewVersion: undefined });
+      JSON.stringify(!plan ? plan : { ...plan, ...(manifest.version >= 20 ? {} : { reviewer: undefined, reviewVersion: undefined }), ...(manifest.version >= 28 ? {} : { approvedVersion: undefined, approvedAt: undefined, firstApprovedVersion: undefined, scopeQuestionId: undefined }) });
     for (const record of records) if (planOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {
       const local = plans.capture(record.task.id);
       const imported = planOf(record)!;
@@ -390,7 +390,7 @@ export function restoreProject(
       throw new Error("Task number exceeds the supported range");
     // Planning is the owner's setting: an import never changes an existing project's. A project the import creates takes
     // the snapshot's value; a snapshot from before v20 has none, so it is inferred from its plans.
-    const { doneRequiresReview, doneFromStatuses, checkReadiness, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
+    const { doneRequiresReview, doneFromStatuses, strictPlanning, specLabels, checkReadiness, planning: snapshotPlanning, planningChangedAt, planningPrevious, planFlagsInitialized, archiveThreadsOnClose, archiveReviewerOnApproval, ...manifestProject } = manifest.project;
     // The two thread-archive switches are the project owner's too: an existing project keeps its own, a project the
     // import creates takes a v21 snapshot's value, and an older snapshot has none, so the defaults (on) apply.
     const snapshotArchiveSettings = manifest.version >= 21 ? { ...(archiveThreadsOnClose === undefined ? {} : { archiveThreadsOnClose }), ...(archiveReviewerOnApproval === undefined ? {} : { archiveReviewerOnApproval }) } : {};
@@ -403,7 +403,7 @@ export function restoreProject(
       : settlePlanFlags({ statuses: incomingStatuses, previous: null, planning: "off", initialized: true }).statuses;
     const project = {
       ...manifestProject,
-      ...(currentProject ? {} : { ...snapshotArchiveSettings, doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
+      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", specLabels: specLabels ?? DEFAULT_SPEC_LABELS, doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       // Done-from statuses are the owner's too: an existing project keeps its own, a new one takes the snapshot's; both are filtered below to the open statuses the project ends with.
       doneFromStatuses: currentProject ? (currentProject.doneFromStatuses ?? []) : (doneFromStatuses ?? []),
       statuses: settledStatuses,
@@ -614,7 +614,12 @@ export function restoreProject(
       if (planKey(local && archivePlanSchema.parse(local)) !== planKey(imported)) {
         // An older-format import of the same text and version keeps the review binding of its pending attempt.
         const bound = manifest.version < 20 && local && imported && plans.captureReviews(record.task.id).some((review) => review.outcome === "pending");
-        plans.restore(record.task.id, bound ? { ...imported, state: local.state, reviewer: local.reviewer, reviewVersion: local.reviewVersion } : imported);
+        if (!imported) { plans.restore(record.task.id, null); continue; }
+        const keptReview = bound && local ? { state: local.state, reviewer: local.reviewer, reviewVersion: local.reviewVersion } : {};
+        // A snapshot before v28 has no approved versions: they are derived from its plan and the review history that stays after the import.
+        const approved = manifest.version >= 28 ? { approvedVersion: imported.approvedVersion ?? null, approvedAt: imported.approvedAt ?? null, firstApprovedVersion: imported.firstApprovedVersion ?? null, scopeQuestionId: imported.scopeQuestionId ?? null }
+          : { ...deriveApprovedVersions({ state: keptReview.state ?? imported.state, version: imported.version, updatedAt: imported.updatedAt }, reviewsOf(record) ?? plans.captureReviews(record.task.id)), scopeQuestionId: null };
+        plans.restore(record.task.id, { ...imported, ...keptReview, ...approved });
       }
     }
     for (const record of records) {

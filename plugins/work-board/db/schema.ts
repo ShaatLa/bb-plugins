@@ -1258,6 +1258,24 @@ export const MIGRATIONS = [
    );
    CREATE UNIQUE INDEX one_queue_start_per_stay ON queue_starts(task_id, stay) WHERE state IN ('sending','sent','unknown');
    CREATE UNIQUE INDEX one_queue_start_in_flight ON queue_starts(task_id) WHERE state IN ('sending','unknown');`,
+  // Strict planning: the spec-confirmation gate and the approved-plan freeze, per project.
+  `ALTER TABLE projects ADD COLUMN strict_planning TEXT NOT NULL DEFAULT 'off' CHECK (strict_planning IN ('off','on'));
+   ALTER TABLE projects ADD COLUMN spec_labels TEXT NOT NULL DEFAULT '["Confirm","Correct"]';`,
+  // The version a plan was last approved at, when, and the first version it was approved at. A plan that is approved now has its current
+  // version and `updated_at` (the first is its earliest approved attempt when it has one); any other plan has the highest (the lowest)
+  // version of an approved attempt and that attempt's decision time, or NULL.
+  `ALTER TABLE task_plans ADD COLUMN approved_version INTEGER;
+   ALTER TABLE task_plans ADD COLUMN approved_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN scope_question TEXT;
+   ALTER TABLE task_plans ADD COLUMN first_approved_version INTEGER;
+   UPDATE task_plans SET
+     approved_version = CASE WHEN state = 'approved' THEN version
+       ELSE (SELECT MAX(r.version) FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved') END,
+     approved_at = CASE WHEN state = 'approved' THEN updated_at
+       ELSE (SELECT r.decided_at FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved' ORDER BY r.version DESC, r.id DESC LIMIT 1) END,
+     first_approved_version = CASE WHEN state = 'approved'
+       THEN COALESCE((SELECT MIN(r.version) FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved'), version)
+       ELSE (SELECT MIN(r.version) FROM task_plan_reviews r WHERE r.task_id = task_plans.task_id AND r.outcome = 'approved') END;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -10,7 +10,7 @@ import { createUlid } from "../db/store";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
 import { touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
-import { planningOn, READINESS_HINT } from "../shared/project-settings";
+import { DEFAULT_SPEC_LABELS, planningOn, READINESS_HINT } from "../shared/project-settings";
 import { defaultTaskThreadId, deliverCommentToLatestAgent, notifyThread } from "../steer";
 import { checkOutbox } from "./check-outbox";
 import { errorMessage } from "../shared/errors";
@@ -171,6 +171,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     return question;
   };
   const taskKey = (taskId: string) => store.tasks.getTask(taskId)!.key;
+  /** The labels a new understanding question of this card's project is posted with. */
+  const specLabelsOf = (taskId: string): [string, string] => store.tasks.getProject(store.tasks.getTask(taskId)!.projectId)?.specLabels ?? DEFAULT_SPEC_LABELS;
   const assertNotWithdrawn = (question: TaskQuestion) => {
     if (question.withdrawnAt)
       throw new Error(`Question ${question.id} was withdrawn: ${question.withdrawReason}. Ask a new question if it is needed again.`);
@@ -328,6 +330,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       assertStepsAtomic(input.steps ?? []);
       assertStepsSingleAction(input.steps ?? []);
       assertNotPlanQuestion(input.taskId, input.prompt, input.steps ?? []);
+      if (input.spec) {
+        if (input.kind === "check" || input.supersedes) throw new Error("--spec asks an understanding question, which is a decision: do not combine it with --kind check or --supersedes.");
+        if (input.options.length || input.mode === "multiple") throw new Error(`An understanding question has the fixed options ${specLabelsOf(input.taskId).join(" and ")}: do not pass --option or --multiple.`);
+      }
       if (input.supersedes && input.kind !== "check")
         throw new Error("--supersedes replaces an owner check, so the new question must be --kind check; ask a decision without --supersedes.");
       const now = new Date().toISOString();
@@ -335,13 +341,14 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         id: createUlid(),
         taskId: input.taskId,
         kind: input.kind ?? "decision",
+        ...(input.spec ? { spec: true } : {}),
         askedByThread: input.askedByThread ?? null,
         ...(input.kind === "check" && input.beyondDesign ? { beyondDesign: input.beyondDesign } : {}),
         prompt: input.prompt,
         steps: input.steps ?? [],
         mode: input.mode,
         allowOther: true,
-        options: (input.kind === "check" && !input.options.length ? ["Approve", "Reject"] : input.options).map((option) => ({
+        options: (input.spec ? specLabelsOf(input.taskId) : input.kind === "check" && !input.options.length ? ["Approve", "Reject"] : input.options).map((option) => ({
           ...(typeof option === "string" ? { label: option } : option),
           id: createUlid(),
         })),
@@ -422,6 +429,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         }
         if (attachmentIds.length && !input.selectedOptionIds.length && !input.answerText?.trim())
           throw new Error("Attachments require an answer");
+        if (input.agentAnswer && current.spec) throw new Error("Only the owner answers an understanding question");
         if (input.revision !== current.revision)
           throw new Error("Question changed; reload it before answering");
         const clearing = !input.selectedOptionIds.length && !input.answerText?.trim();
@@ -562,6 +570,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           id: option.id ?? createUlid(),
           label: option.label.trim(),
         }));
+        if (current.spec && (input.mode !== current.mode || JSON.stringify(options.map((option) => option.label)) !== JSON.stringify(current.options.map((option) => option.label))))
+          throw new Error(`An understanding question keeps its options ${current.options.map((option) => option.label).join(" and ")}; edit its prompt or steps only.`);
         const content = {
           prompt: input.prompt.trim(),
           steps: input.steps?.map((step) => step.trim()) ?? current.steps,

@@ -1,7 +1,8 @@
 import { PluginCliError, cliCommand, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import type { createPlanReviewFlow, registerHandlers } from "../api";
-import { planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
+import { PLAN_EDIT_KINDS, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection } from "../shared/plan";
+import { noticeSentence } from "../plans/scope-notice";
 import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
 import { oneLine, table } from "./format";
 
@@ -38,9 +39,14 @@ export function planCommands(deps: PlanCliDeps) {
   const writeOptions = {
     "base-version": { type: "integer" as const, min: 0, max: MAX_VERSION, required: true as const, placeholder: "N", description: "Plan version you edited from (0 for the first version); `plan show` prints it" },
     summary: { type: "string" as const, required: true as const, description: "What changed, up to 300 characters" },
+    kind: { type: "enum" as const, values: PLAN_EDIT_KINDS, description: "Required on an approved plan in a project with strict planning: `defect` is a fix inside the approved scope (it goes back to review as the diff from the approved version), `scope` is a new or changed part (refused). Ignored otherwise" },
     json: deps.jsonOption,
   };
-  const authorOf = (ctx: PluginCliContext): PlanAuthor => ({ kind: ctx.threadId ? "agent" : "person", threadId: ctx.threadId ?? null, name: taskAuthor(ctx) });
+  // A call from a bb thread is an agent's even when the context carries no thread id but the environment does, like the other commands.
+  const authorOf = (ctx: PluginCliContext): PlanAuthor => {
+    const threadId = ctx.threadId ?? process.env.BB_THREAD_ID ?? null;
+    return { kind: threadId ? "agent" : "person", threadId, name: taskAuthor(ctx) };
+  };
   const fail = (message: string, code?: string): never => {
     throw new PluginCliError(message, code ? { code } : undefined);
   };
@@ -79,28 +85,34 @@ export function planCommands(deps: PlanCliDeps) {
   }
 
   async function save(
-    input: { positionals: { "key-or-id": string }; options: { "base-version": number; summary: string; json?: boolean } },
+    input: { positionals: { "key-or-id": string }; options: { "base-version": number; summary: string; kind?: "defect" | "scope"; json?: boolean } },
     ctx: PluginCliContext,
     edit: (taskId: string) => Omit<SaveTaskPlanInput, "taskId" | "baseVersion" | "summary" | "author">,
   ) {
     const task = await resolveTask(domain, input.positionals["key-or-id"]);
-    const result = unwrap(
-      tasksRpcContract.saveTaskPlan.output.parse(
-        await domain.saveTaskPlan(
-          tasksRpcContract.saveTaskPlan.input.parse({
-            ...edit(task.id),
-            taskId: task.id,
-            baseVersion: input.options["base-version"],
-            summary: input.options.summary,
-            author: authorOf(ctx),
-          }),
-        ),
+    const saved = tasksRpcContract.saveTaskPlan.output.parse(
+      await domain.saveTaskPlan(
+        tasksRpcContract.saveTaskPlan.input.parse({
+          ...edit(task.id),
+          taskId: task.id,
+          baseVersion: input.options["base-version"],
+          summary: input.options.summary,
+          author: authorOf(ctx),
+          ...(input.options.kind ? { editKind: input.options.kind } : {}),
+        }),
       ),
     );
+    // A refused scope change keeps its notice in the JSON error, which the CLI envelope cannot carry.
+    if (!saved.ok && saved.error.code === "plan_scope" && input.options.json) return { exitCode: 1, stdout: JSON.stringify({ ok: false, error: saved.error }), stderr: saved.error.message };
+    const result = unwrap(saved);
     const version = result.version!;
     const summary = `${task.key} plan saved as v${version.version} · ${lines(version.added, version.removed)} · state ${result.plan.state}. Next edit: --base-version ${version.version}`;
     // Printed only for a move that was committed with this save.
-    return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo }) : result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary;
+    // A defect fix of a frozen plan goes back to review as the diff from its approved version.
+    const defect = result.defectFixOf === null ? "" : `\nSubmit it for review of the diff from v${result.defectFixOf}: bb work-board plan submit ${task.key} [--reviewer <thread>]`;
+    // A scope change saved after the owner confirmed a newer understanding question needs a full review.
+    const scope = result.scopeAfter ? `\nScope change saved after the owner confirmed ${result.scopeAfter.questionId}; it needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]. ${noticeSentence(result.scopeAfter.notice)}` : "";
+    return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo, approvedVersion: result.plan.approvedVersion, ...(result.scopeAfter ? { notice: result.scopeAfter.notice } : {}) }) : `${result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary}${defect}${scope}`;
   }
 
   /** Text from a file on the calling machine, or inline when no file is given. */
@@ -150,12 +162,20 @@ export function planCommands(deps: PlanCliDeps) {
       options: {
         section: { type: "string", placeholder: "heading", description: 'Only this section, by heading text or "Parent > Child" path' },
         version: { type: "integer", min: 1, max: MAX_VERSION, placeholder: "N", description: "An earlier version instead of the current one" },
+        approved: { type: "boolean", description: "The approved version (`approvedVersion`) instead of the current one; fails when the plan was never approved" },
         ...common,
       },
+      constraints: [{ kind: "at-most-one", options: ["version", "approved"] }],
       run(input) {
         return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
-          const { plan } = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id, version: input.options.version }));
+          let version = input.options.version;
+          if (input.options.approved) {
+            const head = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id })).plan;
+            if (!head || head.approvedVersion === null) return fail(`${task.key} has no approved plan version`, "plan_not_approved");
+            version = head.approvedVersion;
+          }
+          const { plan } = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id, version }));
           if (!plan) return input.options.json ? JSON.stringify({ plan: null }) : fail(noPlan(task.key), "plan_not_found");
           let text = plan.requested.body;
           if (input.options.section !== undefined) {

@@ -15,7 +15,7 @@ import { recordPrAuthors } from "../review-gate/authors";
 import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateAuthors, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, DEFAULT_SPEC_LABELS, doneFromStatusesSchema, planningSchema, specLabelsSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -105,6 +105,8 @@ interface ProjectRow {
   check_readiness: string;
   done_requires_review: string;
   done_from_statuses: string;
+  strict_planning: string;
+  spec_labels: string;
   archive_reviewer_on_approval: string;
   planning: string | null;
   plan_flags_initialized: number;
@@ -421,6 +423,8 @@ function projectFromRow(row: ProjectRow): Project {
     checkReadiness: archiveSettingSchema.parse(row.check_readiness),
     doneRequiresReview: archiveSettingSchema.parse(row.done_requires_review),
     doneFromStatuses: doneFromStatusesSchema.parse(JSON.parse(row.done_from_statuses)),
+    strictPlanning: archiveSettingSchema.parse(row.strict_planning),
+    specLabels: specLabelsSchema.parse(JSON.parse(row.spec_labels)),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
@@ -929,12 +933,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string | null, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string | null, string, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, strict_planning = ?, spec_labels = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -962,6 +966,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         archiveSettingSchema.parse(input.checkReadiness ?? current.checkReadiness ?? "off"),
         archiveSettingSchema.parse(input.doneRequiresReview ?? current.doneRequiresReview ?? "off"),
         JSON.stringify(doneFrom),
+        archiveSettingSchema.parse(input.strictPlanning ?? current.strictPlanning ?? "off"),
+        JSON.stringify(specLabelsSchema.parse(input.specLabels ?? current.specLabels ?? DEFAULT_SPEC_LABELS)),
         nextPlanning,
         settled.initialized ? 1 : 0,
         planningChanged ? nowIso() : (current.planningChangedAt ?? null),

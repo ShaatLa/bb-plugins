@@ -1,7 +1,7 @@
 import { agentReceiptRefusal, checkReceiptSchema } from "../shared/check-receipt";
 import { registeredValidator } from "../checks/receipt-registry";
 import { logReceiptChange } from "../checks/receipt-log";
-import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { z } from "zod";
 import type { TasksApiStore } from "../api";
 import { planGatedStatuses } from "../shared/workflow-policy";
@@ -18,7 +18,7 @@ import { kindState } from "../attention/modes";
 import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PREFIX, type CheckField } from "../checks/config";
 import { checksService } from "../checks/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planningSchema, specLabelsSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -31,6 +31,8 @@ const PROJECT_KEYS = {
   checkReadiness: archiveSettingSchema,
   doneRequiresReview: archiveSettingSchema,
   doneFromStatuses: doneFromStatusesSchema,
+  strictPlanning: archiveSettingSchema,
+  specLabels: specLabelsSchema,
   planning: planningSchema,
 } as const;
 type ProjectKey = keyof typeof PROJECT_KEYS;
@@ -107,6 +109,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "checkReadiness") throw new Error(READINESS_OWNER_ONLY);
       if (key === "doneRequiresReview") throw new Error(DONE_REVIEW_OWNER_ONLY);
       if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
+      // Agents turn strict planning on (the project manager does); turning it off is the owner's.
+      if (key === "strictPlanning" && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });
       if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
       if (key === "autoPause" && value === "off") {
         requireProject(projectId);
@@ -170,7 +174,10 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       }
       // Project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);
+      const before = key === "strictPlanning" ? requireProject(projectId).strictPlanning : key === "specLabels" ? requireProject(projectId).specLabels : undefined;
       const project = store.transaction(() => store.tasks.updateProject(projectId, { [key]: parsed }));
+      if (key === "strictPlanning" && project.strictPlanning !== before) bb.log.info(`strict planning for ${project.prefix}: ${before ?? "off"} → ${project.strictPlanning}`);
+      if (key === "specLabels" && JSON.stringify(project.specLabels) !== JSON.stringify(before)) bb.log.info(`spec labels for ${project.prefix}: ${JSON.stringify(before)} → ${JSON.stringify(project.specLabels)}`);
       publishProjectsChanged(bb, projectId);
       return { projectId, key, value: project[key as ProjectKey] };
     },

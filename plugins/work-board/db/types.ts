@@ -42,6 +42,8 @@ export interface Project {
   checkReadiness?: ProjectContract["checkReadiness"];
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
+  strictPlanning?: ProjectContract["strictPlanning"];
+  specLabels?: ProjectContract["specLabels"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
@@ -178,6 +180,8 @@ export interface UpdateProjectInput {
   checkReadiness?: ProjectContract["checkReadiness"];
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
+  strictPlanning?: ProjectContract["strictPlanning"];
+  specLabels?: ProjectContract["specLabels"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   planning?: ProjectContract["planning"];
   name?: string;

@@ -82,6 +82,32 @@ describe("tasks storage", () => {
     } finally { await harness.dispose(); }
   });
 
+  it("backfills approvedVersion and firstApprovedVersion from the state and the approved review attempts", async () => {
+    const { db, store, harness } = setup();
+    try {
+      const project = createProject(store, "EXA");
+      const cases = [
+        { state: "approved", version: 3, approved: [1, 2], expected: [3, 1, "2026-01-01T00:00:00.000Z"] },
+        { state: "draft", version: 4, approved: [1, 2], expected: [2, 1, "2026-02-02T00:00:00.000Z"] },
+        { state: "approved", version: 2, approved: [], expected: [2, 2, "2026-01-01T00:00:00.000Z"] },
+        { state: "draft", version: 1, approved: [], expected: [null, null, null] },
+      ];
+      db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      const tasks = cases.map((entry, index) => {
+        const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
+        db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
+        for (const version of entry.approved)
+          db.prepare("INSERT INTO task_plan_reviews(task_id, version, reviewer_kind, submitted_at, decided_at, outcome) VALUES (?, ?, 'owner', '2026-01-01T00:00:00.000Z', ?, 'approved')").run(task.id, version, `2026-02-0${version}T00:00:00.000Z`);
+        db.prepare("INSERT INTO task_plan_reviews(task_id, version, reviewer_kind, submitted_at, outcome) VALUES (?, 1, 'owner', '2026-01-01T00:00:00.000Z', 'changes_requested')").run(task.id);
+        return task;
+      });
+      createTasksStore(db);
+      tasks.forEach((task, index) =>
+        expect(db.prepare<[string], { approved_version: number | null; first_approved_version: number | null; approved_at: string | null }>("SELECT approved_version, first_approved_version, approved_at FROM task_plans WHERE task_id = ?").get(task.id)).toEqual({ approved_version: cases[index]!.expected[0], first_approved_version: cases[index]!.expected[1], approved_at: cases[index]!.expected[2] }));
+    } finally { await harness.dispose(); }
+  });
+
   it("initializes its versioned schema idempotently", async () => {
     const { db, harness } = setup();
     try {
