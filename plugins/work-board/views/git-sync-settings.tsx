@@ -65,7 +65,15 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   );
   const id = useId();
   const [repositoryDraft, setRepositoryDraft] = useState("");
-  const [form, setForm] = useState<Form>();
+  const [form, setFormState] = useState<Form>();
+  // The form as it is right now, ahead of the render: every writer and every decision reads this, never a render closure, so an edit made
+  // between a render and its effects (or in the same event batch) is seen and never overwritten by a stale one.
+  const formRef = useRef<Form>(undefined);
+  const setForm = (edit: Form | undefined | ((current: Form | undefined) => Form | undefined)) => {
+    const next = typeof edit === "function" ? edit(formRef.current) : edit;
+    formRef.current = next;
+    setFormState(next);
+  };
   // A write, Reload or sync in flight; the ref guards a second commit in the same event (Enter, then the blur it causes).
   const [locked, setLocked] = useState(false);
   const lockRef = useRef(false);
@@ -79,6 +87,8 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   const draft = form?.draft ?? gitSyncConfigSchema.parse({});
   const setDraft = (edit: (draft: GitSyncConfig) => Partial<GitSyncConfig>) =>
     setForm((current) => (current ? { ...current, draft: { ...current.draft, ...edit(current.draft) } } : current));
+  // Whether a form holds edits that are not stored: a changed value, or a rule row without its pattern yet.
+  const isDirty = (current: Form) => canonical(toStore(current.base, current.draft)) !== canonical(current.base) || (current.draft.overlapRules ?? []).some((rule) => !rule.pattern.trim());
   const overlapOn = draft.overlapEnabled ?? (base ? overlapEnabled(base) : false);
   const intended = base ? toStore(base, draft) : undefined;
   const validation = intended ? gitSyncConfigSchema.safeParse(intended) : undefined;
@@ -87,16 +97,21 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   // A new rule row is a draft even while its pattern is blank, though a save would drop it: nothing saves until it has one.
   const blankRule = (draft.overlapRules ?? []).some((rule) => !rule.pattern.trim());
   const dirty = unsaved || blankRule;
-  // A clean, idle form follows reads that started after its base.
+  // A clean, idle form follows reads that started after its base. Decided on the form as it is now, not on the render this effect
+  // belongs to: an edit typed after that render, before the effect ran, is a draft, and a read must not replace it.
   useEffect(() => {
-    if (!query.data || (form && (dirty || locked || query.data.readAt <= form.readAt))) return;
-    setForm({ base: query.data.config, draft: query.data.config, readAt: query.data.readAt });
+    const data = query.data;
+    if (!data || lockRef.current) return;
+    const current = formRef.current;
+    if (current && (isDirty(current) || data.readAt <= current.readAt)) return;
+    setForm({ base: data.config, draft: data.config, readAt: data.readAt });
   }, [query.data, dirty, locked]);
   // A draft back at the stored values has nothing left to retry.
   useEffect(() => { if (!dirty) forget("form"); }, [dirty]);
   /** Writes `edits` (by default the draft) when it is complete, valid and differs from the base. */
-  const save = async (edits: GitSyncConfig = draft) => {
-    if (lockRef.current || conflict || !base) return;
+  const save = async (edits: GitSyncConfig | undefined = formRef.current?.draft) => {
+    const base = formRef.current?.base;
+    if (!edits || lockRef.current || conflict || !base) return;
     if ((edits.overlapRules ?? []).some((rule) => !rule.pattern.trim())) return;
     const parsed = gitSyncConfigSchema.safeParse(toStore(base, edits));
     if (!parsed.success || canonical(parsed.data) === canonical(base)) return;
@@ -158,17 +173,15 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
   };
   /** A discrete edit of the draft: it saves at once. */
   const change = (edit: (draft: GitSyncConfig) => Partial<GitSyncConfig>) => {
-    if (lockRef.current) return;
-    const next = { ...draft, ...edit(draft) };
-    setForm((current) => current && { ...current, draft: next });
+    const current = formRef.current;
+    if (lockRef.current || !current) return;
+    const next = { ...current.draft, ...edit(current.draft) };
+    setForm({ ...current, draft: next });
     void save(next);
   };
   const onEnter = (event: { key: string; nativeEvent: { isComposing: boolean } }) => {
     if (event.key === "Enter" && !event.nativeEvent.isComposing) commit();
   };
-  // The draft as edited so far, ahead of the render: the card's blur sees a tag name kept on that same blur.
-  const draftRef = useRef(draft);
-  draftRef.current = draft;
   // Focus is "inside" by the React tree, so the match menus, rendered in a portal outside the section, count as inside:
   // React focus events bubble from them to the section. A blur becomes a leave only if no focus came back by the next
   // tick.
@@ -188,7 +201,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
         pointerInside.current = false;
         if (!heldBlur.current) return;
         heldBlur.current = false;
-        if (!focusInside.current) void latestSave.current(draftRef.current);
+        if (!focusInside.current) void latestSave.current();
       });
     };
     window.addEventListener("pointerup", clear, true);
@@ -206,13 +219,13 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
     leaveCheck.current = setTimeout(() => {
       focusInside.current = false;
       if (pointerInside.current) heldBlur.current = true;
-      else void latestSave.current(draftRef.current);
+      else void latestSave.current();
     });
   };
   /** A tag list edit: saves at once, except a name kept on blur, which the card's own blur commits if focus leaves. */
   const tags = (key: "requiredChecks" | "prWaitIgnoredChecks" | "postMergeWorkflows") => (values: string[], blur?: FocusEvent<HTMLInputElement>) => {
     if (!blur) return change(() => ({ [key]: values }));
-    draftRef.current = { ...draftRef.current, [key]: values };
+    // The form is updated at once, so the card's blur that follows this one sees the name kept here.
     setDraft(() => ({ [key]: values }));
   };
   const addRepository = (value: string) => {

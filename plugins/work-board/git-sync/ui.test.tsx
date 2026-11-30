@@ -576,6 +576,24 @@ it("stores a write still in flight when the settings switch to another project",
   expect(data.config(other.id).pollMinutes).toBe(5);
 });
 
+it("keeps each value typed right after a save, whichever read is landing at that moment", async () => {
+  // After every write the page asks for a fresh read, which lands about when the next edit is typed. A clean-form effect decided on its
+  // own render, not on the form as it is now, used to replace such an edit with the stored value: the typed number was lost.
+  const f = setup();
+  const data = createGitSyncStore(f.bb.storage.database());
+  const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
+  const git = await openGit(slot);
+  const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
+  for (let value = 6; value <= 59; value++) {
+    type(interval, String(value));
+    leave(interval);
+    await saved(git);
+    expect(data.config(f.project.id).pollMinutes).toBe(value);
+    expect(interval.value).toBe(String(value));
+  }
+  expect(writes(slot)).toHaveLength(54);
+});
+
 it("ends with the last value after 5 → 9 → 5: the undo waits for the write of 9 and is then written", async () => {
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
