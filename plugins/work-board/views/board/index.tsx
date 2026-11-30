@@ -104,7 +104,7 @@ interface TaskCardProps {
   questionKinds?: ReadonlyMap<string, { decisions: number; checks: number }>;
   subtasks?: readonly Task[];
   questionCounts?: ReadonlyMap<string, number>;
-  questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null; recapRequested?: boolean }>;
+  questionDetails?: ReadonlyMap<string, { newestUnansweredAt: string | null; recapWaiting?: boolean }>;
   unansweredOnly?: boolean;
   onOpenSubtask?: (task: Task) => void;
 
@@ -210,7 +210,7 @@ function TaskCard({
             <ThreadHealthMarkers health={meta.threadHealth} />
           </div>
           {/* The recap link is a sibling of the question-count button below: a link must not be nested in a button. */}
-          {questionDetails?.get(task.id)?.recapRequested ? <RecapRequest taskKey={task.key} /> : null}
+          {questionDetails?.get(task.id)?.recapWaiting ? <RecapRequest taskKey={task.key} /> : null}
           {childQuestions > 0 && !ghost ? (
             <button
               type="button"
@@ -225,13 +225,13 @@ function TaskCard({
               <QuestionCount kinds={totalKinds}
                 count={unansweredQuestions}
                 title={questionTitle}
-                recap={questionDetails?.get(task.id)?.recapRequested}
+                recap={questionDetails?.get(task.id)?.recapWaiting}
                 taskKey={task.key}
                 recapLink={false}
               />
             </button>
           ) : (
-            <QuestionCount kinds={totalKinds} count={unansweredQuestions} title={questionTitle} recap={questionDetails?.get(task.id)?.recapRequested} taskKey={task.key} recapLink={false} />
+            <QuestionCount kinds={totalKinds} count={unansweredQuestions} title={questionTitle} recap={questionDetails?.get(task.id)?.recapWaiting} taskKey={task.key} recapLink={false} />
           )}
         </div>
         <div className="mt-1 line-clamp-3 text-sm leading-snug font-medium">

@@ -144,7 +144,15 @@ export function buildFeedbackMessage(input: {
 }
 
 /** The message that tells the agent the plan is approved. */
-export function buildApprovalMessage(input: { taskKey: string; version: number; by: string; note?: string | null }): string {
+/** What the lead is asked to write for the owner once its plan is approved in a project with strict planning. Work does not wait for it. */
+export function recapRequestLines(taskKey: string, afterScopeChange: boolean): string[] {
+  return [
+    ...(afterScopeChange ? ["The scope changed since the last approval: update the Recap for the new part."] : []),
+    `Write the Recap for the owner now: bb work-board plan recap ${taskKey} --file recap.md (what the owner gets and sees; out of scope; assumptions). Work does not wait for the owner.`,
+  ];
+}
+
+export function buildApprovalMessage(input: { taskKey: string; version: number; by: string; note?: string | null; /** Set in a project with strict planning: asks for the Recap; true when the approval closes a scope change. */ recap?: { afterScopeChange: boolean } }): string {
   const note = input.note?.trim();
   return [
     `${input.taskKey} · plan v${input.version} approved by ${input.by}`,
@@ -152,6 +160,7 @@ export function buildApprovalMessage(input: { taskKey: string; version: number; 
     `Start the work as planned. The approved plan is v${input.version}: any new version returns it to draft and needs a new review.`,
     `Plan: ${taskPlanMarkdownLink(input.taskKey)}`,
     ...(note ? ["", `Note from ${input.by}: ${note}`] : []),
+    ...(input.recap ? ["", ...recapRequestLines(input.taskKey, input.recap.afterScopeChange)] : []),
   ].join("\n");
 }
 
@@ -198,14 +207,14 @@ export function buildReviewResumedMessage(input: { taskKey: string; version: num
 export function buildOwnerReviewSettledMessage(input: { taskKey: string; version: number }): string {
   return `${input.taskKey} plan v${input.version}: the owner's decision is settled; the owner reviews the plan.`;
 }
-export function buildReviewRequestMessage(input: { taskKey: string; version: number; /** The version this reviewer itself decided on last, if any. */ decidedVersion: number | null; blockingNotes: number; /** The approved version of a frozen plan; set when this submission is a defect fix of it. */ approvedVersion?: number | null; /** Set when a scope change since the approval is pending: the Recap was re-confirmed and the review is a full one. */ scopeChanged?: boolean }): string {
+export function buildReviewRequestMessage(input: { taskKey: string; version: number; /** The version this reviewer itself decided on last, if any. */ decidedVersion: number | null; blockingNotes: number; /** The approved version of a frozen plan; set when this submission is a defect fix of it. */ approvedVersion?: number | null; /** Set when a scope change since the approval is pending: the review is a full one. */ scopeChanged?: boolean }): string {
   const { taskKey: key, version, decidedVersion, approvedVersion, scopeChanged } = input;
   return [
     `${key} · plan v${version} submitted for your review`,
     "",
     "You are the reviewer of this plan. Review it until nothing is left to fix, then approve it.",
     approvedVersion != null && approvedVersion < version && scopeChanged
-      ? `Scope change of approved v${approvedVersion}, the Recap re-confirmed by the owner: review the whole plan; what changed: bb work-board plan diff ${key} --from ${approvedVersion} --to ${version}`
+      ? `Scope change of approved v${approvedVersion}: review the whole plan; what changed: bb work-board plan diff ${key} --from ${approvedVersion} --to ${version}`
       : approvedVersion != null && approvedVersion < version
       ? `Defect fix of approved v${approvedVersion}: review only the diff from it: bb work-board plan diff ${key} --from ${approvedVersion} --to ${version}`
       : decidedVersion === null

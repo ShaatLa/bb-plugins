@@ -3,6 +3,7 @@ import { DEFAULT_TASK_STATUSES, taskStatusesSchema } from "../shared/statuses.js
 import { ensurePlanningStatus, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
 import type { PlanState } from "../shared/plan";
 import { hasPlanDebt } from "../shared/plan-debt";
+import { legacyRecap } from "../plans/recap";
 import { CREATE_HOLDS_TABLE, rebuildCheckFlow } from "./check-flow";
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -1287,6 +1288,29 @@ export const MIGRATIONS = [
    ALTER TABLE task_plans ADD COLUMN recap_requested_version INTEGER;
    ALTER TABLE task_plans ADD COLUMN recap_requested_by TEXT;
    UPDATE task_plans SET scope_changed_at = COALESCE(approved_at, strftime('%Y-%m-%dT%H:%M:%fZ', 'now')) WHERE scope_question IS NOT NULL;`,
+  // The Recap is a field of the plan, for the owner's information: its text and revision, and the owner's acknowledgement of a revision.
+  // A plan written under 0.127.0 carries its `## Recap` section over as revision 1 (acknowledged when the confirmation matched that text),
+  // and every confirmed plan keeps its durable first-confirmation time as the first acknowledgement. The 0.126/0.127 columns stay, unused.
+  (db: PluginDatabase) => {
+    db.exec(`ALTER TABLE task_plans ADD COLUMN recap_body TEXT;
+      ALTER TABLE task_plans ADD COLUMN recap_revision INTEGER NOT NULL DEFAULT 0;
+      ALTER TABLE task_plans ADD COLUMN recap_updated_at TEXT;
+      ALTER TABLE task_plans ADD COLUMN recap_updated_by TEXT;
+      ALTER TABLE task_plans ADD COLUMN recap_ack_revision INTEGER;
+      ALTER TABLE task_plans ADD COLUMN recap_ack_at TEXT;
+      ALTER TABLE task_plans ADD COLUMN recap_ack_by TEXT;
+      ALTER TABLE task_plans ADD COLUMN recap_first_ack_at TEXT;`);
+    const carry = db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = 1, recap_updated_at = ?, recap_updated_by = ?, recap_ack_revision = ?, recap_ack_at = ?, recap_ack_by = ? WHERE task_id = ?");
+    for (const row of db.prepare<[], { task_id: string; body: string; updated_at: string; author_name: string; recap_confirmed_hash: string | null; recap_confirmed_at: string | null; recap_confirmed_by: string | null }>(
+      "SELECT task_id, body, updated_at, author_name, recap_confirmed_hash, recap_confirmed_at, recap_confirmed_by FROM task_plans WHERE COALESCE(recap_body, '') = ''",
+    ).all()) {
+      const section = legacyRecap(row.body);
+      if (!section?.text) continue;
+      const matched = section.hash === row.recap_confirmed_hash;
+      carry.run(section.text, row.updated_at, row.author_name, matched ? 1 : null, matched ? row.recap_confirmed_at : null, matched ? row.recap_confirmed_by : null, row.task_id);
+    }
+    db.exec("UPDATE task_plans SET recap_first_ack_at = recap_first_confirmed_at WHERE recap_first_confirmed_at IS NOT NULL");
+  },
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -533,7 +533,7 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
     registerTasksApi(bb, store);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Spec confirmation and plan freeze" });
+    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze and Recap" });
     await settings.findByRole("combobox", { name: "Mode" });
     expect(strict().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(strict());

@@ -44,7 +44,7 @@ export async function noticeScopeChange(bb: BbPluginApi, store: TasksApiStore, i
       const text = [
         `${task.key} · a scope change of the approved plan v${change.approved} was saved`,
         "",
-        `${by} changed the scope of the approved and frozen plan of ${task.key}: ${summary} (${attempt}). The plan went back to draft: the owner re-confirms its Recap before the review, and the review is a full one. The change is logged on the card.`,
+        `${by} changed the scope of the approved and frozen plan of ${task.key}: ${summary} (${attempt}). The plan went back to draft: the review is a full one, and the Recap is updated after the approval. The change is logged on the card.`,
         `Plan: ${taskPlanMarkdownLink(task.key)}`,
       ].join("\n");
       const receipt = await deliverWithReceipt(bb, manager.threadId!, text, `<!-- work-board-plan-scope:${createUlid()} -->`, { fresh: true });

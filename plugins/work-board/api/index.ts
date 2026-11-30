@@ -955,6 +955,12 @@ async function listTaskPullRequests(
 }
 
 
+/** In a project with strict planning the approval message asks the lead for the Recap; after a scope change, for its update. */
+function recapAsk(store: TasksApiStore, taskId: string, scopeChanged: boolean): { recap?: { afterScopeChange: boolean } } {
+  const task = store.tasks.getTask(taskId);
+  return task && store.tasks.getProject(task.projectId)?.strictPlanning === "on" ? { recap: { afterScopeChange: scopeChanged } } : {};
+}
+
 /** Runs a note write; refusals come back as results, and a success refreshes the task feeds. */
 function runNoteWrite<T extends { taskId: string }>(bb: BbPluginApi, store: TasksApiStore, write: () => T, options: { comments?: boolean } = {}) {
   try {
@@ -1006,8 +1012,8 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     approve: async (taskId: string, by: PlanAuthor, text?: string, reviewerVersion?: number) => {
       const outcome = runNoteWrite(bb, store, () => ({ taskId, ...notes.approve(taskId, by, text, reviewerVersion) }), { comments: true });
       if (!outcome.ok) return outcome;
-      const { plan, version, taskKey, note: given } = outcome.result;
-      const message = buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given });
+      const { plan, version, taskKey, note: given, scopeChanged } = outcome.result;
+      const message = buildApprovalMessage({ taskKey, version, by: reviewerVersion === undefined ? "the owner" : actorLabel(by), note: given, ...recapAsk(store, taskId, scopeChanged) });
       const delivery = await deliverPlanReview(bb, {
         taskId,
         recipients: plans.resultRecipients(taskId, version),
@@ -1157,19 +1163,10 @@ export function registerHandlers(
       const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved });
       return { ...saved, scopeChange: { notice } };
     },
-    confirmPlanRecap: async ({ taskId, version, author }) => {
-      const result = planWrite(() => plans.confirmRecap(taskId, version, author));
-      if (!result.ok) return result;
-      const { plan, requestedBy, taskKey, changed } = result;
-      if (!changed || !requestedBy) return { ok: true as const, plan, delivered: null, threadId: null };
-      // Best effort: the card comment is already written, and a failed message changes nothing.
-      const text = `${taskKey} · the owner confirmed the Recap of plan v${plan.version}. Submit it now: bb work-board plan submit ${taskKey} --reviewer <thread>`;
-      try {
-        return { ok: true as const, plan, delivered: (await notifyThread(bb, requestedBy, text)) ? ("sent" as const) : ("failed" as const), threadId: requestedBy };
-      } catch (error) {
-        bb.log.warn(`failed to tell ${requestedBy} that the Recap of ${taskKey} was confirmed: ${errorMessage(error)}`);
-        return { ok: true as const, plan, delivered: "failed" as const, threadId: requestedBy };
-      }
+    setPlanRecap: ({ taskId, body, author }) => planWrite(() => plans.setRecap(taskId, body, author)),
+    acknowledgePlanRecap: ({ taskId, revision, author }) => {
+      const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author));
+      return result.ok ? { ok: true as const, plan: result.plan } : result;
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
@@ -1186,11 +1183,7 @@ export function registerHandlers(
       const thread = chosen === "owner" ? null : chosen;
       const problem = thread ? await reviewerProblem(bb, thread, task?.key ?? taskId) : null;
       const result = planWrite(() => plans.submit(taskId, author, thread, problem, reviewer === undefined ? (latest ?? null) : null, dedicatedReviewer === true));
-      if (!result.ok) {
-        // A refused submit for an unconfirmed Recap asks the owner to confirm it: the card waits on the owner and the submitter is told then.
-        if (result.error.code === "recap_unconfirmed" && plans.requestRecap(taskId, author.threadId)) publishTasksChanged(bb, taskId, task!.projectId);
-        return result;
-      }
+      if (!result.ok) return result;
       if (!thread) return { ...result, delivered: null, deliveryHint: null };
       const text = buildReviewRequestMessage({
         taskKey: task!.key,
@@ -1216,7 +1209,7 @@ export function registerHandlers(
         const task = store.tasks.getTask(taskId)!;
         const { version } = result.plan;
         const text = state === "approved"
-          ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner" })
+          ? buildApprovalMessage({ taskKey: task.key, version, by: "the owner", ...recapAsk(store, taskId, result.scopeChanged) })
           : buildStateChangeMessage({ taskKey: task.key, version, reviewer: result.plan.reviewer.kind === "thread" && result.plan.reviewer.threadId ? result.plan.reviewer.threadId : "owner" });
         const recipients = plans.resultRecipients(taskId, version);
         deliveries = (await deliverPlanReview(bb, { taskId, recipients, text, copyText: (actor) => buildResultCopyMessage({ taskKey: task.key, headline: text.split("\n")[0]!, actor }) })).deliveries;

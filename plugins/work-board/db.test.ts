@@ -93,7 +93,7 @@ describe("tasks storage", () => {
         { state: "draft", version: 1, approved: [], expected: [null, null, null] },
       ];
       db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 1);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 2);
       const tasks = cases.map((entry, index) => {
         const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
         db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
@@ -113,7 +113,7 @@ describe("tasks storage", () => {
     try {
       const project = createProject(store, "EXA");
       db.exec("ALTER TABLE task_plans DROP COLUMN scope_changed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_hash; ALTER TABLE task_plans DROP COLUMN recap_confirmed_version; ALTER TABLE task_plans DROP COLUMN recap_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_by; ALTER TABLE task_plans DROP COLUMN recap_first_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_requested_version; ALTER TABLE task_plans DROP COLUMN recap_requested_by;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 1);
       const pending = store.createTask({ projectId: project.id, title: "Pending scope" });
       const plain = store.createTask({ projectId: project.id, title: "Plain" });
       const insert = db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, approved_at, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, '2026-01-01T00:00:00.000Z', ?)");
@@ -127,6 +127,48 @@ describe("tasks storage", () => {
       expect(row(pending.id)).toEqual({ scope_changed_at: "2026-01-01T00:00:00.000Z", recap_confirmed_hash: null, recap_requested_version: null });
       expect((row(unknown.id) as { scope_changed_at: string }).scope_changed_at).toMatch(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/);
       expect(row(plain.id)).toEqual({ scope_changed_at: null, recap_confirmed_hash: null, recap_requested_version: null });
+    } finally { await harness.dispose(); }
+  });
+
+  it("carries the 0.127.0 Recap section over into the Recap field, with its acknowledgement and the first confirmation time", async () => {
+    const { db, store, harness } = setup();
+    try {
+      const project = createProject(store, "EXA");
+      db.exec("ALTER TABLE task_plans DROP COLUMN recap_body; ALTER TABLE task_plans DROP COLUMN recap_revision; ALTER TABLE task_plans DROP COLUMN recap_updated_at; ALTER TABLE task_plans DROP COLUMN recap_updated_by; ALTER TABLE task_plans DROP COLUMN recap_ack_revision; ALTER TABLE task_plans DROP COLUMN recap_ack_at; ALTER TABLE task_plans DROP COLUMN recap_ack_by; ALTER TABLE task_plans DROP COLUMN recap_first_ack_at;");
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      const text = "You get one table.\nOut of scope: the UI.";
+      const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+      const plan = (title: string, body: string, confirmation: { hash: string | null; first: string | null }) => {
+        const task = store.createTask({ projectId: project.id, title });
+        db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, recap_confirmed_hash, recap_confirmed_version, recap_confirmed_at, recap_confirmed_by, recap_first_confirmed_at) VALUES (?, 'markdown', 2, ?, 'draft', '2026-01-03T00:00:00.000Z', 'agent', 'author', ?, 1, '2026-01-02T00:00:00.000Z', 'Owner', ?)")
+          .run(task.id, body, confirmation.hash, confirmation.first);
+        return task;
+      };
+      const withSection = `# Plan\n\n## Recap\n\n${text}\n\n## Steps\n- one\n`;
+      const matched = plan("Matched", withSection, { hash: hash(text), first: "2026-01-02T00:00:00.000Z" });
+      const unconfirmed = plan("Unconfirmed", withSection, { hash: null, first: null });
+      const edited = plan("Edited after the confirmation", withSection, { hash: hash("An older text."), first: "2026-01-02T00:00:00.000Z" });
+      const deleted = plan("Section deleted", "# Plan\n\n## Steps\n- one\n", { hash: hash(text), first: "2026-01-02T00:00:00.000Z" });
+      const none = plan("No section", "# Plan\n\n## Steps\n- one\n", { hash: null, first: null });
+      const russian = plan("Russian heading", "# Plan\n\n## Рекап\nВы получаете одну таблицу.\n", { hash: null, first: null });
+      const nested = plan("Subheading stays in it", `# Plan\n\n## Recap\nShort.\n\n### Detail\nMore.\n\n## Steps\n- one\n`, { hash: null, first: null });
+      createTasksStore(db);
+      const row = (id: string) => db.prepare("SELECT recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_at, recap_ack_by, recap_first_ack_at FROM task_plans WHERE task_id = ?").get(id);
+      const empty = { recap_body: null, recap_revision: 0, recap_updated_at: null, recap_updated_by: null, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null };
+      const copied = { recap_body: text, recap_revision: 1, recap_updated_at: "2026-01-03T00:00:00.000Z", recap_updated_by: "author" };
+      // A matching confirmation becomes the acknowledgement of revision 1.
+      expect(row(matched.id)).toEqual({ ...copied, recap_ack_revision: 1, recap_ack_at: "2026-01-02T00:00:00.000Z", recap_ack_by: "Owner", recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
+      // Without a matching confirmation it is unacknowledged; the first confirmation time survives whether or not the text matches.
+      expect(row(unconfirmed.id)).toEqual({ ...copied, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null, recap_first_ack_at: null });
+      expect(row(edited.id)).toEqual({ ...copied, recap_ack_revision: null, recap_ack_at: null, recap_ack_by: null, recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
+      expect(row(deleted.id)).toEqual({ ...empty, recap_first_ack_at: "2026-01-02T00:00:00.000Z" });
+      // A plan without the section stays empty; the Russian heading is no Recap; a deeper heading stays inside the section, the next `##` ends it.
+      expect(row(none.id)).toEqual({ ...empty, recap_first_ack_at: null });
+      expect(row(russian.id)).toEqual({ ...empty, recap_first_ack_at: null });
+      expect(row(nested.id)).toMatchObject({ recap_body: "Short.\n\n### Detail\nMore.", recap_revision: 1 });
+      // The section stays in the body, and the old columns stay.
+      expect((db.prepare("SELECT body FROM task_plans WHERE task_id = ?").get(matched.id) as { body: string }).body).toBe(withSection);
+      expect((db.prepare("SELECT recap_confirmed_hash FROM task_plans WHERE task_id = ?").get(matched.id) as { recap_confirmed_hash: string }).recap_confirmed_hash).toBe(hash(text));
     } finally { await harness.dispose(); }
   });
 

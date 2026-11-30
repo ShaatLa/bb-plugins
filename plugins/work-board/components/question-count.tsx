@@ -89,7 +89,7 @@ export function QuestionCount({
   count?: number;
   title?: string;
   kinds?: { decisions: number; checks: number };
-  /** The card has an open request to confirm the Recap; it is counted once in `count`. */
+  /** The owner is waited on to read the Recap of an approved plan; it is counted once in `count`. */
   recap?: boolean;
   taskKey?: string;
   /** False inside a button: the request is not counted as a question, and its link is rendered by the caller beside the button (a link must not sit in a button). */

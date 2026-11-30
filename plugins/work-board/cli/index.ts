@@ -89,7 +89,7 @@ import { formatStartTime, joinArgs } from "../schedule/when";
 import { launchFromOptions, scheduleCliCommands, startSummary, actorOf as scheduleActor } from "../schedule/cli";
 import { LITERAL_TEXT_FIELDS } from "../checks/config";
 import { planCommands } from "./plan";
-import { planAdvisory } from "../shared/plan";
+import { planAdvisory, recapAdvisory } from "../shared/plan";
 import { startHint } from "../shared/start-hint";
 import { planningOn, planningRequired, READINESS_HINT, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY } from "../shared/project-settings";
 import { planGatedStatuses } from "../shared/workflow-policy";
@@ -2939,8 +2939,8 @@ export function registerTasksCli(
                 tasks.push({
                   ...task,
                   waitingOnOwner: counts.get(task.id)?.waitingOnOwner ?? false,
-                  // The lead asked the owner to confirm the plan's Recap: the reason and the link to act on it.
-                  ...(counts.get(task.id)?.recapRequested ? { recapRequested: true, waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : { recapRequested: false }),
+                  // The Recap of an approved plan is not read yet: the reason and the link to act on it.
+                  ...(counts.get(task.id)?.recapWaiting ? { recapWaiting: true, waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : { recapWaiting: false }),
                   labels: task.labelIds.map(
                     (id) => labelById.get(id)?.name ?? id,
                   ),
@@ -2983,7 +2983,7 @@ export function registerTasksCli(
                   task.staleStatusFlags.join(", ") || "-",
                   task.blockedBy.map(blocker => blocker.key).join(", ") || "-",
                   task.advisories.map(item => item.kind === "merged-predecessor" ? `Check ${item.predecessor.key}: merged PR #${item.pr.number}` : item.kind === "plan-debt" ? "Plan debt" : "No live session").join("; ") || "-",
-                  task.recapRequested ? `${RECAP_WAITING_REASON}: ${taskPlanHref(task.key)}` : "-",
+                  task.recapWaiting ? `${RECAP_WAITING_REASON}: ${taskPlanHref(task.key)}` : "-",
                 ]),
                 "No tasks.",
               );
@@ -3114,13 +3114,13 @@ export function registerTasksCli(
                   planDebt,
                   pauses,
                   automaticPause: automatic,
-                  task: { ...task, waitingOnOwner: waiting || Boolean(taskPlan?.recap?.requested), ...(taskPlan?.recap?.requested ? { waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : {}) },
+                  task: { ...task, waitingOnOwner: waiting || Boolean(taskPlan?.recap?.waiting), ...(taskPlan?.recap?.waiting ? { waitingReason: RECAP_WAITING_REASON, waitingLink: taskPlanHref(task.key) } : {}) },
                   ...(cardMeta.queue ? { queue: cardMeta.queue } : {}),
                   ...(cardMeta.scheduledStart ? { scheduledStart: cardMeta.scheduledStart } : {}),
                   link: taskMarkdownLink(task.key),
                   startHint: hint,
                   planning,
-                  ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") } : {}),
+                  ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic"), recapWarning: recapAdvisory(task.key, taskPlan) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, recap: taskPlan.recap, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
                   project,
                   labels,
@@ -3199,6 +3199,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ...(waiting ? [`Waiting on you: ${newestQuestion?.prompt.split(/\r?\n/)[0] ?? "Question"}`] : []),
                 `Description\n${task.description || "(none)"}`,
                 ...(planning !== "off" && planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic") ? [`Plan warning\n${planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic")}`] : []),
+                ...(planning !== "off" && recapAdvisory(task.key, taskPlan) ? [`Recap warning\n${recapAdvisory(task.key, taskPlan)}`] : []),
+                ...(taskPlan?.recap?.waiting ? [`Waiting on you: ${RECAP_WAITING_REASON}: ${taskPlanHref(task.key)}`] : []),
                 ...(withPlan && taskPlan ? [`Plan v${taskPlan.version} (${taskPlan.state})\n${taskPlan.requested.body}`] : []),
                 task.progressNote ? `Current state (updated ${task.progressUpdatedAt} by ${task.progressUpdatedBy})\n${task.progressNote}` : "Current state\n(none)",
                 `${task.type === "epic" ? "Tasks in epic" : "Sub-tasks"}\n${table(

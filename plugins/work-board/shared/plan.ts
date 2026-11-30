@@ -37,6 +37,11 @@ export function planAdvisory(plan: { version: number; state: PlanState } | null,
   return `Plan v${plan.version} is ${stateText(plan.state)} (not approved): taking this card into work is not recommended until it is approved`;
 }
 
+/** The non-blocking line for an approved plan that has no Recap yet, in a project with strict planning (the head carries `recap` only then). */
+export function recapAdvisory(taskKey: string, plan: { approvedVersion?: number | null; recap?: { body: string | null } | null } | null): string | null {
+  return plan?.recap && plan.approvedVersion != null && !plan.recap.body ? `Recap missing: write it with bb work-board plan recap ${taskKey}` : null;
+}
+
 export interface PlanHeading {
   level: number;
   text: string;

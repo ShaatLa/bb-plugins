@@ -34,25 +34,27 @@ async function setup(options: { withChild?: boolean } = {}) {
   const child = store.tasks.createTask({ projectId: project.id, title: "Child work", status: "todo", parentTaskId: parent.id });
   const requesting = options.withChild === false ? [task] : [task, child];
   const plans = createPlanStore(bb.storage.database(), store.tasks);
+  const owner = { kind: "person" as const, threadId: null, name: "Owner" };
   for (const target of requesting) {
-    plans.save({ taskId: target.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Recap\nYou get one table.\n\n## Steps\n- one\n", summary: "Plan", author: AGENT });
-    // A refused submit asks the owner to confirm the Recap.
-    expect(plans.requestRecap(target.id, "thr_example")).toBe(true);
+    plans.save({ taskId: target.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\n- one\n", summary: "Plan", author: AGENT });
+    // Approved, with a Recap the owner has not read: the card waits on him.
+    plans.setState(target.id, "approved", owner);
+    plans.setRecap(target.id, "You get one table.", AGENT);
   }
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
   const sdk = { threads: { get: async () => makeThreadResponse({ id: "thr_example", projectId: "proj_example" }) } };
   return { project, task, quiet, parent, child, rpc, sdk, harness };
 }
 
-it.each(["kanban", "list"])("shows the reason and a link to the Plan card for a recap request on the %s, and the card is in Waiting on me", async (surface) => {
+it.each(["kanban", "list"])("shows the reason and a link to the Plan card for an unread Recap on the %s, and the card is in Waiting on me", async (surface) => {
   const { project, task, quiet, rpc, sdk } = await setup({ withChild: false });
   const slot = surface === "kanban"
     ? renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, { rpc, sdk })
     : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc, sdk });
   const link = await slot.findByTestId("recap-request");
-  expect(link.textContent).toBe("Confirm the recap");
+  expect(link.textContent).toBe("Read the recap");
   expect(link.getAttribute("href")).toBe(`/plugins/work-board/work-board/task/${task.key}/plan`);
-  // The request is not a question: no "1 unanswered question" badge next to it.
+  // The Recap is not a question: no "1 unanswered question" badge next to it.
   expect(slot.queryByRole("img", { name: /unanswered question/ })).toBeNull();
   expect(slot.getAllByTestId("recap-request").length).toBeGreaterThan(0);
   expect(slot.container.querySelectorAll("button a")).toHaveLength(0);

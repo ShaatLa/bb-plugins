@@ -4,7 +4,7 @@ import type { Task } from "../../shared/contract.js";
 import { taskPlanMarkdownLink } from "../../shared/task-link.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { ActorLabel, ThreadChip } from "../../components/thread-chip.js";
-import { usePlanBody, usePlanning, usePlanOverview } from "./data.js";
+import { usePlanning, usePlanOverview } from "./data.js";
 import { RecapBlock } from "./recap-block.js";
 import { useOpenPlan } from "./open.js";
 import { PlanStateChip } from "./state-chip.js";
@@ -26,7 +26,6 @@ export function PlanCard({ task }: { task: Task }) {
     return () => window.clearTimeout(timer);
   }, [copied]);
   const plan = overview.data?.plan ?? null;
-  const planBody = usePlanBody(plan?.recap?.present ? task.id : null, plan?.version ?? null);
   const last = overview.data?.versions.at(-1);
   const copyLink = async () => {
     try {
@@ -104,10 +103,10 @@ export function PlanCard({ task }: { task: Task }) {
           <p className="mt-1 text-xs text-muted-foreground" data-testid="plan-reviewer">
             Reviewer: {plan.reviewer.kind === "thread" && plan.reviewer.threadId ? <ThreadChip threadId={plan.reviewer.threadId} /> : "owner"}
           </p>
-          {/* Above the stretched button, so its Confirm button and text stay usable. */}
-          {plan.recap?.present ? (
+          {/* Above the stretched button, so its Acknowledge button and text stay usable. */}
+          {plan.recap?.body ? (
             <div className="relative z-10 mt-3">
-              <RecapBlock taskId={task.id} version={plan.version} body={planBody.body} recap={plan.recap} readOnly={Boolean(task.archivedAt)} />
+              <RecapBlock taskId={task.id} recap={plan.recap} onStale={overview.refresh} readOnly={Boolean(task.archivedAt)} />
             </div>
           ) : null}
         </div>

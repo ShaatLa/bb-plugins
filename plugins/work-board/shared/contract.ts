@@ -786,18 +786,25 @@ export const planVersionSchema = z
 export const planReviewerSchema = z
   .object({ kind: z.enum(["owner", "thread"]), threadId: z.string().regex(/^thr_/).nullable().default(null) })
   .strict();
-/** The owner's confirmation of the plan's Recap section. `confirmed` means the stored hash equals the hash of the current recap text. */
+/** The most the Recap field holds, in bytes of UTF-8. */
+export const RECAP_MAX_BYTES = 4 * 1024;
+/**
+ * The Recap of a plan: its own field, written by the lead for the owner's information, and the owner's acknowledgement that he read it.
+ * `acknowledged` means the acknowledged revision is the current one; `waiting` that the owner is waited on to read it (an approved plan
+ * in a project with strict planning, a Recap, and an unread revision). `body` is null and `revision` counts on when it was cleared or never set.
+ */
 export const planRecapSchema = z
   .object({
-    present: z.boolean(),
-    confirmed: z.boolean(),
-    confirmedVersion: z.number().int().min(1).nullable(),
-    confirmedAt: z.string().nullable(),
-    confirmedBy: z.string().nullable(),
-    /** When the Recap was first confirmed; set once and never cleared, whatever happens to the confirmation later. */
-    firstConfirmedAt: z.string().nullable(),
-    /** The lead's refused submit asked the owner to confirm it and has not been answered yet. */
-    requested: z.boolean(),
+    body: z.string().nullable(),
+    revision: z.number().int().min(0),
+    updatedAt: z.string().nullable(),
+    updatedBy: z.string().nullable(),
+    acknowledged: z.boolean(),
+    acknowledgedAt: z.string().nullable(),
+    acknowledgedBy: z.string().nullable(),
+    /** When the Recap was first acknowledged; set once and never cleared, whatever happens to the Recap later. */
+    firstAcknowledgedAt: z.string().nullable(),
+    waiting: z.boolean(),
   })
   .strict();
 export type PlanRecap = z.infer<typeof planRecapSchema>;
@@ -816,7 +823,7 @@ export const taskPlanHeadSchema = z
     approvedVersion: z.number().int().min(1).nullable().default(null),
     /** When that approval happened; null before the first approval, and for a plan whose approval time could not be recovered. */
     approvedAt: z.string().nullable().default(null),
-    /** When the first `scope` edit since the current approval was saved; every approval clears it. While set, the Recap must be confirmed again before a submit. */
+    /** When the first `scope` edit since the current approval was saved; every approval clears it. While set, the next review is a full one. */
     scopeChangedAt: z.string().nullable().default(null),
     /** The Recap state in a project with strict planning; null when strict planning is off. */
     recap: planRecapSchema.nullable().default(null),
@@ -837,7 +844,7 @@ export const planReviewSchema = z
     decidedBy: z.string().nullable(),
   })
   .strict();
-const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "recap_unconfirmed"] as const;
+const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "stale_recap"] as const;
 /** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none). */
 export const scopeNoticeSchema = z
   .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none"]), reason: z.string().optional() })
@@ -1277,8 +1284,8 @@ export const tasksRpcContract = {
               decisions: z.number().int().nonnegative().default(0),
               checks: z.number().int().nonnegative().default(0),
               waitingOnOwner: z.boolean().default(false),
-              /** An open request for the owner to confirm the plan's Recap; it is counted in `unanswered` and in `waitingOnOwner`. */
-              recapRequested: z.boolean().default(false),
+              /** The owner is waited on to read the plan's Recap; it is counted in `unanswered` and in `waitingOnOwner`. */
+              recapWaiting: z.boolean().default(false),
               newestUnansweredAt: z.string().nullable().default(null),
             })
             .strict(),
@@ -1476,11 +1483,19 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, author: planAuthorSchema, note: z.string().max(PLAN_NOTE_BODY_MAX).optional() }).strict(),
     output: planReviewResultSchema,
   },
-  // The owner confirms the Recap of the current version; an agent author is refused.
-  confirmPlanRecap: {
-    input: z.object({ taskId: idSchema, version: z.number().int().min(1), author: planAuthorSchema }).strict(),
+  // Sets (a body) or clears (null) the Recap field: no plan version, no base version, any plan state. The new revision is returned.
+  setPlanRecap: {
+    input: z.object({ taskId: idSchema, body: z.string().nullable(), author: planAuthorSchema }).strict(),
     output: z.discriminatedUnion("ok", [
-      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, delivered: z.enum(["sent", "failed"]).nullable(), threadId: z.string().nullable() }).strict(),
+      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, revision: z.number().int().min(1) }).strict(),
+      z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
+    ]),
+  },
+  // The owner marks a revision of the Recap as read; an agent author and a stale revision are refused.
+  acknowledgePlanRecap: {
+    input: z.object({ taskId: idSchema, revision: z.number().int().min(1), author: planAuthorSchema }).strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema }).strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
   },

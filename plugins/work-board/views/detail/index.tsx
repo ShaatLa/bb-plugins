@@ -248,7 +248,7 @@ function SubTasksSection({
         <h2 className="mb-2 text-sm font-semibold">Tasks in this epic</h2>
       ) : null}
       {subtasks.map((subtask) => {
-        const recapRequested = questionCounts.details?.get(subtask.id)?.recapRequested;
+        const recapWaiting = questionCounts.details?.get(subtask.id)?.recapWaiting;
         return (
           // The recap link sits beside the row button: a link must not be nested in a button.
           <div key={subtask.id} className="flex items-center border-b border-border-hairline hover:bg-state-hover">
@@ -264,9 +264,9 @@ function SubTasksSection({
               </span>
               <span className="min-w-0 flex-1 truncate">{subtask.title}</span>
               {subtask.archivedAt ? <span className="text-xs text-muted-foreground">Archived</span> : null}
-              <QuestionCount count={questionCounts.data?.get(subtask.id)} recap={recapRequested} taskKey={subtask.key} recapLink={false} />
+              <QuestionCount count={questionCounts.data?.get(subtask.id)} recap={recapWaiting} taskKey={subtask.key} recapLink={false} />
             </button>
-            {recapRequested ? <RecapRequest taskKey={subtask.key} /> : null}
+            {recapWaiting ? <RecapRequest taskKey={subtask.key} /> : null}
           </div>
         );
       })}

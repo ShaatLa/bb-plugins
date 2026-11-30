@@ -1,7 +1,7 @@
 import { receiptGate } from "./check-receipt";
 import { receiptInScope } from "../shared/check-receipt";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, supersededRefusal } from "../shared/questions";
-import { UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_REQUESTED } from "../db/waiting-on-owner";
+import { UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
 import { checkFlow, verdictOf } from "../shared/check-flow";
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
@@ -312,16 +312,16 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }),
     questionCounts: ({ taskIds }) => ({
-      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; recapRequested: number; newestUnansweredAt: string | null }>(`
+      counts: taskIds.length ? db.prepare<string[], { taskId: string; unanswered: number; decisions: number; checks: number; waitingOnOwner: number; recapWaiting: number; newestUnansweredAt: string | null }>(`
         SELECT t.id AS taskId,
-          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) + (CASE WHEN ${RECAP_REQUESTED} THEN 1 ELSE 0 END) AS unanswered,
+          (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) + (CASE WHEN ${RECAP_WAITING} THEN 1 ELSE 0 END) AS unanswered,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision')='decision') AS decisions,
           (SELECT COUNT(*) FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION} AND json_extract(q.payload, '$.kind')='check') AS checks,
           (${WAITING_ON_OWNER}) AS waitingOnOwner,
-          (${RECAP_REQUESTED}) AS recapRequested,
+          (${RECAP_WAITING}) AS recapWaiting,
           ${NEWEST_UNANSWERED} AS newestUnansweredAt
         FROM tasks t WHERE t.id IN (${taskIds.map(() => "?").join(",")})
-      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner), recapRequested: Boolean(row.recapRequested) })) : [],
+      `).all(...taskIds).map(row => ({ ...row, waitingOnOwner: Boolean(row.waitingOnOwner), recapWaiting: Boolean(row.recapWaiting) })) : [],
     }),
     async createQuestion(input) {
       requireTask(input.taskId);

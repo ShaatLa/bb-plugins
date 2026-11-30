@@ -89,7 +89,7 @@ interface TaskRowProps {
   queueTotal?: number;
   prSummary?: PrSummary;
   unansweredQuestions?: number;
-  questionKinds?: { decisions: number; checks: number; recapRequested?: boolean };
+  questionKinds?: { decisions: number; checks: number; recapWaiting?: boolean };
   task: Task;
   meta: TaskRowMeta | undefined;
   project: Project | undefined;
@@ -198,7 +198,7 @@ export const TaskRow = memo(function TaskRow({
           <DependencyWarning blockedBy={meta?.blockedBy} />
           <TaskAdvisories items={meta?.advisories} compact />
           <ThreadHealthMarkers health={meta?.threadHealth} />
-          <QuestionCount kinds={questionKinds} count={unansweredQuestions} recap={questionKinds?.recapRequested} taskKey={task.key} />
+          <QuestionCount kinds={questionKinds} count={unansweredQuestions} recap={questionKinds?.recapWaiting} taskKey={task.key} />
           <PullRequestSummary summary={prSummary} />
           <LabelChips task={task} labelsById={labelsById} />
           {task.dueDate !== null ? (
