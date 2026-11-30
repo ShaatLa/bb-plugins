@@ -46,7 +46,9 @@ describe("ledger", () => {
     f.linkPr(task.id, 1, "open");
     const observations = f.db.prepare("SELECT signal, validity FROM attention_observations WHERE tracker_id=? ORDER BY rev").all(f.tracker.id) as { signal: string; validity: string }[];
     expect(observations.map((o) => [o.signal, o.validity])).toEqual([
-      ["no_open_pr", "unknown"], ["closed_unmerged_pr", "unknown"], ["no_open_pr", "unknown"], ["closed_unmerged_pr", "unknown"], ["no_open_pr", "valid"], ["closed_unmerged_pr", "valid"],
+      ["no_open_pr", "unknown"], ["pr_state_unavailable", "unknown"], ["closed_unmerged_pr", "unknown"],
+      ["no_open_pr", "unknown"], ["pr_state_unavailable", "unknown"], ["closed_unmerged_pr", "unknown"],
+      ["no_open_pr", "valid"], ["pr_state_unavailable", "valid"], ["closed_unmerged_pr", "valid"],
     ]);
   });
 });
@@ -123,6 +125,7 @@ describe("validity", () => {
     f.linkPr(other.id, 3, "open");
     const task = f.card("Unavailable", "in_review");
     f.linkPr(task.id, 1, "failed");
+    f.ageFailures();
     // The earlier no_open_pr occurrence stays open: an unknown signal neither creates nor clears.
     expect(f.occurrences().filter((o) => o.task_id === task.id).map((o) => o.signal)).toEqual(["no_open_pr", "pr_state_unavailable"]);
     expect(state(f, task.id)).toMatchObject({ no_open_pr: { validity: "unknown" }, pr_state_unavailable: { present: true, validity: "valid" }, closed_unmerged_pr: { validity: "unknown" } });
@@ -140,6 +143,7 @@ describe("validity", () => {
     const review = f.card("Review", "in_review");
     f.linkPr(review.id, 3, "merged");
     f.linkPr(review.id, 4, "failed");
+    f.ageFailures();
     expect(state(f, review.id).pr_state_unavailable).toEqual({ present: true, validity: "valid" });
   });
 });

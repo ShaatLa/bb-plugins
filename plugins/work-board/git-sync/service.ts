@@ -91,6 +91,14 @@ export function createGitSyncService(
   const deadlineWarnings = new Map<string, number>();
   // When a forced pass first left a PR unread, by project and PR, so repeated forced passes promote it in bounded time.
   const forcedWaiting = new Map<string, number>();
+  // PRs a manual link asked to have read first, by project. A pass takes the whole set when it starts, so a request expedites at most one pass.
+  const requested = new Map<string, Set<string>>();
+  // A refresh that arrived during a pass, or after it, runs as one ordinary pass; its own errors are logged, never thrown.
+  const followUp = (projectId: string) => {
+    if (!requested.get(projectId)?.size || pending.has(projectId)) return;
+    if (controller.signal.aborted || !store.tasks.getProject(projectId) || !data.config(projectId).enabled) { requested.delete(projectId); return; }
+    void syncProject(projectId).catch((error: unknown) => bb.log.warn(`Git sync follow-up for project ${projectId} failed: ${errorMessage(error)}`));
+  };
   const requireTask = (taskId: string) => {
     const task = store.tasks.getTask(taskId);
     if (!task) throw new Error("Task not found");
@@ -153,6 +161,8 @@ export function createGitSyncService(
     force = false,
   ): Promise<SyncResult> {
     if (pending.has(projectId)) return pending.get(projectId)!;
+    const expedited = requested.get(projectId) ?? new Set<string>();
+    requested.delete(projectId);
     // A run that never settles (an SDK or network await that hangs) must not block every later sync.
     const run = new AbortController();
     const client = clientOverride ?? github.withSignal(run.signal);
@@ -342,11 +352,13 @@ export function createGitSyncService(
       // Skips and order come from lightweight rows; full payloads are parsed only for PRs actually fetched.
       for (const link of unique.values()) {
         const attempt = attempts.get(prIdentity(link));
-        const delay = [300_000, 900_000, 3_600_000, 21_600_000][Math.min((attempt?.failureCount ?? 0) - 1, 3)];
-        if (!force && attempt?.failureCount && attempt.lastAttemptAt && now - attempt.lastAttemptAt < delay) continue;
         const seen: Seen | null = attempt?.state && attempt.observedAt && !attempt.error
           ? { state: attempt.state, mergedAt: attempt.mergedAt, updatedAt: attempt.updatedAt ?? "", observedAt: attempt.observedAt, coverage: JSON.parse(attempt.coverage ?? "[]") }
           : null;
+        // A requested PR (a manual link of an unread or failed one) goes ahead of all ordinary work, past its TTL and failure backoff.
+        if (expedited.has(prIdentity(link))) { due.push({ link, tier: -1, order: attempt?.lastAttemptAt ?? 0, seen }); continue; }
+        const delay = [300_000, 900_000, 3_600_000, 21_600_000][Math.min((attempt?.failureCount ?? 0) - 1, 3)];
+        if (!force && attempt?.failureCount && attempt.lastAttemptAt && now - attempt.lastAttemptAt < delay) continue;
         // shortcut: the SHA is awaited for one day past the cutoff at the poll interval; a longer GitHub delay leaves the wait unarmed.
         const pendingSha = attempt?.remoteId ? shaPending.get(attempt.remoteId) : undefined;
         const cutoff = seen?.mergedAt ? Date.parse(seen.mergedAt) + config.postMergeDays * 86_400_000 : NaN;
@@ -383,7 +395,9 @@ export function createGitSyncService(
           deferred = due.length - index;
           break;
         }
-        const { link, seen } = due[index]!;
+        const { link, seen, tier } = due[index]!;
+        // The request was taken before the pass: read it only while it is still an eligible link of this configuration.
+        if (tier === -1 && !data.linksForProject(projectId).some((item) => prIdentity(item) === prIdentity(link) && !item.excluded && config.repositories.includes(item.repository))) continue;
         const previous = data.snapshot(projectId, link);
         try {
           data.markAttempt(projectId, link);
@@ -471,6 +485,8 @@ export function createGitSyncService(
           if (error instanceof GithubError && [401, 403, 404].includes(error.status)) tolerated++;
           else failures++;
           if (previous.error !== message) refreshed.add(prIdentity(link));
+          // Logged once per failure streak: the stored text is generic for anything but a GitHub error, so the cause is named here.
+          if (!(error instanceof GithubError) && !previous.error) bb.log.warn(`PR read of ${link.repository}#${link.number} failed: ${errorMessage(error)}${error instanceof Error && error.cause ? `: ${errorMessage(error.cause)}` : ""}`);
           data.fail(projectId, link, message);
           errors.push(message);
         }
@@ -498,6 +514,7 @@ export function createGitSyncService(
       return await guarded;
     } finally {
       pending.delete(projectId);
+      followUp(projectId);
     }
   }
   const handlers: Pick<
@@ -591,6 +608,13 @@ export function createGitSyncService(
       const known = hasPlanDebtEvent(db, taskId, trigger);
       const link = remember(taskId, url, "manual", { role, part, ownerThreadId });
       if (ownerThreadId && events.wake(link)) void events.drain();
+      // A PR whose read failed or never happened is read next at priority, instead of waiting out its backoff.
+      const cached = data.snapshot(requireTask(taskId).projectId, link);
+      if (cached.error || !cached.snapshot) {
+        const projectId = requireTask(taskId).projectId;
+        requested.set(projectId, (requested.get(projectId) ?? new Set<string>()).add(prIdentity(link)));
+        followUp(projectId);
+      }
       if (known || !hasPlanDebtEvent(db, taskId, trigger)) return { link };
       await planDebtService(bb, store.tasks).drain();
       return { link, note: "Plan debt: this card works without an approved plan; a reminder for its executors was recorded." };

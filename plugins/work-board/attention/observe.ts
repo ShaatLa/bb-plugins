@@ -34,6 +34,13 @@ export interface StaleRow {
   merge_evidence: number;
   outcome: number;
   unknown_pr: number;
+  /** An eligible, not-merged linked PR has a recorded read error (a first-ever failed read included); an unread PR alone does not count. */
+  read_failing: number;
+  /** When the card's current failure episode was first observed, and whether its flag was raised (table `pr_read_episodes`). */
+  episode_started_at: string | null;
+  episode_flagged: number;
+  /** The card's `pr_state_unavailable` occurrence is open now. */
+  pr_flag_open: number;
   legacy_outcome: number;
   /** Open/closed as of a refresh that succeeded; a failed refresh keeps the old payload, which is no longer a known answer. The flags and the ledger both use these. */
   open_known: number;
@@ -43,6 +50,9 @@ export interface StaleRow {
   /** JSON array of the `mergedAt` values of the card's merged, non-excluded PRs, as the snapshots hold them (unvalidated). */
   merged_at: string;
 }
+
+/** A recorded PR read failure must last this long before it is flagged, and is flagged at most once per failure episode. */
+export const PR_READ_GRACE_MS = 15 * 60_000;
 
 /** A card in the review status whose PR merged this recently is still collecting post-merge evidence, not stale. */
 export const POST_MERGE_REVIEW_GRACE_MS = 2 * 60 * 60 * 1000;
@@ -85,6 +95,11 @@ export function staleRows(db: Database, taskIds?: readonly string[], projectId?:
           WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND s.error IS NULL AND json_extract(s.payload,'$.state') IN ('open','draft')) AS open_known
         , EXISTS(SELECT 1 FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
           WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND s.error IS NULL AND json_extract(s.payload,'$.state')='closed') AS closed_known
+        , EXISTS(SELECT 1 FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
+          WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND s.error IS NOT NULL AND COALESCE(json_extract(s.payload,'$.state'),'') <> 'merged') AS read_failing
+        , (SELECT e.started_at FROM pr_read_episodes e WHERE e.task_id=t.id) AS episode_started_at
+        , EXISTS(SELECT 1 FROM pr_read_episodes e WHERE e.task_id=t.id AND e.flagged_at IS NOT NULL) AS episode_flagged
+        , EXISTS(SELECT 1 FROM manager_attention o WHERE o.task_id=t.id AND o.kind='${ATTENTION_KIND}' AND o.signal='pr_state_unavailable' AND o.cleared_at IS NULL) AS pr_flag_open
         , (SELECT q.position FROM task_queue q WHERE q.task_id=t.id) AS queue_position
         , (SELECT json_group_array(json_extract(s.payload,'$.mergedAt')) FROM task_pr_links l JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
           WHERE l.task_id=t.id AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(s.payload,'$.state')='merged') AS merged_at
@@ -145,9 +160,21 @@ export interface CardObservation {
   inScope: boolean;
   /** Scope of the Done-only `no_merge_or_outcome` journal. */
   doneScope: boolean;
+  /** A linked PR has a recorded read error: the card is in (or starts) a failure episode. */
+  readFailing: boolean;
   /** Why the pilot scope does not hold, recorded as the retired reason of an occurrence that leaves it. */
   scopeReason: string;
   signals: Record<AttentionSignal, { present: boolean; validity: SignalValidity }>;
+}
+
+/**
+ * `pr_state_unavailable` over a failure episode: an unread PR alone is no failure; a recorded failure is unknown for the grace; after it
+ * the flag is raised once, and an open occurrence stays present until the normal pause, scope or recovery paths close it.
+ */
+function prStateUnavailable(row: StaleRow, holds: boolean, nowMs: number): CardObservation["signals"]["pr_state_unavailable"] {
+  if (!holds || !row.read_failing) return { present: false, validity: "valid" };
+  if (nowMs - Date.parse(row.episode_started_at ?? new Date(nowMs).toISOString()) < PR_READ_GRACE_MS) return { present: false, validity: "unknown" };
+  return { present: Boolean(row.pr_flag_open) || !row.episode_flagged, validity: "valid" };
 }
 
 /**
@@ -175,10 +202,11 @@ export function staleStatusObservations(db: Database, taskIds?: readonly string[
       inScope: !row.archived && inPilotScope(policy, row.status) && !row.held && !row.ongoing && !queuedWaiting,
       scopeReason: row.archived ? "archived" : row.ongoing ? "ongoing" : row.held ? "blocked" : queuedWaiting ? "queued" : "status_changed",
       doneScope: !row.archived && row.status === policy.doneStatus && !row.ongoing,
+      readFailing: Boolean(row.read_failing),
       signals: {
         no_active_thread: valid(!row.paused && row.status === policy.inProgressStatus && !row.active && !row.held && !row.waiting_owner && !inWork.has(row.id)),
         no_open_pr: !row.paused && prUnresolved && unknownPr ? { present: false, validity: "unknown" } : valid(!row.paused && Boolean(row.project_uses_prs) && prUnresolved),
-        pr_state_unavailable: valid(!row.paused && prUnresolved && unknownPr),
+        pr_state_unavailable: prStateUnavailable(row, !row.paused && prUnresolved && unknownPr, nowMs),
         closed_unmerged_pr: row.paused ? valid(false) : Boolean(row.closed_known) ? valid(true) : unknownPr ? { present: false, validity: "unknown" } : valid(false),
         no_merge_or_outcome: valid(row.status === policy.doneStatus && !row.merge_evidence && !row.outcome && !row.legacy_outcome),
       },

@@ -96,9 +96,19 @@ function clearUnknown(db: Database, trackerId: string, kind: string, taskId: str
   return true;
 }
 
+/**
+ * The card's PR read failure episode: it starts at the first observed recorded error and ends when no eligible link has one. Overlapping
+ * failures of several PRs stay one episode, and an unread PR alone neither starts nor holds it. Kept for every card, in or out of scope.
+ */
+function keepReadEpisode(db: Database, card: CardObservation, at: number): void {
+  if (card.readFailing) db.prepare<[string, string]>("INSERT OR IGNORE INTO pr_read_episodes(task_id, started_at) VALUES (?, ?)").run(card.taskId, new Date(at).toISOString());
+  else db.prepare<[string]>("DELETE FROM pr_read_episodes WHERE task_id=?").run(card.taskId);
+}
+
 /** Apply one card's observation to its occurrences; returns whether the ledger changed. */
 function applyCard(db: Database, trackerId: string, kind: string, card: CardObservation, at: number): boolean {
   let changed = false;
+  keepReadEpisode(db, card, at);
   const open = new Map(db.prepare<[string, string, string], OccurrenceRow>("SELECT * FROM manager_attention WHERE tracker_id=? AND kind=? AND task_id=? AND cleared_at IS NULL").all(trackerId, kind, card.taskId).map((row) => [row.signal, row]));
   for (const signal of ATTENTION_SIGNALS) {
     const scoped = signal === "no_merge_or_outcome" ? card.doneScope : card.inScope;
@@ -117,6 +127,7 @@ function applyCard(db: Database, trackerId: string, kind: string, card: CardObse
       db.prepare<[string, string, string, string, string, string, string, string, number, number, string | null]>(
         "INSERT INTO manager_attention(id, tracker_id, task_id, task_key, kind, signal, first_seen_at, eligible_at, created_rev, rev, executor_state) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
       ).run(randomUUID(), trackerId, card.taskId, card.key, kind, signal, new Date(at).toISOString(), new Date(at + GRACE_MS).toISOString(), rev, rev, signal !== "no_merge_or_outcome" && treatment(db, trackerId, card.taskId) ? "pending" : null);
+      if (signal === "pr_state_unavailable") db.prepare<[string, string]>("UPDATE pr_read_episodes SET flagged_at=? WHERE task_id=?").run(new Date(at).toISOString(), card.taskId);
       changed = true;
     } else if (!observed.present && occurrence) {
       closeOccurrence(db, occurrence, "cleared");

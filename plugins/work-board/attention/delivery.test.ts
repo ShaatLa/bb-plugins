@@ -133,6 +133,7 @@ describe("claims", () => {
     const f = await live();
     const task = f.card("Review", "in_review");
     f.linkPr(task.id, 1, "failed");
+    f.ageFailures();
     f.makeEligible();
     await f.service.drain();
     expect(f.occurrences().map((row) => row.signal)).toContain("pr_state_unavailable");

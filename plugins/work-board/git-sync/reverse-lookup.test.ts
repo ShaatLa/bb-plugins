@@ -1,5 +1,6 @@
 import { afterEach, expect, it } from "vitest";
 import { setup } from "../attention/fixtures";
+import { scanTracker } from "../attention/ledger";
 import { prIdentity, prSnapshotSchema } from "../shared/git-sync";
 import { captureStatements } from "../test-capture";
 import { createGitSyncStore } from "./store";
@@ -28,18 +29,25 @@ async function twoProjects() {
 
 it("a snapshot write recomputes only the cards of its own project that link the PR", async () => {
   const { f, git, other, own, foreign, ownLink, snapshot, open } = await twoProjects();
-  // Both cards sit in review with no snapshot yet: each has an open stale-status occurrence.
+  // Both cards sit in review and their PR read failed past the grace: each has an open stale-status occurrence.
+  for (const project of [f.tracker.id, other.id]) f.db.prepare("INSERT OR REPLACE INTO git_pr_snapshots(project_id, identity, error) VALUES (?, ?, 'outage')").run(project, prIdentity(ownLink));
+  for (const project of [f.tracker.id, other.id]) scanTracker(f.db, project);
+  f.db.prepare("UPDATE pr_read_episodes SET started_at='2000-01-01T00:00:00.000Z'").run();
+  for (const project of [f.tracker.id, other.id]) scanTracker(f.db, project);
   expect(open(own.id).length).toBeGreaterThan(0);
   expect(open(foreign.id).length).toBeGreaterThan(0);
   // A pending change on the foreign card that no touch has seen: its own project's snapshot now says the PR is open.
-  f.db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?, ?, ?, NULL)").run(other.id, prIdentity(ownLink), JSON.stringify(snapshot()));
+  f.db.prepare("INSERT OR REPLACE INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?, ?, ?, NULL)").run(other.id, prIdentity(ownLink), JSON.stringify(snapshot()));
   git.saveSnapshot(f.tracker.id, ownLink, snapshot());
   expect(open(own.id)).toEqual([]);
   // Had the project predicate been dropped, the foreign card would have been recomputed and cleared as well.
   expect(open(foreign.id).length).toBeGreaterThan(0);
-  // The failure path touches through the same lookup: the owning card now reads as unavailable, the foreign card is left alone.
+  // The failure path touches through the same lookup: the owning card starts a new failure episode, the foreign card is left alone.
   git.fail(f.tracker.id, ownLink, "outage");
-  expect(open(own.id).map((row) => row.signal)).toContain("pr_state_unavailable");
+  const started = (taskId: string) => f.db.prepare<[string], { started_at: string }>("SELECT started_at FROM pr_read_episodes WHERE task_id=?").get(taskId)?.started_at;
+  expect(started(own.id)).toBeDefined();
+  expect(started(own.id)).not.toBe("2000-01-01T00:00:00.000Z");
+  expect(started(foreign.id)).toBe("2000-01-01T00:00:00.000Z");
   expect(open(foreign.id).length).toBeGreaterThan(0);
 });
 

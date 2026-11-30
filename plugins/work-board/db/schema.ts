@@ -1311,6 +1311,13 @@ export const MIGRATIONS = [
     }
     db.exec("UPDATE task_plans SET recap_first_ack_at = recap_first_confirmed_at WHERE recap_first_confirmed_at IS NOT NULL");
   },
+  // A failed PR read is flagged once per failure episode, not on every recompute (attention/ledger.ts): one row per card while a
+  // linked PR has a recorded read error; `flagged_at` is set when the executor flag for the episode was raised.
+  `CREATE TABLE IF NOT EXISTS pr_read_episodes (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     started_at TEXT NOT NULL,
+     flagged_at TEXT
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

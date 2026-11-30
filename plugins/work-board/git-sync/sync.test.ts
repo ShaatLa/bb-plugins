@@ -1212,8 +1212,10 @@ it("stops starting PRs at the budget, publishes what it committed and reports a 
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
+  // Linked while disabled: a manual link of an unread PR starts its own pass in an enabled project.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
   await linkAll(f, [42, 43, 44, 45, 46]);
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
   f.client.snapshot.mockImplementation(async (repository, number) => {
     vi.setSystemTime(Date.now() + 70_000);
     return snapshot(repository, number);
@@ -1232,12 +1234,16 @@ it("counts each failed PR snapshot, finishes later projects and only then fails 
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
   const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true });
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
+  const disabled = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  // Linked while disabled: a manual link of an unread PR starts its own pass in an enabled project.
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: disabled });
   await linkAll(f, [42, 43, 44, 45, 46, 47]);
   const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "green" });
   const otherTask = f.store.tasks.createTask({ projectId: other.id, title: "Other work" });
-  await f.service.handlers.setGitSyncConfig({ projectId: other.id, config });
+  await f.service.handlers.setGitSyncConfig({ projectId: other.id, config: disabled });
   await linkAll(f, [77], otherTask.id);
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
+  await f.service.handlers.setGitSyncConfig({ projectId: other.id, config });
   f.client.snapshot.mockImplementation(async (repository, number) => {
     if (number === 42 || number === 43) throw new GithubError(503, "GitHub request failed (HTTP 503)");
     vi.setSystemTime(Date.now() + 70_000);
@@ -1253,8 +1259,9 @@ it("counts each failed PR snapshot, finishes later projects and only then fails 
 
 it("tolerates optional lookup and permission failures next to a successful snapshot", async () => {
   const f = setup();
-  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false }) });
   await linkAll(f, [42, 43]);
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }) });
   f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) =>
     (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_one" })));
   f.harness.sdk.stub("plugins.callRpc", async () => ({ env_one: { outcome: "available", pullRequest: {

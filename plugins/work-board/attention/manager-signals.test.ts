@@ -16,6 +16,7 @@ describe("the manager hears only about a PR closed without merging", () => {
     const noThread = f.card("No thread", "in_progress");
     const unavailable = f.card("Unavailable", "in_review");
     f.linkPr(unavailable.id, 7, "failed");
+    f.ageFailures();
     f.makeEligible();
     await f.service.drain();
     expect(signals(f, noThread.id)).toEqual(["no_active_thread"]);

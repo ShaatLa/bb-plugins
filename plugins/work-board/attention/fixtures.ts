@@ -1,7 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
-import { invalidateAttentionCache, touchAttention } from "./ledger";
+import { invalidateAttentionCache, scanTracker, touchAttention } from "./ledger";
 import { registerAttention } from "./rpc";
 import { attentionService } from "./service";
 
@@ -208,6 +208,8 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
   const attempts = () => db.prepare<[string], any>("SELECT * FROM attention_attempts WHERE tracker_id=? ORDER BY started_at, rev").all(tracker.id);
   /** Make every open occurrence past its grace period. */
   const makeEligible = () => db.prepare("UPDATE manager_attention SET eligible_at='2000-01-01T00:00:00.000Z'").run();
+  /** Backdate every PR read failure episode past its grace, then recompute the tracker. */
+  const ageFailures = () => { db.prepare("UPDATE pr_read_episodes SET started_at='2000-01-01T00:00:00.000Z'").run(); scanTracker(db, tracker.id); };
   const linkPr = (taskId: string, number: number, state: "open" | "merged" | "closed" | "failed" | "missing") => {
     const identity = `owner/repo#${number}`;
     db.prepare("INSERT OR REPLACE INTO task_pr_links(task_id, identity, payload) VALUES (?, ?, ?)").run(taskId, identity, JSON.stringify({ taskId }));
@@ -215,7 +217,7 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
     if (state !== "missing") db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?, ?, ?, ?)").run(tracker.id, identity, state === "failed" ? null : JSON.stringify({ state }), state === "failed" ? "refresh failed" : null);
     touchAttention(db, [taskId]);
   };
-  return { ...host, bb, store, db, tracker, threads, service, call, setMode, card, blocker, occurrences, attempts, makeEligible, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
+  return { ...host, bb, store, db, tracker, threads, service, call, setMode, card, blocker, occurrences, attempts, makeEligible, ageFailures, linkPr, start: () => registerAttention(bb), dispose: () => harness.dispose() };
 }
 
 /** Turn notices on: effective at once. */

@@ -61,6 +61,7 @@ describe("C1.5 a failed refresh is not a known answer", () => {
     closedPr.save("closed");
     closedPr.fail();
     f.store.tasks.updateTask(closed.id, { status: "in_review" });
+    f.ageFailures();
     expect(f.occurrences().filter((o) => o.task_id === closed.id).map((o) => o.signal)).not.toContain("closed_unmerged_pr");
     expect(f.occurrences().filter((o) => o.task_id === closed.id).map((o) => o.signal)).toContain("pr_state_unavailable");
     const open = f.card("Formerly open", "todo");
@@ -68,6 +69,7 @@ describe("C1.5 a failed refresh is not a known answer", () => {
     openPr.save("open");
     openPr.fail();
     f.store.tasks.updateTask(open.id, { status: "in_review" });
+    f.ageFailures();
     expect(f.occurrences().filter((o) => o.task_id === open.id).map((o) => o.signal)).toEqual(["pr_state_unavailable"]);
     // C2.3: the board's flags use the same known-PR rule as the ledger.
     expect(f.store.tasks.staleStatusFlags([open.id]).get(open.id)).toEqual(["pr_state_unavailable"]);
