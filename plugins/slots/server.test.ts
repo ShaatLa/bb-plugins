@@ -185,7 +185,7 @@ it("converts typed human-unit settings and capacity updates only their matching 
   expect((await h.view()).hostSettings.local).toMatchObject({ capacities: { heavy: 6, "local-model": 2 },
     gateIntervalMs: 20000, leaseTtlMs: 2700000, heartbeatIntervalMs: 300000, observerThreadId: "b", grantMode: "manual", hosts: {} });
   await h.invoke("setCapacity", { hostId: "local", pool: "local-model", capacity: 3 });
-  expect((await h.view()).hostSettings.local.capacities).toEqual({ heavy: 6, "local-model": 3 });
+  expect((await h.view()).hostSettings.local.capacities).toEqual({ heavy: 6, "local-model": 3, service: 8 });
   await expect(h.configure({ portFrom: 50000, portTo: 49999 })).rejects.toThrow("Invalid settings");
   expect((await h.view()).hostSettings.local.portRange.from).toBe(41000);
 });
@@ -778,7 +778,7 @@ it("lets threads on a configured machine lease its heavy capacity, reports lease
   expect(await heavy("remote-child")).toMatchObject({ ok: false, error: { message: expect.stringContaining("remoteHosts") } });
   expect((await h.invoke("config", { operation: "set", key: "remoteHosts", value: "host_example=x" })).ok).toBe(false);
   await h.configure({ remoteHosts: "host_example=1", heavyCapacity: 1 });
-  expect((await h.view()).leaseHosts).toEqual({ local: { pools: ["heavy", "local-model"], name: "Work laptop", tools: [] }, host_example: { pools: ["heavy"], name: null, tools: [] } });
+  expect((await h.view()).leaseHosts).toEqual({ local: { pools: ["heavy", "local-model", "service"], name: "Work laptop", tools: [] }, host_example: { pools: ["heavy"], name: null, tools: [] } });
   await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true); // its probe reading opens its check
   // A remote thread leases its own machine at once on a fresh reading; naming another host is refused.
   expect(await heavy("remote-child")).toMatchObject({ ok: true, data: { kind: "leased", lease: { hostId: "host_example" } } });
@@ -1052,4 +1052,28 @@ it("sends the placement digest for the whole time since the last one, read from 
   await restarted.samplerPass(async () => (restarted.send.mock.calls as unknown[][]).some(call => JSON.stringify(call).includes("Heavy work, last 72 h")));
   const text = JSON.stringify((restarted.send.mock.calls as unknown[][]).find(call => JSON.stringify(call).includes("Heavy work, last 72 h")));
   expect(text).toContain("`local` 1 (100%)");
+});
+
+it("serves the service pool on this Mac only: no machine check, a port, capacity via CLI and config, and 0 drops its queue", async () => {
+  const h = await setup();
+  h.threads.set("remote-child", makeThreadResponse({ id: "remote-child", title: "Remote", environmentId: "env-r" }));
+  h.harness.sdk.stub("environments.get", async ({ environmentId }: { environmentId: string }) => ({ hostId: environmentId === "env-r" ? "host_example" : "local" }));
+  await h.configure({ remoteHosts: "host_example=1" });
+  const service = (threadId: string) => h.invoke("request", { threadId, pool: "service", job: "preview server", estMs: 3_600_000 }, true);
+  expect(await service("remote-child")).toMatchObject({ ok: false, error: { message: expect.stringContaining("server on this Mac") } });
+  // No gate sample was taken, yet the lease is granted at once.
+  expect(await service("a")).toMatchObject({ ok: true, data: { kind: "leased", lease: { pool: "service", hostId: "local" } } });
+  expect(await h.invoke("port", { threadId: "a", hostId: "local" })).toMatchObject({ ok: true, data: { port: expect.any(Number) } });
+  expect((await h.harness.behavior.runCli(["capacity", "--pool", "service", "1"])).exitCode).toBe(0);
+  expect(await h.invoke("config", { operation: "get", key: "serviceCapacity" })).toMatchObject({ ok: true, data: { value: 1, default: 8, max: 64, set: true } });
+  expect(await h.invoke("setCapacity", { hostId: "local", pool: "service", capacity: 65 })).toMatchObject({ ok: false, error: { message: expect.stringContaining("cannot exceed 64") } });
+  expect(await service("b")).toMatchObject({ ok: true, data: { kind: "queued" } });
+  expect((await h.harness.behavior.runCli(["status"])).stdout).toContain("service · 1/1 slot held · 1 queued");
+  h.send.mockClear();
+  expect((await h.invoke("config", { operation: "set", key: "serviceCapacity", value: 0 })).ok).toBe(true);
+  const pool = (await h.view()).pools.find(p => p.pool === "service")!;
+  expect(pool).toMatchObject({ capacity: 0, queue: [] });
+  expect(pool.leases.map(l => l.holderThreadId)).toEqual(["a"]);
+  expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("Queued request dropped") })] }));
+  expect(await service("b")).toMatchObject({ ok: false, error: { code: "capacity" } });
 });

@@ -76,6 +76,7 @@ BB_THREAD_ID. Holder commands accept `--thread <id>` only for callers outside a 
 ```sh
 sh -c "$(bb slots wrapper)" slots-run --est 20m --job "..." -- <command> [args...]
 bb slots acquire --pool heavy --job "full test suite" --est 35m
+sh -c "$(bb slots wrapper)" slots-run --pool service --job "preview server" --est 12h -- <server command>
 bb slots heartbeat --use <use-id>
 bb slots done <use-id>
 bb slots request --pool heavy --job "full test suite" --est 35m --wait --timeout 30m
@@ -308,8 +309,8 @@ a parent's `local-model` lease is never messaged when it is released, expires
 or is revoked (waking a local model costs a full turn); the owner gets the
 expiry warning and the end notice instead. The observer and audit still record
 all of them. After the child reports, the parent releases the lease. Owner end frees
-it. Revoke and expiry always free it. Port allocation requires a held lease,
-probes IPv4 and IPv6 loopback, and releases when the last held lease is gone.
+it. Revoke and expiry always free it. Port allocation requires a held lease on this Mac (any pool),
+probes IPv4 and IPv6 loopback, and releases when the thread's last lease on this Mac is gone.
 Binding after a successful probe can still race another application.
 
 ## Settings
@@ -357,6 +358,7 @@ remain policy choices rather than machine-derived limits.
 | --- | --- | --- |
 | heavyCapacity | CPU/memory formula above | 0–CPU cores |
 | localModelCapacity | 1 | 0–16 |
+| serviceCapacity | 8 | 0–64; 0 turns the `service` pool off and drops its queue |
 | memFreeMinPct | 20 | 0–100% |
 | loadMax | CPU cores | >0, at most CPU cores |
 | gateSamples | 2 | 1–100 |
@@ -448,6 +450,19 @@ Status views return the newest 15 non-gate audit events, ordered by time and seq
 Configure `deviceHosts` as `device=host_id` entries to link registered model devices to machines. Unmapped devices do not affect heavy capacity. Set `heavyCapacityWithModel` for this Mac and `remoteHostsWithModel` (`host_id=capacity`) for other machines; unset entries follow their ordinary heavy capacity. `bb slots capacity --host <host> --with-model 2` changes one machine's with-model capacity.
 
 A queued model blocks new heavy grants on candidate machines while their device slot is free and existing heavy work drains. Once the model starts, heavy work is capped at the with-model capacity. After `modelHoldMinutes` (default 60) from grant, heavy capacity returns to its ordinary value even if the model is still running. Existing leases are never revoked.
+
+### Servers: the `service` pool
+
+A long-lived light server (a preview or dev server waiting for someone to look at it) takes a `service` lease, not a heavy one. The pool exists only on this Mac, the BB server host: a `service` request from a thread on another machine is refused, because its port is reserved here. A thread holds one `service` lease; this Mac holds up to `serviceCapacity` (default 8). There is no machine check: a free slot is granted at once, and a full pool queues by priority. A `service` lease does not count against heavy capacity, does not cover load (heavy CPU work under it still gets `unleased-load`), and gets no idle-lease notice or placement record. It expires like any lease when nobody renews it.
+
+```sh
+sh -c "$(bb slots wrapper)" slots-run --pool service --job "preview server" --est 12h -- \
+  sh -c 'port=$(bb slots port | cut -d" " -f2) && exec npm run preview -- --port "$port"'
+```
+
+The wrapper renews the lease while the server runs and releases it when the server exits; the port goes with the thread's last lease on this Mac. Without the wrapper: `bb slots request --pool service --job "preview server" --est 12h --wait`, then `bb slots port`, then `bb slots release <lease>` when done.
+
+`serviceCapacity` 0 turns the pool off: new `service` requests are refused (`capacity`), queued ones are dropped with a notice, and held leases stay until released, revoked or expired. Before installing a build older than this pool, set it to 0, revoke every `service` lease, and wait until `state.json` holds no `"pool":"service"` (its 50-event audit ring included): an older build cannot read that state.
 
 ### Owner away: extra heavy capacity
 

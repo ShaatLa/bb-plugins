@@ -371,7 +371,7 @@ test("keeps summary values compact and shows clamped-setting warnings", async ()
   expect(slot.container.textContent).not.toContain("(auto)");
 });
 
-const settingValues = { heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, memFreeMinPct: 20, loadMax: 18, gateSamples: 2,
+const settingValues = { heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, loadMax: 18, gateSamples: 2,
   gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEvents: "warn,expire",
   observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto",
   watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120, idleLeaseMinutes: 30, remoteHosts: "", dockerClockSkewLimitMs: 20, dockerClockResync: "on" };
@@ -696,4 +696,18 @@ test("shows why each heavy job runs here, the last 24 h share per machine and no
   cleanup();
   const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0 } } }));
   expect(await none.findByText("No heavy runs in the last 24 hours.")).toBeTruthy();
+});
+
+test("shows the service pool as Servers with its port, and its queue never waits for the machine check", async () => {
+  const lease = { id: "lease-9", requestId: "request-9", hostId: "laptop", pool: "service" as const, slotIndex: 0, ownerThreadId: "owner", holderThreadId: "owner",
+    job: "Preview server", estMs: 43_200_000, grantedAt: at - 60_000, expiresAt: at + 43_200_000, lastHeartbeatAt: at, warnedAt: null };
+  const slot = render(() => ({ ok: true, data: { ...fixture, gates: { laptop: { ...fixture.gates.laptop, latest: { ...fixture.gates.laptop.latest!, passed: false }, streak: 0 } },
+    pools: [...fixture.pools, { hostId: "laptop", pool: "service", capacity: 1, leases: [lease],
+      queue: [{ id: "request-10", hostId: "laptop", pool: "service", threadId: "normal", job: "Second preview", estMs: 60_000, priority: "normal", createdAt: at - 1000 }] }],
+    ports: [...fixture.ports, { hostId: "laptop", threadId: "owner", port: 41002, createdAt: at }] } }));
+  const pool = await slot.findByRole("region", { name: "Servers" });
+  expect(pool.textContent).toContain("1 of 1 in use");
+  expect(pool.textContent).toContain("Port 41002");
+  expect(pool.textContent).toContain("Next — waiting for a free slot");
+  expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toContain("1 of 4 in use");
 });

@@ -75,7 +75,7 @@ export function renderResult(method: string, result: Result<unknown>, json: bool
 export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: string) => Promise<{ placement: "auto" | "local" }>, projectSet?: (id: string, value: "auto" | "local") => Promise<{ placement: "auto" | "local" }>) {
   const json = { type: "boolean", description: "Return bounded JSON" } as const;
   const thread = { type: "string", description: "Caller thread when run outside a thread; inside a thread it must be your own" } as const;
-  const pool = { type: "enum", values: ["heavy", "local-model"], description: "Resource pool", required: true } as const;
+  const pool = { type: "enum", values: ["heavy", "local-model", "service"], description: "Resource pool: heavy, local-model, or service (a long-lived server with a port on this Mac)", required: true } as const;
   const priority = { type: "enum", values: ["normal", "high", "urgent"], description: "Queue priority" } as const;
   const device = { type: "string", description: "local-model only: pin a registered inference device (e.g. M1) or `local` for this Mac; omitted takes the first free device, then this Mac" } as const;
   const id = (name: string, required = true) => [{ name, description: `${name} identifier`, required }] as const;

@@ -159,11 +159,12 @@ export function SlotsSettings() {
     {error && <p role="alert" className="text-sm text-destructive">{error}</p>}
     {view?.settingsWarnings?.map(message => <p key={message} role="alert" className="text-sm text-amber-700 dark:text-amber-400">{message}</p>)}
     <fieldset disabled={busy} aria-busy={busy} className="space-y-6">
-      <SettingsSection title="Slots" description="How many heavy jobs and local model runs may hold a slot at once."><SettingsRowList>
+      <SettingsSection title="Slots" description="How many heavy jobs, local model runs and servers may hold a slot at once."><SettingsRowList>
         {number("heavyCapacity", "Heavy jobs capacity", 0, cores, `max ${cores} (CPU cores). Zero disables the pool.`)}
         {number("heavyCapacityWithModel", "Heavy jobs with a local model", 0, cores, "Reset follows heavy jobs capacity")}
         {number("modelHoldMinutes", "Model hold (minutes)", 1, 10080, "After this time heavy capacity returns to its high value")}
         {number("localModelCapacity", "Local model capacity (this Mac)", 0, data.maxima.localModelCapacity ?? 16, `max ${data.maxima.localModelCapacity ?? 16}. Zero disables the pool.`)}
+        {number("serviceCapacity", "Servers (this Mac)", 0, data.maxima.serviceCapacity ?? 64, `Long-lived servers with a port (--pool service), outside heavy jobs. max ${data.maxima.serviceCapacity ?? 64}. Zero turns the pool off and drops its queue.`)}
         <Row label="Other machines" description="Threads there lease that machine; slots-run --spill runs heavy work there when this Mac is full. No machine check there.">
           <div className="flex items-center justify-end gap-2">
             {machines.length > 0 && <ResetButton label="Other machines" onReset={() => apply("remoteHosts", null)} />}

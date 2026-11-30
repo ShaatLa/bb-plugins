@@ -1,6 +1,6 @@
 ---
 name: slots
-description: "Request local resource leases for full test suites, race-detector or fuzz runs, database or service containers, headless-browser jobs, large builds, or local LLM inference."
+description: "Request local resource leases for full test suites, race-detector or fuzz runs, database or service containers, headless-browser jobs, large builds, or local LLM inference, and a port for a long-lived preview or dev server."
 ---
 
 Small or focused runs — a single package's unit tests, typecheck, lint, a quick
@@ -89,7 +89,12 @@ granted request ID releases its lease. Without an ID, release works only when yo
 thread has exactly one lease or request; `--all` releases every lease and cancels
 every request of your thread. Do not pass `--thread` inside a thread: any ID other
 than your own is refused.
-Use `bb slots port` for dev servers. Transfer to a QA child with
+Use `bb slots port` for dev servers. A server that stays up for a long time
+(a preview waiting for the owner) takes `--pool service`, not a heavy slot:
+`sh -c "$(bb slots wrapper)" slots-run --pool service --job "preview server" --est 12h -- <server command>`,
+and inside it `bb slots port` prints `Port <n>`. The lease lives while the server
+runs and frees the port when it exits. Heavy work under a `service` lease still
+needs a heavy slot. `service` exists only on this Mac. Transfer to a QA child with
 `bb slots transfer --to <thread> [--lease <id>]`; child release returns the lease.
 A `local-model` transfer sends the child no message, and its return sends you
 none: release the lease yourself after the child reports.

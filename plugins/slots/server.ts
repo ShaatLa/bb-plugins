@@ -5,7 +5,7 @@ import { sendOrAppend } from "./queued-notice";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_MODEL_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { DEFAULT_SETTINGS, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
 import { apply, capacityFor, deviceList, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
@@ -67,6 +67,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     deviceHosts: { type: "string", label: "Model devices and machines", default: "", experimental_schema: deviceHostsSchema },
     modelHoldMinutes: { type: "number", label: "Model hold minutes", default: 60, experimental_schema: z.number().int().min(1).max(10080) },
     localModelCapacity: { type: "number", label: "Local model", description: `Default 1 · max ${LOCAL_MODEL_MAX}. Zero disables the pool.`, default: 1, experimental_schema: z.number().int().min(0).max(LOCAL_MODEL_MAX, `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`) },
+    serviceCapacity: { type: "number", label: "Servers", description: `Long-lived servers with a port on this Mac (\`--pool service\`), outside the heavy capacity and without the machine check. Default 8 · max ${SERVICE_MAX}. Zero turns the pool off and drops its queue.`, default: 8, experimental_schema: z.number().int().min(0).max(SERVICE_MAX, `Service capacity cannot exceed ${SERVICE_MAX}`) },
     memFreeMinPct: { type: "number", label: "Memory free minimum", description: `Minimum percentage of free memory required to start work.`, default: 20, experimental_schema: z.number().min(0).max(100) },
     loadMax: { type: "number", label: "Load limit", description: `Default and max ${cores} (CPU cores). Lower this to reserve machine capacity.`, default: cores, experimental_schema: z.number().positive().max(cores, `Load limit cannot exceed ${cores} CPU cores`) },
     gateSamples: { type: "number", label: "Checks in a row", description: `Consecutive passing readings required before automatic grants.`, default: 2, experimental_schema: z.number().int().min(1).max(100) },
@@ -101,7 +102,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const readValues = () => ({ ...defaults, ...explicit, machineTools: native.machineTools, dockerClockSkewLimitMs: native.dockerClockSkewLimitMs ?? dockerClockSkewLimitDefault, dockerClockResync: native.dockerClockResync ?? "on" }) as Awaited<ReturnType<typeof effectiveValues>>;
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
-    heavyCapacity: number; heavyCapacityWithModel: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; loadMax: number; gateSamples: number;
+    heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; loadMax: number; gateSamples: number;
     gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string;
     observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
@@ -146,7 +147,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   function formView(): SettingsFormView {
     return { values: { ...readValues(), heavyCapacity: settings.capacities.heavy, heavyCapacityWithModel: settings.withModel ?? settings.capacities.heavy, heavyCapacityAway: settings.heavyAway ?? settings.capacities.heavy, loadMax: settings.loadMax, loadMaxAway: settings.loadMaxAway ?? settings.loadMax, watchCores: settings.watchCores }, defaults: { ...defaults, heavyCapacityWithModel: settings.capacities.heavy, heavyCapacityAway: settings.capacities.heavy, loadMaxAway: settings.loadMax },
-      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535 }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
+      maxima: { watchCores: cores, heavyCapacityAway: cores, loadMaxAway: cores, awayMinutes: 1440, watchWindowSeconds: 900, idleLeaseMinutes: 240, heavyCapacity: cores, heavyCapacityWithModel: cores, modelHoldMinutes: 10080, loadMax: cores, localModelCapacity: LOCAL_MODEL_MAX, memFreeMinPct: 100, gateSamples: 100, gateIntervalSeconds: 3600, leaseTtlMinutes: 10080, maxEstimateMinutes: 10080, heartbeatIntervalMinutes: 10079, observerQueueWaitMinutes: 10080, observerGateHoldMinutes: 10080, portFrom: 65535, portTo: 65535, serviceCapacity: SERVICE_MAX }, setKeys: [...Object.keys(explicit), ...(native.dockerClockSkewLimitMs === undefined ? [] : ["dockerClockSkewLimitMs"]), ...(native.dockerClockResync === undefined ? [] : ["dockerClockResync"])] as SettingKey[], cores, heavyDefault, hosts: knownHosts };
   }
   const getSettings = async (): Promise<Settings> => {
     const current = readValues();
@@ -162,7 +163,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   function resolveSettings(values: ReturnType<typeof readValues>): Settings {
     const settings: Settings = {
       watchPolicy: values.watchPolicy, watchCores: Math.min(values.watchCores, cores), watchWindowSeconds: values.watchWindowSeconds, idleLeaseMinutes: values.idleLeaseMinutes,
-      capacities: { heavy: Math.min(values.heavyCapacity, cores), "local-model": Math.min(values.localModelCapacity, LOCAL_MODEL_MAX) },
+      capacities: { heavy: Math.min(values.heavyCapacity, cores), "local-model": Math.min(values.localModelCapacity, LOCAL_MODEL_MAX), service: values.serviceCapacity },
       memFreeMinPct: values.memFreeMinPct, loadMax: Math.min(values.loadMax, cores), gateSamples: values.gateSamples,
       gateIntervalMs: values.gateIntervalSeconds * 1000, leaseTtlMs: values.leaseTtlMinutes * 60000, maxEstimateMs: values.maxEstimateMinutes * 60000,
       heartbeatIntervalMs: values.heartbeatIntervalMinutes * 60000, observerThreadId: values.observerThreadId.trim() || null,
@@ -365,6 +366,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       const threadHost = thread?.slotsHostId ?? null;
       if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
       if (method === "acquire" && p.place === "project") { p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto"; if (p.place === "local") p.why ??= "project"; }
+      // The port is probed and reserved on this Mac, so a server elsewhere cannot use it.
+      if (threadHost && threadHost !== localHostId && (method === "request" || method === "acquire") && p.pool === "service") return invalid(`A service lease is for a server on this Mac (${localHostId}), where its port is reserved; thread ${p.threadId} is on ${threadHost}`);
       if (threadHost && (method === "request" || method === "acquire" || method === "gate" || method === "port")) {
         // Heavy work runs on the caller's own machine (spill picks another one in the engine); local-model devices and the machine check live on the server host.
         const own = (method === "request" || method === "acquire") && p.pool === "heavy" ? threadHost : localHostId;
@@ -431,7 +434,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         return transition({ ...p, type: "transfer", isChild: target.parentThreadId === p.threadId } as Input);
       }
       if (method === "port") {
-        if (!state.leases.some(l => l.holderThreadId === p.threadId && l.hostId === localHostId)) return invalid("Port requires a held lease");
+        if (!state.leases.some(l => l.holderThreadId === p.threadId && l.hostId === localHostId)) return invalid("Port requires a held lease on this Mac; for a long-lived server take one with `--pool service`");
         const existing = state.ports.find(port => port.hostId === localHostId && port.threadId === p.threadId);
         if (existing) return transition({ type: "portLease", hostId: localHostId, threadId: p.threadId, port: existing.port });
         for (const port of portCandidates(state, localHostId, settings)) {
@@ -458,7 +461,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         settings = await getSettings();
       } else if (method === "setCapacity") {
         if (p.pool === "heavy" && p.capacity > cores) return invalid(`Heavy capacity cannot exceed ${cores} CPU cores`);
-        await persistConfig(p.pool === "heavy" ? { heavyCapacity: p.capacity } : { localModelCapacity: p.capacity });
+        await persistConfig(p.pool === "heavy" ? { heavyCapacity: p.capacity } : p.pool === "service" ? { serviceCapacity: p.capacity } : { localModelCapacity: p.capacity });
         settings = await getSettings();
       }
       return transition({ ...p, type: method } as Input);
@@ -494,7 +497,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   } as unknown as Parameters<typeof bb.rpc.register<typeof rpcContract>>[1]);
   // Agent-facing rules live here, in the skill and in CLI help; keep the three in step.
   const TOOL_DESCRIPTIONS: Partial<Record<keyof RpcMethods, string>> = {
-    request: "Queue a heavy or local-model slot for your thread and return at once (granted or queued). Example: {pool:\"heavy\", job:\"full test suite\", estMs:1200000} (estMs is milliseconds; estimates above maxEstimateMinutes, default 12 h, are refused). For a command, prefer the slots-run wrapper from `bb slots wrapper`; it waits and releases for you. local-model only: device pins a registered inference device (\"local\" = this Mac); without it the first free device is granted, then this Mac.",
+    request: "Queue a heavy, local-model or service slot for your thread and return at once (granted or queued). pool \"service\" holds a port for a long-lived light server on this Mac (a preview or dev server) without a heavy slot: no machine check, then `slots_port`. Example: {pool:\"heavy\", job:\"full test suite\", estMs:1200000} (estMs is milliseconds; estimates above maxEstimateMinutes, default 12 h, are refused). For a command, prefer the slots-run wrapper from `bb slots wrapper`; it waits and releases for you. local-model only: device pins a registered inference device (\"local\" = this Mac); without it the first free device is granted, then this Mac.",
     acquire: "Queue a use for a script and return a use ID at once. Renew with slots_heartbeatUse while it runs and finish with slots_done; an unrenewed use expires. local-model: device works as in slots_request.",
     done: "Finish one of your uses. The lease is released when its last use is done.",
     detach: "Stop waiting for a queued use while keeping its queue place for one heartbeat interval.",
@@ -504,7 +507,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     gate: "Read the machine check (memory free, load) for this host. Read-only.",
     status: "Read pools, leases, queue and recent events. Read-only.",
     transfer: "Hand one of your leases to a child thread you spawned: toThreadId, and leaseId when you own more than one. The child's release returns it to you.",
-    port: "Reserve a dev-server port; needs a lease held by your thread. Released with your last lease.",
+    port: "Reserve a dev-server port; needs a lease held by your thread on this Mac (pool service for a long-lived server). Released with your last lease.",
     prioritize: "Manager only: change a queued request's priority (normal, high, urgent). Other agents must not call it; ask the manager.",
     revoke: "Manager only: take a lease back with a reason sent to the holder. Other agents must not call it; ask the manager.",
     grant: "Manager only: grant a queued request out of order; capacity and the machine check still apply. Other agents must not call it.",

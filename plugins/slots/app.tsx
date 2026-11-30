@@ -22,9 +22,9 @@ function ThreadLink({ id, titles }: { id: string; titles: StatusView["titles"] }
 const empty = "text-sm text-muted-foreground";
 const badge = "rounded border px-1.5 py-0.5 text-xs font-medium";
 const warning = "text-amber-700 dark:text-amber-400";
-const poolName = (pool: string) => pool === "heavy" ? "Heavy jobs" : "Local model";
+const poolName = (pool: string) => pool === "heavy" ? "Heavy jobs" : pool === "service" ? "Servers" : "Local model";
 /** Card title; local-model names its device once another device is registered. */
-const poolTitle = (pool: PoolSnapshot, split: boolean, view?: StatusView) => (pool.pool === "heavy" ? poolName(pool.pool) : pool.device ? `Local model · ${pool.device}` : split ? "Local model · this Mac" : "Local model") +
+const poolTitle = (pool: PoolSnapshot, split: boolean, view?: StatusView) => (pool.pool !== "local-model" ? poolName(pool.pool) : pool.device ? `Local model · ${pool.device}` : split ? "Local model · this Mac" : "Local model") +
   (view && pool.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[pool.hostId]?.name ?? pool.hostId}` : "");
 
 function Tile({ label, heading = label, value, className, children }: { label: string; heading?: string; value: ReactNode; className?: string; children: ReactNode }) {
@@ -115,7 +115,7 @@ const CLOCK_WARNING = { "still-skewed": "'s clock is still off after a fix", fai
 export interface ActivityLine { who?: string; text: string; warn?: true }
 /** One Recent activity line: a heavy run or a warning that needs attention; bookkeeping events give none. */
 export function activityLine(event: AuditEvent, view: StatusView): ActivityLine | undefined {
-  const title = titleOf(view, event.threadId), what = event.pool === "local-model" ? "the local model" : "heavy work";
+  const title = titleOf(view, event.threadId), what = event.pool === "local-model" ? "the local model" : event.pool === "service" ? "a server" : "heavy work";
   const where = machine(view, event.hostId ?? view.localHostId);
   const warn = (text: string): ActivityLine => ({ text, warn: true });
   switch (event.type) {
@@ -207,7 +207,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       })}</ul>}
       <div className="space-y-3 border-t border-border pt-3">
         {pool.queue.length === 0 ? <p className={empty}>Nothing waiting</p> : <><h4 className="text-sm font-medium">Waiting · {pool.queue.length}</h4>
-          <p className="text-xs text-muted-foreground">{pool.mode?.reason === "model-queued" ? `Next — local model queued on ${hostName(pool.hostId)}` : view.hostSettings[pool.hostId]?.grantMode === "manual" ? "Waiting for the manager to start it" : !pool.device && !gateOpen(view, pool.hostId) ? "Next — waiting for the machine check" : "Next — waiting for a free slot"}</p>
+          <p className="text-xs text-muted-foreground">{pool.mode?.reason === "model-queued" ? `Next — local model queued on ${hostName(pool.hostId)}` : view.hostSettings[pool.hostId]?.grantMode === "manual" ? "Waiting for the manager to start it" : !pool.device && pool.pool !== "service" && !gateOpen(view, pool.hostId) ? "Next — waiting for the machine check" : "Next — waiting for a free slot"}</p>
           {pool.pool === "heavy" && pool.hostId === view.localHostId && spare.map(host => <p key={host.hostId} className="text-xs text-muted-foreground">{hostName(host.hostId)} has {plural(host.free, "free heavy slot")}, but the jobs waiting here can only run on this Mac.</p>)}
           <ol aria-label={`${poolTitle(pool, locals.length > 1, view)} queue`} className="divide-y divide-border">{pool.queue.map((request, index) => <li key={request.id} className="space-y-2 py-3 first:pt-0 last:pb-0 text-sm">
             <div className="flex flex-wrap items-baseline gap-2"><span className="text-xs text-muted-foreground">#{index + 1}</span><ThreadLink id={request.threadId} titles={view.titles} />{locals.length > 1 && pool.pool === "local-model" && !request.device && <span className={cn(badge, "text-muted-foreground")}>any device</span>}{request.priority !== "normal" && <span className={cn(badge, request.priority === "urgent" ? "border-destructive/30 text-destructive" : "border-amber-500/30 " + warning)}>{request.priority}</span>}</div>

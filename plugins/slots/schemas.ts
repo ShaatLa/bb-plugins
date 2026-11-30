@@ -1,8 +1,8 @@
 import { z } from "zod";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
-import { SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, PLACE_REASONS, WRAPPER_REASONS, CLOCK_RESULTS, STEP_STATES, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
+import { POOLS, SERVICE_MAX, SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, PLACE_REASONS, WRAPPER_REASONS, CLOCK_RESULTS, STEP_STATES, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
 const id = z.string().trim().min(1).max(200);
-const pool = z.enum(["heavy", "local-model"]);
+const pool = z.enum(POOLS);
 const priority = z.enum(["normal", "high", "urgent"]);
 const time = z.number().int().nonnegative().max(Number.MAX_SAFE_INTEGER);
 const thread = { threadId: id };
@@ -54,7 +54,7 @@ export const inputs = {
   prioritize: z.object({ requestId: id, priority }).strict(),
   revoke: z.object({ leaseId: id, reason: z.string().trim().min(1).max(2000) }).strict(),
   grant: z.object({ requestId: id }).strict(),
-  setCapacity: z.object({ ...host, pool, capacity: z.number().int().min(0).max(10000), withModel: z.boolean().optional() }).strict().refine(p => p.pool !== "local-model" || p.capacity <= LOCAL_MODEL_MAX, { message: `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`, path: ["capacity"] }),
+  setCapacity: z.object({ ...host, pool, capacity: z.number().int().min(0).max(10000), withModel: z.boolean().optional() }).strict().refine(p => p.pool !== "local-model" || p.capacity <= LOCAL_MODEL_MAX, { message: `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`, path: ["capacity"] }).refine(p => p.pool !== "service" || p.capacity <= SERVICE_MAX, { message: `Service capacity cannot exceed ${SERVICE_MAX}`, path: ["capacity"] }),
   log: z.object({ since: time.optional(), hostId: id.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict(),
   placement: z.object({ since: time.optional(), until: time.optional() }).strict(),
   clockBegin: z.object({ ...thread, useId: id }).strict(),

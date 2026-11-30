@@ -138,3 +138,11 @@ it('uses thread storage family activity and the 0.15 core idle threshold', () =>
     expect(alerts).toHaveLength(1);
   }
 });
+it("a service lease neither covers load nor gets idle notices", () => {
+  const h=setup(); h.lease(); h.state.leases[0].pool="service";
+  h.usage(0,30000);
+  expect(notices(h.usage(30000,150000))).toHaveLength(2);
+  let r; for(let t=150000;t<1500000;t+=120000) r=h.usage(t,t+120000,0);
+  expect(notices(r!,'idle-lease')).toHaveLength(0);
+  expect(h.state.leases[0].idle).toBeUndefined();
+});

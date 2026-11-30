@@ -8,6 +8,7 @@ import {
   type StatusSnapshot, type Transition,
 } from "../contract.js";
 
+const SERVICE_OFF = "The service pool is off (serviceCapacity 0); ask the manager to turn it on";
 export function initialState(): State {
   return { version: 1, nextId: 1, nextAuditSeq: 1, hosts: {}, requests: [], leases: [], ports: [], audit: [] };
 }
@@ -16,7 +17,7 @@ export function settingsFor(settings: Settings, hostId: string): HostSettings {
 }
 export function validateSettings(settings: Settings): string | null {
   const validHost = (s: HostSettings): boolean => Boolean(s && s.capacities && s.portRange) &&
-    POOLS.every(p => Number.isSafeInteger(s.capacities[p]) && s.capacities[p] >= 0) &&
+    POOLS.every(p => (p === "service" && s.capacities[p] === undefined) || (Number.isSafeInteger(s.capacities[p]) && s.capacities[p]! >= 0)) &&
     (s.withModel === undefined || (Number.isSafeInteger(s.withModel) && s.withModel >= 0)) &&
     (s.heavyAway === undefined || (Number.isSafeInteger(s.heavyAway) && s.heavyAway >= 0)) &&
     (s.loadMaxAway === undefined || (Number.isFinite(s.loadMaxAway) && s.loadMaxAway > 0)) &&
@@ -81,7 +82,7 @@ export function capacityFor(state: State, hostId: string, pool: (typeof POOLS)[n
     if (mode) return state.leases.some(l => l.pool === "local-model" && modelHost(l.hostId, l.device, settings) === hostId && now - l.grantedAt < (settings.modelHoldMinutes ?? 60) * 60000) ? mode.withModel : base;
     return away ? Math.max(base, settingsFor(settings, hostId).heavyAway ?? base) : base;
   }
-  return device === undefined ? settingsFor(settings, hostId).capacities[pool] : state.hosts[hostId]?.devices?.find(d => d.name === device)?.capacity ?? 0;
+  return device === undefined ? settingsFor(settings, hostId).capacities[pool] ?? 0 : state.hosts[hostId]?.devices?.find(d => d.name === device)?.capacity ?? 0;
 }
 /** Pool and device of a lease for notices, e.g. `local-model M1`. */
 const slotName = (l: Lease) => `${l.pool}${l.device ? ` ${l.device}` : ""}${l.homeHostId ? ` on ${l.hostId}` : ""}`;
@@ -111,6 +112,7 @@ export const AWAY_SAMPLE_MS = 5_000;
 export const REMOTE_READING_MS = 60_000;
 /** The local model runs on the GPU, so its pool checks only free (shared) memory in the latest reading. */
 export function poolGateOpen(gate: GateState, settings: HostSettings, pool: PoolName, manual = false, now = 0, away = false): boolean {
+  if (pool === "service") return true; // a light server: capacity is its only limit
   if (settings.gated === false) return !gate.latest || now - gate.latest.at > REMOTE_READING_MS || passes(gate, settings, away);
   if (pool === "local-model") return gate.latest !== null && gate.latest.memFreePct >= settings.memFreeMinPct;
   return passes(gate, settings, away) && (manual || gateOpen(gate, settings, away));
@@ -165,7 +167,7 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
   return structuredClone({
     at: ctx.now,
     // local-model splits per device: this Mac, registered devices, then unregistered ones still in use.
-    pools: hosts.flatMap(host => POOLS.filter(pool => pool === "heavy" || settingsFor(ctx.settings, host).gated !== false).flatMap(pool => [undefined, ...(pool === "heavy" ? [] : [...new Set([...deviceList(state, host).map(d => d.name),
+    pools: hosts.flatMap(host => POOLS.filter(pool => pool === "heavy" || settingsFor(ctx.settings, host).gated !== false).flatMap(pool => [undefined, ...(pool !== "local-model" ? [] : [...new Set([...deviceList(state, host).map(d => d.name),
       ...[...state.leases, ...state.requests].filter(x => x.hostId === host && x.pool === pool && group(x) !== undefined).map(x => x.device!).sort()])])].map(device => ({
       hostId: host, pool, ...(device === undefined ? {} : { device }),
       capacity: capacityFor(state, host, pool, ctx.settings, device, ctx.now),
@@ -233,6 +235,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     r.pool === "local-model" ? (r.device === undefined ? [...registered(r.hostId), undefined] : [group(r)]).map(device => ({ hostId: r.hostId, device }))
       : [...((r.place === "auto" || r.spill) && preferBlock(r.needs) === null ? [prefer!] : []), r.hostId, ...((r.place === "auto" || r.spill) ? [...new Set([...(ctx.settings.primaryHostId ? [ctx.settings.primaryHostId] : []), ...Object.keys(ctx.settings.hosts)])].filter(h => h !== r.hostId && (h === ctx.settings.primaryHostId || ctx.settings.hosts[h]?.connected !== false) && (r.needs ?? []).every(tool => (ctx.settings.hosts[h]?.tools ?? ctx.settings.machineTools?.[h] ?? []).includes(tool))) : [])].filter((hostId, index, hosts) => hosts.indexOf(hostId) === index).map(hostId => ({ hostId }));
   const gateless = (hostId: string) => settingsFor(ctx.settings, hostId).gated === false;
+  const serviceOff = (hostId: string, pool: PoolName) => pool === "service" && capacityFor(state, hostId, pool, ctx.settings) === 0;
   const checkDevice = (hostId: string, pool: PoolName, device?: string): string | null => {
     if (device === undefined) return null;
     if (pool !== "local-model") return "A device applies only to the local-model pool; drop --device for heavy work";
@@ -347,11 +350,11 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     }
     state.leases.push(lease);
     state.requests = state.requests.filter(r => r.id !== requestId);
-    if (device === undefined && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
+    if (device === undefined && pool !== "service" && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
     audit("grant", { ...fields(lease), manual, ...(lease.placement ? { placement: lease.placement, placeReason: lease.placeReason, ...(prefer ? { preferHost: prefer } : {}) } : {}) });
     // A plain request is a run of its own, and so is each use that joined it; an acquire lease whose waiters all detached has no run yet (its waiter's return is the run).
     if (pool === "heavy") for (const use of [...(lease.autoRelease ? [] : [undefined]), ...(lease.uses ?? [])]) recordPlace(lease, use?.placeReason ?? lease.placeReason!, request.needs, use);
-    const message: NotificationMessage = { title: "Slot granted", lines: [{ value: lease.job }, { label: "Lease", value: `\`${lease.id}\` · ${slotName(lease)} slot ${index}` }], hint: `Run heavy commands through \`slots-run\` (\`bb slots wrapper\`); release with \`bb slots release ${lease.id}\`.` };
+    const message: NotificationMessage = { title: "Slot granted", lines: [{ value: lease.job }, { label: "Lease", value: `\`${lease.id}\` · ${slotName(lease)} slot ${index}` }], hint: pool === "service" ? `Reserve its port with \`bb slots port\`; release with \`bb slots release ${lease.id}\` when the server stops.` : `Run heavy commands through \`slots-run\` (\`bb slots wrapper\`); release with \`bb slots release ${lease.id}\`.` };
     // A live use means a waiter (slots-run, acquire RPC) already sees the grant; a message would only cost a turn.
     if (!lease.uses?.length) notify(lease.holderThreadId, "grant", message);
     observer(hostId, "grant", message, lease.holderThreadId);
@@ -407,6 +410,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (input.estMs > estCap) return fail("invalid-input", `Estimate ${minutes(input.estMs)} is above the ${minutes(estCap)} ceiling. Pass a realistic estimate with a unit, e.g. --est 45m or --est 2h (a bare --est number means minutes; the tool's estMs is milliseconds). Heartbeats keep a longer job's lease alive.`);
       const deviceError = checkDevice(input.hostId, input.pool, input.device);
       if (deviceError) return fail("invalid-input", deviceError);
+      // An off pool takes no call at all, a holder's included; its lease still renews through heartbeat, heartbeatUse and port.
+      if (serviceOff(input.hostId, input.pool)) return fail("capacity", SERVICE_OFF);
       host(input.hostId);
       const lease = state.leases.find(l => serves(l, input.hostId, input.pool, input.device) &&
         (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
@@ -418,7 +423,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         threadId: input.threadId, job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, ...(input.device === undefined ? {} : { device: input.device }) };
       state.requests.push(request);
       audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
-      if (request.pool === "local-model" || gateless(request.hostId)) schedule();
+      if (request.pool !== "heavy" || gateless(request.hostId)) schedule();
       const granted = state.leases.find(l => l.requestId === request.id);
       data = granted ? { kind: "leased", lease: granted } : { kind: "queued", request }; break;
     }
@@ -431,6 +436,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (input.spill && input.pool !== "heavy") return fail("invalid-input", "--spill applies only to heavy work; local-model already picks a device");
       const deviceError = checkDevice(input.hostId, input.pool, input.device);
       if (deviceError) return fail("invalid-input", deviceError);
+      if (serviceOff(input.hostId, input.pool)) return fail("capacity", SERVICE_OFF);
       const lease = state.leases.find(l => serves(l, input.hostId, input.pool, input.device) && (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
@@ -454,7 +460,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
         expiresAt: ctx.now + settingsFor(ctx.settings, input.hostId).heartbeatIntervalMs, ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}) };
       (target.uses ??= []).push(use); target.graceUntil = null;
-      if (!lease && (target.pool === "local-model" || (request!.place === "auto" || request!.spill) || gateless(target.hostId))) {
+      if (!lease && (target.pool !== "heavy" || (request!.place === "auto" || request!.spill) || gateless(target.hostId))) {
         schedule();
         const granted = state.leases.find(l => l.requestId === target.id);
         if (granted) { data = { kind: "leased", lease: granted, useId: use.id }; break; }
@@ -557,7 +563,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       data = lease; break;
     }
     case "portLease": {
-      if (!state.leases.some(l => l.hostId === input.hostId && l.holderThreadId === input.threadId)) return fail("forbidden", "Port requires a lease held by your thread; get one first with slots-run or `bb slots request --wait`");
+      if (!state.leases.some(l => l.hostId === input.hostId && l.holderThreadId === input.threadId)) return fail("forbidden", "Port requires a lease held by your thread; get one first with slots-run or `bb slots request --wait` (`--pool service` for a long-lived server)");
       heartbeat(input.threadId);
       const existing = state.ports.find(p => p.hostId === input.hostId && p.threadId === input.threadId);
       if (existing) { data = existing; break; }
@@ -763,6 +769,11 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     case "restored":
       for (const id of Object.keys(state.hosts)) { reset(id); const w = state.hosts[id].watch; if (w) { w.lastEndAt = null; for (const s of Object.values(w.subjects)) { s.intervals = []; s.episode = false; } } }
       for (const l of state.leases) l.idle = { since: null, alerted: false };
+      // Runs after every settings save: a switched-off service pool drops its queue, its leases stay.
+      for (const r of state.requests.filter(r => serviceOff(r.hostId, r.pool))) {
+        release(r.threadId, r.id, "service pool off");
+        notify(r.threadId, "release", { title: "Queued request dropped", lines: [{ value: r.job }, { label: "Request", value: `\`${r.id}\` · service` }, { label: "Reason", value: "the service pool is off (serviceCapacity 0)" }] });
+      }
       break;
     default: return fail("invalid-input", "Unknown operation");
   }

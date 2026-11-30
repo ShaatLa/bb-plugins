@@ -16,7 +16,7 @@ function harness(overrides: Partial<Settings> = {}) {
     state = result.state;
     return result;
   };
-  const request = (threadId: string, priority: "urgent" | "high" | "normal" = "normal", pool: "heavy" | "local-model" = "heavy", hostId = "h") =>
+  const request = (threadId: string, priority: "urgent" | "high" | "normal" = "normal", pool: "heavy" | "local-model" | "service" = "heavy", hostId = "h") =>
     send({ type: "request", threadId, hostId, pool, priority, job: `${threadId} tests`, estMs: minute });
   const sample = (memFreePct = 20, load1 = 17.9, hostId = "h") => send({ type: "gateSample", hostId, memFreePct, load1, at: now });
   const open = (hostId = "h") => { sample(50, 1, hostId); now += 15_000; return sample(50, 1, hostId); };
@@ -351,7 +351,7 @@ describe("Slots deterministic engine", () => {
     expect(acquire("d", { spill: true }).data.kind).toBe("queued"); // every candidate is full
     expect((h.send({ type: "acquire", threadId: "e", hostId: "h", pool: "local-model", job: "ask", estMs: minute, spill: true } as Input)).result.ok).toBe(false);
     const pools = statusSnapshot(h.state, { now: h.now, settings: h.settings }, ["h", "r"]).pools;
-    expect(pools.map(p => [p.hostId, p.pool, p.leases.length, p.queue.length])).toEqual([["h", "heavy", 1, 2], ["h", "local-model", 0, 0], ["r", "heavy", 1, 0]]);
+    expect(pools.map(p => [p.hostId, p.pool, p.leases.length, p.queue.length])).toEqual([["h", "heavy", 1, 2], ["h", "local-model", 0, 0], ["h", "service", 0, 0], ["r", "heavy", 1, 0]]);
     // A thread on the other machine leases its capacity at once, with no machine check there.
     const own = harness({ hosts: { r: remote() } as unknown as Settings["hosts"] });
     own.sample(50, 1, "r");
@@ -1178,5 +1178,85 @@ describe("Docker clock hold", () => {
     expect(skipped.effects.filter(e => e.type === "notify")).toEqual([]);
     expect(records(h)).toEqual(["skipped"]);
     expect(h.send({ type: "clockRelease", hostId: "r", reason: "x" }).result).toMatchObject({ ok: false, error: { code: "not-found" } });
+  });
+});
+
+describe("service pool", () => {
+  const caps = (heavy: number, service: number) => ({ capacities: { heavy, "local-model": 1, service } });
+  it("grants at once without the machine check or a heavy slot, and leaves the heavy streak alone", () => {
+    const h = harness(caps(1, 8));
+    h.request("busy"); h.open();
+    h.sample(5, 30); // gate failing
+    expect(h.request("srv", "normal", "service").result).toMatchObject({ ok: true, data: { kind: "leased", lease: { pool: "service", holderThreadId: "srv" } } });
+    const pools = statusSnapshot(h.state, { now: h.now, settings: h.settings }, "h").pools;
+    expect(pools.find(p => p.pool === "heavy")).toMatchObject({ capacity: 1, leases: [{ holderThreadId: "busy" }] });
+    expect(pools.find(p => p.pool === "service")).toMatchObject({ capacity: 8, leases: [{ holderThreadId: "srv" }] });
+    h.send({ type: "release", threadId: "busy" }); h.request("next");
+    h.sample(50, 1); expect(h.state.hosts.h.gate.streak).toBe(1);
+    h.request("srv2", "normal", "service");
+    expect(h.state.hosts.h.gate.streak).toBe(1);
+    h.now += 15_000; h.sample(50, 1);
+    expect(h.state.leases.find(l => l.holderThreadId === "next")?.pool).toBe("heavy");
+    expect(h.state.audit.some(e => e.type === "place" && e.pool === "service")).toBe(false);
+    expect(rendered(h.request("srv3", "normal", "service").effects.find(e => e.type === "notify"))).toContain("bb slots port");
+  });
+
+  it("queues a full pool by priority and grants the next on release", () => {
+    const h = harness(caps(4, 1));
+    h.request("a", "normal", "service"); h.request("b", "normal", "service"); h.request("c", "high", "service");
+    expect(h.state.requests.map(r => r.threadId)).toEqual(["b", "c"]);
+    h.send({ type: "release", threadId: "a" });
+    expect(h.state.leases.map(l => l.holderThreadId)).toEqual(["c"]);
+  });
+
+  it("off at capacity 0: refuses new requests without an event, drops the queue on restore, keeps held leases (auto and manual grants)", () => {
+    for (const grantMode of ["auto", "manual"] as const) {
+      const h = harness({ ...caps(4, 1), grantMode });
+      h.request("a", "normal", "service"); h.request("b", "normal", "service");
+      const held = h.state.leases.length;
+      h.settings.capacities.service = 0;
+      const restored = h.send({ type: "restored" });
+      expect(h.state.requests).toEqual([]);
+      expect(h.state.leases).toHaveLength(held);
+      expect(restored.effects.filter(e => e.type === "notify" && e.title === "Queued request dropped").map(e => e.type === "notify" && e.threadId)).toEqual(grantMode === "auto" ? ["b"] : ["a", "b"]);
+      expect(h.state.audit.filter(e => e.type === "release" && e.reason === "service pool off").map(e => e.pool)).toEqual(grantMode === "auto" ? ["service"] : ["service", "service"]);
+      const events = h.state.audit.length;
+      expect(h.request("c", "normal", "service").result).toMatchObject({ ok: false, error: { code: "capacity", message: expect.stringContaining("service pool is off") } });
+      expect(h.send({ type: "acquire", threadId: "c", hostId: "h", pool: "service", job: "preview", estMs: minute }).result).toMatchObject({ ok: false, error: { code: "capacity" } });
+      expect(h.state.audit).toHaveLength(events);
+      if (grantMode === "auto") {
+        // The holder's lease stays and renews, but takes no new request or use while the pool is off.
+        expect(h.request("a", "normal", "service").result).toMatchObject({ ok: false, error: { code: "capacity" } });
+        expect(h.send({ type: "acquire", threadId: "a", hostId: "h", pool: "service", job: "preview", estMs: minute }).result).toMatchObject({ ok: false, error: { code: "capacity" } });
+        expect(h.state.leases[0].uses).toEqual([]);
+        h.now += minute;
+        expect(h.send({ type: "heartbeat", threadId: "a" }).result).toMatchObject({ ok: true, data: { leases: [{ holderThreadId: "a", lastHeartbeatAt: h.now }] } });
+        expect(h.send({ type: "portLease", hostId: "h", threadId: "a", port: 41000 }).result.ok).toBe(true);
+      }
+    }
+  });
+
+  it("a port lives on any of the thread's leases; port events carry no pool; expiry frees it", () => {
+    const h = harness();
+    h.request("a"); h.open(); h.request("a", "normal", "service");
+    h.send({ type: "portLease", hostId: "h", threadId: "a", port: 41000 });
+    const heavy = h.state.leases.find(l => l.pool === "heavy")!.id, service = h.state.leases.find(l => l.pool === "service")!.id;
+    expect(h.send({ type: "portLease", hostId: "h", threadId: "a", port: 41001 }).result).toMatchObject({ ok: true, data: { port: 41000 } });
+    h.send({ type: "release", threadId: "a", leaseId: heavy }); expect(h.state.ports).toHaveLength(1);
+    h.send({ type: "release", threadId: "a", leaseId: service }); expect(h.state.ports).toEqual([]);
+    const released = h.state.audit.filter(e => e.type === "port-release").at(-1)!;
+    expect(released).not.toHaveProperty("pool");
+    h.request("b", "normal", "service"); h.send({ type: "portLease", hostId: "h", threadId: "b", port: 41000 });
+    h.now = h.state.leases.find(l => l.holderThreadId === "b")!.expiresAt; h.send({ type: "tick" });
+    expect(h.state.ports).toEqual([]);
+  });
+
+  it("shows the pool only for this Mac, without device entries", () => {
+    const { hosts: _, ...base } = structuredClone(DEFAULT_SETTINGS);
+    const h = harness({ hosts: { r: { ...base, capacities: { heavy: 2, "local-model": 0 }, gated: false } } });
+    h.send({ type: "devices", hostId: "h", devices: [{ name: "M1", capacity: 1 }] });
+    const pools = statusSnapshot(h.state, { now: h.now, settings: h.settings }, ["h", "r"]).pools;
+    expect(pools.filter(p => p.pool === "service").map(p => [p.hostId, p.device])).toEqual([["h", undefined]]);
+    expect(h.request("x", "normal", "service", "r").result).toMatchObject({ ok: false, error: { code: "capacity" } });
   });
 });
