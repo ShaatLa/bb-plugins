@@ -47,7 +47,6 @@ export function PlanCard({ task }: { task: Task }) {
   if (planning === undefined || planning === "off") return null;
   return (
     <section aria-label="Plan" className="my-4 space-y-3">
-      {plan ? <RecapBlock taskId={task.id} version={plan.version} body={planBody.body} recap={plan.recap} readOnly={Boolean(task.archivedAt)} /> : null}
       {overview.data === undefined ? (
         <div className={cn(frame, "border-border")}>
           {overview.error ? <p role="alert" className="text-sm text-destructive">{overview.error}</p> : <p className="text-sm text-muted-foreground">Loading plan…</p>}
@@ -105,6 +104,12 @@ export function PlanCard({ task }: { task: Task }) {
           <p className="mt-1 text-xs text-muted-foreground" data-testid="plan-reviewer">
             Reviewer: {plan.reviewer.kind === "thread" && plan.reviewer.threadId ? <ThreadChip threadId={plan.reviewer.threadId} /> : "owner"}
           </p>
+          {/* Above the stretched button, so its Confirm button and text stay usable. */}
+          {plan.recap?.present ? (
+            <div className="relative z-10 mt-3">
+              <RecapBlock taskId={task.id} version={plan.version} body={planBody.body} recap={plan.recap} readOnly={Boolean(task.archivedAt)} />
+            </div>
+          ) : null}
         </div>
       )}
     </section>

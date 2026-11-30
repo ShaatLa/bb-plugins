@@ -39,6 +39,15 @@ describe("Recap block", () => {
     }
   });
 
+  it("sits inside the Plan card, below the reviewer line", async () => {
+    const host = await strictHost();
+    const slot = card(host);
+    const recap = await slot.findByTestId("recap-block");
+    const reviewer = await slot.findByTestId("plan-reviewer");
+    expect(reviewer.parentElement!.contains(recap)).toBe(true);
+    expect(reviewer.compareDocumentPosition(recap) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  });
+
   it("confirms from the card, tells the requester, and both places then show Confirmed by the owner", async () => {
     const host = await strictHost();
     createPlanStore(host.db, host.store.tasks).requestRecap(host.task.id, null);
