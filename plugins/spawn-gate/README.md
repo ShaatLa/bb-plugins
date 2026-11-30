@@ -20,7 +20,8 @@ the dropdown. Every project offers the same settings:
 
 - **Enable spawn gate:** require admission for new agent and CLI starts.
   Disabled by default for every project.
-- **Launch method:** Script or Instruction.
+- **Launch method:** Script, Card or Instruction.
+- **Brief template file:** clone-relative template path, shown in Card mode.
 - **Builder repository:** optional HTTPS or SSH Git remote, shown in Script mode.
   Leave it blank to use the project's Git remote. Use the BB server's existing
   Git authentication.
@@ -86,9 +87,9 @@ bb plugin rpc call spawn-gate settings.write --input-file settings.json --json
 
 `settings.read` takes null and returns `{projects:[{id,name,values}]}`.
 `settings.write` takes `{projectId,values}`, where values is a partial object
-with `enabled`, `method` (`script|instruction`), `instruction`, `script`,
-`remote`, `branch`, `machine`, and
-`ttlMinutes`. It returns the saved project's complete values. Writes are
+with `enabled`, `method` (`script|instruction|card`), `instruction`, `templateFile`, `script`,
+`remote`, `branch`, `machine`,
+`ttlMinutes` and `modelTiers` (the whole map). It returns the saved project's complete values. Writes are
 serialized to preserve simultaneous project updates.
 
 Example settings.json (use an existing bb project ID):
@@ -117,6 +118,46 @@ Set `remote` to an empty string (`''` in the shell) to restore the project's Git
 Set `branch` to an empty string to restore the remote's default branch.
 Set `machine` to an empty string to restore normal placement.
 
+## Model tiers
+
+Name tiers, not model IDs. Map each tier to its current model once per
+project, and change only that setting when models change:
+
+```sh
+bb agent-spawn-gate config set modelTiers.sol codex/model-example --project proj_example
+bb agent-spawn-gate config get modelTiers --project proj_example
+bb agent-spawn-gate config set modelTiers.sol '' --project proj_example
+```
+
+The model must be listed by `bb provider models <providerId>` on the bb server.
+The default empty map turns the rule off. With tiers configured, Spawn Gate
+resolves a builder's `spawn.tier` to the current model and refuses every
+other provider and model pair. It checks `start` before minting. With
+enforcement on, it also checks every non-exempt agent or CLI start before its
+admission is used, including `mint` followed by `bb thread spawn`. Human window
+starts are exempt. A project with enforcement off checks only `start`.
+Agents see the tier names, never model IDs. See
+[START-CONTRACT.md](START-CONTRACT.md#model-tiers) for the fields and codes.
+
+## Card mode
+
+Card mode replaces a project builder script. Spawn Gate itself builds the
+launch from a Work Board card, the project's model tiers and one Markdown
+template in the Project Instructions clone. The template's JSON front matter
+holds the project's rules (title, role file, worktree roles, allowed tiers,
+above-default tiers, provider limits, task patterns, required card sections
+and quota limits), and its body is the brief with fixed placeholders.
+
+```sh
+bb agent-spawn-gate config set templateFile .bb/brief.md --project proj_example
+bb agent-spawn-gate config set method card --project proj_example
+bb agent-spawn-gate start --dry-run -- --card EXA-1 --role reviewer --tier standard --effort medium --task "Review the change"
+```
+
+See [START-CONTRACT.md](START-CONTRACT.md#card-mode) for the arguments,
+placeholders, rules and refusal codes, and [examples/card/brief.md](examples/card/brief.md)
+for a template.
+
 ## Start command and RPC
 
 ```sh
@@ -136,8 +177,8 @@ fetches and runs the builder again. The plugin owns a clean checkout under its
 data directory. It fetches the selected Git branch, runs the configured JSON
 builder there, validates its output, mints the exact brief and starts the child
 via bb SDK. No stale
-checkout fallback; no automatic spawn retry. This command currently requires
-Script mode. Instruction mode keeps the mint workflow below.
+checkout fallback; no automatic spawn retry. This command requires
+Script or Card mode. Instruction mode keeps the mint workflow below.
 
 RPC `start` input: `{projectId,parentThreadId,args:string[],dryRun?,machine?,requiresHeavyLease?}`.
 The CLI and RPC return the same JSON. Dry-run runs the builder without minting

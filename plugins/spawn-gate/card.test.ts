@@ -1,0 +1,151 @@
+import { mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { afterEach, expect, it } from "vitest";
+import { buildFromCard, missingSections, parseTemplate, renderBrief, type CardContext } from "./card";
+
+const cleanups: (() => Promise<unknown>)[] = [];
+afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); });
+const rules = {
+  version: 1, title: "{card} {role} · {Tier} {effort}: {task}", roleFile: "docs/roles/{role}.md",
+  roles: {
+    "*": { aboveTiers: ["high"] }, lead: { aboveTiers: [] },
+    reader: { worktree: true, tiers: ["mid:medium", "high:high"], requiredSections: ["**Done when:**"] },
+  },
+  providers: { "local-models": { roles: ["executor"], permissionMode: "full" } },
+  taskRoles: [{ pattern: "\\breview\\b.*\\bPR\\s*#?\\d+", role: "reader" }],
+  quotaLimits: { codex: 95 },
+};
+const body = [
+  "marker v2 card={card} role={role} tier={tier} effort={effort} parent={parent}",
+  "Read your role: {roleFile}",
+  "## Tier\n{tier} is {tierLevel} for a {role}: {reason}",
+  "## Dependencies\n{dependencies}",
+  "## Boundary\n{boundary}",
+  "## Task\n{task}",
+  "Process files: {processRoot}/docs. Literal {{braces}}.",
+].join("\n\n");
+const template = (front: unknown = rules, text = body) => `---\n${JSON.stringify(front, null, 2)}\n---\n${text}\n`;
+const card = (overrides: Record<string, unknown> = {}) => JSON.stringify({
+  task: { key: "EXA-1", description: "**Done when:** it works" }, project: { linkedBbProjectId: "proj_example" },
+  dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }, { key: "EXA-2", status: "done" }] }, ...overrides,
+});
+const context = (args: string[], overrides: Partial<CardContext> = {}): CardContext => ({
+  args, projectId: "proj_example", parentThreadId: "thr_parent", templateFile: ".bb/brief.md", processRoot: "/srv/process",
+  tiers: { low: "codex/low-current", mid: "codex/mid-current", high: "claude-code/high-current", local: "local-models/host-example/model:q4" },
+  readTemplate: async () => template(), processFileExists: async path => path === "docs/roles/reader.md", showCard: async () => card(),
+  ...overrides,
+});
+const base = ["--card", "EXA-1", "--role", "reader", "--tier", "mid", "--effort", "medium", "--task", "Read the change"];
+const refusal = async (promise: Promise<unknown>, reasonCode: string, message: string) =>
+  expect(promise).rejects.toMatchObject({ reasonCode, message: expect.stringContaining(message) });
+
+it("renders the template in one pass and drops blocks with empty optional placeholders", async () => {
+  const { build, quotaLimit } = await buildFromCard(context([...base, "--boundary", "Only {card} here."]));
+  expect(quotaLimit).toBe(95);
+  expect(build.brief).toBe([
+    "marker v2 card=EXA-1 role=reader tier=mid effort=medium parent=thr_parent",
+    "Read your role: /srv/process/docs/roles/reader.md",
+    "## Dependencies\n- EXA-0: in_progress (not done: this work waits on it)\n- EXA-2: done",
+    "## Boundary\nOnly {card} here.",
+    "## Task\nRead the change",
+    "Process files: /srv/process/docs. Literal {braces}.",
+  ].join("\n\n") + "\n");
+  expect(build.spawn).toEqual({
+    parentThreadId: "thr_parent", tier: "mid", reasoningLevel: "medium", parentNotifications: "stuck", title: "EXA-1 reader · Mid medium: Read the change",
+    environment: { type: "host", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } },
+  });
+  expect(build.providerPolicy).toEqual({ eligible: [{ providerId: "codex", tier: "mid" }] });
+  expect(build.brief).not.toContain("mid-current");
+});
+
+it("applies role, provider, environment and task rules", async () => {
+  const lead = ["--card", "EXA-1", "--role", "lead", "--effort", "high", "--task", "Lead it"];
+  const reasoned = await buildFromCard(context(["--card", "EXA-1", "--role", "scout", "--tier", "high", "--effort", "high", "--task", "Scout\nmore", "--reason", "Hard case"]));
+  expect(reasoned.build.brief).toContain("## Tier\nhigh is above for a scout: Hard case");
+  expect(reasoned.build.spawn.title).toBe("EXA-1 scout · High high: Scout");
+  expect((await buildFromCard(context([...lead, "--tier", "high"]))).build.brief).not.toContain("## Tier");
+  const local = await buildFromCard(context(["--card", "EXA-1", "--role", "executor", "--tier", "local", "--effort", "low", "--task", "Run", "--environment", "env_lead"]));
+  expect(local.build.spawn).toMatchObject({ permissionMode: "full", environment: { type: "reuse", environmentId: "env_lead" } });
+  const branch = await buildFromCard(context([...lead, "--tier", "mid", "--new-environment", "worktree", "--base-branch", "release"]));
+  expect(branch.build.spawn).toMatchObject({ environment: { type: "host", workspace: { type: "managed-worktree", baseBranch: { kind: "named", name: "release" } } } });
+
+  await refusal(buildFromCard(context([...base.slice(0, 4), "--model", "mid-current", ...base.slice(6)])), "invalid_arguments", "Pass --tier <tier> instead of --model");
+  await refusal(buildFromCard(context([...base, "--provider", "codex"])), "invalid_arguments", "Omit --provider");
+  await refusal(buildFromCard(context(base.slice(2))), "invalid_arguments", "Pass --card KEY");
+  await refusal(buildFromCard(context([...base, "--card", "EXA-2"])), "invalid_arguments", "Pass --card KEY");
+  await refusal(buildFromCard(context([...base, "--extra", "x"])), "invalid_arguments", "Pass --card KEY");
+  await refusal(buildFromCard(context(["--card", "EXA-1", "--role", "Two words", "--tier", "mid", "--effort", "medium", "--task", "x"])), "invalid_arguments", "Pass --card KEY");
+  await refusal(buildFromCard(context([...base.slice(0, 4), "--tier", "luna", ...base.slice(6)])), "unknown_tier", 'Unknown model tier "luna"');
+  await refusal(buildFromCard(context([...base.slice(0, 6), "--effort", "high", ...base.slice(8)])), "tier_not_allowed", "A reader may start only: mid medium, high high.");
+  await refusal(buildFromCard(context(["--card", "EXA-1", "--role", "scout", "--tier", "high", "--effort", "high", "--task", "x"])), "reason_required", "high is above the default tier for a scout.");
+  await refusal(buildFromCard(context([...lead, "--tier", "local"])), "provider_not_allowed", "local runs on local-models, which starts only: executor.");
+  await refusal(buildFromCard(context(["--card", "EXA-1", "--role", "executor", "--tier", "local", "--effort", "low", "--task", "x", "--permission-mode", "auto"])), "invalid_permission_mode", "local-models runs only in full permission mode.");
+  await refusal(buildFromCard(context([...base, "--environment", "env_lead"])), "role_needs_worktree", "A reader needs its own managed worktree.");
+  await refusal(buildFromCard(context([...lead, "--tier", "mid", "--environment", "env_lead", "--new-environment", "worktree"])), "invalid_environment", "Pass either");
+  await refusal(buildFromCard(context([...lead, "--tier", "mid", "--base-branch", "release"])), "invalid_environment", "--base-branch needs");
+  await refusal(buildFromCard(context(["--card", "EXA-1", "--role", "lead", "--tier", "mid", "--effort", "high", "--task", "Please review PR #7"])), "role_required", "This task needs --role reader.");
+});
+
+it("ignores Object.prototype names for roles and providers", async () => {
+  const odd = await buildFromCard(context(["--card", "EXA-1", "--role", "constructor", "--tier", "odd", "--effort", "low", "--task", "x"], {
+    tiers: { odd: "constructor/model-example" },
+  }));
+  expect(odd.quotaLimit).toBeUndefined();
+  expect(odd.build.spawn).not.toHaveProperty("permissionMode");
+});
+
+it("reads an absolute brief file of at most 100 KB as UTF-8", async () => {
+  const directory = await mkdtemp(join(tmpdir(), "spawn-card-"));
+  cleanups.push(() => rm(directory, { recursive: true, force: true }));
+  const file = (name: string, content: string | Buffer) => writeFile(join(directory, name), content).then(() => join(directory, name));
+  const brief = await file("brief.md", "Task from a file.");
+  expect((await buildFromCard(context([...base, "--brief-file", brief]))).build.brief).toContain("## Task\nTask from a file.");
+  await refusal(buildFromCard(context([...base, "--brief-file", "brief.md"])), "invalid_brief_path", "--brief-file must be an absolute path");
+  await refusal(buildFromCard(context([...base, "--brief-file", join(directory, "missing.md")])), "unreadable_brief", "ENOENT");
+  await refusal(buildFromCard(context([...base, "--brief-file", await file("large.md", "x".repeat(102_401))])), "unreadable_brief", "larger than 100 KB");
+  await refusal(buildFromCard(context([...base, "--brief-file", await file("binary.md", Buffer.from([0xff, 0xfe]))])), "unreadable_brief", "not UTF-8");
+  await refusal(buildFromCard(context([...base, "--brief-file", directory])), "unreadable_brief", "not a regular file");
+});
+
+it("refuses bad templates and cards before minting", async () => {
+  const templated = (text: string) => buildFromCard(context(base, { readTemplate: async () => text }));
+  await refusal(templated("no front matter"), "invalid_template", ".bb/brief.md: start with a --- line");
+  await refusal(templated("---\n{nope\n---\nBody"), "invalid_template", "the front matter is not JSON");
+  await refusal(templated(template({ ...rules, extra: true })), "invalid_template", "extra");
+  await refusal(templated(template({ ...rules, version: 2 })), "invalid_template", "version");
+  await refusal(templated(template({ ...rules, taskRoles: [{ pattern: "(", role: "reader" }] })), "invalid_template", "valid JavaScript regular expression");
+  await refusal(templated(template(rules, "Hello {name}")), "invalid_template", "unknown placeholder {name} in the template");
+  await refusal(templated(template({ ...rules, title: "{titel}" })), "invalid_template", "unknown placeholder {titel} in the title");
+  await refusal(templated(template(rules, "Key {card_id}")), "invalid_template", "unknown placeholder {card_id}");
+  await refusal(templated(template(rules, "Tier {tier2}")), "invalid_template", "unknown placeholder {tier2}");
+  await refusal(templated(template(rules, "Name {card-key}")), "invalid_template", "unknown placeholder {card-key}");
+  await refusal(templated(template(rules, " ")), "invalid_template", "is empty");
+  await refusal(buildFromCard(context(base, { readTemplate: async () => { throw new Error("Publish templateFile"); } })), "invalid_template", ".bb/brief.md: Publish templateFile");
+  const shown = (stdout: string) => buildFromCard(context(base, { showCard: async () => stdout }));
+  await refusal(shown('{"ok":false,"error":{"code":"task_not_found"}}'), "card_not_found", "EXA-1 is not a Work Board card.");
+  await refusal(shown('{"ok":false,"error":{"code":"unknown_command"}}'), "board_unavailable", "Work Board did not answer.");
+  await expect(shown("")).rejects.toMatchObject({ reasonCode: "board_unavailable", retryable: true });
+  await refusal(shown(card({ project: { linkedBbProjectId: "proj_other" } })), "wrong_project", "not linked to this bb project");
+  await refusal(shown(card({ task: { key: "EXA-1", description: "**Done when:**" } })), "missing_sections", "EXA-1 lacks sections a reader needs: **Done when:**.");
+});
+
+it("matches required sections by exact headings or labels with content", () => {
+  const missing = (description: string, headings = ["## Done", "**Done when:**"]) => missingSections(description, headings);
+  expect(missing("## Done\nShip it.\n**Done when:** it works")).toEqual([]);
+  expect(missing("## Done\n\n  Ship it.\n**Done when:**\nIt works.")).toEqual([]);
+  expect(missing("## Done later\nShip it.\n**Done when:**later\n**Done whenever:** now")).toEqual(["## Done", "**Done when:**"]);
+  expect(missing("## Done\n## Next\nText\n**Done when:**\n## Section\nx")).toEqual(["## Done", "**Done when:**"]);
+  expect(missing("**Done when:**\n**Other:** x", ["**Done when:**"])).toEqual([]);
+  expect(missing("## Done\n\n\n**Done when:**  \n\n")).toEqual(["## Done", "**Done when:**"]);
+  expect(missing("Text ## Done\nmore **Done when:** x")).toEqual(["## Done", "**Done when:**"]);
+  expect(missing("**Done when:**\n**Done when:** filled")).toEqual(["## Done"]);
+  expect(missing("Anything", [])).toEqual([]);
+});
+
+it("parses front matter and keeps literal braces", async () => {
+  expect(parseTemplate(await readFile(join(__dirname, "examples/card/brief.md"), "utf8"), "brief.md").rules.roles?.reviewer?.worktree).toBe(true);
+  expect(parseTemplate(template(rules, "A {{b}}"), "t.md").body).toBe("A {{b}}\n");
+  expect(renderBrief("One {consumers}\n\nTwo {{x}}\n\n{reason}", { consumers: "", reason: "" })).toBe("Two {x}\n");
+  expect(parseTemplate(template(rules, 'JSON { "a": 1 } and {1}'), "t.md").body).toBe('JSON { "a": 1 } and {1}\n');
+});

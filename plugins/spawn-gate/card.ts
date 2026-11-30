@@ -1,0 +1,210 @@
+import { open } from "node:fs/promises";
+import { isAbsolute, join } from "node:path";
+import { parseArgs } from "node:util";
+import { z } from "zod";
+import { isProcessPath } from "./process-source";
+import { StartRefusal } from "./refusal";
+import { resolveTier, tierName, type ModelTiers } from "./tiers";
+
+const roleName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "Use a one-word role of lowercase letters, digits and hyphens");
+const providerId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
+const permissionMode = z.enum(["accept-edits", "auto", "full"]);
+const pattern = z.string().min(1).max(500).refine(source => { try { new RegExp(source, "i"); return true; } catch { return false; } }, "Use a valid JavaScript regular expression");
+const role = z.object({
+  worktree: z.boolean().optional(),
+  tiers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}(?::[a-z0-9_-]{1,32})?$/, "Use <tier> or <tier>:<effort>")).max(64).optional(),
+  aboveTiers: z.array(tierName).max(64).optional(),
+  requiredSections: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
+}).strict();
+const frontMatter = z.object({
+  version: z.literal(1),
+  title: z.string().min(1).max(500),
+  roleFile: z.string().min(1).max(500).optional(),
+  parentNotifications: z.enum(["auto", "stuck", "off"]).optional(),
+  roles: z.record(z.union([z.literal("*"), roleName]), role).optional(),
+  providers: z.record(providerId, z.object({ roles: z.array(roleName).max(64).optional(), permissionMode: permissionMode.optional() }).strict()).optional(),
+  taskRoles: z.array(z.object({ pattern, role: roleName }).strict()).max(16).optional(),
+  quotaLimits: z.record(providerId, z.number().min(1).max(100)).optional(),
+}).strict();
+// Own keys only: a role or provider may be named like an Object.prototype member.
+const own = <T>(record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
+
+const placeholders = new Set(["card", "role", "tier", "Tier", "tierLevel", "effort", "parent", "task", "consumers", "boundary", "reason", "dependencies", "roleFile", "processRoot"]);
+const optional = new Set(["consumers", "boundary", "reason", "roleFile"]);
+// Any identifier-shaped name is a placeholder, so a misspelt one is refused rather than left literal.
+const token = /\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_-]*)\}/g;
+
+export function parseTemplate(text: string, path: string) {
+  const invalid = (what: string) => new StartRefusal("invalid_template", `${path}: ${what}`);
+  const lines = text.replace(/\r\n/g, "\n").split("\n");
+  const end = lines.findIndex((line, index) => index > 0 && line.trim() === "---");
+  if (lines[0]?.trim() !== "---" || end < 0) throw invalid("start with a --- line, JSON front matter and another --- line, then the brief template");
+  let json: unknown;
+  try { json = JSON.parse(lines.slice(1, end).join("\n")); } catch (error) { throw invalid(`the front matter is not JSON (${(error as Error).message})`); }
+  const parsed = frontMatter.safeParse(json);
+  if (!parsed.success) throw invalid(parsed.error.issues.map(issue => `${issue.path.join(".") || "front matter"}: ${issue.message}`).join("; "));
+  const body = lines.slice(end + 1).join("\n");
+  for (const [field, template] of [["title", parsed.data.title], ["template", body]]) {
+    const unknown = [...template.matchAll(token)].map(match => match[1]).find(name => name && !placeholders.has(name));
+    if (unknown) throw invalid(`unknown placeholder {${unknown}} in the ${field}; write {{ and }} for literal braces`);
+  }
+  if (!body.trim()) throw invalid("the brief template after the front matter is empty");
+  return { rules: parsed.data, body };
+}
+
+const fill = (template: string, values: Record<string, string>) =>
+  template.replace(token, (match, name?: string) => match === "{{" ? "{" : match === "}}" ? "}" : values[name!]);
+
+/** One pass, so argument text is never expanded again; a block with an empty optional placeholder is dropped. */
+export function renderBrief(body: string, values: Record<string, string>) {
+  const blocks = body.split(/\n[ \t]*\n/).filter(block => ![...block.matchAll(token)].some(([, name]) => name && optional.has(name) && !values[name]));
+  return `${fill(blocks.join("\n\n"), values).trim()}\n`;
+}
+
+/** Headings that are absent or have no content. `#` headings match the whole line; labels match the line or a prefix followed by whitespace. */
+export function missingSections(description: string, headings: string[]) {
+  const lines = description.split(/\r?\n/).map(line => line.trim());
+  const matches = (line: string, heading: string) => line === heading || (!heading.startsWith("#") && line.startsWith(heading) && /\s/.test(line[heading.length]));
+  const boundary = (line: string) => /^#{1,6}\s/.test(line) || headings.some(heading => matches(line, heading));
+  return headings.filter(heading => !lines.some((line, index) => {
+    if (!matches(line, heading)) return false;
+    if (!heading.startsWith("#") && line.slice(heading.length).trim()) return true;
+    for (const next of lines.slice(index + 1)) {
+      if (boundary(next)) return false;
+      if (next) return true;
+    }
+    return false;
+  }));
+}
+
+const usage = "Pass --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT, each once, and optionally --brief-file, --consumers, --boundary, --reason, --environment or --new-environment worktree [--base-branch], --permission-mode.";
+const argumentsError = (message = usage) => new StartRefusal("invalid_arguments", message);
+function readArguments(args: string[]) {
+  const names = ["card", "role", "tier", "effort", "task", "brief-file", "consumers", "boundary", "reason", "environment", "new-environment", "base-branch", "permission-mode", "model", "provider"] as const;
+  let values: Partial<Record<typeof names[number], string[]>>;
+  try {
+    ({ values } = parseArgs({ args, strict: true, allowPositionals: false, options: Object.fromEntries(names.map(name => [name, { type: "string", multiple: true }])) }) as { values: typeof values });
+  } catch { throw argumentsError(); }
+  if (values.model) throw argumentsError("Pass --tier <tier> instead of --model: the project's tiers choose the model.");
+  if (values.provider) throw argumentsError("Omit --provider: the tier sets the provider.");
+  const one = (name: typeof names[number], required = false) => {
+    const list = values[name];
+    if (list && (list.length !== 1 || !list[0].trim())) throw argumentsError();
+    if (required && !list) throw argumentsError();
+    return list?.[0];
+  };
+  const read = {
+    card: one("card", true)!, role: one("role", true)!, tier: one("tier", true)!, effort: one("effort", true)!, task: one("task", true)!,
+    briefFile: one("brief-file"), consumers: one("consumers") ?? "", boundary: one("boundary") ?? "", reason: one("reason")?.trim() ?? "",
+    environment: one("environment"), newEnvironment: one("new-environment"), baseBranch: one("base-branch"), permissionMode: one("permission-mode"),
+  };
+  if (!/^[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}$/.test(read.card) || !roleName.safeParse(read.role).success || !tierName.safeParse(read.tier).success
+    || !/^[a-z0-9_-]{1,32}$/.test(read.effort) || (read.newEnvironment !== undefined && read.newEnvironment !== "worktree")
+    || (read.permissionMode !== undefined && !permissionMode.safeParse(read.permissionMode).success)) throw argumentsError();
+  return read;
+}
+
+async function readBriefFile(path: string) {
+  if (!isAbsolute(path)) throw new StartRefusal("invalid_brief_path", "--brief-file must be an absolute path on the bb server.");
+  const unreadable = (reason: string) => new StartRefusal("unreadable_brief", `Cannot read --brief-file: ${reason}. Use a UTF-8 file of at most 100 KB.`);
+  try {
+    const file = await open(path);
+    try {
+      if (!(await file.stat()).isFile()) throw unreadable("not a regular file");
+      const { bytesRead, buffer } = await file.read({ buffer: Buffer.alloc(102_401) });
+      if (bytesRead > 102_400) throw unreadable("larger than 100 KB");
+      return new TextDecoder("utf-8", { fatal: true }).decode(buffer.subarray(0, bytesRead));
+    } finally { await file.close(); }
+  } catch (error) {
+    if (error instanceof StartRefusal) throw error;
+    throw unreadable(error instanceof TypeError ? "not UTF-8" : (error as NodeJS.ErrnoException).code ?? String(error));
+  }
+}
+
+const cardSchema = z.object({
+  task: z.object({ key: z.string(), description: z.string().nullable().optional() }).passthrough(),
+  project: z.object({ linkedBbProjectId: z.string().nullable().optional() }).passthrough(),
+  dependencies: z.object({ blockedBy: z.array(z.object({ key: z.string(), status: z.string() }).passthrough()) }).passthrough(),
+}).passthrough();
+const boardError = z.object({ ok: z.literal(false), error: z.object({ code: z.string() }).passthrough() }).passthrough();
+function readCard(stdout: string, key: string, projectId: string) {
+  const unavailable = new StartRefusal("board_unavailable", "Work Board did not answer. Check that it is installed and the bb server is reachable, then retry.", true);
+  let json: unknown;
+  try { json = JSON.parse(stdout); } catch { throw unavailable; }
+  const failure = boardError.safeParse(json);
+  if (failure.success) {
+    if (failure.data.error.code === "task_not_found") throw new StartRefusal("card_not_found", `${key} is not a Work Board card. Use the key of an existing card.`);
+    throw unavailable;
+  }
+  const card = cardSchema.safeParse(json);
+  if (!card.success) throw unavailable;
+  if (card.data.project.linkedBbProjectId !== projectId) throw new StartRefusal("wrong_project", `${key} belongs to a Work Board project that is not linked to this bb project.`);
+  return card.data;
+}
+
+export type CardContext = {
+  args: string[]; projectId: string; parentThreadId: string; tiers: ModelTiers; templateFile: string; processRoot: string;
+  readTemplate: (path: string) => Promise<string>;
+  processFileExists: (path: string) => Promise<boolean>;
+  showCard: (key: string) => Promise<string>;
+};
+
+/** Builds the same v1 output a Script builder prints, from a card, the arguments, the tiers and the project's template. */
+export async function buildFromCard(context: CardContext) {
+  const args = readArguments(context.args);
+  const text = await context.readTemplate(context.templateFile).catch((error: unknown) => {
+    throw new StartRefusal("invalid_template", `${context.templateFile}: ${(error as Error).message}`);
+  });
+  const { rules, body } = parseTemplate(text, context.templateFile);
+  const roleRules = { ...own(rules.roles, "*"), ...own(rules.roles, args.role) };
+  const { providerId } = resolveTier(context.tiers, args.tier);
+  if (roleRules.tiers && !roleRules.tiers.includes(args.tier) && !roleRules.tiers.includes(`${args.tier}:${args.effort}`)) {
+    throw new StartRefusal("tier_not_allowed", `A ${args.role} may start only: ${roleRules.tiers.map(item => item.replace(":", " ")).join(", ")}.`);
+  }
+  const above = roleRules.aboveTiers?.includes(args.tier) ?? false;
+  if (above && !args.reason) throw new StartRefusal("reason_required", `${args.tier} is above the default tier for a ${args.role}. Pass --reason "<why>"; it is recorded in the brief.`);
+  const provider = own(rules.providers, providerId);
+  if (provider?.roles && !provider.roles.includes(args.role)) {
+    throw new StartRefusal("provider_not_allowed", `${args.tier} runs on ${providerId}, which starts only: ${provider.roles.join(", ")}.`);
+  }
+  if (provider?.permissionMode && args.permissionMode && args.permissionMode !== provider.permissionMode) {
+    throw new StartRefusal("invalid_permission_mode", `${providerId} runs only in ${provider.permissionMode} permission mode. Omit --permission-mode or pass ${provider.permissionMode}.`);
+  }
+  if (roleRules.worktree && args.environment) throw new StartRefusal("role_needs_worktree", `A ${args.role} needs its own managed worktree. Omit --environment.`);
+  const worktree = args.newEnvironment !== undefined || roleRules.worktree === true;
+  if ((args.environment && args.newEnvironment) || (args.baseBranch && !worktree)) {
+    throw new StartRefusal("invalid_environment", "Pass either --environment or --new-environment worktree; --base-branch needs --new-environment worktree.");
+  }
+  const task = args.briefFile ? await readBriefFile(args.briefFile) : args.task;
+  const required = rules.taskRoles?.find(rule => rule.role !== args.role && new RegExp(rule.pattern, "i").test(`${args.task}\n${task}`));
+  if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
+  const card = readCard(await context.showCard(args.card), args.card, context.projectId);
+  const missing = missingSections(card.task.description ?? "", roleRules.requiredSections ?? []);
+  if (missing.length) throw new StartRefusal("missing_sections", `${args.card} lacks sections a ${args.role} needs: ${missing.join(", ")}. Add them to the card description, then start again.`);
+  const rolePath = rules.roleFile?.replaceAll("{role}", args.role);
+  const roleFile = rolePath && isProcessPath(rolePath) && await context.processFileExists(rolePath) ? join(context.processRoot, rolePath) : "";
+  const blockers = card.dependencies.blockedBy;
+  const values: Record<string, string> = {
+    card: args.card, role: args.role, tier: args.tier, Tier: args.tier[0].toUpperCase() + args.tier.slice(1), tierLevel: above ? "above" : "default",
+    effort: args.effort, parent: context.parentThreadId, task, consumers: args.consumers, boundary: args.boundary, reason: args.reason,
+    // shortcut: Done is the status id "done"; read the project's done role if a project renames it.
+    dependencies: blockers.length ? blockers.map(item => `- ${item.key}: ${item.status}${item.status === "done" ? "" : " (not done: this work waits on it)"}`).join("\n") : "none",
+    roleFile, processRoot: context.processRoot,
+  };
+  const title = fill(rules.title, { ...values, task: args.task.split("\n", 1)[0] }).replace(/\s+/g, " ").trim().slice(0, 200);
+  const permission = args.permissionMode ?? provider?.permissionMode;
+  return {
+    quotaLimit: own(rules.quotaLimits, providerId),
+    build: {
+      version: 1 as const,
+      brief: renderBrief(body, values),
+      providerPolicy: { eligible: [{ providerId, tier: args.tier }] },
+      spawn: {
+        parentThreadId: context.parentThreadId, tier: args.tier, reasoningLevel: args.effort, parentNotifications: rules.parentNotifications ?? "stuck",
+        ...(title ? { title } : {}), ...(permission ? { permissionMode: permission } : {}),
+        ...(args.environment ? { environment: { type: "reuse", environmentId: args.environment } }
+          : worktree ? { environment: { type: "host", workspace: { type: "managed-worktree", baseBranch: args.baseBranch ? { kind: "named", name: args.baseBranch } : { kind: "default" } } } } : {}),
+      },
+    },
+  };
+}

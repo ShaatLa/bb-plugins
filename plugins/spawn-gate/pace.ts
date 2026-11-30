@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
+import { tierName } from "./tiers";
 
 const weekMs = 7 * 24 * 60 * 60 * 1000;
 // Once 4% of the week has elapsed, a 1-point usage change moves pace by at most 0.25.
@@ -10,7 +11,7 @@ export const defaultPaceThreshold = 1.25;
 
 const providerId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 const model = z.string().min(1).max(1000);
-const candidate = z.object({ providerId, model: model.optional(), reasoningLevel: model.optional() }).strict();
+const candidate = z.object({ providerId, model: model.optional(), tier: tierName.optional(), reasoningLevel: model.optional() }).strict();
 export const providerPolicy = z.object({
   eligible: z.array(candidate).min(1).max(16)
     .refine(items => new Set(items.map(item => item.providerId)).size === items.length, "List each eligible provider once"),
@@ -102,7 +103,7 @@ function unknownReading(item: Candidate, source: string | null) {
   const row: Report["providers"][number] = {
     providerId: item.providerId, source, window: null, usedPercent: null, elapsedShare: null, pace: null,
   };
-  return { row, room: false };
+  return { row, room: false, peak: null as number | null };
 }
 
 function score(item: Candidate, source: string, weekly: PaceWindow[]) {
@@ -124,7 +125,8 @@ function score(item: Candidate, source: string, weekly: PaceWindow[]) {
   if (!row) return unknown;
   const room = rows.length === weekly.length && rows.every(window =>
     window.usedPercent < 100 && (window.pace === null ? window.usedPercent < minElapsedShare * 100 : window.pace < 1));
-  return { row, room };
+  // The highest confirmed share used, for a quota limit; the row keeps the highest-pace window.
+  return { row, room, peak: Math.max(...rows.map(window => window.usedPercent)) };
 }
 
 function tokenomosReading(item: Candidate, limits: Limits | null, hostId: string | undefined,
@@ -150,7 +152,7 @@ function tokenomosReading(item: Candidate, limits: Limits | null, hostId: string
     usedPercent: window.usedPercent, elapsedShare: window.elapsedShare, pace: window.pace,
     forecastPercent: window.forecastPercent, forecast: window.forecast,
   };
-  return { row, room: windows.every(window => window.room === true && window.pace !== null && window.usedPercent < 100) };
+  return { row, room: windows.every(window => window.room === true && window.pace !== null && window.usedPercent < 100), peak: Math.max(...windows.map(window => window.usedPercent)) };
 }
 
 function pooledReading(item: Candidate, pool: z.infer<typeof poolStatus>, limits: Limits | null, hostId: string | undefined) {
@@ -247,6 +249,7 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     const reading = (source && pool ? pooledReading(item, pool, limits, hostId) : undefined) ?? await sample(bb, item, hostId, source, limits, deadline);
     return { ...reading, candidate };
   }));
+  const peaks = Object.fromEntries(readings.map(({ row, peak }) => [row.providerId, peak]));
   const providers = readings.map(({ row }) => row);
   const pace = providers.find(row => row.providerId === selected.providerId)?.pace;
   const alternatives = readings.filter(({ row }) => row.providerId !== selected.providerId);
@@ -264,12 +267,12 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     const source = row.sourceKind === "provider" ? `provider · ${row.source}` : row.source;
     return `${row.providerId}: ${pace}${projection} (${source ?? "no usage source"}${row.window ? ` · ${row.window}` : ""})`;
   }).join("; ");
-  if (pace == null || pace < threshold || (!policy.pinned && !ordered && !withRoom.length)) return { report, summary };
+  if (pace == null || pace < threshold || (!policy.pinned && !ordered && !withRoom.length)) return { report, summary, peaks };
   const reason = policy.reason?.trim();
   if (reason) {
     report.overridden = true;
     if (policy.pinned) report.override = { providerId: selected.providerId, pace, threshold, reason };
-    return { report, summary };
+    return { report, summary, peaks };
   }
   if (policy.pinned) {
     throw new StartRefusal("over_pace", `Pinned provider ${selected.providerId} meets or exceeds pace ${threshold.toFixed(2)}. Give an explicit reason in the launch request. ${summary}`);
@@ -280,7 +283,7 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     if (next) {
       const fallback = next.candidate;
       report.fallback = { fromProviderId: selected.providerId, toProviderId: fallback.providerId, pace, threshold };
-      return { report, summary, fallback };
+      return { report, summary, fallback, peaks };
     }
     const skipped = alternatives.map(({ row }) => {
       const reason = row.elapsedShare === null ? "no usable reading (including stale usage)"

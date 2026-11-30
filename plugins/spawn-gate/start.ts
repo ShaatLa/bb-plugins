@@ -1,15 +1,18 @@
-import { spawn } from "node:child_process";
+import { execFile, spawn } from "node:child_process";
 import { access, constants, mkdir, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
+import { promisify } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
+import { buildFromCard } from "./card";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
+import { applyTiers, tierName, type ModelTiers } from "./tiers";
 
 const text = z.string().min(1).max(1000);
 const projectId = z.string().regex(/^proj_[a-z0-9]+$/);
@@ -31,7 +34,7 @@ export const briefInput = z.string().max(1_000_000)
 export const buildSchema = z.object({
   version: z.literal(1), brief: briefInput, providerPolicy: providerPolicy.optional(), requiresHeavyLease: z.boolean().optional(),
   spawn: z.object({
-    parentThreadId, title: text.optional(), providerId: text.optional(), model: text.optional(), reasoningLevel: text.optional(), serviceTier: text.optional(),
+    parentThreadId, title: text.optional(), providerId: text.optional(), model: text.optional(), tier: tierName.optional(), reasoningLevel: text.optional(), serviceTier: text.optional(),
     permissionMode: z.enum(["accept-edits", "auto", "full"]).optional(), parentNotifications: z.enum(["auto", "stuck", "off"]).optional(), environment: environment.optional(),
   }).strict(),
 }).strict();
@@ -132,8 +135,15 @@ function builderCard(args: string[]) {
   return null;
 }
 
-export async function readProcessInstructions(source: ProcessSource, path: string, signal = new AbortController().signal) {
-  if (!isProcessPath(path)) throw new Error("Set instructionFile to a file relative to the Project Instructions clone.");
+const execFileAsync = promisify(execFile);
+
+export async function processFileExists(source: ProcessSource, path: string, signal: AbortSignal) {
+  const entry = await run("git", ["--no-replace-objects", "--literal-pathspecs", "ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype)", source.commit, "--", path], source.clonePath, signal).catch(() => "");
+  return /^100(?:644|755) blob\n?$/.test(entry);
+}
+
+export async function readProcessInstructions(source: ProcessSource, path: string, signal = new AbortController().signal, field = "instructionFile") {
+  if (!isProcessPath(path)) throw new Error(`Set ${field} to a file relative to the Project Instructions clone.`);
   let text: string;
   try {
     const git = (...args: string[]) => run("git", ["--no-replace-objects", "--literal-pathspecs", ...args], source.clonePath, signal);
@@ -143,13 +153,13 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
     text = await git("cat-file", "blob", blob);
   } catch {
     signal.throwIfAborted();
-    throw new Error(`Publish instructionFile as a regular file on the Project Instructions branch ${source.branch}, then update the process checkout.`);
+    throw new Error(`Publish ${field} as a regular file on the Project Instructions branch ${source.branch}, then update the process checkout.`);
   }
-  if (!text.trim() || text.includes("\u0000") || text.length > 20_000) throw new Error("Set instructionFile to a nonempty text file with at most 20,000 characters.");
+  if (!text.trim() || text.includes("\u0000") || text.length > 20_000) throw new Error(`Set ${field} to a nonempty text file with at most 20,000 characters.`);
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold) {
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
@@ -172,7 +182,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       if (parent.projectId !== request.projectId) throw new StartRefusal("invalid_parent", "Use a parent thread in the requested project, or change projectId to match the parent");
       tracked = true;
       const rules = policy(request.projectId);
-      if (rules.method !== "script") throw new StartRefusal("wrong_mode", "start requires Script mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC");
+      if (rules.method !== "script" && rules.method !== "card") throw new StartRefusal("wrong_mode", "start requires Script or Card mode. In Instruction mode, follow the configured instructions and call the spawn-gate mint RPC");
       const machineTarget = request.machine ?? rules.machine;
       reason = "host_error";
       const host = machineTarget ? await resolveMachine(bb.sdk, machineTarget, signal) : undefined;
@@ -180,68 +190,103 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
-      if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the Project Instructions clone.");
-      if (!source && !isBuilderRemote(rules.remote)) throw new StartRefusal("invalid_builder_config", invalidRemote);
-      if (!source && !isBuilderBranch(rules.branch)) throw new StartRefusal("invalid_builder_config", invalidBranch);
-      const remote = source?.clonePath ?? (rules.remote || project.gitRemoteUrl);
-      if (!remote || remote.startsWith("-")) throw new StartRefusal("invalid_builder_config", "Set Spawn Gate remote or configure a Git remote for the selected project before running start");
-      const root = join(dirname(bb.storage.database().name), "checkouts", request.projectId);
-      await mkdir(root, { recursive: true });
-      const git = (args: string[]) => run("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args], root, signal, "", { ...process.env, GIT_TERMINAL_PROMPT: "0" });
-      try { await stat(join(root, ".git")); }
-      catch (error) {
-        if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
-        await git(["init"]);
+      let sourceBranch: string, build: Build, quotaLimit: number | undefined;
+      if (rules.method === "card") {
+        if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
+        if (!Object.keys(rules.modelTiers).length) throw new StartRefusal("invalid_builder_config", "Card mode needs model tiers. Set them with bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>.");
+        sourceBranch = source.branch;
+        sourceCommit = source.commit;
+        reason = "builder_error";
+        const env = await builderEnvironment();
+        let card: Awaited<ReturnType<typeof buildFromCard>>;
+        try {
+          card = await buildFromCard({
+            args: request.args, projectId: request.projectId, parentThreadId: request.parentThreadId, tiers: rules.modelTiers,
+            templateFile: rules.templateFile, processRoot: source.clonePath,
+            readTemplate: path => readProcessInstructions(source, path, signal, "templateFile"),
+            processFileExists: path => processFileExists(source, path, signal),
+            // A failing bb --json command prints its error object on stdout.
+            showCard: key => execFileAsync(env.BB_CLI, ["work-board", "show", key, "--json", "--comments", "0"], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
+              .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; }),
+          });
+        } catch (error) {
+          if (error instanceof StartRefusal) reason = error.reasonCode;
+          throw error;
+        }
+        reason = "invalid_builder_output";
+        const validated = buildSchema.safeParse(card.build);
+        if (!validated.success) throw new StartRefusal("invalid_builder_output", validated.error.message);
+        build = validated.data;
+        quotaLimit = card.quotaLimit;
+      } else {
+        if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the Project Instructions clone.");
+        if (!source && !isBuilderRemote(rules.remote)) throw new StartRefusal("invalid_builder_config", invalidRemote);
+        if (!source && !isBuilderBranch(rules.branch)) throw new StartRefusal("invalid_builder_config", invalidBranch);
+        const remote = source?.clonePath ?? (rules.remote || project.gitRemoteUrl);
+        if (!remote || remote.startsWith("-")) throw new StartRefusal("invalid_builder_config", "Set Spawn Gate remote or configure a Git remote for the selected project before running start");
+        const root = join(dirname(bb.storage.database().name), "checkouts", request.projectId);
+        await mkdir(root, { recursive: true });
+        const git = (args: string[]) => run("git", ["--no-replace-objects", "-c", "core.hooksPath=/dev/null", ...args], root, signal, "", { ...process.env, GIT_TERMINAL_PROMPT: "0" });
+        try { await stat(join(root, ".git")); }
+        catch (error) {
+          if ((error as NodeJS.ErrnoException).code !== "ENOENT") throw error;
+          await git(["init"]);
+        }
+        await git(["config", "remote.origin.url", remote]);
+        sourceBranch = source?.branch ?? rules.branch;
+        if (!sourceBranch) {
+          const head = await git(["ls-remote", "--symref", "origin", "HEAD"]);
+          const match = /^ref: refs\/heads\/([^\s]+)\s+HEAD$/m.exec(head);
+          if (!match) throw new StartRefusal("builder_unavailable", "Set Spawn Gate branch or set the Git remote HEAD to its default branch, then rerun start");
+          sourceBranch = match[1];
+        }
+        try {
+          if (source) await run("git", ["--no-replace-objects", "cat-file", "-e", `${source.commit}^{commit}`], source.clonePath, signal);
+          await git(["fetch", "--depth=1", "origin", source?.commit ?? `refs/heads/${sourceBranch}`]);
+        } catch (error) {
+          signal.throwIfAborted();
+          if (!source) throw error;
+          throw new StartRefusal("builder_unavailable", `Could not load the verified Project Instructions commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
+        }
+        sourceCommit = (await git(["rev-parse", "FETCH_HEAD"])).trim();
+        if (source && sourceCommit !== source.commit) throw new StartRefusal("builder_unavailable", "The fetched commit differs from the verified Project Instructions commit. Refresh the process checkout and retry.");
+        await git(["checkout", "--force", "--detach", sourceCommit]);
+        await git(["clean", "-ffdx"]);
+        const candidate = join(root, rules.script), lexical = relative(root, candidate);
+        if (isAbsolute(rules.script) || lexical === ".." || lexical.startsWith("../") || isAbsolute(lexical)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
+        const script = await realpath(candidate).catch(error => {
+          if (error.code !== "ENOENT") throw error;
+          throw new StartRefusal("builder_unavailable", "Set script to a file on the selected builder branch, or publish the configured script there");
+        });
+        const inside = relative(await realpath(root), script);
+        if (isAbsolute(rules.script) || inside === ".." || inside.startsWith("../") || isAbsolute(inside)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
+        if (source && !isProcessPath(inside)) throw new StartRefusal("invalid_builder_config", "Set script to a tracked file inside the Project Instructions checkout.");
+        reason = "builder_error";
+        const env = {
+          ...await builderEnvironment(), BB_PROJECT_ID: request.projectId, BB_THREAD_ID: request.parentThreadId,
+          BB_SPAWN_GATE_ORDERED_FALLBACK: "1",
+          ...(host ? { BB_SPAWN_HOST_ID: host.id } : {}),
+        };
+        const python = script.endsWith(".py") ? await executable("python3", env) : undefined;
+        bb.log.info(`Builder runtime: BB_CLI=${env.BB_CLI}; python3=${python ?? "not used"}`);
+        const stdout = await run(python ?? script, [...(python ? [script] : []), ...request.args], root, signal,
+          JSON.stringify({ version: 1, projectId: request.projectId, parentThreadId: request.parentThreadId }) + "\n", env, diagnostics);
+        reason = "invalid_builder_output";
+        let parsed: unknown;
+        try { parsed = JSON.parse(stdout); } catch { throw new StartRefusal("invalid_builder_output", "Builder stdout must be one JSON object (v1); send logs to stderr"); }
+        const validated = buildSchema.safeParse(parsed);
+        if (!validated.success) {
+          if (!structured) throw validated.error;
+          throw new StartRefusal("invalid_builder_output", validated.error.message);
+        }
+        build = validated.data;
       }
-      await git(["config", "remote.origin.url", remote]);
-      let sourceBranch = source?.branch ?? rules.branch;
-      if (!sourceBranch) {
-        const head = await git(["ls-remote", "--symref", "origin", "HEAD"]);
-        const match = /^ref: refs\/heads\/([^\s]+)\s+HEAD$/m.exec(head);
-        if (!match) throw new StartRefusal("builder_unavailable", "Set Spawn Gate branch or set the Git remote HEAD to its default branch, then rerun start");
-        sourceBranch = match[1];
-      }
-      try {
-        if (source) await run("git", ["--no-replace-objects", "cat-file", "-e", `${source.commit}^{commit}`], source.clonePath, signal);
-        await git(["fetch", "--depth=1", "origin", source?.commit ?? `refs/heads/${sourceBranch}`]);
-      } catch (error) {
-        signal.throwIfAborted();
-        if (!source) throw error;
-        throw new StartRefusal("builder_unavailable", `Could not load the verified Project Instructions commit ${source.commit} from the local clone. Restore the process checkout and retry.`);
-      }
-      sourceCommit = (await git(["rev-parse", "FETCH_HEAD"])).trim();
-      if (source && sourceCommit !== source.commit) throw new StartRefusal("builder_unavailable", "The fetched commit differs from the verified Project Instructions commit. Refresh the process checkout and retry.");
-      await git(["checkout", "--force", "--detach", sourceCommit]);
-      await git(["clean", "-ffdx"]);
-      const candidate = join(root, rules.script), lexical = relative(root, candidate);
-      if (isAbsolute(rules.script) || lexical === ".." || lexical.startsWith("../") || isAbsolute(lexical)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
-      const script = await realpath(candidate).catch(error => {
-        if (error.code !== "ENOENT") throw error;
-        throw new StartRefusal("builder_unavailable", "Set script to a file on the selected builder branch, or publish the configured script there");
-      });
-      const inside = relative(await realpath(root), script);
-      if (isAbsolute(rules.script) || inside === ".." || inside.startsWith("../") || isAbsolute(inside)) throw new StartRefusal("invalid_builder_config", "Set a repository-relative launch script inside the checkout");
-      if (source && !isProcessPath(inside)) throw new StartRefusal("invalid_builder_config", "Set script to a tracked file inside the Project Instructions checkout.");
-      reason = "builder_error";
-      const env = {
-        ...await builderEnvironment(), BB_PROJECT_ID: request.projectId, BB_THREAD_ID: request.parentThreadId,
-        BB_SPAWN_GATE_ORDERED_FALLBACK: "1",
-        ...(host ? { BB_SPAWN_HOST_ID: host.id } : {}),
-      };
-      const python = script.endsWith(".py") ? await executable("python3", env) : undefined;
-      bb.log.info(`Builder runtime: BB_CLI=${env.BB_CLI}; python3=${python ?? "not used"}`);
-      const stdout = await run(python ?? script, [...(python ? [script] : []), ...request.args], root, signal,
-        JSON.stringify({ version: 1, projectId: request.projectId, parentThreadId: request.parentThreadId }) + "\n", env, diagnostics);
-      reason = "invalid_builder_output";
-      let parsed: unknown;
-      try { parsed = JSON.parse(stdout); } catch { throw new StartRefusal("invalid_builder_output", "Builder stdout must be one JSON object (v1); send logs to stderr"); }
-      const validated = buildSchema.safeParse(parsed);
-      if (!validated.success) {
-        if (!structured) throw validated.error;
-        throw new StartRefusal("invalid_builder_output", validated.error.message);
-      }
-      const build = validated.data;
       if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
+      try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], rules.modelTiers); }
+      catch (error) {
+        if (error instanceof StartRefusal) reason = error.reasonCode;
+        throw error;
+      }
       const selected = build.spawn.providerId;
       const eligible = build.providerPolicy?.eligible.find(item => item.providerId === selected);
       if (build.providerPolicy && (!eligible || (build.providerPolicy.pinned && eligible.model !== build.spawn.model))) {
@@ -262,7 +307,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (!hostId) throw new StartRefusal("invalid_placement", "Cannot resolve execution host: set hostId or configure a project default source");
         target.hostId = hostId;
       }
-      let providerPace: z.infer<typeof paceReport> | undefined;
+      let providerPace: z.infer<typeof paceReport> | undefined, peaks: Record<string, number | null> = {};
       if (build.providerPolicy && selected) {
         reason = "host_error";
         let hostId: string | null | undefined = host?.id ?? defaultHost;
@@ -276,9 +321,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           hostId = (await bb.sdk.environments.get({ environmentId: parent.environmentId })).hostId;
         }
         reason = "over_pace";
-        const { report, summary, fallback } = await assessPace(bb, build.providerPolicy, { providerId: selected, model: build.spawn.model },
+        const { report, summary, fallback, ...measured } = await assessPace(bb, build.providerPolicy, { providerId: selected, model: build.spawn.model },
           hostId ?? undefined, await paceThreshold(), signal);
         providerPace = report;
+        peaks = measured.peaks;
         let overrideNote = "";
         if (report.override) {
           const { providerId, pace, threshold, reason } = report.override;
@@ -297,6 +343,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           fallbackNote = `\nSelected ${toProviderId} because ${fromProviderId} reached pace ${pace.toFixed(2)} (threshold ${threshold.toFixed(2)}).`;
         }
         build.brief = briefInput.parse(`${build.brief}\n\n## Provider pace\n${summary}${overrideNote}${fallbackNote}`);
+      }
+      const used = build.spawn.providerId ? peaks[build.spawn.providerId] : undefined;
+      if (quotaLimit !== undefined && used != null && used >= quotaLimit) {
+        reason = "quota_exhausted";
+        throw new StartRefusal("quota_exhausted", `${build.spawn.providerId} weekly quota is ${Math.round(used)}% used (limit ${quotaLimit}%). Retry after the window resets or choose another tier.`);
       }
       if (host) {
         reason = "host_error";

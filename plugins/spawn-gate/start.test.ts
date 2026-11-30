@@ -24,11 +24,13 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null) {
   await mkdir(repo);
   const git = (...args: string[]) => execFileSync("git", args, { cwd: repo, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
   git("init", "-b", "main"); git("config", "user.name", "Test"); git("config", "user.email", "test@example.test");
-  const write = async (brief = "first", environment?: Record<string, unknown>, providerPolicy?: Record<string, unknown>, requiresHeavyLease?: boolean) => {
+  const write = async (brief = "first", environment?: Record<string, unknown>, providerPolicy?: Record<string, unknown>, requiresHeavyLease?: boolean, fields?: Record<string, unknown>) => {
     const extra = environment ? `,"environment":json.loads(${JSON.stringify(JSON.stringify(environment))})` : "";
     const eligibility = providerPolicy ? `,"providerPolicy":json.loads(${JSON.stringify(JSON.stringify(providerPolicy))})` : "";
     const heavy = requiresHeavyLease ? ',"requiresHeavyLease":True' : "";
-    await writeFile(join(repo, "builder.py"), `import json, sys\nc = json.load(sys.stdin)\nprint(json.dumps({"version":1,"brief":${JSON.stringify(brief)},"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex","parentNotifications":"stuck"${extra}}${eligibility}${heavy}}))\n`);
+    // A null field removes that spawn field.
+    const edit = fields ? `\nfor k, v in json.loads(${JSON.stringify(JSON.stringify(fields))}).items():\n  s["spawn"].pop(k, None) if v is None else s["spawn"].__setitem__(k, v)` : "";
+    await writeFile(join(repo, "builder.py"), `import json, sys\nc = json.load(sys.stdin)\ns = {"version":1,"brief":${JSON.stringify(brief)},"spawn":{"parentThreadId":c["parentThreadId"],"providerId":"codex","parentNotifications":"stuck"${extra}}${eligibility}${heavy}}${edit}\nprint(json.dumps(s))\n`);
     git("add", "."); git("commit", "-m", brief);
     return git("rev-parse", "HEAD");
   };
@@ -41,7 +43,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null) {
   // This fixture uses the real process/git runner with a plugin-owned temporary database location.
   const scoped = Object.create(bb);
   Object.defineProperty(scoped, "storage", { value: { database: () => ({ name: join(root, "data.db") }) } });
-  const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "" };
+  const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string>, templateFile: "" };
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
   const start = createStart(scoped, mint, () => policy, revoke, metrics.record, resolveSource);
@@ -452,7 +454,7 @@ print("private diagnostic", file=sys.stderr)
   f.policy.script = "../repo/builder.py";
   await expect(f.start(f.request)).rejects.toThrow("inside the checkout");
   f.policy.method = "instruction";
-  await expect(f.start(f.request)).rejects.toThrow("requires Script mode");
+  await expect(f.start(f.request)).rejects.toThrow("requires Script or Card mode");
   f.policy.method = "script"; f.policy.script = "builder.py";
   await rm(f.repo, { recursive: true });
   await expect(f.start(f.request)).rejects.toThrow("git exited");
@@ -1033,3 +1035,128 @@ it("keeps Git process failures and cancellations outside the refusal result", as
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
 }, 15_000);
+
+it("resolves model tiers and refuses every other provider and model pair before mint", async () => {
+  const f = await fixture();
+  const refused = async (code: string, message: string) => {
+    expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: code, retryable: false, message: expect.stringContaining(message) });
+  };
+  await f.write("first", undefined, undefined, false, { model: "any-model" });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "codex", model: "any-model" } } });
+  await f.write("first", undefined, undefined, false, { tier: "sol" });
+  await refused("unknown_tier", "This project has no model tiers.");
+  await f.write("first", undefined, undefined, false, { tier: "constructor" });
+  await refused("unknown_tier", "This project has no model tiers.");
+  await f.write("first", undefined, undefined, false, { tier: "sol" });
+
+  f.policy.modelTiers = { sol: "codex/sol-current", opus: "claude-code/opus-current", local: "local-models/host-example/model:q4" };
+  const dry = await f.start({ ...f.request, dryRun: true });
+  expect(dry).toMatchObject({ build: { spawn: { providerId: "codex", model: "sol-current" } } });
+  expect(dry.dryRun && dry.build.spawn).not.toHaveProperty("tier");
+  await f.start(f.request);
+  expect(f.spawn).toHaveBeenCalledOnce();
+  expect(f.spawn.mock.calls[0][0]).toMatchObject({ providerId: "codex", model: "sol-current" });
+  expect(f.spawn.mock.calls[0][0]).not.toHaveProperty("tier");
+  expect(f.mint.mock.calls[0][0].brief).not.toContain("sol-current");
+
+  await f.write("first", undefined, undefined, false, { tier: "local", providerId: null });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "local-models", model: "host-example/model:q4" } } });
+  await f.write("first", undefined, undefined, false, { tier: "opus" });
+  await refused("invalid_builder_output", "Tier opus runs on claude-code. Set providerId to claude-code or omit it.");
+  await f.write("first", undefined, undefined, false, { tier: "sol", model: "sol-current" });
+  await refused("invalid_builder_output", "not both");
+  await f.write("first", undefined, undefined, false, { tier: "luna" });
+  await refused("unknown_tier", 'Unknown model tier "luna". Use one of: local, opus, sol.');
+  await f.write("first", undefined, undefined, false, { tier: "constructor" });
+  await refused("unknown_tier", 'Unknown model tier "constructor". Use one of: local, opus, sol.');
+
+  await f.write("first", undefined, undefined, false, { model: "gpt-1-sol" });
+  await refused("model_not_current", "gpt-1-sol is not the current sol model. Name the tier sol instead of a model ID; it starts sol-current.");
+  await f.write("first", undefined, undefined, false, { model: "other-model" });
+  await refused("model_not_current", "other-model is not a current codex model. Name a tier instead of a model ID: sol (sol-current).");
+  await f.write("first", undefined, undefined, false, { providerId: "antigravity", model: "gemini-example" });
+  await refused("model_not_current", "antigravity has no model tier in this project, so gemini-example cannot start.");
+  await f.write("first", undefined, undefined, false, { providerId: null, model: "sol-current" });
+  await refused("invalid_builder_output", "Set spawn.providerId with spawn.model, or name a tier.");
+  await f.write("first", undefined, undefined, false, { providerId: "claude-code", model: "sol-current" });
+  await refused("model_not_current", "sol-current is not a current claude-code model.");
+  await f.write("first");
+  await refused("tier_required", "Name a model tier for the child: local, opus, sol.");
+
+  await f.write("first", undefined, { eligible: [{ providerId: "codex", tier: "sol" }, { providerId: "claude-code", model: "claude-opus-old" }] }, false, { tier: "sol" });
+  await refused("model_not_current", "claude-opus-old is not the current opus model.");
+  await f.write("first", undefined, { eligible: [{ providerId: "codex", tier: "opus" }] }, false, { tier: "sol" });
+  await refused("invalid_builder_output", "Tier opus runs on claude-code. Set providerId to claude-code.");
+  expect(f.mint).toHaveBeenCalledOnce();
+  const reasons = (await f.report({})).projects[0]?.refusals.map(({ reason }) => reason);
+  expect(reasons).toEqual(expect.arrayContaining(["unknown_tier", "model_not_current", "tier_required", "invalid_builder_output"]));
+});
+
+it("resolves eligible tiers before the pinned provider check", async () => {
+  const f = await fixture();
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("Plugin not installed"); });
+  f.policy.modelTiers = { sol: "codex/sol-current", opus: "claude-code/opus-current" };
+  await f.write("first", undefined, { eligible: [{ providerId: "codex", tier: "sol" }, { providerId: "claude-code", tier: "opus" }], pinned: true }, false, { tier: "sol" });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
+    build: { spawn: { model: "sol-current" }, providerPolicy: { eligible: [{ providerId: "codex", model: "sol-current" }, { providerId: "claude-code", model: "opus-current" }] } },
+  });
+});
+
+it("starts a card-mode child from the project template and refuses an exhausted provider", async () => {
+  let source: ProcessSource | null = null;
+  const f = await fixture(async () => source);
+  await mkdir(join(f.repo, ".bb"));
+  await mkdir(join(f.repo, "docs", "roles"), { recursive: true });
+  const front = { version: 1, title: "{card} {role} · {Tier} {effort}: {task}", roleFile: "docs/roles/{role}.md", roles: { reader: { worktree: true } }, quotaLimits: { codex: 95 } };
+  await writeFile(join(f.repo, ".bb", "brief.md"), `---\n${JSON.stringify(front)}\n---\nmarker v2 card={card} role={role} tier={tier} effort={effort} parent={parent}\n\nRole: {roleFile}\n\n## Dependencies\n{dependencies}\n\n## Task\n{task}\n`);
+  await writeFile(join(f.repo, "docs", "roles", "reader.md"), "Reader role.\n");
+  f.git("add", "."); f.git("commit", "-m", "template");
+  source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
+  const card = JSON.stringify({ task: { key: "EXA-1", description: "" }, project: { linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
+  await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nif [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_found"}}'; exit 1; fi\nprintf '%s' '${card}'\n`, { mode: 0o755 });
+  let used = 50, extra: number | null = null;
+  const observedAt = Date.now() - 1000;
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (pluginId !== "provider-codex") throw new Error("Plugin not installed");
+    return method.endsWith("listResources")
+      ? { resources: [{ id: "codex", providerId: "codex", scope: { kind: "host", hostId: "host_example" } }] }
+      : { observedAt, usage: { status: "ok", windows: [
+        { kind: "weekly", label: "Weekly limit", usedPercent: used, resetsAt: new Date(observedAt + 302_400_000).toISOString(), model: null },
+        ...extra === null ? [] : [{ kind: "weekly", label: "Weekly extra", usedPercent: extra, resetsAt: new Date(observedAt + 60_480_000).toISOString(), model: null }],
+      ] } };
+  });
+  Object.assign(f.policy, { method: "card", templateFile: ".bb/brief.md", modelTiers: {} });
+  const args = ["--card", "EXA-1", "--role", "reader", "--tier", "terra", "--effort", "medium", "--task", "Read the change"];
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", message: expect.stringContaining("Card mode needs model tiers") });
+  f.policy.modelTiers = { terra: "codex/terra-current" };
+
+  expect(await f.start({ ...f.request, args })).toMatchObject({ dryRun: false, sourceBranch: "main", sourceCommit: source.commit, threadId: "thr_child" });
+  const spawned = f.spawn.mock.calls[0][0];
+  expect(spawned).toMatchObject({
+    providerId: "codex", model: "terra-current", reasoningLevel: "medium", parentNotifications: "stuck", title: "EXA-1 reader · Terra medium: Read the change",
+    environment: { type: "host", hostId: "host_example", workspace: { type: "managed-worktree", baseBranch: { kind: "default" } } },
+  });
+  expect(spawned).not.toHaveProperty("tier");
+  const brief = f.mint.mock.calls[0][0].brief;
+  expect(brief).toContain(`marker v2 card=EXA-1 role=reader tier=terra effort=medium parent=thr_parent\n\nRole: ${join(f.repo, "docs/roles/reader.md")}\n\n## Dependencies\n- EXA-0: in_progress (not done: this work waits on it)`);
+  expect(brief).toContain("## Provider pace\ncodex:");
+  expect(brief).not.toContain("terra-current");
+
+  used = 96;
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted", retryable: true, message: "codex weekly quota is 96% used (limit 95%). Retry after the window resets or choose another tier." });
+  used = 90; extra = 96;
+  // The 90% window has the higher pace; the limit still applies to the fuller 96% window.
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted", message: expect.stringContaining("96% used (limit 95%)") });
+  expect(await f.v2({ args: ["--card", "EXA-404", ...args.slice(2)] })).toMatchObject({ outcome: "refused", reasonCode: "card_not_found", retryable: false });
+  f.policy.templateFile = "";
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", message: expect.stringContaining("set templateFile") });
+  expect(f.mint).toHaveBeenCalledOnce();
+  const events = (await f.report({ events: true })).events ?? [];
+  expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
+});

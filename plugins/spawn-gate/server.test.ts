@@ -388,3 +388,72 @@ it("retains aggregated admission refusals across reloads and filters by UTC date
   });
   await expect(report({ from: "2025-01-02", to: "2025-01-01" })).rejects.toThrow();
 });
+
+it("checks model tiers against the provider catalog on write and enforces them before an admission is used", async () => {
+  const h = await setup();
+  const rpc = (method: string, input: unknown) => h.harness.behavior.callRpc(method, input);
+  const set = (tier: string, value: string) => rpc("config.set", { projectId: PROJECT, key: `modelTiers.${tier}`, value });
+  const catalogs: Record<string, unknown> = {
+    codex: { modelLoadError: null, models: [{ id: "sol-current" }, { id: "sol-old" }] },
+    "claude-code": { modelLoadError: null, models: [{ id: "opus-current" }, { id: "sol-current" }] },
+    antigravity: { modelLoadError: { code: "auth_required", detail: null, providerId: "antigravity" }, models: [{ id: "gemini-example" }] },
+  };
+  h.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => {
+    if (providerId === "broken") throw new Error("host offline");
+    return catalogs[providerId] ?? { modelLoadError: null, models: [] };
+  });
+  expect(await rpc("config.get", { projectId: PROJECT, key: "modelTiers" })).toEqual({ modelTiers: {} });
+  expect(await set("sol", "codex/sol-current")).toEqual({ modelTiers: { sol: "codex/sol-current" } });
+  const cli = await h.harness.behavior.runCli(["config", "set", "modelTiers.opus", "claude-code/opus-current", "--project", PROJECT]);
+  expect(JSON.parse(cli.stdout)).toEqual({ modelTiers: { sol: "codex/sol-current", opus: "claude-code/opus-current" } });
+  await expect(set("luna", "codex/gpt-missing")).rejects.toThrow("gpt-missing is not in codex's model list. Run bb provider models codex and use a listed ID.");
+  await expect(set("argon", "antigravity/gemini-example")).rejects.toThrow("Cannot verify antigravity's model list on the bb server (auth_required).");
+  await expect(set("luna", "unlisted/model")).rejects.toThrow("(empty list)");
+  await expect(set("luna", "broken/model")).rejects.toThrow("(host offline)");
+  await expect(set("Sol", "codex/sol-current")).rejects.toThrow();
+  await expect(set("luna", "no-provider")).rejects.toThrow();
+  expect(await set("luna", "")).toEqual({ modelTiers: { sol: "codex/sol-current", opus: "claude-code/opus-current" } });
+  expect(await set("opus", "")).toEqual({ modelTiers: { sol: "codex/sol-current" } });
+  await set("opus", "claude-code/opus-current");
+  const read = await rpc("settings.read", null) as { projects: { id: string; values: { modelTiers: Record<string, string> } }[] };
+  expect(read.projects.map(project => project.values.modelTiers)).toEqual([{ sol: "codex/sol-current", opus: "claude-code/opus-current" }, {}]);
+  const instructions = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_parent" });
+  expect(instructions).toContain("Name a model tier (opus, sol), never a model ID");
+  expect(instructions).not.toContain("-current");
+
+  const { prompt } = await h.mint();
+  const start = (providerId: string, model: string | null, overrides: Parameters<typeof h.check>[0] = {}) =>
+    h.check({ input: { text: prompt }, requestedExecution: { providerId, model, reasoningLevel: null, serviceTier: null, permissionMode: null }, ...overrides });
+  expect(await start("codex", "sol-old")).toEqual({ action: "reject", message: "Spawn Gate: sol-old is not the current sol model. Name the tier sol instead of a model ID; it starts sol-current." });
+  for (const [providerId, model, text] of [
+    ["claude-code", "sol-current", "sol-current is not a current claude-code model."],
+    ["local-models", "host-example/model", "local-models has no model tier in this project"],
+    ["codex", null, "Name a model tier for the child: opus, sol."],
+    ["", "sol-current", "Name a model tier for the child"],
+  ] as const) {
+    expect(await start(providerId, model)).toMatchObject({ action: "reject", message: expect.stringContaining(text) });
+  }
+  expect((await start("codex", "sol-old", { thread: { id: "thr_human", projectId: PROJECT }, initiator: "user", senderThreadId: null, parentThreadId: null, origin: null })).action).toBe("proceed");
+  expect((await start("codex", "sol-current")).action).toBe("proceed");
+  expect((await start("codex", "sol-current", { thread: { id: "thr_second", projectId: PROJECT } })).action).toBe("reject");
+  const report = await rpc("report", {}) as { projects: { refusals: { operation: string; reason: string; count: number }[] }[] };
+  expect(report.projects[0].refusals).toEqual(expect.arrayContaining([
+    { operation: "dispatch", reason: "model_not_current", count: 3 },
+    { operation: "dispatch", reason: "tier_required", count: 2 },
+  ]));
+});
+
+it("configures card mode one field at a time and tells agents how to start a card", async () => {
+  const h = await setup();
+  const rpc = (method: string, input: unknown) => h.harness.behavior.callRpc(method, input);
+  expect(await rpc("config.set", { projectId: PROJECT, key: "method", value: "card" })).toEqual({ method: "card" });
+  expect(await rpc("config.set", { projectId: PROJECT, key: "templateFile", value: ".bb/brief.md" })).toEqual({ templateFile: ".bb/brief.md" });
+  await expect(rpc("config.set", { projectId: PROJECT, key: "templateFile", value: "../brief.md" })).rejects.toThrow();
+  const saved = await h.harness.behavior.runCli(["config", "get", "method", "--project", PROJECT]);
+  expect(JSON.parse(saved.stdout)).toEqual({ method: "card" });
+  const instructions = h.harness.registrations.instructionProvider!({ projectId: PROJECT, threadId: "thr_parent" });
+  expect(instructions).toContain("-- --card <KEY> --role <role> --tier <tier> --effort <level>");
+  expect(await h.harness.behavior.runCli(["instructions", "--project", PROJECT])).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Script or Card mode") });
+  const read = await rpc("settings.read", null) as { projects: { values: { method: string; templateFile: string } }[] };
+  expect(read.projects[0].values).toMatchObject({ method: "card", templateFile: ".bb/brief.md" });
+});

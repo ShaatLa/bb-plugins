@@ -1,11 +1,13 @@
 const retryableCodes = [
-  "machine_unavailable", "parent_not_ready", "over_pace", "provider_not_ready", "slots_status_unavailable",
+  "machine_unavailable", "parent_not_ready", "over_pace", "provider_not_ready", "slots_status_unavailable", "board_unavailable", "quota_exhausted",
 ] as const;
 type RetryableCode = typeof retryableCodes[number];
 type RefusalCode = RetryableCode | "invalid_parent" | "wrong_mode" | "invalid_builder_config" |
   "builder_unavailable" | "builder_timeout" | "builder_output_limit" | "builder_error" |
   "invalid_builder_output" | "provider_not_allowed" | "invalid_machine" |
-  "invalid_placement" | "heavy_slots_unsupported" | `builder:${string}`;
+  "invalid_placement" | "heavy_slots_unsupported" | "unknown_tier" | "model_not_current" | "tier_required" | "invalid_arguments" | "invalid_template" | "card_not_found" |
+  "wrong_project" | "tier_not_allowed" | "reason_required" | "invalid_permission_mode" | "role_needs_worktree" |
+  "invalid_environment" | "invalid_brief_path" | "unreadable_brief" | "role_required" | "missing_sections" | `builder:${string}`;
 
 export class StartRefusal extends Error {
   constructor(readonly reasonCode: RefusalCode, message: string,

@@ -44,6 +44,31 @@ refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and
 reconcile ambiguous RPC errors before trying again. Fall back to legacy
 `start` only on `unknown_method`. See the code list in START-CONTRACT.md.
 
+## Model tiers
+
+When a project configures model tiers, name a tier (for example `sol`), never
+a model ID. Spawn Gate starts the tier's current model and refuses any other
+provider and model pair, on every path: `start`, `mint` followed by
+`bb thread spawn`, and direct starts in an enforced project. A refusal names
+the current model of the matching tier; pass that tier, not the ID. List the
+tiers with `bb agent-spawn-gate config get modelTiers --project proj_example`.
+A builder emits `spawn.tier` instead of `spawn.model`.
+
+## Card mode
+
+In a Card-mode project, name the card, role, tier, effort and task. Spawn Gate
+builds the brief from the project's template:
+
+```sh
+bb agent-spawn-gate start --dry-run -- --card EXA-1 --role reviewer --tier standard --effort medium --task "Review the change"
+```
+
+Optional: `--brief-file /absolute/path`, `--consumers`, `--boundary`,
+`--reason` (required for a tier above the role's default), `--environment ID`
+or `--new-environment worktree [--base-branch NAME]`, `--permission-mode`.
+Never pass `--model` or `--provider`. A refusal names its rule; fix the
+arguments or the card, not the template.
+
 ## Instruction mode and existing mint integrations
 
 Read and follow the current launch instructions first:
@@ -86,8 +111,8 @@ bb agent-spawn-gate config set ttlMinutes 15 --project proj_example
 bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events
 ```
 
-Settings keys are `enabled`, `method`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile` and `ttlMinutes`
-(1–60, default 10). A new project defaults to disabled. Config defaults to the
+Settings keys are `enabled`, `method` (`script`, `instruction` or `card`), `templateFile`, `script`, `remote`, `branch`, `machine`, `instruction`, `instructionFile` and `ttlMinutes`
+(1–60, default 10), plus `modelTiers.<tier>` (`<providerId>/<modelId>`, empty to remove). A new project defaults to disabled. Config defaults to the
 current project if the flag is omitted. Report defaults to all projects and
 seven inclusive UTC days ending at `--to` (today if omitted).
 An empty `remote` uses the project's Git remote. An explicit `remote` must be

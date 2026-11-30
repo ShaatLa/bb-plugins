@@ -8,7 +8,7 @@ RPC:
   plugin: spawn-gate
   method: start
   input: {projectId:string, parentThreadId:string, args:string[], dryRun?:boolean}
-The same start implementation serves CLI and RPC. The plugin validates the parent belongs to projectId before running the builder. This first start implementation requires the project's Script mode; existing Instruction mode and mint remain supported through their current contract.
+The same start implementation serves CLI and RPC. The plugin validates the parent belongs to projectId before running the builder. Start requires the project's Script or Card mode (see Card mode); existing Instruction mode and mint remain supported through their current contract.
 
 Builder execution:
 
@@ -49,7 +49,7 @@ Builder stdout (strict object; omit optional fields, do not emit null):
   }
 }
 
-Required: version=1, nonempty plain brief without an `agent-admission ` line, spawn object, spawn.parentThreadId (must equal the request's resolved parent). Optional spawn fields: title, providerId, model, reasoningLevel, serviceTier, permissionMode (accept-edits|auto|full), parentNotifications (auto|stuck|off), environment. No arbitrary argv/flags/projectId/prompt/input/origin/token fields.
+Required: version=1, nonempty plain brief without an `agent-admission ` line, spawn object, spawn.parentThreadId (must equal the request's resolved parent). Optional spawn fields: title, providerId, model, tier (see Model tiers), reasoningLevel, serviceTier, permissionMode (accept-edits|auto|full), parentNotifications (auto|stuck|off), environment. No arbitrary argv/flags/projectId/prompt/input/origin/token fields.
 
 Optional builder output field for role-aware provider admission:
 
@@ -153,6 +153,131 @@ start result (CLI always prints this same JSON):
 Existing mint input/output remains unchanged: {projectId,parentThreadId,brief} -> {token,expiresAt,prompt}.
 Enforcement is not changed by installation or start. Enable each project explicitly after its builder integration is ready.
 
+## Model tiers
+
+The per-project setting `modelTiers` maps a tier name to the current model as
+`<providerId>/<modelId>`, split at the first `/`. The default `{}` turns the
+rule off. Tier names match `^[a-z][a-z0-9-]{0,31}$`; a project has at most 32.
+
+- Change one tier with `bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>`
+  or RPC `config.set {projectId, key:"modelTiers.<tier>", value}`. An empty
+  value removes the tier. Read the map with `config get modelTiers`.
+- A write is refused unless `providers.models` on the bb server lists the
+  model. An empty list, a `modelLoadError` or a failed call also refuses it.
+- A builder may emit `spawn.tier` instead of `spawn.model`, and `tier`
+  instead of `model` in a `providerPolicy.eligible` entry. Spawn Gate sets the
+  tier's `providerId` and `model` and removes `tier` before spawning. A tier
+  with a model, or with a different `providerId`, is `invalid_builder_output`.
+  Builder stdin and environment are unchanged; a builder that needs the map
+  reads it with `bb agent-spawn-gate config get modelTiers`.
+
+With a non-empty map, the only allowed pairs are the tiers' current
+`(providerId, model)` pairs. The rule applies to `spawn` and every eligible
+entry in `start`, before minting. A model without `providerId` is
+`invalid_builder_output`. With enforcement enabled, the `message.dispatch` hook
+applies the same rule to each non-exempt start's `requestedExecution` before
+its admission is used. That covers Instruction mode, `mint` followed by
+`bb thread spawn`, and direct starts. Human window starts stay exempt. A
+project with enforcement off checks only `start`. No reason overrides the rule.
+Spawn Gate never writes a model ID into a brief or the injected instructions.
+
+| reasonCode | When |
+| --- | --- |
+| `unknown_tier` | The tier is not in the map, or the map is empty and the builder named a tier. |
+| `model_not_current` | Any other pair, including a stale or unknown ID or a provider with no tier. The message names the current model of the tier whose name is a token of the ID, or lists the provider's tiers. |
+| `tier_required` | No tier and no model, or a blank provider at dispatch. |
+
+## Card mode
+
+Card mode builds the launch inside Spawn Gate from a Work Board card, the
+arguments, the project's model tiers and one Markdown template. No project code
+runs. Set `method` to `card`, `templateFile` to a path in the Project
+Instructions clone (read at the verified commit, at most 20,000 characters) and
+at least one `modelTiers` entry. The result is the same v1 build a Script
+builder prints, and the rest of `start` is unchanged: tier resolution,
+placement, pace, mint and spawn. `sourceBranch` and `sourceCommit` name the
+Project Instructions branch and commit.
+
+Arguments after `--`, each at most once:
+
+```text
+--card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT
+[--brief-file /absolute/path] [--consumers TEXT] [--boundary TEXT] [--reason TEXT]
+[--environment ENV_ID | --new-environment worktree [--base-branch BRANCH]]
+[--permission-mode accept-edits|auto|full]
+```
+
+The role is one word (`^[a-z][a-z0-9-]{0,31}$`). `--model` and `--provider` are
+refused: the tier sets both. `--brief-file` is an absolute path on the bb
+server to a UTF-8 file of at most 100 KB; its text replaces `--task` in the
+brief.
+
+The template starts with a `---` line, a strict JSON object and another `---`
+line; the brief template follows. See [examples/card/brief.md](examples/card/brief.md).
+
+| Front matter key | Meaning |
+| --- | --- |
+| `version` | `1` |
+| `title` | Title template, with the brief placeholders. Whitespace collapses; at most 200 characters. |
+| `roleFile` | Optional clone-relative path with `{role}`. |
+| `parentNotifications` | `auto`, `stuck` (default) or `off`. |
+| `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. |
+| `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
+| `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
+| `quotaLimits.<providerId>` | Percent 1–100. A confirmed weekly reading at or above it refuses the start; unknown readings proceed. |
+
+A `requiredSections` entry that starts with `#` must equal a whole card
+description line. Any other entry is a label: it must equal the line or start
+it, followed by whitespace. The section needs a nonblank line, on the label's
+own line or below, before the next Markdown heading or configured heading.
+
+| Placeholder | Value |
+| --- | --- |
+| `{card}`, `{role}`, `{effort}`, `{parent}` | Card key, role, reasoning level, parent thread ID |
+| `{tier}`, `{Tier}` | Tier name, and the same with a capital first letter |
+| `{tierLevel}` | `above` when the tier is in the role's `aboveTiers`, else `default` |
+| `{task}` | Brief: the brief file text, else `--task`. Title: the first line of `--task`. |
+| `{consumers}`, `{boundary}`, `{reason}` | The arguments, empty when absent |
+| `{dependencies}` | `- KEY: status` per predecessor, with ` (not done: this work waits on it)` unless Done, or `none` |
+| `{roleFile}` | Absolute path of the role file in the process clone, empty if unset or absent |
+| `{processRoot}` | Absolute path of the process clone |
+
+Rendering is a single pass, so argument text is never expanded again. `{{` and
+`}}` are literal braces. Any other `{name}` (a letter or `_`, then letters,
+digits, `_` or `-`) is refused. `{roleFile}` and `{processRoot}` point into the
+live process clone: start reads it only when Project Instructions reports it
+clean at the verified commit, and it can move on afterwards like any process
+document. A blank-line block whose
+`{consumers}`, `{boundary}`, `{reason}` or `{roleFile}` is empty is dropped. No
+placeholder carries a model ID.
+
+The build sets `spawn.tier`, `reasoningLevel`, `title`, `parentNotifications`,
+`permissionMode` (the argument or the provider's forced mode) and the
+environment: `--environment` reuses one; `--new-environment worktree` or a
+`worktree` role gives a managed worktree on `--base-branch` or the default
+branch; otherwise the project default. It also sets
+`providerPolicy: {eligible:[{providerId, tier}]}`, so the brief gets the
+Provider pace section.
+
+| reasonCode | retryable | When |
+| --- | --- | --- |
+| `invalid_builder_config` | false | No Project Instructions source, no `templateFile` or no model tiers |
+| `invalid_arguments` | false | Usage, `--model` or `--provider` |
+| `invalid_template` | false | Missing file, front matter, unknown key or placeholder, bad pattern |
+| `card_not_found` / `wrong_project` | false | Unknown card / board project not linked to the launch project |
+| `board_unavailable` | true | Work Board did not answer |
+| `unknown_tier` | false | Tier not in `modelTiers` |
+| `tier_not_allowed` | false | Not in the role's `tiers` |
+| `reason_required` | false | An `aboveTiers` tier without `--reason` |
+| `provider_not_allowed` | false | The tier's provider is limited to other roles |
+| `invalid_permission_mode` | false | Conflicts with the provider's forced mode |
+| `role_needs_worktree` | false | `--environment` for a `worktree` role |
+| `invalid_environment` | false | `--environment` with `--new-environment`, or `--base-branch` without a new worktree |
+| `invalid_brief_path` / `unreadable_brief` | false | Relative path / unreadable, not UTF-8 or larger than 100 KB |
+| `role_required` | false | A `taskRoles` pattern matched |
+| `missing_sections` | false | A required section is absent or empty |
+| `quota_exhausted` | true | A confirmed weekly window of the measured reading at or above `quotaLimits` (the fullest window, not the highest-pace one) |
+
 ## Versioned start result
 
 RPC `start.v2` accepts the same input as `start` and returns one of:
@@ -204,6 +329,8 @@ regardless of the hint value.
 | No project source on host; wrong reuse project/host, reuse not ready or path missing; different explicit host; workspace inaccessible; no Git commit; missing providerId for explicit host; unresolved hostId with no default source | invalid_placement | false |
 | Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
 | Pace policy or pinned pace rejects | over_pace | true |
+| Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
+| Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable` and `quota_exhausted` true, others false |
 | Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
 | Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |
 | Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |

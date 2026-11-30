@@ -12,13 +12,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction"; instruction: string; instructionFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number };
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string> };
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled">;
 
 function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId: string, value: LaunchValues) => void }) {
-  const { enabled, ...settings } = project.values;
+  // Autosave sends the whole form, so leave out tiers that agents change one at a time.
+  const { enabled, modelTiers, ...settings } = project.values;
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
   const lastChange = useRef(value);
@@ -35,10 +36,17 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
       <SettingsWithControl label="Launch method">
         <Select value={value.method} onValueChange={method => update({ method: method as Values["method"] })}>
           <SelectTrigger aria-label="Launch method" className="@min-[36rem]/settings:w-36"><SelectValue /></SelectTrigger>
-          <SelectContent><SelectItem value="script">Script</SelectItem><SelectItem value="instruction">Instruction</SelectItem></SelectContent>
+          <SelectContent><SelectItem value="script">Script</SelectItem><SelectItem value="card">Card</SelectItem><SelectItem value="instruction">Instruction</SelectItem></SelectContent>
         </Select>
       </SettingsWithControl>
-      {value.method === "script" ? <>
+      {value.method === "card" ? <>
+        <SettingsWithControl label="Brief template file" description="Path relative to the Project Instructions clone. Card mode also needs model tiers (bb agent-spawn-gate config set modelTiers.<tier>)." controlPlacement="below">
+          <Input aria-label="Brief template file" maxLength={500} value={value.templateFile ?? ""} onChange={e => update({ templateFile: e.target.value })} />
+        </SettingsWithControl>
+        <SettingsWithControl label="Execution machine" description="Machine ID or name for child sessions. Leave blank to use normal placement." controlPlacement="below">
+          <Input aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
+        </SettingsWithControl>
+      </> : value.method === "script" ? <>
         <SettingsWithControl label="Builder repository" description="For projects without enabled Project Instructions. Leave blank to use the project's Git remote." controlPlacement="below">
           <Input aria-label="Builder repository" value={value.remote} maxLength={2000} onChange={e => update({ remote: e.target.value })} />
         </SettingsWithControl>
