@@ -41,7 +41,7 @@ test("renders summary, capacity cells, lease progress, queue and SDK thread navi
   expect(machine.textContent).toContain("Memory free 43% · needs 20%");
   expect(machine.textContent).toContain("Load 8.2 · limit 18");
   expect(machine.textContent).toContain("Checked 5s ago");
-  expect(slot.getAllByRole("region")).toHaveLength(5); // 3 tiles + 2 pool cards
+  expect(slot.getAllByRole("region")).toHaveLength(4); // 3 tiles + the heavy pool
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toContain("1 of 4 in use2 waiting");
   expect(slot.getByText("Free")).toBeTruthy();
   const pool = slot.getByRole("region", { name: "Heavy jobs" });
@@ -55,7 +55,10 @@ test("renders summary, capacity cells, lease progress, queue and SDK thread navi
   expect(pool.textContent).not.toMatch(/expires? in|expired/);
   expect(pool.textContent).toContain("Transferred to QA checks from Manager");
   expect(within(pool).getByText("Port 41001")).toBeTruthy();
-  fireEvent.click(within(pool).getByRole("button", { name: "Manager" }));
+  const details = within(pool).getByText("Job details").closest("details")!;
+  expect(details.open).toBe(false);
+  details.open = true;
+  fireEvent.click(within(details).getByRole("button", { name: "Manager" }));
   expect(slot.inspection.navigateCalls).toContainEqual(expect.objectContaining({ method: "toThread", threadId: "owner" }));
   const queue = within(pool).getByRole("list", { name: "Heavy jobs queue" });
   expect(within(queue).getAllByRole("listitem").map(item => item.textContent)).toEqual([
@@ -206,8 +209,8 @@ test("renders empty pools, queues, activity and missing machine reading", async 
   const slot = render(() => ({ ok: true, data: { ...fixture, gates: {}, pools: fixture.pools.map(pool => ({ ...pool, leases: [], queue: [] })), ports: [], audit: [] } }));
   expect(await slot.findByText("Checking… (waiting for the first reading)")).toBeTruthy();
   expect(slot.getByText("All 4 slots free")).toBeTruthy();
-  expect(slot.getByText("Slot free")).toBeTruthy();
-  expect(slot.getAllByText("Nothing waiting")).toHaveLength(2);
+  expect(slot.getByText("Free")).toBeTruthy();
+  expect(slot.queryByText("Slot free")).toBeNull();
   fireEvent.click(slot.getByText("Recent activity · 0"));
   expect(slot.getByText("No recent activity.")).toBeTruthy();
 });
@@ -317,13 +320,12 @@ test.each([
   [4, "All 4 slots free", "0 of 4 slots in use"],
   [0, "No slots configured", "0 of 0 slots in use"],
 ])("uses correct empty-pool and accessible wording for capacity %s", async (capacity, text, label) => {
-  const pool = { ...fixture.pools[1], capacity };
+  const pool = { ...fixture.pools[0], capacity, leases: [], queue: [] };
   const slot = render(() => ({ ok: true, data: { ...fixture, pools: [pool] } }));
   const card = (await slot.findByRole("img", { name: label })).closest<HTMLElement>('[role="region"]')!;
   expect(within(card).getByText(text)).toBeTruthy();
   expect(within(card).getByRole("img", { name: label })).toBeTruthy();
-  expect(within(card).getByText("Nothing waiting")).toBeTruthy();
-  if (capacity === 0) expect(within(slot.getAllByRole("region", { name: "Local model" })[0]).queryByText("Free")).toBeNull();
+  expect(within(card).queryByText("Nothing waiting")).toBeNull();
 });
 
 test.each([1, 2])("uses correct check wording for %s required checks", async gateSamples => {
@@ -641,7 +643,7 @@ test("summary tiles add up every machine that can take work and every model devi
   const data: StatusView = { ...view, pools: view.pools.map(p => p.device === "GPU-1" ? { ...p, leases: [lease] } : p) };
   const slot = render(() => ({ ok: true, data }));
   await slot.findByText("Build box");
-  expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots3 of 6 in use2 waitingThis Mac 1/4 · Build box 2/2");
+  expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots3 of 6 in use2 waitingThis Mac · 1/4 in useBuild box · 2/2 in use");
   expect(slot.getByRole("region", { name: "Local model" }).textContent).toBe("Local model1 of 2 in useQA checks · GPU-1");
 });
 
@@ -676,9 +678,9 @@ test("shows why each heavy job runs here, the last 24 h share per machine and no
     placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, preferHost: "host_example", hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
       byHost: { laptop: { flag: 2, "docker-clock": 1 }, host_example: { preferred: 1 } } } };
   const slot = render(() => ({ ok: true, data: view }));
-  expect((await slot.findByRole("list", { name: "Why Run end-to-end suite runs here" })).textContent).toBe("QA checks · 2h: it asked to stay hereManager · 3m: it joined work already running here");
+  expect((await slot.findByLabelText("Why Run end-to-end suite runs here")).textContent).toBe("2h: it asked to stay hereManager · 3m: it joined work already running here");
   expect(slot.getByText("Why here: it asked to stay here")).toBeTruthy();
-  expect(slot.getByRole("list", { name: "Why Plain job runs here" }).textContent).toBe("QA checks · 1m: it was started in a way that can only run hereBuild agent · 1m: it joined work already running here");
+  expect(slot.getByLabelText("Why Plain job runs here").textContent).toBe("1m: it was started in a way that can only run hereBuild agent · 1m: it joined work already running here");
   const rows = (job: string) => slot.getByText(job).closest("li")!.textContent!;
   expect(rows("Sent job")).not.toContain("Why here");
   expect(rows("Remote job")).not.toContain("Why here");

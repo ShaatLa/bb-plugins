@@ -16,7 +16,7 @@ import { duration } from "./lib/duration";
 
 function ThreadLink({ id, titles }: { id: string; titles: StatusView["titles"] }) {
   const navigate = useBbNavigate();
-  return <Button type="button" variant="link" className="h-auto min-w-0 max-w-full p-0 text-inherit" onClick={() => navigate.toThread(id)}><span className="truncate">{titles[id] || "thread"}</span></Button>;
+  return <Button type="button" variant="link" className="h-auto min-w-0 max-w-full p-0 text-inherit" onClick={() => navigate.toThread(id)}><span className="truncate" title={titles[id]}>{titles[id] || "thread"}</span></Button>;
 }
 
 const empty = "text-sm text-muted-foreground";
@@ -96,7 +96,11 @@ export function whyHere(lease: Lease, view: StatusView, now: number): string[] {
   if (!runs.some(run => run.reason && run.reason !== "preferred")) return [];
   const prefer = preferName(view, lease.preferHost);
   if (new Set(runs.map(run => run.reason)).size === 1) return [`Why here: ${plainCause(runs[0].reason, prefer)}`];
-  return ["Why here:", ...runs.map(run => { const cause = plainCause(run.reason, prefer); return `${titleOf(view, run.threadId)} · ${duration(now - run.at)}${cause ? `: ${cause}` : ""}`; })];
+  return ["Why here:", ...runs.map(run => {
+    const cause = plainCause(run.reason, prefer);
+    const who = run.threadId === lease.holderThreadId ? "" : `${titleOf(view, run.threadId)} · `;
+    return `${who}${duration(now - run.at)}${cause ? `: ${cause}` : ""}`;
+  })];
 }
 const byCount = <K extends string>(counts: Partial<Record<K, number>>) => (Object.entries(counts) as [K, number][]).sort((a, b) => b[1] - a[1]);
 function PlacementCard({ summary, view }: { summary: PlacementSummary; view: StatusView }) {
@@ -146,7 +150,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   const counted = heavies.filter(pool => pool.hostId === view.localHostId || view.hostSettings[pool.hostId]?.connected !== false);
   const heavyUsed = counted.reduce((sum, pool) => sum + pool.leases.length, 0), heavyCapacity = counted.reduce((sum, pool) => sum + pool.capacity, 0);
   const heavyWaiting = heavies.reduce((sum, pool) => sum + pool.queue.length, 0);
-  const perMachine = counted.length > 1 ? [...counted].sort((a, b) => Number(b.hostId === view.localHostId) - Number(a.hostId === view.localHostId)).map(pool => `${pool.hostId === view.localHostId ? "This Mac" : hostName(pool.hostId)} ${pool.leases.length}/${pool.capacity}`).join(" · ") : "";
+  const perMachine = [...counted].sort((a, b) => Number(b.hostId === view.localHostId) - Number(a.hostId === view.localHostId));
   const localValue = !local ? "—" : local.capacity === 0 && !local.leases.length ? "No slots configured" : !local.leases.length ? "Free" : local.capacity > 1 ? `${local.leases.length} of ${local.capacity} in use` : "In use";
   const hostOrder = Object.keys(view.leaseHosts ?? {});
   // This Mac, then local-model devices (snapshot keeps registration order), then other hosts in leaseHosts order.
@@ -156,7 +160,11 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   const rank = (pool: PoolSnapshot) => deviceHost(pool) ? hostRank(deviceHost(pool)!) + 0.5 : pool.device ? 1 : hostRank(pool.hostId);
   const sectionName = (pool: PoolSnapshot): string => deviceHost(pool) ? sectionName({ ...pool, device: undefined, hostId: deviceHost(pool)! }) : pool.device ? `${pool.device} · local model device (not linked to a machine)` : pool.hostId === view.localHostId ? "This Mac" : `${hostName(pool.hostId)}${view.hostSettings[pool.hostId]?.connected === false ? " · offline" : ""}`;
   const sections = new Map<string, PoolSnapshot[]>();
-  for (const pool of [...view.pools].sort((a, b) => rank(a) - rank(b))) sections.set(sectionName(pool), [...sections.get(sectionName(pool)) ?? [], pool]);
+  for (const pool of [...view.pools].sort((a, b) => rank(a) - rank(b))) {
+    if (locals.length === 1 && pool === locals[0] && !pool.device && pool.capacity === 1 && !pool.leases.length && !pool.queue.length) continue;
+    const name = sectionName(pool);
+    sections.set(name, [...sections.get(name) ?? [], pool]);
+  }
   const spare = Object.entries(view.hostSettings).filter(([hostId, host]) => hostId !== view.localHostId && host.connected !== false)
     .map(([hostId]) => ({ hostId, pool: view.pools.find(pool => pool.hostId === hostId && pool.pool === "heavy") }))
     .map(({ hostId, pool }) => ({ hostId, free: pool && pool.mode?.admitting !== false ? pool.capacity - pool.leases.length : 0 })).filter(host => host.free > 0);
@@ -174,19 +182,27 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
         </>}
         <p>{latest ? `Checked ${duration(now - latest.at)} ago` : "Waiting for the first machine reading."}</p>
       </Tile>
-      <Tile label="Heavy slots" value={!counted.length ? "—" : heavyCapacity === 0 && !heavyUsed ? "No slots configured" : <span className="whitespace-nowrap">{heavyUsed} of {heavyCapacity} in use</span>}>{heavyWaiting} waiting{perMachine && <p>{perMachine}</p>}</Tile>
+      <Tile label="Heavy slots" value={!counted.length ? "—" : heavyCapacity === 0 && !heavyUsed ? "No slots configured" : `${heavyUsed} of ${heavyCapacity} in use`}>
+        <p>{heavyWaiting} waiting</p>
+        {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${pool.capacity} in use`}</li>)}</ul>}
+      </Tile>
       <Tile label="Local model" value={localValue}>{local?.leases.length ? local.leases.map(lease => `${view.titles[lease.holderThreadId] || "thread"}${lease.device ? ` · ${lease.device}` : ""}`).join(", ") : "No active jobs"}</Tile>
     </div>
-    {view.placementDay && <PlacementCard summary={view.placementDay} view={view} />}
     {[...sections].map(([name, pools]) => <section key={name} className="space-y-2">
       <h2 className="pt-2 text-sm font-medium text-muted-foreground">{name}</h2>
-      <div className="grid gap-3 lg:grid-cols-2">{pools.map(pool => <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-4 p-4 sm:p-5">
-      <div className="flex flex-wrap items-baseline justify-between gap-2"><h3 className="text-sm font-medium">{deviceHost(pool) ? `Local model · ${pool.device}` : poolName(pool.pool)}</h3><span className={empty}>{pool.leases.length} of {pool.capacity} in use</span></div>
+      <div className="grid gap-3">{pools.map(pool => {
+      const idle = !pool.leases.length && !pool.queue.length && pool.mode?.admitting !== false;
+      const free = pool.capacity === 0 ? "No slots configured" : pool.capacity === 1 ? "Slot free" : `All ${plural(pool.capacity, "slot")} free`;
+      return <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-2 px-4 py-3 sm:px-5">
+      <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+        <h3 className="text-sm font-medium">{deviceHost(pool) ? `Local model · ${pool.device}` : poolName(pool.pool)}</h3>
+        <div role="img" aria-label={`${pool.leases.length} of ${plural(pool.capacity, "slot")} in use`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(pool.capacity, pool.leases.length) }, (_, index) => <span data-held={index < pool.leases.length} key={index} className={cn("h-2.5 w-6 rounded-sm border", index < pool.leases.length ? "border-emerald-600 bg-emerald-600" : "border-border bg-muted")} />)}</div>
+        <span className={cn(empty, "ml-auto")}>{idle ? free : `${pool.leases.length} of ${pool.capacity} in use`}</span>
+      </div>
       {pool.pool === "local-model" && pool.queue.length > 0 && (() => { const machine = pool.device ? view.deviceHosts?.[pool.device] : pool.hostId; const heavyPool = view.pools.find(p => p.pool === "heavy" && p.hostId === machine); return heavyPool?.mode?.reason === "model-queued" ? <p className="text-xs text-muted-foreground">Waiting for heavy jobs here to drop to {heavyPool.mode.withModel}</p> : null; })()}
       {pool.presence && <p className="text-xs text-muted-foreground">{presenceText(pool.presence)}</p>}
       {pool.mode && <p className="text-xs text-muted-foreground">{pool.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : pool.mode.reason === "model-running" ? `Local model running · ${pool.leases.length} of ${pool.capacity} (normally ${pool.mode.high})` : `Local model running over ${view.modelHoldMinutes ?? 60} min: back to ${plural(pool.mode.high, "heavy job")}`}</p>}
-      <div role="img" aria-label={`${pool.leases.length} of ${plural(pool.capacity, "slot")} in use`} className="flex flex-wrap gap-1.5">{Array.from({ length: Math.max(pool.capacity, pool.leases.length) }, (_, index) => <span data-held={index < pool.leases.length} key={index} className={cn("h-2.5 w-6 rounded-sm border", index < pool.leases.length ? "border-emerald-600 bg-emerald-600" : "border-border bg-muted")} />)}</div>
-      {pool.leases.length === 0 && pool.mode?.admitting !== false ? <p className={empty}>{pool.capacity === 0 ? "No slots configured" : pool.capacity === 1 ? "Slot free" : `All ${plural(pool.capacity, "slot")} free`}</p> : <ul className="divide-y divide-border">{pool.leases.map(lease => {
+      {pool.leases.length > 0 && <ul className="divide-y divide-border border-t border-border">{pool.leases.map(lease => {
         const elapsed = Math.max(0, now - lease.grantedAt), over = elapsed > lease.estMs;
         const heartbeatInterval = (view.hostSettings[lease.homeHostId ?? lease.hostId] ?? DEFAULT_SETTINGS).heartbeatIntervalMs;
         const warned = lease.warnedAt !== null;
@@ -195,29 +211,42 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
           ? `expires in ${duration(lease.expiresAt - now)}`
           : `expired ${duration(now - lease.expiresAt)} ago`;
         const ports = view.ports.filter(port => port.hostId === lease.hostId && port.threadId === lease.holderThreadId);
-        return <li key={lease.id} className="space-y-2 py-3 first:pt-0 last:pb-0 text-sm">
-          <div className="font-medium"><ThreadLink id={lease.holderThreadId} titles={view.titles} /></div>
-          <p className="break-words">{lease.job}</p>
-          {(lines => lines.length === 1 ? <p className="text-xs text-muted-foreground">{lines[0]}</p> : lines.length > 1 && <div className="text-xs text-muted-foreground"><p>{lines[0]}</p><ul aria-label={`Why ${lease.job} runs here`}>{lines.slice(1).map((line, index) => <li key={index}>{line}</li>)}</ul></div>)(whyHere(lease, view, now))}
-          <div role="progressbar" aria-label={`${lease.job} elapsed`} aria-valuemin={0} aria-valuemax={lease.estMs} aria-valuenow={Math.min(elapsed, lease.estMs)} aria-valuetext={`${duration(elapsed)} of ${duration(lease.estMs)}${over ? ", over estimate" : ""}, ${renewalText}${warned ? ", expiry warning sent" : ""}`} className="h-1.5 overflow-hidden rounded-full bg-muted"><div className={cn("h-full", over ? "bg-amber-500" : "bg-foreground/60")} style={{ width: `${Math.min(100, elapsed / lease.estMs * 100)}%` }} /></div>
-          <p className="text-xs text-muted-foreground tabular-nums">{duration(elapsed)} of {duration(lease.estMs)} · {over && <span className={warning}>{duration(elapsed - lease.estMs)} over estimate · </span>}<span className={cn(renewalLate && warning)}>{renewalText}{warned && " · expiry warning sent"}</span></p>
-          {lease.holderThreadId !== lease.ownerThreadId && <p className="text-xs text-muted-foreground">Transferred to <ThreadLink id={lease.holderThreadId} titles={view.titles} /> from <ThreadLink id={lease.ownerThreadId} titles={view.titles} /></p>}
-          {ports.map(port => <span key={port.port} className={cn(badge, "inline-block text-muted-foreground")}>Port {port.port}</span>)}
+        const reasons = whyHere(lease, view, now);
+        return <li key={lease.id} className="space-y-1 py-2 last:pb-0 text-sm">
+          <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-1">
+            <div className="min-w-0 flex-1 basis-64 font-medium"><ThreadLink id={lease.holderThreadId} titles={view.titles} /></div>
+            <div className="flex max-w-full items-center gap-2">
+              <div role="progressbar" aria-label={`${lease.job} elapsed`} aria-valuemin={0} aria-valuemax={lease.estMs} aria-valuenow={Math.min(elapsed, lease.estMs)} aria-valuetext={`${duration(elapsed)} of ${duration(lease.estMs)}${over ? ", over estimate" : ""}, ${renewalText}${warned ? ", expiry warning sent" : ""}`} className="h-1.5 w-12 shrink-0 overflow-hidden rounded-full bg-muted"><div className={cn("h-full", over ? "bg-amber-500" : "bg-foreground/60")} style={{ width: `${Math.min(100, elapsed / lease.estMs * 100)}%` }} /></div>
+              <p className="text-xs text-muted-foreground tabular-nums">{duration(elapsed)} of {duration(lease.estMs)} · {over && <span className={warning}>{duration(elapsed - lease.estMs)} over estimate · </span>}<span className={cn(renewalLate && warning)}>{renewalText}{warned && " · expiry warning sent"}</span></p>
+            </div>
+          </div>
+          <div className="flex items-start gap-2">
+            <details className="min-w-0 flex-1 text-xs text-muted-foreground">
+              <Summary className="w-fit flex-wrap">Job details {reasons.length === 1 && <span>· <span>{reasons[0]}</span></span>}</Summary>
+              <div className="mt-1 space-y-1 break-words pl-5">
+                <p className="text-sm text-foreground">{lease.job}</p>
+                {reasons.length > 1 && <><p>{reasons[0]}</p><ul aria-label={`Why ${lease.job} runs here`}>{reasons.slice(1).map((line, index) => <li key={index}>{line}</li>)}</ul></>}
+                {lease.holderThreadId !== lease.ownerThreadId && <p>Transferred to <ThreadLink id={lease.holderThreadId} titles={view.titles} /> from <ThreadLink id={lease.ownerThreadId} titles={view.titles} /></p>}
+              </div>
+            </details>
+            {ports.length > 0 && <div className="flex flex-wrap justify-end gap-1">{ports.map(port => <span key={port.port} className={cn(badge, "text-muted-foreground")}>Port {port.port}</span>)}</div>}
+          </div>
         </li>;
       })}</ul>}
-      <div className="space-y-3 border-t border-border pt-3">
-        {pool.queue.length === 0 ? <p className={empty}>Nothing waiting</p> : <><h4 className="text-sm font-medium">Waiting · {pool.queue.length}</h4>
+      {pool.queue.length > 0 && <div className="space-y-2 border-t border-border pt-2">
+          <h4 className="text-sm font-medium">Waiting · {pool.queue.length}</h4>
           <p className="text-xs text-muted-foreground">{pool.mode?.reason === "model-queued" ? `Next — local model queued on ${hostName(pool.hostId)}` : view.hostSettings[pool.hostId]?.grantMode === "manual" ? "Waiting for the manager to start it" : !pool.device && pool.pool !== "service" && !gateOpen(view, pool.hostId) ? "Next — waiting for the machine check" : "Next — waiting for a free slot"}</p>
           {pool.pool === "heavy" && pool.hostId === view.localHostId && spare.map(host => <p key={host.hostId} className="text-xs text-muted-foreground">{hostName(host.hostId)} has {plural(host.free, "free heavy slot")}, but the jobs waiting here can only run on this Mac.</p>)}
-          <ol aria-label={`${poolTitle(pool, locals.length > 1, view)} queue`} className="divide-y divide-border">{pool.queue.map((request, index) => <li key={request.id} className="space-y-2 py-3 first:pt-0 last:pb-0 text-sm">
+          <ol aria-label={`${poolTitle(pool, locals.length > 1, view)} queue`} className="divide-y divide-border">{pool.queue.map((request, index) => <li key={request.id} className="space-y-1 py-2 first:pt-0 last:pb-0 text-sm">
             <div className="flex flex-wrap items-baseline gap-2"><span className="text-xs text-muted-foreground">#{index + 1}</span><ThreadLink id={request.threadId} titles={view.titles} />{locals.length > 1 && pool.pool === "local-model" && !request.device && <span className={cn(badge, "text-muted-foreground")}>any device</span>}{request.priority !== "normal" && <span className={cn(badge, request.priority === "urgent" ? "border-destructive/30 text-destructive" : "border-amber-500/30 " + warning)}>{request.priority}</span>}</div>
             <p className="break-words">{request.job}</p><p className="text-xs text-muted-foreground tabular-nums">Estimate {duration(request.estMs)} · waiting {duration(now - request.createdAt)}</p>
           </li>)}</ol>
-        </>}
-      </div>
-    </Card>)}</div>
+      </div>}
+    </Card>;
+    })}</div>
     </section>)}
     {view.pools.length === 0 && <p className={empty}>No machines to show.</p>}
+    {view.placementDay && <PlacementCard summary={view.placementDay} view={view} />}
     <Card className="p-4 sm:p-5"><details>
       <Summary className="text-sm font-medium">Recent activity · {events.length}</Summary>
       {events.length === 0 ? <p className={cn(empty, "mt-3")}>No recent activity.</p> : <ol className="mt-3 divide-y divide-border text-sm">{events.map(({ event, line }) => <li key={event.seq} className="flex items-baseline justify-between gap-3 py-2">
