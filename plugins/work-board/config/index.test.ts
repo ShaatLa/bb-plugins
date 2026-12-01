@@ -17,6 +17,22 @@ const setup = () => {
   return { harness, project, data, set, store };
 };
 
+it("keeps executor holder roles project-local and validates changes to that field", async () => {
+  const { harness, project, set, store } = setup();
+  const other = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+  const key = "executorHolderRoles";
+  const get = (projectId = project.id) => harness.callRpc("config.get", { projectId, key });
+  try {
+    expect(await get()).toMatchObject({ values: { [key]: [] } });
+    expect(await set(key, [" Worker ", "worker", "build-specialist"])).toMatchObject({ value: ["build-specialist", "worker"] });
+    await expect(set(key, ["bad role"])).rejects.toThrow();
+    expect(await get()).toMatchObject({ values: { [key]: ["build-specialist", "worker"] } });
+    expect(await get(other.id)).toMatchObject({ values: { [key]: [] } });
+    expect(await set(key, null)).toMatchObject({ value: [] });
+    expect(await get()).toMatchObject({ values: { [key]: [] } });
+  } finally { await harness.dispose(); }
+});
+
 it("compares expected with the effective value config.get returns, so an absent overlapEnabled is its boolean", async () => {
   const { harness, project, data, set } = setup();
   try {

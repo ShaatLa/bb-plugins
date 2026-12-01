@@ -259,7 +259,7 @@ describe("transfers and status moves during a dispatch or a delivery", () => {
       return {};
     });
     const task = f.card("Work", { status: from });
-    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Default", title: "Executor", liveStatus: "working" });
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Default", title: "Executor", liveStatus: "working", linkOrigin: "manual" });
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: PLAN, summary: "Plan", author });
     f.plans.setState(task.id, "approved", owner);
     await f.call("createPlanNote", { taskId: task.id, kind: "general", body: "Stop." });
@@ -422,8 +422,8 @@ describe("advisory", () => {
 
 describe("notice to executors", () => {
   function executors(setupResult: ReturnType<typeof setup>, taskId: string) {
-    for (const [threadId, liveStatus] of [["thr_executor", "working"], ["thr_author", "working"], ["thr_done", "completed"]] as const)
-      setupResult.store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Default", title: threadId, liveStatus });
+    for (const [threadId, liveStatus, linkOrigin] of [["thr_executor", "working", "manual"], ["thr_author", "working", "discovery"], ["thr_done", "completed", "discovery"]] as const)
+      setupResult.store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Default", title: threadId === "thr_author" ? "EXA-1 reviewer: Example" : threadId, liveStatus, linkOrigin });
   }
 
   it("fires on a new version, owner feedback and setTaskPlanState out of approved, once per executor and never for the changing actor", async () => {
@@ -450,15 +450,15 @@ describe("notice to executors", () => {
     expect(f.sent().slice(sentBefore).map((entry) => entry[0].threadId)).toEqual(["thr_author", "thr_executor"]);
   });
 
-  it("reads who is active from the live thread: an idle linked session is not woken, and an executing Parent-thread link is told", async () => {
+  it("checks the live activity of the executor and leaves a working parent fallback alone", async () => {
     const f = setup("optional", { threads: { thr_idle: { status: "idle" }, thr_parent: { status: "active" }, thr_gone: { deletedAt: 1 } } });
     const task = f.card("Work", { status: "in_progress" });
-    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_idle", presetName: "Default", title: "Idle", liveStatus: "working" });
-    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_parent", presetName: "Parent thread", title: "Parent", liveStatus: "idle" });
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_idle", presetName: "Default", title: "Idle", liveStatus: "working", linkOrigin: "manual" });
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_parent", presetName: "Parent thread", title: "Parent", liveStatus: "idle", linkOrigin: "parent" });
     f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_gone", presetName: "Default", title: "Gone", liveStatus: "working" });
     f.withPlan(task.id, "approved");
     await f.call("saveTaskPlan", { taskId: task.id, summary: "More", author, op: "replace", baseVersion: 1, body: `${PLAN}More.\n` });
-    expect(f.sent().map((entry) => entry[0].threadId)).toEqual(["thr_parent"]);
+    expect(f.sent()).toEqual([]);
   });
 
   it("gives an executor that is also the attempt's submitter exactly one message when the owner requests changes", async () => {

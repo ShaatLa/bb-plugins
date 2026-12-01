@@ -3,6 +3,7 @@ import type { TasksStore } from "../db";
 import { reconcileTaskThreads, reconcileTaskThreadsStrict, threadUnavailable } from "../lifecycle/thread-links";
 import { errorMessage } from "../shared/errors";
 import { isSideChatShapedThread } from "../shared/side-chat";
+import { deliveredTexts } from "../shared/delivered-texts";
 
 interface DeliverCommentInput {
   taskId: string;
@@ -368,12 +369,6 @@ export interface MarkerSearch {
   error?: string;
 }
 
-/** The delivered text of a request: only its text blocks, grouped inputs included, never params or mention metadata. */
-function deliveredTexts(data: unknown): string[] {
-  const record = (data ?? {}) as { input?: unknown; inputGroups?: unknown };
-  const blocks = [...(Array.isArray(record.input) ? record.input : []), ...(Array.isArray(record.inputGroups) ? record.inputGroups.flatMap((group) => (Array.isArray(group) ? group : [])) : [])];
-  return blocks.flatMap((block) => (block && typeof block === "object" && (block as { type?: unknown }).type === "text" && typeof (block as { text?: unknown }).text === "string" ? [(block as { text: string }).text] : []));
-}
 const failure = (error: unknown) => (error instanceof Error ? error.message : String(error));
 
 /**

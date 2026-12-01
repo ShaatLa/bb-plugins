@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { deliverWithReceipt, executorMarker, searchAttentionMarker, type HistoryCursor, type Receipt } from "../steer";
+import { resolveCardExecutor } from "../notices/card-executor";
 import { errorMessage } from "../shared/errors";
 import { managerProblemText, type ManagerLookup } from "../shared/attention";
 import { publishProjectsChanged, publishSettingsChanged } from "../api";
@@ -379,35 +380,31 @@ function createService(bb: BbPluginApi) {
         db.prepare<[string]>("UPDATE manager_attention SET executor_state='sending' WHERE id=? AND executor_state='pending' AND cleared_at IS NULL").run(row.id).changes > 0))();
       if (!group.length) continue;
       const outcomes = new Map(group.map(row => [row.id, "none" as "sent" | "none" | "failed" | "unknown" | "pending"]));
-      const ids = db.prepare<[string], { thread_id: string }>("SELECT DISTINCT thread_id FROM task_threads WHERE task_id=? AND live_status NOT IN ('completed','failed')").all(taskId).map(row => row.thread_id);
       try {
-        const threads = ids.length ? await bb.sdk.threads.list({ threadIds: ids, limit: ids.length, includeHidden: true }) : [];
-        const executors = threads.filter(thread => !thread.archivedAt && !thread.deletedAt);
+        const recipient = await resolveCardExecutor(bb, taskId);
         const fixes: Record<string, string> = { no_active_thread: "continue the work", no_open_pr: "open or link the PR", pr_state_unavailable: "check that the linked PR is reachable", closed_unmerged_pr: "reopen, replace or exclude the closed PR" };
-        for (const thread of executors) {
-          if (!stableLive(trackerId, generation)) break;
-          const rows = group.filter(executorValid);
-          if (!rows.length) break;
+        const rows = group.filter(executorValid);
+        if (recipient.kind === "unknown") {
+          for (const row of rows) outcomes.set(row.id, "pending");
+        } else if (recipient.kind === "executor" && recipient.canRemind && stableLive(trackerId, generation) && rows.length) {
+          const { thread } = recipient;
           const text = `${rows[0]!.task_key} is flagged by Work Board: ${rows.map(row => SIGNAL_TEXT[row.signal] ?? row.signal).join("; ")}. Within 10 minutes: ${rows.map(row => fixes[row.signal]).join("; ")}; or, if you wait for something, \`bb work-board pause ${rows[0]!.task_key} --reason "<why>" --for <duration>\`; or, if you are not working on it, \`bb work-board update ${rows[0]!.task_key} --status todo\`. If the card is already paused, nothing is needed. Otherwise the project manager is told.`;
           const marker = rows.map(row => executorMarker(row.id)).join("\n");
           let guarded = false;
           const receipt = await deliverWithReceipt(bb, thread.id, text, marker, { fresh: true, guard: () => {
-            guarded = !stableLive(trackerId, generation) || !rows.every(row => executorValid(row) && !!db.prepare<[string], { found: number }>("SELECT 1 AS found FROM manager_attention WHERE id=? AND executor_state='sending'").get(row.id));
+            guarded = !recipient.current() || !stableLive(trackerId, generation) || !rows.every(row => executorValid(row) && !!db.prepare<[string], { found: number }>("SELECT 1 AS found FROM manager_attention WHERE id=? AND executor_state='sending'").get(row.id));
             return !guarded;
           } });
           const stale = receipt.outcome === "failed" && receipt.status === 409 && /(?:^|\b)Work Board withdrew a stale reminder for [^\n]+$/.test(receipt.error);
           if (guarded || stale) {
-            // Nothing was accepted by this attempt. Survivors without an earlier possible receipt need one fresh pass.
-            for (const row of rows) if (executorValid(row) && outcomes.get(row.id) !== "sent" && outcomes.get(row.id) !== "unknown") outcomes.set(row.id, "pending");
-            break;
+            // Nothing was accepted by this attempt. Survivors need one fresh pass.
+            for (const row of rows) if (executorValid(row)) outcomes.set(row.id, "pending");
+          } else {
+            const outcome = receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline"
+              ? "sent" : receipt.outcome === "failed" ? "failed" : "unknown";
+            for (const row of rows) outcomes.set(row.id, outcome);
+            if (receipt.outcome === "failed") bb.log.warn(`Executor notice failed for ${thread.id}: ${receipt.error}`);
           }
-          for (const row of rows) {
-            const previous = outcomes.get(row.id);
-            if (receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline") outcomes.set(row.id, "sent");
-            else if (receipt.outcome !== "failed" && previous !== "sent") outcomes.set(row.id, "unknown");
-            else if (receipt.outcome === "failed" && previous !== "sent" && previous !== "unknown") outcomes.set(row.id, "failed");
-          }
-          if (receipt.outcome === "failed") bb.log.warn(`Executor notice failed for ${thread.id}: ${receipt.error}`);
         }
       } catch (error) {
         for (const row of group) if (outcomes.get(row.id) === "none") outcomes.set(row.id, "failed");

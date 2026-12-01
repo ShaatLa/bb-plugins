@@ -1,10 +1,10 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
-import { linkedThreads, threadActivity } from "../plans/notice";
+import { resolveCardExecutor } from "../notices/card-executor";
 import { errorMessage } from "../shared/errors";
 import { planDebtNotice } from "../shared/plan-debt";
 import { deliverWithReceipt, searchAttentionMarker, type Receipt } from "../steer";
-import { dropManagerCopies, expandEvent, openEpisodeDebt, repairPlanDebt, setNotice, setNoticeCursor, unexpandedEvents, unsentNotices, writeDueReminders, type NoticeRow } from "./store";
+import { dropManagerCopies, dropUnsentNotice, expandEvent, openEpisodeDebt, repairPlanDebt, setNotice, setNoticeCursor, unexpandedEvents, unsentNotices, writeDueReminders, type NoticeRow } from "./store";
 import type { HistoryCursor } from "../steer";
 
 const instances = new WeakMap<BbPluginApi, ReturnType<typeof createService>>();
@@ -17,6 +17,7 @@ export function planDebtService(bb: BbPluginApi, tasks: TasksStore): ReturnType<
 }
 
 const isConfirmed = (receipt: Receipt) => receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline";
+const active = (status: string) => status === "active" || status === "starting";
 
 function createService(bb: BbPluginApi, tasks: TasksStore) {
   const db = bb.storage.database();
@@ -31,24 +32,22 @@ function createService(bb: BbPluginApi, tasks: TasksStore) {
   };
 
   /**
-   * Each committed event becomes one notice row per destination: the card's active executors. The manager is not a destination: the 24 h
-   * reminder is for the sessions that can write the plan. The first expansion fixes the candidates (the linked threads at that time); a
-   * thread whose state cannot be read stays pending and is the only thing a later drain looks up again, so nobody is added or replaced after the fact.
+   * Each committed event can become one notice for the card's active executor. The first expansion fixes the candidates;
+   * an incomplete lookup waits without allowing newly attached sessions to become destinations for that event.
    */
   async function expand() {
     for (const event of unexpandedEvents(db)) {
-      const first = event.candidates === null;
-      const candidates = first ? linkedThreads(tasks, event.taskId) : event.candidates!;
-      const destinations = new Set<string>();
-      const pending: string[] = [];
-      for (const threadId of candidates) {
-        const state = await threadActivity(bb, threadId);
-        if (state === "active") destinations.add(threadId);
-        else if (state === "unknown") pending.push(threadId);
+      const candidates = event.candidates ?? tasks.closures.holders(event.taskId);
+      if (!candidates.length) {
+        expandEvent(db, event.episodeId, event.trigger, []);
+        continue;
       }
-      const outstanding = pending.filter((threadId) => !destinations.has(threadId));
-      if (outstanding.length) bb.log.warn(`Plan debt ${event.trigger} reminder of ${event.taskId}: could not read ${outstanding.join(", ")}; it will be retried`);
-      expandEvent(db, event.episodeId, event.trigger, [...destinations], outstanding);
+      const executor = await resolveCardExecutor(bb, event.taskId);
+      const pending = executor.kind === "unknown" || (executor.kind === "executor" && !executor.current());
+      const destinations = executor.kind === "executor" && !pending && active(executor.thread.status) && candidates.includes(executor.thread.id)
+        ? [executor.thread.id] : [];
+      if (pending) bb.log.warn(`Plan debt ${event.trigger} reminder of ${event.taskId}: executor lookup incomplete; it will be retried`);
+      expandEvent(db, event.episodeId, event.trigger, destinations, pending ? candidates : []);
     }
   }
 
@@ -75,13 +74,20 @@ function createService(bb: BbPluginApi, tasks: TasksStore) {
   }
 
   async function send(notice: NoticeRow) {
+    const executor = await resolveCardExecutor(bb, notice.taskId);
+    if (executor.kind === "unknown") return;
+    if (executor.kind !== "executor" || executor.thread.id !== notice.destination) {
+      dropUnsentNotice(db, notice);
+      return;
+    }
+    if (!active(executor.thread.status)) return;
     const text = textOf(notice);
     if (text === null) return;
     setNotice(db, notice, "sending", { attempt: true });
     let receipt: Receipt;
     try {
       // Its own queue row, never appended to a notice (an answer, say) that is still queued; and only while this episode is still the one that is open.
-      receipt = await deliverWithReceipt(bb, notice.destination, text, notice.marker, { fresh: true, guard: () => openEpisodeDebt(db, notice.episodeId) !== null });
+      receipt = await deliverWithReceipt(bb, notice.destination, text, notice.marker, { fresh: true, guard: () => executor.current() && openEpisodeDebt(db, notice.episodeId) !== null });
     } catch (error) {
       // An exception after a possible write is never a failure: the marker search decides later.
       receipt = { outcome: "unknown", error: errorMessage(error) };

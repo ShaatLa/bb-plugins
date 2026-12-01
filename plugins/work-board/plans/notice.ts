@@ -5,6 +5,7 @@ import type { PlanState } from "../shared/plan";
 import { buildLeftApprovedNotice } from "../shared/plan-notes";
 import { inWorkNow } from "../shared/workflow-policy";
 import { notifyThread } from "../steer";
+import { resolveCardExecutor } from "../notices/card-executor";
 
 /**
  * A plan left `approved` while its card is in the work zone: the linked threads that are executing now hear about
@@ -18,30 +19,6 @@ export function cardInWork(tasks: TasksStore, taskId: string): boolean {
   return Boolean(task && project && inWorkNow(project, task.status));
 }
 
-/**
- * Whether a thread is executing now, read from the live thread, not from a link: a link's name or stored state says nothing about whether
- * it is running. A thread the platform confirms gone, archived or idle is `inactive`; any other failed lookup is `unknown`, because that
- * thread's state is not known, which is not the same as inactive.
- */
-export async function threadActivity(bb: BbPluginApi, threadId: string): Promise<"active" | "inactive" | "unknown"> {
-  try {
-    const thread = await bb.sdk.threads.get({ threadId });
-    return thread.archivedAt == null && thread.deletedAt == null && (thread.status === "active" || thread.status === "starting") ? "active" : "inactive";
-  } catch (error) {
-    return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "inactive" : "unknown";
-  }
-}
-
-/** The card's linked thread ids, each once. */
-export const linkedThreads = (tasks: TasksStore, taskId: string): string[] => [...new Set(tasks.listTaskThreads(taskId).map((link) => link.threadId))];
-
-/** The executors that can be told now; a thread whose lookup failed cannot be told either. */
-export async function activeExecutors(bb: BbPluginApi, tasks: TasksStore, taskId: string, skip: ReadonlySet<string | null> = new Set()): Promise<string[]> {
-  const active: string[] = [];
-  for (const threadId of linkedThreads(tasks, taskId)) if (!skip.has(threadId) && (await threadActivity(bb, threadId)) === "active") active.push(threadId);
-  return active;
-}
-
 export async function noticeLeftApproved(
   bb: BbPluginApi,
   tasks: TasksStore,
@@ -50,13 +27,14 @@ export async function noticeLeftApproved(
   const task = tasks.getTask(input.taskId);
   const project = task && tasks.getProject(task.projectId);
   if (!task || !project || !(input.inWork ?? inWorkNow(project, task.status))) return;
-  const threads = await activeExecutors(bb, tasks, task.id, new Set([input.changedBy, ...(input.exclude ?? [])]));
+  const executor = await resolveCardExecutor(bb, task.id);
+  if (executor.kind !== "executor") return;
+  const { thread } = executor;
+  if ((thread.status !== "active" && thread.status !== "starting") || thread.id === input.changedBy || input.exclude?.includes(thread.id)) return;
   const text = buildLeftApprovedNotice({ taskKey: task.key, version: input.version, state: input.state, reason: input.reason });
-  for (const threadId of threads) {
-    try {
-      await notifyThread(bb, threadId, text);
-    } catch (error) {
-      bb.log.warn(`failed to tell ${threadId} that the plan of ${task.key} left approval: ${errorMessage(error)}`);
-    }
+  try {
+    await notifyThread(bb, thread.id, text, executor.current);
+  } catch (error) {
+    bb.log.warn(`failed to tell ${thread.id} that the plan of ${task.key} left approval: ${errorMessage(error)}`);
   }
 }

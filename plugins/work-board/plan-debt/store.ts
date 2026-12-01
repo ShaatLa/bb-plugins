@@ -12,6 +12,12 @@ export interface NoticeRow {
 }
 export interface PendingEvent { episodeId: number; trigger: string; taskId: string; projectId: string; /** Executor threads whose state is still unread; null before the first expansion fixed the recipients. */ candidates: string[] | null }
 
+/** Only discard notice rows that have no possible delivery. */
+export function dropUnsentNotice(db: Database, notice: NoticeRow): void {
+  db.prepare("DELETE FROM plan_debt_notices WHERE episode_id=? AND trigger=? AND destination=? AND state IN ('pending','failed')")
+    .run(notice.episodeId, notice.trigger, notice.destination);
+}
+
 const CARD = `SELECT t.id, t.project_id, t.type, t.status, t.archived_at, p.planning, p.statuses, p.workflow_policy, pl.state AS plan_state
   FROM tasks t JOIN projects p ON p.id = t.project_id LEFT JOIN task_plans pl ON pl.task_id = t.id`;
 type CardRow = { id: string; project_id: string; type: string; status: string; archived_at: string | null; planning: string | null; statuses: string | null; workflow_policy: string | null; plan_state: PlanState | null };

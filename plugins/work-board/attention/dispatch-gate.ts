@@ -6,6 +6,7 @@ import { isClosedStatus } from "../shared/workflow-policy";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 import { registerRecoveryWait } from "./recovery-wait";
+import { resolveCardExecutor } from "../notices/card-executor";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
@@ -25,18 +26,18 @@ const occurrenceIds = (text: string) => [...text.matchAll(MARKER)].map((match) =
  * A reminder is valid while at least one occurrence it names is open and its card is neither paused, closed nor archived.
  * Paused is read as the attention scan reads it: an applied pause that has not run out.
  */
-export function reminderCard(db: Database, text: string): { valid: boolean; key: string } {
+export function reminderCard(db: Database, text: string): { valid: true; taskId: string; key: string } | { valid: false; key: string } {
   const now = new Date().toISOString();
   let key = "";
   for (const id of occurrenceIds(text)) {
-    const row = db.prepare<[string, string], { task_key: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(
-      `SELECT o.task_key, o.cleared_at, t.status, t.archived_at, p.workflow_policy,
+    const row = db.prepare<[string, string], { task_id: string; task_key: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(
+      `SELECT o.task_id, o.task_key, o.cleared_at, t.status, t.archived_at, p.workflow_policy,
         EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=o.task_id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused
        FROM manager_attention o LEFT JOIN tasks t ON t.id=o.task_id LEFT JOIN projects p ON p.id=t.project_id WHERE o.id=?`).get(now, id);
     if (!row) continue;
     key ||= row.task_key;
     if (row.cleared_at === null && row.status !== null && !row.archived_at && !row.paused
-      && !isClosedStatus({ workflowPolicy: row.workflow_policy === null ? null : JSON.parse(row.workflow_policy) }, row.status)) return { valid: true, key };
+      && !isClosedStatus({ workflowPolicy: row.workflow_policy === null ? null : JSON.parse(row.workflow_policy) }, row.status)) return { valid: true, taskId: row.task_id, key };
   }
   return { valid: false, key };
 }
@@ -91,13 +92,14 @@ export function registerDispatchGate(bb: BbPluginApi): void {
 
   const isReminder = (text: string, origin: string | null) => origin === bb.pluginId && isExecutorReminderText(text);
 
-  async function purge(threadId: string, rows: { id: string; key: string }[]): Promise<void> {
+  async function purge(threadId: string, rows: { id: string; key: string; state: string }[]): Promise<void> {
     let removed = false;
     for (const row of rows) {
       try {
         await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: row.id });
         removed = true;
         passes.delete(row.id);
+        if (row.state === "unknown") bb.log.info(`Withdrew an unverifiable executor reminder for ${row.key} to release queued input for ${threadId}`);
       } catch (error) {
         bb.log.warn(`stale_reminder_delete_failed card=${row.key} thread=${threadId}: ${errorMessage(error)}`);
       } finally { deleting.delete(row.id); }
@@ -135,31 +137,54 @@ export function registerDispatchGate(bb: BbPluginApi): void {
         return { action: "wait", reason: "removing a stale Work Board notice", sendAt: Date.now() + REMINDER_BACKOFF_MS[Math.min(pass, REMINDER_BACKOFF_MS.length) - 1]! };
       }
     }
+    const executors = new Map<string, ReturnType<typeof resolveCardExecutor>>();
+    const reminder = async (text: string) => {
+      const card = reminderCard(db, text);
+      if (!card.valid) return { state: "stale", key: card.key } as const;
+      let pending = executors.get(card.taskId);
+      if (!pending) {
+        pending = resolveCardExecutor(bb, card.taskId);
+        executors.set(card.taskId, pending);
+      }
+      const executor = await pending;
+      if (executor.kind === "unknown" || (executor.kind === "executor" && !executor.current()))
+        return { state: "unknown", key: card.key } as const;
+      const state = executor.kind === "executor" && executor.thread.id === ctx.thread.id ? "valid" : "stale";
+      return { state, key: card.key } as const;
+    };
+    const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
       if (!isReminder(ctx.input.text, ctx.originPluginId)) return admitFresh(ctx, true);
-      const { valid, key } = reminderCard(db, ctx.input.text);
-      return valid ? admitFresh(ctx, false) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
+      const { state, key } = await reminder(ctx.input.text);
+      if (state === "unknown") return cannotCheck;
+      return state === "valid" ? admitFresh(ctx, false) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
     }
-    const stale: { id: string; key: string }[] = [];
-    let real = false;
-    for (const row of ctx.queuedMessages) {
+    // Resolve the cards together so a mixed queue still fits inside the dispatch hook's read budget.
+    const decisions = await Promise.all(ctx.queuedMessages.map(async row => {
       const text = rowText(row);
-      if (!isReminder(text, row.originPluginId)) { real = true; continue; }
-      const { valid, key } = reminderCard(db, text);
-      if (!valid) stale.push({ id: row.id, key });
-    }
-    if (!stale.length) return admitFresh(ctx, real);
+      if (!isReminder(text, row.originPluginId)) return { state: "real", key: "", id: row.id } as const;
+      return { ...(await reminder(text)), id: row.id };
+    }));
+    const real = decisions.some(row => row.state === "real");
+    // Core asks for one decision for the claimed group. An unverifiable reminder on
+    // its own can wait. In a mixed group, withdraw only our advisory row so the real
+    // input can proceed on the next pass.
+    const withdrawals = decisions.filter(row => row.state === "stale" || (real && row.state === "unknown"));
+    if (!withdrawals.length) return decisions.some(row => row.state === "unknown") ? cannotCheck : admitFresh(ctx, real);
     const schedule = real ? MIXED_BACKOFF_MS : REMINDER_BACKOFF_MS;
     let pass = 0;
-    for (const row of stale) {
+    for (const row of withdrawals) {
       const count = (passes.get(row.id) ?? 0) + 1;
       passes.set(row.id, count);
       pass = Math.max(pass, count);
     }
-    const fresh = stale.filter((row) => !deleting.has(row.id));
+    const fresh = withdrawals.filter((row) => !deleting.has(row.id));
     for (const row of fresh) deleting.add(row.id);
     if (fresh.length) void purge(ctx.thread.id, fresh).catch((error) => bb.log.warn(`stale_reminder_purge_failed thread=${ctx.thread.id}: ${errorMessage(error)}`));
-    return { action: "wait", reason: "removing a stale Work Board reminder", sendAt: Date.now() + schedule[Math.min(pass, schedule.length) - 1]! };
+    const reason = withdrawals.some(row => row.state === "unknown")
+      ? "removing an unverifiable Work Board reminder"
+      : "removing a stale Work Board reminder";
+    return { action: "wait", reason, sendAt: Date.now() + schedule[Math.min(pass, schedule.length) - 1]! };
   }
 
   /** Real input that starts a turn ends the manual and background pauses of every card linked to the thread. */

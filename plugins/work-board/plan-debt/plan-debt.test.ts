@@ -48,9 +48,9 @@ function setupDebt() {
   };
   const card = (title: string, status = "in_progress") => store.tasks.createTask({ projectId: tracker.id, title, status });
   const require = () => store.tasks.updateProject(tracker.id, { planning: "required" });
-  const executor = (taskId: string, threadId = "thr_worker") => {
-    store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Worker", title: "W", liveStatus: "working" });
-    threads.threads.set(threadId, { status: "active" });
+  const executor = (taskId: string, threadId = "thr_worker", parent?: string) => {
+    store.tasks.upsertTaskThread({ taskId, threadId, presetName: "Worker", title: "W", liveStatus: "working", linkOrigin: parent ? "discovery" : "manual" });
+    threads.threads.set(threadId, { status: "active", ...(parent ? { parent } : {}) });
   };
   const withPlan = (taskId: string, state: "draft" | "in_review" | "approved") => {
     plans.save({ taskId, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
@@ -212,21 +212,22 @@ describe("the 24 h reminder", () => {
     expect(f.notices()).toMatchObject([{ destination: "thr_worker", state: "sent" }]);
   });
 
-  it("retries only the destination that failed", async () => {
+  it("retries the executor's failed delivery without waking an attached helper", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id);
-    f.executor(task.id, "thr_second");
+    f.executor(task.id, "thr_second", "thr_worker");
     f.require();
     f.age(25);
-    const failing = f.failSendsTo("thr_second", 400);
+    const failing = f.failSendsTo("thr_worker", 400);
     await f.service.scan();
     const byDestination = () => Object.fromEntries(f.notices().map((row) => [row.destination, [row.state, row.attempts]]));
-    expect(byDestination()).toEqual({ thr_worker: ["sent", 1], thr_second: ["failed", 1] });
+    expect(byDestination()).toEqual({ thr_worker: ["failed", 1] });
     failing.restore();
     await f.service.scan();
-    expect(byDestination()).toEqual({ thr_worker: ["sent", 1], thr_second: ["sent", 2] });
+    expect(byDestination()).toEqual({ thr_worker: ["sent", 2] });
     expect(f.reminders("thr_worker")).toHaveLength(1);
+    expect(f.reminders("thr_second")).toEqual([]);
   });
 
   it("sends one message to a manager that is also an executor", async () => {
@@ -240,7 +241,7 @@ describe("the 24 h reminder", () => {
     expect(f.reminders(MANAGER)[0]).toContain("Submit the plan for review");
   });
 
-  it("keeps the wording of a retry when the link of its executor is gone", async () => {
+  it("drops the unsent retry when the executor has detached", async () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id);
@@ -251,8 +252,8 @@ describe("the 24 h reminder", () => {
     f.db.prepare("DELETE FROM task_threads WHERE thread_id = 'thr_worker'").run();
     failing.restore();
     await f.service.scan();
-    expect(f.reminders("thr_worker")).toHaveLength(1);
-    expect(f.reminders("thr_worker")[0]).toContain("bb work-board plan submit ATT-1");
+    expect(f.reminders("thr_worker")).toEqual([]);
+    expect(f.notices()).toEqual([]);
     expect(f.reminders(MANAGER)).toEqual([]);
   });
 
@@ -542,7 +543,7 @@ describe("reminder delivery", () => {
     const f = setupDebt();
     const task = f.card("Debt"), idle = f.card("Idle");
     f.executor(task.id, "thr_one");
-    f.executor(task.id, "thr_two");
+    f.executor(task.id, "thr_two", "thr_one");
     f.db.prepare("DELETE FROM attention_manager").run();
     f.require();
     const { question } = await f.ask(task.id);
@@ -550,15 +551,15 @@ describe("reminder delivery", () => {
     let outage = true;
     f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (outage && args.threadId === "thr_two") throw new Error("host unreachable"); return get(args as never); });
     await f.answer(question);
-    // The thread that could be read was told; the unread one is not lost.
-    expect(f.reminders("thr_one")).toHaveLength(1);
+    // The lookup must finish before the executor can be identified.
+    expect(f.reminders("thr_one")).toEqual([]);
     expect(f.reminders("thr_two")).toEqual([]);
     expect(f.db.prepare<[], { expanded: number }>("SELECT expanded FROM plan_debt_events").get()).toEqual({ expanded: 0 });
     await f.service.scan();
-    expect(f.reminders("thr_one")).toHaveLength(1);
+    expect(f.reminders("thr_one")).toEqual([]);
     outage = false;
     await f.service.scan();
-    expect(f.reminders("thr_two")).toHaveLength(1);
+    expect(f.reminders("thr_two")).toEqual([]);
     expect(f.reminders("thr_one")).toHaveLength(1);
     expect(f.db.prepare<[], { expanded: number }>("SELECT expanded FROM plan_debt_events").get()).toEqual({ expanded: 1 });
     expect(idle.id).toBeTruthy();
@@ -568,7 +569,7 @@ describe("reminder delivery", () => {
     const f = setupDebt();
     const task = f.card("Debt");
     f.executor(task.id, "thr_one");
-    f.executor(task.id, "thr_two");
+    f.executor(task.id, "thr_two", "thr_one");
     f.require();
     f.age(25);
     const get = f.threads.sdk.threads.get;
@@ -576,14 +577,15 @@ describe("reminder delivery", () => {
     f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (outage && args.threadId === "thr_two") throw new Error("host unreachable"); return get(args as never); });
     await f.service.scan();
     expect(f.reminders(MANAGER)).toEqual([]);
-    expect(f.reminders("thr_one")).toHaveLength(1);
-    expect((await f.cli("show", task.key, "--json")).planDebt.pendingLookups).toMatchObject([{ trigger: "24h", threads: ["thr_two"] }]);
+    expect(f.reminders("thr_one")).toEqual([]);
+    expect((await f.cli("show", task.key, "--json")).planDebt.pendingLookups).toMatchObject([{ trigger: "24h", threads: ["thr_one", "thr_two"] }]);
     // Between drains the manager is replaced and a new worker attaches.
     f.db.prepare("UPDATE attention_manager SET manager = 'thr_manager2'").run();
+    f.db.prepare("DELETE FROM task_threads WHERE task_id=?").run(task.id);
     f.executor(task.id, "thr_new");
     outage = false;
     await f.service.scan();
-    expect(f.reminders("thr_two")).toHaveLength(1);
+    expect(f.reminders("thr_two")).toEqual([]);
     expect(f.reminders("thr_manager2")).toEqual([]);
     expect(f.reminders("thr_new")).toEqual([]);
     expect(f.reminders(MANAGER)).toEqual([]);

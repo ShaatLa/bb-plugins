@@ -84,7 +84,7 @@ A plan needs an approval before work starts. The author names the approver when 
 
 - **What it is.** A card has plan debt when its project requires planning, it is not an epic, not archived and not closed (Done, the configured done status, canceled), it is in the work zone, and its plan is missing or not approved (a card already in progress when planning became required, a plan that left approval, a status marked later). Nothing blocks the card; it just has to catch up. Episodes are recorded at the committed change (start, end), and the install backfills existing debt with the install time as its start.
 - **Where it shows.** A `plan-debt` advisory (`Plan debt since …: plan v2 is draft. Submit it for review: bb work-board plan submit KEY --reviewer …`) in `show`, `list --json` and the card, and `planDebt` in `show --json` (`since`, `planVersion`, `planState`, and the reminders still owed with their state). `bb work-board list --plan-debt` lists the cards with debt (the same `planDebt` filter on the `listTasks` RPC).
-- **Reminders.** The card's active executors get one message each when an owner decision is answered on the card, when a PR link is confirmed (the `pr link` result also carries a `note`) and after 24 h in debt. The manager is not told: the 24 h reminder goes to the sessions that can write the plan. After the upgrade, an older version's unsent 24 h rows (`pending` or `failed`) follow one rule: a row stays only if its destination is linked to the card now (a manager linked to the card is a current executor), and every other one is deleted with a log line; an executor unlinked since is not reminded, and `sending` and `unknown` rows go to the settle path. Each reminder is a durable outbox row with its own receipt: a definite failure is retried on the next 10-minute scan, an unknown outcome is searched for and never resent blindly, and the rows stop when the debt ends. A new episode reminds again.
+- **Reminders.** Work Board reminds the card's active executor when an owner decision is answered on the card, when a PR link is confirmed (the `pr link` result also carries a `note`) and after 24 h in debt. An unsent reminder (`pending` or `failed`) stays only while its destination is still the card's executor. Each reminder is a durable outbox row with its own receipt. A definite failure is retried on the next 10-minute scan. Work Board checks for delivery of `sending` and `unknown` rows before taking further action. The rows stop when the debt ends, and a new episode can remind again.
 
 ## Work queue per executor thread
 
@@ -134,6 +134,14 @@ Work Board watches for cards whose status looks stale and shows them on the boar
 - **Receipts.** Every send is an attempt with a batch marker and a proven outcome: `appended` (merged into the manager's queued message), `queued`, `inline` (accepted-input event seen), or `failed`/`unknown`. An `unknown` attempt is never resent by itself: the settings list it under **Notices with an unknown outcome** with **Accept the loss**, and with **Send again** while notices are on and the notice still has a card to send. A late receipt is still recorded, and an unknown attempt does not hold a switch-off.
 - **Repository check reports.** While notices are on, the repository checks runner drops the script's `ACTION stale-status` lines from the findings it shows (the summary action count is lowered to match, and an exit 1 with nothing else left is a quiet run), so the board and the status do not say it twice.
 - **Local only.** The switch, the ledger and the manager setting are never exported, and an import never changes them.
+
+### Automatic card alerts
+
+Work Board sends executor reminders and automatic plan alerts to one provable executor per card. Same-card descendants and reviewers keep their attachments. Assignment records, independent manual attachments and same-card ancestry establish who holds the card.
+
+For projects that launch independent workers outside Work Board, set the role labels that identify their card holders with `bb work-board config set executorHolderRoles '["worker","specialist"]' --project EXA`. With the setting empty, a title-discovered worker needs assignment or ancestry evidence. With roles configured, Work Board uses the role on the first line of the card-scoped initial brief, then the role after the card key in the title if the brief has none. It sends only when one executor qualifies.
+
+An executor reminder already in the queue is checked again before delivery. A reminder whose recipient cannot be verified waits on its own. In a dispatch that also carries other input, Work Board withdraws its unverifiable reminder so the other input can proceed.
 
 ### Notices for failed sessions
 

@@ -166,7 +166,7 @@ describe("status flags", () => {
 describe("executor notices do not depend on the gate", () => {
   function inProgressWithExecutor(f: ReturnType<typeof setup>, status = "in_progress") {
     const task = f.card("Work", { status });
-    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Default", title: "Executor", liveStatus: "working" });
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_executor", presetName: "Default", title: "Executor", liveStatus: "working", linkOrigin: "manual" });
     f.plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
     f.plans.setState(task.id, "approved", owner);
     return task;
@@ -191,7 +191,7 @@ describe("executor notices do not depend on the gate", () => {
     await invalidate(f, working.id);
     expect(f.sent()).toEqual([]);
     const done = f.card("Finished", { status: "done" });
-    f.store.tasks.upsertTaskThread({ taskId: done.id, threadId: "thr_finisher", presetName: "Default", title: "Finisher", liveStatus: "working" });
+    f.store.tasks.upsertTaskThread({ taskId: done.id, threadId: "thr_finisher", presetName: "Default", title: "Finisher", liveStatus: "working", linkOrigin: "manual" });
     f.plans.save({ taskId: done.id, op: "replace", baseVersion: 0, body: "# Plan\n", summary: "Plan", author });
     f.plans.setState(done.id, "approved", owner);
     await invalidate(f, done.id);

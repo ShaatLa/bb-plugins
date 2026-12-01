@@ -1324,6 +1324,10 @@ export const MIGRATIONS = [
      retry_of_turn_request_id TEXT NOT NULL,
      PRIMARY KEY (thread_id, retry_of_turn_request_id)
    );`,
+  `CREATE TABLE IF NOT EXISTS executor_holder_roles (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     roles TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

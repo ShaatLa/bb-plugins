@@ -7,7 +7,7 @@ it("delivers to the executor before allowing a manager claim", async () => {
   const f = setup();
   await goLive(f);
   const task = f.card("Example");
-  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
   f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   setPauseMode(f.db, f.tracker.id, "on");
   f.makeEligible();
@@ -41,7 +41,7 @@ it("keeps an uncertain send after switching off during delivery", async () => {
   const f = setup();
   await goLive(f);
   const task = f.card("Example");
-  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
   f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   setPauseMode(f.db, f.tracker.id, "on");
   f.makeEligible();

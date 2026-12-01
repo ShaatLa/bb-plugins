@@ -16,7 +16,7 @@ const text = (body: string) => [{ type: "text" as const, text: body, mentions: [
 async function reminded(f: Fixture, title = "Example") {
   await goLive(f);
   const task = f.card(title);
-  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
   f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: THREAD, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   setPauseMode(f.db, f.tracker.id, "on");
   f.makeEligible();
@@ -39,6 +39,39 @@ const pauses = (f: Fixture) => f.db.prepare<[], { n: number }>("SELECT count(*) 
 const lastEnd = (f: Fixture) => f.db.prepare("SELECT end_reason FROM pause_log WHERE event='end' ORDER BY id DESC").get();
 const wait = (reason = "removing a stale Work Board reminder") => ({ action: "wait", reason, sendAt: expect.any(Number) });
 const delay = (decision: unknown) => (decision as { sendAt: number }).sendAt - Date.now();
+
+it("withdraws a legacy reminder addressed to a reader while preserving their real input", async () => {
+  const f = setup();
+  const { task, row } = await reminded(f);
+  const reader = "thr_reader";
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: reader, title: `${task.key} reader: Check the result`, presetName: "Agent", liveStatus: "idle", linkOrigin: "discovery" });
+  f.threads.threads.set(reader, { parent: THREAD });
+  const legacy = f.threads.addRow(reader, row.content[0]!.text, "work-board");
+  const user = f.threads.addRow(reader, "Review these changes", "user-origin");
+  const g = gate(f);
+  const decide = (rows: Parameters<typeof g.rowOf>[0][]) =>
+    g.hook(makeMessageDispatchHookContext({ thread: { id: reader }, queuedMessages: rows.map(candidate => g.rowOf(candidate)) }));
+  expect(await decide([legacy, user])).toMatchObject(wait());
+  await vi.waitFor(() => expect(f.threads.rows.map(candidate => candidate.id)).not.toContain(legacy.id));
+  expect(f.threads.rows.map(candidate => candidate.id)).toContain(user.id);
+  expect(await decide([user])).toEqual({ action: "proceed" });
+  await f.dispose();
+});
+
+it("keeps an unverifiable reminder alone and withdraws it when real input needs to proceed", async () => {
+  const f = setup();
+  const { row } = await reminded(f);
+  const g = gate(f);
+  f.threads.getError = new Error("Temporary lookup failure");
+  expect(await g.queued([g.rowOf(row)])).toMatchObject(wait("Work Board cannot check the reminder recipient"));
+  expect(f.threads.deletes).toBe(0);
+
+  const user = g.user();
+  expect(await g.queued([g.rowOf(row), g.rowOf(user)])).toMatchObject(wait("removing an unverifiable Work Board reminder"));
+  await vi.waitFor(() => expect(f.threads.rows.map(candidate => candidate.id)).toEqual([user.id]));
+  expect(await g.queued([g.rowOf(user)])).toEqual({ action: "proceed" });
+  await f.dispose();
+});
 
 it("deletes a queued reminder whose card was paused, never delivers it, and keeps the pause", async () => {
   const f = setup();
@@ -142,7 +175,7 @@ it("removes only the stale reminder of two cards and lets the valid one through"
   const f = setup();
   const first = await reminded(f, "First");
   const second = f.card("Second");
-  f.store.tasks.upsertTaskThread({ taskId: second.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle" });
+  f.store.tasks.upsertTaskThread({ taskId: second.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
   f.makeEligible();
   await f.service.drain();
   const rows = f.threads.rows.filter((candidate) => candidate.content[0]!.text.includes("work-board-executor:"));
@@ -242,7 +275,7 @@ it("keeps a reminder as its own queue row and merges nothing into it", async () 
   await goLive(f);
   const other = f.threads.addRow(THREAD, "[bb message from plugin:work-board]\n\nearlier notice");
   const task = f.card("Example");
-  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
   f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: THREAD, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   setPauseMode(f.db, f.tracker.id, "on");
   f.makeEligible();
