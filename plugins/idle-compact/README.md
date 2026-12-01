@@ -56,8 +56,9 @@ thread.
   the compaction's turn ends, and runs on the compacted context.
 - The hook waits up to 2 s for marking in progress, within its 9.5 s response budget.
   If marking takes longer, the hook logs a warning and lets that message proceed.
-- A dispatch carrying only Work Board input or only Agent Hub input to a thread in
-  error leaves the mark available while a live retry is listed in its queue. A due
+- Work Board, Agent Hub, and Slots notices leave the mark available when the attempted
+  dispatch comes entirely from one of those plugins, carries no retry input, and
+  targets a thread in error with a live retry listed in its queue. A due
   row still counts. bb keeps claimed rows out of that listing and protects them from
   supersession during the claim.
 - If that queue read fails or takes longer than 1 s, the notice stays visibly queued

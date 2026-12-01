@@ -26,8 +26,9 @@ compaction within 9.5 s (it has taken under a second); a slower acceptance can d
 retry, and the log then has a warning that the thread may not resume on its own. Resume it
 by hand then.
 
-A dispatch carrying only Work Board input or only Agent Hub input to a thread in error
-leaves the mark available while the sender holds the message behind a listed retry.
+Work Board, Agent Hub, and Slots notices leave the mark available when the attempted
+dispatch comes entirely from one of those plugins, carries no retry input, and
+targets a thread in error with a live retry listed in its queue.
 If bb cannot read the queue, the message stays visibly queued for verification with a
 fresh check every 60 s, including after a restart. A successful read with no booked retry
 takes the ordinary compaction path. A thread that changes state during the read gets a

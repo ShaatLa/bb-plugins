@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-idle-compact",
-  "version": "0.7.0",
+  "version": "0.8.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -9,7 +9,7 @@
   },
   "bb": {
     "name": "Idle Compact",
-    "description": "Compacts a Claude Code thread idle for 50 minutes while its prompt cache is still warm, any thread whose context reaches a set share of the window (default 80%) before its next message or after 50 minutes idle, and a failed thread before its next message. Respects Work Board and Agent Hub recovery waits. Adds a Compact button to the thread header.",
+    "description": "Compacts a Claude Code thread idle for 50 minutes while its prompt cache is still warm, any thread whose context reaches a set share of the window (default 80%) before its next message or after 50 minutes idle, and a failed thread before its next message. Respects Work Board, Agent Hub, and Slots recovery waits. Adds a Compact button to the thread header.",
     "branding": {
       "icon": "Minimize2"
     },

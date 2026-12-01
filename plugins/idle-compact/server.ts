@@ -22,7 +22,7 @@ const MARK_MS = 2_000;
 const RETRY_LOOKUP_MS = 1_000;
 const VERIFY_DELAY_MS = 60_000;
 const VERIFY_WARN_MS = 5 * 60_000;
-const recoverySenderNames = { "work-board": "Work Board", "agent-hub": "Agent Hub" } as const;
+const recoverySenderNames = { "work-board": "Work Board", "agent-hub": "Agent Hub", slots: "Slots" } as const;
 type RecoverySender = keyof typeof recoverySenderNames;
 // The longest a failed thread's next message waits for its compaction: the longest seen took 228 s.
 export const HOLD_MS = 5 * 60_000;
@@ -119,6 +119,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   const verification = {
     "work-board": new Map<string, Verification>(),
     "agent-hub": new Map<string, Verification>(),
+    slots: new Map<string, Verification>(),
   };
   const resetVerification = (threadId: string) => {
     for (const observations of Object.values(verification)) observations.delete(threadId);
@@ -341,7 +342,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     if (!config.enabled) return decide(context);
     const sender = queuedMessages.length ? queuedMessages[0].originPluginId : originPluginId;
     if (thread.status === "error" && hasFailureDecision(thread.id) &&
-      (sender === "work-board" || sender === "agent-hub") &&
+      (sender === "work-board" || sender === "agent-hub" || sender === "slots") &&
       queuedMessages.every(row => row.originPluginId === sender && row.payload.kind !== "retry") &&
       (sender !== "agent-hub" || !isAgentHubDraft(context))) {
       return afterRetryLookup(context, started, sender);

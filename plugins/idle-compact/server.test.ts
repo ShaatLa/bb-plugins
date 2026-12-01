@@ -202,24 +202,31 @@ it("proceeds with a warning when marking takes longer than two seconds", async (
 describe.each([
   { sender: "work-board", name: "Work Board" },
   { sender: "agent-hub", name: "Agent Hub" },
+  { sender: "slots", name: "Slots" },
 ])("$name recovery", ({ sender, name }) => {
   const VERIFY = `Idle Compact is verifying the ${name} retry queue`;
   const warning = `Compact thr_a: ${name} retry queue still unavailable; its message waits for verification`;
   const noticeRow = makeQueueEntry({ id: "queued_notice", threadId: "thr_a", originPluginId: sender });
   const inlineNotice = { originPluginId: sender };
-  const queuedNotice = { queuedMessages: [noticeRow] };
+  const queuedNotice = { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_second_notice" }] };
   it.each([
-    ["scheduled (inline)", inlineNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
-    ["scheduled (queued)", queuedNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
-    ["failed-retrying (inline)", inlineNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
-    ["failed-retrying", queuedNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
-    ["due (inline)", inlineNotice, { state: "scheduled", sendAt: T0 - 1 }],
-    ["due (queued)", queuedNotice, { state: "scheduled", sendAt: T0 - 1 }],
-  ] as const)("preserves the mark when the sender holds for a %s retry", async (_case, notice, booking) => {
+    ["scheduled (inline)", inlineNotice, [{ state: "scheduled", sendAt: T0 + 1_000 }]],
+    ["scheduled (queued)", queuedNotice, [{ state: "scheduled", sendAt: T0 + 1_000 }]],
+    ["failed-retrying (inline)", inlineNotice, [{ state: "failed_retrying", sendAt: T0 + 1_000 }]],
+    ["failed-retrying (queued)", queuedNotice, [{ state: "failed_retrying", sendAt: T0 + 1_000 }]],
+    ["due (inline)", inlineNotice, [{ state: "scheduled", sendAt: T0 - 1 }]],
+    ["due (queued)", queuedNotice, [{ state: "scheduled", sendAt: T0 - 1 }]],
+    ["with no sendAt", queuedNotice, [{ state: "failed_retrying", sendAt: null }]],
+    ["due alongside a future booking", queuedNotice, [
+      { state: "failed_retrying", sendAt: T0 - 1 },
+      { state: "scheduled", sendAt: T0 + 1_000 },
+    ]],
+  ] as const)("preserves the mark when the sender holds for a %s retry", async (_case, notice, bookings) => {
     const h = await setup({ status: "error" });
     const timeline = deferred();
     h.state.timeline = timeline.promise.then(() => undefined);
-    h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), ...booking })];
+    h.state.queue = bookings.map((booking, index) =>
+      makeQueueEntry({ threadId: "thr_a", ...retryRow(`queued_retry_${index}`), ...booking }));
     const failure = h.emit("thread.failed");
     expect(await h.send(notice)).toEqual({ action: "proceed" });
     timeline.resolve();
@@ -251,9 +258,10 @@ describe.each([
   it.each([
     ["another plugin", { originPluginId: "example-notices" }],
     ["mixed origins", { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: "example-notices" }] }],
-    ["Work Board and Agent Hub together", {
-      queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: sender === "work-board" ? "agent-hub" : "work-board" }],
-    }],
+    ...["work-board", "agent-hub", "slots"].filter(other => other !== sender).map(other => [
+      `another recovery sender (${other})`,
+      { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: other }] },
+    ] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]]),
     ["missing origin", { queuedMessages: [{ ...noticeRow, originPluginId: null }] }],
     ["a claimed retry in the batch with sender origin", {
       queuedMessages: [noticeRow, makeQueueEntry({ threadId: "thr_a", ...retryRow(), originPluginId: sender, state: "claimed" })],
@@ -397,7 +405,12 @@ describe.each([
     expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
   });
 
-  it.each(["success", "failure"] as const)("rechecks a stale %s after recovery without changing the new verification warning", async outcome => {
+  it.each([
+    ["thread.active", "success"],
+    ["thread.active", "failure"],
+    ["thread.idle", "success"],
+    ["thread.idle", "failure"],
+  ] as const)("rechecks a stale %s / %s without changing the new verification warning", async (event, outcome) => {
     const h = await setup();
     const warn = vi.spyOn(h.host.bb.log, "warn");
     await failedNow(h);
@@ -408,8 +421,8 @@ describe.each([
     h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
     const decision = h.hook(queuedNotice);
     await h.advance(0);
-    h.state.status = "active";
-    await h.emit("thread.active");
+    h.state.status = event === "thread.active" ? "active" : "idle";
+    await h.emit(event);
 
     await failedNow(h);
     expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY, sendAt: h.now() + 60_000 });
