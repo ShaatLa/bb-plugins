@@ -6,7 +6,8 @@ import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { deliveryError } from './delivery';
 import { registerRecovery } from './recovery';
-import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
+import { landsInChat, visibleQueueText } from './queue-message';
+import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
@@ -98,6 +99,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   };
   const invalidatePools = () => bb.rpc.experimental_invalidate([POOLS_TAG]);
   const queueStamps = new Map<string,number>(); // per thread, bumped by bb's queue events below
+  const queueOutcomes = new Map<string,QueueOutcome[]>();
   // Per thread, bumped when bb reports its context window usage changed, so the open chat rereads its ring then, not on a timer.
   const contextStamps = new Map<string,{stamp:number;compactedAt:number|null}>();
   const notifier=createNotifier(bb,db);
@@ -514,7 +516,10 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     },
     // A UI crash caught by the app's CrashGuard, so its stack reaches `bb plugin logs agent-hub`.
     logClientError(raw:z.infer<typeof inputs.logClientError>) {const p=inputs.logClientError.parse(raw); bb.log.error(`Agent Hub UI crash (${p.where}): ${p.message}${p.stack ? `\n${p.stack}` : ''}`); return {ok:true as const};},
-    queueStamp(raw:z.infer<typeof inputs.queueStamp>) {return {stamp:queueStamps.get(inputs.queueStamp.parse(raw).threadId) ?? 0};},
+    queueStamp(raw:z.infer<typeof inputs.queueStamp>) {
+      const {threadId} = inputs.queueStamp.parse(raw);
+      return {stamp:queueStamps.get(threadId) ?? 0, outcomes:queueOutcomes.get(threadId)?.filter(outcome => Date.now() - outcome.at < QUEUE_OUTCOME_MS) ?? []};
+    },
     contextStamp(raw:z.infer<typeof inputs.contextStamp>) {return contextStamps.get(inputs.contextStamp.parse(raw).threadId) ?? {stamp:0,compactedAt:null};},
     async markThreadRead(raw:z.infer<typeof inputs.markThreadRead>) {const p=inputs.markThreadRead.parse(raw), result=markRead({all:true,threadId:p.threadId}); await syncBbRead([p.threadId],true); return result;},
     async pools(raw:z.infer<typeof inputs.pools>) {
@@ -798,8 +803,22 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   if (!migrationPending) bb.events.on('experimental_thread.events',({thread})=>driver.schedule(thread.id,thread).catch(e=>bb.log.warn(`Agent Hub ingest: ${String(e)}`)));
   // bb pushes no queue changes to plugin apps; a per-thread stamp lets an open chat re-read its queue as soon as a row
   // is queued, dispatched or deleted anywhere (bb's chat, an agent's thread tell, a script).
-  for (const name of ['message.queued','message.dispatched','message.cancelled'] as const) bb.events.on(name,({entry})=>{queueStamps.set(entry.threadId,(queueStamps.get(entry.threadId) ?? 0)+1); bb.rpc.experimental_invalidate([QUEUE_TAG]);});
-  bb.events.on('thread.deleted',({thread})=>driver.deleteThread(thread.id));
+  for (const name of ['message.queued','message.dispatched','message.cancelled'] as const) bb.events.on(name,({entry}) => {
+    const {id, threadId} = entry;
+    if (name !== 'message.queued') {
+      const at = Date.now();
+      for (const [thread, outcomes] of queueOutcomes) {
+        if (at - outcomes.at(-1)!.at >= QUEUE_OUTCOME_MS) queueOutcomes.delete(thread);
+      }
+      const kind = name === 'message.dispatched' ? 'dispatched' : 'cancelled';
+      const text = kind === 'dispatched' && landsInChat(entry) ? visibleQueueText(entry) : '';
+      const recent = (queueOutcomes.get(threadId) ?? []).filter(outcome => outcome.id !== id && at - outcome.at < QUEUE_OUTCOME_MS);
+      queueOutcomes.set(threadId, [...recent.slice(-63), {id,kind,at,...(text.trim() ? {owner:{createdAt:entry.createdAt,text}} : {})}]);
+    }
+    queueStamps.set(threadId, (queueStamps.get(threadId) ?? 0) + 1);
+    bb.rpc.experimental_invalidate([QUEUE_TAG]);
+  });
+  bb.events.on('thread.deleted',({thread})=>{queueOutcomes.delete(thread.id); queueStamps.delete(thread.id); return driver.deleteThread(thread.id);});
   // Adopting or releasing a thread sends no thread events, so its contact row would wait for the thread's next turn.
   if (!migrationPending) bb.events.on('experimental_thread.parentChanged',({thread})=>driver.schedule(thread.id,thread).then(invalidate,e=>bb.log.warn(`Agent Hub ingest: ${String(e)}`)));
   // A new thread's first events can wait (e.g. behind bb's concurrency limit); tracking it now lists it as a contact at once.

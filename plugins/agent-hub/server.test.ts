@@ -349,11 +349,20 @@ describe('server',()=>{
   expect(count()).toBe(0);
   await harness.behavior.emitThreadEvent('thread.archived',{thread:makeThreadResponse({id:'a'})}); expect(count()).toBe(1);
  });
- it('bumps the queue stamp of a thread on bb queue events',async()=>{
-  const {harness}=setup(); const stamp=async(threadId:string)=>((await harness.behavior.callRpc('queueStamp',{threadId})) as any).stamp;
-  expect(await stamp('thr_q')).toBe(0);
-  for(const ev of ['message.queued','message.dispatched','message.cancelled']) await harness.behavior.emitThreadEvent(ev as any,{entry:{id:'q1',threadId:'thr_q'}} as any);
-  expect(await stamp('thr_q')).toBe(3); expect(await stamp('thr_other')).toBe(0);
+ it('publishes the final owner text for dispatch and only the ID for cancellation',async()=>{
+  const {harness}=setup();
+  const stamp=(threadId:string)=>harness.behavior.callRpc('queueStamp',{threadId});
+  const entry={id:'q1',threadId:'thr_q',createdAt:1,content:[{type:'text',text:'Edited text',mentions:[]}],payload:{kind:'inline'}};
+  expect(await stamp('thr_q')).toEqual({stamp:0,outcomes:[]});
+  await harness.behavior.emitThreadEvent('message.queued',{entry} as any);
+  expect(await stamp('thr_q')).toEqual({stamp:1,outcomes:[]});
+  await harness.behavior.emitThreadEvent('message.dispatched',{entry} as any);
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{...entry,id:'q2'}} as any);
+  expect(await stamp('thr_q')).toEqual({stamp:3,outcomes:[
+    {id:'q1',kind:'dispatched',at:expect.any(Number),owner:{createdAt:1,text:'Edited text'}},
+    {id:'q2',kind:'cancelled',at:expect.any(Number)},
+  ]});
+  expect(await stamp('thr_other')).toEqual({stamp:0,outcomes:[]});
   expect(harness.inspection.experimental_rpcInvalidations.length).toBe(3);
  });
  it('provides list/read/status CLI commands',async()=>{

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-hub",
-  "version": "0.13.0",
+  "version": "0.13.1",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -59,6 +59,7 @@
     "contract.ts",
     "ingest.ts",
     "recovery.ts",
+    "queue-message.ts",
     "schema.ts",
     "driver.ts",
     "cli.ts",

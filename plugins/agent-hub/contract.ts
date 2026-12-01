@@ -11,6 +11,13 @@ export const NOTICE_MAX_BYTES = 1024 * 1024;
 export const ITEMS_TAG = 'answers:items', COUNTS_TAG = 'answers:counts', POOLS_TAG = 'answers:pools', QUEUE_TAG = 'answers:queue', RECIPIENTS_TAG = 'answers:recipients', RECIPIENTS_THROTTLE_MS = 3000, CONTEXT_TAG = 'answers:context';
 export const idSchema = z.string().regex(/^ans_[A-Za-z0-9_-]+$/);
 const threadId = z.string().min(1).max(200), time = z.number().int().nonnegative();
+export const QUEUE_HANDOFF_MS = 20_000;
+export const QUEUE_OUTCOME_MS = 120_000;
+const queueOutcomeSchema = z.object({
+  id: z.string(), kind: z.enum(['dispatched','cancelled']), at: time,
+  owner: z.object({ createdAt: time, text: z.string() }).optional(),
+});
+export type QueueOutcome = z.infer<typeof queueOutcomeSchema>;
 export const itemAttachmentSchema = z.object({ type:z.enum(['localImage','localFile']), path:z.string(), name:z.string().optional(), mimeType:z.string().optional(), sizeBytes:z.number().optional(), hostId:z.string().optional(), sourceProjectId:z.string().optional() });
 // A question the owner answers in bb's question form: one prompt, or one part of a composite question.
 export const formQuestionSchema = z.object({ id: z.string(), prompt: z.string(), shortLabel: z.string().optional(), options: z.array(z.object({ value: z.string(), label: z.string(), description: z.string().optional() })).optional(), multiSelect: z.boolean(), allowFreeText: z.boolean(), required: z.boolean() });
@@ -107,7 +114,7 @@ export const rpcContract=defineRpcContract({
  createTask:{input:inputs.createTask,output:z.object({key:z.string()})},
  inlinePreview:{input:inputs.inlinePreview,output:inlinePreviewSchema},
  recipients:{tags:()=>[RECIPIENTS_TAG],input:inputs.recipients,output:z.object({recipients:z.array(recipientSchema),asking:z.array(threadId).default([]),subUnread:z.record(threadId,z.number().int()).default({}),pinned:z.array(recipientSchema).default([])})},
- markThreadRead:{input:inputs.markThreadRead,output:bulkRead}, queueStamp:{tags:()=>[QUEUE_TAG],input:inputs.queueStamp,output:z.object({stamp:z.number()})}, contextStamp:{tags:()=>[CONTEXT_TAG],input:inputs.contextStamp,output:z.object({stamp:z.number(),compactedAt:z.number().nullable().default(null)})}, logClientError:{input:inputs.logClientError,output:z.object({ok:z.literal(true)})}, pools:{tags:()=>[POOLS_TAG],input:inputs.pools,output:z.object({pools:z.array(poolSchema)})},
+ markThreadRead:{input:inputs.markThreadRead,output:bulkRead}, queueStamp:{tags:()=>[QUEUE_TAG],input:inputs.queueStamp,output:z.object({stamp:z.number(),outcomes:z.array(queueOutcomeSchema).default([])})}, contextStamp:{tags:()=>[CONTEXT_TAG],input:inputs.contextStamp,output:z.object({stamp:z.number(),compactedAt:z.number().nullable().default(null)})}, logClientError:{input:inputs.logClientError,output:z.object({ok:z.literal(true)})}, pools:{tags:()=>[POOLS_TAG],input:inputs.pools,output:z.object({pools:z.array(poolSchema)})},
  poolAdd:{input:inputs.poolAdd,output:z.object({id:poolIdSchema})}, poolUpdate:{input:inputs.poolUpdate,output:z.object({revision:time})}, poolRemove:{input:inputs.poolRemove,output:ok},
  sendChat:{input:inputs.sendChat,output:z.object({ok:z.literal(true),delivery:z.enum(['sent','queued'])})},
  poolSend:{input:inputs.poolSend,output:z.object({delivery:z.enum(['sent','queued']),sent:time,keptEdited:time})}, quoteReply:{input:inputs.quoteReply,output:z.object({delivery:z.enum(['sent','queued'])})},

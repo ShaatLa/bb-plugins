@@ -13,7 +13,8 @@ import { PendingInteractions, usePendingInteractionRows } from './interactions';
 import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_ProviderIcon as ProviderIcon, experimental_resolveThreadStatus as resolveThreadStatus, experimental_useSidebarThreads, ThreadChat, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useRpcRefresh, experimental_useAppPanel, type ExperimentalProviderModelPickerValue, type ExperimentalPermissionModePickerProps } from '@get-bb/plugin-sdk/app';
-import { rpcContract, type AgentHubRpcContract, type Item, type Pool, type PoolEntry, type ListResult, type Attachment, type SendOptions } from './contract';
+import { landsInChat, visibleQueueText } from './queue-message';
+import { QUEUE_HANDOFF_MS, QUEUE_OUTCOME_MS, rpcContract, type AgentHubRpcContract, type Item, type Pool, type PoolEntry, type ListResult, type Attachment, type SendOptions } from './contract';
 import { Button } from './components/ui/button';
 import { useStoredState } from './lib/stored-state';
 import { DndContext, PointerSensor, useSensor, useSensors, type DragEndEvent, type Modifier } from '@dnd-kit/core';
@@ -146,7 +147,7 @@ export const followTo = (top: number, height: number, client: number) => Math.ma
 // An id is forgotten once its card has slid away (or was hidden when it left), so a card that comes back later slides in again.
 const revealed = new Set<string>();
 // show: null while not known yet (a chat's queue still loading), which neither shows nor hides the card.
-function Reveal({ show, id, children }: { show: boolean | null; id?: string; children: ReactNode }) {
+function Reveal({ show, id, children, retainOnHide = true }: { show: boolean | null; id?: string; children: ReactNode; retainOnHide?: boolean }) {
   const last = useRef(children), [gone, setGone] = useState(!show), still = useRef(!!show && !!id && revealed.has(id));
   if (show) last.current = children;
   // Appearing from nothing: in place if this card was already up, sliding in if it is new.
@@ -154,11 +155,13 @@ function Reveal({ show, id, children }: { show: boolean | null; id?: string; chi
   useEffect(() => {
     if (show === null) return;
     if (show) { setGone(false); if (id) revealed.add(id); return () => { still.current = true; }; }
+    // The queue must not retain an actionable copy of its last removed row during the exit animation.
+    if (!retainOnHide) { setGone(true); if (id) revealed.delete(id); return; }
     // Hiding: a card that shows again before the slide ends reverses in place and stays known.
     const timer = setTimeout(() => { setGone(true); if (id) revealed.delete(id); }, 200);
     return () => { clearTimeout(timer); if (id) revealed.delete(id); };
-  }, [show]);
-  if (!show && gone) return null;
+  }, [show, retainOnHide]);
+  if (!show && (gone || (show === false && !retainOnHide))) return null;
   const enter = still.current ? '' : 'starting:grid-rows-[0fr]', slide = still.current ? '' : 'starting:translate-y-full';
   return <div className={`grid grid-cols-[minmax(0,1fr)] transition-[grid-template-rows] duration-200 ease-out ${enter} motion-reduce:transition-none ${show ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'}`}>
     <div className="min-h-0 min-w-0 overflow-clip [overflow-clip-margin:8px]"><div className={`transition-transform duration-200 ease-out ${slide} motion-reduce:transition-none ${show ? '' : 'translate-y-full'}`}>{show ? children : last.current}</div></div></div>;
@@ -230,9 +233,8 @@ export const keepInList: Modifier = ({ transform, draggingNodeRect, scrollableAn
   return { ...transform, x: 0, y: Math.min(Math.max(transform.y, box.top - draggingNodeRect.top), box.bottom - draggingNodeRect.bottom) };
 };
 // Only the owner's own words come back as a chat message; a bb notice, another thread's or plugin's message never does, so holding it would leave it hanging.
-const visibleQueueText = (row: QueueRow) => row.content.flatMap(part => part.type === 'text' && part.visibility !== 'agent-only' ? [part.text] : []).join('\n');
-const landsInChat = (row: QueueRow) => row.payload?.kind !== 'retry' && !row.systemNotice && !row.senderThreadId && (!row.originPluginId || ['agent-hub', 'answers'].includes(row.originPluginId));
-const rowText = (row: QueueRow) => visibleQueueText(row);
+type QueueLanding = Pick<QueueRow, 'id' | 'threadId' | 'createdAt' | 'content'>;
+const rowText = (row: QueueLanding) => visibleQueueText(row);
 const sameText = (a: string, b: string) => { const plain = (text: string) => text.replace(/@thread:thr_[A-Za-z0-9_-]+(?:#msg=\d+)?/g, ' ').replace(/\s+/g, ' ').trim(); return plain(a) === plain(b); };
 // The composer's stand-in for a message bb queued, until bb's queue lists it or the chat shows it delivered.
 export type PendingRow = { threadId: string; text: string; id: number; done: boolean; seenIds: string[]; queuedIds: string[] };
@@ -249,7 +251,7 @@ export function reconcilePending(old: PendingRow[], rows: QueueRow[], taken: Set
 }
 // Delivered owner messages, each matched to one owner in one pass (real rows, then leaving rows, then stand-ins); `owners` keeps
 // an item with its first owner across renders, so identical texts never share an item.
-export function matchLandings(items: readonly Item[], real: readonly QueueRow[], pending: readonly PendingRow[], owners: ReadonlyMap<string, string>) {
+export function matchLandings(items: readonly Item[], real: readonly QueueLanding[], pending: readonly PendingRow[], owners: ReadonlyMap<string, string>) {
   const mine = items.filter(item => item.kind === 'mine' && item.questionSeq !== null), used = new Set<string>(), rows = new Map<string, string>(), stand = new Map<number, string>();
   const take = (owner: string, fits: (item: Item) => boolean) => { const hit = mine.find(item => !used.has(item.id) && (owners.get(item.id) ?? owner) === owner && fits(item)); if (hit) used.add(hit.id); return hit?.id; };
   for (const row of real) { const id = take(`row:${row.id}`, item => item.threadId === row.threadId && item.createdAt >= row.createdAt && sameText(item.question, rowText(row))); if (id) rows.set(row.id, id); }
@@ -737,9 +739,54 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   }
   useEffect(() => () => clearTimeout(settle.current), []);
   useEffect(() => { if (!optimistic.length) return; const timer = setTimeout(() => setOptimistic(old => old.filter(b => Date.now() - b.id < 30000)), 30000); return () => clearTimeout(timer); }, [optimistic]);
-  // The server bumps this stamp on bb's queue events, so rows queued from bb's chat or by agents show up at once.
-  const queueStamp = useQuery({ contract: rpcContract, method: 'queueStamp', input: { threadId: selected ?? 'thr_none' }, enabled: !!selected }).data?.stamp;
-  useEffect(() => { if (!selected || !visible) return; let active = true; void sdk.threads.queuedMessages.list({ threadId: selected }).then(rows => { if (active) { setQueue(old => { const gone = old.filter(row => row.threadId === selected && landsInChat(row) && !rows.some(next => next.id === row.id) && !dropped.current.has(row.id)); if (gone.length) setLeaving(current => [...current.filter(l => !gone.some(g => g.id === l.row.id)), ...gone.map(row => ({ row, at: Date.now() }))]); return rows; }); setQueueOf(selected); setPendingQueue(old => reconcilePending(old, rows, reconciled.current)); setQueueError(''); } }).catch(e => { if (active) setQueueError(errorText(e)); }); return () => { active = false; }; }, [sdk, selected, visible, queueVersion, queueStamp, sidebarThreads.find(t => t.id === selected)?.queuedWork]);
+  const queueReads = useRef(0);
+  const confirmedEdits = useRef(new Map<string, { row: QueueRow; afterRead: number }>());
+  const knownQueueRows = useRef(new Set<string>());
+  const [deletions, setDeletions] = useState(new Map<string, { threadId: string; afterRead: number; status: 'pending' | 'checking' | 'done'; expiresAt?: number }>());
+  const [queueReadError, setQueueReadError] = useState('');
+  // Use core's terminal event for a handoff. A list can omit a claimed or cancelled row without dispatching it.
+  const queueActivity = useQuery({ contract: rpcContract, method:'queueStamp', input:{ threadId:selected ?? 'thr_none' }, enabled:!!selected }).data;
+  const queueStamp = queueActivity?.stamp;
+  const outcomes = queueActivity?.outcomes;
+  useEffect(() => {
+    if (!selected || !visible) return;
+    const read = ++queueReads.current;
+    let active = true;
+    void sdk.threads.queuedMessages.list({ threadId:selected }).then(rows => {
+      if (!active) return;
+      const present = new Set(rows.map(row => row.id));
+      const current = rows.map(row => {
+        const edit = confirmedEdits.current.get(row.id);
+        if (!edit) return row;
+        if (row.updatedAt < edit.row.updatedAt || (row.updatedAt === edit.row.updatedAt && read <= edit.afterRead)) return edit.row;
+        confirmedEdits.current.delete(row.id);
+        return row;
+      });
+      for (const [id, edit] of confirmedEdits.current) {
+        if (edit.row.threadId === selected && read > edit.afterRead && !present.has(id)) confirmedEdits.current.delete(id);
+      }
+      for (const row of current) knownQueueRows.current.add(row.id);
+      while (knownQueueRows.current.size > 256) knownQueueRows.current.delete(knownQueueRows.current.values().next().value!);
+      setDeletions(old => {
+        if (!old.size) return old;
+        const next = new Map(old);
+        for (const [id, removal] of old) {
+          if (removal.status === 'done' && removal.expiresAt! <= Date.now()) {
+            next.delete(id);
+          } else if (removal.threadId === selected && read > removal.afterRead && removal.status === 'checking') {
+            if (present.has(id)) next.delete(id);
+            else next.set(id, { ...removal, status:'done', expiresAt:Date.now() + QUEUE_OUTCOME_MS });
+          }
+        }
+        return next;
+      });
+      setQueue(current);
+      setQueueOf(selected);
+      setPendingQueue(old => reconcilePending(old, current, reconciled.current));
+      setQueueReadError('');
+    }).catch(error => { if (active) setQueueReadError(errorText(error)); });
+    return () => { active = false; };
+  }, [sdk, selected, visible, queueVersion, queueStamp, sidebarThreads.find(t => t.id === selected)?.queuedWork]);
   // A scheduled row needs the 5 s tick (its due time and "in Nm" label); other rows only change when bb's chat sends or
   // deletes them, which queuedWork may not reflect, so they get a slow 30 s check.
   const scheduledQueue = queue.some(row => !!row.sendAt && row.sendAt > Date.now());
@@ -796,9 +843,28 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       else if (valid) keep(usage!, Date.now());
     }).catch(() => {}); };
     read(); return () => { active = false; }; }, [sdk, selected, visible, working, contextStamp, compactedAt]);
-  // Every action rereads the queue, failed ones too: a row bb already sent or deleted answers 404 and must leave the card.
-  // Deleting such a row already got what the owner wanted, so that 404 is not an error.
-  async function queueAction(action: () => Promise<unknown>, goneIsDone = false) { try { await action(); } catch (e) { if (!(goneIsDone && (e as { status?: number }).status === 404)) setQueueError(errorText(e)); } finally { setQueueVersion(n => n + 1); } }
+  // Every action rereads the queue. An already-gone row satisfies Delete and Send now.
+  async function queueAction(action: () => Promise<unknown>, goneIsDone = false) {
+    setQueueError('');
+    try { await action(); }
+    catch (error) { if (!(goneIsDone && (error as { status?: number }).status === 404)) setQueueError(errorText(error)); }
+    finally { setQueueVersion(n => n + 1); }
+  }
+  async function deleteQueueRow(row: QueueRow) {
+    const target = { threadId:row.threadId, queuedMessageId:row.id };
+    const update = (status: 'pending' | 'checking' | 'done') => {
+      const removal = { threadId:row.threadId, afterRead:queueReads.current, status, ...(status === 'done' ? { expiresAt:Date.now() + QUEUE_OUTCOME_MS } : {}) };
+      setDeletions(old => new Map(old).set(row.id, removal));
+    };
+    update('pending');
+    await queueAction(async () => {
+      try { await sdk.threads.queuedMessages.delete(target); }
+      catch (error) {
+        if ((error as { status?: number }).status !== 404) { update('checking'); throw error; }
+      }
+      update('done');
+    });
+  }
   const [queueEdit, setQueueEdit] = useState<QueueEdit | null>(null);
   const editHold = useRef<{ threadId: string; queuedMessageId: string } | null>(null), editLease = useRef(120000);
   const releaseEditHold = async () => { const target = editHold.current; editHold.current = null; if (target) await sdk.threads.queuedMessages.experimental_releaseEditHold(target); };
@@ -816,36 +882,34 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // A failed send's error belongs to its chat.
   useEffect(() => setComposeError(''), [selected]);
   const queueText = (row: typeof queue[number]) => visibleQueueText(row);
-  // A queued message bb has just delivered stays in the queue card until the chat shows it as a recorded message (a
-  // matching owner message with its turn sequence), then both swap at once: no gap, no half-built card. Rows the owner
-  // deleted leave at once; a row whose message never shows up leaves after 20 s.
-  const [leaving, setLeaving] = useState<{ row: typeof queue[number]; at: number }[]>([]), dropped = useRef(new Set<string>());
-  const leavingText = (entry: { row: typeof queue[number] }) => queueText(entry.row).trim();
-  // The recorded message may spell a mention or line break differently from its queued row, so both compare without them.
-  const sameSent = (a: string, b: string) => { const plain = (text: string) => text.replace(/@thread:thr_[A-Za-z0-9_-]+(?:#msg=\d+)?/g, ' ').replace(/\s+/g, ' ').trim(); return plain(a) === plain(b); };
   // Send now (a steer into a running turn, or a scheduled row sent early) answers at once like the composer: the row
   // leaves the queue and the chat shows the message while bb records it. If bb keeps it queued or refuses, it comes back.
   const [sentNow, setSentNow] = useState<string[]>([]);
   async function sendQueued(row: typeof queue[number]) {
     const text = queueText(row).trim(), optimisticId = Date.now() + Math.random();
-    dropped.current.add(row.id); setSentNow(old => [...old, row.id]);
+    setSentNow(old => [...old.slice(-255), row.id]);
     // Another thread's, a plugin's or bb's row is recorded with bb's header as an incoming message, never as the owner's bubble.
     if (text && landsInChat(row)) setOptimistic(old => [...old, { threadId: row.threadId, text, id: optimisticId, seenIds: pages.flatMap(page => page.items.map(item => item.id)) }]);
-    const restore = () => { dropped.current.delete(row.id); setSentNow(old => old.filter(id => id !== row.id)); setOptimistic(old => old.filter(b => b.id !== optimisticId)); };
+    const restore = () => { setSentNow(old => old.filter(id => id !== row.id)); setOptimistic(old => old.filter(b => b.id !== optimisticId)); };
     // A 404 means bb already sent or deleted the row: it stays out of the queue, and the chat shows what bb recorded.
     await queueAction(async () => { try { const result = await sdk.threads.queuedMessages.send({ threadId: row.threadId, queuedMessageId: row.id, mode: 'auto' }); if (result.delivery === 'queued') restore(); } catch (e) { if ((e as { status?: number }).status === 404) setOptimistic(old => old.filter(b => b.id !== optimisticId)); else restore(); throw e; } }, true);
   }
-  useEffect(() => { if (!leaving.length) return; const timer = setTimeout(() => setLeaving(current => current.filter(entry => Date.now() - entry.at < 20000)), 20000); return () => clearTimeout(timer); }, [leaving]);
   const queueFiles = (row: typeof queue[number]): Attachment[] => row.content.flatMap(part => part.type === 'localImage' ? [{ type: 'localImage', path: part.path, name: part.path.split('/').at(-1) || 'Image', ...(part.sourceProjectId ? { sourceProjectId: part.sourceProjectId } : {}) }] as Attachment[] : part.type === 'localFile' ? [{ type: 'localFile', path: part.path, name: part.name || part.path.split('/').at(-1) || 'File', ...(part.mimeType ? { mimeType: part.mimeType } : {}), ...(part.sizeBytes ? { sizeBytes: part.sizeBytes } : {}), ...(part.sourceProjectId ? { sourceProjectId: part.sourceProjectId } : {}) }] as Attachment[] : []);
   // bb holds a queued row while it is edited so it cannot dispatch mid-edit; every exit path releases the hold.
   async function startQueueEdit(row: typeof queue[number]) { try { const target = { threadId: row.threadId, queuedMessageId: row.id }; const { leaseMs } = await sdk.threads.queuedMessages.experimental_holdForEdit(target); if (leaseMs > 0) editLease.current = leaseMs; editHold.current = target; setQueueEdit({ id: row.id, text: queueText(row), files: queueFiles(row), model: row.model, reasoningLevel: row.reasoningLevel as QueueEdit['reasoningLevel'], serviceTier: row.serviceTier as QueueEdit['serviceTier'], permissionMode: row.permissionMode }); } catch (e) { setQueueError(errorText(e)); } }
   async function finishQueueEdit(row: typeof queue[number], save: boolean) {
     const target = { threadId: row.threadId, queuedMessageId: row.id }, text = queueEdit?.text ?? '', files = queueEdit?.files ?? [];
     setQueueEdit(null);
-    await queueAction(async () => { try { if (save && text.trim() && (text !== queueText(row) || JSON.stringify(files) !== JSON.stringify(queueFiles(row)) || queueEdit?.model !== row.model || queueEdit?.reasoningLevel !== row.reasoningLevel || queueEdit?.serviceTier !== row.serviceTier || queueEdit?.permissionMode !== row.permissionMode)) await sdk.threads.queuedMessages.update({ ...target, expectedUpdatedAt: row.updatedAt, model: queueEdit!.model, reasoningLevel: queueEdit!.reasoningLevel, serviceTier: queueEdit!.serviceTier, permissionMode: queueEdit!.permissionMode, input: [{ type: 'text', text, mentions: mentionsForText(text, id => { const thread = sidebarThreads.find(t => t.id === id); return thread ? { label: thread.displayTitle, projectId: thread.projectId } : undefined; }) }, ...files.map(file => {
+    await queueAction(async () => { try { if (save && text.trim() && (text !== queueText(row) || JSON.stringify(files) !== JSON.stringify(queueFiles(row)) || queueEdit?.model !== row.model || queueEdit?.reasoningLevel !== row.reasoningLevel || queueEdit?.serviceTier !== row.serviceTier || queueEdit?.permissionMode !== row.permissionMode)) {
+      const updated = await sdk.threads.queuedMessages.update({ ...target, expectedUpdatedAt: row.updatedAt, model: queueEdit!.model, reasoningLevel: queueEdit!.reasoningLevel, serviceTier: queueEdit!.serviceTier, permissionMode: queueEdit!.permissionMode, input: [{ type: 'text', text, mentions: mentionsForText(text, id => { const thread = sidebarThreads.find(t => t.id === id); return thread ? { label: thread.displayTitle, projectId: thread.projectId } : undefined; }) }, ...files.map(file => {
       const original = row.content.find(part => part.type === file.type && part.path === file.path);
       return original ?? (file.type === 'localImage' ? { type: 'localImage' as const, path: file.path, ...(file.sourceProjectId ? { sourceProjectId: file.sourceProjectId } : {}) } : { type: 'localFile' as const, path: file.path, name: file.name, ...(file.mimeType ? { mimeType: file.mimeType } : {}), ...(file.sizeBytes ? { sizeBytes: file.sizeBytes } : {}), ...(file.sourceProjectId ? { sourceProjectId: file.sourceProjectId } : {}) });
-    }), ...row.content.filter(part => part.type === 'image')] }); } finally { await releaseEditHold(); } });
+    }), ...row.content.filter(part => part.type === 'image')] });
+      if (updated.id === row.id) {
+        confirmedEdits.current.set(row.id, { row:updated, afterRead:queueReads.current });
+        setQueue(old => old.map(current => current.id === row.id && current.updatedAt <= updated.updatedAt ? updated : current));
+      }
+    } } finally { await releaseEditHold(); } });
   }
   useEffect(() => { if (!jump || !pages.length) return; const node = scroll.current, card = node?.querySelector<HTMLElement>(`[data-history-ids~="${jump}"]`); if (card && node) { release(); const header = node.querySelector<HTMLElement>('[data-conversation-header]')?.offsetHeight ?? 0; node.scrollTop += card.getBoundingClientRect().top - node.getBoundingClientRect().top - (jumpOffset.current ?? header); jumpOffset.current = null; setFlash(jump); setTimeout(() => setFlash(current => current === jump ? null : current), 1500); setJump(null); setOlder(false); } else { setOlder(true); setJump(null); } }, [jump, pages]);
   useLayoutEffect(() => {
@@ -1064,14 +1128,32 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     finally { setPending(false); }
   }
   const shown = pages === NO_PAGES ? loadedPages : pages.slice(0, depth);
-  // The chat records a sent message before the queue reread drops its row, so the row leaves the card as the message
-  // lands. Each chat message hides one row, so a repeat of the same text still queued stays.
+  // A dispatched row stays only until its recorded history item is ingested. It uses core's final text.
+  const [handoffClock, setHandoffClock] = useState(0);
+  const terminal = useMemo(() => new Set(outcomes?.map(outcome => outcome.id) ?? []), [outcomes]);
+  const [liveRows, handoffs] = useMemo(() => {
+    const now = Math.max(Date.now(), handoffClock);
+    const live = queue.filter(row => !terminal.has(row.id) && !deletions.has(row.id));
+    const pending = outcomes?.flatMap((outcome): QueueLanding[] => {
+      if (!selected || !outcome.owner || !knownQueueRows.current.has(outcome.id) || outcome.at + QUEUE_HANDOFF_MS <= now ||
+          deletions.has(outcome.id) || sentNow.includes(outcome.id)) return [];
+      return [{id:outcome.id,threadId:selected,createdAt:outcome.owner.createdAt,content:[{type:'text',text:outcome.owner.text,mentions:[]}]}];
+    }) ?? [];
+    return [live, pending];
+  }, [queue, terminal, deletions, outcomes, selected, handoffClock, sentNow]);
+  useEffect(() => {
+    const expires = outcomes?.map(outcome => outcome.at + QUEUE_HANDOFF_MS).filter(at => at > Date.now());
+    if (!expires?.length) return;
+    const timer = setTimeout(() => setHandoffClock(Date.now()), Math.max(0, Math.min(...expires) - Date.now()));
+    return () => clearTimeout(timer);
+  }, [outcomes, handoffClock]);
   const owners = useRef(new Map<string, string>());
-  const landings = useMemo(() => matchLandings(pages.flatMap(page => page.items), [...queue, ...leaving.map(entry => entry.row)], pendingQueue, owners.current), [pages, queue, leaving, pendingQueue]);
+  const landings = useMemo(() => matchLandings(pages.flatMap(page => page.items), [...handoffs, ...liveRows.filter(landsInChat)], pendingQueue, owners.current), [pages, liveRows, handoffs, pendingQueue]);
   useEffect(() => { landings.rows.forEach((item, row) => owners.current.set(item, `row:${row}`)); landings.pending.forEach((item, row) => owners.current.set(item, `pending:${row}`)); }, [landings]);
   const landedRows = landings.rows;
-  const shownQueue = [...queue.filter(row => !sentNow.includes(row.id)), ...leaving.filter(entry => !queue.some(row => row.id === entry.row.id)).map(entry => entry.row)].filter(row => !landedRows.has(row.id));
-  const held = leaving.filter(entry => entry.row.threadId === selected).map(leavingText);
+  const shownQueue = useMemo(() => liveRows.filter(row => !sentNow.includes(row.id) && !landedRows.has(row.id)), [liveRows, sentNow, landedRows]);
+  const waitingHandoffs = useMemo(() => handoffs.filter(row => !landedRows.has(row.id)), [handoffs, landedRows]);
+  const held = waitingHandoffs.map(row => rowText(row).trim());
   const items = useMemo(() => { const seen = new Set<string>(); return shown.flatMap(page => page.items).map(item => item.kind === 'for_me' && item.status === 'open' && answered.has(item.id) ? { ...item, status: 'replied' as const, answer: answered.get(item.id)!, answerSource: 'user' as const, updatedAt: Date.now() } : item).filter(item => (item.kind !== 'for_me' || !answerable(item)) && !(item.kind === 'mine' && item.questionSeq === null && held.includes(item.question.trim())) && !seen.has(item.id) && !!seen.add(item.id)).reverse(); }, [pages, loadedPages, depth, held.join('\n'), answered]);
   // A steer joins the running turn's card once ingested; placing it there at once keeps the bubble from jumping up later.
   const steerHost = [...items].reverse().find(item => item.kind === 'mine' && item.threadId === selected && item.turnId && item.status === 'waiting' && item.dismissedAt === null);
@@ -1083,8 +1165,6 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // bb can deliver a queued message before a queue read notices it gone; its placeholder leaves once the chat shows it.
   const landedPending = landings.pending;
   useEffect(() => { if (landedPending.size) setPendingQueue(old => old.filter(row => !landedPending.has(row.id))); }, [landedPending]);
-  // Checked on new leavers too: the chat may record the message before the queue read that notices it gone.
-  useEffect(() => { setLeaving(current => { const next = current.filter(entry => !landings.rows.has(entry.row.id)); return next.length === current.length ? current : next; }); }, [landings]);
   // A queued row whose message the chat already recorded after it was queued may be a stale read (bb sent it between
   // reads, its event missed); reread the queue once for it rather than wait for the 30 s check.
   const recheckedRows = useRef(new Set<string>());
@@ -1125,7 +1205,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const searchControls = <div className="relative flex min-w-0 items-center gap-1"><Button size="sm" variant="ghost" className="text-xs" aria-label="Full transcript" {...{ title: "Full transcript" }} onClick={openTranscript}><Icon name="FileText" aria-hidden /></Button>{search && <input aria-label="Search conversation" autoFocus className="w-32 min-w-0 rounded border border-border-seam bg-background px-2 text-sm max-[639px]:min-w-0 max-[639px]:w-20" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setSearch(false); setQuery(''); setOlder(false); } }} />}{search && query.trim() && <div role="listbox" aria-label="Search results" className="absolute right-3 top-full z-10 max-h-64 w-72 overflow-auto rounded border border-border-seam bg-background shadow-lg">{searchError && <p role="alert">{searchError}</p>}{matches.map(match => <button key={match.id} role="option" aria-selected={false} className="answers-hit block w-full border-b border-border-seam p-2 text-left text-xs hover:bg-state-hover" onClick={() => { jumpTo(match.id); setSearch(false); }}>{(match.answer || match.question).slice(0, 160)} <time className="block text-muted-foreground">{new Date(match.updatedAt).toLocaleDateString()}</time></button>)}</div>}{selected && <ConversationOutline key={selected} threadId={selected} onJump={seq => jumpTo(`seq:${seq}`)} />}<Button size="sm" variant="ghost" aria-label="Search conversation" {...{ title: `Search conversation (${chatShortcut('f')})` }} aria-pressed={search} onClick={() => { setSearch(!search); setOlder(false); }}><Icon name="Search" aria-hidden /></Button></div>;
   const headerTitle = selected && <><ThreadHeader thread={openThread} parent={sidebarThreads.find(thread => thread.id === openThread?.parentThreadId)} title={current?.threadTitle ?? 'Untitled thread'} onSelect={setSelected} actionsTarget={mergedHeader ? toolbarTargets!.actions : null} trailing={mergedHeader ? undefined : searchControls} /></>;
   const mobileHeader = selected && (mergedHeader ? <>{createPortal(headerTitle, toolbarTargets!.title!)}{createPortal(searchControls, toolbarTargets!.search!)}</> : <div ref={headerRef} className="sticky top-0 z-[2] flex items-center gap-2.5 border-b border-border-seam bg-background px-4 py-2"><Button size="sm" variant="ghost" className="min-[640px]:hidden" aria-label="Back" onClick={() => setSelected(undefined)}><Icon name="ArrowLeft" aria-hidden /></Button>{headerTitle}</div>);
-  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} pending={pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text)} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => { dropped.current.add(row.id); void queueAction(() => sdk.threads.queuedMessages.delete({ threadId: row.threadId, queuedMessageId: row.id }), true); }} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [queue, pendingQueue, landedPending, sentNow, leaving, selected, queueEdit, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
+  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
   // Activity uses display:none, so restore the offset before the first visible paint.
   const keptTop = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -1157,7 +1237,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
         {error && <p role="alert" className="mt-1 rounded-md bg-background px-2 text-xs text-destructive">{error}</p>}
       </div>}
       {!draft && error && <p role="alert">{error}</p>}
-    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) { setHistoryWindow(null); position.current.bottom = true; } scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' }); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} show={pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{queueError && <p role="alert" className="text-xs text-destructive">{queueError}</p>}<div className="relative z-20">{<Composer key={selected} header={handoff ? <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="MessageSquarePlus" aria-hidden className="size-3.5 shrink-0" /><span>Handoff to new thread</span><Button type="button" size="sm" variant="ghost" className="ml-auto size-6 shrink-0" aria-label="Exit handoff" onClick={() => updateCompose(selected, { ...compose, execution: execution?.threadId === selected ? execution.value : undefined, permissionMode: undefined })}><Icon name="X" aria-hidden className="size-3" /></Button></div> : undefined} onHistory={recallPrompt} permissionPicker={composePermission && openThread?.providerId ? { providerId: composeExecution?.providerId ?? openThread.providerId, value: composePermission, onChange: permissionMode => updateCompose(selected, { ...compose, permissionMode }), routing, className: 'h-8 text-xs' } : undefined} modelPicker={composeExecution ? { value: composeExecution, onChange: execution => updateCompose(selected, { ...compose, execution }), allowProviderChange: true, routing: openThread?.environment?.id ? { kind: 'environment', environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host', hostId: openThread.host!.id } : undefined, className: 'min-w-0 max-w-48 h-8 text-xs' } : undefined} editableWhilePending label="Send message" sendLabel="Send message" placeholder={!handoff && openThread?.status === 'error' ? 'Send a follow-up…' : 'Message…'} value={compose.text} onChange={text => { recall.current=null; updateCompose(selected, { ...drafts[selected], historyInput:undefined, text, files: drafts[selected]?.files ?? [] }); }} attachments={compose.files} onAttachments={update => { const current = drafts[selected] ?? { text: '', files: [] }; recall.current=null; updateCompose(selected, { ...current, historyInput:undefined, files: update(current.files) }); }} projectId={current?.projectId} pending={composePending} onPool={!composePending && (compose.text.trim() || compose.files.length) ? () => void poolCompose() : undefined} onSend={options => void sendCompose(options)} onStop={turnRunning ? () => { setComposeError(''); void sdk.threads.stop({ threadId: selected }).catch(e => setComposeError(errorText(e))); } : undefined} />}</div>{composeError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{composeError}</p>}<div className="mt-1 flex min-h-6 max-h-6 items-center justify-between gap-2 overflow-hidden pl-[15px]"><div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">{openThread && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground"><Icon name="Folder" aria-hidden className="size-4 shrink-0" /><span className="truncate">{projects.find(p => p.id === openThread.projectId)?.name ?? 'No project'}</span></span>}{(openThread?.environment?.branchName || openThread?.environment?.name) && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground" title={openThread!.environment!.isWorktree ? 'Worktree' : 'Branch'}><Icon name="GitBranch" aria-hidden className="size-4 shrink-0" /><span className="truncate">{openThread!.environment!.branchName ?? openThread!.environment!.name}</span></span>}</div><div className="flex shrink-0 items-center gap-1">{/* The chat's cost (opens Tokenomos), Idle Compact's Compact, then the context ring. */}<ThreadCostLabel cost={cost} />{openThread && <CompactButton threadId={openThread.id} status={openThread.status} onError={setQueueError} />}{context?.threadId === selected && <ContextRing usage={context.usage} />}</div></div></div>}{transcript && selected && <FullTranscript threadId={selected} onBack={closeTranscript} />}</div>}
+    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) { setHistoryWindow(null); position.current.bottom = true; } scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' }); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} retainOnHide={false} show={waitingHandoffs.length > 0 || pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{(queueError || queueReadError) && <p role="alert" className="text-xs text-destructive">{queueError || queueReadError}</p>}<div className="relative z-20">{<Composer key={selected} header={handoff ? <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="MessageSquarePlus" aria-hidden className="size-3.5 shrink-0" /><span>Handoff to new thread</span><Button type="button" size="sm" variant="ghost" className="ml-auto size-6 shrink-0" aria-label="Exit handoff" onClick={() => updateCompose(selected, { ...compose, execution: execution?.threadId === selected ? execution.value : undefined, permissionMode: undefined })}><Icon name="X" aria-hidden className="size-3" /></Button></div> : undefined} onHistory={recallPrompt} permissionPicker={composePermission && openThread?.providerId ? { providerId: composeExecution?.providerId ?? openThread.providerId, value: composePermission, onChange: permissionMode => updateCompose(selected, { ...compose, permissionMode }), routing, className: 'h-8 text-xs' } : undefined} modelPicker={composeExecution ? { value: composeExecution, onChange: execution => updateCompose(selected, { ...compose, execution }), allowProviderChange: true, routing: openThread?.environment?.id ? { kind: 'environment', environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host', hostId: openThread.host!.id } : undefined, className: 'min-w-0 max-w-48 h-8 text-xs' } : undefined} editableWhilePending label="Send message" sendLabel="Send message" placeholder={!handoff && openThread?.status === 'error' ? 'Send a follow-up…' : 'Message…'} value={compose.text} onChange={text => { recall.current=null; updateCompose(selected, { ...drafts[selected], historyInput:undefined, text, files: drafts[selected]?.files ?? [] }); }} attachments={compose.files} onAttachments={update => { const current = drafts[selected] ?? { text: '', files: [] }; recall.current=null; updateCompose(selected, { ...current, historyInput:undefined, files: update(current.files) }); }} projectId={current?.projectId} pending={composePending} onPool={!composePending && (compose.text.trim() || compose.files.length) ? () => void poolCompose() : undefined} onSend={options => void sendCompose(options)} onStop={turnRunning ? () => { setComposeError(''); void sdk.threads.stop({ threadId: selected }).catch(e => setComposeError(errorText(e))); } : undefined} />}</div>{composeError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{composeError}</p>}<div className="mt-1 flex min-h-6 max-h-6 items-center justify-between gap-2 overflow-hidden pl-[15px]"><div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">{openThread && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground"><Icon name="Folder" aria-hidden className="size-4 shrink-0" /><span className="truncate">{projects.find(p => p.id === openThread.projectId)?.name ?? 'No project'}</span></span>}{(openThread?.environment?.branchName || openThread?.environment?.name) && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground" title={openThread!.environment!.isWorktree ? 'Worktree' : 'Branch'}><Icon name="GitBranch" aria-hidden className="size-4 shrink-0" /><span className="truncate">{openThread!.environment!.branchName ?? openThread!.environment!.name}</span></span>}</div><div className="flex shrink-0 items-center gap-1">{/* The chat's cost (opens Tokenomos), Idle Compact's Compact, then the context ring. */}<ThreadCostLabel cost={cost} />{openThread && <CompactButton threadId={openThread.id} status={openThread.status} onError={setQueueError} />}{context?.threadId === selected && <ContextRing usage={context.usage} />}</div></div></div>}{transcript && selected && <FullTranscript threadId={selected} onBack={closeTranscript} />}</div>}
   </div></ComposerThread.Provider></WorkBoardContext.Provider></AnsweringContext.Provider></RefreshContext.Provider></SentEditorContext.Provider></EditSentContext.Provider></FullTranscriptContext.Provider>;
 }
 

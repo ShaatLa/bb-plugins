@@ -2370,3 +2370,123 @@ it('moves an immediately admitted error-thread follow-up into chat on the sent r
   expect(await within(await slot.findByLabelText('Sending')).findByText('Admitted follow-up')).toBeTruthy();
   expect(slot.container.querySelector('[data-queue-pending]')).toBeNull();
 });
+
+it('does not reintroduce the old row if edit and dispatch occur between queue reads', async () => {
+  const old = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Before edit', mentions:[] }], model:'opus', reasoningLevel:'high', serviceTier:'default', permissionMode:'auto', createdAt:1, updatedAt:1 };
+  const edited = { ...old, content:[{ type:'text', text:'After edit', mentions:[] }], updatedAt:2 };
+  let rows = [old], stamp = 0, delivered = false;
+  const { slot, recipients } = setup({
+    list: () => ({ items:delivered ? [{ ...base, id:'ans_edited', question:'After edit', questionSeq:9, createdAt:5 }] : [base], nextCursor:null }),
+    rpc: { queueStamp: () => ({stamp, outcomes:delivered ? [{kind:'dispatched', id:old.id, at:Date.now(), owner:{createdAt:edited.createdAt, text:'After edit'}}] : []}) },
+    queuedMessages: {
+      list: async () => rows,
+      experimental_holdForEdit: async () => ({leaseMs:120_000}),
+      update: async () => edited,
+      experimental_releaseEditHold: async () => { rows = []; delivered = true; stamp++; },
+    },
+  });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Edit queued message 1' }));
+  change(await slot.findByRole('textbox', { name:'Edit queued message' }), {target:{value:'After edit'}});
+  fireEvent.click(slot.getByRole('button', { name:'Confirm queued message edit' }));
+  await waitFor(() => expect(delivered).toBe(true));
+  await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+  await slot.findByRole('list', {name:'History'}).then(history => within(history).findByText('After edit'));
+  expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeNull();
+  expect(slot.queryByText('Before edit')).toBeNull();
+});
+
+it('uses the edit receipt before releasing the hold and rejects a prior queue snapshot', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Before edit', mentions:[] }], model:'opus', reasoningLevel:'high', serviceTier:'default', permissionMode:'auto', createdAt:1, updatedAt:1 };
+  const edited = { ...row, content:[{ type:'text', text:'After edit', mentions:[] }], updatedAt:2 };
+  let stamp = 0;
+  let resolveStale!: (rows: typeof row[]) => void;
+  let release!: () => void;
+  const list = vi.fn(() => stamp ? new Promise<typeof row[]>(resolve => { resolveStale = resolve; }) : Promise.resolve([row]));
+  const {slot,recipients} = setup({
+    rpc: { queueStamp: () => ({stamp}) },
+    queuedMessages: {
+      list, experimental_holdForEdit:async () => ({leaseMs:120_000}), update:async () => edited,
+      experimental_releaseEditHold:() => new Promise<void>(resolve => { release = resolve; }),
+    },
+  });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', {name:'Edit queued message 1'}));
+  change(await slot.findByRole('textbox', {name:'Edit queued message'}), {target:{value:'After edit'}});
+  stamp++;
+  await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+  await waitFor(() => expect(resolveStale).toBeTypeOf('function'));
+  fireEvent.click(slot.getByRole('button', {name:'Confirm queued message edit'}));
+  const card = await slot.findByRole('region', {name:'Queued messages'});
+  await within(card).findByText('After edit');
+  await act(async () => { resolveStale([row]); });
+  expect(within(card).getByText('After edit')).toBeTruthy();
+  expect(within(card).queryByText('Before edit')).toBeNull();
+  await act(async () => { release(); });
+});
+
+it.each([true, false])('hides Delete during the request and restores only a still-present row after uncertainty (%s)', async present => {
+  const row = { id:'q1', threadId:'thr_one', content:[{type:'text',text:'Target row',mentions:[]}], createdAt:1, updatedAt:1 };
+  const other = { ...row, id:'q2', createdAt:2 };
+  let rows = [row, other];
+  let rejectDelete!: (error: Error) => void;
+  const remove = vi.fn(() => new Promise((_,reject) => { rejectDelete = reject; }));
+  const {slot,recipients} = setup({ queuedMessages:{list:async () => rows,delete:remove} });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', {name:'Delete queued message 1'}));
+  expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeNull();
+  expect(slot.container.querySelector('[data-queue-row="q2"]')).toBeTruthy();
+  if (!present) rows = [other];
+  await act(async () => { rejectDelete(new Error('Connection closed')); });
+  await slot.findByRole('alert').then(alert => expect(alert.textContent).toBe('Connection closed'));
+  await waitFor(() => expect(!!slot.container.querySelector('[data-queue-row="q1"]')).toBe(present));
+  expect(slot.container.querySelector('[data-queue-row="q2"]')).toBeTruthy();
+});
+
+it('keeps a Delete tied to its queue ID when a stale read finishes after switching threads', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{type:'text',text:'Delete this',mentions:[]}], createdAt:1, updatedAt:1 };
+  const other = { ...row, threadId:'thr_two', id:'q2', content:[{type:'text',text:'Keep this',mentions:[]}] };
+  let stamp = 0;
+  let resolveStale!: (rows: typeof row[]) => void;
+  let finishDelete!: () => void;
+  let deleted = false;
+  const list = vi.fn(({threadId}: {threadId:string}) => {
+    if (threadId === other.threadId) return Promise.resolve([other]);
+    if (deleted) return Promise.resolve([]);
+    if (stamp) return new Promise<typeof row[]>(resolve => { resolveStale = resolve; });
+    return Promise.resolve([row]);
+  });
+  const remove = vi.fn(() => new Promise(resolve => { finishDelete = () => { deleted = true; resolve({ok:true}); }; }));
+  const {slot,recipients} = setup({ recipients:[one,{...one,threadId:'thr_two',threadTitle:'Two'}], rpc:{queueStamp:() => ({stamp})}, queuedMessages:{list,delete:remove} });
+  fireEvent.click(await recipients.findByRole('option', {name:/One/}));
+  const removeButton = await slot.findByRole('button', {name:'Delete queued message 1'});
+  stamp++;
+  await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+  await waitFor(() => expect(resolveStale).toBeTypeOf('function'));
+  fireEvent.click(removeButton);
+  expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeNull();
+  fireEvent.click(recipients.getByRole('option', {name:/Two/}));
+  await slot.findByText('Keep this');
+  await act(async () => { finishDelete(); resolveStale([row]); });
+  expect(remove).toHaveBeenCalledWith({threadId:row.threadId,queuedMessageId:row.id});
+  expect(slot.getByText('Keep this')).toBeTruthy();
+  fireEvent.click(recipients.getByRole('option', {name:/One/}));
+  await waitFor(() => expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeNull());
+});
+
+it('leaves the authoritative row alone and releases the hold after an edit conflict', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{type:'text',text:'Original',mentions:[]}], model:'opus', reasoningLevel:'high', serviceTier:'default', permissionMode:'auto', createdAt:1, updatedAt:1 };
+  const release = vi.fn(async () => ({ok:true}));
+  const {slot,recipients} = setup({queuedMessages:{
+    list:async () => [row], experimental_holdForEdit:async () => ({leaseMs:120_000}), experimental_releaseEditHold:release,
+    update:async () => { throw Object.assign(new Error('Queue revision changed'), {status:409}); },
+  }});
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', {name:'Edit queued message 1'}));
+  change(await slot.findByRole('textbox', {name:'Edit queued message'}), {target:{value:'Conflicting edit'}});
+  fireEvent.click(slot.getByRole('button', {name:'Confirm queued message edit'}));
+  await slot.findByRole('alert').then(alert => expect(alert.textContent).toBe('Queue revision changed'));
+  expect(release).toHaveBeenCalledWith({threadId:row.threadId,queuedMessageId:row.id});
+  expect(slot.container.querySelector('[data-queue-row="q1"]')?.textContent).toContain('Original');
+  expect(slot.queryByText('Conflicting edit')).toBeNull();
+});
