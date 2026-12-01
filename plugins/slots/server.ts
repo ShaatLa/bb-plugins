@@ -2,6 +2,7 @@ import { randomInt } from "node:crypto";
 import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
 import * as os from "node:os";
 import { sendOrAppend } from "./queued-notice";
+import { registerRecoveryWait } from "./recovery-wait";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
@@ -532,6 +533,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     });
   }
   registerCli(bb, invoke, projectGet, projectSet);
+  registerRecoveryWait(bb);
   bb.agents.registerTool({ name: "slots_configGet", description: "Read one Slots setting, or all without key; changing settings is for the manager.",
     parameters: z.object({ key: z.enum(SETTING_KEYS).optional() }),
     async execute(params) { const key = (params as { key?: SettingKey }).key; return JSON.stringify(await invoke("config", { operation: key ? "get" : "show", ...(key ? { key } : {}) }, false)); } });

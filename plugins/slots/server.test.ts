@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, makeMessageDispatchHookContext, makeQueueEntry, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import { mkdtemp, rm, readFile, writeFile, mkdir, readdir } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
@@ -776,9 +776,39 @@ it("the auto-mode warning stays a plain send even when our row is queued", async
   h.harness.sdk.stub("threads.queuedMessages.update", async () => row as never);
   h.advance(1200000);
   const service = h.harness.behavior.runService("sampler");
-  await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ mode: "auto" })));
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ mode: "auto", originPluginId: "slots" })));
   service.controller.abort(); await service.done;
   expect(h.harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([]);
+});
+
+it("admits a held grant notice after release with its original text and no lease changes", async () => {
+  const h = await setup();
+  const lease = await h.grant();
+  const [[request]] = h.harness.sdk.callsTo("threads.send") as [[{
+    originPluginId: string; input: ReturnType<typeof makeQueueEntry>["content"];
+  }]];
+  const original = JSON.stringify(request.input);
+  const notice = makeQueueEntry({ threadId: "a", originPluginId: request.originPluginId, content: request.input });
+  const retry = makeQueueEntry({ threadId: "a", state: "scheduled", sendAt: Date.now() + 180_000,
+    payload: { kind: "retry", attempt: 1, reason: "provider limit", retryOfTurnRequestId: "turn_example" } });
+  const read = vi.fn(async () => [retry]);
+  h.harness.sdk.stub("threads.queuedMessages.list", read);
+  const hook = h.harness.registrations.hooks["message.dispatch"]!;
+  const attempt = makeMessageDispatchHookContext({ thread: { id: "a", status: "error" }, originPluginId: "slots", queuedMessages: [notice] });
+  const wait = await hook(attempt);
+  if (wait.action !== "wait") throw new Error("expected the grant notice to wait");
+  expect(wait.sendAt).toBe(retry.sendAt);
+
+  expect(await h.invoke("release", { threadId: "a", leaseId: lease.id })).toMatchObject({ ok: true });
+  expect((await h.view()).pools[0].leases).toEqual([]);
+  const saved = await readFile(join(h.path, "state.json"), "utf8");
+  const held = { ...notice, state: "waiting" as const, waitingOn: { kind: "plugin" as const, pluginId: "slots", reason: wait.reason } };
+  read.mockResolvedValue([]);
+  expect(await hook({ ...attempt, queuedMessages: [held] })).toEqual({ action: "proceed" });
+  await h.harness.emitThreadEvent("message.dispatched", { entry: held });
+  expect(JSON.stringify(held.content)).toBe(original);
+  expect(await readFile(join(h.path, "state.json"), "utf8")).toBe(saved);
+  expect(h.harness.sdk.callsTo("threads.send")).toHaveLength(1);
 });
 
 it("registers inference devices over RPC only, persists them, and leases a pinned device from the CLI", async () => {
