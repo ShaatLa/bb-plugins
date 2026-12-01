@@ -57,7 +57,9 @@ export const DEFAULT_SETTINGS: Settings = {
 /** Why heavy work runs where it does, recorded per run (`place` audit event). */
 export const PLACE_REASONS = ["preferred", "direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease", "needs", "project", "prefer-busy", "prefer-offline", "no-prefer"] as const;
 export type PlaceReason = (typeof PLACE_REASONS)[number];
-/** Local reasons only slots-run knows; it passes them to acquire as `why`. */
+/** Justifications callers can give for a heavy placement override. */
+export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing", "local-dependency"];
+/** Placement reasons slots-run passes to acquire as `why`. */
 export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];
 /** A use's own local reason: the wrapper's, or the server's for a project policy or a plain local acquire. */
@@ -118,7 +120,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored";
 export interface AuditEvent {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -199,7 +201,7 @@ export interface SlotsError {
   code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use";
   message: string; readings?: GateReadings;
 }
-export type Result<T> = { ok: true; data: T } | { ok: false; error: SlotsError };
+export type Result<T> = { ok: true; data: T; warning?: string } | { ok: false; error: SlotsError };
 export interface RequestParams {
   hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string;
   /** acquire, heavy only: allow a grant on another configured machine. */
@@ -207,6 +209,9 @@ export interface RequestParams {
   place?: "auto" | "local" | "project"; needs?: string[];
   /** acquire, heavy, local place only: the use's own reason; `retryOf` names the remote use this local run replaces. */
   why?: UseWhy; retryOf?: string; clockCheck?: boolean;
+  /** Caller justification for overriding heavy placement. Empty means unspecified. */
+  localReason?: string;
+  placementWarning?: string;
   /** Waiting is implemented by the server, never by the reducer. */
   wait?: boolean; timeoutMs?: number;
 }

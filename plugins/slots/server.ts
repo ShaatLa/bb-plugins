@@ -6,7 +6,7 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
 import { apply, capacityFor, deviceList, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
@@ -364,6 +364,27 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       const thread = p.threadId ? await localThread(p.threadId) : null;
       const threadHost = thread?.slotsHostId ?? null;
       if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
+      if (method === "acquire" && p.pool === "heavy" && p.place === "local") {
+        if (p.why === "flag" && p.localReason === undefined) {
+          return invalid("Refresh your saved slots-run wrapper with bb slots wrapper before using --local.");
+        }
+        // Wrapper safety fallbacks keep the run here even if a separate override is refused.
+        const forcedLocal = p.why !== undefined && p.why !== "flag";
+        if (p.localReason !== undefined) {
+          if (LOCAL_OVERRIDE_REASONS.includes(p.localReason)) {
+            p.why ??= "flag";
+            p.spill = false;
+            delete p.clockCheck;
+          } else {
+            p.placementWarning = `Ignored --local: --local-reason (RPC localReason) must be one of ${LOCAL_OVERRIDE_REASONS.join(", ")}.`;
+            if (forcedLocal) p.placementWarning += ` The wrapper still requires a local lease (${p.why}).`;
+            if (!forcedLocal) {
+              p.place = "project";
+              delete p.why;
+            }
+          }
+        }
+      }
       if (method === "acquire" && p.place === "project") { p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto"; if (p.place === "local") p.why ??= "project"; }
       // The port is probed and reserved on this Mac, so a server elsewhere cannot use it.
       if (threadHost && threadHost !== localHostId && (method === "request" || method === "acquire") && p.pool === "service") return invalid(`A service lease is for a server on this Mac (${localHostId}), where its port is reserved; thread ${p.threadId} is on ${threadHost}`);
@@ -463,7 +484,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         await persistConfig(p.pool === "heavy" ? { heavyCapacity: p.capacity } : p.pool === "service" ? { serviceCapacity: p.capacity } : { localModelCapacity: p.capacity });
         settings = await getSettings();
       }
-      return transition({ ...p, type: method } as Input);
+      const outcome = await transition({ ...p, type: method } as Input);
+      return outcome.ok && p.placementWarning ? { ...outcome, warning: p.placementWarning } : outcome;
     } catch (error) { return invalid(String(error)); }
     });
     if (method !== "status" || !result.ok) return result;
@@ -497,7 +519,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   // Agent-facing rules live here, in the skill and in CLI help; keep the three in step.
   const TOOL_DESCRIPTIONS: Partial<Record<keyof RpcMethods, string>> = {
     request: "Queue a heavy, local-model or service slot for your thread and return at once (granted or queued). pool \"service\" holds a port for a long-lived light server on this Mac (a preview or dev server) without a heavy slot: no machine check, then `slots_port`. Example: {pool:\"heavy\", job:\"full test suite\", estMs:1200000} (estMs is milliseconds; estimates above maxEstimateMinutes, default 12 h, are refused). For a command, prefer the slots-run wrapper from `bb slots wrapper`; it waits and releases for you. local-model only: device pins a registered inference device (\"local\" = this Mac); without it the first free device is granted, then this Mac.",
-    acquire: "Queue a use for a script and return a use ID at once. Renew with slots_heartbeatUse while it runs and finish with slots_done; an unrenewed use expires. local-model: device works as in slots_request.",
+    acquire: "Queue a use for a script and return a use ID at once. Renew with slots_heartbeatUse while it runs and finish with slots_done; an unrenewed use expires. Heavy placement overrides accept localReason canvas-replay, same-machine-timing or local-dependency; an empty or unknown reason falls back to the project policy. local-model: device works as in slots_request.",
     done: "Finish one of your uses. The lease is released when its last use is done.",
     detach: "Stop waiting for a queued use while keeping its queue place for one heartbeat interval.",
     heartbeatUse: "Renew one of your uses so it does not expire.",

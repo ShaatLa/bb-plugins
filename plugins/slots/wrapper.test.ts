@@ -36,7 +36,6 @@ it("pins this Mac for a local-model use because the command runs here", async ()
 it("does not run commands on timeout or malformed acquire output", async () => {
   const timeout = await run('exit 75', 'echo ran'); expect(timeout.result.status).toBe(75); expect(timeout.result.stdout).toBe('');
   const malformed = await run('echo "use use-x lease lease-1 renew 30"', 'echo ran'); expect(malformed.result.status).toBe(70); expect(malformed.log).not.toContain('slots done');
-  const unasked = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac', 'echo ran', '', ['--local']); expect(unasked.result.status).toBe(70); expect(unasked.result.stdout).toBe('');
 });
 it.each([
   ["echo 'Slots reloaded; retry the same command'; exit 75", 75, "Slots reloaded; retry the same command\n"],
@@ -52,7 +51,7 @@ it("passes placement and tool requirements to acquire", async () => {
   expect((await run(bb, 'true')).log).toContain('--place project');
   expect((await run(bb, 'true', '', ['--anywhere', '--needs', 'go,docker'])).log).toContain('--place auto --needs go,docker');
   expect((await run(bb, 'true', '', ['--spill', 'auto'])).log).toContain('--place auto');
-  expect((await run(bb, 'true', '', ['--local'])).log).toContain('--place local');
+  expect((await run(bb, 'true', '', ['--local'])).log).toContain('--place local --local');
   expect((await run(bb, 'true', '', ['--local', '--git'])).result.stderr).toContain('slots-run: placement=local');
 });
 it("bounds a hung done and ignores its failure", async () => {
@@ -253,6 +252,7 @@ for a; do last=$a; done
 case "$1 $2" in
   "slots acquire")
     case " $* " in
+      *" --local-reason unknown "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 host host_example" ;;
       *" --place local "*)
         if [ -n "$CLOCK_CONFIG" ]; then echo "use use-3 lease lease-4 renew 30"
         else echo "use use-1 lease lease-2 renew 30"; fi ;;
@@ -395,7 +395,7 @@ it.each([
 
 it.each([
   ["unrequested", []],
-  ["explicitly local", ["--check-docker-clock", "--local"]],
+  ["explicitly local", ["--check-docker-clock", "--local", "--local-reason", "local-dependency"]],
 ] as const)("skips the Docker check when %s", async (_case, args) => {
   const w = await world();
   const result = spawnSync("sh", w.args(clockCommand, [...args]), { cwd: w.repo, encoding: "utf8", env: w.env() });
@@ -403,6 +403,17 @@ it.each([
   expect(result.stdout).toBe(args.length ? "local\n" : "remote\n");
   expect(result.stderr).not.toContain("placement=local");
   expect(await w.log()).not.toMatch(/slots config|--timeout 30s/);
+});
+
+it("runs remotely when acquire ignores the local override", async () => {
+  const w = await world();
+  const result = spawnSync("sh", w.args(clockCommand, ["--local", "--local-reason", "unknown"]), {
+    cwd: w.repo, encoding: "utf8", env: w.env(),
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("remote\n");
+  expect(result.stderr).toContain("Ignored --local");
+  expect((await w.log()).match(/slots done use-1/g)).toHaveLength(1);
 });
 
 it("treats an invalid configured clock limit as unknown before starting a terminal", async () => {
@@ -788,7 +799,8 @@ it("forwards an interrupt to the command's process group and returns nothing", a
 
 it("tells acquire why a heavy run stays local", async () => {
   const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
-  expect((await run(bb, 'true', '', ['--local'])).log).toContain('--place local --why flag');
+  expect((await run(bb, 'true', '', ['--local', '--local-reason', 'canvas-replay'])).log)
+    .toContain('--place local --local --local-reason canvas-replay');
   expect((await run(bb, 'true', '', ['--local', '--pool', 'local-model'])).log).not.toContain('--why');
   expect((await run(bb, 'true')).log).not.toContain('--why');
   const w = await world();
@@ -799,7 +811,7 @@ it("tells acquire why a heavy run stays local", async () => {
   expect(notGit.status, notGit.stderr).toBe(0);
   const log = await w.log();
   expect(log).toContain("--place local --why outside-path");
-  expect(log).toContain("--place local --why flag"); // the first reason is kept
+  expect(log).toContain("--place local --local --why not-git");
 });
 
 it("names the abandoned remote use when it retries locally", async () => {

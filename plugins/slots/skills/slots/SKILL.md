@@ -14,10 +14,15 @@ sh -c "$(bb slots wrapper)" slots-run --est 20m --job "..." -- <command>
 ```
 
 By default the project placement setting decides whether portable heavy work may
-run on another configured machine. `--anywhere` permits placement, `--local`
-keeps it here. `--spill` and `--spill auto` are aliases of `--anywhere`.
+run on another configured machine. `--anywhere` permits placement there.
+`--spill` and `--spill auto` are aliases of `--anywhere`.
 Set the native `preferHost` setting to a configured host ID to try it first for portable heavy runs.
-Use `--local` only when the command needs something available only on this Mac, such as local state, a running service, or a path outside the worktree; run test suites, type checks, and builds without it so they can move to another machine.
+For heavy jobs, `--local --local-reason <reason>` keeps the run here with
+`canvas-replay` (unchanged replay requiring a local lease),
+`same-machine-timing` (same-machine timing comparison), or `local-dependency`
+(required local service or state). With a missing or unknown reason, the project
+policy applies and Slots logs a diagnostic. Run portable suites, type checks,
+and builds with the default policy.
 Use `--needs go,docker,chrome,playwright,node,bun` to require installed tools.
 Use `--check-docker-clock` for jobs comparing the remote host's clock with
 Docker. The entire measured range must fit within ±20 ms by default (skew within the limit is not zero)
@@ -29,7 +34,7 @@ VM's clock once by the measured offset and checks again (`dockerClockResync`,
 on by default); only the manager may clear a stuck machine with
 `bb slots clock release --host <id> --reason "..."`. A result that stays out of
 range or unknown runs the command under a local lease, with the reason and
-`slots-run: placement=local` on stderr. `--local` skips the check.
+`slots-run: placement=local` on stderr. An accepted local override skips the check.
 Add `--git` for remote commands that read Git HEAD, status or diffs against
 HEAD. The mirror gets a detached checkout with the local commit and its
 immediate parents, the local index and working files. If the snapshot cannot

@@ -912,13 +912,14 @@ remote_run() {
 }
 trap 'cleanup' EXIT
 trap 'interrupted=1' INT TERM HUP
-pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of=
+pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --) shift; break ;;
-    --spill) place=auto; shift; if [ "${1:-}" = auto ]; then shift; fi ;;
-    --anywhere) place=auto; shift ;;
-    --local) place=local; why=${why:-flag}; shift ;;
+    --spill) place=auto; explicit_local=; shift; if [ "${1:-}" = auto ]; then shift; fi ;;
+    --anywhere) place=auto; explicit_local=; shift ;;
+    --local) place=local; explicit_local=1; shift ;;
+    --local-reason) shift; [ "$#" -gt 0 ] || exit 64; local_reason=$1; shift ;;
     --git) gitmode=1; shift ;;
     --check-docker-clock) check_clock=1; shift ;;
     --needs) shift; [ "$#" -gt 0 ] || exit 64; needs=$1; shift ;;
@@ -955,10 +956,14 @@ line=$(
   [ "$pool" != local-model ] || set -- "$@" --device local
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   [ "$pool" != heavy ] || set -- "$@" --place "$place"
+  if [ "$pool" = heavy ] && [ -n "$explicit_local" ]; then
+    set -- "$@" --local
+    [ -z "$local_reason" ] || set -- "$@" --local-reason "$local_reason"
+  fi
   # The server records why a heavy run stays here; a retry also names the remote use it replaces.
   [ "$pool" != heavy ] || [ "$place" != local ] || [ -z "$why" ] || set -- "$@" --why "$why"
   [ -z "$retry_of" ] || set -- "$@" --retry-of "$retry_of"
-  [ -z "$check_clock" ] || [ "$pool" != heavy ] || [ "$place" = local ] || set -- "$@" --clock-check
+  [ -z "$check_clock" ] || [ "$pool" != heavy ] || { [ "$place" = local ] && { [ -z "$explicit_local" ] || [ -n "$why" ]; }; } || set -- "$@" --clock-check
   [ -z "$needs" ] || set -- "$@" --needs "$needs"
   bb slots acquire "$@"
 )
@@ -980,7 +985,7 @@ case $renew in ''|*[!0-9]*|0) use=; exit 70 ;; esac
 [ "$renew" -gt 0 ] 2>/dev/null || { use=; exit 70; }
 [ "$label" = use ] && [ "$label2" = lease ] && [ "$label3" = renew ] && [ -z "$extra" ] || { use=; exit 70; }
 # `host <id>` appears only for a spilled lease on another machine.
-{ [ -z "$label4" ] && [ -z "$host" ]; } || { [ "$label4" = host ] && [ "$place" != local ] && [ -n "$host" ]; } || { use=; exit 70; }
+{ [ -z "$label4" ] && [ -z "$host" ]; } || { [ "$label4" = host ] && { [ "$place" != local ] || { [ -n "$explicit_local" ] && [ -z "$why" ]; }; } && [ -n "$host" ]; } || { use=; exit 70; }
 }
 acquire || exit $?
 start_heartbeat() {
@@ -1032,7 +1037,7 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   : > "$dir/stop"; kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null; loop=
   retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi
   bb slots done "$use" >/dev/null 2>&1; use=; host=; rm -f "$dir/stop"
-  place=local
+  place=local; explicit_local=
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   acquire || exit $?
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi

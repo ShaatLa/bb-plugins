@@ -921,6 +921,61 @@ it("applies the native preferred host setting and its unset default", async () =
   expect(await acquire("b")).toMatchObject({ ok: true, data: { lease: { hostId: "local" } } });
 });
 
+it("requires a reason to override heavy placement and audits refusals separately from placement", async () => {
+  const h = await setup();
+  await h.configure({ remoteHosts: "host_example=1", heavyCapacity: 1 });
+  await h.harness.behavior.setSettings({ preferHost: "host_example" });
+  await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+  const acquire = (options: Record<string, unknown> = {}) => h.invoke("acquire", {
+    threadId: "a", pool: "heavy", job: "suite", estMs: 60000, ...options,
+  }, true);
+  const release = () => h.invoke("release", { threadId: "a", all: true });
+  const cli = (extra: string[]) => h.harness.behavior.runCli(
+    ["acquire", "--pool", "heavy", "--job", "suite", "--est", "1m", ...extra], { threadId: "a" },
+  );
+
+  expect(await cli(["--place", "local", "--why", "flag"])).toMatchObject({
+    exitCode: 1, stdout: expect.stringContaining("Refresh your saved slots-run wrapper"),
+  });
+  expect((await h.view()).pools.every(pool => pool.leases.length === 0 && pool.queue.length === 0)).toBe(true);
+  for (const reason of ["", "unknown"]) {
+    const outcome = await acquire({ place: "local", why: "flag", localReason: reason });
+    expect(outcome).toMatchObject({
+      ok: true, warning: expect.stringContaining("Ignored --local"),
+      data: { kind: "leased", lease: { hostId: "host_example" } },
+    });
+    await release();
+  }
+  expect(await cli(["--local"])).toMatchObject({
+    exitCode: 0, stdout: expect.stringMatching(/^use use-\d+ lease lease-\d+ renew \d+ host host_example$/),
+    stderr: expect.stringContaining("Ignored --local"),
+  });
+  await release();
+
+  for (const localReason of ["canvas-replay", "same-machine-timing", "local-dependency"]) {
+    expect(await acquire({ place: "local", localReason })).toMatchObject({
+      ok: true, data: { kind: "queued", request: { place: "local", uses: [{ why: "flag" }] } },
+    });
+    await release();
+  }
+  expect(await acquire({ place: "local", why: "outside-path", localReason: "" })).toMatchObject({
+    ok: true, warning: expect.stringContaining("Ignored --local"),
+    data: { kind: "queued", request: { place: "local", uses: [{ why: "outside-path" }] } },
+  });
+  await release();
+  for (const raw of [{}, { place: "local" }]) {
+    const outcome = await acquire(raw);
+    expect(outcome).toMatchObject({
+      ok: true, data: { kind: "queued", request: { place: "local", uses: [{ why: "direct" }] } },
+    });
+    expect(outcome).not.toHaveProperty("warning");
+    await release();
+  }
+  const audit = await h.harness.behavior.runCli(["log", "--limit", "100"]);
+  expect(audit.stdout?.match(/local-override-ignored/g)).toHaveLength(4);
+  expect(audit.stdout).not.toContain("place local · flag");
+});
+
 it("reads and writes one project placement field and persists queued constraints", async () => {
   const h = await setup();
   h.harness.sdk.stub("projects.list", async () => [{ id: "proj_example", name: "Example" }]);

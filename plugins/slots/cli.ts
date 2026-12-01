@@ -188,7 +188,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       est: { type: "duration", defaultUnit: "m", required: true, description: "Estimated duration" }, priority, device,
       place: { type: "enum", values: ["project", "auto", "local"], description: "Placement policy" },
       anywhere: { type: "boolean", description: "Allow another machine" },
-      local: { type: "boolean", description: "Stay on this machine" },
+      local: { type: "boolean", description: "Stay on this machine with an allowed --local-reason" },
+      "local-reason": { type: "string", description: "canvas-replay, same-machine-timing or local-dependency" },
       needs: { type: "string", description: "Comma-separated required tools" },
       spill: { type: "boolean", description: "heavy only: when this machine is full, allow a lease on another configured machine (slots-run then runs the command there)" },
       why: { type: "enum", values: [...WRAPPER_REASONS], description: "slots-run only: why this heavy run stays local" },
@@ -199,29 +200,34 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       if (i.options.thread && c.threadId && i.options.thread !== c.threadId) return renderResult("acquire", foreign(c.threadId), !!i.options.json);
       const o = i.options, caller = o.thread ?? c.threadId, timeout = o.timeout ?? 1800000;
       if (timeout <= 0 || timeout > 3600000) return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "timeout must be positive and at most 60m" } }, !!o.json);
-      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), place: o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place ?? "local", ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
+      const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
+      const localReason = o["local-reason"] ?? (o.local ? "" : undefined);
+      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
       const deadline = Date.now() + timeout;
       let result = await call("acquire", params, c);
+      const warning = result.ok ? result.warning : undefined;
+      const withWarning = (output: PluginCliResult): PluginCliResult =>
+        warning ? { ...output, stderr: warning } : output;
       while (result.ok && (result.data as UseOutcome).kind === "busy" && Date.now() < deadline && !c.signal?.aborted) {
         try { await sleep(Math.min(3000, deadline - Date.now()), undefined, { signal: c.signal }); } catch { return { exitCode: 1, stdout: "canceled" }; }
         result = await call("acquire", params, c);
       }
-      if (result.ok && (result.data as UseOutcome).kind === "busy") return { exitCode: 75, stdout: "lease busy; timed out" };
+      if (result.ok && (result.data as UseOutcome).kind === "busy") return withWarning({ exitCode: 75, stdout: "lease busy; timed out" });
       if (!result.ok) return renderResult("acquire", result, !!o.json);
       const initial = result.data as Exclude<UseOutcome, { kind: "busy" }>, useId = initial.useId;
       const use = { threadId: caller, useId };
       let ttl: number | undefined;
-      const success = (outcome: AcquireGrant, interval: number) => ({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome })
+      const success = (outcome: AcquireGrant, interval: number) => withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome, warning })
         : `use ${useId} lease ${outcome.lease.id} renew ${Math.max(30, Math.floor(interval / 3000))}${outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
       const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
         await invoke("done", use);
-        return renderResult("acquire", failure, !!o.json);
+        return withWarning(renderResult("acquire", failure, !!o.json));
       };
       const interrupted = async (detached?: Result<unknown>): Promise<PluginCliResult> => {
         if (initial.kind !== "queued" || !stoppedByPluginLifecycle(c.signal)) {
           return failUse({ ok: false, error: { code: "not-found", message: "canceled" } });
         }
-        const unconfirmed = () => acquireRetry("Slots reloaded while waiting. Queue position could not be confirmed; retry the same command.", !!o.json);
+        const unconfirmed = () => withWarning(acquireRetry("Slots reloaded while waiting. Queue position could not be confirmed; retry the same command.", !!o.json));
         try { detached ??= await invoke("detach", use); }
         catch { return unconfirmed(); } // The old instance may already be closing. Let the original use expire.
         if (!detached.ok) return unconfirmed();
@@ -233,7 +239,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
           return interval ? success(outcome, interval) : unconfirmed();
         }
         const grace = ttl === undefined ? "one heartbeat interval" : `${ttl / 60000}m`;
-        return acquireRetry(`Slots reloaded while waiting at position ${outcome.position}; retry the same command within ${grace} to keep it.`, !!o.json);
+        return withWarning(acquireRetry(`Slots reloaded while waiting at position ${outcome.position}; retry the same command within ${grace} to keep it.`, !!o.json));
       };
       try {
         const status = await invoke("status", {});
@@ -270,7 +276,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         if (!result.ok) return renderResult("acquire", result, !!o.json);
         const outcome = result.data as DetachedAcquire;
         if (outcome.kind === "leased") return success(outcome, ttl);
-        return acquireRetry(`still queued at position ${outcome.position}; retry within ${ttl / 60000}m to keep it`, !!o.json);
+        return withWarning(acquireRetry(`still queued at position ${outcome.position}; retry within ${ttl / 60000}m to keep it`, !!o.json));
       } catch (error) {
         if (c.signal?.aborted) return interrupted();
         return failUse({ ok: false, error: { code: "not-found", message: String(error) } });

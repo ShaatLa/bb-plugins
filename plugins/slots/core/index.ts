@@ -202,7 +202,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   };
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
-    if (type !== "gate") state.audit.push(event);
+    // Keep the new diagnostic out of the state ring so older releases can still load it.
+    if (type !== "gate" && type !== "local-override-ignored") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -453,6 +454,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         state.requests.push(request);
         audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       }
+      if (input.placementWarning) audit("local-override-ignored", {
+        hostId: input.hostId, pool: input.pool, threadId: input.threadId, reason: input.placementWarning,
+        ...(request ? { requestId: request.id } : {}),
+      });
       const target = lease ?? request!;
       const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,

@@ -132,11 +132,25 @@ the read-only check of which machines take leases.
 default), preferring this machine, then connected configured machines with room.
 Set it with `bb slots config set placement local --project proj_example`.
 Set the native `preferHost` setting to a configured host ID to try it first for portable heavy runs.
-Use `--local` only when the command needs something available only on this Mac, such as local state, a running service, or a path outside the worktree; run test suites, type checks, and builds without it so they can move to another machine.
-Use `--local` or `--anywhere` to override, and `--needs go,docker` to require
-installed tools. Set the inventory with `bb plugin config slots set machineTools
-'host_example=go,docker;host_other=node,bun'`. `--spill` remains an alias for
-`--anywhere`. Commands with absolute path arguments outside the worktree stay local.
+For a heavy run, pass `--local --local-reason <reason>` with one of these values:
+
+- `canvas-replay` for an unchanged replay that requires a local lease.
+- `same-machine-timing` for timings that must be measured on the same machine.
+- `local-dependency` for a required service or state available on this machine.
+
+With a missing or unknown reason, the run uses the project's placement policy. Slots
+writes a diagnostic to stderr and records `local-override-ignored` in `bb slots log`.
+Use `--anywhere` (or its alias `--spill`) to allow other machines regardless of the
+project policy, and `--needs go,docker` to require installed tools. Commands with
+absolute path arguments outside the worktree stay local.
+
+The acquire CLI accepts `--local-reason` as well. The acquire RPC and agent tool
+accept `place: "local"` with `localReason` and return an optional `warning` when they
+ignore the override. Pass an empty string as `localReason` to omit the reason for
+an override request. Raw acquire with no policy or with `place: "local"` and no
+override fields still reserves a slot on the caller's machine. Refresh saved copies of `slots-run` with
+`bb slots wrapper`. Legacy requests using `why: "flag"` without `localReason`
+receive an update diagnostic before acquiring a slot.
 
 For tests that compare host time with a database in Docker, add
 `--check-docker-clock` to allow remote execution only when the whole measured Docker
@@ -153,7 +167,7 @@ selected host's local Docker context. The host operator needs to run
 copying the worktree. If the range exceeds or crosses the limit, or the probe
 is unavailable, Slots releases the remote use and runs under a local lease.
 It prints the reason and `slots-run: placement=local` even without `--git`.
-Use `--local` to require local execution and skip the probe.
+An accepted local override skips the probe.
 
 **Docker clock resync.** With `dockerClockResync` on (the default; `bb slots config
 set dockerClockResync off` turns it off), a measured range out of the limit on a
