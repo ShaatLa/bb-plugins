@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-hub",
-  "version": "0.12.2",
+  "version": "0.13.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -58,6 +58,7 @@
     "spawn-gate-message.ts",
     "contract.ts",
     "ingest.ts",
+    "recovery.ts",
     "schema.ts",
     "driver.ts",
     "cli.ts",

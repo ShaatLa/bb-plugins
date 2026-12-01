@@ -5,6 +5,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import { deliveryError } from './delivery';
+import { registerRecovery } from './recovery';
 import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest } from './ingest';
@@ -131,13 +132,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     return ids.flatMap(id=>{const t=threadCache.get(id)?.thread; return t ? [t] : [];});
   }
   const sending = new Set<string>();
-  // Drafts wait in the thread's queue until the user sends them from the chat, like bb's built-in Drafts plugin.
-  bb.experimental_hooks.on('message.dispatch',ctx=>{
-    const data=ctx.experimental_submission?.pluginId===bb.pluginId ? ctx.experimental_submission.data : null;
-    const draft=!!data && typeof data==='object' && !Array.isArray(data) && data.kind==='draft';
-    const head=ctx.queuedMessages[0], held=head?.waitingOn?.kind==='plugin' && head.waitingOn.pluginId===bb.pluginId;
-    return draft || held ? {action:'wait',reason:'Draft'} : {action:'proceed'};
-  });
+  bb.experimental_hooks.on('message.dispatch', registerRecovery(bb, migrationPending ? null : db));
   const get = (id: string): Row => {
     const item = db.prepare('SELECT * FROM items WHERE id=?').get(id) as Row | undefined;
     if (!item) throw new Error('item not found');
@@ -236,8 +231,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       actions:(JSON.parse(n.actions ?? '[]') as NoticeAction[]).map(({method:_,...action})=>action),pending:n.pending ? {action:(JSON.parse(n.pending) as Pending).action,at:(JSON.parse(n.pending) as Pending).at,unknown:!noticeRuns.has(n.id)} : null,settledAt:n.settled_at,settledBy:n.settled_by}]));
     const items: Item[] = rows.map(row => {
       const value: Row = {};
-      for (const [key,v] of Object.entries(row)) if (key !== 'dedupe_key' && key !== 'list_at') value[key.replace(/_([a-z])/g,(_,c:string)=>c.toUpperCase())]=v;
-      return itemSchema.parse({...value,notice:notices.get(row.id) ?? null,attachments:JSON.parse(row.attachments),snoozedUntil:row.snoozed_until,declinedAt:row.declined_at,failedAt:row.failed_at,failureReason:row.failure_reason,interruptedAt:row.interrupted_at,likelyInterim:!!row.likely_interim,asks:!!row.asks,chatAsked:!!row.chat_asked,options:row.options===null ? null : JSON.parse(row.options),questions:row.questions===null ? null : JSON.parse(row.questions),recommended:row.recommended,recommendReason:row.recommend_reason,taskKey:row.task_key,trigger:row.trigger_kind ? {kind:row.trigger_kind,sourceId:row.trigger_source,sourceTitle:row.trigger_source ? titles.get(row.trigger_source) ?? null : null} : null,pinned:!!row.pinned,threadDeleted:!!row.thread_deleted,threadTitle:titles.get(row.thread_id) ?? null,projectName:names.get(row.project_id) ?? null});
+      for (const [key,v] of Object.entries(row)) if (key !== 'dedupe_key' && key !== 'list_at' && key !== 'failure_title') value[key.replace(/_([a-z])/g,(_,c:string)=>c.toUpperCase())]=v;
+      return itemSchema.parse({...value,notice:notices.get(row.id) ?? null,attachments:JSON.parse(row.attachments),snoozedUntil:row.snoozed_until,declinedAt:row.declined_at,failedAt:row.failed_at,failureReason:row.failure_reason,...(row.failure_title ? {failureTitle:row.failure_title} : {}),interruptedAt:row.interrupted_at,likelyInterim:!!row.likely_interim,asks:!!row.asks,chatAsked:!!row.chat_asked,options:row.options===null ? null : JSON.parse(row.options),questions:row.questions===null ? null : JSON.parse(row.questions),recommended:row.recommended,recommendReason:row.recommend_reason,taskKey:row.task_key,trigger:row.trigger_kind ? {kind:row.trigger_kind,sourceId:row.trigger_source,sourceTitle:row.trigger_source ? titles.get(row.trigger_source) ?? null : null} : null,pinned:!!row.pinned,threadDeleted:!!row.thread_deleted,threadTitle:titles.get(row.thread_id) ?? null,projectName:names.get(row.project_id) ?? null});
     });
     const last = rows.at(-1);
     const first = rows[0], newer = first && (p.anchor !== undefined || p.after) && db.prepare(`SELECT 1 FROM items WHERE thread_id=? AND (${at}>? OR (${at}=? AND id>?)) LIMIT 1`).get(p.threadId,first.list_at,first.list_at,first.id);
@@ -304,6 +299,20 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     sending.add(threadId);
     try {return await send();} finally {sending.delete(threadId);}
   }
+  type ThreadSend = Parameters<BbPluginApi['sdk']['threads']['send']>[0];
+  async function sendToThread(request: Omit<ThreadSend, 'mode' | 'pluginSubmission'>, mode:SendOptions['mode']) {
+    try {
+      const result = await bb.sdk.threads.send({
+        ...request,
+        mode: mode === 'steer' ? 'steer-if-active' : 'queue-if-active',
+        ...(mode === 'draft' ? {pluginSubmission:{pluginId:bb.pluginId,data:{kind:'draft'}}} : {}),
+      });
+      if (!result.ok) throw new Error('Not sent: bb refused the message');
+      return {ok: true as const, delivery: result.delivery};
+    } catch (error) {
+      throw new Error(deliveryError(error));
+    }
+  }
   async function deliver(threadId:string,text:string,files:Attachment[]=[],opts:SendOptions={mode:'queue'}) {
     if (opts.sendAt!==undefined && opts.sendAt<=Date.now()) throw new Error('Not sent: that time has passed — pick another');
     if (text.length>32000) throw new Error('Not sent: the message exceeds 32,000 characters — split the pool');
@@ -311,11 +320,12 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     const inputs=files.map(f=>f.type==='localImage' ? {type:'localImage' as const,path:f.path,...(f.sourceProjectId ? {sourceProjectId:f.sourceProjectId} : {})} : {type:'localFile' as const,path:f.path,name:f.name,...(f.mimeType ? {mimeType:f.mimeType} : {}),...(f.sizeBytes ? {sizeBytes:f.sizeBytes} : {}),...(f.sourceProjectId ? {sourceProjectId:f.sourceProjectId} : {})});
     const labels = new Map<string, { label: string; projectId?: string }>();
     await Promise.all(Array.from(text.matchAll(threadToken), async match => { try { const thread = await bb.sdk.threads.get({ threadId: match[1] }); labels.set(match[1], { label: thread.title ?? match[1], projectId: thread.projectId }); } catch { /* retain the token id */ } }));
-    try {
-      const result=await bb.sdk.threads.send({threadId,mode:opts.mode==='steer' ? 'steer-if-active' : 'queue-if-active',input:[...(text.trim() ? [{type:'text' as const,mentions:mentionsForText(text, id => labels.get(id)),text}] : []),...inputs],...(opts.sendAt ? {sendAt:opts.sendAt} : {}),...(opts.mode==='draft' ? {pluginSubmission:{pluginId:bb.pluginId,data:{kind:'draft'}}} : {})});
-      if (!result.ok) throw new Error('send failed');
-      return {delivery:result.delivery};
-    } catch (e) {throw new Error(deliveryError(e));}
+    const input = [
+      ...(text.trim() ? [{type:'text' as const, mentions:mentionsForText(text, id => labels.get(id)), text}] : []),
+      ...inputs,
+    ];
+    const {delivery} = await sendToThread({threadId,input,...(opts.sendAt ? {sendAt:opts.sendAt} : {})},opts.mode);
+    return {delivery};
   }
   function checkSources(threadId:string,entries:Row[]) {
     for (const entry of entries) if (entry.item_id) {
@@ -358,6 +368,10 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     return value;
   }
   const handlers = {
+    async sendChat(raw:z.infer<typeof inputs.sendChat>) {
+      const {mode, ...request} = inputs.sendChat.parse(raw);
+      return sendToThread(request, mode);
+    },
     // Where a click on a push about a thread went: the landing the client saw, and whether Agent Hub had just pushed that thread.
     pushLanding(raw:{threadId:string;redirected:boolean;reason:string}) {const at=notifier.pushedAt(raw.threadId); bb.log.info(`push landing thread=${raw.threadId} redirected=${raw.redirected} reason=${raw.reason} agentHubPush=${at===null ? 'none' : `${Math.round((Date.now()-at)/1000)}s ago`}`); return {ok:true as const};},
     'notifier.beat': notifier.beat,

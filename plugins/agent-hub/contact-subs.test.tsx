@@ -124,10 +124,11 @@ it('dims sub-sessions like contacts, except one that asks the owner', async () =
   const row = await subRow(asking.slot, 'Child');
   expect(row).not.toContain('opacity-50'); expect(row).not.toContain('opacity-80');
 });
-it('marks a failed sub-session and keeps it at full strength', async () => {
-  const { slot } = setup(true, false, parent, [], { status: 'error' });
+it('keeps a failed sub-session visible and prominent under a collapsed contact', async () => {
+  const { slot } = setup(false, false, parent, [], { status: 'error' });
   const subs = await slot.findByRole('list', { name: 'Sub-sessions of Parent' });
-  expect(within(subs).getByRole('img', { name: 'Failed' })).toBeTruthy();
+  expect(within(subs).getByRole('img', { name: 'Failed' }).classList.contains('text-destructive')).toBe(true);
+  expect(slot.getByRole('img', { name: 'Sub-session failed' }).classList.contains('text-destructive')).toBe(true);
   expect(within(subs).getByText('Child').closest('button')!.className.split(' ')).not.toContain('opacity-50');
 });
 it('still rolls a sub-session\'s work up to its parent, without its question', async () => {

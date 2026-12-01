@@ -7,8 +7,8 @@ import { migrations } from './schema';
 import Database from 'better-sqlite3';
 const cleanup: (()=>Promise<void>)[]=[];
 afterEach(async()=>{for (const dispose of cleanup.splice(0)) await dispose(); vi.useRealTimers();});
-function setup(send = vi.fn(async (_args:unknown)=>({ok:true as const,delivery:'sent' as const})), list:(args:any)=>Promise<any[]> = async()=>[]) {
- const host=createFakePluginHost({pluginId:'agent-hub',sdk:{threads:{list,get:async({threadId})=>makeThreadResponse({id:threadId,projectId:'p',title:'Thread title'}),events:{list:async()=>[]},send},projects:{list:async()=>[]}}});
+function setup(send = vi.fn(async (_args:unknown): Promise<{ok:true; delivery:'sent'|'queued'}> => ({ok:true,delivery:'sent'})), list:(args:any)=>Promise<any[]> = async()=>[]) {
+ const host=createFakePluginHost({pluginId:'agent-hub',sdk:{threads:{list,get:async({threadId})=>makeThreadResponse({id:threadId,projectId:'p',title:'Thread title'}),events:{list:async()=>[]},queue:{list:async()=>[]},send},projects:{list:async()=>[]}}});
  plugin(host.bb); cleanup.push(()=>host.harness.lifecycle.dispose());
  return {...host,db:host.bb.storage.database(),send};
 }
@@ -611,9 +611,9 @@ describe('reply pools and inbox',()=>{
   expect(args.map(a=>[a.mode,a.pluginSubmission,a.sendAt])).toEqual([['steer-if-active',undefined,undefined],['queue-if-active',{pluginId:'agent-hub',data:{kind:'draft'}},undefined],['queue-if-active',undefined,at]]);
   await expect(call('quoteReply',{threadId:'t',quote:'q',text:'d',send:{mode:'queue',sendAt:Date.now()-1}})).rejects.toThrow('passed');
   const hook=harness.inspection.registrations.hooks['message.dispatch']!;
-  const ctx=(submission:unknown,queued:unknown[]=[])=>({experimental_submission:submission,queuedMessages:queued}) as any;
+  const ctx=(submission:unknown,queued:unknown[]=[])=>({experimental_submission:submission,queuedMessages:queued,attempt:'start-turn',thread:{status:'idle'}}) as any;
   expect(await hook(ctx({pluginId:'agent-hub',data:{kind:'draft'}}))).toEqual({action:'wait',reason:'Draft'});
-  expect(await hook(ctx(null,[{waitingOn:{kind:'plugin',pluginId:'agent-hub'}}]))).toEqual({action:'wait',reason:'Draft'});
+  expect(await hook(ctx(null,[{waitingOn:{kind:'plugin',pluginId:'agent-hub',reason:'Draft'}}]))).toEqual({action:'wait',reason:'Draft'});
   expect(await hook(ctx({pluginId:'drafts',data:{kind:'draft'}}))).toEqual({action:'proceed'});
   expect(await hook(ctx(null))).toEqual({action:'proceed'});
  });
@@ -1059,6 +1059,33 @@ it('defaults deadlines once and lets an earlier owner reply win',async()=>{
  const failed=await ask({question:'Setup',questions:[{question:'One',options:['A'],recommended:'A'},{question:'Two'}],deadlineMinutes:5}); send.mockRejectedValueOnce(new Error('offline'));
  await vi.advanceTimersByTimeAsync(300000); expect(db.prepare('SELECT status,deadline_at FROM items WHERE id=?').get(failed)).toEqual({status:'open',deadline_at:null});
  await vi.advanceTimersByTimeAsync(300000);expect(send).toHaveBeenCalledTimes(3);
+});
+
+it('records a queued deadline answer once and passes browser sends through the server SDK', async () => {
+ vi.useFakeTimers();
+ const {harness,db,send} = setup();
+ send.mockResolvedValue({ok:true,delivery:'queued'});
+ const draft = {threadId:'t',input:[{type:'text',text:'Question',mentions:[]}],mode:'draft',model:'example'};
+ expect(await harness.behavior.callRpc('sendChat',draft)).toEqual({ok:true,delivery:'queued'});
+ expect(send).toHaveBeenLastCalledWith({
+  ...draft,mode:'queue-if-active',pluginSubmission:{pluginId:'agent-hub',data:{kind:'draft'}},
+ });
+ await expect(harness.behavior.callRpc('sendChat',{...draft,originPluginId:'another-plugin'})).rejects.toThrow();
+ const id = await harness.behavior.callAgentTool('agent_hub_ask',{
+  question:'Pick',options:['A'],recommended:'A',deadlineMinutes:5,
+ },{threadId:'t'});
+ await vi.advanceTimersByTimeAsync(600_000);
+ expect(send).toHaveBeenCalledTimes(2);
+ expect(db.prepare('SELECT status,deadline_at FROM items WHERE id=?').get(id)).toEqual({status:'replied',deadline_at:null});
+});
+
+it('returns the original dispatch refusal from the browser send RPC', async () => {
+ const {harness,send} = setup();
+ const request = {threadId:'t',input:[{type:'text',text:'Question'}],mode:'queue'};
+ send.mockRejectedValueOnce(Object.assign(new Error('Thread was archived'),{status:409}));
+ await expect(harness.behavior.callRpc('sendChat',request)).rejects.toThrow('Not sent: Thread was archived');
+ send.mockResolvedValueOnce({ok:false} as never);
+ await expect(harness.behavior.callRpc('sendChat',request)).rejects.toThrow('Not sent: bb refused the message');
 });
 
 it('restores composite deadlines after restart',async()=>{

@@ -1,6 +1,6 @@
 import { configGet, configSet } from './config';
 import { preferencesSchema, preferencesPatch, PREFERENCES_TAG } from './preferences';
-import { defineRpcContract } from '@get-bb/plugin-sdk';
+import { defineRpcContract, type BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 export const NOTIFICATIONS_CHANNEL = 'agent-hub:notifications';
 export const desktopNotificationSchema = z.object({id:z.string(),title:z.string(),body:z.string(),threadId:z.string().optional()});
@@ -22,7 +22,7 @@ export type NoticeAction = z.infer<typeof noticeActionSchema>;
 export const noticeActionsSchema = z.array(noticeActionSchema).max(3).refine(list=>new Set(list.map(a=>a.id)).size===list.length,{message:'notice action ids must be unique'});
 // What the plugin's callback returns: ok:false is a definitive refusal; a throw leaves the outcome unknown.
 export const noticeCallbackOutput = z.object({ok:z.boolean(),message:z.string().optional()});
-export const itemSchema = z.object({ id: idSchema, kind: z.enum(['mine','for_me','saved','update']), threadId, projectId: z.string().nullable(), threadTitle: z.string().nullable(), projectName: z.string().nullable(), status: z.enum(['waiting','deferred','answered','open','replied','saved']), question: z.string(), attachments:z.array(itemAttachmentSchema).default([]), questionSeq: time.nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), candidate: z.string().nullable(), candidateSeq: time.nullable(), interim: z.string().nullable(), interimSeq: time.nullable(), answer: z.string().nullable(), answerSeq: time.nullable(), answerSource: z.enum(['turn','agent','user']).nullable(), resolveTurnId: z.string().nullable(), note: z.string().nullable(), snoozedUntil:time.nullable(),failedAt:time.nullable(),failureReason:z.string().nullable().default(null),interruptedAt:time.nullable().default(null),likelyInterim:z.boolean(),options:z.array(z.string()).nullable(),questions:z.array(formQuestionSchema).nullable().default(null),recommended:z.string().nullable().default(null),recommendReason:z.string().nullable().default(null),deadlineAt:time.nullable().default(null),urgency:z.enum(['blocking','normal','low']).nullable().default(null),taskKey:z.string().nullable(),trigger:z.object({kind:z.enum(['system','agent','plugin','other']),sourceId:z.string().nullable(),sourceTitle:z.string().nullable().default(null)}).nullable().default(null),answeredAt:time.nullable().default(null),notice:z.object({source:z.string(),managerThreadId:z.string().nullable(),bytes:time,truncated:z.boolean(),actions:z.array(noticeActionSchema.omit({method:true})).default([]),pending:z.object({action:z.string(),at:time,unknown:z.boolean()}).nullable().default(null),settledAt:time.nullable().default(null),settledBy:z.string().nullable().default(null)}).nullable().default(null),asks:z.boolean().default(false), chatAsked:z.boolean().default(false),readAt: time.nullable(), pinned: z.boolean(), dismissedAt: time.nullable(), declinedAt: time.nullable().default(null), threadDeleted: z.boolean(), createdAt: time, updatedAt: time });
+export const itemSchema = z.object({ id: idSchema, kind: z.enum(['mine','for_me','saved','update']), threadId, projectId: z.string().nullable(), threadTitle: z.string().nullable(), projectName: z.string().nullable(), status: z.enum(['waiting','deferred','answered','open','replied','saved']), question: z.string(), attachments:z.array(itemAttachmentSchema).default([]), questionSeq: time.nullable(), requestId: z.string().nullable(), turnId: z.string().nullable(), candidate: z.string().nullable(), candidateSeq: time.nullable(), interim: z.string().nullable(), interimSeq: time.nullable(), answer: z.string().nullable(), answerSeq: time.nullable(), answerSource: z.enum(['turn','agent','user']).nullable(), resolveTurnId: z.string().nullable(), note: z.string().nullable(), snoozedUntil:time.nullable(),failedAt:time.nullable(),failureReason:z.string().nullable().default(null),failureTitle:z.string().optional(),interruptedAt:time.nullable().default(null),likelyInterim:z.boolean(),options:z.array(z.string()).nullable(),questions:z.array(formQuestionSchema).nullable().default(null),recommended:z.string().nullable().default(null),recommendReason:z.string().nullable().default(null),deadlineAt:time.nullable().default(null),urgency:z.enum(['blocking','normal','low']).nullable().default(null),taskKey:z.string().nullable(),trigger:z.object({kind:z.enum(['system','agent','plugin','other']),sourceId:z.string().nullable(),sourceTitle:z.string().nullable().default(null)}).nullable().default(null),answeredAt:time.nullable().default(null),notice:z.object({source:z.string(),managerThreadId:z.string().nullable(),bytes:time,truncated:z.boolean(),actions:z.array(noticeActionSchema.omit({method:true})).default([]),pending:z.object({action:z.string(),at:time,unknown:z.boolean()}).nullable().default(null),settledAt:time.nullable().default(null),settledBy:z.string().nullable().default(null)}).nullable().default(null),asks:z.boolean().default(false), chatAsked:z.boolean().default(false),readAt: time.nullable(), pinned: z.boolean(), dismissedAt: time.nullable(), declinedAt: time.nullable().default(null), threadDeleted: z.boolean(), createdAt: time, updatedAt: time });
 export type ItemAttachment = z.infer<typeof itemAttachmentSchema>;
 export const viewSchema = z.enum(['unread','waiting','for_me','pinned','saved','all']);
 export const poolIdSchema = z.string().regex(/^pool_[A-Za-z0-9_-]+$/);
@@ -48,7 +48,28 @@ const costSchema=z.object({usd:z.number().nullable(),tokens:z.object({freshIn:z.
 export type Cost=z.infer<typeof costSchema>;
 export const tokenomosSum=z.object({cost:costSchema,models:z.array(z.object({provider:z.string(),model:z.string(),cost:costSchema,calls:z.number()})).optional()}).passthrough();
 export const tokenomosThreads=z.object({priceVersion:z.string(),threads:z.array(z.object({threadId:z.string(),own:costSchema,total:costSchema,descendantCount:z.number(),updatedAt:z.number()}))});
+type SendInput = Parameters<BbPluginApi['sdk']['threads']['send']>[0]['input'];
+const inputVisibility = z.literal('agent-only').optional();
+const sendPartShape = z.discriminatedUnion('type', [
+ z.object({type:z.literal('text'),text:z.string(),visibility:inputVisibility,mentions:z.array(z.object({
+  start:z.number(),end:z.number(),resource:z.object({kind:z.enum(['thread','project','section','path','command','plugin','attachment']),label:z.string()}),
+ })).optional()}),
+ z.object({type:z.literal('image'),url:z.string(),visibility:inputVisibility}),
+ z.object({type:z.literal('localImage'),path:z.string(),hostId:z.string().optional(),sourceProjectId:z.string().optional(),visibility:inputVisibility}),
+ z.object({type:z.literal('localFile'),path:z.string(),name:z.string().optional(),mimeType:z.string().optional(),sizeBytes:z.number().optional(),hostId:z.string().optional(),sourceProjectId:z.string().optional(),visibility:inputVisibility}),
+]);
+// Keep core's mention resources intact. The SDK endpoint validates each resource's fields.
+const sendChatInput = z.object({
+ threadId,
+ input:z.array(z.custom<SendInput[number]>(part=>sendPartShape.safeParse(part).success)).min(1),
+ ...sendOptionsSchema.shape,
+ model:z.string().optional(),
+ reasoningLevel:z.string().optional(),
+ serviceTier:z.string().optional(),
+ permissionMode:z.enum(['accept-edits','auto','full']).optional(),
+}).strict();
 export const inputs = {
+ sendChat:sendChatInput,
  owed:z.object({threadId}).strict(), settleOwed:z.object({id:idSchema,action:z.enum(['answered','dismissed'])}).strict(),
  undoRead:z.object({batch:z.string().min(1)}).strict(),
  keepWaiting:z.object({id:idSchema}).strict(), setInterim:z.object({id:idSchema,value:z.boolean()}).strict(),
@@ -88,6 +109,7 @@ export const rpcContract=defineRpcContract({
  recipients:{tags:()=>[RECIPIENTS_TAG],input:inputs.recipients,output:z.object({recipients:z.array(recipientSchema),asking:z.array(threadId).default([]),subUnread:z.record(threadId,z.number().int()).default({}),pinned:z.array(recipientSchema).default([])})},
  markThreadRead:{input:inputs.markThreadRead,output:bulkRead}, queueStamp:{tags:()=>[QUEUE_TAG],input:inputs.queueStamp,output:z.object({stamp:z.number()})}, contextStamp:{tags:()=>[CONTEXT_TAG],input:inputs.contextStamp,output:z.object({stamp:z.number(),compactedAt:z.number().nullable().default(null)})}, logClientError:{input:inputs.logClientError,output:z.object({ok:z.literal(true)})}, pools:{tags:()=>[POOLS_TAG],input:inputs.pools,output:z.object({pools:z.array(poolSchema)})},
  poolAdd:{input:inputs.poolAdd,output:z.object({id:poolIdSchema})}, poolUpdate:{input:inputs.poolUpdate,output:z.object({revision:time})}, poolRemove:{input:inputs.poolRemove,output:ok},
+ sendChat:{input:inputs.sendChat,output:z.object({ok:z.literal(true),delivery:z.enum(['sent','queued'])})},
  poolSend:{input:inputs.poolSend,output:z.object({delivery:z.enum(['sent','queued']),sent:time,keptEdited:time})}, quoteReply:{input:inputs.quoteReply,output:z.object({delivery:z.enum(['sent','queued'])})},
  list:{tags:()=>[ITEMS_TAG],input:inputs.list,output:z.object({items:z.array(itemSchema),nextCursor:z.string().nullable(),newerCursor:z.string().nullable().optional()})}, counts:{tags:()=>[COUNTS_TAG],input:inputs.counts,output:z.object({unread:time,waiting:time,forMe:time,inbox:time})},
  markRead:{input:inputs.markRead,output:z.union([bulkRead,ok])},setPinned:{input:inputs.setPinned,output:ok},setDismissed:{input:inputs.setDismissed,output:ok}, reply:{input:inputs.reply,output:z.object({delivery:z.enum(['sent','queued'])})},save:{input:inputs.save,output:z.object({id:idSchema,created:z.boolean()})},

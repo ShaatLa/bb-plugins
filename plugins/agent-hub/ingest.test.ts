@@ -99,11 +99,11 @@ describe('0.3 attention lifecycle',()=>{
   const db=setup(); applyEvents(db,'t',[req(1),start(),accept(),message(4,text),done()]);
   expect(row(db).likely_interim).toBe(1);
  });
- it('does not flag agent resolutions or fail a resolution turn',()=>{
+ it('records a failed resolution and honors a later agent resolution',()=>{
   const db=setup(); applyEvents(db,'t',[req(1),start(),accept()]);
   db.prepare("UPDATE items SET status='deferred',resolve_turn_id='y'").run();
   applyEvents(db,'t',[start(4,'y'),message(5,'waiting for the child','y'),done(6,'failed','y')]);
-  expect(row(db)).toMatchObject({status:'deferred',failed_at:null,resolve_turn_id:null});
+  expect(row(db)).toMatchObject({status:'deferred',failed_at:0,resolve_turn_id:null});
   db.prepare("UPDATE items SET resolve_turn_id='z'").run();
   applyEvents(db,'t',[start(7,'z'),message(8,'waiting for the child','z'),done(9,'completed','z')]);
   expect(row(db)).toMatchObject({answer_source:'agent',likely_interim:0});
@@ -292,4 +292,36 @@ it('keeps the typed failure reason and marks interrupted deferred questions as n
  db.prepare("UPDATE items SET status='deferred'").run();
  applyEvents(db,'t',[ev(5,'turn/completed','x',{status:'interrupted'})]);
  expect(row(db).interrupted_at).not.toBeNull(); expect(row(db).dismissed_at).not.toBeNull(); expect(row(db).failed_at).toBeNull();
+});
+
+it('fails a read incoming item using the last top-level provider error', () => {
+ const db=setup();
+ applyEvents(db,'t',[req(1,'r',{initiator:'system'}),start(),accept(),
+  ev(4,'provider/error','x',{message:'Request rejected (429)',errorInfo:{category:'rate-limit'}}),
+  ev(5,'provider/error','x',{message:'Nested error',parentToolCallId:'tool'}),
+ ],null,10,true,true);
+ applyEvents(db,'t',[done(6,'failed')],null,12,true,true);
+ expect(row(db)).toMatchObject({
+  kind:'update',status:'answered',failed_at:12,read_at:10,notify_state:0,
+  failure_title:'Provider rate limit reached',failure_reason:'Request rejected (429)',
+ });
+});
+
+it('fails the owner message resolved by the failed turn and preserves a resolve from a different turn', () => {
+ const db=setup();
+ applyEvents(db,'t',[req(1),start(),accept(),message()]);
+ db.prepare("UPDATE items SET resolve_turn_id='x'").run();
+ db.prepare("INSERT INTO items(id,kind,thread_id,status,question,turn_id,resolve_turn_id,created_at,updated_at) VALUES ('ans_other','mine','t','waiting','Other','x','y',1,1)").run();
+ applyEvents(db,'t',[ev(5,'turn/completed','x',{status:'failed',error:{message:'Blocked'}})],null,20);
+ expect(db.prepare("SELECT failure_reason,failed_at,resolve_turn_id FROM items WHERE id<>'ans_other'").get()).toEqual({failure_reason:'Blocked',failed_at:20,resolve_turn_id:null});
+ expect(db.prepare("SELECT failed_at,resolve_turn_id FROM items WHERE id='ans_other'").get()).toEqual({failed_at:null,resolve_turn_id:'y'});
+});
+
+it('shows a visible answer without creating an incoming caption for agent-only retry input', () => {
+ const db=setup();
+ applyEvents(db,'t',[req(1,'r',{initiator:'system',input:[{type:'text',text:'Please continue.',visibility:'agent-only'}]}),start(),accept()]);
+ expect(rows(db)).toHaveLength(0);
+ applyEvents(db,'t',[message(),done()]);
+ expect(rows(db)).toHaveLength(1);
+ expect(row(db)).toMatchObject({kind:'update',question:'',answer:'answer'});
 });

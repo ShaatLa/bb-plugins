@@ -207,4 +207,11 @@ ALTER TABLE notices ADD COLUMN pending TEXT;
 ALTER TABLE notices ADD COLUMN settled_at INTEGER;
 ALTER TABLE notices ADD COLUMN settled_by TEXT;
 UPDATE notices SET settled_at=(SELECT read_at FROM items WHERE items.id=notices.id),settled_by='done' WHERE id IN (SELECT id FROM items WHERE read_at IS NOT NULL);`,
+  `ALTER TABLE turn_updates ADD COLUMN error TEXT;
+ALTER TABLE items ADD COLUMN failure_title TEXT;`,
+  `CREATE TABLE recovery_parent_notices (
+ child_thread_id TEXT NOT NULL,
+ retry_request_id TEXT NOT NULL,
+ PRIMARY KEY (child_thread_id, retry_request_id)
+);`,
 ];

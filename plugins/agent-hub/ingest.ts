@@ -47,11 +47,11 @@ const HANDOFF_RE = /готов[аоы]? к ваш(?:ей|ему|им) (?:про�
 export const INTERIM_RE = /делегир|доложу|сообщу, когда|отпишусь|вернусь с (ответом|результат)|как (только )?(будет|закончит)|жду (результат|ответ|завершени)|delegat|will report back|i'll (get back|report|follow up)|once (it|they|the \w+) (finish|complete)|waiting (for|on) (the )?(child|sub-?agent|thread|result)/i;
 // One failed attempt can arrive twice (live turn.failed hook, then the persisted rejection); record it once.
 export function failRequest(db: Database.Database, threadId:string, requestId:string, at:number, live:boolean, onlyNew=false) {
- return db.prepare(`UPDATE items SET failed_at=?,attempt_request_id=?,read_at=NULL,notify_state=?,updated_at=? WHERE thread_id=? AND status='waiting' AND (${onlyNew ? 'failed_at IS NULL' : '1=1'}) AND NOT (failed_at IS NOT NULL AND attempt_request_id IS ?) AND (request_id=? OR id IN (SELECT item_id FROM request_aliases WHERE thread_id=? AND alias_request_id=?))`).run(at,requestId,Number(live),at,threadId,requestId,requestId,threadId,requestId).changes;
+ return db.prepare(`UPDATE items SET failed_at=?,failure_reason=NULL,failure_title=NULL,attempt_request_id=?,read_at=NULL,notify_state=?,updated_at=? WHERE thread_id=? AND status='waiting' AND (${onlyNew ? 'failed_at IS NULL' : '1=1'}) AND NOT (failed_at IS NOT NULL AND attempt_request_id IS ?) AND (request_id=? OR id IN (SELECT item_id FROM request_aliases WHERE thread_id=? AND alias_request_id=?))`).run(at,requestId,Number(live),at,threadId,requestId,requestId,threadId,requestId).changes;
 }
 // A leading [tag] (a letter, 3–60 chars, then whitespace) marks a script's message; '[EXA-12](link)' and '[x]' do not match.
 export const SCRIPT_TAG = /^\[([A-Za-z][^\]\n]{2,59})\]\s/;
-export const RELEVANT = ['client/turn/rejected','client/turn/requested','turn/started','turn/input/accepted','item/completed','turn/completed','system/operation'] as const;
+export const RELEVANT = ['client/turn/rejected','client/turn/requested','turn/started','turn/input/accepted','item/completed','provider/error','turn/completed','system/operation'] as const;
 // Read only while catching up (not on first sight, whose 1,500-event window it would crowd): it tells the open chat to
 // reread its context ring, and ingest ignores it.
 export const CONTEXT_EVENT = 'thread/contextWindowUsage/updated' as const, COMPACTED_EVENT = 'thread/compacted' as const;
@@ -68,6 +68,20 @@ export type Event = { seq: number; type: string; scope?: { kind?: string; turnId
 const RESTATE_WINDOW = 86_400_000;
 const STEER_ANSWER_MIN = 400, STEER_TOOLS_MAX = 3;
 const turnUpdateId = (threadId: string, turn: string) => 'ans_'+createHash('sha256').update(threadId+'|turn-update|'+turn).digest('hex');
+type TurnError = { message: string; category?: string; detail?: string };
+const providerErrorTitles: Record<string, string> = {
+ 'rate-limit': 'Provider rate limit reached',
+ policy: 'Provider policy blocked request',
+ 'stream-disconnected': 'Provider stream disconnected',
+};
+function failureDisplay(error: TurnError | null, provider: boolean) {
+ if (!error) return { title: null, reason: null };
+ const reason = cap(error.detail && error.detail !== error.message ? `${error.message}\n${error.detail}` : error.message, 4000);
+ const reconnect = /^Reconnecting\.\.\. \d+\/\d+/.test(error.message) ? error.message.split('\n', 1)[0] : null;
+ const title = reconnect ?? (error.category ? providerErrorTitles[error.category] : undefined)
+  ?? (error.message.length > 80 ? (provider ? 'Provider error' : 'System error') : error.message);
+ return { title, reason };
+}
 export function applyEvents(db: Database.Database, threadId: string, events: Event[], projectId: string | null = null, now = 0, trackQuestions = true, live = false, channelCommands: string[] = projectSchema.parse({}).channelCommands): boolean {
  // Writes that only move bookkeeping (pending candidate text, turn links, the cursor) are not worth a UI refetch.
  const total = () => (db.prepare('SELECT total_changes() AS n').get() as {n:number}).n, start = total();
@@ -114,7 +128,8 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
     const kind = d.senderThreadId ? 'agent' : d.originPluginId ? 'plugin' : d.initiator === 'system' ? 'system' : 'other';
     // A tagged script message is an 'other' trigger named by its tag.
     const source = kind === 'agent' ? d.senderThreadId : kind === 'plugin' ? d.originPluginId : kind === 'system' ? /@thread:(thr_[\w-]+) completed/.exec(text)?.[1] ?? null : tag;
-    hidden += db.prepare('INSERT OR IGNORE INTO request_triggers(thread_id,request_id,kind,source_id,text) VALUES (?,?,?,?,?)').run(threadId,d.requestId,kind,source,cap(text,4000)).changes;
+    const visible = (Array.isArray(d.input) ? d.input : []).filter((x:any) => x.type === 'text' && typeof x.text === 'string' && x.visibility !== 'agent-only').map((x:any) => x.text).join('\n').trim();
+    hidden += db.prepare('INSERT OR IGNORE INTO request_triggers(thread_id,request_id,kind,source_id,text) VALUES (?,?,?,?,?)').run(threadId,d.requestId,kind,source,cap(visible,4000)).changes;
    }
   } else if (e.type === 'client/turn/rejected' && d.requestId) {
    failRequest(db,threadId,d.requestId,e.createdAt ?? now,live);
@@ -133,7 +148,7 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
    hidden += first;
    // bb shows another thread's or a plugin's message and a child's completion the moment the turn takes it; so does the chat, answered at turn end.
    // A script wake keeps appearing only with a reply.
-   const shows = trigger?.kind === 'agent' || trigger?.kind === 'plugin' || trigger?.kind === 'system';
+   const shows = !!trigger?.text && (trigger.kind === 'agent' || trigger.kind === 'plugin' || trigger.kind === 'system');
    if (first && shows) db.prepare(`INSERT OR IGNORE INTO items(id,kind,thread_id,project_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES (?,'update',?,?,'waiting',?,?,?,?,?,?)`).run(turnUpdateId(threadId,turn),threadId,projectId,trigger.text,e.createdAt ?? now,trigger.kind,trigger.source_id,e.createdAt ?? now,now);
    // One that joins a turn already under way (a steer, or a second message taken with the first) shows, read, and keeps the turn so the chat
    // can place it by the owner's message that turn answers. A steer taken mid-turn keeps its request and an unseen mark: once the agent sees
@@ -162,6 +177,13 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
    const text = cap(d.item.text,20000);
    hidden += db.prepare(`UPDATE items SET candidate=CASE WHEN candidate_seq IS NOT NULL AND candidate_seq=(SELECT answer_seq FROM turn_updates u WHERE u.thread_id=items.thread_id AND u.turn_id=? AND u.tail=1) THEN substr(candidate||char(10)||char(10)||?,1,20000) ELSE ? END,candidate_seq=?,updated_at=? WHERE thread_id=? AND ((turn_id=? AND status IN ('waiting','deferred') AND question_seq<? AND steer_seq IS NULL) OR resolve_turn_id=?)`).run(turn,text,text,e.seq,now,threadId,turn,e.seq,turn).changes;
    hidden += db.prepare('UPDATE turn_updates SET answer=CASE WHEN tail=1 AND answer IS NOT NULL THEN substr(answer||char(10)||char(10)||?,1,20000) ELSE ? END,answer_seq=?,busy=1,tail=1 WHERE thread_id=? AND turn_id=?').run(text,text,e.seq,threadId,turn).changes;
+  } else if (e.type === 'provider/error' && turn && active === turn && !d.parentToolCallId && typeof d.message === 'string' && d.message.trim()) {
+   const error: TurnError = {
+    message: cap(d.message, 4000),
+    category: typeof d.errorInfo?.category === 'string' ? d.errorInfo.category : undefined,
+    detail: typeof d.detail === 'string' ? cap(d.detail, 4000) : undefined,
+   };
+   hidden += db.prepare('UPDATE turn_updates SET error=? WHERE thread_id=? AND turn_id=?').run(JSON.stringify(error),threadId,turn).changes;
   } else if (e.type === 'turn/completed' && turn) {
    if (d.status === 'completed') {
     // A turn that answered nothing of the owner's (a child finished, another thread or plugin wrote) still reports to them.
@@ -195,11 +217,25 @@ export function applyEvents(db: Database.Database, threadId: string, events: Eve
     db.prepare(`UPDATE items SET read_at=? WHERE thread_id=? AND (turn_id=? OR resolve_turn_id=?) AND kind='mine' AND status='answered' AND read_at IS NULL AND ${QUIET_SQL}`).run(now,threadId,turn,turn);
    } else if (d.status === 'failed' || d.status === 'interrupted') {
     db.prepare(`UPDATE items SET interim=candidate,interim_seq=candidate_seq,updated_at=? WHERE thread_id=? AND (turn_id=? OR resolve_turn_id=?) AND kind!='update' AND length(trim(candidate))>0`).run(now,threadId,turn,turn);
-    if (d.status==='failed') db.prepare("UPDATE items SET failure_reason=?,interrupted_at=NULL,failed_at=?,read_at=NULL,notify_state=?,updated_at=? WHERE thread_id=? AND turn_id=? AND status IN ('waiting','deferred') AND resolve_turn_id IS NULL").run(typeof d.error?.message === 'string' ? cap(d.error.message,4000) : null,e.createdAt ?? now,Number(live),now,threadId,turn);
+    if (d.status === 'failed') {
+     const persisted = db.prepare('SELECT error FROM turn_updates WHERE thread_id=? AND turn_id=?').get(threadId,turn) as {error:string|null}|undefined;
+     const completion: TurnError | null = typeof d.error?.message === 'string' && d.error.message.trim()
+      ? { message: d.error.message, category: d.error.errorInfo?.category }
+      : null;
+     const providerError = persisted?.error ? JSON.parse(persisted.error) as TurnError : null;
+     const error = completion && completion.message !== providerError?.message ? completion : providerError ?? completion;
+     const { title, reason } = failureDisplay(error, error === providerError);
+     const at = e.createdAt ?? now;
+     db.prepare(`UPDATE items SET failure_reason=?,failure_title=?,interrupted_at=NULL,failed_at=?,read_at=NULL,notify_state=?,updated_at=?
+      WHERE thread_id=? AND status IN ('waiting','deferred') AND (resolve_turn_id=? OR (turn_id=? AND resolve_turn_id IS NULL))`)
+      .run(reason,title,at,Number(live),now,threadId,turn,turn);
+     db.prepare(`UPDATE items SET failure_reason=?,failure_title=?,failed_at=?,status='answered',answered_at=?,read_at=coalesce(read_at,?),notify_state=0,updated_at=?
+      WHERE id=? AND status='waiting'`).run(reason,title,at,at,at,now,turnUpdateId(threadId,turn));
+    }
     // The user pressed Stop: like bb, the chat keeps the message with no reply, but it leaves the inbox and its waiting.
     if (d.status === 'interrupted') {
      const cancelled = `thread_id=? AND (turn_id=? OR resolve_turn_id=?) AND kind='mine' AND status IN ('waiting','deferred')`;
-     db.prepare(`UPDATE items SET dismissed_at=COALESCE(dismissed_at,?),interrupted_at=?,failed_at=NULL,failure_reason=NULL,updated_at=? WHERE ${cancelled}`).run(now,e.createdAt ?? now,now,threadId,turn,turn);
+     db.prepare(`UPDATE items SET dismissed_at=COALESCE(dismissed_at,?),interrupted_at=?,failed_at=NULL,failure_reason=NULL,failure_title=NULL,updated_at=? WHERE ${cancelled}`).run(now,e.createdAt ?? now,now,threadId,turn,turn);
     }
    }
    hidden += db.prepare("UPDATE items SET status='answered',answered_at=?,updated_at=? WHERE id=? AND status='waiting'").run(e.createdAt ?? now,now,turnUpdateId(threadId,turn)).changes;

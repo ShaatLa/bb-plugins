@@ -489,7 +489,7 @@ describe('notice actions', () => {
 
 it('the notice actions migration settles notices already read and keeps unread ones open', () => {
   const at = migrations.findIndex(m => m.includes('ALTER TABLE notices ADD COLUMN settled_at'));
-  expect(at).toBe(migrations.length - 1);
+  expect(at).toBeGreaterThan(0);
   const db = new Database(':memory:'); db.exec(migrations.slice(0, at).join('\n'));
   for (const [id, read] of [['ans_read', 5], ['ans_unread', null]] as const) {
     db.prepare("INSERT INTO notices(id,source,tick_id,project_id,body,bytes,created_at) VALUES (?,'example-plugin',?,'proj_example','b',1,1)").run(id, id);

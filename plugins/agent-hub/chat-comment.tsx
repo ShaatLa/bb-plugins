@@ -1,6 +1,6 @@
 import { mentionsForText } from './mentions';
 import { useEffect, useRef, useState } from 'react';
-import { experimental_Icon as Icon, Markdown, experimental_useAppPanel, experimental_useSidebarThreads, useComposer, useRpc, useSdk } from '@get-bb/plugin-sdk/app';
+import { experimental_Icon as Icon, Markdown, experimental_useAppPanel, experimental_useSidebarThreads, useComposer, useRpc } from '@get-bb/plugin-sdk/app';
 import type { AgentHubRpcContract, SendOptions } from './contract';
 import { Composer } from './composer';
 import { Button } from './components/ui/button';
@@ -20,7 +20,7 @@ export function ChatComment() {
   return open && <CommentPopup key={open.id} request={open.request} close={() => setOpen(null)} />;
 }
 function CommentPopup({ request, close }: { request: CommentRequest; close: () => void }) {
-  const sdk = useSdk(), { threads } = experimental_useSidebarThreads(), [pending, setPending] = useState(false);
+  const { threads } = experimental_useSidebarThreads(), [pending, setPending] = useState(false);
   const rpc = useRpc<AgentHubRpcContract>(), panel = experimental_useAppPanel();
   const [text, setText] = useState('');
   const [error, setError] = useState('');
@@ -38,7 +38,17 @@ function CommentPopup({ request, close }: { request: CommentRequest; close: () =
     const quote = request.quote.trim().split('\n').map(line => `> ${line}`).join('\n');
     setPending(true); setError('');
     try {
-      await sdk.threads.send({ threadId: request.threadId, mode: options?.mode === 'steer' ? 'steer-if-active' : 'queue-if-active', input: [{ type: 'text', text: `${quote}\n\n${text.trim()}`, mentions: mentionsForText(`${quote}\n\n${text.trim()}`, id => { const thread = threads.find(t => t.id === id); return thread ? { label: thread.displayTitle, projectId: thread.projectId } : undefined; }) }], ...(options?.sendAt ? { sendAt: options.sendAt } : {}) });
+      const message = `${quote}\n\n${text.trim()}`;
+      const mentions = mentionsForText(message, id => {
+        const thread = threads.find(t => t.id === id);
+        return thread ? {label: thread.displayTitle, projectId: thread.projectId} : undefined;
+      });
+      await rpc.call('sendChat', {
+        threadId: request.threadId,
+        mode: options?.mode === 'steer' ? 'steer' : 'queue',
+        input: [{type: 'text', text: message, mentions}],
+        ...(options?.sendAt ? {sendAt: options.sendAt} : {}),
+      });
       close();
     } catch (e) { setError(e instanceof Error ? e.message : String(e)); }
     finally { setPending(false); }

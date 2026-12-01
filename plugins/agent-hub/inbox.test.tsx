@@ -18,7 +18,7 @@ const one = { threadId:'thr_one', threadTitle:'One', projectId:'pr_one', project
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
 function setup(options: { recipients?: typeof one[]; list?: (input: any) => any; send?: (input: any) => any; queuedMessages?: any; interactions?: any; context?: any; sidebarThreads?: any; rpc?: any; plugins?: any; props?: Record<string, unknown>; events?: any; providers?: any; editMessage?: (input: any) => any; defaultExecutionOptions?: any; promptHistory?: any; spawn?: any } = {}) {
   const send = vi.fn(options.send ?? (() => Promise.resolve({}))), list = vi.fn(options.list ?? (() => ({ items:[base], nextCursor:null })));
-  const slot = renderSlot({ component: Inbox }, options.props ?? {}, { rpc: { recipients: () => ({ recipients: options.recipients ?? [one] }), list, markRead: () => ({ ok:true }), markThreadRead: () => ({ ok:true }), ...options.rpc }, sdk: { providers: options.providers, threads: { send, spawn: options.spawn, promptHistory: options.promptHistory, defaultExecutionOptions: options.defaultExecutionOptions, events: options.events, editMessage: options.editMessage, queuedMessages: options.queuedMessages, interactions: options.interactions, context: options.context }, ...(options.plugins ? { plugins: options.plugins } : {}) }, sidebarThreads: options.sidebarThreads } as any);
+  const slot = renderSlot({ component: Inbox }, options.props ?? {}, { rpc: { recipients: () => ({ recipients: options.recipients ?? [one] }), list, markRead: () => ({ ok:true }), markThreadRead: () => ({ ok:true }), sendChat: send, ...options.rpc }, sdk: { providers: options.providers, threads: { send, spawn: options.spawn, promptHistory: options.promptHistory, defaultExecutionOptions: options.defaultExecutionOptions, events: options.events, editMessage: options.editMessage, queuedMessages: options.queuedMessages, interactions: options.interactions, context: options.context }, ...(options.plugins ? { plugins: options.plugins } : {}) }, sidebarThreads: options.sidebarThreads } as any);
   const recipients = within(slot.getByRole('listbox', { name:'Recipients' }));
   return { slot, recipients, send, list };
 }
@@ -59,12 +59,12 @@ it('mutes read rows, shows the caught-up line, and previews failures', async () 
   expect(recipients.queryByLabelText(/unread/)).toBeNull();
   expect(recipients.getByRole('option').className).toContain('opacity-50');
 });
-it('sends through browser SDK without originPluginId and passes draft submission', async () => {
+it('sends draft intent through the Agent Hub app RPC', async () => {
   const { slot, recipients, send } = setup(); fireEvent.click(await recipients.findByRole('option'));
   const editor = await slot.findByRole('textbox', { name:'Send message' });
   change(editor, { target:{ value:'Hello' } }); fireEvent.click(slot.getByRole('button', { name:'More send options' })); fireEvent.click(slot.getByRole('menuitem', { name:'Save draft' }));
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
-  expect(send.mock.calls[0]![0]).toMatchObject({ threadId:'thr_one', pluginSubmission:{ pluginId:'agent-hub', data:{ kind:'draft' } } });
+  expect(send.mock.calls[0]![0]).toMatchObject({ threadId:'thr_one', mode:'draft' });
   expect(send.mock.calls[0]![0]).not.toHaveProperty('originPluginId');
 });
 it('keeps a failed draft and edits made during a pending send', async () => {
@@ -715,9 +715,22 @@ it('shows an update as the agent message under a caption naming the finished chi
   await slot.findByText('Child report');
   const card = document.querySelector('[data-history-ids="ans_upd"]')!, caption = card.querySelector('[data-update-caption]')!;
   expect(caption.textContent).toMatch(/^Child task finished/);
+  expect(caption.querySelector('.text-destructive')).toBeNull();
   expect(within(caption as HTMLElement).getByRole('link', { name:'Child task' }).getAttribute('href')).toBe('/projects/pr_one/threads/thr_child');
   expect(slot.queryByText(/bb system/)).toBeNull();
   expect(within(card as HTMLElement).queryByRole('button', { name:'Reply' })).toBeNull();
+});
+it.each([
+  ['@thread:thr_child failed.', 'failed'],
+  ['@thread:thr_child completed.\n@thread:thr_other failed.', '· 1 failed'],
+])('highlights a historical child failure in the parent chat', async (notice, outcome) => {
+  const update = { ...base, id:'ans_failure_notice', kind:'update' as const, question:`[bb system]\n\n${notice}\n\nReview the thread.`, questionSeq:null, answer:null, answerSeq:null, trigger:{ kind:'system' as const, sourceId:null } };
+  const routine = { ...update, id:'ans_routine', question:'Routine update', trigger:null, answer:'All clear', answerSeq:8 };
+  const { slot, recipients } = setup({ list: () => ({ items:[routine, update], nextCursor:null }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  const marker = await slot.findByText(outcome);
+  expect(marker.classList.contains('text-destructive')).toBe(true);
+  expect(marker.closest('[data-update-caption]')?.querySelector('[data-icon="CircleX"]')?.classList.contains('text-destructive')).toBe(true);
 });
 it('shows Reply only on agent questions and keeps open ones out of the conversation', async () => {
   const open = { ...base, id:'ans_open', kind:'for_me' as const, status:'open' as const, question:'Still open?', answer:null, answerSeq:null, options:['Yes'] };
@@ -1019,6 +1032,8 @@ it('shows bb system notice icon and text for completed and failed children', asy
   const { slot, recipients } = setup({ queuedMessages:{ list: () => Promise.resolve(rows) } }); fireEvent.click(await recipients.findByRole('option'));
   const notices = await waitFor(() => { const nodes = slot.container.querySelectorAll('[data-queued-message-system-notice]'); expect(nodes).toHaveLength(2); return nodes; });
   expect(Array.from(notices).map(node => [node.getAttribute('title'), node.querySelector('[data-icon]')?.getAttribute('data-icon')])).toEqual([['Child 0 finished', 'CircleCheck'], ['Child 1 failed', 'CircleX']]);
+  expect(notices[0]?.classList.contains('text-destructive')).toBe(false);
+  expect(notices[1]?.classList.contains('text-destructive')).toBe(true);
   expect(slot.queryByText('[bb system] raw report')).toBeNull();
 });
 it('shows the thread\'s pending bb form in the bottom stack, keeping the composer and footer', async () => {
@@ -2305,4 +2320,53 @@ describe('a phone keeps its keyboard through taps in the chat', () => {
     expect(tap(slot.getAllByRole('button', { name:'Edit message' })[0]!)).toBe(false);
     await waitFor(() => expect(document.activeElement).toBe(slot.getByRole('textbox', { name:'Edit message' })));
   });
+});
+
+it('describes recovery and shows a held composer send and the core retry', async () => {
+  const thread = {id:'thr_one', title:'One', projectId:'pr_one', status:'error', runtimeStatus:'error', activity:{workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false}};
+  const now = Date.now();
+  let rows: unknown[] = [{
+    id:'retry', threadId:'thr_one', updatedAt:now, createdAt:now, sendAt:now + 90_000,
+    payload:{kind:'retry', reason:'Rate limited', attempt:2, retryOfTurnRequestId:'req_example'},
+    content:[{type:'text', text:'Please continue.', mentions:[], visibility:'agent-only'}],
+  }];
+  const {slot, recipients, send} = setup({
+    sidebarThreads:{threads:[thread], projects:[]},
+    queuedMessages:{list:async () => rows},
+    send:async () => {
+      rows = [...rows, {
+        id:'held', threadId:'thr_one', createdAt:now, updatedAt:now, originPluginId:'agent-hub',
+        content:[{type:'text', text:'A follow-up', mentions:[]}],
+        waitingOn:{kind:'plugin', pluginId:'agent-hub', reason:'Waiting for the thread to recover'},
+      }];
+      return {ok:true, delivery:'queued'};
+    },
+  });
+  fireEvent.click(await recipients.findByRole('option'));
+  expect(await slot.findByText(/Retry failed turn from/)).toBeTruthy();
+  expect(slot.getByText(/Rate limited · retrying at .+ · attempt 2/)).toBeTruthy();
+  expect(slot.queryByText('Please continue.')).toBeNull();
+  const editor = await slot.findByRole('textbox', {name:'Send message'});
+  expect(editor.getAttribute('data-placeholder')).toBe('Send a follow-up…');
+  change(editor, {target:{value:'A follow-up'}});
+  fireEvent.click(slot.getByRole('button', {name:'Send message'}));
+  await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({threadId:'thr_one', mode:'queue'})));
+  expect(await slot.findByText(/Held by .+ · Waiting for the thread to recover/)).toBeTruthy();
+  const held = slot.container.querySelector('[data-queue-row="held"]') as HTMLElement;
+  expect(within(held).getByRole('button', {name:/Send queued message \d+ now/})).toBeTruthy();
+});
+
+it('moves an immediately admitted error-thread follow-up into chat on the sent receipt', async () => {
+  const thread = {id:'thr_one', title:'One', projectId:'pr_one', status:'error', runtimeStatus:'error', activity:{workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false}};
+  const {slot, recipients, send} = setup({
+    sidebarThreads:{threads:[thread], projects:[]},
+    queuedMessages:{list:async () => []},
+    send:async () => ({ok:true, delivery:'sent'}),
+  });
+  fireEvent.click(await recipients.findByRole('option'));
+  change(await slot.findByRole('textbox', {name:'Send message'}), {target:{value:'Admitted follow-up'}});
+  fireEvent.click(slot.getByRole('button', {name:'Send message'}));
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(await within(await slot.findByLabelText('Sending')).findByText('Admitted follow-up')).toBeTruthy();
+  expect(slot.container.querySelector('[data-queue-pending]')).toBeNull();
 });

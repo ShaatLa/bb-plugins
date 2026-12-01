@@ -106,8 +106,12 @@ export function useSteadyError<E>(error: E | null | undefined, ms = 3000): E | n
 }
 export function useAgentHubBadge() {
   const { data } = useQuery({ contract: rpcContract, method: 'counts', input: {} });
-  const count = data ? data.inbox : 0;
-  return count ? { count, label: `${count} unread answers and questions for you` } : null;
+  const { threads } = experimental_useSidebarThreads();
+  const failed = threads.filter(thread => thread.status === 'error' && !thread.isHidden && thread.archivedAt == null).length;
+  const count = data?.inbox ?? 0;
+  const unread = `${count} unread answers and questions for you`;
+  if (failed) return { count: failed, tone: 'critical' as const, label: `${failed} failed ${failed === 1 ? 'thread' : 'threads'}${count ? `, ${unread}` : ''}` };
+  return count ? { count, label: unread } : null;
 }
 
 // chat: render as a conversation exchange (no thread header); markable: offer Mark read (the Inbox marks on open).
@@ -183,8 +187,13 @@ export function usePluginBrand(id: string | null) {
 // A message someone other than the owner or this agent put into the thread has one header: an icon, the sender, an optional verb and
 // the time. bb's own rows are the model: "Message from" another thread or a plugin, "… finished"/"failed" for a child, a script's tag.
 const SYSTEM_NOTICE = /@thread:(thr_[\w-]+) (completed|failed)\b/g;
-// The children a bb notice names (a batch names several) and whether all of them failed.
-const noticeChildren = (text: string) => { const found = [...text.matchAll(SYSTEM_NOTICE)]; return { ids: [...new Set(found.map(m => m[1]!))], failed: found.length > 0 && found.every(m => m[2] === 'failed') }; };
+// A child-outcome batch can contain both successful and failed children.
+export const noticeChildren = (text: string) => {
+  const children = [...text.matchAll(SYSTEM_NOTICE)];
+  const ids = [...new Set(children.map(child => child[1]!))];
+  const failures = new Set(children.filter(child => child[2] === 'failed').map(child => child[1]!)).size;
+  return { ids, failures };
+};
 // The text under the header, without bb's [bb message from …] header, a bb notice's own "@thread:… completed:" line or the sender's own
 // leading [tag] (its name or role, which the header already says); a tag that starts with a task key is content and stays, as do links and checkboxes.
 export function unlabel(text: string) {
@@ -199,10 +208,12 @@ function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
   const href = source ? `${projectId ? `/projects/${encodeURIComponent(projectId)}` : ''}/threads/${encodeURIComponent(source)}` : '';
   const mention = source ? { kind: 'thread' as const, threadId: source, label: title, ...(projectId ? { projectId } : {}) } : null, look = mention && experimental_describePromptMention(mention);
   const muted = (text: string) => <span className="shrink-0 whitespace-pre text-muted-foreground">{text}</span>;
+  const failures = system?.failures ?? 0;
+  const childOutcome = failures ? <span className="shrink-0 whitespace-pre font-medium text-destructive">{failures === system?.ids.length ? ' failed' : ` · ${failures} failed`}</span> : muted(' finished');
   const [icon, body]: [IconName | null, ReactNode] = !source ? [null, null]
     // A batch names its children by count; one child is a link to its thread.
-    : system ? [system.failed ? 'CircleX' : 'CircleCheck', system.ids.length > 1 ? <><span className="min-w-0 truncate whitespace-pre font-medium text-foreground opacity-70">{system.ids.length} child threads</span>{muted(system.failed ? ' failed' : ' finished')}</>
-      : <><UrlLink href={href} className="min-w-0 cursor-pointer truncate whitespace-pre text-left font-medium text-foreground underline underline-offset-2 opacity-70 focus-visible:outline-none">{title}</UrlLink>{muted(system.failed ? ' failed' : ' finished')}</>]
+    : system ? [failures ? 'CircleX' : 'CircleCheck', system.ids.length > 1 ? <><span className="min-w-0 truncate whitespace-pre font-medium text-foreground opacity-70">{system.ids.length} child threads</span>{childOutcome}</>
+      : <><UrlLink href={href} className="min-w-0 cursor-pointer truncate whitespace-pre text-left font-medium text-foreground underline underline-offset-2 opacity-70 focus-visible:outline-none">{title}</UrlLink>{childOutcome}</>]
     : trigger?.kind === 'agent' && mention && look ? ['MessageSquare', <>{muted('Message from ')}<UrlLink href={href} title={look.title} className={`${look.className} min-w-0 bg-surface-raised/50 font-normal no-underline hover:no-underline whitespace-nowrap`}><PromptMentionIcon mention={mention} className="size-3.5 shrink-0 self-center text-muted-foreground" /><span className="truncate"><ThreadTitleText title={title} /></span></UrlLink></>]
     // bb has no plugin pill; a thread pill's look with the plugin's icon reads the same as "Message from" another thread.
     // A plugin that is not installed any more is named by its bare id.
@@ -211,7 +222,7 @@ function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
     // A tagged script waking its own thread: bb's automation icon.
     : trigger?.kind === 'other' ? ['Repeat', <span className="min-w-0 truncate whitespace-pre text-foreground/80">{source}</span>] : [null, null];
   if (!body && !time) return null;
-  return <div data-update-caption className="flex min-w-0 items-center gap-2 px-2 text-sm leading-5">{icon && <Icon name={icon} aria-hidden className="size-4 shrink-0 text-muted-foreground" />}{(body || time) && <span className="inline-flex min-w-0 max-w-full items-baseline overflow-hidden whitespace-nowrap">{body}{time && <span className="shrink-0 whitespace-pre text-muted-foreground [&_time]:text-sm">{body && ' · '}{time}</span>}</span>}</div>;
+  return <div data-update-caption className="flex min-w-0 items-center gap-2 px-2 text-sm leading-5">{icon && <Icon name={icon} aria-hidden className={`size-4 shrink-0 ${failures ? 'text-destructive' : 'text-muted-foreground'}`} />}{(body || time) && <span className="inline-flex min-w-0 max-w-full items-baseline overflow-hidden whitespace-nowrap">{body}{time && <span className="shrink-0 whitespace-pre text-muted-foreground [&_time]:text-sm">{body && ' · '}{time}</span>}</span>}</div>;
 }
 // A run of agent updates that ask nothing, collapsed like bb's "N threads updated" batch row, with a two-line preview of the
 // latest on bb's nested-rows rail; expanded, each shows as usual. reveal: a jump or search target that opens the group.
@@ -450,7 +461,12 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {!answeredHere && <>{interimReply}</>}
     {part !== 'question' && <>{item.likelyInterim && item.status === 'answered' && <div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground"><span>Looks like an interim reply</span><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('keepWaiting', { id: last.id }))}>Keep waiting</Button><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('setInterim', { id: last.id, value: false }))}>It's the answer</Button></div>}
     {item.interruptedAt != null && <div className="px-2 text-xs text-muted-foreground">Turn interrupted</div>}
-    {item.failedAt !== null && <div className="flex items-center gap-2 px-2 text-xs text-destructive">{item.failureReason || 'Turn failed'} <Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('retryTurn', { id: last.id }))}>Retry</Button></div>}
+    {item.failedAt !== null && <div className="flex items-start gap-2 px-2 text-xs text-destructive">
+      {item.failureTitle && item.failureReason && item.failureReason !== item.failureTitle
+        ? <details className="min-w-0"><summary className="cursor-pointer">{item.failureTitle}</summary><div className="mt-1 whitespace-pre-wrap break-words">{item.failureReason}</div></details>
+        : <span>{item.failureTitle || item.failureReason || 'Turn failed'}</span>}
+      {item.kind === 'mine' && <Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('retryTurn', { id: last.id }))}>Retry</Button>}
+    </div>}
     {item.snoozedUntil !== null && <div className="flex items-center gap-2 px-2 text-xs text-muted-foreground">Snoozed until {new Date(item.snoozedUntil).toLocaleString()} <Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('snooze', { id: last.id, until: null }))}>Unsnooze</Button></div>}
     {item.taskKey && <UrlLink href={`/plugins/work-board/work-board/task/${encodeURIComponent(item.taskKey)}`} className="mx-2 text-xs">{item.taskKey}</UrlLink>}
     </>}{part !== 'answer' && item.note && <p className="px-2 text-sm text-muted-foreground whitespace-pre-wrap"><UserText threadId={item.threadId} text={item.note} /></p>}

@@ -223,6 +223,22 @@ it('shows the badge sum and clears a zero badge on counts invalidation', async (
   expect(await slot.findByText('No badge')).toBeTruthy();
 });
 
+it('marks current visible thread failures on the nav badge', async () => {
+  const app = await loadPluginApp(() => import('./app'));
+  const useBadge = app.navPanels[0]!.experimental_useBadge!;
+  function Badge() { const badge = useBadge(); return <span data-tone={badge?.tone}>{badge?.label}</span>; }
+  const threads = [
+    { id:'thr_failed', status:'error', archivedAt:null },
+    { id:'thr_hidden', status:'error', archivedAt:null, isHidden:true },
+    { id:'thr_archived', status:'error', archivedAt:1 },
+    { id:'thr_recovered', status:'idle', archivedAt:null },
+  ];
+  const slot = renderSlot({ ...app.navPanels[0]!, component: Badge }, { subPath: '' }, {
+    rpc: { counts: () => ({ unread:2, waiting:0, forMe:0, inbox:2 }) }, sidebarThreads: { threads, projects:[] },
+  } as any);
+  expect((await slot.findByText('1 failed thread, 2 unread answers and questions for you')).getAttribute('data-tone')).toBe('critical');
+});
+
 it('saves selected message text using its message sequence', async () => {
   const { experimental_makePanelController } = await import('@get-bb/plugin-sdk/testing');
   const app = await loadPluginApp(() => import('./app'));
@@ -419,14 +435,14 @@ it('sends a chat comment as a quoted message to the thread and cancels on Esc', 
   let composer!: ReturnType<typeof useComposer>;
   const send = vi.fn(async () => ({}));
   const Overlay = app.appOverlays.find(overlay => overlay.id === 'chat-comment')!.component;
-  const slot = renderSlot({ component: () => { composer = useComposer(); return <Overlay />; } }, {}, { composer: { text: 'Existing', scope: { kind: 'thread', threadId: item.threadId } }, sdk: { threads: { send } } } as any);
+  const slot = renderSlot({ component: () => { composer = useComposer(); return <Overlay />; } }, {}, { composer: { text: 'Existing', scope: { kind: 'thread', threadId: item.threadId } }, rpc: { sendChat: send } } as any);
   const action = app.messageActions.find(action => action.id === 'comment')!;
   const context = { threadId: item.threadId, message: { id: 'msg_one', threadId: item.threadId, role: 'assistant' as const, text: 'Full', sourceSeqEnd: 25, experimental_messageSeq: 20 }, selectedText: 'First\nSecond', composer, experimental_panel: {} as any };
   act(() => { void action.run(context); });
   const note = slot.getByRole('textbox', { name: 'Comment text' });
   change(note, { target: { value: 'My comment' } });
   fireEvent.keyDown(note, { key: 'Enter' });
-  await waitFor(() => expect(send).toHaveBeenCalledWith({ threadId: item.threadId, mode: 'queue-if-active', input: [{ type: 'text', text: '> First\n> Second\n\nMy comment', mentions: [] }] }));
+  await waitFor(() => expect(send).toHaveBeenCalledWith({ threadId: item.threadId, mode: 'queue', input: [{ type: 'text', text: '> First\n> Second\n\nMy comment', mentions: [] }] }));
   await waitFor(() => expect(slot.queryByRole('dialog')).toBeNull());
   expect(slot.inspection.composer.text).toBe('Existing');
   act(() => { void action.run(context); });
