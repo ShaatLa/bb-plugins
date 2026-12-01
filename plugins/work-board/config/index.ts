@@ -12,6 +12,7 @@ import { STALE_GIT_CONFIG, gitSyncConfigSchema, overlapEnabled } from "../shared
 import { ATTENTION_OWNER_ONLY } from "../shared/attention";
 import { pauseMode, setPauseMode } from "../pause/store";
 import { queueMode } from "../queue/store";
+import { REMINDER_INTERVAL_KEY, REMINDER_KEYS, REMINDER_REPEAT_KEY, reminderSettings, setReminderInterval, setReminderRepeat } from "../queue/reminder-settings";
 import { startArgsSetting, DEFAULT_START_ARGS } from "../schedule/service";
 import { splitArgs } from "../schedule/when";
 import { kindState } from "../attention/modes";
@@ -41,7 +42,7 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, START_ARGS_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, START_ARGS_KEY, ...REMINDER_KEYS, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -69,6 +70,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
       [START_ARGS_KEY]: startArgsSetting(bb.storage.database(), projectId),
+      [REMINDER_REPEAT_KEY]: reminderSettings(bb.storage.database(), projectId).repeat,
+      [REMINDER_INTERVAL_KEY]: reminderSettings(bb.storage.database(), projectId).intervalMinutes,
       [EXECUTOR_HOLDER_ROLES]: executorHolderRoles(bb.storage.database(), projectId),
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
@@ -126,6 +129,12 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         const roles = setExecutorHolderRoles(bb.storage.database(), projectId, value);
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: roles };
+      }
+      if (key === REMINDER_REPEAT_KEY || key === REMINDER_INTERVAL_KEY) {
+        const db = bb.storage.database();
+        const stored = key === REMINDER_REPEAT_KEY ? setReminderRepeat(db, projectId, value) : setReminderInterval(db, projectId, value);
+        publishProjectsChanged(bb, projectId);
+        return { projectId, key, value: stored };
       }
       if (key === START_ARGS_KEY) {
         if (value !== null && value !== "" && typeof value !== "string") throw new Error(`${key} is the builder arguments as one text, e.g. ${DEFAULT_START_ARGS}`);

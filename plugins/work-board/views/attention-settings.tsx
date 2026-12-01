@@ -128,6 +128,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
     <div className="space-y-3">
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
+      <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
     </div>
   );
@@ -157,6 +158,26 @@ function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string;
       <option value="off">Off</option><option value="on">On</option>
     </select>
   </label>;
+}
+
+/** Whether the manager is reminded again, and how often, while ready cards wait and no work is going on. */
+function QueueReminders({ projectId, save, repeat, minutes, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; repeat: unknown; minutes: unknown; refresh: () => Promise<unknown> }) {
+  const rpc = useTasksRpc();
+  const write = (key: "queueReminderRepeat" | "queueReminderIntervalMinutes", value: boolean | number) => void save.track(async () => { await rpc.call("config.set", { projectId, key, value }); await refresh(); }, undefined, key);
+  const options = [30, 60, 120, 240, 480, 1440];
+  const current = typeof minutes === "number" ? minutes : 120;
+  return <div className="space-y-2">
+    <label className="flex items-center justify-between gap-3 text-sm">Repeat queue reminders while idle
+      <select aria-label="Repeat queue reminders" value={repeat === true ? "on" : "off"} disabled={repeat === undefined} onChange={event => write("queueReminderRepeat", event.target.value === "on")} className="rounded border border-border bg-background px-2 py-1">
+        <option value="off">Off</option><option value="on">On</option>
+      </select>
+    </label>
+    {repeat === true ? <label className="flex items-center justify-between gap-3 text-sm">Remind every
+      <select aria-label="Queue reminder interval" value={current} onChange={event => write("queueReminderIntervalMinutes", Number(event.target.value))} className="rounded border border-border bg-background px-2 py-1">
+        {(options.includes(current) ? options : [...options, current].sort((a, b) => a - b)).map(value => <option key={value} value={value}>{value >= 60 ? `${value / 60} h` : `${value} min`}</option>)}
+      </select>
+    </label> : null}
+  </div>;
 }
 
 /** Owner-only setting: the platform cannot tell the app from an agent, so a change is only recorded and shown here. */

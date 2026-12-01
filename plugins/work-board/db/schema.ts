@@ -1328,6 +1328,59 @@ export const MIGRATIONS = [
      project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
      roles TEXT NOT NULL
    );`,
+  // Repeating queue reminders: the per-project settings, the idle episode with its measuring state, the one outstanding digest and the daily evidence.
+  `CREATE TABLE IF NOT EXISTS queue_reminder_settings (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     repeat INTEGER NOT NULL DEFAULT 0 CHECK(repeat IN (0,1)),
+     interval_minutes INTEGER NOT NULL DEFAULT 120 CHECK(interval_minutes BETWEEN 30 AND 1440)
+   );
+   CREATE TABLE IF NOT EXISTS queue_idle_episodes (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     started_at TEXT NOT NULL,
+     anchor_at TEXT,
+     observed_at TEXT,
+     observed_heads TEXT
+   );
+   CREATE TABLE IF NOT EXISTS queue_digests (
+     digest_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL,
+     task_key TEXT NOT NULL,
+     setter TEXT NOT NULL DEFAULT 'owner',
+     cause TEXT NOT NULL,
+     detail TEXT NOT NULL,
+     state TEXT NOT NULL,
+     attempts INTEGER NOT NULL DEFAULT 0,
+     recipient TEXT,
+     attempted_at TEXT,
+     next_at TEXT,
+     cursor TEXT,
+     last_error TEXT,
+     created_at TEXT NOT NULL
+   );
+   CREATE UNIQUE INDEX IF NOT EXISTS queue_digests_outstanding ON queue_digests(project_id) WHERE state IN ('pending','sending','unknown','failed_on_card','unknown_on_card');
+   CREATE TABLE IF NOT EXISTS queue_idle_days (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     day TEXT NOT NULL,
+     idle_ms INTEGER NOT NULL DEFAULT 0,
+     reminders INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (project_id, day)
+   );
+   CREATE TABLE IF NOT EXISTS queue_idle_head_days (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     day TEXT NOT NULL,
+     queue TEXT NOT NULL,
+     head_ms INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (project_id, day, queue)
+   );`,
+  // A digest that was queued behind a running turn is held until its queued row is seen gone: `waiting` is 1 from the confirmed enqueue until then.
+  `ALTER TABLE queue_digests ADD COLUMN queued_message_id TEXT;
+   ALTER TABLE queue_digests ADD COLUMN waiting INTEGER NOT NULL DEFAULT 0;`,
+  // A digest belongs to the idle episode it was written in (`episode_id`) and counts in the per-stay ledger only once the manager's turn admitted it (`admitted_at`).
+  `ALTER TABLE queue_idle_episodes ADD COLUMN episode_id TEXT;
+   ALTER TABLE queue_digests ADD COLUMN episode_id TEXT;
+   ALTER TABLE queue_digests ADD COLUMN admitted_at TEXT;
+   ALTER TABLE queue_digests ADD COLUMN unreadable_since TEXT;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

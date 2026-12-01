@@ -2,11 +2,12 @@ import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
+import { idleReport } from "./idle-reminder";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
 import { inspectStartEligibility } from "./start-eligibility";
 import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
-type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode";
+type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode" | "queueIdleReport";
 
 /** The queue calls of the CLI and the app. The caller's identity is the `actor` (a thread id, or `owner` from the app). */
 // shortcut: plugin RPC carries no caller identity in this SDK, so the `actor` here is trusted like every owner-only app call
@@ -57,6 +58,10 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       const result = run(() => queueRemove(db, input));
       publish(result, [input.taskId]);
       return result;
+    },
+    queueIdleReport({ projectId, days }) {
+      if (!store.tasks.getProject(projectId)) throw new Error("Project not found");
+      return idleReport(db, projectId, days ?? 14);
     },
     updateQueueMode({ projectId, mode }) {
       if (!store.tasks.getProject(projectId)) throw new Error("Project not found");

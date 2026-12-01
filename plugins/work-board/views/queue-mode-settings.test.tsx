@@ -40,3 +40,30 @@ it("shows the work queue mode next to the automatic pause control and switches i
     await harness.dispose();
   }
 });
+
+it("turns the repeating queue reminders on and sets their interval through the one-key setting", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    const repeat = await settings.findByLabelText("Repeat queue reminders") as HTMLSelectElement;
+    await waitFor(() => expect(repeat.disabled).toBe(false));
+    expect(repeat.value).toBe("off");
+    expect(settings.queryByLabelText("Queue reminder interval")).toBeNull();
+    fireEvent.change(repeat, { target: { value: "on" } });
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueReminderRepeat", value: true } }));
+    const interval = await settings.findByLabelText("Queue reminder interval") as HTMLSelectElement;
+    expect(interval.value).toBe("120");
+    fireEvent.change(interval, { target: { value: "60" } });
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueReminderIntervalMinutes", value: 60 } }));
+    await waitFor(() => expect((settings.getByLabelText("Queue reminder interval") as HTMLSelectElement).value).toBe("60"));
+  } finally {
+    await harness.dispose();
+  }
+});

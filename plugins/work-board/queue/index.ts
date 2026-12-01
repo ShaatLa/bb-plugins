@@ -3,6 +3,7 @@ import type { TasksApiStore } from "../api";
 import { publishTasksChanged } from "../api";
 import { sweepQueueStarts } from "./executor-start";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
+import { sweepIdleReminders } from "./idle-reminder";
 import { recoverQueueStarts } from "./queue-starts";
 import { sweepStartQueues } from "./start-queue";
 import { dropThreadQueues, onQueueChanged, onStartQueueAttachmentChanged, START_QUEUE } from "./store";
@@ -23,7 +24,7 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
     return drainQueueNotices(bb);
   });
   // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
-  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId)); await sweepQueueStarts(bb, store); };
+  const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId)); await sweepQueueStarts(bb, store); await sweepIdleReminders(bb, store); };
   bb.onDispose(onQueueChanged(() => { void sweepStart(); }));
   // Keep the lifecycle's per-link writes free of additional queries. Look up affected
   // start queue cards once per batch after the link transaction has settled.

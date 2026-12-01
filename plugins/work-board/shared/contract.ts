@@ -1039,6 +1039,14 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, actor: z.string().min(1) }).strict(),
     output: queueResultSchema,
   },
+  // The daily evidence of repeating queue reminders: idle-ready hours (the project once, and per queue head), reminders sent, and the latest reminders.
+  queueIdleReport: {
+    input: z.object({ projectId: idSchema, days: z.number().int().min(1).max(120).optional() }).strict(),
+    output: z.object({
+      days: z.array(z.object({ day: z.string(), idleReadyHours: z.number(), reminders: z.number().int(), headHours: z.record(z.string(), z.number()) }).strict()),
+      digests: z.array(z.object({ createdAt: z.string(), cause: z.string(), state: z.string(), attempts: z.number().int(), ready: z.array(z.string()) }).strict()),
+    }).strict(),
+  },
   updateQueueMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "trial" ? "trial was removed; use on or off" : undefined) }) }).strict(),
     output: z.object({ mode: z.enum(["off", "on"]) }).strict(),

@@ -32,6 +32,8 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "schedule/fixture.ts": [[/./, "fixture"]],
   "notices/once.ts": [[/canceled/, "notice-row states, not task statuses"]],
   "queue/start-queue.ts": [[/state<>'canceled'/, "reminder-row state, not a task status"]],
+  "queue/idle-reminder.ts": [[/canceled/, "digest-row states and log words, not task statuses"]],
+  "queue/reminder-settings.ts": [[/state='canceled'/, "notice-row state, not a task status"]],
   "shared/badge.ts": [[/in_review/, "the badge criterion name"]],
   "shared/project-settings.ts": [[/statusNotificationsSchema/, "the notification mode value"]],
   "views/settings.tsx": [[/Done only/, "the notification mode value"]],

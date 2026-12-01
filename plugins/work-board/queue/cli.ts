@@ -1,7 +1,7 @@
 import { cliCommand, type PluginCliContext, type PluginCliResult, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { tasksRpcContract } from "../shared/contract";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping), injected so this module never imports the big CLI file. */
 export interface QueueCliHost {
@@ -41,6 +41,7 @@ export function queueCliCommands(host: QueueCliHost) {
       ["add", "Put a card into a thread's queue, or with --start the project's start queue (appends unless --position)"],
       ["move", "Move a queued card to another place"],
       ["remove", "Take a card out of its queue"],
+      ["idle-hours", "Per day: hours a ready queue head waited with no work going on, and the repeating reminders sent"],
     ]),
     "queue list": cliCommand({
       summary: "Show an executor thread's queue in order, or with --start the project's start queue and why each card waits",
@@ -76,6 +77,20 @@ export function queueCliCommands(host: QueueCliHost) {
         await checkProject(input.options.project, task);
         const result = await domain.queueMove({ taskId: task.id, position: input.options.position, actor: actorOf(ctx) });
         return input.options.json ? JSON.stringify(result) : placeText(task.key, result);
+      }),
+    }),
+    "queue idle-hours": cliCommand({
+      summary: "Per day (UTC): hours a ready queue head waited while no work was going on, and reminders sent; only projects with queueReminderRepeat on measure it",
+      options: { project: { ...PROJECT_OPTION, required: true }, days: { type: "integer", min: 1, max: 120, default: 14, description: "How many days back" }, json: JSON_OPTION },
+      run: (input) => guard(async () => {
+        const project = await host.project(input.options.project);
+        const report = await domain.queueIdleReport({ projectId: project.id, days: input.options.days });
+        if (input.options.json) return JSON.stringify(report);
+        const heads = (day: (typeof report.days)[number]) => Object.entries(day.headHours).map(([queue, hours]) => `${queue} ${hours} h`).join(", ") || "-";
+        return [
+          report.days.length ? report.days.map((day) => `${day.day}  idle with a ready head ${day.idleReadyHours} h  (heads: ${heads(day)})  reminders ${day.reminders}`).join("\n") : "No idle time was measured in this period.",
+          ...(report.digests.length ? ["", "Latest reminders:", ...report.digests.map((digest) => `${digest.createdAt}  ${digest.cause}  ${digest.state}  ${digest.ready.join(", ")}`)] : []),
+        ].join("\n");
       }),
     }),
     "queue remove": cliCommand({

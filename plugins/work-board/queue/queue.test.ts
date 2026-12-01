@@ -158,7 +158,7 @@ describe("queue store", () => {
   it("has no trial tables and no queue report left", async () => {
     const f = setup();
     const tables = f.db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table' AND name LIKE 'queue_%'").all().map((row) => row.name);
-    expect(tables).toEqual(["queue_modes", "queue_starts"]);
+    expect(tables).toEqual(["queue_modes", "queue_starts", "queue_reminder_settings", "queue_idle_episodes", "queue_digests", "queue_idle_days", "queue_idle_head_days"]);
     await expect(f.call("queueReport", { projectId: f.project.id })).rejects.toThrow();
     const result = await f.host.harness.runCli(["queue", "report", "--project", "EXA"]);
     expect(result.exitCode).not.toBe(0);

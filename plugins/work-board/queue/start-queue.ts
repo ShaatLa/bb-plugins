@@ -13,6 +13,7 @@ import { hostCapacity, room, type Capacity } from "./capacity";
 import { inspectStartEligibility, removeStartedStartQueueCard } from "./start-eligibility";
 import { currentStay, managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
 import { inFlightQueueStart } from "./queue-starts";
+import { repeatOn } from "./reminder-settings";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -137,7 +138,7 @@ const startedInStay = (db: Database, card: StartQueueCard) =>
   Boolean(inFlightQueueStart(db, card.taskId)) || Boolean(db.prepare<[string, string | null], { one: number }>("SELECT 1 AS one FROM queue_starts WHERE task_id=? AND stay=? AND state='sent'").get(card.taskId, card.stayId));
 
 /** The first card of every executor queue of the project, with its thread. */
-const executorQueues = (db: Database, projectId: string) =>
+export const executorQueues = (db: Database, projectId: string) =>
   db.prepare<[string, string], { thread_id: string }>("SELECT DISTINCT thread_id FROM task_queue WHERE project_id=? AND thread_id<>? ORDER BY thread_id").all(projectId, START_QUEUE).map((row) => row.thread_id);
 
 /** Why each card of the project's executor queues is not started yet: the current card has no line, the first card waiting to start says what became of its reminder. */
@@ -191,7 +192,7 @@ function reminderText(_db: Database, row: ReminderRow): string {
  * The command the manager would run: in a Spawn Gate project `start KEY -- <the project's default builder arguments>`, so the arguments
  * can be checked before running it; otherwise `start KEY --agent provider/model` with no default arguments shown.
  */
-async function startCommand(bb: BbPluginApi, projectId: string, key: string): Promise<{ command: string; gate: boolean }> {
+export async function startCommand(bb: BbPluginApi, projectId: string, key: string): Promise<{ command: string; gate: boolean }> {
   const db = bb.storage.database();
   const bbProjectId = db.prepare<[string], { id: string | null }>("SELECT linked_bb_project_id AS id FROM projects WHERE id=?").get(projectId)?.id;
   let gate = true;
@@ -203,6 +204,8 @@ async function startCommand(bb: BbPluginApi, projectId: string, key: string): Pr
 
 /** The card is still in the stay the reminder was written for and still the head: anything else cancels a reminder not yet sent. */
 function reminderIsStale(db: Database, row: ReminderRow): boolean {
+  // A project that repeats its reminders is told by one digest: a per-stay reminder not yet read by the manager is withdrawn.
+  if (repeatOn(db, row.project_id)) return true;
   const card = row.task_id, executor = detailOf(row).executor;
   if (executor) {
     // An executor queue's reminder is true while the card is still first in that queue, in the same stay, and still can start.
@@ -306,7 +309,7 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
     // Executor queues: no capacity condition (the session exists and bb holds its turn), so the first card that can start reminds the manager at once.
     for (const { project_id: projectId, thread_id: threadId } of db.prepare<[string], { project_id: string; thread_id: string }>("SELECT DISTINCT project_id, thread_id FROM task_queue WHERE thread_id<>? AND position=1").all(START_QUEUE)) {
       try {
-        if (!managerOf(db, projectId)) continue;
+        if (!managerOf(db, projectId) || repeatOn(db, projectId)) continue;
         const taskId = await claimExecutorReminder(bb, projectId, threadId);
         if (taskId) onChanged(projectId, taskId);
       } catch (error) { bb.log.warn(`Queue of ${threadId} could not be checked: ${errorMessage(error)}`); }
@@ -320,7 +323,7 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
           if (removeStartedStartQueueCard(db, card.taskId, card.stayId, proof)) onChanged(projectId, card.taskId);
         }
         const head = startQueueHead(startQueueCards(db, projectId));
-        if (!head || !managerOf(db, projectId)) { unknownSince.delete(projectId); continue; }
+        if (!head || !managerOf(db, projectId) || repeatOn(db, projectId)) { unknownSince.delete(projectId); continue; }
         const proof = await inspectStartEligibility(bb, head.taskId);
         if (proof.kind !== "waiting" || !proof.current()) continue;
         const capacity = await hostCapacity(bb, projectId, nowMs());

@@ -48,6 +48,13 @@ export interface OnceNotices<Row extends NoticeRow> {
   stale?(db: Database, row: Row): boolean;
   /** Resolve additional send evidence. Null needs no guard; undefined asks for a later retry. */
   ready?(bb: BbPluginApi, row: Row): Promise<(() => boolean) | null | undefined>;
+  /**
+   * A notice that never touches a card: with no live recipient it waits and is asked again, a failure is retried with a growing wait,
+   * and one still unconfirmed after an hour is canceled. Nothing is written on the card.
+   */
+  cardless?: boolean;
+  /** Called once a row is confirmed `sent`, or ends `canceled` (stale, withheld, or unconfirmed after an hour). */
+  settled?(bb: BbPluginApi, db: Database, row: Row, outcome: "sent" | "canceled" | "unconfirmed", receipt?: Receipt): void;
 }
 
 export function cardComment(db: Database, taskId: string, text: string, at: string) {
@@ -90,12 +97,13 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       update(db, row, { last_error: errorMessage(error), next_at: new Date(Date.now() + BACKOFF_START_MS).toISOString() });
       return;
     }
-    if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); return; }
+    if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
     const ready = config.ready ? await config.ready(bb, row) : null;
-    if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); return; }
+    if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
     const retryAt = () => new Date(Date.now() + BACKOFF_START_MS).toISOString();
     if (ready !== null && !ready?.()) { update(db, row, { next_at: retryAt() }); return; }
     if (!recipient) {
+      if (config.cardless) { update(db, row, { last_error: "no live thread to tell", next_at: retryAt() }); return; }
       // Nobody to tell: the card is the only place left, written once.
       db.transaction(() => {
         cardComment(db, row.task_id, `${config.text(db, row, "none")} No live thread could be told, so this is written here.`, new Date().toISOString());
@@ -119,18 +127,19 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     if (withheld) {
       const stale = config.stale?.(db, row);
       update(db, row, { ...previousAttempt, state: stale ? "canceled" : before, next_at: stale ? null : retryAt() });
+      if (stale) config.settled?.(bb, db, row, "canceled");
       return;
     }
-    if (isConfirmed(receipt)) { update(db, row, { state: "sent" }); return; }
+    if (isConfirmed(receipt)) { update(db, row, { state: "sent" }); config.settled?.(bb, db, row, "sent", receipt); return; }
     if (receipt.outcome !== "failed") { update(db, row, { state: "unknown", last_error: receipt.outcome === "unknown" ? receipt.error : "Waiting for evidence that the message was accepted" }); return; }
     const wait = Math.min(BACKOFF_CAP_MS, BACKOFF_START_MS * 2 ** (row.attempts - 1));
     db.transaction(() => {
-      const surface = row.attempts >= CARD_AFTER_FAILURES && before !== "failed_on_card";
+      const surface = !config.cardless && row.attempts >= CARD_AFTER_FAILURES && before !== "failed_on_card";
       if (surface) {
         bb.log.warn(`${label} for ${row.task_key} failed ${row.attempts} times: ${receipt.error}`);
         cardComment(db, row.task_id, `${text} Delivery to ${recipient.threadId} failed ${row.attempts} times (${receipt.error}); it is still being retried.`, new Date().toISOString());
       }
-      update(db, row, { state: surface || before === "failed_on_card" ? "failed_on_card" : "pending", last_error: receipt.error, next_at: new Date(Date.now() + wait).toISOString() });
+      update(db, row, { state: surface || (!config.cardless && before === "failed_on_card") ? "failed_on_card" : "pending", last_error: receipt.error, next_at: new Date(Date.now() + wait).toISOString() });
     })();
   }
 
@@ -140,12 +149,17 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       const cursor = row.cursor ? (JSON.parse(row.cursor) as HistoryCursor) : {};
       const { receipt, cursor: next } = await searchAttentionMarker(bb, row.recipient!, config.marker(row), row.attempted_at ?? (row[order] as string), cursor);
       update(db, row, { cursor: JSON.stringify(next) });
-      if (receipt && isConfirmed(receipt)) { update(db, row, { state: "sent" }); return; }
+      if (receipt && isConfirmed(receipt)) { update(db, row, { state: "sent" }); config.settled?.(bb, db, row, "sent", receipt); return; }
     } catch (error) {
       update(db, row, { last_error: errorMessage(error) });
     }
     if (row.state === "sending") update(db, row, { state: "unknown", last_error: row.last_error ?? "Interrupted before the outcome was known" });
     if (row.state === "unknown" && Date.now() - Date.parse(row.attempted_at ?? (row[order] as string)) >= SURFACE_AFTER_MS) {
+      if (config.cardless) {
+        update(db, row, { state: "canceled", next_at: null, last_error: "Delivery could not be confirmed an hour after it was sent" });
+        config.settled?.(bb, db, row, "unconfirmed");
+        return;
+      }
       db.transaction(() => {
         cardComment(db, row.task_id, `${config.text(db, row, "")} Sent to ${row.recipient}. Delivery could not be confirmed; check that thread.`, new Date().toISOString());
         update(db, row, { state: "unknown_on_card" });
