@@ -48,7 +48,7 @@ export function defaultTaskThreadId(store: TasksStore, taskId: string, excludeCo
 
 export const QUEUED_NOTICE_SEPARATOR = "\n\n---\n\n";
 
-/** An executor reminder carries one of these markers; its queue row is never merged into or extended, so it stays one marker for one card. */
+/** An executor reminder carries one of these markers; its queue row is never merged into or extended, so its markers always describe one card. */
 export const EXECUTOR_MARKER_PREFIX = "<!-- work-board-executor:";
 export const executorMarker = (occurrenceId: string) => `${EXECUTOR_MARKER_PREFIX}${occurrenceId} -->`;
 export const isExecutorReminderText = (text: string) => text.includes(EXECUTOR_MARKER_PREFIX);
@@ -301,7 +301,7 @@ export type Receipt =
   /** The write may or may not have happened and nothing proves either; it is never resent automatically. */
   | { outcome: "unknown"; error: string }
   /** Definitely not delivered: an explicit rejection, so a later pass may send again. */
-  | { outcome: "failed"; error: string };
+  | { outcome: "failed"; error: string; status?: number };
 
 /** How long an inline send waits for its accepted-input event before it stays `sending`; tests shorten it. */
 export const receiptPolling = { tries: 3, delayMs: 300 };
@@ -574,7 +574,7 @@ export function deliverWithReceipt(bb: BbPluginApi, threadId: string, text: stri
       }
       return { outcome: "pending" };
     } catch (error) {
-      if (isDefiniteSendFailure(error)) return { outcome: "failed", error: errorMessage(error) };
+      if (isDefiniteSendFailure(error)) return { outcome: "failed", error: errorMessage(error), status: statusOf(error) };
       return (await findAttentionMarker(bb, threadId, marker)) ?? { outcome: "unknown", error: errorMessage(error) };
     }
   });

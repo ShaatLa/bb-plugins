@@ -24,7 +24,7 @@ const occurrenceIds = (text: string) => [...text.matchAll(MARKER)].map((match) =
  * A reminder is valid while at least one occurrence it names is open and its card is neither paused, closed nor archived.
  * Paused is read as the attention scan reads it: an applied pause that has not run out.
  */
-function reminderCard(db: Database, text: string): { valid: boolean; key: string } {
+export function reminderCard(db: Database, text: string): { valid: boolean; key: string } {
   const now = new Date().toISOString();
   let key = "";
   for (const id of occurrenceIds(text)) {

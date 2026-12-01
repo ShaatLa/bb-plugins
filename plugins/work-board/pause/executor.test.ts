@@ -44,6 +44,7 @@ it("keeps an uncertain send after switching off during delivery", async () => {
   f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
   f.harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   setPauseMode(f.db, f.tracker.id, "on");
+  f.makeEligible();
   let release!: () => void;
   f.threads.sendGate = new Promise<void>(resolve => { release = resolve; });
   const pending = f.service.drain();

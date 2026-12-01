@@ -10,6 +10,8 @@ import { completeTransition, configuredManager, getModeRow, kindState, normalize
 import { ATTENTION_KIND, MANAGER_SIGNALS, PILOT_SIGNALS } from "./observe";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
+import { reminderCard } from "./dispatch-gate";
+import { treatment } from "../pause/executor";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -68,6 +70,7 @@ function createService(bb: BbPluginApi) {
   let scanTimer: ReturnType<typeof setTimeout> | undefined;
   const dirty = new Set<string>();
   let draining: Promise<void> | undefined;
+  const executorRetries = new Map<string, { count: number; after: number }>();
   let closed = false;
 
   const warn = (error: unknown) => { if (!closed) bb.log.warn(`Attention: ${errorMessage(error)}`); };
@@ -350,34 +353,90 @@ function createService(bb: BbPluginApi) {
     await run;
   }
 
+  type ExecutorRow = { id: string; task_id: string; task_key: string; signal: string; first_seen_at: string; eligible_at: string };
+  const executorRows = (trackerId: string) => db.prepare<[string], ExecutorRow>(`SELECT o.id,o.task_id,o.task_key,o.signal,o.first_seen_at,o.eligible_at FROM manager_attention o
+    WHERE o.tracker_id=? AND o.kind='stale-status' AND o.cleared_at IS NULL AND o.executor_state='pending'
+    AND NOT EXISTS (SELECT 1 FROM attention_unknown u WHERE u.tracker_id=o.tracker_id AND u.kind=o.kind AND u.task_id=o.task_id AND u.signal=o.signal)
+    ORDER BY o.created_rev`).all(trackerId);
+  const executorValid = (row: ExecutorRow) => reminderCard(db, executorMarker(row.id)).valid && !db.prepare<[string], { found: number }>(`SELECT 1 AS found FROM manager_attention o JOIN attention_unknown u ON u.tracker_id=o.tracker_id AND u.kind=o.kind AND u.task_id=o.task_id AND u.signal=o.signal WHERE o.id=?`).get(row.id);
+  function executorDue(row: ExecutorRow): number {
+    if (row.signal !== "no_active_thread") return 0;
+    const last = db.prepare<[string], { at: string | null }>(`SELECT MAX(executor_at) AS at FROM manager_attention WHERE task_id=? AND kind='stale-status' AND signal='no_active_thread' AND executor_state IN ('sent','unknown')`).get(row.task_id)?.at;
+    return Math.max(Date.parse(row.first_seen_at) + 30_000, last ? Date.parse(last) + 600_000 : 0);
+  }
+  const executorReadyAt = (row: ExecutorRow) => Math.max(executorDue(row), executorRetries.get(row.id)?.after ?? 0);
+  const stableLive = (trackerId: string, generation: number) => {
+    const mode = getModeRow(db, trackerId);
+    return !closed && mode.effective_mode === "live" && mode.requested_mode === null && mode.effective_generation === generation;
+  };
+
   async function drainExecutors(trackerId: string): Promise<void> {
-    const pending = db.prepare<[string], { id: string; task_id: string; task_key: string; signal: string }>("SELECT o.id,o.task_id,o.task_key,o.signal FROM manager_attention o WHERE o.tracker_id=? AND o.kind='stale-status' AND o.cleared_at IS NULL AND o.executor_state='pending' AND NOT EXISTS (SELECT 1 FROM attention_unknown u WHERE u.tracker_id=o.tracker_id AND u.kind=o.kind AND u.task_id=o.task_id AND u.signal=o.signal) ORDER BY o.created_rev").all(trackerId);
+    const generation = getModeRow(db, trackerId).effective_generation;
+    const pending = executorRows(trackerId).filter(row => executorValid(row) && executorReadyAt(row) <= Date.now());
     for (const taskId of new Set(pending.map(row => row.task_id))) {
-      const group = db.transaction(() => {
-        const rows = pending.filter(row => row.task_id === taskId);
-        return rows.filter(row => db.prepare<[string]>("UPDATE manager_attention SET executor_state='sending' WHERE id=? AND executor_state='pending' AND cleared_at IS NULL").run(row.id).changes > 0);
-      })();
+      if (!stableLive(trackerId, generation)) break;
+      const group = db.transaction(() => pending.filter(row => row.task_id === taskId && executorValid(row) && executorReadyAt(row) <= Date.now() &&
+        db.prepare<[string]>("UPDATE manager_attention SET executor_state='sending' WHERE id=? AND executor_state='pending' AND cleared_at IS NULL").run(row.id).changes > 0))();
       if (!group.length) continue;
+      const outcomes = new Map(group.map(row => [row.id, "none" as "sent" | "none" | "failed" | "unknown" | "pending"]));
       const ids = db.prepare<[string], { thread_id: string }>("SELECT DISTINCT thread_id FROM task_threads WHERE task_id=? AND live_status NOT IN ('completed','failed')").all(taskId).map(row => row.thread_id);
-      let outcome: "sent" | "none" | "failed" | "unknown" = ids.length ? "failed" : "none";
       try {
         const threads = ids.length ? await bb.sdk.threads.list({ threadIds: ids, limit: ids.length, includeHidden: true }) : [];
         const executors = threads.filter(thread => !thread.archivedAt && !thread.deletedAt);
-        if (!executors.length) outcome = "none";
         const fixes: Record<string, string> = { no_active_thread: "continue the work", no_open_pr: "open or link the PR", pr_state_unavailable: "check that the linked PR is reachable", closed_unmerged_pr: "reopen, replace or exclude the closed PR" };
-        const text = `${group[0]!.task_key} is flagged by Work Board: ${group.map(row => SIGNAL_TEXT[row.signal] ?? row.signal).join("; ")}. Within 10 minutes: ${group.map(row => fixes[row.signal]).join("; ")}; or, if you wait for something, \`bb work-board pause ${group[0]!.task_key} --reason \"<why>\" --for <duration>\`; or, if you are not working on it, \`bb work-board update ${group[0]!.task_key} --status todo\`. If the card is already paused, nothing is needed. Otherwise the project manager is told.`;
         for (const thread of executors) {
-          const receipt = await deliverWithReceipt(bb, thread.id, text, executorMarker(group[0]!.id), { fresh: true });
-          if (receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline") outcome = "sent";
-          else if (receipt.outcome !== "failed" && outcome !== "sent") outcome = "unknown";
-          else if (receipt.outcome === "failed") bb.log.warn(`Executor notice failed for ${thread.id}: ${receipt.error}`);
+          if (!stableLive(trackerId, generation)) break;
+          const rows = group.filter(executorValid);
+          if (!rows.length) break;
+          const text = `${rows[0]!.task_key} is flagged by Work Board: ${rows.map(row => SIGNAL_TEXT[row.signal] ?? row.signal).join("; ")}. Within 10 minutes: ${rows.map(row => fixes[row.signal]).join("; ")}; or, if you wait for something, \`bb work-board pause ${rows[0]!.task_key} --reason "<why>" --for <duration>\`; or, if you are not working on it, \`bb work-board update ${rows[0]!.task_key} --status todo\`. If the card is already paused, nothing is needed. Otherwise the project manager is told.`;
+          const marker = rows.map(row => executorMarker(row.id)).join("\n");
+          let guarded = false;
+          const receipt = await deliverWithReceipt(bb, thread.id, text, marker, { fresh: true, guard: () => {
+            guarded = !stableLive(trackerId, generation) || !rows.every(row => executorValid(row) && !!db.prepare<[string], { found: number }>("SELECT 1 AS found FROM manager_attention WHERE id=? AND executor_state='sending'").get(row.id));
+            return !guarded;
+          } });
+          const stale = receipt.outcome === "failed" && receipt.status === 409 && /(?:^|\b)Work Board withdrew a stale reminder for [^\n]+$/.test(receipt.error);
+          if (guarded || stale) {
+            // Nothing was accepted by this attempt. Survivors without an earlier possible receipt need one fresh pass.
+            for (const row of rows) if (executorValid(row) && outcomes.get(row.id) !== "sent" && outcomes.get(row.id) !== "unknown") outcomes.set(row.id, "pending");
+            break;
+          }
+          for (const row of rows) {
+            const previous = outcomes.get(row.id);
+            if (receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline") outcomes.set(row.id, "sent");
+            else if (receipt.outcome !== "failed" && previous !== "sent") outcomes.set(row.id, "unknown");
+            else if (receipt.outcome === "failed" && previous !== "sent" && previous !== "unknown") outcomes.set(row.id, "failed");
+          }
+          if (receipt.outcome === "failed") bb.log.warn(`Executor notice failed for ${thread.id}: ${receipt.error}`);
         }
-      } catch (error) { bb.log.warn(`Executor notice failed: ${errorMessage(error)}`); }
+      } catch (error) {
+        for (const row of group) if (outcomes.get(row.id) === "none") outcomes.set(row.id, "failed");
+        bb.log.warn(`Executor notice failed: ${errorMessage(error)}`);
+      }
       const at = nowIso();
-      const eligible = new Date(Date.now() + (outcome === "sent" || outcome === "unknown" ? 600_000 : 0)).toISOString();
+      const eligible = new Date(Date.now() + 600_000).toISOString();
       db.transaction(() => {
-        for (const row of group) db.prepare<[string, string, string, string]>("UPDATE manager_attention SET executor_state=?,executor_at=?,eligible_at=MAX(eligible_at,?) WHERE id=? AND executor_state='sending'").run(outcome, at, eligible, row.id);
+        for (const row of group) {
+          let outcome = outcomes.get(row.id)!;
+          if (outcome === "pending" && !executorValid(row)) outcome = "none";
+          // A pause-mode switch conservatively marks every in-flight claim unknown. If this drain
+          // proves that this row was never accepted, undo that provisional uncertainty.
+          if (outcome !== "sent" && outcome !== "unknown") {
+            const restored = stableLive(trackerId, generation) && treatment(db, trackerId, taskId) ? outcome : null;
+            db.prepare<[string | null, string, string]>("UPDATE manager_attention SET executor_state=?,executor_at=NULL,eligible_at=? WHERE id=? AND executor_state='unknown'").run(restored, row.eligible_at, row.id);
+          }
+          db.prepare<[string, string | null, string, string, string]>("UPDATE manager_attention SET executor_state=?,executor_at=?,eligible_at=CASE WHEN ? IN ('sent','unknown') THEN MAX(eligible_at,?) ELSE eligible_at END WHERE id=? AND executor_state='sending'")
+            .run(outcome, outcome === "sent" || outcome === "unknown" ? at : null, outcome, eligible, row.id);
+        }
       })();
+      for (const row of group) {
+        const pending = db.prepare<[string], { state: string | null }>("SELECT executor_state AS state FROM manager_attention WHERE id=? AND cleared_at IS NULL").get(row.id)?.state === "pending";
+        if (!pending) { executorRetries.delete(row.id); continue; }
+        const count = (executorRetries.get(row.id)?.count ?? 0) + 1;
+        // Retry one changed group promptly; repeated no-progress passes back off, at most ten minutes.
+        const delay = count === 1 ? 0 : Math.min(30_000 * 2 ** Math.min(count - 2, 5), 600_000);
+        executorRetries.set(row.id, { count, after: Date.now() + delay });
+      }
     }
   }
 
@@ -400,12 +459,20 @@ function createService(bb: BbPluginApi) {
   /** Milliseconds until the next occurrence that could actually be claimed comes due; accepted, blocked and unknown ones never count. */
   function nextEligibleDelay(): number | null {
     let soonest: number | null = null;
+    const pendingIds = new Set<string>();
     for (const trackerId of activeTrackerIds()) {
       const row = getModeRow(db, trackerId);
       if (row.effective_mode !== "live" || row.requested_mode !== null) continue;
+      for (const pending of executorRows(trackerId)) {
+        pendingIds.add(pending.id);
+        if (!executorValid(pending)) continue;
+        const due = executorReadyAt(pending);
+        if (soonest === null || due < soonest) soonest = due;
+      }
       const next = claimable(trackerId, Date.now(), true)[0];
       if (next && (soonest === null || Date.parse(next.eligible_at) < soonest)) soonest = Date.parse(next.eligible_at);
     }
+    for (const id of executorRetries.keys()) if (!pendingIds.has(id)) executorRetries.delete(id);
     return soonest === null ? null : Math.min(Math.max(soonest - Date.now() + 1000, 1000), 10 * 60_000);
   }
   // Grace is a time threshold, not a write, so the next occurrence to come due schedules its own drain.

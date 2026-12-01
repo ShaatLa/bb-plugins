@@ -207,7 +207,7 @@ export function setup(threads = createFakeThreads(), { start = true } = {}) {
   const occurrences = (all = false) => db.prepare<[string], any>(`SELECT * FROM manager_attention WHERE tracker_id=? ${all ? "" : "AND cleared_at IS NULL"} ORDER BY created_rev`).all(tracker.id);
   const attempts = () => db.prepare<[string], any>("SELECT * FROM attention_attempts WHERE tracker_id=? ORDER BY started_at, rev").all(tracker.id);
   /** Make every open occurrence past its grace period. */
-  const makeEligible = () => db.prepare("UPDATE manager_attention SET eligible_at='2000-01-01T00:00:00.000Z'").run();
+  const makeEligible = () => db.prepare("UPDATE manager_attention SET eligible_at='2000-01-01T00:00:00.000Z', first_seen_at='2000-01-01T00:00:00.000Z'").run();
   /** Backdate every PR read failure episode past its grace, then recompute the tracker. */
   const ageFailures = () => { db.prepare("UPDATE pr_read_episodes SET started_at='2000-01-01T00:00:00.000Z'").run(); scanTracker(db, tracker.id); };
   const linkPr = (taskId: string, number: number, state: "open" | "merged" | "closed" | "failed" | "missing") => {
