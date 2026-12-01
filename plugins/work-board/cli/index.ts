@@ -79,6 +79,7 @@ import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
 import { exportProject, importProject } from "../archive";
 import { evidenceFlags, evidenceIndex, evidenceText } from "../structured/evidence";
+import { createStructuredStore } from "../structured/store";
 import { RECAP_WAITING_REASON, taskMarkdownLink, taskPlanHref } from "../shared/task-link";
 import { ACTIVITY_LABELS } from "../shared/task-activity.js";
 import { threadHealthJson } from "../shared/thread-health";
@@ -923,7 +924,8 @@ export function registerTasksCli(
   store: TasksApiStore,
   status: PluginStatus,
 ): void {
-  const domain = registerHandlers(bb, store);
+  const structured = createStructuredStore(bb, store);
+  const domain = registerHandlers(bb, store, structured);
   // A session that took its card by message is never attached by title; its first report or state note attaches it.
   const attachCardSession = async (taskId: string, threadId: string): Promise<{ attached: boolean; warnings: string[] }> => {
     try {
@@ -1513,6 +1515,10 @@ export function registerTasksCli(
               type: "string",
               description: "Free-text answer",
             },
+            "owner-request": {
+              type: "string",
+              description: "Manager only: the owner's request for this answer, as a quote or @thread:<id>#msg=<number>",
+            },
             revision: {
               type: "integer",
               min: 1,
@@ -1526,6 +1532,10 @@ export function registerTasksCli(
           },
           run(input, ctx) {
             return guard(async () => {
+              const session = ctx.threadId;
+              const ownerRequest = input.options["owner-request"];
+              if (!session && (process.env.BB_THREAD_ID || ownerRequest !== undefined))
+                throw new CliError("Answering for the owner requires the manager's session context");
               const task = await resolveTask(
                 domain,
                 input.positionals["key-or-id"],
@@ -1551,8 +1561,7 @@ export function registerTasksCli(
                   attachmentIds.push(attachment.id);
                   publishAttachmentChanged(bb, store.tasks, attachment);
                 }
-                result = await domain.answerQuestion(
-                tasksRpcContract.answerQuestion.input.parse({
+                const answer = tasksRpcContract.answerQuestion.input.parse({
                   attachmentIds,
                   questionId: input.options.question,
                   selectedOptionIds: input.options.clear
@@ -1562,17 +1571,17 @@ export function registerTasksCli(
                   revision: input.options.revision,
                   authorName: taskAuthor(ctx),
                   ...(input.options.clear ? { refuseReadinessClear: true } : {}),
-                  // An agent never answers an understanding question: only the owner's answer can unlock the legacy pass.
-                  ...(ctx.threadId ?? process.env.BB_THREAD_ID ? { agentAnswer: true } : {}),
-                }),
-              );
+                });
+                result = session
+                  ? await structured.answerQuestionFromSession(answer, session, ownerRequest, ctx.signal)
+                  : await domain.answerQuestion(answer);
               } catch (error) {
                 await Promise.allSettled(attachmentIds.map(attachmentId => domain.deleteAttachment({ attachmentId, removeDescriptionReferences: false })));
                 throw error;
               }
               return input.options.json
                 ? JSON.stringify(result)
-                : [`Saved answer to ${result.question.id}`, ...planWakeLine(result.planWake)].join("\n");
+                : [`Saved answer to ${result.question.id}`, ...(session ? [`Answered by ${session} for the owner`] : []), ...planWakeLine(result.planWake)].join("\n");
             });
           },
         }),

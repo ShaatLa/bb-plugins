@@ -1038,8 +1038,8 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
 export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
+  structured = createStructuredStore(bb, store),
 ): PluginRpcHandlers<typeof tasksRpcContract> {
-  const structured = createStructuredStore(bb, store);
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks);
   // Plan writes report refusals as results; every success logs a system comment, so both feeds refresh.

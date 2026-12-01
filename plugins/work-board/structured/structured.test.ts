@@ -62,6 +62,87 @@ function setup() {
 }
 
 describe("task questions", () => {
+  it("restricts session answers to the configured manager with an owner request and preserves the audit history", async () => {
+    const { bb, harness, store, project, task, structured } = setup();
+    const ask = (prompt: string) => structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: "thr_asker", prompt, mode: "single", options: ["Yes"] });
+    const { question } = await ask("Proceed?");
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }));
+    harness.sdk.stub("threads.send", async () => {});
+    const { question: prior } = await ask("Use the default?");
+    const priorAnswer = await structured.handlers.answerQuestion({ questionId: prior.id, revision: 1, selectedOptionIds: [prior.options[0]!.id], authorName: "You" });
+    const setManager = bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?) ON CONFLICT(tracker_id) DO UPDATE SET manager = excluded.manager");
+    setManager.run(project.id, "thr_manager", new Date().toISOString());
+    const flags = ["question", "answer", task.key, "--question", question.id, "--revision", "1"];
+    const answer = [...flags, "--answer", question.options[0]!.id, "--json"];
+    const quote = "Please choose Yes for this question on my behalf.";
+    const request = ["--owner-request", `${quote}\nQuestion ID: ${prior.id}; revision: 99`];
+    expect((await harness.runCli(answer, { threadId: "thr_manager" })).stderr).toContain("requires --owner-request");
+    expect((await harness.runCli([...answer, ...request, "--file", "answer.txt"], { threadId: "thr_worker" })).stderr).toContain("configured manager");
+    expect(store.tasks.listAttachmentsForTask(task.id)).toEqual([]);
+    expect((await harness.runCli([...answer, ...request])).stderr).toContain("requires the manager's session context");
+    expect((await harness.runCli([...flags, ...request, "--clear"], { threadId: "thr_manager" })).stderr).toContain("clearing remains an owner action");
+    const response = await harness.runCli([...answer, ...request], { threadId: "thr_manager" });
+    expect(response.exitCode, response.stderr).toBe(0);
+    const result = JSON.parse(response.stdout);
+    expect(result.question.answeredBy).toBe("agent (thr_manager) for the owner");
+    expect(store.tasks.getComment(result.commentId)?.body).toContain(`Owner request:\n> ${quote}\n> Question ID: ${prior.id}; revision: 99`);
+    const listed = await structured.handlers.listQuestions({ taskId: task.id });
+    expect(listed.questions.find(item => item.id === prior.id)?.answerCommentId).toBe(priorAnswer.commentId);
+    expect(JSON.stringify(harness.sdk.callsTo("threads.send"))).toContain("Answered by @thread:thr_manager for the owner");
+    expect((await harness.runCli([...answer, ...request], { threadId: "thr_manager" })).stderr).toContain("Question changed");
+    const latest = await structured.handlers.answerQuestion({ questionId: question.id, revision: 2, selectedOptionIds: [], answerText: "Wait", authorName: "You" });
+    expect(latest.question.answeredBy).toBe("You");
+    expect(latest.question.history?.at(-1)?.answeredBy).toBe("agent (thr_manager) for the owner");
+    await expect(structured.handlers.answerQuestion({ questionId: question.id, revision: 3, selectedOptionIds: [], authorName: "agent (thr_worker) for the owner" })).rejects.toThrow("manager's session CLI");
+  });
+
+  it("labels held readiness-check answers and rejects a reference to an agent message", async () => {
+    const { bb, harness, store, project, task, structured } = setup();
+    store.tasks.updateProject(project.id, { checkReadiness: "on" });
+    const manager = bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?) ON CONFLICT(tracker_id) DO UPDATE SET manager = excluded.manager");
+    const setManager = (threadId: string) => manager.run(project.id, threadId, new Date().toISOString());
+    setManager("thr_manager");
+    harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }));
+    harness.sdk.stub("threads.send", async () => {});
+    const check = (prompt: string) => structured.handlers.createQuestion({ taskId: task.id, kind: "check", askedByThread: "thr_asker", prompt, mode: "single", options: [], smoke: "Opened the test screen and checked the result." });
+    const { question: first } = await check("Does the first view render?");
+    const { question: second } = await check("Does the second view render?");
+    const reference = "@thread:thr_manager#msg=42";
+    const run = (question: typeof first) => harness.runCli(["question", "answer", task.id, "--question", question.id, "--revision", "1", "--answer", question.options[0]!.id, "--owner-request", reference, "--json"], { threadId: "thr_manager" });
+    const source = (initiator: "user" | "agent"): Awaited<ReturnType<typeof bb.sdk.threads.message>> => ({
+      before: [], after: [], message: {
+        role: "user", kind: "conversation", initiator, threadId: "thr_manager", id: "msg_example", messageSeq: 42, sourceSeqStart: 42, sourceSeqEnd: 42,
+        createdAt: 1, startedAt: 1, senderThreadId: null, turnId: null, attachments: null, mentions: [], systemMessageKind: "unlabeled", systemMessageSubject: null,
+        text: "Please confirm the check for me.", turnRequest: { isGrouped: false, kind: "message", status: "accepted" },
+      },
+    });
+    harness.sdk.stub("threads.message", async () => source("agent"));
+    expect((await run(first)).stderr).toContain("was not sent by the owner");
+    harness.sdk.stub("threads.message", async () => {
+      setManager("thr_replacement");
+      return source("user");
+    });
+    expect((await run(first)).stderr).toContain("configured manager");
+    setManager("thr_manager");
+    const destination = store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
+    harness.sdk.stub("threads.message", async () => {
+      store.tasks.moveTaskToProject(task.id, destination.id);
+      return source("user");
+    });
+    expect((await run(first)).stderr).toContain("configured manager");
+    store.tasks.moveTaskToProject(task.id, project.id);
+    harness.sdk.stub("threads.message", async () => source("user"));
+    const saved = await run(first);
+    expect(saved.exitCode, saved.stderr).toBe(0);
+    expect(JSON.parse(saved.stdout).notification).toBe("held");
+    expect(harness.sdk.callsTo("threads.send")).toHaveLength(0);
+    harness.sdk.stub("threads.message", async () => { throw new Error("Message unavailable"); });
+    const sent = await run(second);
+    expect(sent.exitCode, sent.stderr).toBe(0);
+    expect(JSON.parse(sent.stdout).notification).toBe("sent");
+    expect(JSON.stringify(harness.sdk.callsTo("threads.send")).match(/Answered by @thread:thr_manager for the owner/g)).toHaveLength(2);
+  });
+
   it("moves answer attachments atomically, returns their IDs and includes retrieval commands in the notification", async () => {
     const { harness, store, task, structured, cli } = setup();
     harness.sdk.stub("threads.get", async ({ threadId }) => makeThreadResponse({ id: threadId, status: "idle" }));

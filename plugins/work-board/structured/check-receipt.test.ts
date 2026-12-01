@@ -300,7 +300,8 @@ it("uses receipt scope for answer clears and destination family moves", async ()
     const q=await f.add({askedByThread:null,prompt});
     await f.harness.callRpc("answerQuestion",{questionId:q.id,revision:1,answerText:"Confirmed"});
     const args=["question","answer","EXA-1","--question",q.id,"--revision","2","--clear"];
-    const result=await f.harness.runCli(args,{threadId:caller});
+    expect((await f.harness.runCli(args,{threadId:caller})).stderr).toContain("configured manager");
+    const result=await f.harness.runCli(args);
     if(gated){
       expect(result.stderr).toMatch(/--reopen.*--receipt/);
       await expect(f.harness.callRpc("answerQuestion",{questionId:q.id,revision:2,refuseReadinessClear:true})).rejects.toThrow(/--receipt/);

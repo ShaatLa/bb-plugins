@@ -315,7 +315,8 @@ describe("project archives", () => {
     };
     const [first, second, third] = [await ask("Does one work?", 1), await ask("Does two work?", 2), await ask("Does three work?", 3)];
     await structured.handlers.answerQuestion({ questionId: first.id, revision: 1, selectedOptionIds: [first.options[1]!.id], answerText: "The button is cut off", authorName: "Owner" });
-    await structured.handlers.answerQuestion({ questionId: second.id, revision: 1, selectedOptionIds: [second.options[0]!.id], answerText: "Fine", authorName: "Owner" });
+    db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?)").run(source.project.id, "thr_manager", new Date().toISOString());
+    const delegated = await structured.answerQuestionFromSession({ questionId: second.id, revision: 1, selectedOptionIds: [second.options[0]!.id], answerText: "Fine", authorName: "agent (thr_manager)" }, "thr_manager", "Please confirm the second check for me.");
     const flowOf = (store: ReturnType<typeof createStructuredStore>) => checkFlow(store.listQuestions(source.task.id)).chains.map((chain) => [chain.number, chain.headId, chain.round, chain.state]);
     const expected = [[1, first.id, 1, "problem"], [2, second.id, 1, "confirmed"], [3, third.id, 1, "held"]];
     expect(flowOf(structured)).toEqual(expected);
@@ -328,7 +329,8 @@ describe("project archives", () => {
     await importProject(target.bb, target.store, out, false);
     const restored = createStructuredStore(target.bb, target.store);
     expect(restored.listQuestions(source.task.id).find((question) => question.id === first.id)).toMatchObject({ selectedOptionIds: [first.options[1]!.id], answerText: "The button is cut off" });
-    expect(restored.listQuestions(source.task.id).find((question) => question.id === second.id)).toMatchObject({ selectedOptionIds: [second.options[0]!.id], answerText: "Fine" });
+    expect(restored.listQuestions(source.task.id).find((question) => question.id === second.id)).toMatchObject({ selectedOptionIds: [second.options[0]!.id], answerText: "Fine", answeredBy: "agent (thr_manager) for the owner" });
+    expect(target.store.tasks.getComment(delegated.commentId!)?.body).toContain("Owner request:\n> Please confirm the second check for me.");
     expect(flowOf(restored)).toEqual(expected);
     expect(target.bb.storage.database().prepare("SELECT question_id, held_by FROM task_question_holds").all()).toEqual([{ question_id: third.id, held_by: first.id }]);
     // Importing again over the same card keeps the derived rows in step.

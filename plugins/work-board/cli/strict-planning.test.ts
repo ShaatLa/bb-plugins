@@ -529,7 +529,7 @@ describe("stored understanding questions of release 0.126.0", () => {
     const answer = (thread?: string) => run(["question", "answer", "EXA-1", "--question", open.id, "--answer", open.first, "--revision", String(open.revision)], thread);
     expect((await answer(AUTHOR)).stderr).toContain("Only the owner answers an understanding question");
     vi.stubEnv("BB_THREAD_ID", AUTHOR);
-    try { expect((await answer()).stderr).toContain("Only the owner answers an understanding question"); } finally { vi.unstubAllEnvs(); }
+    try { expect((await answer()).stderr).toContain("requires the manager's session context"); } finally { vi.unstubAllEnvs(); }
     expect(db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id = ?").get(open.id)!.payload).toContain('"answeredBy":null');
     // The owner's own CLI call, with no thread, is not refused.
     delete process.env.BB_THREAD_ID;

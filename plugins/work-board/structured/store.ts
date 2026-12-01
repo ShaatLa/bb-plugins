@@ -1,3 +1,6 @@
+import { checkOwnerRequest } from "./owner-answer";
+import { configuredManager } from "../attention/modes";
+import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
 import { receiptInScope } from "../shared/check-receipt";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, supersededRefusal } from "../shared/questions";
@@ -34,6 +37,9 @@ import {
   assertNoSecrets,
   assertNoSecretsInValue,
 } from "../shared/secret-guard";
+
+type AnswerHandler = PluginRpcHandlers<typeof tasksRpcContract>["answerQuestion"];
+type AnswerInput = Parameters<AnswerHandler>[0];
 
 export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const db = bb.storage.database();
@@ -293,6 +299,170 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       ? `${matches[0].body}${description.trim() ? `\n\n${description}` : ""}`
       : description;
   };
+  async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }): Promise<Awaited<ReturnType<AnswerHandler>>> {
+    if (!delegation && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
+    const authorName = delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
+    const attribution = delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
+    let withdrawn = false;
+    let debtEvent = false, sameAnswer = false;
+    let notice = "";
+    let comment: ReturnType<typeof store.tasks.createComment> | undefined;
+    let wake: Wake = null;
+    let outcome: "held" | "due" | "none" | undefined;
+    const question = store.transaction(() => {
+      const current = getQuestion(input.questionId);
+      assertQuestionCurrent(current);
+      const before = openDecisionIds(db, current.taskId).length;
+      const attachmentIds = input.attachmentIds ?? [];
+      if (new Set(attachmentIds).size !== attachmentIds.length) throw new Error("Duplicate attachment IDs");
+      for (const id of attachmentIds) {
+        const attachment = store.tasks.getAttachment(id);
+        if (!attachment || attachment.taskId !== current.taskId || attachment.commentId)
+          throw new Error("Attachment must belong to this task and not to a comment");
+      }
+      if (attachmentIds.length && !input.selectedOptionIds.length && !input.answerText?.trim())
+        throw new Error("Attachments require an answer");
+      // A stored understanding question of release 0.126.0 can unlock a plan submit, so only the owner answers it.
+      if ((delegation || input.agentAnswer) && current.spec) throw new Error("Only the owner answers an understanding question");
+      if (input.revision !== current.revision)
+        throw new Error("Question changed; reload it before answering");
+      const clearing = !input.selectedOptionIds.length && !input.answerText?.trim();
+      if (delegation) {
+        const task = store.tasks.getTask(current.taskId)!;
+        if (configuredManager(db, task.projectId) !== delegation.threadId)
+          throw new Error("Only the card project's configured manager may answer for the owner");
+        if (clearing) throw new Error("The manager can save an answer for the owner; clearing remains an owner action");
+        if (!isQuestionOpen(current)) throw new Error("Only an open question may be answered for the owner");
+      }
+      if (input.refuseReadinessClear && clearing && current.kind === "check") {
+        const task = store.tasks.getTask(current.taskId)!;
+        // The card's project as it is now, inside this write, so a concurrent move cannot slip a clear through.
+        const project = store.tasks.getProject(task.projectId)!;
+        const readiness = project.checkReadiness === "on";
+        const receipt = receiptInScope(project.checkReceipt, current.prompt, current.steps);
+        if (readiness || receipt)
+          throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
+      }
+      const next = questionSchema.parse({
+        ...current,
+        // Free text is always allowed now; stamping it keeps answered records valid under the pre-0.33 rule.
+        allowOther: true,
+        selectedOptionIds: input.selectedOptionIds,
+        answerText: input.answerText?.trim() || null,
+        answeredBy:
+          (input.selectedOptionIds.length || input.answerText?.trim())
+            ? authorName
+            : null,
+        revision: current.revision + 1,
+        updatedAt: new Date().toISOString(),
+      });
+      assertNoSecretsInValue(next, "question");
+      // Attachments make a save a change, but only options and text make it a new answer.
+      sameAnswer = JSON.stringify([...current.selectedOptionIds].sort()) === JSON.stringify([...next.selectedOptionIds].sort()) && current.answerText === next.answerText;
+      if (sameAnswer && !attachmentIds.length) return current;
+      next.history = [...current.history, snapshotOf(current)];
+      db.prepare<[string, string]>(
+        "UPDATE task_questions SET payload = ? WHERE id = ?",
+      ).run(JSON.stringify(next), next.id);
+      syncDecisionLabel(next.taskId);
+      wake = decisionTransition(next.taskId, before);
+      const answer = answerOf(next), previous = answerOf(current);
+      // A saved, non-empty answer to a decision is a plan-debt trigger of the card's open episode.
+      if ((next.kind ?? "decision") === "decision" && answer && !sameAnswer) debtEvent = recordPlanDebtEvent(db, next.taskId, `answer:${next.id}:${next.revision}`);
+      withdrawn = !answer && Boolean(previous);
+      comment = store.tasks.createComment({
+        taskId: next.taskId,
+        kind: "system",
+        authorName,
+        body: [
+          `Question: ${next.prompt}`,
+          answer ? `Answer: ${answer}` : withdrawn ? `Answer withdrawn (was: ${previous})` : "Answer: (cleared)",
+          // Keep the request's lines distinct from the metadata read by answerCommentId and the outbox.
+          ...(delegation ? [attribution, "Owner request:", ...delegation.request.split(/\r\n|\r|\n/).map(line => `> ${line}`)] : []),
+          `Question ID: ${next.id}; revision: ${next.revision}`,
+        ].join("\n"),
+      });
+      // Delivered as Markdown, so each part is its own paragraph instead of one run-on line.
+      notice = [
+        ...(attribution ? [attribution] : []),
+        `**Question:** ${next.prompt}`,
+        answer ? `**Answer:** ${answer}` : withdrawn ? `**Answer withdrawn** (was: ${previous})` : "**Answer:** (cleared)",
+        `Question ID: ${next.id}; revision: ${next.revision}`,
+      ].join("\n\n");
+      for (const id of attachmentIds) db.prepare<[string, string]>(
+        "UPDATE attachments SET task_id = NULL, comment_id = ? WHERE id = ?",
+      ).run(comment.id, id);
+      // A check answer goes through the outbox, written with the answer; a decision is sent directly below.
+      if (next.kind === "check") {
+        const attachmentLines = store.tasks.listAttachmentsForComment(comment.id).map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``);
+        outcome = outbox.record({ question: next, previous: current, commentId: comment.id, authorName, block: notice, attachmentLines });
+      }
+      return next;
+    });
+    const commentId = comment?.id ?? answerCommentId(question);
+    const attachments = commentId ? store.tasks.listAttachmentsForComment(commentId) : [];
+    const result = { commentId, attachmentIds: attachments.map(a => a.id) };
+    changed(question.taskId);
+    if (!comment) return { ...result, question, notification: "unchanged" as const };
+    bb.realtime.publish("comments:changed", { taskId: question.taskId });
+    // Registered before any await, so a drain started by someone else cannot send the answer unseen.
+    const delivered = outcome === "due" ? outbox.watch(comment.id) : undefined;
+    const planWake = await announce(wake);
+    // Its own message, after the answer's delivery below and outside it: the reminder has its own receipts.
+    const remind = () => (debtEvent ? planDebtService(bb, store.tasks).drain() : undefined);
+    if (outcome === "held") return { ...result, question, notification: "held" as const, ...(planWake ? { planWake } : {}) };
+    if (outcome === "none") { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+    if (delivered) {
+      await outbox.drain().catch((error: unknown) => bb.log.warn(`check answer delivery failed: ${errorMessage(error)}`));
+      const sent = delivered();
+      await remind();
+      return { ...result, question, notification: sent ? ("sent" as const) : sent === undefined ? ("none" as const) : ("failed" as const), ...(planWake ? { planWake } : {}) };
+    }
+    const threadId = question.askedByThread ?? defaultTaskThreadId(store.tasks, question.taskId, comment.id);
+    if (!threadId) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
+    const key = taskKey(question.taskId);
+    const successor = () => findQuestion(question.id)?.supersededBy;
+    const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
+      taskId: question.taskId,
+      commentId: comment.id,
+      // Built at dispatch, so a replacement committed by then is named; queued text cannot change later, so never call it open again.
+      body: () => [
+        notice,
+        ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead.`] : []),
+        ...attachments.map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``),
+        `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
+      ].join("\n\n"),
+      authorName,
+      threadId,
+      mode: "queue-if-active",
+      replyHint: false,
+      // A positive answer to a check superseded after it was saved is stale and dropped; a withdrawal always goes out,
+      // or the thread could keep acting on the answer it already received.
+      wanted: () => withdrawn || !successor(),
+    });
+    store.transaction(() =>
+      store.tasks.updateComment(comment!.id, { notifiedCount }),
+    );
+    bb.realtime.publish("comments:changed", { taskId: question.taskId });
+    await remind();
+    return {
+      ...result,
+      question,
+      notification: notifiedCount ? ("sent" as const) : !withdrawn && successor() ? ("none" as const) : ("failed" as const),
+      ...(planWake ? { planWake } : {}),
+    };
+  }
+
+  async function answerQuestionFromSession(input: AnswerInput, threadId: string, ownerRequest: string | undefined, signal?: AbortSignal) {
+    const question = getQuestion(input.questionId);
+    if (question.spec) throw new Error("Only the owner answers an understanding question");
+    const task = store.tasks.getTask(question.taskId)!;
+    if (configuredManager(db, task.projectId) !== threadId)
+      throw new Error("Only the card project's configured manager may answer for the owner");
+    const request = await checkOwnerRequest(bb, ownerRequest, signal);
+    return answerQuestion(input, { threadId, request });
+  }
+
   const handlers: Pick<
     PluginRpcHandlers<typeof tasksRpcContract>,
     | "listQuestions"
@@ -403,142 +573,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const planWake = await announce(wake);
       return { question, ...(planWake ? { planWake } : {}), ...(warnings.length ? { warnings } : {}) };
     },
-    async answerQuestion(input) {
-      let withdrawn = false;
-      let debtEvent = false, sameAnswer = false;
-      let notice = "";
-      let comment: ReturnType<typeof store.tasks.createComment> | undefined;
-      let wake: Wake = null;
-      let outcome: "held" | "due" | "none" | undefined;
-      const question = store.transaction(() => {
-        const current = getQuestion(input.questionId);
-        assertQuestionCurrent(current);
-        const before = openDecisionIds(db, current.taskId).length;
-        const attachmentIds = input.attachmentIds ?? [];
-        if (new Set(attachmentIds).size !== attachmentIds.length) throw new Error("Duplicate attachment IDs");
-        for (const id of attachmentIds) {
-          const attachment = store.tasks.getAttachment(id);
-          if (!attachment || attachment.taskId !== current.taskId || attachment.commentId)
-            throw new Error("Attachment must belong to this task and not to a comment");
-        }
-        if (attachmentIds.length && !input.selectedOptionIds.length && !input.answerText?.trim())
-          throw new Error("Attachments require an answer");
-        // A stored understanding question of release 0.126.0 can unlock a plan submit, so only the owner answers it.
-        if (input.agentAnswer && current.spec) throw new Error("Only the owner answers an understanding question");
-        if (input.revision !== current.revision)
-          throw new Error("Question changed; reload it before answering");
-        const clearing = !input.selectedOptionIds.length && !input.answerText?.trim();
-        if (input.refuseReadinessClear && clearing && current.kind === "check") {
-          const task = store.tasks.getTask(current.taskId)!;
-          // The card's project as it is now, inside this write, so a concurrent move cannot slip a clear through.
-          const project = store.tasks.getProject(task.projectId)!;
-          const readiness = project.checkReadiness === "on";
-          const receipt = receiptInScope(project.checkReceipt, current.prompt, current.steps);
-          if (readiness || receipt)
-            throw new Error(`${readiness ? READINESS_HINT : "This project requires a UI receipt"}. Use \`bb work-board question update ${task.key} --question ${current.id} --revision ${current.revision} --reopen${readiness ? ' --smoke "<what you ran and saw>"' : ""}${receipt ? " --receipt <file>" : ""}\`.`);
-        }
-        const next = questionSchema.parse({
-          ...current,
-          // Free text is always allowed now; stamping it keeps answered records valid under the pre-0.33 rule.
-          allowOther: true,
-          selectedOptionIds: input.selectedOptionIds,
-          answerText: input.answerText?.trim() || null,
-          answeredBy:
-            (input.selectedOptionIds.length || input.answerText?.trim())
-              ? input.authorName
-              : null,
-          revision: current.revision + 1,
-          updatedAt: new Date().toISOString(),
-        });
-        assertNoSecretsInValue(next, "question");
-        // Attachments make a save a change, but only options and text make it a new answer.
-        sameAnswer = JSON.stringify([...current.selectedOptionIds].sort()) === JSON.stringify([...next.selectedOptionIds].sort()) && current.answerText === next.answerText;
-        if (sameAnswer && !attachmentIds.length) return current;
-        next.history = [...current.history, snapshotOf(current)];
-        db.prepare<[string, string]>(
-          "UPDATE task_questions SET payload = ? WHERE id = ?",
-        ).run(JSON.stringify(next), next.id);
-        syncDecisionLabel(next.taskId);
-        wake = decisionTransition(next.taskId, before);
-        const answer = answerOf(next), previous = answerOf(current);
-        // A saved, non-empty answer to a decision is a plan-debt trigger of the card's open episode.
-        if ((next.kind ?? "decision") === "decision" && answer && !sameAnswer) debtEvent = recordPlanDebtEvent(db, next.taskId, `answer:${next.id}:${next.revision}`);
-        withdrawn = !answer && Boolean(previous);
-        comment = store.tasks.createComment({
-          taskId: next.taskId,
-          kind: "system",
-          authorName: input.authorName,
-          body: `Question: ${next.prompt}\n${answer ? `Answer: ${answer}` : withdrawn ? `Answer withdrawn (was: ${previous})` : "Answer: (cleared)"}\nQuestion ID: ${next.id}; revision: ${next.revision}`,
-        });
-        // Delivered as Markdown, so each part is its own paragraph instead of one run-on line.
-        notice = [
-          `**Question:** ${next.prompt}`,
-          answer ? `**Answer:** ${answer}` : withdrawn ? `**Answer withdrawn** (was: ${previous})` : "**Answer:** (cleared)",
-          `Question ID: ${next.id}; revision: ${next.revision}`,
-        ].join("\n\n");
-        for (const id of attachmentIds) db.prepare<[string, string]>(
-          "UPDATE attachments SET task_id = NULL, comment_id = ? WHERE id = ?",
-        ).run(comment.id, id);
-        // A check answer goes through the outbox, written with the answer; a decision is sent directly below.
-        if (next.kind === "check") {
-          const attachmentLines = store.tasks.listAttachmentsForComment(comment.id).map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``);
-          outcome = outbox.record({ question: next, previous: current, commentId: comment.id, authorName: input.authorName, block: notice, attachmentLines });
-        }
-        return next;
-      });
-      const commentId = comment?.id ?? answerCommentId(question);
-      const attachments = commentId ? store.tasks.listAttachmentsForComment(commentId) : [];
-      const result = { commentId, attachmentIds: attachments.map(a => a.id) };
-      changed(question.taskId);
-      if (!comment) return { ...result, question, notification: "unchanged" as const };
-      bb.realtime.publish("comments:changed", { taskId: question.taskId });
-      // Registered before any await, so a drain started by someone else cannot send the answer unseen.
-      const delivered = outcome === "due" ? outbox.watch(comment.id) : undefined;
-      const planWake = await announce(wake);
-      // Its own message, after the answer's delivery below and outside it: the reminder has its own receipts.
-      const remind = () => (debtEvent ? planDebtService(bb, store.tasks).drain() : undefined);
-      if (outcome === "held") return { ...result, question, notification: "held" as const, ...(planWake ? { planWake } : {}) };
-      if (outcome === "none") { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
-      if (delivered) {
-        await outbox.drain().catch((error: unknown) => bb.log.warn(`check answer delivery failed: ${errorMessage(error)}`));
-        const sent = delivered();
-        await remind();
-        return { ...result, question, notification: sent ? ("sent" as const) : sent === undefined ? ("none" as const) : ("failed" as const), ...(planWake ? { planWake } : {}) };
-      }
-      const threadId = question.askedByThread ?? defaultTaskThreadId(store.tasks, question.taskId, comment.id);
-      if (!threadId) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
-      const key = taskKey(question.taskId);
-      const successor = () => findQuestion(question.id)?.supersededBy;
-      const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
-        taskId: question.taskId,
-        commentId: comment.id,
-        // Built at dispatch, so a replacement committed by then is named; queued text cannot change later, so never call it open again.
-        body: () => [
-          notice,
-          ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead.`] : []),
-          ...attachments.map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``),
-          `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
-        ].join("\n\n"),
-        authorName: input.authorName,
-        threadId,
-        mode: "queue-if-active",
-        replyHint: false,
-        // A positive answer to a check superseded after it was saved is stale and dropped; a withdrawal always goes out,
-        // or the thread could keep acting on the answer it already received.
-        wanted: () => withdrawn || !successor(),
-      });
-      store.transaction(() =>
-        store.tasks.updateComment(comment!.id, { notifiedCount }),
-      );
-      bb.realtime.publish("comments:changed", { taskId: question.taskId });
-      await remind();
-      return {
-        ...result,
-        question,
-        notification: notifiedCount ? ("sent" as const) : !withdrawn && successor() ? ("none" as const) : ("failed" as const),
-        ...(planWake ? { planWake } : {}),
-      };
-    },
+    answerQuestion: input => answerQuestion(input),
     async updateQuestion(input) {
       const previous = getQuestion(input.questionId);
       const check = { ...previous, prompt: input.prompt.trim(), steps: input.steps?.map(step => step.trim()) ?? previous.steps };
@@ -737,5 +772,5 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { deleted };
     },
   };
-  return { handlers, listQuestions, listQuestionsForProject, listTemplates, applyTemplate };
+  return { handlers, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate };
 }

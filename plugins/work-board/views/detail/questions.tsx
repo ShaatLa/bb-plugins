@@ -2,6 +2,7 @@ import { isQuestionOpen } from "../../shared/questions";
 import { checkFlow, verdictLabels, type CheckChain } from "../../shared/check-flow";
 import { DisclosureSummary } from "../../components/disclosure";
 import { ActorLabel } from "../../components/thread-chip";
+import { delegatedAnswerThread } from "../../shared/thread-ref";
 import { useEffect, useId, useMemo, useState, useRef, type ReactNode } from "react";
 import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { cn } from "@/lib/utils";
@@ -161,7 +162,7 @@ function QuestionHistory({ question }: { question: TaskQuestion }) {
                   .map((option) => option.label),
                 ...(entry.answerText ? [entry.answerText] : []),
               ].join("; ") || "none, replaced before an answer"}
-              {entry.answeredBy ? ` · ${entry.answeredBy}` : ""}
+              {entry.answeredBy && <> · {delegatedAnswerThread(entry.answeredBy) ? <AnswerAuthor name={entry.answeredBy} /> : entry.answeredBy}</>}
             </p>
           </li>
         ))}
@@ -202,7 +203,7 @@ function Replacement({ previous, question, targetId, now }: { previous: TaskQues
       }}>Replaces an earlier check</a></p>
     <p className="whitespace-pre-wrap">{answer && origin ? <>
       {answer === previous ? "Answer" : "No current answer · last answer"}
-      {origin.answeredBy && <> · <ActorLabel name={origin.answeredBy} /></>} · <time dateTime={origin.updatedAt} title={new Date(origin.updatedAt).toLocaleString()}>{formatRelativeTime(origin.updatedAt, now)}</time>: {answerOf(answer)}
+      {origin.answeredBy && <> · <AnswerAuthor name={origin.answeredBy} /></>} · <time dateTime={origin.updatedAt} title={new Date(origin.updatedAt).toLocaleString()}>{formatRelativeTime(origin.updatedAt, now)}</time>: {answerOf(answer)}
     </> : "Not answered"}</p>
     {changes.length > 0 && <p>Changed from the replaced check: {changes.map((change, index) =>
       <span key={index}>{index > 0 && <br />}{change}</span>)}</p>}
@@ -224,7 +225,7 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
         {question.supersededAt ? ` · ${new Date(question.supersededAt).toLocaleString()}` : ""}
       </div>
       <p className="whitespace-pre-wrap break-words text-xs">
-        {answer ? <>Answer: {answer}{question.answeredBy ? <> · <ActorLabel name={question.answeredBy} /></> : null}</>
+        {answer ? <>Answer: {answer}{question.answeredBy ? <> · <AnswerAuthor name={question.answeredBy} /></> : null}</>
           : previous ? "Previously answered; no current answer when superseded"
           : "No answer before it was superseded"}
       </p>
@@ -238,6 +239,11 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
  * A check that is no longer waiting for the owner: a failed one in the live list, or a confirmed, answered one in Earlier.
  * It reads the verdict and the comment; "Change answer" opens the usual answer form under it.
  */
+function AnswerAuthor({ name }: { name: string }) {
+  const threadId = delegatedAnswerThread(name);
+  return threadId ? <><ActorLabel name={name} threadId={threadId} /> for the owner</> : <ActorLabel name={name} />;
+}
+
 function CompactCheck({ question, heading, tone, form, changeable }: {
   question: TaskQuestion; heading: string; tone: "problem" | "quiet"; form: ReactNode; changeable: boolean;
 }) {
@@ -253,6 +259,7 @@ function CompactCheck({ question, heading, tone, form, changeable }: {
         <div className="break-words"><LinkedText text={question.prompt} /></div>
         {chosen.length ? <p className="break-words text-xs text-muted-foreground">{chosen.join("; ")}</p> : null}
         {question.answerText ? <div className="whitespace-pre-wrap break-words text-xs"><LinkedText text={question.answerText} /></div> : null}
+        {question.answeredBy && delegatedAnswerThread(question.answeredBy) ? <p className="text-xs text-muted-foreground">Answered by <AnswerAuthor name={question.answeredBy} /></p> : null}
         {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
         {changeable ? <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setChanging(!changing)}>{changing ? "Keep answer" : "Change answer"}</Button> : null}
       </div>
@@ -395,7 +402,7 @@ function QuestionAnswer({
       {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
       {question.answeredBy ? (
         <p className="text-xs text-muted-foreground">
-          Answered by <ActorLabel name={question.answeredBy} />
+          Answered by <AnswerAuthor name={question.answeredBy} />
         </p>
       ) : null}
       {!question.answeredBy &&

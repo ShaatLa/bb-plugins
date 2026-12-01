@@ -68,6 +68,18 @@ async function changeAnswer(slot: ReturnType<typeof renderSlot>) {
 }
 
 describe("question and evidence UI", () => {
+  it("shows the manager's attribution on a completed check in Earlier", async () => {
+    const { bb, project, task, rpc, structured } = setup();
+    bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?)").run(project.id, "thr_manager", new Date().toISOString());
+    const { question } = await structured.handlers.createQuestion({ taskId: task.id, askedByThread: null, kind: "check", prompt: "Does the view render?", mode: "single", options: [] });
+    await structured.answerQuestionFromSession({ questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id], authorName: "agent (thr_manager)" }, "thr_manager", "Please confirm this check for me.");
+    const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+    const earlier = await slot.findByText("Earlier (1)");
+    fireEvent.click(earlier);
+    const attribution = await within(earlier.closest("details")!).findByText(/for the owner/);
+    expect(attribution.textContent).toMatch(/Answered by .* for the owner/);
+  });
+
   it.each([false, true])("uploads selected/pasted/dropped files before answering and cleans up on failure=%s", async fails => {
     const { task, rpc, structured, store } = setup();
     const { question } = await structured.handlers.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: "Approve files?", mode: "single", options: ["Yes"] });
