@@ -4,12 +4,33 @@
  * title, bb navigation) but leaves URLs inside links as plain links.
  */
 
+import MarkdownIt from "markdown-it";
+import { taskHref } from "./task-link";
+
+/** Match a native reference in prose, including the optional conversation message. */
+export const NATIVE_THREAD_REFERENCE = /(?<![\w@])@thread:thr_[\w-]+(?:#msg=(?:0|[1-9]\d*))?(?![\w#=-])/;
+
+const markdown = new MarkdownIt({ html: true });
+
+/** Whether the comment has a reference in prose outside code and existing links. */
+export function hasNativeThreadReference(body: string): boolean {
+  if (!NATIVE_THREAD_REFERENCE.test(body)) return false;
+  return markdown.parse(body, {}).some(({ children }) => {
+    let inLink = false;
+    return children?.some(({ type, content }) => {
+      if (type === "link_open") inLink = true;
+      if (type === "link_close") inLink = false;
+      return !inLink && type === "text" && NATIVE_THREAD_REFERENCE.test(content);
+    });
+  });
+}
+
 const THREAD_PATH =
   /^\/(?:projects\/[A-Za-z0-9_-]+\/)?threads\/(thr_[A-Za-z0-9_-]+)\/?$/;
 const MESSAGE_HASH = /^#msg=(?:0|[1-9]\d*)$/;
 
 // Spans left untouched: inline code, link/image destinations, reference definitions.
-const PROTECTED = /`[^`\n]*`|\]\([^)]*\)|^[ \t]{0,3}\[[^\]\n]+\]:.*$/gm;
+const PROTECTED = /`[^`\n]*`|(?<!\!)\[([^\[\]\n]+)\]\(bb(thread|task):\/\/([A-Za-z0-9_-]+)\)|\]\([^)]*\)|^[ \t]{0,3}\[[^\]\n]+\]:.*$/gm;
 // `<url>` autolinks, plus bare absolute URLs and bare `/projects/…/threads/…` paths.
 const CANDIDATE =
   /<(https?:\/\/[^\s<>]+)>|(?<=^|[\s(])(https?:\/\/[^\s<>()[\]]+|\/(?:projects\/[^\s<>()[\]/]+\/)?threads\/[^\s<>()[\]]+)/g;
@@ -31,7 +52,7 @@ function threadReference(ref: string, origin: string | null): string | null {
   return id === undefined ? null : `@thread:${id}${url.hash}`;
 }
 
-function rewriteLine(line: string, origin: string | null): string {
+function rewriteLine(line: string, origin: string | null, editorLinks: boolean): string {
   let out = "";
   let last = 0;
   const rewrite = (text: string) =>
@@ -44,7 +65,11 @@ function rewriteLine(line: string, origin: string | null): string {
       return mention === null ? match : mention + trailing;
     });
   for (const span of line.matchAll(PROTECTED)) {
-    out += rewrite(line.slice(last, span.index)) + span[0];
+    out += rewrite(line.slice(last, span.index));
+    const [, label, kind, id] = span;
+    if (editorLinks && id && kind === "task") out += `[${label}](${taskHref(id)})`;
+    else if (editorLinks && id?.startsWith("thr_") && kind === "thread") out += `@thread:${id}`;
+    else out += span[0];
     last = span.index + span[0].length;
   }
   return out + rewrite(line.slice(last));
@@ -52,16 +77,17 @@ function rewriteLine(line: string, origin: string | null): string {
 
 /**
  * Same-origin absolute thread URLs and internal thread paths become native
- * thread mentions. Everything else, including external sites that merely
- * look similar, labeled links and code, is returned unchanged.
+ * thread mentions. When handing a mixed comment to host Markdown, its editor
+ * links are converted too, so both kinds remain navigable.
  * shortcut: indented code blocks and multi-backtick spans are not detected;
  * upgrade if such a body ever needs a thread URL kept literal.
  */
 export function withNativeThreadMentions(
   body: string,
   origin: string | null,
+  editorLinks = false,
 ): string {
-  if (!body.includes("thread")) return body;
+  if (!editorLinks && !body.includes("thread")) return body;
   let fence: string | null = null;
   return body
     .split("\n")
@@ -81,7 +107,7 @@ export function withNativeThreadMentions(
         fence = marker;
         return line;
       }
-      return rewriteLine(line, origin);
+      return rewriteLine(line, origin, editorLinks);
     })
     .join("\n");
 }

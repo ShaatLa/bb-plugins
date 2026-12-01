@@ -1,15 +1,17 @@
-import { experimental_copyToClipboard } from "@get-bb/plugin-sdk/app";
+import { experimental_copyToClipboard, Markdown } from "@get-bb/plugin-sdk/app";
 import { BbLink } from "./bb-link";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
 import { findTaskKeys, taskKeyTitle } from "../shared/task-keys";
 import { taskHref } from "../shared/task-link";
 import { useTaskKeys } from "../shell/task-keys";
+import { NATIVE_THREAD_REFERENCE } from "../shared/thread-links";
 
 const TRAILING = /[.,;:!?)\]»”]+$/;
 // `[label](target)` with one level of nested brackets in the label and of parentheses in the target, a bare web URL,
 // or inline code: one backtick, a value without backticks or line breaks, one backtick. The leftmost match wins.
-const LINK_PATTERN = /\[((?:[^[\]\n]|\[[^[\]\n]*\])+)\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+"[^"]*")?\s*\)|https?:\/\/[^\s<>"'`]+|`([^`\n]+)`/g;
+const URL_OR_CODE = /\[((?:[^[\]\n]|\[[^[\]\n]*\])+)\]\(\s*<?((?:[^()\s<>]|\([^()\s<>]*\))+)>?(?:\s+"[^"]*")?\s*\)|https?:\/\/[^\s<>"'`]+|`([^`\n]+)`/;
+const LINK_PATTERN = new RegExp(`${URL_OR_CODE.source}|(${NATIVE_THREAD_REFERENCE.source})`, "g");
 const WEB_TARGET = /^https?:\/\/[^\s\\]+$/;
 // An in-app path: one leading slash, never `//` or a backslash, which browsers may read as another host.
 const APP_PATH = /^\/(?![/\\])[^\s\\]*$/;
@@ -17,6 +19,7 @@ const LINK_CLASS = "text-primary underline underline-offset-2 [overflow-wrap:any
 
 type Span =
   | { kind: "text"; text: string }
+  | { kind: "thread"; text: string }
   | { kind: "link"; label: string; href: string; app: boolean; markdown: boolean }
   // A Markdown link with a target we do not open: shown as written, its URL text not linked.
   | { kind: "plain"; text: string; label: string }
@@ -27,10 +30,12 @@ function spans(text: string): Span[] {
   const out: Span[] = [];
   let last = 0;
   for (const match of text.matchAll(LINK_PATTERN)) {
-    const [whole, label, target, code] = match;
+    const [whole, label, target, code, thread] = match;
     let end = match.index + whole.length;
     let span: Span;
-    if (code !== undefined) {
+    if (thread !== undefined) {
+      span = { kind: "thread", text: thread };
+    } else if (code !== undefined) {
       span = { kind: "code", text: whole, code };
     } else if (label !== undefined) {
       span = WEB_TARGET.test(target!) || APP_PATH.test(target!)
@@ -86,7 +91,7 @@ function CopyCode({ code, labeled = false }: { code: string; labeled?: boolean }
   </>;
 }
 
-/** Plain text with Markdown links and bare http(s) URLs rendered as links bb opens itself, and inline code with a copy button (a long value as its own block). */
+/** Plain text with native bb references, web links, and copyable inline code. */
 export function LinkedText({ text, copy = true }: { text: string; copy?: boolean }) {
   const parts = spans(text);
   // Keys are looked up in plain text only, never in code or a link label; a card's key then links in place.
@@ -103,7 +108,7 @@ export function LinkedText({ text, copy = true }: { text: string; copy?: boolean
     return nodes.length === 0 ? value : <>{nodes}{value.slice(last)}</>;
   };
   return <>{parts.map((span, index) => span.kind === "code" && copy && span.code.length >= BLOCK_CODE_MIN
-    // Spans only: the callers render this inside <p>, <legend> and <li>, where <div> and <pre> are invalid.
+    // Keep the copied code independent of line wrapping and surrounding text.
     ? <span key={index} data-code-block="" className="my-1 block w-full overflow-hidden rounded-md border border-border bg-muted text-left">
         <span className="flex justify-end border-b border-border px-1 py-0.5"><CopyCode code={span.code} labeled /></span>
         <code className="block px-2 py-1.5 font-mono text-xs whitespace-pre-wrap [overflow-wrap:anywhere]">{span.code}</code>
@@ -114,6 +119,7 @@ export function LinkedText({ text, copy = true }: { text: string; copy?: boolean
         {copy && <CopyCode code={span.code} />}
       </Fragment>
     : span.kind === "text" ? <Fragment key={index}>{withKeys(span.text)}</Fragment>
+    : span.kind === "thread" ? <Markdown key={index} content={span.text} className="inline [&_p]:inline" />
     : span.kind !== "link" ? <Fragment key={index}>{span.text}</Fragment>
     // An in-app path stays a plain anchor, so the task-link interceptor opens it in bb.
     : span.app ? <a key={index} href={span.href} className={LINK_CLASS}>{span.label}</a>

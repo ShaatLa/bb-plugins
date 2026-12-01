@@ -41,7 +41,7 @@ import type {
 import { errorMessage } from "../../shared/errors.js";
 import { findTaskKeys, withTaskKeyLinks } from "../../shared/task-keys.js";
 import { useTaskKeys } from "../../shell/task-keys.js";
-import { withNativeThreadMentions } from "../../shared/thread-links.js";
+import { hasNativeThreadReference, withNativeThreadMentions } from "../../shared/thread-links.js";
 import {
   formatFileSize,
   formatRelativeTime,
@@ -364,7 +364,9 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
   const navigation = useTasksNavigation();
   const openThread = useOpenThread();
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
-  const mentions = /\]\(bb(?:task|thread):\/\//.test(comment.body);
+  const editorMentions = /\]\(bb(?:task|thread):\/\//.test(comment.body);
+  const mixed = editorMentions && hasNativeThreadReference(comment.body);
+  const mentions = editorMentions && !mixed;
   // Plain comments stay host Markdown; the keys of existing cards are linked in the rendered copy only.
   const keys = mentions ? [] : findTaskKeys(comment.body).map((range) => range.key);
   const lookup = useTaskKeys(keys);
@@ -401,7 +403,7 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
           />
         ) : (
           <Markdown
-            content={withTaskKeyLinks(withNativeThreadMentions(comment.body, window.location.origin), resolved)}
+            content={withTaskKeyLinks(withNativeThreadMentions(comment.body, window.location.origin, mixed), resolved)}
             className="text-sm [overflow-wrap:anywhere]"
           />
         )}

@@ -52,3 +52,16 @@ it("sends a comment with task mentions through the editor", async () => {
   await waitFor(() => expect(view.container.querySelector(".tiptap")).toBeTruthy());
   expect(screen.queryByTestId("markdown")).toBeNull();
 });
+
+it("uses native Markdown for a comment with both a message reference and editor mentions", () => {
+  show("See @thread:thr_example#msg=42, [EXA-5](bbtask://EXA-5), and [Earlier thread](bbthread://thr_earlier).");
+  expect(markdown()).toBe(
+    "See @thread:thr_example#msg=42, [EXA-5](/plugins/work-board/work-board/task/EXA-5), and @thread:thr_earlier.",
+  );
+});
+
+it("keeps a native reference in code literal in a rich comment", async () => {
+  const view = show("Look at [EXA-5](bbtask://EXA-5) and the literal `@thread:thr_example#msg=42`.");
+  await waitFor(() => expect(view.container.querySelector("code")?.textContent).toBe("@thread:thr_example#msg=42"));
+  expect(screen.queryByTestId("markdown")).toBeNull();
+});

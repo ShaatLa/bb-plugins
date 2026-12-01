@@ -132,9 +132,9 @@ function QuestionHistory({ question }: { question: TaskQuestion }) {
             <p>
               Revision {entry.revision} · {new Date(entry.updatedAt).toLocaleString()}
             </p>
-            <p className="whitespace-pre-wrap break-words">
+            <div className="whitespace-pre-wrap break-words">
               <LinkedText text={entry.prompt} />
-            </p>
+            </div>
             {entry.steps.length > 0 && <ol className="list-decimal pl-6">{entry.steps.map((step, i) => <li key={i}><LinkedText text={step} /></li>)}</ol>}
             <p>
               {entry.mode === "single"
@@ -218,11 +218,11 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
   return (
     <div id={targetId} tabIndex={-1} aria-label={`Superseded check: ${question.prompt}`} className="space-y-1 rounded-md border border-dashed border-border p-3 text-sm opacity-70">
       {replacement}
-      <p className="break-words"><LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">Check</span></p>
-      <p className="text-xs text-muted-foreground">
-        Replaced by a later check{successor && <>: <span className="inline-block max-w-[40ch] truncate align-bottom" title={successor.prompt}><LinkedText text={successor.prompt} copy={false} /></span></>}
+      <div className="break-words"><LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">Check</span></div>
+      <div className="text-xs text-muted-foreground">
+        Replaced by a later check{successor && <>: <div className="inline-block max-w-[40ch] truncate align-bottom" title={successor.prompt}><LinkedText text={successor.prompt} copy={false} /></div></>}
         {question.supersededAt ? ` · ${new Date(question.supersededAt).toLocaleString()}` : ""}
-      </p>
+      </div>
       <p className="whitespace-pre-wrap break-words text-xs">
         {answer ? <>Answer: {answer}{question.answeredBy ? <> · <ActorLabel name={question.answeredBy} /></> : null}</>
           : previous ? "Previously answered; no current answer when superseded"
@@ -250,9 +250,9 @@ function CompactCheck({ question, heading, tone, form, changeable }: {
     <div className="space-y-2">
       <div className="space-y-1 rounded-md border border-border p-3 text-sm">
         <p className={cn("text-xs font-semibold", tone === "problem" ? "text-warning" : "text-muted-foreground")}>{heading}</p>
-        <p className="break-words"><LinkedText text={question.prompt} /></p>
+        <div className="break-words"><LinkedText text={question.prompt} /></div>
         {chosen.length ? <p className="break-words text-xs text-muted-foreground">{chosen.join("; ")}</p> : null}
-        {question.answerText ? <p className="whitespace-pre-wrap break-words text-xs"><LinkedText text={question.answerText} /></p> : null}
+        {question.answerText ? <div className="whitespace-pre-wrap break-words text-xs"><LinkedText text={question.answerText} /></div> : null}
         {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
         {changeable ? <Button size="sm" variant="ghost" className="h-6 px-1 text-xs" onClick={() => setChanging(!changing)}>{changing ? "Keep answer" : "Change answer"}</Button> : null}
       </div>
@@ -321,9 +321,9 @@ function QuestionAnswer({
       className="m-0 min-w-0 space-y-2 border-0 p-0"
       disabled={saving}
     >
-      <legend className="max-w-full p-0 text-sm font-medium break-words">
+      <div data-question-prompt="" className="max-w-full text-sm font-medium break-words">
         <LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">{question.kind === "check" ? "Check" : "Decision"}</span>
-      </legend>
+      </div>
       {question.steps.length ? (
         <ol aria-label="How to check" className="list-decimal space-y-1 pl-6 text-sm">
           {question.steps.map((step, index) => <li key={index} className="break-words"><LinkedText text={step} /></li>)}
@@ -545,7 +545,7 @@ export function QuestionsSection({
     const body = question.supersededBy ? renderSuperseded(question) : <>
         {question.withdrawnAt ? <div className="space-y-1 rounded-md border border-border p-3">
           {replacement(question)}
-          <p className="font-medium break-words"><LinkedText text={question.prompt} /></p>
+          <div className="font-medium break-words"><LinkedText text={question.prompt} /></div>
           <p className="text-xs text-muted-foreground">Withdrawn by <ActorLabel name={question.withdrawnBy!} /> · <time dateTime={question.withdrawnAt} title={new Date(question.withdrawnAt).toLocaleString()}>{formatRelativeTime(question.withdrawnAt, now)}</time>: {question.withdrawReason}</p>
         </div> : <QuestionAnswer
           key={`${question.id}:${question.revision}`}

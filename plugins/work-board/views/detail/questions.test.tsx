@@ -620,7 +620,7 @@ it("closes the edit form and keeps a withdrawn chain head and its predecessor in
   expect(earlier.querySelector("time")?.dateTime).toBe(question.withdrawnAt);
   expect(within(earlier).getByText("Replaces an earlier check")).toBeTruthy();
   // The withdrawn card's own prompt renders its Markdown link.
-  const promptLink = within(earlier).getAllByRole("link", { name: "new list" }).find((link) => link.closest("p.font-medium"));
+  const promptLink = within(earlier).getAllByRole("link", { name: "new list" }).find((link) => link.closest(".font-medium"));
   expect(promptLink?.getAttribute("href")).toBe("https://example.com/list");
 });
 
@@ -809,8 +809,9 @@ it("shows a long code value in a step as a block and a short one inline, also in
   const current = await slot.findByRole("group", { name: "Does `example.com` still save?" });
   const blocks = (root: Element) => [...root.querySelectorAll("[data-code-block] code")].map(code => code.textContent);
   expect(blocks(within(current).getByRole("list", { name: "How to check" }))).toEqual([long]);
-  expect(current.querySelector("legend [data-code-block]")).toBeNull();
-  expect(current.querySelector("legend code")?.textContent).toBe("example.com");
+  const promptCode = current.querySelector("[data-question-prompt] code");
+  expect(promptCode?.textContent).toBe("example.com");
+  expect(promptCode?.closest("[data-code-block]")).toBeNull();
   expect(blocks(within(current).getByText("History · 1").closest("details")!)).toEqual([long]);
 });
 

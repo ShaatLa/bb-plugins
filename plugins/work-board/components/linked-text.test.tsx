@@ -4,7 +4,12 @@ import { afterEach, expect, it, vi } from "vitest";
 import { BLOCK_CODE_MIN, LinkedText, withoutLinkTargets } from "./linked-text";
 
 const copy = vi.hoisted(() => vi.fn(async (_input: { text: string }) => true));
-vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useBbNavigate: () => ({ openUrl: () => false }), experimental_copyToClipboard: copy }));
+vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({
+  ...await actual<object>(),
+  useBbNavigate: () => ({ openUrl: () => false }),
+  experimental_copyToClipboard: copy,
+  Markdown: ({ content }: { content: string }) => <div data-native-reference="">{content}</div>,
+}));
 afterEach(cleanup);
 
 const links = (text: string) => {
@@ -17,6 +22,16 @@ it("renders a Markdown link by its label and keeps bare URLs linked", () => {
     text: "Does the empty state match https://example.com/b.",
     links: [["the empty state", "https://example.com/a?x=1"], ["https://example.com/b", "https://example.com/b"]],
   });
+});
+
+it("hands thread and message references to the host without consuming punctuation or code", () => {
+  const text = "Open (@thread:thr_example), then @thread:thr_example#msg=42. Leave `@thread:thr_literal` unchanged.";
+  const { container } = render(<LinkedText text={text} copy={false} />);
+  expect(Array.from(container.querySelectorAll("[data-native-reference]"), node => node.textContent)).toEqual([
+    "@thread:thr_example", "@thread:thr_example#msg=42",
+  ]);
+  expect(container.textContent).toBe(text.replaceAll("`", ""));
+  expect(container.querySelector("code")?.textContent).toBe("@thread:thr_literal");
 });
 
 it("links an in-app path and keeps other targets as written, their URL text unlinked", () => {
