@@ -29,6 +29,7 @@ import {
   cardRole,
   reportToParent,
   reportNeed,
+  reportNeedsAction,
   REPORT_NEED_HINT,
   REPORT_WAIT_HINT,
   recentOwnQuestion,
@@ -3754,25 +3755,25 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
         }),
 
         report: cliCommand({
-          summary: "Report ready, a question or a blocker on a card and wake your parent thread",
+          summary: "Send your parent a task report through the queue",
           positionals: [KEY_POSITIONAL],
           options: {
             kind: {
               type: "enum",
               values: REPORT_KINDS,
               required: true,
-              description: "ready, question or blocker; progress goes to `update --progress` and wakes nobody",
+              description: "ready for handoff, question or blocker for action, info for news without changing the card",
             },
             need: {
               type: "string",
               placeholder: "text",
-              description: "Required for question and blocker: what the recipient must decide or do, in one or two sentences; shown first",
+              description: "Required for question and blocker. State what the parent must decide or do. Omit for info.",
             },
             body: {
               type: "string",
               placeholder: "markdown",
               aliases: ["message", "text", "content"],
-              description: "Report markdown; use --body-file for long text (exactly one of the two)",
+              description: "Report Markdown (info limit 4,096 UTF-8 bytes). Pass exactly one of --body or --body-file.",
             },
             "body-file": {
               type: "string",
@@ -3791,11 +3792,14 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               const threadId = ctx.threadId ?? process.env.BB_THREAD_ID;
               if (!threadId)
                 throw new CliError("report must run inside a bb thread; its parent thread is the recipient", { code: "missing_thread" });
-              try { reportNeed(input.options.kind, input.options.need); } catch (error) {
-                throw new CliError(errorMessage(error), { code: "missing_need", hint: REPORT_NEED_HINT });
+              const { kind, need } = input.options;
+              try { reportNeed(kind, need); } catch (error) {
+                throw new CliError(errorMessage(error), kind === "info"
+                  ? { code: "unexpected_need" }
+                  : { code: "missing_need", hint: REPORT_NEED_HINT });
               }
               const task = await resolveTask(domain, input.positionals["key-or-id"]);
-              if (input.options.kind !== "ready" && recentOwnQuestion(bb, task.id, threadId))
+              if (reportNeedsAction(kind) && recentOwnQuestion(bb, task.id, threadId))
                 throw new CliError(ownQuestionRefusal(input.options.kind, task.key), { code: "owner_question_open", hint: REPORT_WAIT_HINT });
               const bodyFile = input.options["body-file"];
               const clientHostId = bodyFile !== undefined
@@ -3806,15 +3810,16 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               const result = await reportToParent(bb, store, {
                 taskId: task.id,
                 threadId,
-                kind: input.options.kind,
+                kind,
                 body,
-                need: input.options.need,
+                need,
               });
-              const attach = await attachCardSession(task.id, threadId);
+              const attach = kind === "info" ? { attached: false, warnings: [] } : await attachCardSession(task.id, threadId);
               if (!result.notified)
                 throw new CliError(
                   `${result.stateUpdated ? `Saved the ${input.options.kind} report as Current state of ${task.key}` : `Did not save the ${input.options.kind} report`}, but could not wake parent ${result.parentThreadId}`,
-                  { hint: `Tell it yourself: bb thread tell ${result.parentThreadId}` },
+                  { hint: kind === "info" ? "Retry the same info report when delivery is available."
+                    : `Queue it yourself with bb thread tell ${result.parentThreadId} --mode queue` },
                 );
               return input.options.json
                 ? JSON.stringify({ ...result, ...attach })

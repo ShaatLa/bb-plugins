@@ -335,6 +335,74 @@ describe("bb work-board CLI", () => {
     } finally { vi.unstubAllEnvs(); await harness.dispose(); }
   });
 
+  it("queues info for the child's parent without writing or attaching to the card", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(bb);
+    await harness.runCli(["project", "create", "--name", "Reports", "--prefix", "REP"]);
+    await harness.runCli(["create", "--project", "REP", "--title", "Report"]);
+    await harness.runCli(["update", "REP-1", "--progress", "Continuing verification"]);
+    const parents: Record<string, string> = { thr_child: "thr_parent", thr_other: "thr_parent" };
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({
+      id: threadId, title: threadId, status: "active", parentThreadId: parents[threadId] ?? null,
+      archivedAt: null, deletedAt: null,
+    }) as never);
+    harness.sdk.stub("threads.queuedMessages.list", async () => []);
+    harness.sdk.stub("threads.send", async () => ({}) as never);
+    const report = (threadId: string, ...args: string[]) =>
+      harness.runCli(["report", "REP-1", "--kind", "info", ...args], { threadId });
+    const children = async () => JSON.parse(stdout(await harness.runCli(["threads", "REP-1", "--json"]))).taskThreads;
+    const card = async () => JSON.parse(stdout(await harness.runCli(["show", "REP-1", "--json"]))).task;
+    try {
+      const current = await card();
+      expect(JSON.parse(stdout(await report("thr_child", "--body", "CI passed", "--json")))).toEqual({
+        parentThreadId: "thr_parent", notified: true, stateUpdated: false, attached: false, warnings: [],
+      });
+      const first = {
+        id: "queued_example", state: "waiting", editable: true, originPluginId: "work-board", updatedAt: 42,
+        content: [{ type: "text", text: "Earlier queued notice", mentions: [] }],
+      };
+      expect(harness.sdk.callsTo("threads.send")).toEqual([[expect.objectContaining({
+        threadId: "thr_parent", mode: "queue-if-active",
+        input: [expect.objectContaining({ text: expect.stringContaining("**REP-1 · INFO** from @thread:thr_child\n\nCI passed") })],
+      })]]);
+      harness.sdk.stub("threads.queuedMessages.list", async () => [first] as never);
+      harness.sdk.stub("threads.queuedMessages.update", async () => first as never);
+      expect(stdout(await report("thr_other", "--body", "Review approved"))).toBe("Reported info on REP-1 to @thread:thr_parent");
+      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([[expect.objectContaining({
+        threadId: "thr_parent", queuedMessageId: first.id, expectedUpdatedAt: 42,
+        input: [expect.objectContaining({ text: expect.stringMatching(/^Earlier queued notice[\s\S]*INFO\*\* from @thread:thr_other\n\nReview approved/) })],
+      })]]);
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(await card()).toEqual(current);
+      expect(await children()).toEqual([]);
+      expect(JSON.parse(stdout(await harness.runCli(["comment", "list", "REP-1", "--json"]))).comments).toEqual([]);
+
+      for (const [thread, args, expected] of [
+        ["thr_orphan", ["--body", "CI passed"], "no parent thread"],
+        ["thr_child", ["--body", "   "], "must not be blank"],
+        ["thr_child", ["--body", "é".repeat(2049)], "4,096 UTF-8 bytes"],
+        ["thr_child", ["--body", `ghp_${"a".repeat(36)}`], "info report body"],
+        ["thr_child", ["--body", "CI passed", "--need", "Merge"], "does not accept --need"],
+      ] as const) {
+        const refused = await report(thread, ...args);
+        expect(refused.exitCode).toBe(1);
+        expect(refused.stderr).toContain(expected);
+      }
+      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
+      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+
+      harness.sdk.stub("threads.queuedMessages.list", async () => [first, { ...first, originPluginId: null }] as never);
+      harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
+      const failed = await report("thr_child", "--body", "Deployment recorded");
+      expect(failed.exitCode).toBe(1);
+      expect(failed.stderr).toContain("Retry the same info report");
+      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
+      expect(harness.sdk.callsTo("threads.send").at(-1)).toEqual([expect.objectContaining({ mode: "queue-if-active" })]);
+      expect(await card()).toEqual(current);
+      expect(await children()).toEqual([]);
+    } finally { await harness.dispose(); }
+  });
+
   it("refuses a question or blocker while the reporter's own owner question on the card is fresh and open", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
@@ -357,6 +425,7 @@ describe("bb work-board CLI", () => {
         expect(refused.stderr).toContain("update KEY --progress");
       }
       expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+      expect((await harness.runCli(["report", "WAI-1", "--kind", "info", "--body", "CI passed"], { threadId: "thr_child" })).exitCode).toBe(0);
       // Ready, progress and other threads are unaffected.
       expect((await report("thr_child", "ready")).exitCode).toBe(0);
       expect((await harness.runCli(["update", "WAI-1", "--progress", "Waiting"], { threadId: "thr_child" })).exitCode).toBe(0);

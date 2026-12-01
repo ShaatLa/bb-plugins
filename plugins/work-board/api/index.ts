@@ -741,17 +741,22 @@ export async function createComment(
   return comment;
 }
 
-export const REPORT_KINDS = ["ready", "question", "blocker"] as const;
+export const REPORT_KINDS = ["ready", "question", "blocker", "info"] as const;
 export type ReportKind = (typeof REPORT_KINDS)[number];
 
 export const REPORT_NEED_HINT = 'Progress that asks nothing goes to bb work-board update KEY --progress "<text>", which wakes nobody.';
 
-/** A question or blocker must say what the recipient has to decide or do; ready needs nothing. */
+export function reportNeedsAction(kind: ReportKind): boolean {
+  return kind === "question" || kind === "blocker";
+}
+
+/** Action reports require a requested decision or action. Info carries only news. */
 export function reportNeed(kind: ReportKind, need: string | undefined): string | null {
+  if (kind === "info" && need !== undefined) throw new Error("An info report does not accept --need");
   const text = need?.trim() ?? "";
-  if (kind !== "ready" && !text) throw new Error(`A ${kind} report needs --need "<what the recipient must decide or do>"`);
+  if (reportNeedsAction(kind) && !text) throw new Error(`A ${kind} report needs --need "<what the recipient must decide or do>"`);
   // A dash alone is a placeholder; "- Decide X" is a bullet that still asks for something.
-  if (kind !== "ready" && /^(?:nothing|none|no action|n\/a)(?![a-z])|^-+(?!\s*\w)/i.test(text))
+  if (reportNeedsAction(kind) && /^(?:nothing|none|no action|n\/a)(?![a-z])|^-+(?!\s*\w)/i.test(text))
     throw new Error(`A ${kind} report's --need must ask the recipient to decide or do something, not "${text.slice(0, 40)}"`);
   return text || null;
 }
@@ -791,8 +796,8 @@ function fitState(text: string, overflow: string): string {
 
 /**
  * A child thread's report on its card wakes the child's own parent thread and
- * stays out of the card log. The card's own session also replaces Current
- * state with it; a helper's report leaves the state to the session it helps.
+ * stays out of the card log. An action or ready report from the card's own
+ * session also replaces Current state.
  */
 export async function reportToParent(
   bb: BbPluginApi,
@@ -800,8 +805,13 @@ export async function reportToParent(
   input: { taskId: string; threadId: string; kind: ReportKind; body: string; need?: string },
 ): Promise<{ parentThreadId: string; notified: boolean; stateUpdated: boolean }> {
   const need = reportNeed(input.kind, input.need);
+  if (input.kind === "info") {
+    if (!input.body.trim()) throw new Error("Report body must not be blank");
+    if (Buffer.byteLength(input.body, "utf8") > STATE_LIMIT) throw new Error("Info report body must be at most 4,096 UTF-8 bytes");
+    assertNoSecrets(input.body, "info report body");
+  }
   const body = need ? `Needed: ${need}\n\n${input.body}` : input.body;
-  if (input.kind !== "ready" && recentOwnQuestion(bb, input.taskId, input.threadId))
+  if (reportNeedsAction(input.kind) && recentOwnQuestion(bb, input.taskId, input.threadId))
     throw new Error(ownQuestionRefusal(input.kind, store.tasks.getTask(input.taskId)!.key));
   const role = await cardRole(bb, store, input.taskId, input.threadId);
   const parentThreadId = role.parentThreadId;
@@ -811,7 +821,7 @@ export async function reportToParent(
     throw new Error(`Parent thread ${parentThreadId} is archived or deleted`);
   const label = input.kind.toUpperCase();
   const task = store.tasks.getTask(input.taskId)!;
-  const stateUpdated = !role.helper;
+  const stateUpdated = input.kind !== "info" && !role.helper;
   if (stateUpdated) {
     // A "Handoff:" line points a compacted or successor session at its notes; a report must not drop it.
     const handoff = (task.progressNote ?? "").split("\n").filter((line) => line.startsWith("Handoff:"));
