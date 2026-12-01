@@ -27,14 +27,14 @@ it("shows the work queue mode next to the automatic pause control and switches i
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const select = await settings.findByLabelText("Work queue") as HTMLSelectElement;
-    await waitFor(() => expect(select.disabled).toBe(false));
-    expect(select.value).toBe("on");
-    expect(Array.from(select.options).map((option) => option.value)).toEqual(["off", "on"]);
-    expect(settings.getByLabelText("Automatic pause").parentElement?.nextElementSibling).toBe(select.parentElement);
-    fireEvent.change(select, { target: { value: "off" } });
+    const queue = await settings.findByRole("switch", { name: "Work queue" });
+    const pause = settings.getByRole("switch", { name: "Automatic pause" });
+    await waitFor(() => expect(queue).toHaveProperty("disabled", false));
+    expect(queue.getAttribute("aria-checked")).toBe("true");
+    expect(pause.parentElement?.nextElementSibling).toBe(queue.parentElement);
+    fireEvent.click(queue);
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "updateQueueMode", input: { projectId: project.id, mode: "off" } }));
-    await waitFor(() => expect((settings.getByLabelText("Work queue") as HTMLSelectElement).value).toBe("off"));
+    await waitFor(() => expect(queue.getAttribute("aria-checked")).toBe("false"));
     expect(bb.storage.database().prepare("SELECT mode FROM queue_modes WHERE project_id=?").get(project.id)).toEqual({ mode: "off" });
   } finally {
     await harness.dispose();
@@ -52,11 +52,11 @@ it("turns the repeating queue reminders on and sets their interval through the o
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    const repeat = await settings.findByLabelText("Repeat queue reminders") as HTMLSelectElement;
-    await waitFor(() => expect(repeat.disabled).toBe(false));
-    expect(repeat.value).toBe("off");
+    const repeat = await settings.findByRole("switch", { name: "Repeat queue reminders" });
+    await waitFor(() => expect(repeat).toHaveProperty("disabled", false));
+    expect(repeat.getAttribute("aria-checked")).toBe("false");
     expect(settings.queryByLabelText("Queue reminder interval")).toBeNull();
-    fireEvent.change(repeat, { target: { value: "on" } });
+    fireEvent.click(repeat);
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "queueReminderRepeat", value: true } }));
     const interval = await settings.findByLabelText("Queue reminder interval") as HTMLSelectElement;
     expect(interval.value).toBe("120");

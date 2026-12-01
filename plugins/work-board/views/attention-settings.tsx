@@ -136,27 +136,22 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
 
 function AutomaticPause({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const mode = value === "on" || value === "ab" ? "on" : "off"; // a stored A/B trial reads as On
+  const checked = value === "on" || value === "ab"; // a stored A/B trial reads as On
   return <label className="flex items-center justify-between gap-3 text-sm">Automatic pause
-    <select aria-label="Automatic pause" value={mode} disabled={value === undefined} onChange={event => {
-      const next = event.target.value as "off" | "on";
-      void save.track(async () => { await rpc.call("updatePauseMode", { projectId, mode: next }); await refresh(); }, undefined, "autoPause");
-    }} className="rounded border border-border bg-background px-2 py-1">
-      <option value="off">Off</option><option value="on">On</option>
-    </select>
+    <Switch aria-label="Automatic pause" checked={checked} disabled={value === undefined} onCheckedChange={checked => {
+      const mode = checked ? "on" : "off";
+      void save.track(async () => { await rpc.call("updatePauseMode", { projectId, mode }); await refresh(); }, undefined, "autoPause");
+    }} />
   </label>;
 }
 
 function WorkQueueMode({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
   const rpc = useTasksRpc();
-  const mode = String(value ?? "on");
   return <label className="flex items-center justify-between gap-3 text-sm">Work queue
-    <select aria-label="Work queue" value={mode} disabled={value === undefined} onChange={event => {
-      const next = event.target.value as "off" | "on";
-      void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode: next }); await refresh(); }, undefined, "queueMode");
-    }} className="rounded border border-border bg-background px-2 py-1">
-      <option value="off">Off</option><option value="on">On</option>
-    </select>
+    <Switch aria-label="Work queue" checked={(value ?? "on") === "on"} disabled={value === undefined} onCheckedChange={checked => {
+      const mode = checked ? "on" : "off";
+      void save.track(async () => { await rpc.call("updateQueueMode", { projectId, mode }); await refresh(); }, undefined, "queueMode");
+    }} />
   </label>;
 }
 
@@ -168,9 +163,7 @@ function QueueReminders({ projectId, save, repeat, minutes, refresh }: { project
   const current = typeof minutes === "number" ? minutes : 120;
   return <div className="space-y-2">
     <label className="flex items-center justify-between gap-3 text-sm">Repeat queue reminders while idle
-      <select aria-label="Repeat queue reminders" value={repeat === true ? "on" : "off"} disabled={repeat === undefined} onChange={event => write("queueReminderRepeat", event.target.value === "on")} className="rounded border border-border bg-background px-2 py-1">
-        <option value="off">Off</option><option value="on">On</option>
-      </select>
+      <Switch aria-label="Repeat queue reminders" checked={repeat === true} disabled={repeat === undefined} onCheckedChange={checked => write("queueReminderRepeat", checked)} />
     </label>
     {repeat === true ? <label className="flex items-center justify-between gap-3 text-sm">Remind every
       <select aria-label="Queue reminder interval" value={current} onChange={event => write("queueReminderIntervalMinutes", Number(event.target.value))} className="rounded border border-border bg-background px-2 py-1">

@@ -146,8 +146,8 @@ it("keeps the pull request switches in the Git card and only the pause and queue
   const f = await openCards();
   try {
     const manager = within(await f.settings.findByRole("region", { name: "Manager" }));
-    await waitFor(() => expect(manager.getByRole("combobox", { name: "Automatic pause" }).hasAttribute("disabled")).toBe(false));
-    expect(manager.getByRole("combobox", { name: "Work queue" })).toBeTruthy();
+    await waitFor(() => expect(manager.getByRole("switch", { name: "Automatic pause" }).hasAttribute("disabled")).toBe(false));
+    expect(manager.getByRole("switch", { name: "Work queue" })).toBeTruthy();
     expect(manager.queryByRole("switch", { name: /PR/ })).toBeNull();
     expect(manager.queryByText("Pull request messages")).toBeNull();
     expect(f.git.getByRole("heading", { name: "Pull request messages" })).toBeTruthy();
