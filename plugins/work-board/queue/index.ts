@@ -5,7 +5,7 @@ import { sweepQueueStarts } from "./executor-start";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
 import { recoverQueueStarts } from "./queue-starts";
 import { sweepStartQueues } from "./start-queue";
-import { dropThreadQueues, onQueueChanged } from "./store";
+import { dropThreadQueues, onQueueChanged, onStartQueueAttachmentChanged, START_QUEUE } from "./store";
 
 /** Starts the queue's delivery; the queue itself is written by the store and the queue calls. */
 export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
@@ -25,6 +25,28 @@ export function registerQueue(bb: BbPluginApi, store: TasksApiStore): void {
   // The queues: each head is looked at again on every change and every minute (capacity has no events); a reminder is written at most once per stay.
   const sweepStart = async () => { await sweepStartQueues(bb, (projectId, taskId) => publishTasksChanged(bb, taskId, projectId)); await sweepQueueStarts(bb, store); };
   bb.onDispose(onQueueChanged(() => { void sweepStart(); }));
+  // Keep the lifecycle's per-link writes free of additional queries. Look up affected
+  // start queue cards once per batch after the link transaction has settled.
+  const changedAttachments = new Set<string>();
+  const queuedAttachment = db.prepare<[string, string], { found: number }>(
+    "SELECT 1 AS found FROM task_queue WHERE thread_id=? AND task_id IN (SELECT value FROM json_each(?)) LIMIT 1",
+  );
+  let attachmentTimer: ReturnType<typeof setTimeout> | undefined;
+  const stopAttachments = onStartQueueAttachmentChanged(db, taskId => {
+    changedAttachments.add(taskId);
+    if (attachmentTimer !== undefined) return;
+    attachmentTimer = setTimeout(() => {
+      attachmentTimer = undefined;
+      const taskIds = JSON.stringify([...changedAttachments]);
+      changedAttachments.clear();
+      try {
+        if (queuedAttachment.get(START_QUEUE, taskIds)) void sweepStart();
+      } catch (error) {
+        bb.log.warn(`Start queue could not recheck changed attachments: ${String(error)}`);
+      }
+    }, 0);
+  });
+  bb.onDispose(() => { stopAttachments(); clearTimeout(attachmentTimer); });
   bb.background.schedule("start-queue", "* * * * *", sweepStart);
   void sweepStart();
   // An executor thread that is archived or deleted leaves nobody to work its queue: the cards leave it.

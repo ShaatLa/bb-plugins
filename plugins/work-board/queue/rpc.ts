@@ -3,6 +3,7 @@ import type { TasksApiStore } from "../api";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
 import { executorQueueWaiting, startQueueWaiting } from "./start-queue";
+import { inspectStartEligibility } from "./start-eligibility";
 import { listQueue, queueAdd, queueMove, queueRemove, setQueueMode, type ProjectQueue, type QueueResult } from "./store";
 
 type Names = "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "updateQueueMode";
@@ -31,7 +32,12 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
     },
     async queueAdd(input) {
       if (!input.threadId) {
-        const result = run(() => queueAdd(db, input));
+        const proof = input.start ? await inspectStartEligibility(bb, input.taskId) : undefined;
+        const result = run(() => {
+          if (proof && proof.kind !== "unknown" && !proof.current()) throw new Error("The card changed while checking the start queue; try again");
+          if (proof?.kind === "started" && proof.cause === "started") throw new Error("This card already has a live executor");
+          return queueAdd(db, input);
+        });
         publish(result);
         return result;
       }

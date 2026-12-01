@@ -7,7 +7,7 @@ import { effectiveInProgressStatus, ensurePlanningStatus, getWorkflowPolicy, inW
 import { recordPlanDebtEvent, syncPlanDebt, syncProjectPlanDebt } from "../plan-debt/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { createClosureStore } from "../closure/store";
-import { leaveQueue, onStatusChange as queueStatusChange } from "../queue/store";
+import { leaveQueue, notifyStartQueueAttachmentChanged, onStatusChange as queueStatusChange } from "../queue/store";
 import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, staleStatusObservations as observeStaleStatus } from "../attention/observe";
 import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
@@ -2580,6 +2580,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       db.prepare<[string, string, string]>("UPDATE task_threads SET last_working_at=? WHERE task_id=? AND thread_id=?").run(timestamp, input.taskId, input.threadId);
     const thread = getTaskThreadByThreadId(input.taskId, input.threadId);
     if (!thread) throw new Error("Task thread upsert failed");
+    notifyStartQueueAttachmentChanged(db, input.taskId);
     return thread;
   }
 
@@ -2642,6 +2643,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     db.prepare<[TaskThreadLiveStatus, string, TaskThreadLiveStatus, TaskThreadLiveStatus, string, string]>(
       "UPDATE task_threads SET live_status = ?, updated_at = ?, last_working_at = CASE WHEN ? IN ('starting','working') AND live_status <> ? THEN ? ELSE last_working_at END WHERE id = ?",
     ).run(liveStatus, at, liveStatus, liveStatus, at, id);
+    if (previous.liveStatus !== liveStatus) notifyStartQueueAttachmentChanged(db, previous.taskId);
     return requireTaskThread(id);
   }
 
@@ -2652,10 +2654,9 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function deleteTaskThread(id: string): boolean {
-    return (
-      db.prepare<[string]>("DELETE FROM task_threads WHERE id = ?").run(id)
-        .changes > 0
-    );
+    const removed = db.prepare<[string], { task_id: string }>("DELETE FROM task_threads WHERE id = ? RETURNING task_id").get(id);
+    if (removed) notifyStartQueueAttachmentChanged(db, removed.task_id);
+    return !!removed;
   }
 
   function getPreset(id: string): Preset | undefined {

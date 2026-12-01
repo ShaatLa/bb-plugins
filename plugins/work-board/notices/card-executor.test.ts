@@ -47,16 +47,16 @@ it("never promotes a child when its earlier same-card holder detaches", async ()
   f.link("thr_child", "worker", "manual");
   f.store.tasks.createComment({ taskId: f.card.id, kind: "system", threadId: "thr_worker", authorName: "Work Board", body: "Thread attached: @thread:thr_worker" });
   f.threads.threads.set("thr_child", { parent: "thr_worker" });
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
 });
 
 it("ignores an explicitly attached reviewer and an ambiguous pair of roots", async () => {
   const f = fixture();
   f.link("thr_review", "reviewer", "manual");
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
   f.link("thr_worker", "worker", "manual");
   f.link("thr_other", "worker", "manual");
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
 });
 
 it("keeps a failed executor bound for admission while suppressing fresh reminders", async () => {
@@ -85,7 +85,7 @@ it("requires stronger evidence than a configured role when an intervening ancest
     if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { code: "thread_not_found" });
     return { id: threadId, status: "idle", parentThreadId: "thr_missing" } as never;
   });
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
   f.link("thr_child", "worker", "delegate_existing");
   expect(await f.resolve()).toMatchObject({ kind: "executor", thread: { id: "thr_child" } });
 });
@@ -95,7 +95,7 @@ it("uses configured title roles on discovery links and checks the updated settin
   f.link("thr_first", "worker");
   f.link("thr_second", "specialist");
   f.link("thr_review", "reviewer");
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
   expect(f.history).not.toHaveBeenCalled();
 
   await f.roles("worker, REVIEWER");
@@ -106,7 +106,7 @@ it("uses configured title roles on discovery links and checks the updated settin
   expect(await f.resolve()).toMatchObject({ kind: "executor", thread: { id: "thr_second" } });
 
   await f.roles(["worker", "specialist"]);
-  expect(await f.resolve()).toEqual({ kind: "none" });
+  expect(await f.resolve()).toMatchObject({ kind: "none" });
 });
 
 it("prefers the scoped first line of the initial brief over the title and ignores later text", async () => {

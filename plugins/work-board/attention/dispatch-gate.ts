@@ -7,6 +7,7 @@ import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 import { registerRecoveryWait } from "./recovery-wait";
 import { resolveCardExecutor } from "../notices/card-executor";
+import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
@@ -147,24 +148,33 @@ export function registerDispatchGate(bb: BbPluginApi): void {
         executors.set(card.taskId, pending);
       }
       const executor = await pending;
-      if (executor.kind === "unknown" || (executor.kind === "executor" && !executor.current()))
+      if (executor.kind === "unknown" || !executor.current())
         return { state: "unknown", key: card.key } as const;
       const state = executor.kind === "executor" && executor.thread.id === ctx.thread.id ? "valid" : "stale";
       return { state, key: card.key } as const;
     };
+    const classify = async (text: string, originPluginId: string | null): Promise<{
+      state: "real" | "stale" | "unknown" | "valid"; key: string; current?: () => boolean;
+    }> => {
+      if (isReminder(text, originPluginId)) return reminder(text);
+      if (originPluginId === bb.pluginId && isStartReminder(text)) {
+        const start = await inspectQueuedStartReminder(bb, text);
+        if (start) return start;
+      }
+      return { state: "real", key: "" } as const;
+    };
     const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
-      if (!isReminder(ctx.input.text, ctx.originPluginId)) return admitFresh(ctx, true);
-      const { state, key } = await reminder(ctx.input.text);
-      if (state === "unknown") return cannotCheck;
+      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text)))
+        return admitFresh(ctx, true);
+      const { state, key, current } = await classify(ctx.input.text, ctx.originPluginId);
+      if (state === "real") return admitFresh(ctx, true);
+      if (state === "unknown" || (current && !current())) return cannotCheck;
       return state === "valid" ? admitFresh(ctx, false) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
     }
     // Resolve the cards together so a mixed queue still fits inside the dispatch hook's read budget.
-    const decisions = await Promise.all(ctx.queuedMessages.map(async row => {
-      const text = rowText(row);
-      if (!isReminder(text, row.originPluginId)) return { state: "real", key: "", id: row.id } as const;
-      return { ...(await reminder(text)), id: row.id };
-    }));
+    const checked = await Promise.all(ctx.queuedMessages.map(async row => ({ ...(await classify(rowText(row), row.originPluginId)), id: row.id })));
+    const decisions = checked.map(row => row.current && !row.current() ? { ...row, state: "unknown" as const } : row);
     const real = decisions.some(row => row.state === "real");
     // Core asks for one decision for the claimed group. An unverifiable reminder on
     // its own can wait. In a mixed group, withdraw only our advisory row so the real
@@ -207,9 +217,11 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       // Answering is mandatory (a throw fails the attempt). Without its database the gate cannot tell a stale reminder,
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.
       bb.log.warn(`Dispatch gate failed for ${ctx.thread.id}: ${errorMessage(error)}`);
+      const protectedNotice = (text: string, origin: string | null) =>
+        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && isStartReminder(text));
       const reminder = ctx.queuedMessages.length
-        ? ctx.queuedMessages.some((row) => isReminder(rowText(row), row.originPluginId) || !!batchId(rowText(row), row.originPluginId))
-        : isReminder(ctx.input.text, ctx.originPluginId) || !!batchId(ctx.input.text, ctx.originPluginId);
+        ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
+        : protectedNotice(ctx.input.text, ctx.originPluginId);
       return reminder ? { action: "wait", reason: "Work Board cannot check a reminder", sendAt: Date.now() + 30_000 } : { action: "proceed" };
     }
   });

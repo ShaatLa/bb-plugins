@@ -20,7 +20,7 @@ type Link = {
 
 type Resolution =
   | { kind: "executor"; thread: Thread; canRemind: boolean; current: () => boolean }
-  | { kind: "none" }
+  | { kind: "none"; current: () => boolean }
   | { kind: "unknown" };
 
 const LOOKUP_MS = 750;
@@ -69,16 +69,20 @@ async function initialBriefRole(bb: BbPluginApi, threadId: string, key: string, 
   return /(?:^|\s)role=([a-z][a-z0-9-]*)(?=\s|$)/i.exec(line)?.[1]?.toLowerCase() ?? null;
 }
 
+export function isLiveExecutorThread(thread: Thread): boolean {
+  return !threadUnavailable(thread) && thread.status !== "error" && thread.status !== "stopping";
+}
+
 /** Choose one attached, working-role destination. A same-card descendant never becomes the destination. */
-export async function resolveCardExecutor(bb: BbPluginApi, taskId: string): Promise<Resolution> {
+export async function resolveCardExecutor(bb: BbPluginApi, taskId: string, { liveOnly = false } = {}): Promise<Resolution> {
   const db = bb.storage.database();
   const snapshot = assignment(db, taskId);
-  if (!snapshot.card || !snapshot.links.length) return { kind: "none" };
+  const serialized = JSON.stringify(snapshot);
+  const current = () => JSON.stringify(assignment(db, taskId)) === serialized;
+  if (!snapshot.card || !snapshot.links.length) return { kind: "none", current };
   const { key } = snapshot.card;
   const known = new Set([...snapshot.links.map(link => link.thread_id), ...snapshot.priorHolders]);
   const reviewers = new Set(snapshot.reviewers);
-  const serialized = JSON.stringify(snapshot);
-  const current = () => JSON.stringify(assignment(db, taskId)) === serialized;
   const signal = AbortSignal.timeout(LOOKUP_MS);
   const reads = new Map<string, Promise<Thread | null>>();
   function read(threadId: string): Promise<Thread | null> {
@@ -111,13 +115,15 @@ export async function resolveCardExecutor(bb: BbPluginApi, taskId: string): Prom
     const members = await Promise.all(snapshot.links.map(async link => {
       if (link.link_origin === "parent") return { link, thread: null, ancestor: null };
       const thread = await read(link.thread_id);
-      const ancestor = thread && !threadUnavailable(thread) ? await sameCardAncestor(thread) : null;
+      const available = thread && (liveOnly ? isLiveExecutorThread(thread) : !threadUnavailable(thread));
+      const ancestor = available ? await sameCardAncestor(thread) : null;
       return { link, thread, ancestor };
     }));
     if (!current()) return { kind: "unknown" };
     const ancestors = new Set(members.flatMap(member => typeof member.ancestor === "string" ? [member.ancestor] : []));
-    const roots = members.filter(({ link, ancestor }) =>
-      link.link_origin !== "parent" && typeof ancestor !== "string" && !reviewers.has(link.thread_id));
+    const roots = members.filter(({ link, ancestor, thread }) =>
+      link.link_origin !== "parent" && typeof ancestor !== "string" && !reviewers.has(link.thread_id) &&
+      (!liveOnly || (thread && isLiveExecutorThread(thread))));
     const workRoots = roots.filter(({ link, thread }) =>
       !reviewTitle(thread?.title ?? link.title, key) && !reviewTitle(link.title, key));
     const assigned = workRoots.filter(({ link }) =>
@@ -137,9 +143,9 @@ export async function resolveCardExecutor(bb: BbPluginApi, taskId: string): Prom
       if (!current()) return { kind: "unknown" };
       choices = matches.filter(member => member !== null);
     }
-    if (choices.length !== 1) return { kind: "none" };
+    if (choices.length !== 1) return liveOnly && choices.length > 1 ? { kind: "unknown" } : { kind: "none", current };
     const { link, thread } = choices[0]!;
-    if (!thread || threadUnavailable(thread)) return { kind: "none" };
+    if (!thread || threadUnavailable(thread)) return { kind: "none", current };
     const canRemind = thread.status !== "stopping" && thread.status !== "error" &&
       link.live_status !== "completed" && link.live_status !== "failed";
     return { kind: "executor", thread, canRemind, current };

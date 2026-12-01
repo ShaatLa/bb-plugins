@@ -1,10 +1,15 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { registerDispatchGate } from "../attention/dispatch-gate";
 import { MANAGER } from "../attention/fixtures";
+import { attachNamedTaskThread } from "../lifecycle/discovery";
 import { fixture, fixtures, rpcError } from "../schedule/fixture";
 import { recoverScheduledStarts } from "../schedule/service";
-import { claimManualStart, insertStart } from "../schedule/store";
+import { claimManualStart, insertStart, recordOutcome } from "../schedule/store";
 import { receiptPolling } from "../steer";
+import { getWorkflowPolicy } from "../shared/workflow-policy";
 import { CAPACITY_CACHE_MS, bbCli, hostCapacity, resetCapacityCache } from "./capacity";
+import { registerQueue } from "./index";
 import { UNKNOWN_REMINDER_MS, drainStartReminders, resetUnknownWindows, startQueueHead, startQueueCards, sweepStartQueues } from "./start-queue";
 import { dropThreadQueues } from "./store";
 
@@ -56,10 +61,11 @@ describe("start queue store", () => {
     expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_log WHERE action='add' AND thread_id='start'").get()!.n).toBe(3);
   });
 
-  it("takes only cards that have not started, and a card sits in one queue", async () => {
+  it("takes open cards without a verified live executor, and a card sits in one queue", async () => {
     const f = fixture();
     const working = f.card("W", "in_progress"), waitingCard = f.card("T", "todo");
-    await expect(startAdd(f, working)).rejects.toThrow(/in in_progress: only a card that has not started .* can wait in the start queue/);
+    await expect(startAdd(f, working)).resolves.toMatchObject({ kind: "start" });
+    await f.call("queueRemove", { taskId: working.id, actor: MANAGER });
     await startAdd(f, waitingCard);
     await expect(f.call("queueAdd", { taskId: waitingCard.id, threadId: "thr_exec", actor: "owner" })).rejects.toThrow(/already queued #1 in the start queue; move or remove it first/);
     await f.call("queueRemove", { taskId: waitingCard.id, actor: "owner" });
@@ -67,17 +73,171 @@ describe("start queue store", () => {
     await expect(startAdd(f, waitingCard)).rejects.toThrow(/already queued #1 for thr_exec/);
   });
 
-  it("leaves with cause started when a card enters work by any path, never refused, and sends no next-card notice", async () => {
+  it("keeps a successor queued in a custom planning role and preserves executor queues", async () => {
+    const f = fixture();
+    const project = f.store.tasks.getProject(f.tracker.id)!;
+    f.store.tasks.updateProject(project.id, {
+      statuses: [...project.statuses!, { id: "design", name: "Design" }],
+      workflowPolicy: { ...getWorkflowPolicy(project), planningStatus: "design" },
+    });
+    const a = f.card("Start queue", "todo"), b = f.card("Executor queue", "todo");
+    await startAdd(f, a);
+    await f.call("queueAdd", { taskId: b.id, threadId: "thr_worker", actor: "owner" });
+    for (const card of [a, b]) f.store.tasks.updateTask(card.id, { status: "design", statusLog: { by: "Owner" } });
+    expect(keys(f)).toEqual([a.key]);
+    expect((await f.call("queueList", { threadId: "thr_worker", projectId: project.id })).queues[0].entries[0].key).toBe(b.key);
+    await f.call("queueRemove", { taskId: a.id, actor: MANAGER });
+    await expect(startAdd(f, a)).resolves.toMatchObject({ kind: "start" });
+    await sweep(f);
+    expect(reminderRows(f).some(row => row.task_key === a.key && row.state === "sent")).toBe(true);
+  });
+
+  it("repairs an existing row only after a discovered executor is verified and promotes the next head", async () => {
+    const f = fixture();
+    const a = f.card("Already in work", "todo"), b = f.card("Next card", "todo");
+    await startAdd(f, a); await startAdd(f, b);
+    await f.call("config.set", { projectId: f.tracker.id, key: "executorHolderRoles", value: ["worker"] });
+    const link = (id: string, role: string) => attachNamedTaskThread(f.bb, f.store, makeThreadResponse({
+      id, title: `${a.key} ${role}: Outside launch`, projectId: f.tracker.linkedBbProjectId!, status: "active",
+    }));
+    link("thr_reader", "reader");
+    await expect(waiting(f)).resolves.toMatchObject({ [a.key]: "ready" });
+    link("thr_worker", "worker");
+    f.threads.getError = new Error("Temporary lookup failure");
+    await sweep(f);
+    expect(keys(f)).toEqual([a.key, b.key]);
+    expect(reminderRows(f)).toEqual([]);
+    f.threads.getError = undefined;
+    await sweep(f);
+    expect(keys(f)).toEqual([b.key]);
+    expect(reminderRows(f).map(row => row.task_key)).toEqual([b.key]);
+    expect(f.store.tasks.getTask(a.id)?.status).toBe("todo");
+    await expect(startAdd(f, a)).rejects.toThrow(/live executor/);
+  });
+
+  it.each(["in_progress", "in_testing"] as const)("reminds for a successor in %s with a failed former executor", async status => {
+    const f = fixture();
+    const card = f.card("Successor", status);
+    f.threads.threads.set("thr_former", { status: "error" });
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_former", title: "Former worker",
+      presetName: "Agent", liveStatus: "failed", linkOrigin: "delegate_existing",
+    });
+    await startAdd(f, card);
+    await sweep(f);
+    expect(reminderRows(f)).toEqual([{ task_key: card.key, state: "sent", kind: "ready" }]);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_successor", title: "Current worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    await sweep(f);
+    expect(keys(f)).toEqual([]);
+    expect(reminderRows(f)).toHaveLength(1);
+  });
+
+  it("holds the stay after a launch response until the new session is attached and verified", async () => {
+    const f = fixture();
+    const card = f.card("Successor", "in_progress");
+    await startAdd(f, card);
+    const claimed = claimManualStart(f.db, {
+      taskId: card.id, setter: MANAGER, parentThreadId: MANAGER,
+      startAt: new Date().toISOString(), launch: { mode: "spawn_gate", args: [] },
+    });
+    recordOutcome(f.db, claimed.id, "launching", { state: "launched", threadId: "thr_new" });
+    expect(keys(f)).toEqual([card.key]);
+    await sweep(f);
+    expect(reminderRows(f)).toEqual([]);
+    expect(keys(f)).toEqual([card.key]);
+    await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: MANAGER })).rejects.toThrow(/could not verify/i);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_new", title: "New worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    await sweep(f);
+    expect(keys(f)).toEqual([]);
+  });
+
+  it("can remind for a successor if the launched session failed before attachment", async () => {
+    const f = fixture();
+    const card = f.card("Successor", "in_testing");
+    await startAdd(f, card);
+    const claimed = claimManualStart(f.db, {
+      taskId: card.id, setter: MANAGER, parentThreadId: MANAGER,
+      startAt: new Date().toISOString(), launch: { mode: "spawn_gate", args: [] },
+    });
+    recordOutcome(f.db, claimed.id, "launching", { state: "launched", threadId: "thr_failed" });
+    f.threads.threads.set("thr_failed", { status: "error" });
+    await sweep(f);
+    expect(keys(f)).toEqual([card.key]);
+    expect(reminderRows(f)).toEqual([{ task_key: card.key, state: "sent", kind: "ready" }]);
+  });
+
+  it("withdraws a previously queued start reminder without dropping a user message", async () => {
+    const f = fixture();
+    f.threads.sendMode = "queue";
+    const card = f.card("Waiting", "todo");
+    await startAdd(f, card);
+    await sweep(f);
+    const reminder = f.threads.rows.find(row => row.content[0]?.text.includes("work-board-start-reminder:"))!;
+    expect(reminder).toBeDefined();
+    f.store.tasks.updateTask(card.id, { status: "in_progress", statusLog: { by: "Owner" } });
+    expect(keys(f)).toEqual([card.key]);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_worker", title: "Assigned worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    const user = f.threads.addRow(MANAGER, `Real follow-up quoting the notice:\n${reminder.content[0]?.text}`, "user");
+    const gateRow = (row: typeof user) => ({ id: row.id, content: row.content, originPluginId: row.originPluginId, senderThreadId: null });
+    registerDispatchGate(f.bb);
+    const decide = f.harness.registrations.hooks["message.dispatch"]!;
+    const context = (rows: (typeof user)[]) => makeMessageDispatchHookContext({ thread: { id: MANAGER }, queuedMessages: rows.map(gateRow) });
+    expect(await decide(context([reminder, user]))).toMatchObject({ action: "wait", reason: "removing a stale Work Board reminder" });
+    await vi.waitFor(() => expect(f.threads.rows.map(row => row.id)).toEqual([user.id]));
+    expect(await decide(context([user]))).toEqual({ action: "proceed" });
+  });
+
+  it("refuses a manual start from a queued stay after an executor has attached", async () => {
+    const f = fixture();
+    const card = f.card("Already being worked on", "todo");
+    await startAdd(f, card);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_worker", title: "Assigned worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: MANAGER })).rejects.toThrow(/already started/);
+    expect(f.rows()).toEqual([]);
+    expect(f.world.starts.filter(start => !start.dryRun)).toEqual([]);
+  });
+
+  it("reconciles an attached executor without waiting for the scheduled sweep", async () => {
+    const f = fixture();
+    const card = f.card("Waiting", "todo");
+    cli.total = 8;
+    await startAdd(f, card);
+    registerQueue(f.bb, f.store);
+    await sweep(f);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_worker", title: "Assigned worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    await vi.waitFor(() => expect(keys(f)).toEqual([]));
+    expect(reminderRows(f)).toEqual([]);
+  });
+
+  it("preserves the stay across work statuses and leaves on closure", async () => {
     const f = fixture();
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
     await startAdd(f, a); await startAdd(f, b);
     f.store.tasks.updateTask(b.id, { status: "in_progress", statusLog: { by: "Owner" } });
-    expect(keys(f)).toEqual([a.key]);
+    expect(keys(f)).toEqual([a.key, b.key]);
     f.store.tasks.updateTask(a.id, { status: "backlog", statusLog: { by: "Owner" } });
-    expect(keys(f)).toEqual([a.key]);
+    expect(keys(f)).toEqual([a.key, b.key]);
     f.store.tasks.updateTask(a.id, { status: "in_progress", statusLog: { by: "Work Board", cause: "PR opened" } });
+    expect(keys(f)).toEqual([a.key, b.key]);
+    f.store.tasks.updateTask(a.id, { status: "done", statusLog: { by: "Owner" } });
+    f.store.tasks.updateTask(b.id, { status: "canceled", statusLog: { by: "Owner" } });
     expect(keys(f)).toEqual([]);
-    expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='remove' ORDER BY id").all().map((row) => row.cause)).toEqual(["started", "started"]);
+    expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='remove' ORDER BY id").all().map((row) => row.cause)).toEqual(["closed", "closed"]);
     expect(f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_queue_notices").get()!.n).toBe(0);
     const c = f.card("C", "todo");
     await startAdd(f, c);
@@ -271,6 +431,28 @@ describe("the reminder", () => {
     expect(reminders(f)).toHaveLength(1); // one reminder per stay
   });
 
+  it("keeps the capacity deadline across an unreadable executor check", async () => {
+    const f = fixture();
+    const card = f.card("Waiting", "todo");
+    await startAdd(f, card);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_reader", title: `${card.key} reader: Check`,
+      presetName: "Agent", liveStatus: "idle", linkOrigin: "discovery",
+    });
+    cli.project = "fail";
+    let now = 10_000_000;
+    await sweep(f, () => now);
+    f.threads.getError = new Error("Cannot read the attached reader");
+    now += UNKNOWN_REMINDER_MS / 2;
+    await sweep(f, () => now);
+    expect(reminderRows(f)).toEqual([]);
+    expect(await waiting(f)).toEqual({ [card.key]: undefined });
+    f.threads.getError = undefined;
+    now += UNKNOWN_REMINDER_MS / 2;
+    await sweep(f, () => now);
+    expect(reminderRows(f)).toEqual([{ task_key: card.key, state: "sent", kind: "capacity_unknown" }]);
+  });
+
   it("sends free capacity as soon as it frees", async () => {
     const f = fixture();
     await startAdd(f, f.card("A", "todo"));
@@ -362,6 +544,21 @@ describe("the reminder", () => {
     await drainStartReminders(f.bb);
     expect(reminderRows(f)[0]!.state).toBe("canceled");
     expect(reminders(f)).toHaveLength(0);
+  });
+
+  it("cancels an already claimed reminder if an executor was attached before transport", async () => {
+    const f = fixture();
+    const card = f.card("Already started outside", "todo");
+    await startAdd(f, card);
+    pending(f, card);
+    f.store.tasks.upsertTaskThread({
+      taskId: card.id, threadId: "thr_worker", title: "Assigned worker",
+      presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
+    });
+    await drainStartReminders(f.bb);
+    expect(keys(f)).toEqual([]);
+    expect(reminderRows(f)).toEqual([{ task_key: card.key, state: "canceled", kind: "ready" }]);
+    expect(reminders(f)).toEqual([]);
   });
 
   it("counts a canceled row as no reminder: the card gets its first one when it becomes head again in the same stay", async () => {

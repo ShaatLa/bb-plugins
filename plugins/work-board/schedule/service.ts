@@ -4,7 +4,8 @@ import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { DelegationError, agentTarget, dispatchToTarget, handlers as delegationHandlers, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
 import { cardComment, createOnceNotices, type NoticeRow, type Why } from "../notices/once";
 import { startQueuedCard, resolveQueueStart } from "../queue/executor-start";
-import { managerOf, rowOf, START_QUEUE } from "../queue/store";
+import { currentStay, managerOf, rowOf, START_QUEUE } from "../queue/store";
+import { inspectStartEligibility, removeStartedStartQueueCard, requireWaitingForStart } from "../queue/start-eligibility";
 import type { tasksRpcContract, ScheduledStartInfo, StartAgent } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink } from "../shared/task-link";
@@ -126,6 +127,7 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
     },
     async startNow({ taskId, launch: input, actor }) {
       const queued = rowOf(db, taskId);
+      const startQueueStay = queued?.thread_id === START_QUEUE ? currentStay(db, taskId) : undefined;
       const executor = queued && queued.thread_id !== START_QUEUE ? queued.thread_id : undefined;
       // The first card of an executor queue goes to that session: no launch, no arguments, no scheduled-start row. A plain `gate` start
       // (what the CLI sends for `start KEY`) means the same for a card in an executor queue.
@@ -141,7 +143,13 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const parentThreadId = await parentFor(actor, card.projectId);
       // Nothing is stored before the builder or the agent catalog accepts the launch.
       const launchSpec = await prepare(input, ctx, parentThreadId, true);
-      const start = claimManualStart(db, { taskId, startAt: new Date().toISOString(), launch: launchSpec, setter: actor, parentThreadId });
+      const current = startQueueStay ? await requireWaitingForStart(bb, taskId) : undefined;
+      const start = db.transaction(() => {
+        const stay = currentStay(db, taskId);
+        if (startQueueStay && (stay?.stay !== startQueueStay.stay || stay.threadId !== START_QUEUE || !current?.()))
+          throw new Error(`${card.key} changed while checking the start queue; try again`);
+        return claimManualStart(db, { taskId, startAt: new Date().toISOString(), launch: launchSpec, setter: actor, parentThreadId });
+      })();
       publish(taskId, start.projectId);
       try { await launch(bb, store, db, start); } catch (error) {
         bb.log.warn(`Start now of ${start.id} failed unexpectedly: ${errorMessage(error)}`);
@@ -308,9 +316,12 @@ async function attachLaunched(bb: BbPluginApi, store: TasksApiStore, db: Databas
   const delegation = delegationHandlers(bb, store);
   for (const row of db.prepare<[], Parameters<typeof toStart>[0]>("SELECT * FROM scheduled_starts WHERE state='launched' AND attached=0 AND thread_id IS NOT NULL").all()) {
     const start = toStart(row);
+    const stay = currentStay(db, start.taskId);
     try {
       await delegation.taskThreadsAttach({ taskId: start.taskId, threadId: start.threadId! });
       markAttached(db, start.id);
+      if (stay?.threadId === START_QUEUE)
+        removeStartedStartQueueCard(db, start.taskId, stay.stay, await inspectStartEligibility(bb, start.taskId));
       publishThreadsChanged(bb, start.taskId);
       publishTasksChanged(bb, start.taskId, start.projectId);
       publishCommentsChanged(bb, start.taskId);

@@ -71,6 +71,15 @@ export function queuePhase(zone: Zone, status: string): QueuePhase {
   return startsFromStatus(zone, status) ? "pre" : "work";
 }
 
+const attachmentListeners = new WeakMap<Database, (taskId: string) => void>();
+export function onStartQueueAttachmentChanged(db: Database, listener: (taskId: string) => void): () => void {
+  attachmentListeners.set(db, listener);
+  return () => { attachmentListeners.delete(db); };
+}
+export function notifyStartQueueAttachmentChanged(db: Database, taskId: string): void {
+  attachmentListeners.get(db)?.(taskId);
+}
+
 function taskFacts(db: Database, taskId: string): TaskFacts {
   const row = db.prepare<[string], TaskFacts>("SELECT t.id, t.project_id, t.status, t.archived_at, p.prefix || '-' || t.number AS key, t.title FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(taskId);
   if (!row) throw new Error(`Task not found: ${taskId}`);
@@ -164,9 +173,7 @@ export function queueAdd(db: Database, input: { taskId: string; threadId?: strin
     const order = queueRows(db, task.project_id, owner).map((row) => row.task_id);
     const position = clamp(input.position ?? order.length + 1, 1, order.length + 1);
     order.splice(position - 1, 0, task.id);
-    if (owner === START_QUEUE) {
-      if (queuePhase(zone, task.status) !== "pre") throw new Error(`${task.key} is in ${task.status}: only a card that has not started (Backlog, Todo or the planning status) can wait in the start queue`);
-    } else assertOrder(db, zone, order, task.id);
+    if (owner !== START_QUEUE) assertOrder(db, zone, order, task.id);
     const change: Change = { changeId: randomUUID(), at: nowIso(), projectId: task.project_id, threadId: owner, actor: input.actor };
     applyOrder(db, change, order, { taskId: task.id, action: "add", cause: null });
     return resultOf(change, task.id, position);
@@ -244,8 +251,8 @@ export function onStatusChange(db: Database, taskId: string, to: string, how: { 
   const zone = zoneOf(db, row.project_id);
   const phase = queuePhase(zone, to);
   if (row.thread_id === START_QUEUE) {
-    // A card that starts by any path leaves the start queue (never refused: starting is the point); a closed one leaves as everywhere.
-    if (phase !== "pre") leaveQueue(db, taskId, { cause: phase === "closed" ? "closed" : "started", actor: how.by });
+    // Work status is compatible with a successor waiting to launch.
+    if (phase === "closed") leaveQueue(db, taskId, { cause: "closed", actor: how.by });
     return;
   }
   const review = to === getWorkflowPolicy(zone).reviewStatus;

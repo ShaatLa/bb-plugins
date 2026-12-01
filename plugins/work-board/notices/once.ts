@@ -46,6 +46,8 @@ export interface OnceNotices<Row extends NoticeRow> {
   managerFallback?(row: Row): boolean;
   /** Asked right before a `pending` or failed row is claimed, with no wait in between: true cancels the row, which is then never sent. */
   stale?(db: Database, row: Row): boolean;
+  /** Resolve additional send evidence. Null needs no guard; undefined asks for a later retry. */
+  ready?(bb: BbPluginApi, row: Row): Promise<(() => boolean) | null | undefined>;
 }
 
 export function cardComment(db: Database, taskId: string, text: string, at: string) {
@@ -89,6 +91,10 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       return;
     }
     if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); return; }
+    const ready = config.ready ? await config.ready(bb, row) : null;
+    if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); return; }
+    const retryAt = () => new Date(Date.now() + BACKOFF_START_MS).toISOString();
+    if (ready !== null && !ready?.()) { update(db, row, { next_at: retryAt() }); return; }
     if (!recipient) {
       // Nobody to tell: the card is the only place left, written once.
       db.transaction(() => {
@@ -98,11 +104,22 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       return;
     }
     const text = config.text(db, row, recipient.why), before = row.state, at = new Date().toISOString();
+    const previousAttempt = { attempts: row.attempts, recipient: row.recipient, attempted_at: row.attempted_at, cursor: row.cursor, last_error: row.last_error };
     // Claimed before the write: from here a row that may have been written is never sent again.
     update(db, row, { state: "sending", attempts: row.attempts + 1, recipient: recipient.threadId, attempted_at: at, next_at: null, last_error: null, cursor: null });
+    let withheld = false;
+    const guard = ready ? () => {
+      withheld = Boolean(config.stale?.(db, row)) || !ready();
+      return !withheld;
+    } : undefined;
     let receipt: Receipt;
-    try { receipt = await deliverWithReceipt(bb, recipient.threadId, text, config.marker(row), { fresh: true }); } catch (error) {
+    try { receipt = await deliverWithReceipt(bb, recipient.threadId, text, config.marker(row), { fresh: true, guard }); } catch (error) {
       receipt = { outcome: "unknown", error: errorMessage(error) };
+    }
+    if (withheld) {
+      const stale = config.stale?.(db, row);
+      update(db, row, { ...previousAttempt, state: stale ? "canceled" : before, next_at: stale ? null : retryAt() });
+      return;
     }
     if (isConfirmed(receipt)) { update(db, row, { state: "sent" }); return; }
     if (receipt.outcome !== "failed") { update(db, row, { state: "unknown", last_error: receipt.outcome === "unknown" ? receipt.error : "Waiting for evidence that the message was accepted" }); return; }

@@ -221,10 +221,12 @@ export function releaseClaim(db: Database, id: string, policyError: string): voi
   db.prepare<[string, string, string]>("UPDATE scheduled_starts SET state='scheduled', policy_error=?, updated_at=? WHERE id=? AND state='launching'").run(policyError, new Date().toISOString(), id);
 }
 
-/** A launched card is started: it leaves its queue (the start queue as started, an executor's as scheduled) and the next card moves up. The executor is not messaged. */
+/** A launch ends an executor-queue stay. The project start queue waits for verified attachment. */
 function leaveStartedQueue(db: Database, taskId: string): void {
   const place = rowOf(db, taskId);
-  if (place) leaveQueue(db, taskId, { cause: place.thread_id === START_QUEUE ? "started" : "scheduled", actor: "Work Board" });
+  if (!place) return;
+  if (place.thread_id === START_QUEUE) notifyQueueChanged(place.project_id);
+  else leaveQueue(db, taskId, { cause: "scheduled", actor: "Work Board" });
 }
 
 export type Outcome =

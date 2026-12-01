@@ -7,9 +7,11 @@ import { startArgsSetting } from "../schedule/service";
 import { activeStart } from "../schedule/store";
 import { formatStartTime, joinArgs, splitArgs } from "../schedule/when";
 import { errorMessage } from "../shared/errors";
+import { isClosedStatus } from "../shared/workflow-policy";
 import { taskMarkdownLink } from "../shared/task-link";
 import { hostCapacity, room, type Capacity } from "./capacity";
-import { managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
+import { inspectStartEligibility, removeStartedStartQueueCard } from "./start-eligibility";
+import { currentStay, managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
 import { inFlightQueueStart } from "./queue-starts";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -76,8 +78,22 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string): Pro
     else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
   }
   if (!head) return result;
-  const capacity = await hostCapacity(bb, projectId);
+  const proof = await inspectStartEligibility(bb, head.taskId);
+  const stillQueued = () => {
+    const stay = currentStay(db, head.taskId);
+    return stay?.threadId === START_QUEUE && stay.stay === head.stayId;
+  };
+  if (!stillQueued()) return result;
   const row = reminderOf(db, head.taskId, head.stayId);
+  if (proof.kind !== "waiting" || !proof.current()) {
+    if (proof.kind === "started" && proof.current()) return result;
+    if (row) {
+      const previous = reminderLine(row);
+      result.set(head.taskId, { reason: previous.reason, detail: `${previous.detail.replace(/^ready — /, "")}; checking the attached sessions` });
+    }
+    return result;
+  }
+  const capacity = await hostCapacity(bb, projectId);
   const host = capacity.hostName ?? capacity.hostId ?? "the host";
   const capacityText = capacity.state === "unknown" ? `capacity unknown: ${capacity.reason}` : capacity.state === "full" ? `capacity full on ${host} (${room(capacity)})` : `${host} has room (${room(capacity)})`;
   let waiting: Waiting;
@@ -90,7 +106,8 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string): Pro
       : manager.state === "gone" ? { reason: "no_live_manager", detail: "ready — no live manager: the reminder will be written on the card" }
       : { reason: "ready", detail: `ready — ${capacityText}` };
   }
-  result.set(head.taskId, { ...waiting, readAt: capacity.readAt });
+  if (proof.current() && stillQueued())
+    result.set(head.taskId, { ...waiting, readAt: capacity.readAt });
   return result;
 }
 
@@ -196,12 +213,44 @@ function reminderIsStale(db: Database, row: ReminderRow): boolean {
   if (!queued || stayOf(db, card) !== row.stay_id) return true;
   const head = startQueueHead(startQueueCards(db, queued.project_id));
   if (head?.taskId !== card) return true;
-  return queuePhase(zoneOf(db, queued.project_id), head.status) !== "pre";
+  return isClosedStatus(zoneOf(db, queued.project_id), head.status);
+}
+
+const startReminderMarker = "<!-- work-board-start-reminder:";
+const startReminderId = /<!-- work-board-start-reminder:([^\s]+) -->/;
+export const isStartReminder = (text: string) => text.includes(startReminderMarker);
+
+async function checkProjectReminder(bb: BbPluginApi, row: ReminderRow) {
+  const db = bb.storage.database();
+  if (reminderIsStale(db, row)) return { state: "stale" } as const;
+  const proof = await inspectStartEligibility(bb, row.task_id);
+  removeStartedStartQueueCard(db, row.task_id, row.stay_id, proof);
+  if (reminderIsStale(db, row)) return { state: "stale" } as const;
+  if (proof.kind !== "waiting" || !proof.current()) return { state: "unknown" } as const;
+  return { state: "valid", current: proof.current } as const;
+}
+
+/** Revalidate only project start reminders; executor-queue markers share the same ledger. */
+export async function inspectQueuedStartReminder(bb: BbPluginApi, text: string) {
+  const db = bb.storage.database();
+  const id = startReminderId.exec(text)?.[1];
+  const row = id ? db.prepare<[string], ReminderRow>("SELECT * FROM task_start_reminders WHERE reminder_id=?").get(id) : undefined;
+  if (!id) return null;
+  if (!row) return { state: "stale", key: "" } as const;
+  if (detailOf(row).executor) return null;
+  const checked = await checkProjectReminder(bb, row);
+  if (checked.state !== "valid") return { state: checked.state, key: row.task_key };
+  return { state: checked.state, key: row.task_key, current: () => !reminderIsStale(db, row) && checked.current() };
 }
 
 export const drainStartReminders = createOnceNotices<ReminderRow>({
   table: "task_start_reminders", key: "reminder_id", order: "created_at", label: "Start-queue reminder",
-  marker: (row) => `<!-- work-board-start-reminder:${row.reminder_id} -->`, text: reminderText, stale: reminderIsStale, managerOnly: true,
+  marker: (row) => `${startReminderMarker}${row.reminder_id} -->`, text: reminderText, stale: reminderIsStale, managerOnly: true,
+  async ready(bb, row) {
+    if (detailOf(row).executor) return null;
+    const checked = await checkProjectReminder(bb, row);
+    return checked.state === "valid" ? checked.current : undefined;
+  },
 });
 
 /** Writes the head's reminder row unless the card already has one in this stay; false when it was written before or the card stopped being the head. */
@@ -209,6 +258,7 @@ function claimReminder(db: Database, projectId: string, card: StartQueueCard, ki
   return db.transaction(() => {
     const now = startQueueHead(startQueueCards(db, projectId));
     if (!now || now.taskId !== card.taskId || !now.stayId || now.stayId !== card.stayId) return false;
+    if (isClosedStatus(zoneOf(db, projectId), now.status)) return false;
     if (reminderOf(db, card.taskId, now.stayId)) return false;
     db.prepare<(string | null)[]>("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state) VALUES (?,?,?,?,?,?,?,'owner',?,'pending')")
       .run(randomUUID(), projectId, card.taskId, card.key, now.stayId, kind,
@@ -265,8 +315,14 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
     for (const projectId of [...unknownSince.keys()]) if (!projects.includes(projectId)) unknownSince.delete(projectId);
     for (const projectId of projects) {
       try {
+        for (const card of startQueueCards(db, projectId)) {
+          const proof = await inspectStartEligibility(bb, card.taskId);
+          if (removeStartedStartQueueCard(db, card.taskId, card.stayId, proof)) onChanged(projectId, card.taskId);
+        }
         const head = startQueueHead(startQueueCards(db, projectId));
         if (!head || !managerOf(db, projectId)) { unknownSince.delete(projectId); continue; }
+        const proof = await inspectStartEligibility(bb, head.taskId);
+        if (proof.kind !== "waiting" || !proof.current()) continue;
         const capacity = await hostCapacity(bb, projectId, nowMs());
         let kind: "ready" | "capacity_unknown" | undefined;
         if (capacity.state === "unknown") {
@@ -277,7 +333,10 @@ export function sweepStartQueues(bb: BbPluginApi, onChanged: (projectId: string,
           unknownSince.delete(projectId);
           if (capacity.state === "free") kind = "ready";
         }
-        if (kind && claimReminder(db, projectId, head, kind, capacity, await startCommand(bb, projectId, head.key))) onChanged(projectId, head.taskId);
+        if (kind) {
+          const command = await startCommand(bb, projectId, head.key);
+          if (proof.current() && claimReminder(db, projectId, head, kind, capacity, command)) onChanged(projectId, head.taskId);
+        }
       } catch (error) { bb.log.warn(`Start queue of ${projectId} could not be checked: ${errorMessage(error)}`); }
     }
     await drainStartReminders(bb);
