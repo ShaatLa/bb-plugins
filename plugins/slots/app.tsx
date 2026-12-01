@@ -1,5 +1,5 @@
 import { definePluginApp, experimental_Icon as Icon, useBbNavigate } from "@get-bb/plugin-sdk/app";
-import type { ReactNode } from "react";
+import { useState, type ReactNode } from "react";
 import { Button } from "./components/ui/button";
 import { Card } from "./components/ui/card";
 import { Summary } from "./components/ui/summary";
@@ -141,9 +141,11 @@ export function activityLine(event: AuditEvent, view: StatusView): ActivityLine 
 }
 
 function StatusContent({ view, now }: { view: StatusView; now: number }) {
+  const [selectedMachine, selectMachine] = useState("");
   const settings = view.hostSettings[view.localHostId], latest = view.gates[view.localHostId]?.latest;
   const locals = view.pools.filter(pool => pool.hostId === view.localHostId && pool.pool === "local-model");
   const local = locals.length ? { leases: locals.flatMap(pool => pool.leases), capacity: locals.reduce((sum, pool) => sum + pool.capacity, 0) } : undefined;
+  const servers = view.pools.find(pool => pool.hostId === view.localHostId && pool.pool === "service");
   const hostName = (hostId: string) => view.leaseHosts?.[hostId]?.name ?? hostId;
   // Heavy tile: every machine that can take work now; an offline machine's pool is left out, but its queued requests still wait.
   const heavies = view.pools.filter(pool => pool.pool === "heavy");
@@ -158,13 +160,19 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
   const hostRank = (hostId: string) => hostId === view.localHostId ? 0 : 2 + (hostOrder.indexOf(hostId) + 1 || hostOrder.length + 1);
   // A matched device card follows its host's heavy card.
   const rank = (pool: PoolSnapshot) => deviceHost(pool) ? hostRank(deviceHost(pool)!) + 0.5 : pool.device ? 1 : hostRank(pool.hostId);
-  const sectionName = (pool: PoolSnapshot): string => deviceHost(pool) ? sectionName({ ...pool, device: undefined, hostId: deviceHost(pool)! }) : pool.device ? `${pool.device} · local model device (not linked to a machine)` : pool.hostId === view.localHostId ? "This Mac" : `${hostName(pool.hostId)}${view.hostSettings[pool.hostId]?.connected === false ? " · offline" : ""}`;
-  const sections = new Map<string, PoolSnapshot[]>();
+  const sections = new Map<string, { name: string; pools: PoolSnapshot[] }>();
   for (const pool of [...view.pools].sort((a, b) => rank(a) - rank(b))) {
     if (locals.length === 1 && pool === locals[0] && !pool.device && pool.capacity === 1 && !pool.leases.length && !pool.queue.length) continue;
-    const name = sectionName(pool);
-    sections.set(name, [...sections.get(name) ?? [], pool]);
+    const mappedHost = deviceHost(pool), hostId = mappedHost ?? pool.hostId;
+    const unlinked = !mappedHost && pool.device;
+    const id = unlinked ? `device:${pool.device}` : `host:${hostId}`;
+    const name = unlinked ? `${pool.device} · unlinked` : hostId === view.localHostId ? "This Mac" : `${hostName(hostId)}${view.hostSettings[hostId]?.connected === false ? " · offline" : ""}`;
+    const section = sections.get(id);
+    if (section) section.pools.push(pool);
+    else sections.set(id, { name, pools: [pool] });
   }
+  const activeId = sections.has(selectedMachine) ? selectedMachine : sections.keys().next().value;
+  const active = activeId === undefined ? undefined : sections.get(activeId);
   const spare = Object.entries(view.hostSettings).filter(([hostId, host]) => hostId !== view.localHostId && host.connected !== false)
     .map(([hostId]) => ({ hostId, pool: view.pools.find(pool => pool.hostId === hostId && pool.pool === "heavy") }))
     .map(({ hostId, pool }) => ({ hostId, free: pool && pool.mode?.admitting !== false ? pool.capacity - pool.leases.length : 0 })).filter(host => host.free > 0);
@@ -174,8 +182,8 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
     .flatMap(event => { const line = activityLine(event, view); return line ? [{ event, line }] : []; }).slice(0, 15);
   return <>
     {view.settingsWarnings?.map(message => <p key={message} role="alert" className="text-sm text-amber-700 dark:text-amber-400">{message}</p>)}
-    <div className="grid grid-cols-2 gap-3 xl:grid-cols-[2fr_1fr_1fr]">
-      <Tile label="This Mac" heading={`This Mac${view.localHostName && view.localHostName !== view.localHostId ? ` · ${view.localHostName}` : ""}`} className="col-span-2 xl:col-span-1" value={<span className="block text-lg">{machineState(view)}</span>}>
+    <div className={cn("grid grid-cols-2 gap-3", servers ? "md:grid-cols-3 xl:grid-cols-[2fr_1fr_1fr_1fr]" : "xl:grid-cols-[2fr_1fr_1fr]")}>
+      <Tile label="This Mac" heading={`This Mac${view.localHostName && view.localHostName !== view.localHostId ? ` · ${view.localHostName}` : ""}`} className={cn("col-span-2 xl:col-span-1", servers && "md:col-span-3")} value={<span className="block text-lg">{machineState(view)}</span>}>
         {latest && settings && <>
           <Meter label="Memory free" text={`Memory free ${Math.round(latest.memFreePct)}% · needs ${settings.memFreeMinPct}%`} value={latest.memFreePct} threshold={settings.memFreeMinPct} max={100} />
           <Meter label="Load (1 min)" text={`Load ${latest.load1.toFixed(1)} · limit ${settings.loadMax}`} value={latest.load1} threshold={settings.loadMax} max={Math.max(settings.loadMax * 1.25, latest.load1)} lowerIsBetter />
@@ -187,10 +195,20 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
         {perMachine.length > 1 && <ul className="space-y-0.5 tabular-nums">{perMachine.map(pool => <li key={pool.hostId}>{`${machine(view, pool.hostId)} · ${pool.leases.length}/${pool.capacity} in use`}</li>)}</ul>}
       </Tile>
       <Tile label="Local model" value={localValue}>{local?.leases.length ? local.leases.map(lease => `${view.titles[lease.holderThreadId] || "thread"}${lease.device ? ` · ${lease.device}` : ""}`).join(", ") : "No active jobs"}</Tile>
+      {servers && <Tile label="Servers summary" heading="Servers" className="col-span-2 md:col-span-1" value={`${servers.leases.length} of ${servers.capacity} in use`}>
+        {servers.queue.length} waiting
+      </Tile>}
     </div>
-    {[...sections].map(([name, pools]) => <section key={name} className="space-y-2">
-      <h2 className="pt-2 text-sm font-medium text-muted-foreground">{name}</h2>
-      <div className="grid gap-3">{pools.map(pool => {
+    {view.placementDay && <PlacementCard summary={view.placementDay} view={view} />}
+    {sections.size > 1 && <div role="group" aria-label="Machines" className="inline-flex max-w-full flex-wrap gap-1 rounded-lg bg-[var(--surface-recessed,color-mix(in_oklab,var(--muted)_55%,transparent))] p-1 text-muted-foreground">
+      {[...sections].map(([id, { name }]) => <Button key={id} type="button" variant="ghost" aria-pressed={id === activeId}
+        className="h-7 max-w-full px-3 py-1 aria-pressed:bg-background aria-pressed:shadow-xs aria-pressed:hover:bg-background" onClick={() => selectMachine(id)}>
+        <span className="truncate" title={name}>{name}</span>
+      </Button>)}
+    </div>}
+    {active && <section key={activeId} className="space-y-2">
+      <h2 className={sections.size > 1 ? "sr-only" : "pt-2 text-sm font-medium text-muted-foreground"}>{active.name}</h2>
+      <div className="grid gap-3">{active.pools.map(pool => {
       const idle = !pool.leases.length && !pool.queue.length && pool.mode?.admitting !== false;
       const free = pool.capacity === 0 ? "No slots configured" : pool.capacity === 1 ? "Slot free" : `All ${plural(pool.capacity, "slot")} free`;
       return <Card role="region" aria-label={poolTitle(pool, locals.length > 1, view)} key={`${pool.hostId}/${pool.pool}/${pool.device ?? ""}`} className="min-w-0 space-y-2 px-4 py-3 sm:px-5">
@@ -244,9 +262,8 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       </div>}
     </Card>;
     })}</div>
-    </section>)}
+    </section>}
     {view.pools.length === 0 && <p className={empty}>No machines to show.</p>}
-    {view.placementDay && <PlacementCard summary={view.placementDay} view={view} />}
     <Card className="p-4 sm:p-5"><details>
       <Summary className="text-sm font-medium">Recent activity · {events.length}</Summary>
       {events.length === 0 ? <p className={cn(empty, "mt-3")}>No recent activity.</p> : <ol className="mt-3 divide-y divide-border text-sm">{events.map(({ event, line }) => <li key={event.seq} className="flex items-baseline justify-between gap-3 py-2">

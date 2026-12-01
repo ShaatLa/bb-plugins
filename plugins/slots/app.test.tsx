@@ -557,6 +557,9 @@ const machines = (connected: boolean, remoteLeases = 0): StatusView => ({ ...fix
   hostSettings: { laptop: DEFAULT_SETTINGS, remote: remoteHost(connected) },
   leaseHosts: { laptop: { pools: ["heavy", "local-model"], name: "Work machine" }, remote: { pools: ["heavy"], name: "Build box" } },
   pools: [{ ...fixture.pools[1], device: "GPU-1" }, { hostId: "remote", pool: "heavy", capacity: 2, leases: Array.from({ length: remoteLeases }, (_, i) => ({ ...fixture.pools[0].leases[0], id: `r${i}`, hostId: "remote" })), queue: [] }, ...fixture.pools] });
+const switchMachine = async (slot: ReturnType<typeof render>, name: string) => {
+  fireEvent.click(await slot.findByRole("button", { name }));
+};
 
 test("a remote machine with no fresh reading shows no machine-check reason for queued work", async () => {
   const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 60_000, priority: "normal", createdAt: at - 90_000 } as const;
@@ -564,20 +567,21 @@ test("a remote machine with no fresh reading shows no machine-check reason for q
   const data = { ...view, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, queue: [queued] } : p),
     gates: { ...view.gates, remote: { streak: 0, awayStreak: 0, latest: { memFreePct: 1, load1: 99, passed: false, at: view.at - 61_000 }, lastCountedAt: view.at - 61_000 } } } as StatusView;
   const stale = render(() => ({ ok: true, data }));
+  await switchMachine(stale, "Build box");
   const region = await stale.findByRole("region", { name: "Heavy jobs · Build box" });
   expect(region.textContent).toContain("Next — waiting for a free slot");
   expect(region.textContent).not.toContain("machine check");
 });
 
-test("groups pool cards by machine: this Mac, devices, then other hosts", async () => {
+test("switches between this Mac, unlinked devices, and other hosts, one at a time", async () => {
   const slot = render(() => ({ ok: true, data: machines(false) }));
-  await slot.findByText("This Mac");
-  const sections = slot.container.querySelectorAll("section");
-  expect(Array.from(sections, section => [section.querySelector("h2")!.textContent, Array.from(section.querySelectorAll("h3"), h => h.textContent)])).toEqual([
-    ["This Mac", ["Heavy jobs", "Local model"]],
-    ["GPU-1 · local model device (not linked to a machine)", ["Local model"]],
-    ["Build box · offline", ["Heavy jobs"]],
-  ]);
+  const controls = await slot.findByRole("group", { name: "Machines" });
+  expect(within(controls).getAllByRole("button").map(button => button.textContent)).toEqual(["This Mac", "GPU-1 · unlinked", "Build box · offline"]);
+  expect(within(controls).getByRole("button", { name: "This Mac", pressed: true })).toBeTruthy();
+  expect(slot.getByRole("region", { name: "Heavy jobs" })).toBeTruthy();
+  expect(slot.queryByRole("region", { name: "Heavy jobs · Build box" })).toBeNull();
+  await switchMachine(slot, "Build box · offline");
+  expect(slot.queryByRole("region", { name: "Heavy jobs" })).toBeNull();
   expect(slot.getByRole("region", { name: "Heavy jobs · Build box" })).toBeTruthy();
   expect(slot.queryByText(/free heavy slot/)).toBeNull();
 });
@@ -595,24 +599,30 @@ test.each([
   const pool = await slot.findByRole("region", { name: "Heavy jobs" });
   if (hint) expect(within(pool).getByText(hint)).toBeTruthy();
   else expect(slot.queryByText(/free heavy slot/)).toBeNull();
+  await switchMachine(slot, connected ? "Build box" : "Build box · offline");
   expect(within(slot.getByRole("region", { name: "Heavy jobs · Build box" })).queryByText(/free heavy slot/)).toBeNull();
 });
 
-const local = ["This Mac", ["Heavy jobs", "Local model"]], device = ["GPU-1 · local model device (not linked to a machine)", ["Local model"]];
+const local = ["This Mac", ["Heavy jobs", "Local model"]] as const, device = ["GPU-1 · unlinked", ["Local model"]] as const;
 test.each([
   ["match", "Build box", "GPU-1 box", [local, device, ["Build box · offline", ["Heavy jobs"]], ["GPU-1 box", ["Heavy jobs"]]]],
   ["no match", "Build box", "GPU-10", [local, device, ["Build box · offline", ["Heavy jobs"]], ["GPU-10", ["Heavy jobs"]]]],
   ["two matching hosts", "GPU-1 Max", "gpu-1", [local, device, ["GPU-1 Max · offline", ["Heavy jobs"]], ["gpu-1", ["Heavy jobs"]]]],
-])("an unmapped device stays separate regardless of host name: %s", async (_, remoteName, otherName, expected) => {
+] as const)("an unmapped device stays separate regardless of host name: %s", async (_, remoteName, otherName, expected) => {
   const view = machines(false);
   const data: StatusView = { ...view, hostSettings: { ...view.hostSettings, other: remoteHost(true) },
     leaseHosts: { ...view.leaseHosts, remote: { pools: ["heavy"], name: remoteName }, other: { pools: ["heavy"], name: otherName } },
     pools: [...view.pools, { hostId: "other", pool: "heavy", capacity: 2, leases: [], queue: [] }] };
   const slot = render(() => ({ ok: true, data }));
-  await slot.findByText("This Mac");
-  expect(Array.from(slot.container.querySelectorAll("section"), section => [section.querySelector("h2")!.textContent, Array.from(section.querySelectorAll("h3"), h => h.textContent)])).toEqual(expected);
-  expect(slot.getByRole("region", { name: "Local model · GPU-1" })).toBeTruthy();
+  const controls = await slot.findByRole("group", { name: "Machines" });
   expect(slot.getByRole("region", { name: "Local model · this Mac" })).toBeTruthy();
+  expect(within(controls).getAllByRole("button").map(button => button.textContent)).toEqual(expected.map(([name]) => name));
+  for (const [name, headings] of expected) {
+    await switchMachine(slot, name);
+    expect(Array.from(slot.container.querySelectorAll("section h3"), h => h.textContent)).toEqual(headings);
+  }
+  await switchMachine(slot, device[0]);
+  expect(slot.getByRole("region", { name: "Local model · GPU-1" })).toBeTruthy();
 });
 
 
@@ -620,7 +630,8 @@ test("a mapped model device joins its configured machine and shows a barrier", a
   const view = machines(true);
   const data: StatusView = { ...view, deviceHosts: { "GPU-1": "remote" }, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, mode: { high: 2, withModel: 0, reason: "model-queued", admitting: false } } : p) };
   const slot = render(() => ({ ok: true, data }));
-  const section = (await slot.findByText("Build box")).closest("section")!;
+  await switchMachine(slot, "Build box");
+  const section = slot.container.querySelector("section")!;
   expect(within(section).getByText("Local model · GPU-1")).toBeTruthy();
   expect(within(section).getByText("No new heavy jobs: local model queued")).toBeTruthy();
   expect(slot.queryByText(/free heavy slot/)).toBeNull();
@@ -632,9 +643,10 @@ test("each machine's heavy section shows whether the owner is away and why", asy
     ? { ...p, presence: { away: true, idleMinutes: 23, extra: 2, reason: "no input 23 min" } }
     : { ...p, presence: { away: false, idleMinutes: 0, media: ["audio"], extra: 0, reason: "media playing (audio)" } }) };
   const slot = render(() => ({ ok: true, data }));
-  const remote = (await slot.findByText("Build box")).closest("section")!;
+  expect(await slot.findByText("Present: media playing (audio)")).toBeTruthy();
+  await switchMachine(slot, "Build box");
+  const remote = slot.container.querySelector("section")!;
   expect(within(remote).getByText("Away 23 min: 2 more heavy jobs allowed")).toBeTruthy();
-  expect(within(slot.getByText("This Mac").closest("section")!).getByText("Present: media playing (audio)")).toBeTruthy();
 });
 
 test("summary tiles add up every machine that can take work and every model device", async () => {
@@ -642,7 +654,7 @@ test("summary tiles add up every machine that can take work and every model devi
   const lease = { ...fixture.pools[0].leases[0], id: "m1", pool: "local-model", device: "GPU-1" } as const;
   const data: StatusView = { ...view, pools: view.pools.map(p => p.device === "GPU-1" ? { ...p, leases: [lease] } : p) };
   const slot = render(() => ({ ok: true, data }));
-  await slot.findByText("Build box");
+  await slot.findByRole("button", { name: "Build box" });
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots3 of 6 in use2 waitingThis Mac · 1/4 in useBuild box · 2/2 in use");
   expect(slot.getByRole("region", { name: "Local model" }).textContent).toBe("Local model1 of 2 in useQA checks · GPU-1");
 });
@@ -652,7 +664,7 @@ test("an offline machine is not counted in the heavy tile, but its queued reques
   const queued = { id: "request-r", hostId: "remote", pool: "heavy", threadId: "normal", job: "Build package", estMs: 60_000, priority: "normal", createdAt: at - 90_000 } as const;
   const data: StatusView = { ...view, pools: view.pools.map(p => p.hostId === "remote" ? { ...p, queue: [queued] } : p) };
   const slot = render(() => ({ ok: true, data }));
-  await slot.findByText("Build box · offline");
+  await slot.findByRole("button", { name: "Build box · offline" });
   expect(slot.getByRole("region", { name: "Heavy slots" }).textContent).toBe("Heavy slots1 of 4 in use3 waiting");
 });
 
@@ -683,12 +695,15 @@ test("shows why each heavy job runs here, the last 24 h share per machine and no
   expect(slot.getByLabelText("Why Plain job runs here").textContent).toBe("1m: it was started in a way that can only run hereBuild agent · 1m: it joined work already running here");
   const rows = (job: string) => slot.getByText(job).closest("li")!.textContent!;
   expect(rows("Sent job")).not.toContain("Why here");
-  expect(rows("Remote job")).not.toContain("Why here");
   expect(rows("Finished job")).not.toContain("Why here");
   expect(slot.container.textContent).not.toContain("+1 run");
   const day = await slot.findByRole("region", { name: "Heavy work in the last 24 hours" });
   expect(day.textContent).toBe("Heavy work · last 24 hThis Mac3 runs · 75%Studio1 run · 25%");
   expect(within(day).getByRole("img", { name: "75% of heavy runs" })).toBeTruthy();
+  expect(day.compareDocumentPosition(slot.getByRole("group", { name: "Machines" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  await switchMachine(slot, "Studio");
+  expect(rows("Remote job")).not.toContain("Why here");
+  expect(slot.getByRole("region", { name: "Heavy work in the last 24 hours" })).toBe(day);
   fireEvent.click(slot.getByText(/^Recent activity/));
   expect(slot.getByText("Ran on this Mac, though Studio had room: it asked to stay here")).toBeTruthy();
   expect(slot.getByText("Recent activity · 1")).toBeTruthy();
@@ -708,6 +723,7 @@ test("shows the service pool as Servers with its port, and its queue never waits
       queue: [{ id: "request-10", hostId: "laptop", pool: "service", threadId: "normal", job: "Second preview", estMs: 60_000, priority: "normal", createdAt: at - 1000 }] }],
     ports: [...fixture.ports, { hostId: "laptop", threadId: "owner", port: 41002, createdAt: at }] } }));
   const pool = await slot.findByRole("region", { name: "Servers" });
+  expect(slot.getByRole("region", { name: "Servers summary" }).textContent).toBe("Servers1 of 1 in use1 waiting");
   expect(pool.textContent).toContain("1 of 1 in use");
   expect(pool.textContent).toContain("Port 41002");
   expect(pool.textContent).toContain("Next — waiting for a free slot");
