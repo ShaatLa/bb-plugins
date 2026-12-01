@@ -7,6 +7,7 @@ import { PERSON_AUTHOR } from "./data.js";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
+import { Markdown } from "@get-bb/plugin-sdk/app";
 
 /** The three states of the owner's acknowledgement; `Changed since you read it` covers a Recap that was set again after he read an earlier one. */
 export function recapStateLabel(recap: PlanRecap): string {
@@ -45,6 +46,7 @@ export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskI
     }
   };
   const stale = staleFrom !== null && recap.revision !== staleFrom ? <p role="status" className="text-xs text-muted-foreground">{`The Recap changed; showing revision r${recap.revision}`}</p> : null;
+  const body = <Markdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
   if (recap.acknowledged)
     return (
       <section aria-label="Recap" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">
@@ -55,9 +57,9 @@ export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskI
           <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">Acknowledged</span>
         </button>
         {/* Rows from 0fr to 1fr animate the height; reduced motion switches at once. */}
-        <div data-testid="recap-body" aria-hidden={!open} className="grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
+        <div data-testid="recap-body" aria-hidden={!open} inert={!open} className="grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
           <div className="min-h-0 overflow-hidden">
-            <p className="whitespace-pre-wrap px-3 pb-3 [overflow-wrap:anywhere]">{recap.body}</p>
+            <div className="px-3 pb-3">{body}</div>
           </div>
         </div>
         {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "px-3 pb-2 text-xs text-destructive" : "px-3 pb-2 text-xs text-muted-foreground"}>{message.text}</p> : null}
@@ -71,8 +73,7 @@ export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskI
         <span role="status" data-testid="recap-state" className="text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
         <Button type="button" size="sm" className="ml-auto h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={() => void acknowledge()}>Acknowledge</Button>
       </div>
-      <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{recap.body}</p>
-      <p className="text-xs text-muted-foreground">For your information: work does not wait for you. If you disagree, write a comment or a plan note.</p>
+      {body}
       {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{message.text}</p> : null}
       {stale}
     </section>

@@ -42,6 +42,7 @@ describe("Recap block", () => {
       expect(recap.getByTestId("recap-state").textContent).toBe("Not read yet");
       expect(recap.getByRole("button", { name: "Acknowledge" })).toHaveProperty("disabled", false);
       expect(recap.queryByTestId("recap-badge")).toBeNull();
+      expect(recap.queryByText(/For your information/)).toBeNull();
       cleanup();
     }
   });
@@ -68,11 +69,13 @@ describe("Recap block", () => {
     expect(recap.queryByRole("button", { name: "Acknowledge" })).toBeNull();
     const body = recap.getByTestId("recap-body");
     expect(body.getAttribute("aria-hidden")).toBe("true");
+    expect(body.hasAttribute("inert")).toBe(true);
     expect(body.style.gridTemplateRows).toBe("0fr");
     const line = recap.getByRole("button", { expanded: false });
     fireEvent.click(line);
     // The height animates from 0fr to 1fr, and not under reduced motion.
     expect(body.getAttribute("aria-hidden")).toBe("false");
+    expect(body.hasAttribute("inert")).toBe(false);
     expect(body.style.gridTemplateRows).toBe("1fr");
     expect(body.className).toContain("transition-[grid-template-rows]");
     expect(body.className).toContain("motion-reduce:transition-none");

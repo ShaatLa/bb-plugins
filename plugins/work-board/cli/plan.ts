@@ -266,7 +266,7 @@ export function planCommands(deps: PlanCliDeps) {
       },
     }),
     "plan recap": cliCommand({
-      summary: "Strict planning: set, print or clear the plan's Recap, the technical note for the owner (what he gets and sees; out of scope; assumptions)",
+      summary: "Strict planning: set, print or clear the plan's Recap (what the owner gets and sees, scope limits, assumptions). Use short Markdown headings, sentences or bullets, and inline code for paths and commands. Skip tables.",
       positionals: [deps.keyPositional],
       options: {
         file: { type: "string", placeholder: "path", description: "Markdown file with the Recap, at most 4 KB" },
