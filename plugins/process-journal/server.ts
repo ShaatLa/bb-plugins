@@ -3,6 +3,7 @@ import { z } from "zod";
 import { automationOn, isOpen, methods, rpcContract, type Config, type Input, type Proposal, type ReviewStage } from "./contract";
 import { SecretDetectedError } from "./secret-guard";
 import { boardDisplayMigration, createStore, entryEditMigration, JournalError, requireCondition, versionOne } from "./store";
+import { registerRecoveryWait } from "./recovery-wait";
 import { deliverReviews } from "./review-delivery";
 import { createNoticeActionHandler, noticeActionContract, ownerNoticeMigration, type ManagerStatus } from "./notice-actions";
 import { reviewMigration, type ReviewIdentity } from "./reviews";
@@ -132,6 +133,7 @@ export default function plugin(bb: BbPluginApi) {
       if ((before.get() as { count: number }).count !== count) bb.realtime.publish(changed, {});
     } finally { busy = false; }
   }
+  registerRecoveryWait(bb);
   worker.recovery();
   store.reviews.recover();
   bb.background.schedule("process-journal", "* * * * *", tick);

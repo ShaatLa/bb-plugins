@@ -1,5 +1,5 @@
-import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { expect, it } from "vitest";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { expect, it, vi } from "vitest";
 import type { Entry, Proposal } from "./contract";
 import plugin from "./server";
 
@@ -352,4 +352,51 @@ it("advances an own proposal in incident-only mode without verifying a reviewer"
     expect(await cli("proposal-transition", incident)).toMatchObject({ exitCode: 0, body: { state: "applied" } });
     expect(requested).not.toContain(reviewerId);
   } finally { await harness.dispose(); }
+});
+
+it("lets BB hold a queued deadline notice behind recovery without sending it twice", async () => {
+  vi.useFakeTimers();
+  const projectId = "proj_example", threadId = "thr_example", pluginId = "process-journal";
+  const sendAt = Date.now() + 300_000;
+  const { bb, harness } = createFakePluginHost({ pluginId });
+  harness.sdk.stub("projects.get", async () => ({ id: projectId, name: "Example" }) as never);
+  harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: threadId, projectId, status: "error" }));
+  harness.sdk.stub("threads.queuedMessages.list", async () => [makeQueueEntry({
+    threadId, state: "failed_retrying", sendAt,
+    payload: { kind: "retry", attempt: 1, reason: "provider limit", retryOfTurnRequestId: "turn_example" },
+  })]);
+  try {
+    plugin(bb);
+    for (const [key, value] of Object.entries({ managers: [threadId], defaultManager: threadId, enabled: true })) {
+      await harness.callRpc("config.set", { projectId, key, value });
+    }
+    const deadlineAt = Date.now() + 20_000;
+    await harness.callRpc("entry.add", { projectId, title: "Missed check", failure: "Skipped", gap: "No owner",
+      proposal: { title: "Assign owner", hypothesis: "Assignment prevents misses", rollbackCondition: "Owner unavailable",
+        deadlineAt, metric: { definition: "Count misses" } } });
+
+    // The store captures Date.now when constructed. Keep its callable reference
+    // and move fake time across the deadline before the sweep.
+    const hook = harness.registrations.hooks["message.dispatch"]!;
+    const decisions: unknown[] = [];
+    harness.sdk.stub("threads.send", async () => {
+      decisions.push(await hook(makeMessageDispatchHookContext({
+        thread: { id: threadId, status: "error" }, originPluginId: pluginId, attempt: "start-turn",
+      })));
+      return {} as never;
+    });
+    vi.setSystemTime(deadlineAt + 1);
+    await harness.behavior.runSchedule("process-journal");
+    await harness.behavior.runSchedule("process-journal");
+    const calls = harness.sdk.callsTo("threads.send");
+    expect(calls).toHaveLength(1);
+    expect(decisions).toEqual([{ action: "wait", reason: expect.any(String), sendAt }]);
+    expect(calls[0]?.[0]).toMatchObject({
+      threadId, originPluginId: pluginId, mode: "queue-if-active",
+      input: [{ type: "text", text: expect.stringContaining("The proposal deadline has arrived") }],
+    });
+  } finally {
+    await harness.dispose();
+    vi.useRealTimers();
+  }
 });
