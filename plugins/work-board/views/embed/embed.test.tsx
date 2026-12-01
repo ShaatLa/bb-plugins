@@ -649,6 +649,24 @@ describe("Task requests from a board host", () => {
     } finally { second.cleanup(); }
   });
 
+  it("opens non-route links separately inside the thread overlay", async () => {
+    const { host, cleanup } = mount({ "data-thread-id": "thr_1" });
+    const open = vi.spyOn(window, "open").mockReturnValue(null);
+    const initialUrl = window.location.href;
+    try {
+      await waitFor(() => expect(showsBoard(host)).toBe(true));
+      const root = host.querySelector<HTMLElement>('[data-bb-plugin="work-board"]')!;
+      for (const href of ["/api/v1/plugins/work-board/http/attachments/download?attachmentId=example", "/foo"]) {
+        const link = root.appendChild(Object.assign(document.createElement("a"), { href, textContent: "link" }));
+        expect(fireEvent.click(link)).toBe(false);
+        expect(open).toHaveBeenLastCalledWith(new URL(href, initialUrl).href, "_blank", "noopener");
+      }
+      expect(open).toHaveBeenCalledTimes(2);
+      expect(window.location.href).toBe(initialUrl);
+      expect(showsBoard(host)).toBe(true);
+    } finally { open.mockRestore(); cleanup(); }
+  });
+
   it("opens task and plan links clicked inside the board in place, and the Plan card's plan too", async () => {
     const { host, cleanup } = mount({ "data-thread-id": "thr_1" }, {
       listProjects: () => ({ projects: boardRpc().listProjects().projects.map((project) => ({ ...project, planning: "required" })) }),

@@ -1,3 +1,4 @@
+import { useMarkdownLinkClick } from "../components/markdown-links";
 import { useEffect, useRef, useState } from "react";
 import { Editor, isNodeSelection, type ChainedCommands } from "@tiptap/core";
 import { BubbleMenuPlugin } from "@tiptap/extension-bubble-menu";
@@ -239,6 +240,7 @@ export function TasksEditor({
   onEditorReady,
   className,
 }: TasksEditorProps) {
+  const openLink = useMarkdownLinkClick();
   const rootRef = useRef<HTMLDivElement>(null);
   const wrapperRef = useRef<HTMLDivElement>(null);
   const bubbleRef = useRef<HTMLDivElement>(null);
@@ -664,7 +666,7 @@ export function TasksEditor({
           ))}
         </div>
       ) : null}
-      <div ref={rootRef} className="bb-work-board-editor-surface min-w-0" />
+      <div ref={rootRef} className="bb-work-board-editor-surface min-w-0" onClickCapture={openLink} onAuxClickCapture={openLink} />
       {mention && mention.items.length > 0 ? (
         <div
           role="listbox"

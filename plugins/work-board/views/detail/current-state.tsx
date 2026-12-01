@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { Markdown } from "@get-bb/plugin-sdk/app";
+import { WorkBoardMarkdown } from "../../components/markdown-links";
 import { Button } from "@/components/ui/button";
 import { Textarea } from "@/components/ui/textarea";
 import type { Task } from "../../shared/contract";
@@ -56,7 +56,7 @@ export function CurrentState({ task }: { task: Task }) {
       ) : task.progressNote ? (
         <>
           <p className="text-xs text-muted-foreground">updated {task.progressUpdatedAt} by <ActorLabel name={task.progressUpdatedBy ?? "You"} /></p>
-          <Markdown content={task.progressNote} className="text-sm [overflow-wrap:anywhere]" />
+          <WorkBoardMarkdown content={task.progressNote} className="text-sm [overflow-wrap:anywhere]" />
         </>
       ) : (
         <p className="text-sm text-muted-foreground">No current state yet</p>

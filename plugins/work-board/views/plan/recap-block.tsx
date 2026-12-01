@@ -7,7 +7,7 @@ import { PERSON_AUTHOR } from "./data.js";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
-import { Markdown } from "@get-bb/plugin-sdk/app";
+import { WorkBoardMarkdown } from "../../components/markdown-links";
 
 /** The three states of the owner's acknowledgement; `Changed since you read it` covers a Recap that was set again after he read an earlier one. */
 export function recapStateLabel(recap: PlanRecap): string {
@@ -46,7 +46,7 @@ export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskI
     }
   };
   const stale = staleFrom !== null && recap.revision !== staleFrom ? <p role="status" className="text-xs text-muted-foreground">{`The Recap changed; showing revision r${recap.revision}`}</p> : null;
-  const body = <Markdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
+  const body = <WorkBoardMarkdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
   if (recap.acknowledged)
     return (
       <section aria-label="Recap" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">

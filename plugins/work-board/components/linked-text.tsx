@@ -1,4 +1,5 @@
-import { experimental_copyToClipboard, Markdown } from "@get-bb/plugin-sdk/app";
+import { experimental_copyToClipboard } from "@get-bb/plugin-sdk/app";
+import { WorkBoardMarkdown, useMarkdownLinkClick } from "./markdown-links";
 import { BbLink } from "./bb-link";
 import { Fragment, useEffect, useState, type ReactNode } from "react";
 import { Icon } from "@/components/ui/icon";
@@ -93,6 +94,7 @@ function CopyCode({ code, labeled = false }: { code: string; labeled?: boolean }
 
 /** Plain text with native bb references, web links, and copyable inline code. */
 export function LinkedText({ text, copy = true }: { text: string; copy?: boolean }) {
+  const openLink = useMarkdownLinkClick();
   const parts = spans(text);
   // Keys are looked up in plain text only, never in code or a link label; a card's key then links in place.
   const lookup = useTaskKeys(parts.flatMap((span) => span.kind === "text" ? findTaskKeys(span.text).map((range) => range.key) : []));
@@ -119,9 +121,8 @@ export function LinkedText({ text, copy = true }: { text: string; copy?: boolean
         {copy && <CopyCode code={span.code} />}
       </Fragment>
     : span.kind === "text" ? <Fragment key={index}>{withKeys(span.text)}</Fragment>
-    : span.kind === "thread" ? <Markdown key={index} content={span.text} className="inline [&_p]:inline" />
+    : span.kind === "thread" ? <WorkBoardMarkdown inline key={index} content={span.text} className="inline [&_p]:inline" />
     : span.kind !== "link" ? <Fragment key={index}>{span.text}</Fragment>
-    // An in-app path stays a plain anchor, so the task-link interceptor opens it in bb.
-    : span.app ? <a key={index} href={span.href} className={LINK_CLASS}>{span.label}</a>
-    : <BbLink key={index} href={span.href} className={LINK_CLASS}>{span.label}</BbLink>)}</>;
+    : span.app ? <a key={index} href={span.href} onClickCapture={openLink} onAuxClickCapture={openLink} className={LINK_CLASS}>{span.label}</a>
+    : <BbLink key={index} href={span.href} onClickCapture={openLink} onAuxClickCapture={openLink} target="_blank" rel="noopener" className={LINK_CLASS}>{span.label}</BbLink>)}</>;
 }

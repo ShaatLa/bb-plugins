@@ -11,6 +11,7 @@ import { isActiveThread } from "./meta.js";
 import { DependenciesSection } from "./dependencies";
 import { ClaimsLine } from "../../components/claims-line";
 import { TaskCostSection } from "../../components/task-cost";
+import { AttachmentLinkPreview, useAttachmentLinkPreview } from "../../components/markdown-links";
 import { PrLinksProvider, PullRequestsSection } from "../../components/pr-links";
 import { ArchiveTaskControl } from "../../components/archive-task-control";
 import { useTaskStatuses } from "../../shell/task-statuses.js";
@@ -23,7 +24,7 @@ import {
 } from "react";
 import { HugeiconsIcon } from "@hugeicons/react";
 import SmilePlusIcon from "@hugeicons/core-free-icons/SmilePlusIcon";
-import type { Task, TaskThread } from "../../shared/contract.js";
+import type { Attachment, Task, TaskThread } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import {
   experimental_copyToClipboard,
@@ -43,7 +44,7 @@ import { TasksEditor } from "../../editor/tasks-editor.js";
 import { TaskActivity } from "../activity/task-activity.js";
 import { QuestionsSection } from "./questions";
 import { QuestionCount, RecapRequest, useQuestionCounts } from "../../components/question-count";
-import { AttachmentsGrid, uploadAttachment } from "./attachments.js";
+import { AttachmentsGrid, Lightbox, uploadAttachment } from "./attachments.js";
 import {
   createDescriptionSaver,
   type DescriptionSaver,
@@ -410,6 +411,8 @@ function TaskDetail({
     [task.id],
     { relevantTaskIds: [task.id] },
   );
+  const [linkedImage, setLinkedImage] = useState<Attachment | null>(null);
+  const previewLink = useAttachmentLinkPreview(attachments.data, setLinkedImage);
   // Reloads that began with an attachment on screen; the PR follow-up reads the accepted result below.
   // Loads that begin without one (first load, first attachment) are covered by the PR query becoming enabled.
   const hasThreadsRef = useRef(false);
@@ -630,6 +633,7 @@ function TaskDetail({
 
   return (
     <PrLinksProvider taskId={task.id}>
+    <AttachmentLinkPreview.Provider value={previewLink}>
     <div ref={layoutRef} className="@container flex min-h-full flex-col bg-surface-recessed-solid p-3">
       <div data-wide={String(wide === true)} className="group flex flex-1 flex-col items-stretch rounded-lg border border-border bg-card shadow-2xs data-[wide=true]:flex-row">
         <div className="mx-auto w-full min-w-0 max-w-[72rem] flex-1 px-7 pb-16 pt-8 group-data-[wide=true]:px-4 group-data-[wide=true]:@[45rem]:px-7 @3xl:pl-13 @3xl:pr-8 @3xl:pt-11">
@@ -824,6 +828,8 @@ function TaskDetail({
       </div>
       <DetailToasts toasts={toasts} onDismiss={dismiss} />
     </div>
+    {linkedImage && <Lightbox attachment={linkedImage} onClose={() => setLinkedImage(null)} />}
+    </AttachmentLinkPreview.Provider>
     </PrLinksProvider>
   );
 }

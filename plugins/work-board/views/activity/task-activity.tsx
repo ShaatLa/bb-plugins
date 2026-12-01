@@ -15,7 +15,8 @@ import {
 import { cn } from "@/lib/utils";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { TasksEditor } from "../../editor/tasks-editor.js";
-import { Markdown, experimental_saveFile, useBbNavigate, useRealtime } from "@get-bb/plugin-sdk/app";
+import { AttachmentLinkPreview, WorkBoardMarkdown, useAttachmentLinkPreview } from "../../components/markdown-links";
+import { experimental_saveFile, useBbNavigate, useRealtime } from "@get-bb/plugin-sdk/app";
 import {
   useMentionItems,
   useTasksQuery,
@@ -364,6 +365,7 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
   const navigation = useTasksNavigation();
   const openThread = useOpenThread();
   const [lightbox, setLightbox] = useState<Attachment | null>(null);
+  const previewLink = useAttachmentLinkPreview(attachments, setLightbox);
   const editorMentions = /\]\(bb(?:task|thread):\/\//.test(comment.body);
   const mixed = editorMentions && hasNativeThreadReference(comment.body);
   const mentions = editorMentions && !mixed;
@@ -391,6 +393,7 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
             {formatRelativeTime(comment.createdAt, nowMs)}
           </time>
         </div>
+        <AttachmentLinkPreview.Provider value={previewLink}>
         {mentions ? (
           <TasksEditor
             value={comment.body}
@@ -402,11 +405,12 @@ export function CommentCard({ entry, nowMs }: { entry: FeedEntry; nowMs: number 
             onOpenTask={(taskKey) => navigation.go({ kind: "task", taskKey })}
           />
         ) : (
-          <Markdown
+          <WorkBoardMarkdown
             content={withTaskKeyLinks(withNativeThreadMentions(comment.body, window.location.origin, mixed), resolved)}
             className="text-sm [overflow-wrap:anywhere]"
           />
         )}
+        </AttachmentLinkPreview.Provider>
         {attachments.length > 0 ? (
           <AttachmentTracks
             attachments={attachments}

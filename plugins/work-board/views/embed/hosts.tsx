@@ -1,3 +1,4 @@
+import { openSeparateLink, separateLinkUrl } from "../../components/markdown-links";
 import { useEffect, useMemo, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { TASK_TAB, ThreadBoard, type OpenTaskRequest } from "./index.js";
@@ -78,7 +79,7 @@ function HostedBoard({ host }: { host: Host }) {
         setOpen({ ...task, sequence: ++sequence.current });
         return;
       }
-      if (!/^https?:\/\//i.test(url)) return;
+      if (!anchor || separateLinkUrl(anchor) || !/^https?:\/\//i.test(url)) return;
       const request = new CustomEvent(HOST_OPEN_URL_EVENT, { bubbles: true, cancelable: true, detail: { url } });
       element.dispatchEvent(request);
       if (!request.defaultPrevented) return;
@@ -89,7 +90,7 @@ function HostedBoard({ host }: { host: Host }) {
     return () => element.removeEventListener("click", onClick, true);
   }, []);
   // bb scopes Work Board's stylesheet to nodes marked with its plugin id; the host node belongs to another plugin.
-  return <div ref={root} data-bb-plugin="work-board" className="h-full min-h-0"><ThreadBoard threadId={host.threadId} target={target} /></div>;
+  return <div ref={root} data-bb-plugin="work-board" className="h-full min-h-0" onClick={(event) => openSeparateLink(event)} onAuxClick={(event) => openSeparateLink(event)}><ThreadBoard threadId={host.threadId} target={target} /></div>;
 }
 
 function taskLink(href: string): { taskKey: string; view: "plan" | undefined } | null {
