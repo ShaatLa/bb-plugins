@@ -107,7 +107,7 @@ export function useSteadyError<E>(error: E | null | undefined, ms = 3000): E | n
 export function useAgentHubBadge() {
   const { data } = useQuery({ contract: rpcContract, method: 'counts', input: {} });
   const { threads } = experimental_useSidebarThreads();
-  const failed = threads.filter(thread => thread.status === 'error' && !thread.isHidden && thread.archivedAt == null).length;
+  const failed = new Set(threads.filter(thread => thread.status === 'error' && !thread.isHidden && thread.archivedAt == null).map(thread => thread.id)).size;
   const count = data?.inbox ?? 0;
   const unread = `${count} unread answers and questions for you`;
   if (failed) return { count: failed, tone: 'critical' as const, label: `${failed} failed ${failed === 1 ? 'thread' : 'threads'}${count ? `, ${unread}` : ''}` };

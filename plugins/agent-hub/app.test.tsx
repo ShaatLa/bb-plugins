@@ -228,7 +228,9 @@ it('marks current visible thread failures on the nav badge', async () => {
   const useBadge = app.navPanels[0]!.experimental_useBadge!;
   function Badge() { const badge = useBadge(); return <span data-tone={badge?.tone}>{badge?.label}</span>; }
   const threads = [
-    { id:'thr_failed', status:'error', archivedAt:null },
+    { id:'thr_example_parent', status:'idle', archivedAt:null },
+    { id:'thr_failed', parentThreadId:'thr_example_parent', status:'error', archivedAt:null },
+    { id:'thr_failed', parentThreadId:'thr_example_parent', status:'error', archivedAt:null },
     { id:'thr_hidden', status:'error', archivedAt:null, isHidden:true },
     { id:'thr_archived', status:'error', archivedAt:1 },
     { id:'thr_recovered', status:'idle', archivedAt:null },

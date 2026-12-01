@@ -759,15 +759,14 @@ it('keeps the contact list and hides the previous conversation while switching',
 });
 it('wraps a contact in bb’s thread menu when bb lists the thread', async () => {
   const idle = { projectId:'pr_one', parentThreadId:null, parentNotifications:'all', archivedAt:null, pinnedAt:null, sectionId:null, isUnread:false, status:'idle', runtimeStatus:'idle', queuedWork:'none', hasPendingInteraction:false, indicator:'none', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false }, environment:{ id:'env', path:'/x' } };
-  // The contact itself is idle; its running sub-thread makes it busy, as a collapsed row does in bb's sidebar.
+  // A collapsed contact represents its own thread, even while a child runs.
   const thread = { ...idle, id:'thr_one' } as any, child = { ...idle, id:'thr_child', parentThreadId:'thr_one', runtimeStatus:'active', indicator:'runtime' } as any;
   const slot = renderSlot({ component: Inbox }, {}, { rpc: { recipients: () => ({ recipients: [one, { ...one, threadId:'thr_other', threadTitle:'Other' }] }), list: () => ({ items:[base], nextCursor:null }) }, sidebarThreads: { threads:[thread, child] } } as any);
   const menus = await slot.findAllByTestId('bb-thread-actions-context-menu');
   expect(menus.map(menu => menu.getAttribute('data-thread-id'))).toEqual(['thr_one']);
   expect(within(menus[0]!).getByRole('option').textContent).toContain('One');
   expect(within(slot.getByRole('listbox', { name:'Recipients' })).getAllByRole('option')).toHaveLength(2);
-  expect(within(menus[0]!).getByRole('option').querySelector('[data-thread-status-glyph="runtime"]')).toBeTruthy();
-  expect(slot.container.querySelectorAll('[data-thread-status-glyph]')).toHaveLength(1);
+  expect(within(menus[0]!).getByRole('option').querySelector('[data-thread-status-glyph]')).toBeNull();
 });
 it('groups contacts under project headers when the setting is on', async () => {
   const rows = [{ ...one, threadId:'thr_a', threadTitle:'A', projectId:'pa', projectName:'Acme' }, { ...one, threadId:'thr_b', threadTitle:'B', projectId:'pb', projectName:'Plugins' }, { ...one, threadId:'thr_c', threadTitle:'C', projectId:'pa', projectName:'Acme' }];

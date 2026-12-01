@@ -443,7 +443,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   };
   const { select: setSelected, setWorking } = useContactSelection();
   const selected = threadId;
-  const contacts = useContacts(selected), { recipients, statusOf, descendants, ownWorking } = contacts;
+  const contacts = useContacts(selected), { recipients, descendants, ownWorking } = contacts;
   // Archiving or deleting the open thread (here or in bb) drops it from the sidebar; the chat closes with it.
   const seenOpen = useRef<string | null>(null);
   useEffect(() => { if (!selected) return; if (sidebarThreads.some(t => t.id === selected)) seenOpen.current = selected; else if (seenOpen.current === selected) { seenOpen.current = null; setSelected(undefined); } }, [selected, sidebarThreads]);
@@ -793,14 +793,15 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   useEffect(() => { if (!selected || !visible || !queue.length) return; const timer = setInterval(() => setQueueVersion(n => n + 1), scheduledQueue ? 5000 : 30000); return () => clearInterval(timer); }, [selected, visible, queue.length > 0, scheduledQueue]);
   const openThread = sidebarThreads.find(t => t.id === selected);
   const current = recipients?.recipients.find(r => r.threadId === selected) ?? { threadTitle: openThread?.title ?? pages.flatMap(page => page.items).find(item => item.threadId === selected)?.threadTitle, projectId: openThread?.projectId, projectName: projects.find(p => p.id === openThread?.projectId)?.name, unread: 0 };
-  const working = openThread ? statusOf(openThread).isWorking : false;
+  const subSessionsWorking = !!openThread && descendants(openThread.id).some(ownWorking);
+  const working = !!openThread && (ownWorking(openThread) || subSessionsWorking);
   // bb's composer offers Stop only while the chat's own turn runs; background commands, workflows and sub-threads keep the robot, not the button.
   const turnRunning = ['active', 'provisioning', 'starting', 'stopping', 'waiting-for-host'].includes(openThread?.runtimeStatus ?? '');
   const cost = useThreadCost(selected, working);
   useEffect(() => setWorking(working), [selected, working]);
   // What the agent does right now picks the robot's scene (thinking, typing, terminal, fixing, searching, reading, waiting).
   // Its turn over while sub-sessions still run, the agent is waiting on them, not resting.
-  const agent = useAgentActivity(selected, working, visible), waitingOnSubs = agent.activity === 'rest' && !agent.ended && !!openThread && descendants(openThread.id).some(ownWorking), activity = waitingOnSubs ? 'wait' : agent.activity, activityLabel = waitingOnSubs ? 'Waiting for subagents' : agent.label;
+  const agent = useAgentActivity(selected, working, visible), waitingOnSubs = agent.activity === 'rest' && !agent.ended && subSessionsWorking, activity = waitingOnSubs ? 'wait' : agent.activity, activityLabel = waitingOnSubs ? 'Waiting for subagents' : agent.label;
   // The model of the open chat, as bb's composer shows it: the thread keeps none, each turn request carries its execution.
   const [execution, setExecution] = useState<{ threadId: string; value: ExperimentalProviderModelPickerValue } | null>(null);
   const [permission, setPermission] = useState<{ threadId: string; value: ExperimentalPermissionModePickerProps['value'] } | null>(null);

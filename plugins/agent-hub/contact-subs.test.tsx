@@ -124,17 +124,24 @@ it('dims sub-sessions like contacts, except one that asks the owner', async () =
   const row = await subRow(asking.slot, 'Child');
   expect(row).not.toContain('opacity-50'); expect(row).not.toContain('opacity-80');
 });
-it('keeps a failed sub-session visible and prominent under a collapsed contact', async () => {
-  const { slot } = setup(false, false, parent, [], { status: 'error' });
-  const subs = await slot.findByRole('list', { name: 'Sub-sessions of Parent' });
-  expect(within(subs).getByRole('img', { name: 'Failed' }).classList.contains('text-destructive')).toBe(true);
-  expect(slot.getByRole('img', { name: 'Sub-session failed' }).classList.contains('text-destructive')).toBe(true);
-  expect(within(subs).getByText('Child').closest('button')!.className.split(' ')).not.toContain('opacity-50');
+it('marks a failed grandchild on its own row under collapsed ancestors', async () => {
+  const nested = { ...idle, id: 'thr_example_failed', title: 'Failed child', parentThreadId: child, status: 'error' };
+  for (const sidebar of [false, true]) {
+    const { slot } = setup(false, sidebar, parent, [], {}, {}, [nested]);
+    const subs = within(await slot.findByRole('list', { name: 'Sub-sessions of Parent' }));
+    const failed = subs.getByText('Failed child').closest('button')!;
+    expect(within(failed).getByRole('img', { name: 'Failed' }).classList.contains('text-destructive')).toBe(true);
+    expect(failed.classList).not.toContain('opacity-50');
+    expect(within(subs.getByText('Child').closest('button')!).queryByRole('img', { name: /failed/i })).toBeNull();
+    expect(within(slot.getByRole('option', { name: /Parent/ })).queryByRole('img', { name: /failed/i })).toBeNull();
+    slot.unmount();
+  }
 });
-it('still rolls a sub-session\'s work up to its parent, without its question', async () => {
+it('shows a working or asking sub-session without giving its status to the contact', async () => {
   const { slot } = setup(false, false, parent, [], { hasPendingInteraction: true, status: 'active', runtimeStatus: 'active', indicator: 'runtime' });
-  await slot.findByRole('list', { name: 'Sub-sessions of Parent' });
-  expect(slot.getByRole('option', { name: /Parent/ }).querySelector('[data-thread-status-glyph]')?.getAttribute('data-thread-status-glyph')).toBe('runtime');
+  const subs = within(await slot.findByRole('list', { name: 'Sub-sessions of Parent' }));
+  expect(subs.getByRole('img', { name: 'Asking you' })).toBeTruthy();
+  expect(slot.getByRole('option', { name: /Parent/ }).querySelector('[data-thread-status-glyph]')).toBeNull();
 });
 it('shows the question mark, not the working spinner, on a sub-session that asks while it works', async () => {
   const { slot } = setup(false, false, parent, [child], { status: 'active', runtimeStatus: 'active', indicator: 'runtime' });
@@ -200,11 +207,11 @@ it('keeps an unread or asking sub-session listed under a collapsed row, with its
     cleanup(); localStorage.clear();
   }
 });
-it('shows the work of a hidden sub-session on its collapsed row', async () => {
+it('keeps work of a hidden sub-session off its ancestor row', async () => {
   localStorage.setItem(closedKey, JSON.stringify([child]));
   const { slot } = setup(true, false, parent, [], {}, {}, [{ ...deeper[0], status: 'active', runtimeStatus: 'active', indicator: 'runtime' }]);
   const row = within((await slot.findByText('Child')).closest('li')!);
-  expect(slot.queryByText('Nested')).toBeNull(); expect(row.getByRole('img', { name: 'Working' })).toBeTruthy();
+  expect(slot.queryByText('Nested')).toBeNull(); expect(row.queryByRole('img', { name: 'Working' })).toBeNull();
 });
 it('lists an unread grandchild with the path to it under a collapsed contact and a collapsed row', async () => {
   localStorage.setItem(closedKey, JSON.stringify([nested]));
