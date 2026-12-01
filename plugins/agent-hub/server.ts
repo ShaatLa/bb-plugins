@@ -1,6 +1,6 @@
 import { needsMigration, migrateAnswers, migrationStatus } from './migration';
 import { createConfig } from './config';
-import { mentionsForText, threadToken } from './mentions';
+import { mentionsForText, noticeChildren, threadToken } from './mentions';
 import { createHash, randomUUID } from 'node:crypto';
 import type { BbPluginApi } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
@@ -224,17 +224,21 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     const ids = [...new Set(rows.filter(r=>!r.thread_deleted && r.thread_id!==NOTICE_THREAD).map(r=>r.thread_id as string))];
     if (ids.length) for (const t of await displayThreads(ids)) titles.set(t.id,t.title ?? t.id);
     // Update captions name the child or sender thread; one that left the sidebar (archived) is looked up by id.
-    const sources = [...new Set(rows.filter(r=>r.trigger_kind==='system' || r.trigger_kind==='agent').map(r=>r.trigger_source as string|null).filter((id):id is string=>!!id && !titles.has(id)))];
+    // Older child-failure rows have no trigger_source, even though their notice names the child.
+    const sourceIds = rows.map(row => row.trigger_kind === 'system'
+      ? noticeChildren(row.question).ids[0] ?? row.trigger_source as string | null
+      : row.trigger_kind === 'agent' ? row.trigger_source as string | null : null);
+    const sources = [...new Set(sourceIds.filter((id): id is string => !!id && !titles.has(id)))];
     if (sources.length) for (const t of await displayThreads(sources)) titles.set(t.id,t.title ?? t.id);
     await Promise.all(sources.filter(id=>!titles.has(id)).map(id=>bb.sdk.threads.get({threadId:id}).then(t=>{titles.set(id,t.title ?? id); threadCache.set(id,{expires:Date.now()+30000,thread:{id:t.id,title:t.title,projectId:t.projectId}});},()=>{})));
     const names = new Map<string,string>();
     if (rows.some(r=>r.project_id)) for (const p of await displayProjects()) names.set(p.id,p.name);
     const notices = new Map((rows.length ? db.prepare(`SELECT id,source,manager_thread_id,bytes,length(body) AS chars,actions,pending,settled_at,settled_by FROM notices WHERE id IN (${rows.map(()=>'?').join(',')})`).all(...rows.map(r=>r.id)) as NoticeRow[] : []).map(n=>[n.id,{source:n.source,managerThreadId:n.manager_thread_id,bytes:n.bytes,truncated:n.chars>NOTICE_PREVIEW,
       actions:(JSON.parse(n.actions ?? '[]') as NoticeAction[]).map(({method:_,...action})=>action),pending:n.pending ? {action:(JSON.parse(n.pending) as Pending).action,at:(JSON.parse(n.pending) as Pending).at,unknown:!noticeRuns.has(n.id)} : null,settledAt:n.settled_at,settledBy:n.settled_by}]));
-    const items: Item[] = rows.map(row => {
+    const items: Item[] = rows.map((row, index) => {
       const value: Row = {};
       for (const [key,v] of Object.entries(row)) if (key !== 'dedupe_key' && key !== 'list_at' && key !== 'failure_title') value[key.replace(/_([a-z])/g,(_,c:string)=>c.toUpperCase())]=v;
-      return itemSchema.parse({...value,notice:notices.get(row.id) ?? null,attachments:JSON.parse(row.attachments),snoozedUntil:row.snoozed_until,declinedAt:row.declined_at,failedAt:row.failed_at,failureReason:row.failure_reason,...(row.failure_title ? {failureTitle:row.failure_title} : {}),interruptedAt:row.interrupted_at,likelyInterim:!!row.likely_interim,asks:!!row.asks,chatAsked:!!row.chat_asked,options:row.options===null ? null : JSON.parse(row.options),questions:row.questions===null ? null : JSON.parse(row.questions),recommended:row.recommended,recommendReason:row.recommend_reason,taskKey:row.task_key,trigger:row.trigger_kind ? {kind:row.trigger_kind,sourceId:row.trigger_source,sourceTitle:row.trigger_source ? titles.get(row.trigger_source) ?? null : null} : null,pinned:!!row.pinned,threadDeleted:!!row.thread_deleted,threadTitle:titles.get(row.thread_id) ?? null,projectName:names.get(row.project_id) ?? null});
+      return itemSchema.parse({...value,notice:notices.get(row.id) ?? null,attachments:JSON.parse(row.attachments),snoozedUntil:row.snoozed_until,declinedAt:row.declined_at,failedAt:row.failed_at,failureReason:row.failure_reason,...(row.failure_title ? {failureTitle:row.failure_title} : {}),interruptedAt:row.interrupted_at,likelyInterim:!!row.likely_interim,asks:!!row.asks,chatAsked:!!row.chat_asked,options:row.options===null ? null : JSON.parse(row.options),questions:row.questions===null ? null : JSON.parse(row.questions),recommended:row.recommended,recommendReason:row.recommend_reason,taskKey:row.task_key,trigger:row.trigger_kind ? {kind:row.trigger_kind,sourceId:row.trigger_source,sourceTitle:sourceIds[index] ? titles.get(sourceIds[index]!) ?? null : null} : null,pinned:!!row.pinned,threadDeleted:!!row.thread_deleted,threadTitle:titles.get(row.thread_id) ?? null,projectName:names.get(row.project_id) ?? null});
     });
     const last = rows.at(-1);
     const first = rows[0], newer = first && (p.anchor !== undefined || p.after) && db.prepare(`SELECT 1 FROM items WHERE thread_id=? AND (${at}>? OR (${at}=? AND id>?)) LIMIT 1`).get(p.threadId,first.list_at,first.list_at,first.id);

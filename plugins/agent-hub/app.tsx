@@ -26,6 +26,7 @@ import { Input } from './components/ui/input';
 import { Select, SelectTrigger, SelectValue, SelectContent, SelectItem } from './components/ui/select';
 import { WorkLog } from './work-log';
 import { RobotLoader } from './robot-loader';
+import { noticeChildren } from './mentions';
 import { AgentMarkdown } from './inline-vis';
 import { deliveryError } from './delivery';
 import { useStoredState } from './lib/stored-state';
@@ -186,14 +187,6 @@ export function usePluginBrand(id: string | null) {
 }
 // A message someone other than the owner or this agent put into the thread has one header: an icon, the sender, an optional verb and
 // the time. bb's own rows are the model: "Message from" another thread or a plugin, "… finished"/"failed" for a child, a script's tag.
-const SYSTEM_NOTICE = /@thread:(thr_[\w-]+) (completed|failed)\b/g;
-// A child-outcome batch can contain both successful and failed children.
-export const noticeChildren = (text: string) => {
-  const children = [...text.matchAll(SYSTEM_NOTICE)];
-  const ids = [...new Set(children.map(child => child[1]!))];
-  const failures = new Set(children.filter(child => child[2] === 'failed').map(child => child[1]!)).size;
-  return { ids, failures };
-};
 // The text under the header, without bb's [bb message from …] header, a bb notice's own "@thread:… completed:" line or the sender's own
 // leading [tag] (its name or role, which the header already says); a tag that starts with a task key is content and stays, as do links and checkboxes.
 export function unlabel(text: string) {
@@ -386,7 +379,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   const bare = chat && item.kind === 'update' && !item.answer;
   const iconProps = (text: string) => ({ 'aria-label': text, title: text, variant: 'ghost' as const, className: 'size-6 px-0 [&_[data-icon-root]]:size-[13px] [@media(hover:none)]:size-8' });
   // In the chat every clamped body (owner bubble, agent text, incoming quote) expands from this icon at the left of its message's action row.
-  const expandButton = (clamped || expanded) && <Button size="sm" {...iconProps(expanded ? 'Show less' : 'Show more')} aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden /></Button>;
+  const expandButton = (clamped || expanded) && <Button size="sm" {...iconProps(expanded ? 'Show less' : 'Show more')} data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden /></Button>;
   // Always visible on touch screens, where there is no hover.
   const rowFade = 'text-muted-foreground opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100';
   const unread = group.some(isUnread), card = useRef<HTMLLIElement>(null);

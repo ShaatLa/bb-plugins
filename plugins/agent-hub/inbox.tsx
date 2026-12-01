@@ -7,7 +7,7 @@ import { COMPOSE_KEY, DRAFTS_EVENT } from './drafts';
 import { QuestionStack } from './question-stack';
 import { ContactsList, useContacts, WARM_CHAT } from './contacts';
 import { JUMP_EVENT, takeJump, useContactSelection } from './open-chat';
-import { mentionsForText } from './mentions';
+import { mentionsForText, noticeChildren } from './mentions';
 import { watchJumps } from './jump-log';
 import { PendingInteractions, usePendingInteractionRows } from './interactions';
 import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
@@ -23,7 +23,7 @@ import { CSS as DndCSS } from '@dnd-kit/utilities';
 import { ContextRing, type ContextUsage } from './context-ring';
 import { ThreadCostLabel, useThreadCost } from './cost';
 import { CompactButton } from './compact-button';
-import { answerable, unlabel, noticeChildren, echoLine, UserText, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, type Answering, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
+import { answerable, unlabel, echoLine, UserText, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, type Answering, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
 import { ActivityContext, ActivityLabelContext, RobotLoader } from './robot-loader';
 import { WorkLog, ThreadPlan } from './work-log';
 import { useAgentActivity } from './activity';
@@ -583,11 +583,21 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const position = useRef({ height: 0, top: 0, bottom: false, fresh: true, prepend: false, shown: 0 });
   // First unread message when the conversation opened; it keeps its divider after the thread is marked read.
   const mark = useRef<string | null>(null);
-  // Where the open landed (the New divider, or null for the newest); held while messages above finish rendering and grow.
-  const pin = useRef<{ target: HTMLElement | null; selector?: string; until: number; offset?: number } | null>(null);
+  // Hold the restored place on open or the selected message when it expands.
+  const pin = useRef<{ target: HTMLElement | null; selector?: string; until: number; offset?: number; expansion?: true } | null>(null);
   // Reads count only once the open position settled: while messages above grow, the list briefly jumps past unread ones.
   const [settled, setSettled] = useState(false), settle = useRef<ReturnType<typeof setTimeout>>(undefined);
   const release = () => { clearTimeout(settle.current); pin.current = null; setSettled(true); };
+  function preserveMessageTop(event: React.MouseEvent<HTMLDivElement>) {
+    const node = event.currentTarget;
+    const control = (event.target as Element).closest?.('[data-preserve-message-top]');
+    const row = control?.closest<HTMLElement>('[data-history-ids]');
+    const id = row?.dataset.historyIds?.split(' ')[0];
+    if (!row || !id) return;
+    pin.current = { target: row, selector: rowOf(id), offset: row.getBoundingClientRect().top - node.getBoundingClientRect().top, until: Date.now() + 400, expansion: true };
+    clearTimeout(settle.current);
+    settle.current = setTimeout(release, 400);
+  }
   // Re-inserting moves an edited thread to the end, so key order is edit order for saveDrafts.
   // A draft that starts or empties saves at once so the contact row's pencil follows; typing within a draft stays debounced.
   function updateCompose(threadId: string, value: ComposeDraft) { const unsent = (draft?: ComposeDraft) => !!(draft?.text.trim() || draft?.files.length), flipped = unsent(drafts[threadId]) !== unsent(value); delete drafts[threadId]; drafts[threadId] = value; clearTimeout(draftTimer.current); if (flipped) saveDrafts(); else draftTimer.current = setTimeout(saveDrafts, 300); if (threadId === selectedRef.current) setCompose(value); }
@@ -928,7 +938,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       clearTimeout(settle.current); settle.current = setTimeout(release, pin.current ? 3000 : 0);
     // Older pages render above, so one more shown page (Load earlier, or the reach back over quiet updates) grew the top: keep the place.
     } else if (old.prepend || shownPages > old.shown) node.scrollTop = old.top + node.scrollHeight - old.height;
-    else if (old.bottom && !stay.current) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, node.clientHeight);
+    else if (old.bottom && !stay.current && !pin.current?.target) node.scrollTop = followTo(node.scrollTop, node.scrollHeight, node.clientHeight);
     position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownPages };
   }, [pages, depth]);
   useEffect(() => {
@@ -940,6 +950,10 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       const target = held.selector ? live(node, held.target, held.selector) : null;
       if (held.selector && !target) return;
       node.scrollTop = target ? node.scrollTop + target.getBoundingClientRect().top - node.getBoundingClientRect().top - (held.offset ?? header) : node.scrollHeight;
+      if (held.expansion) {
+        const { scrollHeight, scrollTop, clientHeight } = node;
+        Object.assign(position.current, { height: scrollHeight, top: scrollTop, bottom: scrollHeight - scrollTop - clientHeight < AT_BOTTOM });
+      }
     };
     const events = ['wheel', 'touchstart', 'pointerdown', 'keydown'] as const;
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(hold); observer?.observe(list);
@@ -1219,7 +1233,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const editSentValue = useMemo(() => ({ start: startSentEdit, editing: editing && { threadId: editing.threadId, seq: editing.seq }, saved: savedEdits.map(edit => ({ threadId: edit.threadId, seq: edit.seq, text: edit.text, files: edit.files, state: edit.late ? 'late' as const : 'saving' as const, refresh })) }), [startSentEdit, editing?.threadId, editing?.seq, savedEdits]);
   return <FullTranscriptContext.Provider value={openTranscript}><EditSentContext.Provider value={editSentValue}><SentEditorContext.Provider value={sentEditor}><RefreshContext.Provider value={sharedRefresh}><AnsweringContext.Provider value={answering}><WorkBoardContext.Provider value={workBoard ?? null}><ComposerThread.Provider value={selected ?? null}><div ref={grid} className="relative grid h-full grid-cols-[minmax(0,1fr)]">
     {bbChat && selected ? <div className="flex min-h-0 min-w-0 flex-col">{mobileHeader}<ThreadChat key={selected} threadId={selected} variant="full" className="min-h-0 flex-1" /></div> :
-    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const view = node.getBoundingClientRect().top, first = Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] [data-history-ids]')).find(el => el.getBoundingClientRect().bottom > view + 1); if (first) Object.assign(pending, { anchor: first.dataset.historyIds!.split(' ')[0], offset: first.getBoundingClientRect().top - view }); } saveScroll(); }, 200); } }); }}>
+    <div className={`relative flex min-h-0 min-w-0 flex-col ${!selected ? 'max-[639px]:hidden' : ''}`}><div ref={scroll} onClickCapture={preserveMessageTop} inert={transcript || undefined} aria-hidden={transcript || undefined} style={transcript ? {visibility:'hidden'} : undefined} className="relative min-h-0 flex-1 overflow-auto [overflow-anchor:none]" onMouseUp={capture} onKeyUp={event => { if (event.key !== 'Escape' && event.key !== 'Tab') capture(event); }} onKeyDown={event => { if (event.key === 'Tab' && selectionBar && !event.shiftKey) { event.preventDefault(); popup.current?.querySelector<HTMLElement>('button')?.focus(); } }} onScroll={event => { const node = event.currentTarget; if (!node.clientHeight || latestFrame.current || Date.now() - resizedAt.current < 500) return; latestFrame.current = requestAnimationFrame(() => { latestFrame.current = 0; checkLatest(); position.current = { ...position.current, height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM }; if (selected && !position.current.fresh) { scrollPending.current = { threadId: selected, top: node.scrollTop, depth, ...(atEnd(node) ? { bottom: true as const } : {}) }; if (!scrollTimer.current) scrollTimer.current = setTimeout(() => { const pending = scrollPending.current; if (pending && pending.threadId === selected) { const view = node.getBoundingClientRect().top, first = Array.from(node.querySelectorAll<HTMLElement>('[aria-label=History] [data-history-ids]')).find(el => el.getBoundingClientRect().bottom > view + 1); if (first) Object.assign(pending, { anchor: first.dataset.historyIds!.split(' ')[0], offset: first.getBoundingClientRect().top - view }); } saveScroll(); }, 200); } }); }}>
       {!selected && <EmptyState icon="MessageQuestion" title="Pick a conversation">Answers are grouped by thread. Open one to read it from the start and reply with quotes.</EmptyState>}
       {/* A column at least as tall as the view, so a short chat still keeps the composer at the bottom, as bb's chat does; clip (not hidden, which would break sticky) cuts bb's hidden voice textarea that hangs 7px below the composer and made short chats scroll. */}
       {selected && <div data-chat-column className="flex min-h-full flex-col overflow-clip" style={{ '--scrollbar': `${scrollbar}px`, '--answers-header-height': `${headerHeight}px` } as CSSProperties}>{mobileHeader}{older && <p role="status" className="px-4 text-xs">Message is outside stored Agent Hub history — <button type="button" className="underline" onClick={openTranscript}>Full transcript</button></p>}<HistoryPage key={selected} threadId={selected} index={0} unread={current?.unread} {...{ depth, receive }} />{pages.at(-1)?.nextCursor && <EarlierLoader loading={windowLoading || pages.length < depth} enabled={settled} onLoad={() => { if (activeWindow) { void loadWindow(false); return; } position.current.prepend = true; setDepth(d => Math.max(d, pages.length + 1)); }} />}<ActivityContext.Provider value={activity}><ActivityLabelContext.Provider value={activityLabel}><History key={selected} threadId={selected} groups={historyGroups} flash={flash} markId={mark.current} settled={settled && !transcript} onJump={jumpTo} /></ActivityLabelContext.Provider></ActivityContext.Provider>{activeWindow?.page.newerCursor && <EarlierLoader loading={windowLoading} label="Load newer" enabled={settled} onLoad={() => void loadWindow(true)} />}{optimistic.some(b => b.threadId === selected && !joined.includes(b)) && <ul inert aria-label="Sending" className="pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>li]:border-t [&>li]:border-border-seam">{optimistic.filter(b => b.threadId === selected && !joined.includes(b)).map(b => <ItemCard key={b.id} item={sendingItem(b, recipients?.recipients.find(r => r.threadId === b.threadId))} chat markable={false} replyToOwn={false} />)}</ul>}

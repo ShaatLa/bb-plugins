@@ -1,6 +1,15 @@
 import type { ExperimentalComposerMentionTarget, PluginBrowserBbSdk } from '@get-bb/plugin-sdk/app';
 export type ThreadLabel = { projectId?: string; label: string };
 export const threadToken = /@thread:(thr_[a-zA-Z0-9_-]+)/g;
+
+const SYSTEM_NOTICE = /@thread:(thr_[\w-]+) (completed|failed)\b/g;
+// A child-outcome batch can contain both successful and failed children.
+export const noticeChildren = (text: string) => {
+  const children = [...text.matchAll(SYSTEM_NOTICE)];
+  const ids = [...new Set(children.map(child => child[1]!))];
+  const failures = new Set(children.filter(child => child[2] === 'failed').map(child => child[1]!)).size;
+  return { ids, failures };
+};
 type SentResource = Extract<Parameters<PluginBrowserBbSdk['threads']['send']>[0]['input'][number], { type: 'text' }>['mentions'][number]['resource'];
 const pasted = new Map<string, ExperimentalComposerMentionTarget>();
 export function rememberMention(text: string, resource: ExperimentalComposerMentionTarget) { pasted.set(text, resource); }

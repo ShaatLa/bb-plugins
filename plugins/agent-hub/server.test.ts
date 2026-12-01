@@ -438,6 +438,14 @@ describe('reply pools and inbox',()=>{
   db.prepare("INSERT INTO items(id,kind,thread_id,status,question,read_at,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_marker','update','t','waiting',?,1,'plugin','work-board',1,1)").run('<!-- work-board-task:EXA-1 -->\nPick up EXA-1');
   expect(((await harness.behavior.callRpc('recipients',{})) as any).recipients[0].preview).toBe('Pick up EXA-1');
  });
+ it('resolves an archived child named in a legacy failure notice without a stored source', async () => {
+  const {harness,db} = setup(undefined, async () => []);
+  harness.sdk.stub('threads.get', async ({ threadId }) => makeThreadResponse({ id: threadId, title: 'Archived child', archivedAt: 1 }));
+  db.prepare("INSERT INTO items(id,kind,thread_id,status,question,trigger_kind,created_at,updated_at) VALUES ('ans_failed','update','t','answered',?,'system',1,1)")
+    .run('[bb system]\n\n@thread:thr_example_child failed.\nReview the thread.');
+  const result = await harness.behavior.callRpc('list', { view: 'all' });
+  expect(result).toMatchObject({ items: [{ trigger: { kind: 'system', sourceTitle: 'Archived child' } }] });
+ });
  it('counts an update as unread in contacts and views, never as waiting or saved, and refuses replies to it',async()=>{
   const {harness,db}=setup(), call=(name:string,p:object={})=>harness.behavior.callRpc(name,p) as Promise<any>;
   db.prepare("INSERT INTO items(id,kind,thread_id,status,question,answer,answer_seq,trigger_kind,trigger_source,created_at,updated_at) VALUES ('ans_u','update','t','answered','[bb system] done','Report',5,'system','thr_c',1,1)").run();
