@@ -1,19 +1,38 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import plugin, { CALL_MS, HOLD_MS, IDLE_MS, LOG_RETENTION_MS, WARM_MS } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); vi.useRealTimers(); });
 
 const T0 = Date.parse("2026-11-14T12:00:00Z");
-async function setup({ used = 250_000 as number | null, window = 1_000_000, provider = "claude-code", status = "idle", archivedAt = null as string | null, getError = null as Error | null, seed = [] as readonly (readonly [string, unknown])[] } = {}) {
+type Events = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
+function providerTurn(at: number, { id = "good", text = "Seed context", status = "completed", compacted = false, limited = false, usage = 0 } = {}): Events {
+  const scope = { kind: "turn", turnId: `turn_${id}` };
+  const event = (type: string, data = {}) => ({ type, data, scope, createdAt: at });
+  return [
+    event("turn/completed", { status }),
+    ...(compacted ? [event("thread/compacted")] : []),
+    ...(limited ? [event("provider/error", { errorInfo: { httpStatusCode: 429, category: "rate-limit" } })] : []),
+    event("thread/tokenUsage/updated", { tokenUsage: { last: { totalTokens: usage } } }),
+    event("item/completed", { item: { type: "agentMessage", text: "Fixture reply" } }),
+    event("turn/input/accepted", { clientRequestId: `creq_${id}` }),
+    { ...event("client/turn/requested", { requestId: `creq_${id}`, input: [{ type: "text", text }] }), scope: { kind: "thread" } },
+  ] as Events;
+}
+async function setup({ used = 250_000 as number | null, window = 1_000_000, provider = "claude-code", status = "idle", archivedAt = null as string | null, getError = null as Error | null, events = providerTurn(T0 - IDLE_MS), seed = [] as readonly (readonly [string, unknown])[] } = {}) {
   vi.useFakeTimers();
   let clock = T0;
   const now = () => clock;
   // queue: what bb.sdk.threads.queuedMessages.list returns for the thread.
-  const state = { used, provider, status, archivedAt, timeline: null as Promise<void> | null, queue: [] as ReturnType<typeof makeQueueEntry>[] };
+  const state = { used, provider, status, archivedAt, events, timeline: null as Promise<void> | null, queue: [] as ReturnType<typeof makeQueueEntry>[] };
   const compact = vi.fn(async (_input: { threadId: string }): Promise<{ ok: true }> => ({ ok: true }));
   const listQueue = vi.fn(async () => state.queue);
+  const listEvents = vi.fn<BbPluginApi["sdk"]["threads"]["events"]["list"]>(async ({ types, limit, afterSeq, beforeSeq }) =>
+    state.events.map((event, index) => ({ ...event, seq: state.events.length - index }))
+      .filter(event => (!types || types.includes(event.type)) && event.seq > Number(afterSeq ?? 0) && event.seq < Number(beforeSeq ?? Infinity))
+      .slice(0, Number(limit ?? 100)));
   const host = createFakePluginHost({ pluginId: "idle-compact", sdk: { threads: {
     get: async ({ threadId }: { threadId: string }) => {
       if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { status: 404 });
@@ -22,6 +41,7 @@ async function setup({ used = 250_000 as number | null, window = 1_000_000, prov
     },
     timeline: async () => (await state.timeline, { contextWindowUsage: { usedTokens: state.used, modelContextWindow: window, estimated: true } }) as any,
     compact,
+    events: { list: listEvents },
     queuedMessages: { list: listQueue },
   } } as any });
   for (const [key, value] of seed) await host.bb.storage.kv.set(key, value as never);
@@ -29,13 +49,13 @@ async function setup({ used = 250_000 as number | null, window = 1_000_000, prov
   cleanups.push(() => host.harness.lifecycle.dispose());
   const thread = makeThreadResponse({ id: "thr_a", providerId: provider } as any);
   const advance = async (ms: number) => { clock += ms; await vi.advanceTimersByTimeAsync(ms); };
-  const emit = (event: "thread.idle" | "thread.active" | "thread.failed" | "thread.archived" | "thread.deleted", error: string | null = null) => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: null } : event === "thread.failed" ? { thread, error } : { thread }) as any);
+  const emit = (event: "thread.idle" | "thread.active" | "thread.failed" | "thread.archived" | "thread.deleted", error: string | null = null) => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: error } : event === "thread.failed" ? { thread, error } : { thread }) as any);
   // The next message reaching bb's dispatch, which runs the plugin's hook first.
   // hook() starts the decision without waiting for it, for a compact call that waits on the fake clock.
-  const hook = (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => Promise.resolve(host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", status: state.status as never }, attempt: "start-turn", ...overrides })));
+  const hook = (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => Promise.resolve(host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", providerId: state.provider, status: state.status as never }, attempt: "start-turn", ...overrides })));
   const send = async (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => { const decision = await hook(overrides); await advance(0); return decision; };
   const reads = () => host.harness.sdk.callsTo("threads.queuedMessages.list").length;
-  return { host, compact, state, advance, emit, hook, send, reads, listQueue, now, setClock: (ms: number) => { clock += ms; } };
+  return { host, compact, state, advance, emit, hook, send, reads, listQueue, listEvents, now, setClock: (ms: number) => { clock += ms; } };
 }
 
 it("compacts a large Claude Code thread after 50 minutes idle, once", async () => {
@@ -625,7 +645,7 @@ it("compacts a failed thread inside the hook, before its next message runs, not 
   const info = vi.spyOn(h.host.bb.log, "info");
   await failedNow(h);
   expect(h.compact).not.toHaveBeenCalled();
-  expect(info).toHaveBeenCalledWith("Compact thr_a: failed; will compact before its next message (800000 tokens)");
+  expect(info).toHaveBeenCalledWith("Compact thr_a: failed; checking idle age and context before its next message (800000 tokens)");
   expect(await status(h)).toMatchObject({ failedBeforeNextMessage: ["thr_a"], beforeNextMessage: [] });
   expect((await h.host.harness.behavior.runCli(["status"])).stdout).toContain("after a failure, before next message: thr_a");
   const call = deferred();
@@ -688,9 +708,9 @@ it("holds queued and inline retries without auditing rows that cannot be listed 
 
 it.each([
   ["a known small context", 50_000, "Compact thr_a: failed; skipped: 50000 tokens, below 100000"],
-  ["a reading of 0", 0, "Compact thr_a: failed; will compact before its next message (unknown tokens)"],
-  ["no reading", null, "Compact thr_a: failed; will compact before its next message (unknown tokens)"],
-  ["a large context", 900_000, "Compact thr_a: failed; will compact before its next message (900000 tokens)"],
+  ["a reading of 0", 0, "Compact thr_a: failed; checking idle age and context before its next message (unknown tokens)"],
+  ["no reading", null, "Compact thr_a: failed; checking idle age and context before its next message (unknown tokens)"],
+  ["a large context", 900_000, "Compact thr_a: failed; checking idle age and context before its next message (900000 tokens)"],
 ])("marks a failed thread with %s only when it is not known to be small", async (_name, used, line) => {
   const h = await setup({ used });
   const info = vi.spyOn(h.host.bb.log, "info");
@@ -698,6 +718,110 @@ it.each([
   expect(info).toHaveBeenCalledWith(line);
   expect((await status(h)).failedBeforeNextMessage).toEqual(line.includes("skipped") ? [] : ["thr_a"]);
   expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.send()).toMatchObject({ action: used === 900_000 ? "wait" : "proceed" });
+});
+
+it.each([["claude-code", IDLE_MS], ["codex", 25 * 60_000]] as const)("checks the %s idle boundary when the failed thread's next send reaches the hook", async (provider, delay) => {
+  const h = await setup({ used: 100_000, provider, events: providerTurn(T0 - delay + 1) });
+  await failedNow(h);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+  await h.advance(1);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledOnce();
+});
+
+it.each([T0, T0 - IDLE_MS])("allows the near-full rule independently of the age and minimum", async lastProviderAt => {
+  const h = await setup({ used: 80_000, window: 100_000, events: providerTurn(lastProviderAt) });
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it("does not let BB input acceptance on pool 429s or failed compactions move the provider clock", async () => {
+  const h = await setup({ events: [
+    ...providerTurn(T0, { id: "compact", text: "/compact" }),
+    ...providerTurn(T0 - 20_000, { id: "pool", status: "failed", limited: true }),
+    ...providerTurn(T0 - IDLE_MS, { usage: 150_000 }),
+  ] });
+  await failedNow(h);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toMatchObject({ lastProviderAt: T0 - IDLE_MS });
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it("preserves verified age across failed turns without new provider activity", async () => {
+  const h = await setup({ events: providerTurn(T0 - IDLE_MS + 1) });
+  await failedNow(h);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  await h.advance(1);
+  h.state.events = providerTurn(T0 + 1, { id: "pool", status: "failed", limited: true });
+  await h.emit("thread.failed");
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it.each([false, true])("uses the historical size only if it still describes the context (reset: %s)", async reset => {
+  const context = { at: T0 - IDLE_MS, usedTokens: 110_000, contextWindow: 1_000_000 };
+  const resetEvent = { type: "thread/context/cleared", scope: { kind: "thread" }, createdAt: T0 - 1, data: {} } as Events[number];
+  const h = await setup({ used: 0, events: [...(reset ? [resetEvent] : []), ...providerTurn(context.at)], seed: [["context:thr_a", context]] });
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: reset ? "proceed" : "wait" });
+});
+
+it("finds the last provider activity when a turn has more than 100 tool items", async () => {
+  const [stop, usage, output, ...start] = providerTurn(T0 - IDLE_MS);
+  const tools = Array.from({ length: 160 }, () => ({ ...output, data: { item: { type: "toolCall" } } }) as Events[number]);
+  const h = await setup({ used: 100_000, events: [stop, usage, output, ...tools, ...start] });
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it("does not trust a positive stale context projection after a successful compaction", async () => {
+  const at = T0 - IDLE_MS;
+  const h = await setup({ used: 250_000, events: providerTurn(at, { text: "/compact", compacted: true }),
+    seed: [["context:thr_a", { at: at - 1, usedTokens: 250_000, contextWindow: 1_000_000 }]] });
+  await failedNow(h);
+  expect(await h.host.bb.storage.kv.get("context:thr_a")).toBeFalsy();
+  expect(await h.send()).toEqual({ action: "proceed" });
+});
+
+it("keeps the near-full rule when reading history fails", async () => {
+  const h = await setup({ used: 800_000 });
+  h.listEvents.mockRejectedValue(new Error("History temporarily unavailable"));
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it("finds the last provider activity after multiple ordinary failures without usage", async () => {
+  const failedTurns = Array.from({ length: 8 }, (_, index) => providerTurn(T0 - index, { id: `failed_${index}`, status: "failed" })).flat();
+  const h = await setup({ used: 100_000, events: [...failedTurns, ...providerTurn(T0 - IDLE_MS)] });
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it("does not refresh the provider clock on an API error presented as ordinary output", async () => {
+  const error = providerTurn(T0, { id: "error" }).map(event =>
+    event.type === "item/completed" ? { ...event, data: { ...event.data, item: { type: "agentMessage", text: "API Error: Request rejected (429)" } } } as Events[number] : event);
+  const h = await setup({ events: [...error, ...providerTurn(T0 - IDLE_MS)] });
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+});
+
+it.each(["ordinary", "compaction"])("replaces stale idle age after a successful %s", async kind => {
+  const h = await setup({ events: providerTurn(T0 - IDLE_MS + 1) });
+  await failedNow(h);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  await h.advance(1);
+  h.state.status = "idle";
+  const success = providerTurn(T0 + 1, kind === "compaction" ? { id: "compact", text: "/compact", compacted: true } : { id: "new" });
+  h.state.events = success;
+  await h.emit("thread.idle");
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  await failedNow(h);
+  expect(await h.send()).toEqual({ action: "proceed" });
+});
+
+it.each([undefined, T0 - IDLE_MS])("restores a failure mark with provider activity at %s", async lastProviderAt => {
+  const h = await setup({ status: "error", seed: [["failed:thr_a", { at: T0, usedTokens: 100_000, contextWindow: 1_000_000, lastProviderAt }]] });
+  expect(await h.send()).toMatchObject({ action: lastProviderAt === undefined ? "proceed" : "wait" });
 });
 
 it("does not mark a failed thread when turned off or kept", async () => {
@@ -858,6 +982,227 @@ it.each([
   expect(h.compact).toHaveBeenCalledTimes(1);
   expect(await h.send()).toMatchObject({ action: "wait" });
   expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+const POOL_WAIT = "Idle Compact is waiting for an Account Pooler account to compact the context";
+const poolDiagnostic = (retryAt: number) => `No Account Pooler account is currently eligible. Next account is expected to be available at ${new Date(retryAt).toISOString()} (in 60 seconds).`;
+const compactError = (retryAt: number) => `Error during compaction: API Error: Request rejected (429) · ${poolDiagnostic(retryAt)}`;
+const retryDispatch = { initiator: "system" as const, queuedMessages: [retryRow()] };
+function compactStopEvents(at: number, error: string, { command = "/compact", success = false } = {}) {
+  const event = (type: string, data = {}) => ({ type, data, createdAt: at });
+  return [
+    event("turn/completed", { status: "completed" }),
+    event("item/completed", { item: { type: "agentMessage", text: error } }),
+    ...(success ? [event("thread/compacted")] : []),
+    event("client/turn/requested", { input: [{ type: "text", text: command }] }),
+  ] as Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["events"]["list"]>>;
+}
+
+it("retains the original automatic retry through a completed pool 429 and compacts on its next claim", async () => {
+  const h = await setup();
+  const retryAt = T0 + 60_000;
+  await failedNow(h);
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + HOLD_MS });
+  expect(h.compact).toHaveBeenCalledOnce();
+  h.state.status = "idle";
+  const text = compactError(retryAt);
+  h.listEvents.mockResolvedValueOnce(compactStopEvents(T0, text));
+  await h.emit("thread.idle", text);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toMatchObject({ retryAt });
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+
+  await h.advance(60_000);
+  expect(h.compact).toHaveBeenCalledOnce();
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: WAIT, sendAt: retryAt + 2_000 });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+  expect(await h.send(retryDispatch)).toMatchObject({ action: "wait", reason: WAIT });
+  await h.emit("thread.idle");
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+  expect(h.host.harness.sdk.callsTo("threads.queuedMessages.create")).toHaveLength(0);
+  expect(h.host.harness.sdk.callsTo("threads.queuedMessages.delete")).toHaveLength(0);
+});
+
+it("keeps ordinary queue rows behind the original retry when the pool reset comes first", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const retryAt = T0 + 60_000;
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(retryAt)), { status: 429 }));
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+  h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), sendAt: retryAt + 30_000 })];
+  await h.advance(60_000);
+  expect(await h.send()).toEqual({ action: "wait", reason: "Idle Compact is waiting for the booked retry to compact the context", sendAt: retryAt + 60_000 });
+  expect(h.compact).toHaveBeenCalledOnce();
+  await h.advance(30_000);
+  h.state.queue = [];
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: WAIT, sendAt: h.now() + 2_000 });
+  await h.advance(2_000);
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: WAIT, sendAt: h.now() + 2_000 });
+  expect(await h.send()).toMatchObject({ action: "wait", reason: WAIT, sendAt: retryAt + 30_000 + HOLD_MS });
+  h.state.queue = [queueRow("queued_retry")];
+  await h.emit("thread.idle");
+  expect(await h.send()).toMatchObject({ action: "wait", reason: "Idle Compact is letting the compacted retry run first" });
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+  h.state.queue = [];
+  await h.emit("thread.active");
+  expect(await h.host.bb.storage.kv.get("retry-release:thr_a")).toBeFalsy();
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it("gives the compacted retry a full claim window after a long compaction", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(T0 + 60_000)), { status: 429 }));
+  await h.send(retryDispatch);
+  await h.advance(60_000);
+  expect(await h.send(retryDispatch)).toMatchObject({ action: "wait", reason: WAIT });
+  await h.advance(HOLD_MS - 1);
+  await h.emit("thread.idle");
+  h.state.queue = [queueRow("queued_retry")];
+  await h.advance(2);
+  expect(await h.send()).toMatchObject({ action: "wait", reason: "Idle Compact is letting the compacted retry run first" });
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+});
+
+it("restores the compacted retry's priority until the row is canceled or runs", async () => {
+  const release = { rows: ["queued_retry"], until: T0 + HOLD_MS, ready: true };
+  const h = await setup({ seed: [["retry-release:thr_a", release]] });
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send()).toMatchObject({ action: "wait", reason: "Idle Compact is letting the compacted retry run first" });
+  h.state.queue = [queueRow("another_retry")];
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("attempts compaction on an ordinary dispatch when a booked retry cannot claim in time", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const retryAt = T0 + 60_000;
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(retryAt)), { status: 429 }));
+  await h.send(retryDispatch);
+  h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), sendAt: retryAt + 3_600_000 })];
+  await h.advance(60_000 + HOLD_MS - 1);
+  expect(await h.send()).toMatchObject({ action: "wait", sendAt: retryAt + HOLD_MS });
+  expect(h.compact).toHaveBeenCalledOnce();
+  await h.advance(1);
+  expect(await h.send()).toMatchObject({ action: "wait", reason: WAIT });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it("uses the next ordinary dispatch when the booked pool retry was canceled", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(T0 + 60_000)), { status: 429 }));
+  await h.send(retryDispatch);
+  h.state.queue = [queueRow("queued_retry")];
+  await h.advance(60_000);
+  h.listQueue.mockRejectedValueOnce(new Error("Queue temporarily unavailable"));
+  expect(await h.send()).toMatchObject({ action: "wait", reason: "Idle Compact is checking the retry queue before compacting" });
+  expect(h.compact).toHaveBeenCalledOnce();
+  h.state.queue = [];
+  expect(await h.send()).toMatchObject({ action: "wait", reason: WAIT });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  ["an older compaction", T0 - 1, {}],
+  ["an ordinary reply", T0, { command: "hello" }],
+  ["a successful compaction", T0, { success: true }],
+])("does not book a pool wait from %s", async (_label, time, options) => {
+  const h = await setup();
+  await failedNow(h);
+  expect(await h.send(retryDispatch)).toMatchObject({ action: "wait" });
+  h.state.status = "idle";
+  const error = compactError(T0 + 60_000);
+  h.listEvents.mockResolvedValueOnce(compactStopEvents(time, error, options));
+  await h.emit("thread.idle", error);
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledOnce();
+});
+
+it("keeps the original hold while the completed stop checks its recent events", async () => {
+  const h = await setup();
+  await failedNow(h);
+  await h.send(retryDispatch);
+  h.state.status = "idle";
+  const retryAt = T0 + 60_000, error = compactError(retryAt);
+  let finish!: (events: ReturnType<typeof compactStopEvents>) => void;
+  h.listEvents.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
+  const stop = h.emit("thread.idle", error);
+  expect(await h.send(retryDispatch)).toMatchObject({ action: "wait", reason: WAIT });
+  finish(compactStopEvents(T0, error));
+  await stop;
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+});
+
+it("answers with the pool reset if the completed stop arrives before compact acceptance returns", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  const decision = h.hook(retryDispatch);
+  await h.advance(0);
+  h.state.status = "idle";
+  const retryAt = T0 + 60_000, error = compactError(retryAt);
+  h.listEvents.mockResolvedValueOnce(compactStopEvents(T0, error));
+  await h.emit("thread.idle", error);
+  call.resolve();
+  expect(await decision).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+});
+
+it.each(["", "2026-11-31T12:00:00.000Z", new Date(T0 - 1).toISOString()])("does not book a completed pool 429 with reset %s", async reset => {
+  const h = await setup();
+  await failedNow(h);
+  await h.send(retryDispatch);
+  h.state.status = "idle";
+  const error = compactError(T0 + 60_000).replace(new Date(T0 + 60_000).toISOString(), reset);
+  h.listEvents.mockResolvedValueOnce(compactStopEvents(T0, error));
+  await h.emit("thread.idle", error);
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+});
+
+it("uses a later pool reset after a refusal and a failed compaction turn", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const retryAt = T0 + 60_000, later = retryAt + 60_000;
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(retryAt)), { status: 429 }));
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+  await h.advance(60_000);
+  expect(await h.send(retryDispatch)).toMatchObject({ action: "wait", reason: WAIT });
+  await h.emit("thread.failed", `${poolDiagnostic(later)} (rate-limit, HTTP 429)`);
+  expect(await h.send(retryDispatch)).toEqual({ action: "wait", reason: POOL_WAIT, sendAt: later });
+  await h.advance(60_000);
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(later)), { status: 429 }));
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(3);
+});
+
+it.each([0, 60_000])("restores a pool mark with %i ms elapsed since it was booked", async elapsed => {
+  const h = await setup();
+  await failedNow(h);
+  const retryAt = T0 + 60_000;
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(retryAt)), { status: 429 }));
+  await h.send(retryDispatch);
+  await h.advance(elapsed);
+  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+  const hook = next.harness.registrations.hooks["message.dispatch"]!;
+  const context = makeMessageDispatchHookContext({ ...retryDispatch, thread: { id: "thr_a", status: "error", providerId: "claude-code" }, attempt: "start-turn" });
+  const decision = await hook(context);
+  expect(decision).toEqual(elapsed ? { action: "wait", reason: WAIT, sendAt: retryAt + 2_000 } : { action: "wait", reason: POOL_WAIT, sendAt: retryAt });
+  expect(h.compact).toHaveBeenCalledTimes(elapsed ? 2 : 1);
+});
+
+it.each(["keep", "archive"])("drops the pool wait on %s", async action => {
+  const h = await setup();
+  await failedNow(h);
+  h.compact.mockRejectedValueOnce(Object.assign(new Error(poolDiagnostic(T0 + 60_000)), { status: 429 }));
+  await h.send(retryDispatch);
+  if (action === "keep") await h.host.harness.behavior.runCli(["keep", "thr_a"]);
+  else await h.emit("thread.archived");
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  expect(await h.send(retryDispatch)).toEqual({ action: "proceed" });
 });
 
 it("drops a pending release when an ordinary turn starts through Send now", async () => {

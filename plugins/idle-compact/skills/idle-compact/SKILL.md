@@ -16,15 +16,13 @@ compacted context, or at the provider's idle check if no message comes. A full t
 still read a child's final report with `bb thread output` (a compaction empties it). A
 failed compaction is not retried until the context changes.
 
-A thread that fails, for any reason and on any provider that can compact, is compacted
-when it comes back, before its first message runs: provider-retry's retry, bb's resume
-after a restart, `bb thread retry`, or any message. Nothing is compacted at the failure
-itself. Only a thread known to be below the minimum (and below the share) is skipped; a
-size of 0 or unknown counts as large. The message waits for the compaction, at most 5
-minutes; a refused compaction lets it run at once. A retry survives only if bb accepts the
-compaction within 9.5 s (it has taken under a second); a slower acceptance can drop the
-retry, and the log then has a warning that the thread may not resume on its own. Resume it
-by hand then.
+After a failure, the next eligible message waits for compaction when the thread has reached
+both its provider's idle delay and the configured minimum context size. A nearly full thread
+still qualifies at its configured window share. Age counts from the last confirmed provider
+turn. Pool 429s and failed compactions leave that time intact. A message waits up to five
+minutes for an in-progress compaction. A retry survives only if bb accepts the compaction
+within 9.5 s. A slower acceptance can drop the retry, which Idle Compact logs so it can be
+resumed manually.
 
 Work Board, Agent Hub, and Slots notices leave the mark available when the attempted
 dispatch comes entirely from one of those plugins, carries no retry input, and
@@ -35,7 +33,11 @@ takes the ordinary compaction path. A thread that changes state during the read 
 fresh check after 1 s. The five-minute deadline applies to an in-progress compaction.
 Agent Hub drafts and other notices stay eligible for ordinary compaction, which can
 supersede a booked retry. The queue's **Send now** action bypasses dispatch hooks.
-A rate-limited compaction keeps the mark and releases the message.
+When Claude Code's failure compaction reports an Account Pooler 429 with a known reset,
+Idle Compact holds ordinary messages so the booked retry can claim the next compaction
+attempt after that time and run on the compacted context first. If the retry is canceled or remains unclaimed five minutes
+past the reset, the next eligible message attempts compaction. Other rate-limit failures can release the message and leave the mark for a
+later eligible dispatch.
 
 The Compact button in the open thread's header compacts that thread now, on any
 provider and regardless of the settings or keep; it is enabled only while the thread is

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-idle-compact",
-  "version": "0.9.0",
+  "version": "0.10.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -9,7 +9,7 @@
   },
   "bb": {
     "name": "Idle Compact",
-    "description": "Compacts idle threads on supported providers after 25 minutes for Codex or 50 minutes for other providers. Compacts nearly full and failed threads before their next message. Respects Work Board, Agent Hub, and Slots recovery waits. Adds a Compact button to the thread header.",
+    "description": "Compacts idle threads on supported providers after 25 minutes for Codex or 50 minutes for other providers. Compacts nearly full threads and eligible failed threads before their next message. Respects Work Board, Agent Hub, and Slots recovery waits. Adds a Compact button to the thread header.",
     "branding": {
       "icon": "Minimize2"
     },

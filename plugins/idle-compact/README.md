@@ -42,16 +42,16 @@ towards the provider's cache lifetime.
 
 ## After a failure
 
-A thread that fails, for any reason, is compacted when it comes back, before its first
-message runs: provider-retry's retry, bb's resume after a restart, `bb thread retry`, or a
-message from a user, an agent or a parent. Nothing is compacted at the failure itself:
-during an outage that compaction fails too, and it would cancel the retry that resumes the
-thread.
+After a failure, Idle Compact checks the thread on its next eligible dispatch. It compacts
+before that turn when the context has reached the configured minimum and the provider has
+been idle for its configured delay. A nearly full thread still qualifies at its configured
+window share. The next dispatch can be an automatic retry, a manual retry, or another
+message.
 
-- At the failure the thread is marked, unless the plugin is off, the thread is kept, or its
-  context is known to be below the minimum and below the window share. A size of 0 or
-  unknown counts as large: bb reports 0 for some large threads. The mark survives a plugin
-  restart, and `bb idle-compact status` lists it.
+- The idle age starts at the last confirmed provider turn. Pool 429s and failed compactions
+  leave that time intact. The mark survives a plugin restart, and `bb idle-compact status`
+  lists it. The plugin checks the age when the message would run, including time spent
+  waiting in the queue. It needs a known context reading and age for this path.
 - The `message.dispatch` hook compacts the marked thread while it holds the message, and
   answers once bb has accepted the compaction. The message then waits in bb's queue until
   the compaction's turn ends, and runs on the compacted context.
@@ -81,6 +81,14 @@ thread.
 - A refused compaction or failed compaction turn releases the message. If the provider
   reports a rate limit, the original mark remains available for a later eligible
   dispatch.
+- When a Claude Code failure compaction reports an Account Pooler 429 with a known
+  next-available time, an eligible message waits in the queue until that time. The
+  plugin keeps the failure mark across reloads. A booked retry gets the next
+  compaction attempt even when ordinary messages wake first, and retains its
+  place for up to five minutes after the compaction ends so it can run on the
+  compacted context. If the retry is
+  canceled or has not been claimed within five minutes after the pool reset,
+  the next eligible message attempts compaction before sending.
 - The compaction hold ends 5 minutes after it began even if the compaction has not ended; the message
   then waits behind that turn as any message does. The plugin never stops its own
   compaction: bb would record a manual stop and pause the thread's queue.
