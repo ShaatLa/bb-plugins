@@ -1,6 +1,6 @@
 ---
 name: idle-compact
-description: "Explain or control Idle Compact: automatic compaction of Claude Code threads idle for 50 minutes and of nearly full threads on any provider; exempt a thread that must keep its full context."
+description: "Explain or control Idle Compact: automatic compaction of Claude Code threads idle for 50 minutes, of nearly full threads on any provider, and of a failed thread before its next message; exempt a thread that must keep its full context."
 ---
 
 Idle Compact compacts a Claude Code thread after 50 minutes idle when its context is
@@ -11,11 +11,29 @@ slept) is left alone, because by then compacting costs as much as waking it.
 
 It also compacts a thread on any provider whose context is at 80% of the model's window
 or more (the share is a setting, 70–95% or off), as the former auto-compact plugin did:
-a failed thread at once; an idle one just before its next message, which waits for the
-compaction and then runs on the compacted context, or after 50 minutes idle if no message
-comes. A full thread archived before its next message is never compacted, so a parent can
+just before its next message, which waits for the compaction and then runs on the
+compacted context, or after 50 minutes idle if no message comes. A full thread archived before its next message is never compacted, so a parent can
 still read a child's final report with `bb thread output` (a compaction empties it). A
 failed compaction is not retried until the context changes.
+
+A thread that fails, for any reason and on any provider that can compact, is compacted
+when it comes back, before its first message runs: provider-retry's retry, bb's resume
+after a restart, `bb thread retry`, or any message. Nothing is compacted at the failure
+itself. Only a thread known to be below the minimum (and below the share) is skipped; a
+size of 0 or unknown counts as large. The message waits for the compaction, at most 5
+minutes; a refused compaction lets it run at once. A retry survives only if bb accepts the
+compaction within 9.5 s (it has taken under a second); a slower acceptance can drop the
+retry, and the log then has a warning that the thread may not resume on its own. Resume it
+by hand then.
+
+A Work Board-only dispatch to a thread in error leaves the mark available while Work
+Board holds the notice behind a listed retry. If bb cannot read the queue, the notice
+stays visibly queued for verification with a fresh check every 60 s, including after
+a restart. A successful read with no booked retry takes the ordinary compaction
+path. A thread that changes state during the read gets a fresh check after 1 s.
+The five-minute deadline applies to an in-progress compaction.
+Other notices stay eligible for compaction.
+A rate-limited compaction keeps the mark and releases the message.
 
 The Compact button in the open thread's header compacts that thread now, on any
 provider and regardless of the settings or keep; it is enabled only while the thread is
@@ -25,7 +43,7 @@ compact` instead.
 
 Commands:
 - `bb idle-compact status [--json]`: settings, threads due for compaction and when, full
-  threads waiting for their next message, and kept threads.
+  and failed threads waiting for their next message, and kept threads.
 - `bb idle-compact keep [thread-id]`: exempt the thread from every automatic compaction
   (the 50-minute check, the full-thread compaction before its next message, and the one
   after a failure). Without an id it marks the current thread. Use it for a thread whose

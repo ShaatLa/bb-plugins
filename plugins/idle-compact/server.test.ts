@@ -1,30 +1,40 @@
-import { afterEach, expect, it, vi } from "vitest";
-import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import plugin, { IDLE_MS, LOG_RETENTION_MS, WARM_MS } from "./server.js";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import { createFakePluginHost, makeMessageDispatchHookContext, makeQueueEntry, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import plugin, { CALL_MS, HOLD_MS, IDLE_MS, LOG_RETENTION_MS, WARM_MS } from "./server.js";
 
 const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); vi.useRealTimers(); });
 
-async function setup({ used = 250_000, provider = "claude-code", status = "idle", seed = [] as readonly (readonly [string, unknown])[] } = {}) {
+const T0 = Date.parse("2026-11-14T12:00:00Z");
+async function setup({ used = 250_000 as number | null, provider = "claude-code", status = "idle", archivedAt = null as string | null, seed = [] as readonly (readonly [string, unknown])[] } = {}) {
   vi.useFakeTimers();
-  let clock = Date.parse("2026-11-14T12:00:00Z");
+  let clock = T0;
   const now = () => clock;
-  const state = { used, provider, status, archivedAt: null as string | null, timeline: null as Promise<void> | null };
+  // queue: what bb.sdk.threads.queuedMessages.list returns for the thread.
+  const state = { used, provider, status, archivedAt, timeline: null as Promise<void> | null, queue: [] as ReturnType<typeof makeQueueEntry>[] };
   const compact = vi.fn(async (_input: { threadId: string }): Promise<{ ok: true }> => ({ ok: true }));
+  const listQueue = vi.fn(async () => state.queue);
   const host = createFakePluginHost({ pluginId: "idle-compact", sdk: { threads: {
-    get: async ({ threadId }: { threadId: string }) => { if (threadId === "thr_missing") throw new Error("Thread not found"); return makeThreadResponse({ id: threadId, status: state.status, providerId: state.provider, archivedAt: state.archivedAt } as any); },
+    get: async ({ threadId }: { threadId: string }) => {
+      if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { status: 404 });
+      return makeThreadResponse({ id: threadId, status: state.status, providerId: state.provider, archivedAt: state.archivedAt } as any);
+    },
     timeline: async () => (await state.timeline, { contextWindowUsage: { usedTokens: state.used, modelContextWindow: 1_000_000, estimated: true } }) as any,
     compact,
+    queuedMessages: { list: listQueue },
   } } as any });
   for (const [key, value] of seed) await host.bb.storage.kv.set(key, value as never);
   await plugin(host.bb, now);
   cleanups.push(() => host.harness.lifecycle.dispose());
   const thread = makeThreadResponse({ id: "thr_a" } as any);
   const advance = async (ms: number) => { clock += ms; await vi.advanceTimersByTimeAsync(ms); };
-  const emit = (event: "thread.idle" | "thread.active" | "thread.failed") => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: null } : event === "thread.failed" ? { thread, error: null } : { thread }) as any);
+  const emit = (event: "thread.idle" | "thread.active" | "thread.failed" | "thread.archived" | "thread.deleted", error: string | null = null) => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: null } : event === "thread.failed" ? { thread, error } : { thread }) as any);
   // The next message reaching bb's dispatch, which runs the plugin's hook first.
-  const send = async (threadId = "thr_a") => { const decision = await host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: threadId, status: state.status as never }, attempt: "start-turn" })); await advance(0); return decision; };
-  return { host, compact, state, advance, emit, send, now, setClock: (ms: number) => { clock += ms; } };
+  // hook() starts the decision without waiting for it, for a compact call that waits on the fake clock.
+  const hook = (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => Promise.resolve(host.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", status: state.status as never }, attempt: "start-turn", ...overrides })));
+  const send = async (overrides: Parameters<typeof makeMessageDispatchHookContext>[0] = {}) => { const decision = await hook(overrides); await advance(0); return decision; };
+  const reads = () => host.harness.sdk.callsTo("threads.queuedMessages.list").length;
+  return { host, compact, state, advance, emit, hook, send, reads, listQueue, now, setClock: (ms: number) => { clock += ms; } };
 }
 
 it("compacts a large Claude Code thread after 50 minutes idle, once", async () => {
@@ -126,7 +136,7 @@ it("never overlaps a compaction call that has not returned", async () => {
   const h = await setup();
   h.compact.mockImplementationOnce(() => new Promise(() => {}));
   await h.emit("thread.idle"); await h.advance(IDLE_MS);
-  h.state.used += 1000; // a later turn grew the context
+  h.state.used = h.state.used! + 1000; // a later turn grew the context
   await h.emit("thread.idle"); await h.advance(IDLE_MS);
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
@@ -139,10 +149,651 @@ it("treats the server refusing a thread that is no longer idle as a skip, not re
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
 
-it("compacts at once a thread that fails at 80% of its window or more", async () => {
-  const h = await setup({ used: 800_000, status: "error" });
-  await h.emit("thread.failed"); await h.advance(0);
+const WAIT = "Idle Compact is compacting the context first";
+const VERIFY = "Idle Compact is verifying the Work Board retry queue";
+const retryRow = (id = "queued_retry") => ({ id, payload: { kind: "retry" as const, attempt: 1, reason: "overloaded", retryOfTurnRequestId: "turn_example" } });
+const queueRow = (id: string, superseded = false) => makeQueueEntry({ threadId: "thr_a", ...retryRow(id), ...(superseded ? { waitingOn: { kind: "superseded" } as any } : {}) });
+const failedNow = async (h: Awaited<ReturnType<typeof setup>>) => { h.state.status = "error"; await h.emit("thread.failed"); await h.advance(0); };
+const status = async (h: Awaited<ReturnType<typeof setup>>) => JSON.parse((await h.host.harness.behavior.runCli(["status", "--json"])).stdout!);
+
+it("waits for marking during a queued retry and includes that wait in the hook deadline", async () => {
+  const h = await setup({ status: "error" });
+  const timeline = deferred();
+  const call = deferred();
+  h.state.timeline = timeline.promise.then(() => undefined);
+  h.compact.mockImplementationOnce(() => call.promise);
+  h.state.queue = [queueRow("queued_retry")];
+  const failure = h.emit("thread.failed");
+  let answered = false;
+  const decision = h.hook({ queuedMessages: [retryRow()] }).then(value => { answered = true; return value; });
+
+  await h.advance(1_000);
+  expect(answered).toBe(false);
+  expect(h.compact).not.toHaveBeenCalled();
+  timeline.resolve();
+  await failure;
+  await h.advance(0);
   expect(h.compact).toHaveBeenCalledTimes(1);
+  await h.advance(CALL_MS - 1_001);
+  expect(answered).toBe(false);
+  await h.advance(1);
+  expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 1_000 + HOLD_MS });
+  call.resolve();
+  await h.advance(0);
+});
+
+it("proceeds with a warning when marking takes longer than two seconds", async () => {
+  const h = await setup({ status: "error" });
+  const warn = vi.spyOn(h.host.bb.log, "warn");
+  const timeline = deferred();
+  h.state.timeline = timeline.promise.then(() => undefined);
+  const failure = h.emit("thread.failed");
+  const decision = h.hook();
+  await h.advance(2_000);
+  expect(await decision).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(warn).toHaveBeenCalledWith(expect.stringContaining("failure marking has not finished after 2 s"));
+
+  timeline.resolve();
+  await failure;
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+const noticeRow = makeQueueEntry({ id: "queued_notice", threadId: "thr_a", originPluginId: "work-board" });
+const inlineNotice = { originPluginId: "work-board" };
+const queuedNotice = { queuedMessages: [noticeRow] };
+it.each([
+  ["scheduled", inlineNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
+  ["failed-retrying", queuedNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
+  ["due", inlineNotice, { state: "scheduled", sendAt: T0 - 1 }],
+] as const)("preserves the mark when Work Board holds for a %s retry", async (_case, notice, booking) => {
+  const h = await setup({ status: "error" });
+  const timeline = deferred();
+  h.state.timeline = timeline.promise.then(() => undefined);
+  h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), ...booking })];
+  const failure = h.emit("thread.failed");
+  expect(await h.send(notice)).toEqual({ action: "proceed" });
+  timeline.resolve();
+  await failure;
+  expect(await h.send(notice)).toEqual({ action: "proceed" });
+  expect(h.reads()).toBe(2);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+
+  h.state.queue = [];
+  expect(await h.send(notice)).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["missing or claimed outside the attempted batch", []],
+  ["exhausted", [makeQueueEntry({ threadId: "thr_a", ...retryRow(), state: "failed_exhausted" })]],
+  ["superseded", [queueRow("queued_retry", true)]],
+  ["another thread's", [makeQueueEntry({ threadId: "thr_example", ...retryRow(), state: "scheduled" })]],
+] as const)("compacts before a Work Board notice with a %s retry booking", async (_case, queue) => {
+  const h = await setup();
+  await failedNow(h);
+  h.state.queue = [...queue];
+  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
+  expect(h.reads()).toBe(1);
+  expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  ["another plugin", { originPluginId: "example-notices" }],
+  ["mixed origins", { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: "example-notices" }] }],
+  ["missing origin", { queuedMessages: [{ ...noticeRow, originPluginId: null }] }],
+  ["a claimed retry in the batch with Work Board origin", {
+    queuedMessages: [noticeRow, makeQueueEntry({ threadId: "thr_a", ...retryRow(), originPluginId: "work-board", state: "claimed" })],
+  }],
+  ["an inline retry", { initiator: "system" }],
+  ["an owner message", { initiator: "user" }],
+  ["an agent message", { initiator: "agent" }],
+] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]][])("compacts before %s even with a booked retry", async (_case, context) => {
+  const h = await setup();
+  await failedNow(h);
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send(context)).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+it("keeps normal idle, active and join-turn decisions for Work Board input", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send({ ...inlineNotice, attempt: "join-turn" })).toEqual({ action: "proceed" });
+  h.state.status = "active";
+  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+  h.state.status = "idle";
+  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
+  expect(h.reads()).toBe(0);
+});
+
+it("preserves the mark while verifying a Work Board notice after a failed queue read", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
+  expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 60_000 });
+  expect(h.reads()).toBe(1);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+});
+
+it.each([
+  ["kept", { seed: [["keep:thr_a", true]] }],
+  ["known-small", { used: 50_000 }],
+] as const)("does not verify a Work Board notice on a %s thread without a mark", async (_case, options) => {
+  const h = await setup(options);
+  await failedNow(h);
+  h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+  expect(h.reads()).toBe(0);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("does not hold a Work Board notice whose failure mark was cleared during lookup", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const lookup = deferred();
+  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+  const decision = h.hook(inlineNotice);
+  await h.advance(0);
+  expect(h.reads()).toBe(1);
+  await h.host.harness.behavior.runCli(["keep", "thr_a"]);
+  lookup.reject(new Error("Queue unavailable"));
+  expect(await decision).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("waits for verification one second after a Work Board queue read stalls", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const lookup = deferred();
+  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+  const decision = h.hook(queuedNotice);
+  await h.advance(1_000);
+  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 61_000 });
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  lookup.resolve();
+});
+
+it("charges a successful Work Board queue read to the hook budget", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const call = deferred();
+  const lookup = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+  let answered = false;
+  const decision = h.hook(inlineNotice).then(value => { answered = true; return value; });
+  await h.advance(999);
+  expect(h.compact).not.toHaveBeenCalled();
+  lookup.resolve();
+  await h.advance(0);
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  await h.advance(CALL_MS - 1_000);
+  expect(answered).toBe(false);
+  await h.advance(1);
+  expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 999 + HOLD_MS });
+  call.resolve();
+  await h.advance(0);
+});
+
+it("warns every five minutes and keeps verifying through reload until the queue is readable", async () => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn");
+  await failedNow(h);
+  h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+  const warning = "Compact thr_a: Work Board retry queue still unavailable; its message waits for verification";
+  for (let minute = 0; minute <= 20; minute++) {
+    expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
+    expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(Math.floor(minute / 5));
+    await h.advance(60_000);
+  }
+  expect(h.compact).not.toHaveBeenCalled();
+
+  h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
+  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+  await h.advance(5 * 60_000);
+  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait", reason: VERIFY });
+  expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(4);
+
+  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+  const hook = next.harness.registrations.hooks["message.dispatch"]!;
+  const notice = makeMessageDispatchHookContext({ ...inlineNotice, thread: { id: "thr_a", status: "error" }, attempt: "start-turn" });
+  await h.advance(60 * 60_000);
+  expect(await hook(notice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
+  expect(await next.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
+  expect(await hook(notice)).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+  h.listQueue.mockResolvedValueOnce([]);
+  expect(await hook(notice)).toEqual({ action: "wait", reason: WAIT, sendAt: h.now() + HOLD_MS });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+it("keeps the mark if compaction is rate-limited after verification confirms no retry", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
+  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
+  await h.advance(60_000);
+  h.compact.mockRejectedValueOnce(Object.assign(new Error("Too Many Requests"), { status: 429 }));
+  expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+});
+
+it.each(["success", "failure"] as const)("rechecks a stale %s after recovery without changing the new verification warning", async outcome => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn");
+  await failedNow(h);
+  h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+  expect(await h.send(inlineNotice)).toMatchObject({ reason: VERIFY });
+  await h.advance(60_000);
+  const lookup = deferred();
+  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+  const decision = h.hook(queuedNotice);
+  await h.advance(0);
+  h.state.status = "active";
+  await h.emit("thread.active");
+
+  await failedNow(h);
+  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY, sendAt: h.now() + 60_000 });
+  const mark = await h.host.bb.storage.kv.get("failed:thr_a");
+  await h.advance(200);
+  if (outcome === "success") lookup.resolve();
+  else lookup.reject(new Error("Queue unavailable"));
+  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toEqual(mark);
+  expect(h.compact).not.toHaveBeenCalled();
+
+  await h.advance(5 * 60_000 - 200);
+  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
+  expect(warn).toHaveBeenCalledExactlyOnceWith(
+    "Compact thr_a: Work Board retry queue still unavailable; its message waits for verification");
+});
+
+it.each([
+  ["thread.archived", "success"],
+  ["thread.archived", "failure"],
+  ["thread.deleted", "success"],
+  ["thread.deleted", "failure"],
+] as const)("rechecks a read returning %s / %s against the new thread state", async (event, outcome) => {
+  const h = await setup();
+  await failedNow(h);
+  const lookup = deferred();
+  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+  const decision = h.hook(queuedNotice);
+  await h.advance(0);
+  await h.emit(event);
+  if (outcome === "success") lookup.resolve();
+  else lookup.reject(new Error("Queue unavailable"));
+  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
+  expect(h.reads()).toBe(1);
+});
+
+it("proceeds if automatic compaction was turned off after the failure was marked", async () => {
+  const h = await setup();
+  await failedNow(h);
+  await h.host.harness.setSettings({ enabled: false });
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("compacts a failed thread inside the hook, before its next message runs, not when it fails", async () => {
+  const h = await setup({ used: 800_000 });
+  const info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect(info).toHaveBeenCalledWith("Compact thr_a: failed; will compact before its next message (800000 tokens)");
+  expect(await status(h)).toMatchObject({ failedBeforeNextMessage: ["thr_a"], beforeNextMessage: [] });
+  expect((await h.host.harness.behavior.runCli(["status"])).stdout).toContain("after a failure, before next message: thr_a");
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  let answered = false;
+  const decision = h.hook().then(value => { answered = true; return value; });
+  await h.advance(100);
+  // The hook answers only once bb has accepted the compaction, while the dispatched rows are still claimed.
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(answered).toBe(false);
+  call.resolve();
+  expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + HOLD_MS });
+  expect(await status(h)).toMatchObject({ failedBeforeNextMessage: ["thr_a"] });
+  h.state.status = "idle";
+  await h.emit("thread.idle");
+  await h.advance(0);
+  expect(await status(h)).toMatchObject({ failedBeforeNextMessage: [] });
+});
+
+it.each(["claude-code", "codex"])("holds a failed %s thread's next message until its compaction ends, then lets it run", async provider => {
+  const h = await setup({ provider });
+  const info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  expect(h.compact).not.toHaveBeenCalled();
+  h.setClock(60_000); // the message comes a minute later
+  expect(await h.send()).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 60_000 + HOLD_MS });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(info).toHaveBeenCalledWith("Compact thr_a: compaction after its failure accepted; its message waits until it ends, at most 5 min");
+  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "failure", usedTokensBefore: 250_000, contextWindow: 1_000_000 })]);
+  expect(await h.send()).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 60_000 + HOLD_MS }); // re-attempted before the compaction ends
+  h.state.status = "idle"; await h.emit("thread.active"); await h.emit("thread.idle"); // the compaction turn ends
+  expect(info).toHaveBeenCalledWith("Compact thr_a: its compaction turn ended; no check until the next turn");
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  // A message that is not a retry needs no check of the queue.
+  expect(h.reads()).toBe(0);
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+});
+
+it("holds queued and inline retries without auditing rows that cannot be listed at acceptance", async () => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn"), info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  expect(await h.send({ initiator: "system", queuedMessages: [retryRow()] })).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(info).toHaveBeenCalledWith("Compact thr_a: compaction after its failure accepted; its retry waits until it ends, at most 5 min");
+  expect(h.reads()).toBe(0);
+  expect(warn).not.toHaveBeenCalled();
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+  h.state.status = "idle"; await h.emit("thread.active"); await h.emit("thread.idle");
+  // An inline retry (bb's resume after a restart) gets its row only after the hook answers: nothing to check.
+  await failedNow(h);
+  expect(await h.send({ initiator: "system" })).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+  expect(h.reads()).toBe(0);
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+  expect(h.host.harness.sdk.callsTo("threads.send")).toEqual([]);
+});
+
+it.each([
+  ["a known small context", 50_000, "Compact thr_a: failed; skipped: 50000 tokens, below 100000"],
+  ["a reading of 0", 0, "Compact thr_a: failed; will compact before its next message (unknown tokens)"],
+  ["no reading", null, "Compact thr_a: failed; will compact before its next message (unknown tokens)"],
+  ["a large context", 900_000, "Compact thr_a: failed; will compact before its next message (900000 tokens)"],
+])("marks a failed thread with %s only when it is not known to be small", async (_name, used, line) => {
+  const h = await setup({ used });
+  const info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  expect(info).toHaveBeenCalledWith(line);
+  expect((await status(h)).failedBeforeNextMessage).toEqual(line.includes("skipped") ? [] : ["thr_a"]);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("does not mark a failed thread when turned off or kept", async () => {
+  const h = await setup();
+  const info = vi.spyOn(h.host.bb.log, "info");
+  await h.host.harness.setSettings({ enabled: false });
+  await failedNow(h);
+  expect(info).toHaveBeenCalledWith("Compact thr_a: failed; skipped: turned off");
+  await h.host.harness.setSettings({ enabled: true });
+  await h.host.harness.behavior.runCli(["keep", "thr_a"]);
+  await failedNow(h);
+  expect(info).toHaveBeenCalledWith("Compact thr_a: failed; skipped: keeps its full context");
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect(await h.send()).toEqual({ action: "proceed" });
+});
+
+it("answers at 9.5 s when the compact call is slow, and logs a held retry its late acceptance superseded, re-sending nothing", async () => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn"), info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  const decision = h.hook({ initiator: "system", queuedMessages: [retryRow()] });
+  await h.advance(CALL_MS - 1);
+  expect(info).not.toHaveBeenCalledWith(expect.stringContaining("has not returned"));
+  await h.advance(1);
+  expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + HOLD_MS });
+  expect(info).toHaveBeenCalledWith("Compact thr_a: the compact call has not returned after 9.5 s; its retry waits for it");
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toEqual({ rows: ["queued_retry"], until: T0 + HOLD_MS });
+  // bb accepts it at 10 s; the retry row, queued again by then, is superseded.
+  h.state.queue = [queueRow("queued_retry", true)];
+  await h.advance(500); call.resolve(); await h.advance(0);
+  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "failure", at: T0 + 10_000 })]);
+  expect(warn).toHaveBeenCalledWith("Compact thr_a: its held retry queued_retry is superseded after its compaction was accepted; the thread may not resume on its own");
+  expect(warn).toHaveBeenCalledTimes(1);
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+  expect(h.host.harness.sdk.callsTo("threads.send")).toEqual([]);
+});
+
+it.each([
+  ["a held row that is gone", [] as string[], { initiator: "system" as const, queuedMessages: [retryRow()] }, "its held retry queued_retry is gone"],
+  ["an inline retry with no live retry row", ["superseded"], { initiator: "system" as const }, "its held retry inline is gone"],
+  ["a held row still live", ["live"], { initiator: "system" as const, queuedMessages: [retryRow()] }, null],
+])("after a late acceptance, logs %s accordingly", async (_name, queue, overrides, line) => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn");
+  await failedNow(h);
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  const decision = h.hook(overrides);
+  await h.advance(CALL_MS);
+  expect(await decision).toMatchObject({ action: "wait" });
+  h.state.queue = queue.map(kind => queueRow("queued_retry", kind === "superseded"));
+  call.resolve(); await h.advance(0);
+  expect(h.reads()).toBe(1);
+  if (line) expect(warn).toHaveBeenCalledWith(`Compact thr_a: ${line} after its compaction was accepted; the thread may not resume on its own`);
+  else expect(warn).not.toHaveBeenCalled();
+});
+
+it("releases the message when a slow compact call is refused later, without a check or a new mark", async () => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn");
+  await failedNow(h);
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  const decision = h.hook({ initiator: "system", queuedMessages: [retryRow()] });
+  await h.advance(CALL_MS);
+  expect(await decision).toMatchObject({ action: "wait" });
+  const base = h.host.harness.recheckCount;
+  call.reject(new Error("Provider does not support context compaction")); await h.advance(0);
+  expect(h.host.harness.recheckCount).toBeGreaterThan(base);
+  expect(warn).toHaveBeenCalledWith("Compact thr_a: compaction after its failure refused: Provider does not support context compaction; its retry runs uncompacted");
+  expect(h.reads()).toBe(0);
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+  expect(await h.host.bb.storage.kv.get("own:thr_a")).toBeFalsy();
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect(await h.send()).toEqual({ action: "proceed" });
+});
+
+it("lets the message run at once when bb refuses the compaction, and does not mark again when the compaction turn fails", async () => {
+  const h = await setup();
+  const warn = vi.spyOn(h.host.bb.log, "warn"), info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  h.compact.mockRejectedValueOnce(new Error("Provider does not support manual context compaction"));
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(warn).toHaveBeenCalledWith("Compact thr_a: compaction after its failure refused: Provider does not support manual context compaction; its message runs uncompacted");
+  expect(await h.host.bb.storage.kv.get("own:thr_a")).toBeFalsy();
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  // Failed again; this time the compaction is accepted, and its own turn fails (the provider is still down).
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  const base = h.host.harness.recheckCount;
+  await failedNow(h);
+  expect(info).toHaveBeenCalledWith("Compact thr_a: its compaction turn failed; releasing what waited on it");
+  expect(h.host.harness.recheckCount).toBeGreaterThan(base);
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+const limitRejection = () => Object.assign(new Error("Too Many Requests"), { status: 429 });
+
+it("keeps the mark on a rate-limited request and persists it across reload", async () => {
+  const h = await setup();
+  await failedNow(h);
+  h.compact.mockRejectedValueOnce(limitRejection());
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  expect(await h.host.bb.storage.kv.get("own:thr_a")).toBeFalsy();
+  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+  const hook = next.harness.registrations.hooks["message.dispatch"]!;
+  expect(await hook(makeMessageDispatchHookContext({ thread: { id: "thr_a", status: "error" }, attempt: "start-turn" }))).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it("releases the held dispatch once when a slow compact request is rate limited", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const call = deferred();
+  h.compact.mockImplementationOnce(() => call.promise);
+  const queuedMessages = [retryRow()];
+  const decision = h.hook({ queuedMessages });
+  await h.advance(CALL_MS);
+  expect(await decision).toMatchObject({ action: "wait" });
+  const base = h.host.harness.recheckCount;
+  call.reject(limitRejection());
+  await h.advance(0);
+  expect(h.host.harness.recheckCount).toBeGreaterThan(base);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+  expect(await h.send({ queuedMessages })).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it.each([
+  "Provider rejected the turn (rate-limit, HTTP 429)",
+  "Provider rejected the turn (rate-limit)",
+  "Provider rejected the turn (unknown, HTTP 429)",
+])("retains the mark after a compaction turn fails with %s", async error => {
+  const h = await setup();
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  h.state.status = "active";
+  await h.emit("thread.active");
+  h.state.status = "error";
+  const base = h.host.harness.recheckCount;
+  await h.emit("thread.failed", error);
+  await h.advance(0);
+  expect(h.host.harness.recheckCount).toBeGreaterThan(base);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(h.compact).toHaveBeenCalledTimes(1);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it("drops a pending release when an ordinary turn starts through Send now", async () => {
+  const h = await setup();
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  await h.emit("thread.failed", "Provider rejected the turn (rate-limit)");
+  await h.advance(0);
+  await h.emit("thread.active");
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  expect(h.compact).toHaveBeenCalledTimes(2);
+});
+
+it("lets the message go 5 minutes after the hold began if the compaction has not ended, logging that once", async () => {
+  const h = await setup();
+  const info = vi.spyOn(h.host.bb.log, "info");
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait", sendAt: T0 + HOLD_MS });
+  await h.advance(HOLD_MS - 1);
+  expect(await h.send()).toMatchObject({ action: "wait" });
+  await h.advance(1);
+  expect(await h.send()).toEqual({ action: "proceed" });
+  expect(await h.send()).toEqual({ action: "proceed" });
+  const timeout = "Compact thr_a: released what waited on its compaction after 5 min; the compaction has not ended";
+  expect(info.mock.calls.filter(([line]) => line === timeout)).toHaveLength(1);
+  h.state.status = "idle"; await h.emit("thread.idle");
+  expect(info).toHaveBeenCalledWith("Compact thr_a: its compaction turn ended; no check until the next turn");
+});
+
+it("keeps the failure mark across a restart and drops one whose thread was archived", async () => {
+  const h = await setup();
+  await failedNow(h);
+  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now)); await h.advance(0);
+  expect(JSON.parse((await next.harness.behavior.runCli(["status", "--json"])).stdout!).failedBeforeNextMessage).toEqual(["thr_a"]);
+  const archived = await setup({ archivedAt: new Date(0).toISOString(), seed: [["failed:thr_a", { at: T0, usedTokens: 250_000, contextWindow: 1_000_000 }]] });
+  expect((await status(archived)).failedBeforeNextMessage).toEqual([]);
+  expect(await archived.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+});
+
+it("keeps a hold in progress across a restart, with its original deadline", async () => {
+  const h = await setup();
+  await failedNow(h);
+  expect(await h.send()).toMatchObject({ action: "wait", sendAt: T0 + HOLD_MS });
+  h.state.status = "active"; // the compaction turn is running
+  h.setClock(60_000);
+  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now)); await h.advance(0);
+  const hook = () => next.harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({ thread: { id: "thr_a", status: "active" as never }, attempt: "start-turn" }));
+  expect(await hook()).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + HOLD_MS });
+  await h.advance(HOLD_MS - 60_000);
+  expect(await hook()).toEqual({ action: "proceed" });
+});
+
+it("clears the failure mark on archive, keep and a compaction from the header", async () => {
+  const h = await setup();
+  await failedNow(h);
+  await h.host.harness.behavior.emitThreadEvent("thread.archived", { thread: makeThreadResponse({ id: "thr_a" } as any) } as any); await h.advance(0);
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  await failedNow(h);
+  await h.host.harness.behavior.runCli(["keep", "thr_a"]);
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  await h.host.harness.behavior.runCli(["release", "thr_a"]);
+  await failedNow(h);
+  await h.host.harness.behavior.callRpc("compact", { threadId: "thr_a" });
+  expect((await status(h)).failedBeforeNextMessage).toEqual([]);
+  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "manual" })]);
+});
+
+describe("a restart while the compact call is open", () => {
+  const held = { rows: ["queued_retry"], until: T0 + HOLD_MS };
+
+  it("keeps holding, and checks at the compaction's end before the release", async () => {
+    const h = await setup({ status: "active", seed: [["held:thr_a", held], ["own:thr_a", T0 + HOLD_MS]] });
+    let rechecksAtWarn = -1;
+    const warn = vi.spyOn(h.host.bb.log, "warn").mockImplementation(() => { rechecksAtWarn = h.host.harness.recheckCount; });
+    expect(await h.send()).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + HOLD_MS });
+    // The old call is accepted after the startup, and supersedes the retry; the compaction then ends.
+    h.state.queue = [queueRow("queued_retry", true)];
+    h.state.status = "idle"; await h.emit("thread.idle");
+    expect(warn).toHaveBeenCalledWith("Compact thr_a: its held retry queued_retry is superseded after its compaction was accepted; the thread may not resume on its own");
+    expect(h.host.harness.recheckCount).toBeGreaterThan(rechecksAtWarn);
+    expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+    expect(await h.send()).toEqual({ action: "proceed" });
+  });
+
+  it("checks once at the deadline when no compaction turn comes", async () => {
+    const h = await setup({ seed: [["held:thr_a", held]] });
+    const warn = vi.spyOn(h.host.bb.log, "warn");
+    h.state.queue = [queueRow("queued_retry")];
+    expect(await h.send()).toMatchObject({ action: "wait", sendAt: T0 + HOLD_MS });
+    const base = h.host.harness.recheckCount;
+    await h.advance(HOLD_MS);
+    expect(h.reads()).toBe(1);
+    expect(warn).not.toHaveBeenCalled();
+    expect(h.host.harness.recheckCount).toBeGreaterThan(base);
+    expect(await h.host.bb.storage.kv.get("held:thr_a")).toBeFalsy();
+    expect(await h.send()).toEqual({ action: "proceed" });
+  });
+
+  it("logs a superseded retry once at the deadline, whether the timer or a re-attempt gets there first", async () => {
+    const h = await setup({ seed: [["held:thr_a", held]] });
+    const warn = vi.spyOn(h.host.bb.log, "warn");
+    h.state.queue = [queueRow("queued_retry", true)];
+    h.setClock(HOLD_MS);
+    const [first, second] = await Promise.all([h.send(), h.send()]);
+    expect([first, second]).toEqual([{ action: "proceed" }, { action: "proceed" }]);
+    await h.advance(0);
+    expect(warn).toHaveBeenCalledTimes(1);
+    expect(h.reads()).toBe(1);
+  });
 });
 
 it.each(["claude-code", "codex"])("compacts a %s thread that stops at 80% of its window just before its next message, then lets the message run", async provider => {
@@ -252,30 +903,35 @@ it("does not compact again on the stop that ends its own compaction, even with u
 });
 
 it("follows the threshold setting, including a change while a check waits on the SDK", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup({ used: 900_000 });
+  const marked = async () => (await status(h)).beforeNextMessage;
   await h.host.harness.setSettings({ thresholdPercent: "95" });
-  await h.emit("thread.failed"); await h.advance(0);
-  expect(h.compact).not.toHaveBeenCalled();
+  await h.emit("thread.idle"); await h.advance(0);
+  expect(await marked()).toEqual([]);
   await h.emit("thread.active"); await h.host.harness.setSettings({ thresholdPercent: "90" });
   let release!: () => void;
   h.state.timeline = new Promise(resolve => { release = resolve; });
-  await h.emit("thread.failed"); await h.advance(0);
+  await h.emit("thread.idle"); await h.advance(0);
   await h.host.harness.setSettings({ thresholdPercent: "off" });
   h.state.timeline = null; release(); await h.advance(0);
-  expect(h.compact).not.toHaveBeenCalled();
-  // Turned off after the usage passed, while the attempt is being recorded: the last check before the call sees it.
+  expect(await marked()).toEqual([]);
+  // Turned off after the thread was marked, while the compaction before its next message is recorded: the last check before the call sees it.
   await h.emit("thread.active"); await h.host.harness.setSettings({ thresholdPercent: "90" });
+  await h.emit("thread.idle"); await h.advance(0);
+  expect(await marked()).toEqual(["thr_a"]);
   const kv = h.host.bb.storage.kv, set = kv.set.bind(kv);
   vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await h.host.harness.setSettings({ thresholdPercent: "off" }); return set(key, value as never); });
-  await h.emit("thread.failed"); await h.advance(0);
+  expect(await h.send()).toMatchObject({ action: "wait" }); await h.advance(0);
   expect(h.compact).not.toHaveBeenCalled();
+  expect(await h.send()).toEqual({ action: "proceed" });
 });
 
 it("does not compact when the threshold is raised above the usage while the attempt is recorded", async () => {
-  const h = await setup({ used: 850_000, status: "error" });
+  const h = await setup({ used: 850_000 });
+  await h.emit("thread.idle"); await h.advance(0);
   const kv = h.host.bb.storage.kv, set = kv.set.bind(kv);
   vi.spyOn(kv, "set").mockImplementation(async (key: string, value: unknown) => { if (key.startsWith("own:")) await h.host.harness.setSettings({ thresholdPercent: "95" }); return set(key, value as never); });
-  await h.emit("thread.failed"); await h.advance(0);
+  await h.send(); await h.advance(0);
   expect(h.compact).not.toHaveBeenCalled();
 });
 
@@ -318,7 +974,7 @@ it("gives same-millisecond compactions distinct ids in write order, and a read w
   const t0 = h.now();
   await h.emit("thread.idle");
   await h.host.harness.behavior.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: "thr_b" } as any), lastAssistantText: null } as any);
-  await h.advance(0); void h.send(); void h.send("thr_b");
+  await h.advance(0); void h.send(); void h.send({ thread: { id: "thr_b", status: "idle" as never } });
   await h.advance(0);
   expect(h.compact).toHaveBeenCalledTimes(2);
   let read: any = null; const pending = list({}).then(result => { read = result; });
@@ -406,11 +1062,11 @@ it("compacts from the header button regardless of provider, settings and size, l
 });
 
 it("leaves a header compaction alone when an automatic check overlaps it", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup();
   let open!: () => void, accept!: () => void;
   h.state.timeline = new Promise<void>(resolve => { open = resolve; });
   h.compact.mockImplementationOnce(() => new Promise(resolve => { accept = () => resolve({ ok: true }); }));
-  await h.emit("thread.failed"); await h.advance(0); // the check at once waits on the usage
+  await h.emit("thread.idle"); await h.advance(IDLE_MS); // the 50-minute check waits on the usage
   const manual = h.host.harness.behavior.callRpc("compact", { threadId: "thr_a" });
   await h.advance(0);
   // Its compaction turn starts while the automatic check would be writing its markers.
@@ -421,7 +1077,7 @@ it("leaves a header compaction alone when an automatic check overlaps it", async
   accept(); await manual;
   h.state.used = 850_000; await h.emit("thread.idle"); await h.advance(IDLE_MS); // its turn ends, still over the threshold
   expect(h.compact).toHaveBeenCalledTimes(1);
-  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "manual", usedTokensBefore: 900_000 })]);
+  expect((await h.host.harness.behavior.callRpc("compactions.list", {}) as any).items).toEqual([expect.objectContaining({ trigger: "manual", usedTokensBefore: 250_000 })]);
 });
 
 function queueing(h: Awaited<ReturnType<typeof setup>>) {
@@ -496,10 +1152,10 @@ it("drops a queued compaction the server refuses, so the waiting message is not 
 const deferred = () => { let resolve!: () => void, reject!: (error: Error) => void; const promise = new Promise<{ ok: true }>((ok, fail) => { resolve = () => ok({ ok: true }); reject = fail; }); return { promise, resolve, reject }; };
 
 it("keeps a request made while an automatic compaction is in flight, and runs it when that one is refused", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup();
   const q = queueing(h), auto = deferred();
   h.compact.mockImplementationOnce(() => auto.promise);
-  await h.emit("thread.failed"); await h.advance(0); // the check at once is dispatching
+  await h.emit("thread.idle"); await h.advance(IDLE_MS); // the 50-minute check is dispatching
   expect(await q.call("compact", { queue: true })).toEqual({ ok: true, queued: true });
   expect(h.compact).toHaveBeenCalledTimes(1);
   auto.reject(new Error("Context can only be compacted while the thread is idle or errored")); await h.advance(0);
@@ -508,10 +1164,10 @@ it("keeps a request made while an automatic compaction is in flight, and runs it
 });
 
 it("lets an in-flight automatic compaction that the server accepts cover a request made meanwhile", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup();
   const q = queueing(h), auto = deferred();
   h.compact.mockImplementationOnce(() => auto.promise);
-  await h.emit("thread.failed"); await h.advance(0);
+  await h.emit("thread.idle"); await h.advance(IDLE_MS);
   await q.call("compact", { queue: true });
   // Its stop arrives before the call returns.
   await h.emit("thread.active"); await h.emit("thread.idle");
@@ -596,18 +1252,18 @@ it("releases the thread when the queued key cannot be removed before the call", 
 });
 
 it("does not compact again after a restart when a request was made while an accepted call was pending", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup();
   h.compact.mockImplementationOnce(() => new Promise(() => {})); // the automatic call is accepted but never returns here
-  await h.emit("thread.failed"); await h.advance(0);
+  await h.emit("thread.idle"); await h.advance(IDLE_MS);
   await queueing(h).call("compact", { queue: true });
   await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now)); await h.advance(0);
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
 
 it("does not compact again after a restart when a request was made after the stop of an accepted call that is still pending", async () => {
-  const h = await setup({ used: 900_000, status: "error" });
+  const h = await setup();
   h.compact.mockImplementationOnce(() => new Promise(() => {}));
-  await h.emit("thread.failed"); await h.advance(0);
+  await h.emit("thread.idle"); await h.advance(IDLE_MS);
   await h.emit("thread.active"); await h.emit("thread.idle"); // the compaction's stop, before its call returns
   await queueing(h).call("compact", { queue: true });
   await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now)); await h.advance(0);

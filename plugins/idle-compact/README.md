@@ -1,9 +1,9 @@
 # Idle Compact
 
 Compacts a Claude Code thread in bb after it has been idle for 50 minutes with a context
-of 100k tokens or more, and a thread on any provider whose context reaches a set share of
-the window (default 80%): at once if it fails, otherwise before its next message, or after
-50 minutes idle if none comes.
+of 100k tokens or more, a thread on any provider whose context reaches a set share of the
+window (default 80%) before its next message, or after 50 minutes idle if none comes, and
+a thread that failed before its next message ([After a failure](#after-a-failure)).
 
 Claude's prompt cache lives one hour. A thread woken after that writes its whole context
 to the cache again. Compacting at 50 minutes, while the cache is warm, costs a cache read
@@ -18,7 +18,8 @@ thread costs as much as waking it.
 - Like the former auto-compact plugin, it also compacts any thread (any provider) whose
   context is at 80% of the model's window or more, so its next turn does not run into the
   provider's own limit mid-turn. Keep exempts it too.
-  - A thread that fails that full is compacted at once.
+  - A thread that fails is compacted before its next message at any share; see
+    [After a failure](#after-a-failure).
   - A thread that goes idle that full is compacted just before its next message: the
     `message.dispatch` hook holds the message, the compaction runs, and the message then
     runs on the compacted context. If no message comes, the 50-minute check compacts it,
@@ -32,10 +33,66 @@ thread costs as much as waking it.
   over the threshold after compaction waits for a real turn before the next one.
 - Settings: on/off, the minimum context in tokens for the 50-minute check, and the window
   share for compacting a full thread (70–95%, default 80%, or off).
-- `bb idle-compact status` lists the full threads waiting for their next message.
+- `bb idle-compact status` lists the full and the failed threads waiting for their next
+  message.
 - A Compact button in the open thread's header compacts that thread now, on any provider,
   whatever the settings, context size or keep. It is enabled only while the thread is idle
   or failed, since bb compacts nothing else; the stop ending that compaction runs no checks.
+
+## After a failure
+
+A thread that fails, for any reason, is compacted when it comes back, before its first
+message runs: provider-retry's retry, bb's resume after a restart, `bb thread retry`, or a
+message from a user, an agent or a parent. Nothing is compacted at the failure itself:
+during an outage that compaction fails too, and it would cancel the retry that resumes the
+thread.
+
+- At the failure the thread is marked, unless the plugin is off, the thread is kept, or its
+  context is known to be below the minimum and below the window share. A size of 0 or
+  unknown counts as large: bb reports 0 for some large threads. The mark survives a plugin
+  restart, and `bb idle-compact status` lists it.
+- The `message.dispatch` hook compacts the marked thread while it holds the message, and
+  answers once bb has accepted the compaction. The message then waits in bb's queue until
+  the compaction's turn ends, and runs on the compacted context.
+- The hook waits up to 2 s for marking in progress, within its 9.5 s response budget.
+  If marking takes longer, the hook logs a warning and lets that message proceed.
+- A Work Board-only dispatch to a thread in error leaves the mark available while a
+  live retry is listed in its queue. A due row still counts. bb keeps claimed rows
+  out of that listing and protects them from supersession during the claim.
+- If that queue read fails or takes longer than 1 s, the notice stays visibly queued
+  for verification, with a fresh check every 60 s. The wait survives restart and can
+  continue as long as the queue is unreadable. A successful read with no booked retry
+  takes the ordinary compaction path. A thread that changes state during the read
+  gets a fresh check after 1 s. The five-minute hold applies to an in-progress
+  compaction. While verification waits, Idle Compact warns at most every five
+  minutes. To cancel a queued notice, use `bb thread queue delete <threadId> <messageId>`.
+- A retry is held the same way. bb leaves alone the queued messages the hook is deciding
+  about, but a compaction it accepts after the hook has answered supersedes a waiting
+  retry. So the hook answers at 9.5 s, inside bb's 10 s limit for a hook, and a compaction
+  accepted later than that can drop the retry (accepting one has taken under a second). The
+  plugin then re-sends nothing: it logs a warning, and the thread does not resume on its
+  own.
+- A refused compaction or failed compaction turn releases the message. If the provider
+  reports a rate limit, the original mark remains available for a later eligible
+  dispatch.
+- The compaction hold ends 5 minutes after it began even if the compaction has not ended; the message
+  then waits behind that turn as any message does. The plugin never stops its own
+  compaction: bb would record a manual stop and pause the thread's queue.
+- A completed compaction, a terminal compaction error, keep, archive and delete clear the
+  mark. A message sent with Send now bypasses the hook, and the mark stays for the next.
+- Claude Code, Codex and Pi can compact; for ACP it depends on the agent. bb refuses the
+  others (Antigravity, local models), and the message runs at once.
+- A plugin restart during the compact call keeps the message waiting until the compaction
+  ends or the 5 minutes pass, and checks the retry then. Only a call that bb accepts later
+  than that, after the plugin process restarted, can drop a retry without a warning.
+
+The log lines, in their usual order: `failed; will compact before its next message`,
+`compaction after its failure accepted; its retry|message waits until it ends, at most 5
+min`, then `its compaction turn ended` or `its compaction turn failed; releasing what waited
+on it`. Others: `failed; skipped: …`, `the compact call has not returned after 9.5 s`,
+`compaction after its failure refused: …` (warning), `released what waited on its
+compaction after 5 min`, and `its held retry … is superseded|gone after its compaction was
+accepted` (warning).
 
 ## Compact from other plugins
 
@@ -76,7 +133,7 @@ dispatches the compaction a few awaits later without checking again. Anything th
 starts a turn in that moment still goes through alongside the compaction:
 
 - A message, queued message or agent message that arrives while a check runs. The
-  window-share check runs the moment a thread stops (goes idle or fails); the other runs
+  window-share check runs the moment a thread goes idle; the other runs
   around the 50-minute mark, and a delayed timer or a reschedule after a restart can move
   it later.
 - A second compaction after a plugin reload. The reload does not cancel a call the old
@@ -96,15 +153,17 @@ Idle Compact works the same whether anything reads it.
 
 ```
 input:  { since?: number /* ms, exclusive */, after?: string /* nextCursor */, limit?: number /* 1–500, default 100 */ }
-output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual", usedTokensBefore: number | null, contextWindow: number | null }[], nextCursor?: string }
+output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual" | "failure", usedTokensBefore: number | null, contextWindow: number | null }[], nextCursor?: string }
 ```
 
-- An entry is written when the server accepts the compaction (`at`, ms). Refused or failed
-  attempts, and compactions started by anything else, are not logged.
+- An entry means the server accepted the compaction, and is written then (`at`, ms). A
+  refused call writes none; an accepted compaction whose turn later fails stays listed, and
+  the plugin log has the outcome. Compactions started by anything else are not logged.
 - `trigger` is `idle` for the 50-minute check, `threshold` for compacting by window share
-  (at once after a failure, or before the next message) and `manual` for the header button
-  and other plugins' requests. `usedTokensBefore` is null only for
-  `manual`, when bb does not know the context size. The size after compaction is not known
+  before the next message, `failure` for compacting a failed thread before its next
+  message, and `manual` for the header button and other plugins' requests.
+  `usedTokensBefore` is null only for `manual` and `failure`, when bb does not know the
+  context size. The size after compaction is not known
   here; read it from the thread.
 - Items are in log order, which is time order unless the clock moved back. `at` is the
   real acceptance time; `id` is unique and stable across reloads, and a new entry always

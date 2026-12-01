@@ -6,21 +6,30 @@
 // so a thread found idle longer than WARM_MS is left alone.
 //
 // It also compacts, as the former auto-compact plugin did, any thread whose context is at or past a share of the model's
-// window, so its next turn does not run into the provider's own limit: a failed one right away; an idle one just before
-// its next message (the dispatch hook holds the message), or at 50 minutes idle if none comes. A child read and archived
-// by its parent is then never compacted, and its final output stays readable until then.
-import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
+// window, so its next turn does not run into the provider's own limit: just before its next message (the dispatch hook
+// holds the message), or at 50 minutes idle if none comes. A child read and archived by its parent is then never
+// compacted, and its final output stays readable until then. A thread that fails, on any provider, is compacted before
+// its next message, a retry included (see compactFirst).
+import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext, type MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const IDLE_MS = 50 * 60_000;
 export const WARM_MS = 57 * 60_000;
 export const LOG_RETENTION_MS = 30 * 86_400_000;
+// bb fails a dispatch hook that has not answered within 10 s; the hook answers by CALL_MS so its answer arrives in time.
+export const CALL_MS = 9_500;
+const MARK_MS = 2_000;
+const WORK_BOARD_QUEUE_MS = 1_000;
+const VERIFY_DELAY_MS = 60_000;
+const VERIFY_WARN_MS = 5 * 60_000;
+// The longest a failed thread's next message waits for its compaction: the longest seen took 228 s.
+export const HOLD_MS = 5 * 60_000;
 
 // A read-only log of the compactions this plugin dispatched, for other plugins (Tokenomos) through bb.sdk.plugins.callRpc,
 // including those the user started with the thread header's Compact button (`compact`, trigger "manual").
 // An entry's id is its storage key without the prefix: <ordering key>:<at>:<thread>, both times zero-padded ms, so ids sort
 // in log order and stay stable across reloads.
-export type Compaction = { id: string; threadId: string; at: number; trigger: "idle" | "threshold" | "manual"; usedTokensBefore: number | null; contextWindow: number | null };
+export type Compaction = { id: string; threadId: string; at: number; trigger: "idle" | "threshold" | "manual" | "failure"; usedTokensBefore: number | null; contextWindow: number | null };
 export const rpcContract = defineRpcContract({
   "compactions.list": {
     input: z.object({ since: z.number().int().nonnegative().optional(), after: z.string().optional(), limit: z.number().int().min(1).max(500).optional() }).strict(),
@@ -48,18 +57,29 @@ const LOG = "log:";
 const IDLE = "idle:", KEEP = "keep:", COMPACTED = "compacted:", OWN = "own:";
 // QUEUED: a compaction requested during a turn, not dispatched yet.
 const QUEUED = "queued:";
+// FAILED: a failed thread, compacted before its next message. HELD: the retry rows held behind that compaction, until a
+// check has seen whether the compaction dropped them (see compactFirst).
+const FAILED = "failed:", HELD = "held:";
+type Held = { rows: string[] | "inline"; until: number };
+type Verification = { pending: number; warningAt?: number };
 // bb's server refuses to compact a thread that is not idle or errored (409), and runs the compaction as a turn. Its check
 // reads a snapshot, though, and the dispatch that follows is not conditional: a turn (or a second compact) that starts in
 // the few awaits between them still goes through. Same for `bb thread compact` and any plugin. bb is not changed for this.
 const NOT_IDLE = /only be compacted while the thread is idle/, UNSUPPORTED = /does not support .*compaction/i;
 
 const message = (error: unknown) => (error instanceof Error ? error.message : String(error)).replace(/\s+/g, " ").slice(0, 200);
+const hasHttpStatus = (error: unknown, status: number) => typeof error === "object" && error !== null && "status" in error && error.status === status;
+function isLimitFailure(error: string | null) {
+  // bb appends the latest provider error's structured facts to the thread.failed summary.
+  const facts = error?.match(/\(([^()]*)\)\s*$/)?.[1]?.split(", ");
+  return facts?.[0] === "rate-limit" || facts?.includes("HTTP 429") === true;
+}
 
 export default async function plugin(bb: BbPluginApi, now: () => number = Date.now) {
   const settings = bb.settings.define({
-    enabled: { type: "boolean", label: "Compact idle threads", description: "Compact a Claude Code thread after 50 minutes idle, while its prompt cache is still warm, and any thread that stops with a nearly full context.", default: true },
-    minTokens: { type: "number", label: "Minimum context, tokens", description: "After 50 minutes idle, Claude Code threads below the window share and with a smaller context are left alone: compacting them saves less than it costs. A thread at the share is compacted whatever its size.", default: 100_000 },
-    thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", description: "Share of the model's context window from which a thread on any provider is compacted before its next message (or after 50 minutes idle if none comes); a failed thread at once.", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
+    enabled: { type: "boolean", label: "Compact idle threads", description: "Compact a Claude Code thread after 50 minutes idle, while its prompt cache is still warm, and any thread that stops with a nearly full context or fails.", default: true },
+    minTokens: { type: "number", label: "Minimum context, tokens", description: "Threads with a smaller context are left alone after 50 minutes idle (Claude Code) and after a failure (any provider), unless they are at the window share: compacting them saves less than it costs.", default: 100_000 },
+    thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", description: "Share of the model's context window from which a thread on any provider is compacted before its next message (or after 50 minutes idle if none comes).", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
   });
   let config = await settings.get();
   settings.onChange(next => { config = next; });
@@ -82,10 +102,19 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   const taken = new Set<string>();
   // pending: a compact call has not returned yet. Unlike running, a stop that arrives first does not clear it.
   const pending = new Set<string>();
+  // failed mirrors the FAILED keys. holdUntil: the deadline of the hold behind a failure compaction, past which the hook lets
+  // the message go (expired: its timeout is logged). restored: HELD keys a previous instance left, checked once (checks).
+  const failed = new Map<string, { usedTokens: number | null; contextWindow: number | null }>();
+  const marking = new Map<string, Promise<void>>();
+  const hasFailureDecision = (threadId: string) => failed.has(threadId) || marking.has(threadId);
+  const releaseAfterLimit = new Set<string>();
+  const verification = new Map<string, Verification>();
+  const holdUntil = new Map<string, number>(), expired = new Set<string>();
+  const restored = new Map<string, Held>(), checks = new Map<string, Promise<void>>(), heldTimers: ReturnType<typeof setTimeout>[] = [];
   // Every compaction this plugin dispatches. running is set before the call, since the compaction's stop can arrive before
   // the call returns. A queued request runs at most once: bb has no acceptance a restart could read back, so its key goes
   // before the call and comes back only if the call is refused. A restart in between loses the request, never repeats it.
-  async function dispatch(threadId: string) {
+  async function dispatch(threadId: string, retainFailureMark = false) {
     beforeNext.delete(threadId);
     running.add(threadId);
     const wasQueued = queued.delete(threadId);
@@ -97,13 +126,20 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     } catch (error) {
       // State first, so a failing store cannot leave the hook holding the thread.
       if (taken.delete(threadId)) queued.add(threadId);
-      stopped(threadId);
+      if (retainFailureMark) running.delete(threadId); // compactFirst releases the hold after handling the refusal.
+      else stopped(threadId);
       // Also stores a request made while the call was pending, which queue() kept in memory only.
       pending.delete(threadId);
       if (queued.has(threadId)) await bb.storage.kv.set(QUEUED + threadId, true).catch(cause => bb.log.warn(`Compact ${threadId}: queued request not saved again: ${message(cause)}`));
       throw error;
     }
     taken.delete(threadId); pending.delete(threadId);
+    // A compaction for a failure keeps its mark until the turn ends, in case the provider is still limited.
+    if (!retainFailureMark) {
+      marking.delete(threadId);
+      releaseAfterLimit.delete(threadId);
+      if (failed.delete(threadId)) await bb.storage.kv.delete(FAILED + threadId).catch(error => bb.log.warn(`Compact ${threadId}: failure mark not removed: ${message(error)}`));
+    }
     // The accepted compaction also covers a request made while the call was pending. If its stop already came, the hook's
     // recheck then ran with a request in place, so it runs again.
     const covered = queued.delete(threadId);
@@ -132,9 +168,9 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     try { return await attempt(threadId, since, live); } finally { if (live()) { periods.delete(threadId); await bb.storage.kv.delete(IDLE + threadId); } }
   }
 
-  // `full`: the check made the moment a thread stops, by share of the window; otherwise the one after 50 minutes idle.
-  // `later` (full only): a thread over the share is marked for compaction before its next message instead.
-  async function attempt(threadId: string, since: number, live: () => boolean, full = false, later = false): Promise<string> {
+  // `full`: the check made the moment a thread goes idle, by share of the window, which marks a thread over the share for
+  // compaction before its next message; otherwise the one after 50 minutes idle.
+  async function attempt(threadId: string, since: number, live: () => boolean, full = false): Promise<string> {
     // The window share once read; stale() re-evaluates it against the current setting, which may change mid-check.
     let share: number | null = null;
     const below = () => full && share != null && !(share >= Number(config.thresholdPercent));
@@ -145,7 +181,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     if (inflight.has(threadId)) return "skipped: an earlier compaction has not finished";
     if (await bb.storage.kv.get(KEEP + threadId)) return "skipped: keeps its full context";
     const thread = await bb.sdk.threads.get({ threadId });
-    if ((thread.status !== "idle" && !(full && thread.status === "error")) || thread.archivedAt) return `skipped: thread is ${thread.archivedAt ? "archived" : thread.status}`;
+    if (thread.status !== "idle" || thread.archivedAt) return `skipped: thread is ${thread.archivedAt ? "archived" : thread.status}`;
     const { usedTokens: used, modelContextWindow: window } = (await bb.sdk.threads.timeline({ threadId })).contextWindowUsage ?? {};
     if (used == null) return "skipped: context size unknown";
     share = window ? used / window * 100 : null;
@@ -159,7 +195,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     // The usage figure may still show the pre-compaction size until the next turn.
     if (await bb.storage.kv.get<number>(COMPACTED + threadId) === used) return "skipped: no turn since the last compaction";
     if (stale()) return stale()!;
-    if (later) { beforeNext.set(threadId, share!); return `${used} tokens at ${percent}% of the window; compacting before its next message, or after 50 min idle`; }
+    if (full) { beforeNext.set(threadId, share!); return `${used} tokens at ${percent}% of the window; compacting before its next message, or after 50 min idle`; }
     // The in-flight guard is taken before any marker is written and held until they are cleaned up, so this check never
     // touches the markers of a compaction (automatic or from the header) that another call is dispatching.
     if (inflight.has(threadId)) return "skipped: an earlier compaction has not finished";
@@ -175,8 +211,8 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       try { await dispatch(threadId); }
       catch (error) { await bb.storage.kv.delete(OWN + threadId); if (NOT_IDLE.test(message(error))) return "skipped: the server found the thread no longer idle"; if (UNSUPPORTED.test(message(error))) return `skipped: provider ${thread.providerId} cannot compact`; throw error; }
     } finally { release(threadId); }
-    record({ threadId, trigger: full ? "threshold" : "idle", usedTokensBefore: used, contextWindow: window ?? null });
-    return full ? `compacted ${used} tokens at ${percent}% of the window` : `compacted ${used} tokens after ${Math.round((now() - since) / 60_000)} min idle`;
+    record({ threadId, trigger: "idle", usedTokensBefore: used, contextWindow: window ?? null });
+    return `compacted ${used} tokens after ${Math.round((now() - since) / 60_000)} min idle`;
   }
 
   // `at` is the real time the server accepted the compaction. The id starts with a separate ordering key: writes run one at
@@ -279,25 +315,211 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
       await unqueue(threadId);
     } finally { runners.delete(threadId); }
   }
-  bb.experimental_hooks.on("message.dispatch", ({ thread, attempt }) => {
+  const waiting = { action: "wait", reason: "Idle Compact is compacting the context first" } as const;
+  bb.experimental_hooks.on("message.dispatch", context => {
+    const started = now();
+    const { thread, attempt, originPluginId, queuedMessages } = context;
+    // Joining the running turn needs nothing new; only a turn that would start on the uncompacted context waits.
+    if (attempt !== "start-turn") return { action: "proceed" };
+    const left = restored.get(thread.id);
+    if (left) return now() < left.until ? { ...waiting, sendAt: left.until } : settle(thread.id).then(() => decide(context));
+    if (thread.status !== "idle" && thread.status !== "error") return decide(context);
+    if (!config.enabled) return decide(context);
+    const workBoardOnly = queuedMessages.length
+      ? queuedMessages.every(row => row.originPluginId === "work-board" && row.payload.kind !== "retry")
+      : originPluginId === "work-board";
+    if (thread.status === "error" && workBoardOnly && hasFailureDecision(thread.id)) return afterWorkBoardLookup(context, started);
+    return startFailureDecision(context, started);
+  });
+  async function afterWorkBoardLookup(context: MessageDispatchHookContext, started: number): Promise<MessageDispatchHookDecision> {
+    const threadId = context.thread.id;
+    const observation = verification.get(threadId) ?? { pending: 0 };
+    observation.pending++;
+    verification.set(threadId, observation);
+    const booked = await workBoardRetryBooked(threadId);
+    observation.pending--;
+    // A lifecycle reset can leave the thread back in error before this read finishes.
+    // Recheck with a fresh context instead of voting on behalf of the earlier attempt.
+    if (verification.get(threadId) !== observation) return waitForWorkBoardVerification(now() + WORK_BOARD_QUEUE_MS);
+    const eligible = config.enabled && hasFailureDecision(threadId);
+    if (booked !== null || !eligible) {
+      observation.warningAt = undefined;
+      if (!observation.pending) verification.delete(threadId);
+      return booked === false && eligible ? startFailureDecision(context, started) : decide(context);
+    }
+
+    const checkedAt = now();
+    const warningAt = observation.warningAt;
+    if (warningAt == null || checkedAt >= warningAt) {
+      if (warningAt != null) bb.log.warn(`Compact ${threadId}: Work Board retry queue still unavailable; its message waits for verification`);
+      observation.warningAt = checkedAt + VERIFY_WARN_MS;
+    }
+    return waitForWorkBoardVerification(checkedAt + VERIFY_DELAY_MS);
+  }
+  function waitForWorkBoardVerification(sendAt: number): MessageDispatchHookDecision {
+    return { action: "wait", reason: "Idle Compact is verifying the Work Board retry queue", sendAt };
+  }
+  async function workBoardRetryBooked(threadId: string): Promise<boolean | null> {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<null>(resolve => {
+      timer = setTimeout(() => {
+        resolve(null);
+        controller.abort();
+      }, WORK_BOARD_QUEUE_MS);
+    });
+    try {
+      const booked = bb.sdk.threads.queuedMessages.list({ threadId, signal: controller.signal }).then(rows =>
+        rows.some(row => row.threadId === threadId && row.payload.kind === "retry" && row.state !== "failed_exhausted" && row.waitingOn?.kind !== "superseded"));
+      return await Promise.race([booked, timeout]);
+    } catch {
+      return null;
+    } finally { clearTimeout(timer); }
+  }
+  function startFailureDecision(context: MessageDispatchHookContext, started: number) {
+    if (!config.enabled) return decide(context);
+    const mark = marking.get(context.thread.id);
+    if (mark) return afterMarking(context, started, mark);
+    return decideFailure(context, started);
+  }
+  async function afterMarking(context: MessageDispatchHookContext, started: number, mark: Promise<void>) {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    const timeout = new Promise<false>(resolve => { timer = setTimeout(() => resolve(false), MARK_MS); });
+    const marked = await Promise.race([mark.then(() => true), timeout]);
+    clearTimeout(timer);
+    if (marked) return decideFailure(context, started);
+    bb.log.warn(`Compact ${context.thread.id}: failure marking has not finished after 2 s; skipping failure compaction for this dispatch`);
+    return decide(context);
+  }
+  function decideFailure(context: MessageDispatchHookContext, started: number) {
+    const { id } = context.thread;
+    const remaining = CALL_MS - (now() - started);
+    if (config.enabled && remaining > 0 && failed.has(id) && !queued.has(id) && !running.has(id) && !inflight.has(id)) {
+      if (releaseAfterLimit.delete(id)) return { action: "proceed" } as const;
+      return compactFirst(context, remaining);
+    }
+    return decide(context);
+  }
+  function decide({ thread }: MessageDispatchHookContext): MessageDispatchHookDecision {
     // A thread that stopped over the share is compacted first; its message then runs on the compacted context. The settings
     // are read again, as they may have changed while the thread was idle.
     const share = beforeNext.get(thread.id);
-    if (attempt === "start-turn" && share != null && (thread.status === "idle" || thread.status === "error")) {
+    if (share != null && (thread.status === "idle" || thread.status === "error")) {
       beforeNext.delete(thread.id);
       if (config.enabled && config.thresholdPercent !== "off" && share >= Number(config.thresholdPercent) && !queued.has(thread.id) && !running.has(thread.id)) {
         queued.add(thread.id);
         bb.log.info(`Compact ${thread.id}: ${share.toFixed(1)}% of the window; compacting before its next message`);
         void runQueued(thread.id, "threshold");
-        return { action: "wait", reason: "Idle Compact is compacting the context first" };
+        return waiting;
       }
     }
-    // Joining the running turn needs nothing new; only a turn that would start on the uncompacted context waits.
-    if (attempt !== "start-turn" || (!queued.has(thread.id) && !running.has(thread.id))) return { action: "proceed" };
+    // holdUntil also covers a failure compaction from the hook's start, before dispatch() sets running.
+    if (!queued.has(thread.id) && !running.has(thread.id) && !holdUntil.has(thread.id)) return { action: "proceed" };
+    // The hold behind a failure compaction ends at its deadline, even if that compaction has not ended. Stopping it instead
+    // would pause the thread's queue (bb records a manual stop), and bb ends a hung turn itself.
+    const until = holdUntil.get(thread.id);
+    if (until != null && now() >= until) {
+      if (!expired.has(thread.id)) { expired.add(thread.id); bb.log.info(`Compact ${thread.id}: released what waited on its compaction after 5 min; the compaction has not ended`); }
+      return { action: "proceed" };
+    }
     // An idle thread whose compaction is still queued: the stop event came before the request was stored.
     if (queued.has(thread.id) && (thread.status === "idle" || thread.status === "error")) void runQueued(thread.id);
-    return { action: "wait", reason: "Idle Compact is compacting the context first" };
-  });
+    return until != null ? { ...waiting, sendAt: until } : waiting;
+  }
+
+  // A failed thread is compacted before its next message, a retry or not. The compaction is dispatched inside the hook: bb
+  // spares the rows claimed for this pass, but a compaction recorded once they are queued again supersedes a held retry for
+  // good (bb's own compact-first relies on the same). So the hook awaits the call, up to CALL_MS. A slower acceptance can
+  // drop the retry, a risk the owner accepted: nothing is re-sent (a cancel stands, nothing runs twice); checkHeld logs it.
+  async function compactFirst({ thread, queuedMessages, initiator }: MessageDispatchHookContext, remaining: number): Promise<MessageDispatchHookDecision> {
+    const threadId = thread.id, until = now() + HOLD_MS, mark = failed.get(threadId)!;
+    const retries = queuedMessages.filter(row => row.payload.kind === "retry").map(row => row.id);
+    // A retry dispatched inline (bb's resume after a restart, `bb thread retry`) gets its row only when the hook answers.
+    const rows: Held["rows"] | null = retries.length ? retries : !queuedMessages.length && initiator === "system" ? "inline" : null;
+    const kind = rows ? "retry" : "message";
+    inflight.add(threadId); holdUntil.set(threadId, until);
+    let answered = false, timer: ReturnType<typeof setTimeout> | undefined;
+    const call = (async () => {
+      let requested = false;
+      try {
+        try {
+          await bb.storage.kv.set(OWN + threadId, until);
+          if (rows) await bb.storage.kv.set(HELD + threadId, { rows, until });
+          requested = true;
+          await dispatch(threadId, true);
+        } catch (error) {
+          const limited = requested && hasHttpStatus(error, 429);
+          await bb.storage.kv.delete(OWN + threadId).catch(() => {}); await bb.storage.kv.delete(HELD + threadId).catch(() => {});
+          if (failed.get(threadId) === mark) {
+            if (limited) {
+              if (answered) releaseAfterLimit.add(threadId);
+            } else await unmark(threadId).catch(cause => bb.log.warn(`Compact ${threadId}: failure mark not removed: ${message(cause)}`));
+          }
+          holdUntil.delete(threadId);
+          const outcome = requested ? "compaction after its failure refused" : "could not prepare compaction after its failure";
+          bb.log.warn(`Compact ${threadId}: ${outcome}: ${message(error)}; its ${kind} runs uncompacted`);
+          if (answered) void bb.experimental_hooks.recheck("message.dispatch");
+          return false;
+        }
+        record({ threadId, trigger: "failure", usedTokensBefore: mark.usedTokens, contextWindow: mark.contextWindow });
+        // The usage figure may still show the pre-compaction size until the next turn.
+        if (mark.usedTokens != null) await bb.storage.kv.set(COMPACTED + threadId, mark.usedTokens).catch(() => {});
+        bb.log.info(`Compact ${threadId}: compaction after its failure accepted; its ${kind} waits until it ends, at most 5 min`);
+        // The hook has answered: the held rows were queued again (an inline retry got its row), and this is the moment of a drop.
+        if (rows && answered) await checkHeld(threadId, rows);
+        return true;
+      } finally { release(threadId); }
+    })();
+    const slow = new Promise<"slow">(resolve => { timer = setTimeout(() => { answered = true; resolve("slow"); }, remaining); });
+    const outcome = await Promise.race([call, slow]);
+    clearTimeout(timer);
+    if (outcome === "slow") { bb.log.info(`Compact ${threadId}: the compact call has not returned after 9.5 s; its ${kind} waits for it`); return { ...waiting, sendAt: until }; }
+    answered = true;
+    if (!outcome) return { action: "proceed" };
+    // Core spares claimed retry rows and the queue list omits them. An inline retry has no row yet.
+    if (rows) void bb.storage.kv.delete(HELD + threadId).catch(error => bb.log.warn(`Compact ${threadId}: held retry record not removed: ${message(error)}`));
+    return { ...waiting, sendAt: until };
+  }
+
+  // Reads the queue once and logs each held retry that is gone or superseded. It changes nothing in the queue.
+  async function checkHeld(threadId: string, rows: Held["rows"]) {
+    try {
+      const queue = await bb.sdk.threads.queuedMessages.list({ threadId });
+      const live = (row: (typeof queue)[number]) => row.waitingOn?.kind !== "superseded";
+      const lost = rows === "inline"
+        ? queue.some(row => row.payload.kind === "retry" && live(row)) ? [] : [["inline", "gone"]]
+        : rows.flatMap(id => { const row = queue.find(item => item.id === id); return !row ? [[id, "gone"]] : live(row) ? [] : [[id, "superseded"]]; });
+      for (const [id, how] of lost) bb.log.warn(`Compact ${threadId}: its held retry ${id} is ${how} after its compaction was accepted; the thread may not resume on its own`);
+    } catch (error) { bb.log.warn(`Compact ${threadId}: its held retry could not be checked: ${message(error)}`); }
+    await bb.storage.kv.delete(HELD + threadId).catch(error => bb.log.warn(`Compact ${threadId}: held retry record not removed: ${message(error)}`));
+  }
+  // A HELD key a previous instance left: its compact call may still be accepted, so the hold stays until this compaction's
+  // end or its deadline, and the check runs before the release. Every caller awaits the same check.
+  const settle = (threadId: string) => {
+    const left = restored.get(threadId);
+    if (!left) return Promise.resolve();
+    let check = checks.get(threadId);
+    if (!check) { check = checkHeld(threadId, left.rows).finally(() => { restored.delete(threadId); checks.delete(threadId); }); checks.set(threadId, check); }
+    return check;
+  };
+
+  // At a failure (not of this plugin's own compaction turn) the thread is marked for compaction before its next message,
+  // unless it is known to be small. A reading of 0 or none counts as unknown: bb reports 0 for some large threads.
+  async function markFailed(threadId: string, live: () => boolean) {
+    const skip = (why: string) => bb.log.info(`Compact ${threadId}: failed; skipped: ${why}`);
+    if (!config.enabled) return skip("turned off");
+    if (await bb.storage.kv.get(KEEP + threadId)) return skip("keeps its full context");
+    const { usedTokens, modelContextWindow } = (await bb.sdk.threads.timeline({ threadId }).catch(() => null))?.contextWindowUsage ?? {};
+    if (!live()) return;
+    if (!config.enabled) return skip("turned off");
+    const used = usedTokens || null, window = modelContextWindow || null;
+    const full = config.thresholdPercent !== "off" && used != null && window != null && used / window * 100 >= Number(config.thresholdPercent);
+    if (used != null && used < config.minTokens && !full) return skip(`${used} tokens, below ${config.minTokens}`);
+    failed.set(threadId, { usedTokens: used, contextWindow: window });
+    await bb.storage.kv.set(FAILED + threadId, { at: now(), usedTokens: used, contextWindow: window });
+    if (live()) bb.log.info(`Compact ${threadId}: failed; will compact before its next message (${used ?? "unknown"} tokens)`);
+  }
+  const unmark = async (threadId: string) => { marking.delete(threadId); releaseAfterLimit.delete(threadId); failed.delete(threadId); await bb.storage.kv.delete(FAILED + threadId); };
 
   // The header button: any provider, regardless of the settings, size and keep. The server still refuses a thread that is
   // not idle or errored. OWN makes the stop ending this compaction turn start no checks, as for the plugin's own.
@@ -324,42 +546,70 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     bb.log.info(`Compact ${threadId}: ${trigger === "manual" ? "compacted from the thread header" : "compacted before its next message"}`);
   }
 
-  const atOnce = async (threadId: string, period: number, later: boolean) => {
+  const atStop = async (threadId: string, period: number) => {
     if (config.thresholdPercent === "off") return;
-    await attempt(threadId, now(), () => periods.get(threadId) === period, true, later).then(result => bb.log.info(`Compact ${threadId}: ${result}`), error => bb.log.warn(`Compact ${threadId} failed: ${message(error)}`));
+    await attempt(threadId, now(), () => periods.get(threadId) === period, true).then(result => bb.log.info(`Compact ${threadId}: ${result}`), error => bb.log.warn(`Compact ${threadId} failed: ${message(error)}`));
   };
 
   // The stop that ends this plugin's own compaction turn: consume the marker and start nothing.
   // A compaction turn's stop (or archive) releases the messages the dispatch hook kept waiting behind it.
-  const stopped = (threadId: string) => { if (running.delete(threadId)) void bb.experimental_hooks.recheck("message.dispatch"); };
-  const ownTurnEnded = async (threadId: string, period: number) => {
-    stopped(threadId);
-    if (!await bb.storage.kv.get(OWN + threadId)) return false;
-    await bb.storage.kv.delete(OWN + threadId);
-    if (periods.get(threadId) === period) periods.delete(threadId);
-    bb.log.info(`Compact ${threadId}: its compaction turn ended; no check until the next turn`);
-    return true;
+  const stopped = (threadId: string) => { holdUntil.delete(threadId); expired.delete(threadId); if (running.delete(threadId)) void bb.experimental_hooks.recheck("message.dispatch"); };
+  const ownTurnEnded = async (threadId: string, failure?: { error: string | null }) => {
+    try {
+      if (restored.has(threadId)) await settle(threadId);
+      const own = await bb.storage.kv.get<number | boolean>(OWN + threadId);
+      if (!own) return false;
+      if (typeof own === "number" && failed.has(threadId)) {
+        if (failure && isLimitFailure(failure.error)) releaseAfterLimit.add(threadId);
+        else await unmark(threadId).catch(error => bb.log.warn(`Compact ${threadId}: failure mark not removed: ${message(error)}`));
+      }
+      await bb.storage.kv.delete(OWN + threadId);
+      bb.log.info(`Compact ${threadId}: ${failure ? "its compaction turn failed; releasing what waited on it" : "its compaction turn ended; no check until the next turn"}`);
+      return true;
+    } finally { stopped(threadId); }
   };
   bb.events.on("thread.idle", async ({ thread }) => {
+    verification.delete(thread.id);
     const since = now(), period = ++generation;
     periods.set(thread.id, period);
     // A request still queued after this plugin's own compaction turn (one that turn did not cover) runs now rather than
     // leaving the thread's next message waiting.
-    if (await ownTurnEnded(thread.id, period) || queued.has(thread.id)) { periods.delete(thread.id); return void runQueued(thread.id); }
-    void atOnce(thread.id, period, true);
+    if (await ownTurnEnded(thread.id) || queued.has(thread.id)) { periods.delete(thread.id); return void runQueued(thread.id); }
+    void atStop(thread.id, period);
     await bb.storage.kv.set(IDLE + thread.id, since);
     schedule(thread.id, since, period);
   });
-  bb.events.on("thread.active", ({ thread }) => cancel(thread.id, "became active"));
-  for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, async ({ thread }) => { stopped(thread.id); await unqueue(thread.id); await cancel(thread.id, event === "thread.archived" ? "archived" : "deleted"); });
-  // A failed thread gets no idle timer, only the check by share of the window, under its own generation.
-  bb.events.on("thread.failed", async ({ thread }) => {
-    const done = cancel(thread.id, "failed"), period = ++generation;
-    periods.set(thread.id, period); await done;
-    // A request still queued after this plugin's own compaction turn (one that turn did not cover) runs now rather than
-    // leaving the thread's next message waiting.
-    if (await ownTurnEnded(thread.id, period) || queued.has(thread.id)) { periods.delete(thread.id); return void runQueued(thread.id); }
-    void atOnce(thread.id, period, false);
+  bb.events.on("thread.active", async ({ thread }) => {
+    verification.delete(thread.id);
+    releaseAfterLimit.delete(thread.id);
+    await cancel(thread.id, "became active");
+  });
+  for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, async ({ thread }) => {
+    verification.delete(thread.id);
+    stopped(thread.id);
+    await unmark(thread.id);
+    await unqueue(thread.id);
+    await cancel(thread.id, event === "thread.archived" ? "archived" : "deleted");
+  });
+  // A failed thread gets no idle timer. Nothing is compacted at the failure itself: during an outage that compaction fails
+  // too, and it would supersede the retry that resumes the thread. It is marked for compaction before its next message.
+  bb.events.on("thread.failed", ({ thread: { id }, error }) => {
+    // Register the work before any async read so a dispatch during failure handling can see it.
+    const live = () => marking.get(id) === mark;
+    const mark = Promise.resolve().then(async () => {
+      await cancel(id, "failed");
+      // Run a queued compaction at the stop so the next message is released when that turn ends.
+      if (await ownTurnEnded(id, { error })) return void runQueued(id);
+      releaseAfterLimit.delete(id);
+      if (queued.has(id)) return void runQueued(id);
+      if (live()) await markFailed(id, live);
+    }).catch(error => {
+      bb.log.warn(`Compact ${id}: failure marking did not finish: ${message(error)}`);
+    }).finally(() => {
+      if (live()) marking.delete(id);
+    });
+    marking.set(id, mark);
+    return mark;
   });
 
   // Timers die with the server; threads that went idle before a restart are picked up again while still warm.
@@ -371,9 +621,27 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   // Queued requests survive a restart; one whose thread stopped meanwhile runs now. The recheck releases messages a previous
   // instance kept waiting behind a compaction whose end this one never sees.
   // A compaction a previous instance dispatched may still be running: its thread's next turn keeps waiting until its stop.
+  // A failure compaction's OWN value is its hold's deadline.
   for (const key of await bb.storage.kv.list(OWN)) {
     const thread = await bb.sdk.threads.get({ threadId: key.slice(OWN.length) }).catch(() => null);
-    if (thread?.status === "active") running.add(thread.id);
+    if (thread?.status !== "active") continue;
+    running.add(thread.id);
+    const until = await bb.storage.kv.get<number | boolean>(key);
+    if (typeof until === "number") holdUntil.set(thread.id, until);
+  }
+  for (const key of await bb.storage.kv.list(FAILED)) {
+    const threadId = key.slice(FAILED.length), thread = await bb.sdk.threads.get({ threadId }).catch(() => null);
+    const mark = await bb.storage.kv.get<{ usedTokens: number | null; contextWindow: number | null }>(key);
+    if (!thread || thread.archivedAt || !mark) await bb.storage.kv.delete(key);
+    else failed.set(threadId, { usedTokens: mark.usedTokens, contextWindow: mark.contextWindow });
+  }
+  // A hold whose compact call a previous instance never saw settle; see settle(). Loaded before the recheck below, which
+  // must not release it.
+  for (const key of await bb.storage.kv.list(HELD)) {
+    const threadId = key.slice(HELD.length), held = await bb.storage.kv.get<Held>(key);
+    if (!held) continue;
+    restored.set(threadId, held);
+    heldTimers.push(setTimeout(() => void settle(threadId).then(() => bb.experimental_hooks.recheck("message.dispatch")), Math.max(0, held.until - now())));
   }
   for (const key of await bb.storage.kv.list(QUEUED)) queued.add(key.slice(QUEUED.length));
   for (const threadId of queued) {
@@ -383,13 +651,13 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     else if (thread.status === "idle" || thread.status === "error") void runQueued(threadId);
   }
   await bb.experimental_hooks.recheck("message.dispatch");
-  bb.onDispose(() => { periods.clear(); beforeNext.clear(); for (const timer of timers.values()) clearTimeout(timer); timers.clear(); });
+  bb.onDispose(() => { periods.clear(); beforeNext.clear(); for (const timer of [...timers.values(), ...heldTimers]) clearTimeout(timer); timers.clear(); });
 
   const usage = "Usage:\n  bb idle-compact status [--json]\n  bb idle-compact keep [thread-id]\n  bb idle-compact release [thread-id]";
   let keeping: Promise<unknown> = Promise.resolve();
   bb.cli.register({
     name: "idle-compact",
-    summary: "Compact idle Claude Code threads at 50 minutes, and full threads on any provider before their next message",
+    summary: "Compact idle Claude Code threads at 50 minutes, and full or failed threads on any provider before their next message",
     commands: [
       { name: "status", summary: "Show settings, pending compactions and kept threads", usage: "bb idle-compact status [--json]" },
       { name: "keep", summary: "Exempt a thread from automatic compaction (Compact buttons and bb thread compact still work)", usage: "bb idle-compact keep [thread-id]" },
@@ -401,8 +669,8 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
         const pending: Record<string, string> = {};
         for (const key of await bb.storage.kv.list(IDLE)) { const since = await bb.storage.kv.get<number>(key); if (typeof since === "number") pending[key.slice(IDLE.length)] = new Date(since + IDLE_MS).toISOString(); }
         const kept = (await bb.storage.kv.list(KEEP)).map(key => key.slice(KEEP.length));
-        const value = { enabled: config.enabled, idleMinutes: IDLE_MS / 60_000, minTokens: config.minTokens, thresholdPercent: config.thresholdPercent, pending, beforeNextMessage: [...beforeNext.keys()], kept };
-        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${value.idleMinutes} min idle, ${value.minTokens} tokens or more`, `compacts a full thread from: ${value.thresholdPercent === "off" ? "off" : `${value.thresholdPercent}% of the window, before its next message (failed: at once)`}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
+        const value = { enabled: config.enabled, idleMinutes: IDLE_MS / 60_000, minTokens: config.minTokens, thresholdPercent: config.thresholdPercent, pending, beforeNextMessage: [...beforeNext.keys()], failedBeforeNextMessage: [...failed.keys()], kept };
+        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${value.idleMinutes} min idle, ${value.minTokens} tokens or more`, `compacts a full thread from: ${value.thresholdPercent === "off" ? "off" : `${value.thresholdPercent}% of the window, before its next message`}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `after a failure, before next message: ${value.failedBeforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
       }
       if (command === "keep" || command === "release") {
         // Serialized, so two concurrent keeps cannot both read an empty key and each record itself.
@@ -414,7 +682,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
           // shortcut: guards against an accidental release, not a deliberate one: a caller that clears BB_THREAD_ID looks like a terminal.
           const by = await bb.storage.kv.get<string | true>(KEEP + threadId);
           if (command === "release" && typeof by === "string" && ctx.threadId && ctx.threadId !== by) return { exitCode: 1, stderr: `${threadId}: kept by thread ${by}. Release it from that thread, or ask the owner to run \`bb idle-compact release ${threadId}\` in a terminal.` };
-          if (command === "keep") { beforeNext.delete(threadId); periods.delete(threadId); clearTimeout(timers.get(threadId)); timers.delete(threadId); if (!by) await bb.storage.kv.set(KEEP + threadId, ctx.threadId ?? true); } else await bb.storage.kv.delete(KEEP + threadId);
+          if (command === "keep") { await unmark(threadId); beforeNext.delete(threadId); periods.delete(threadId); clearTimeout(timers.get(threadId)); timers.delete(threadId); if (!by) await bb.storage.kv.set(KEEP + threadId, ctx.threadId ?? true); } else await bb.storage.kv.delete(KEEP + threadId);
           return { exitCode: 0, stdout: json ? JSON.stringify({ threadId, keep: command === "keep" }) : `${threadId}: ${command === "keep" ? "exempt from automatic compaction" : "automatic compaction may reach it again"}` };
         });
         keeping = turn.catch(() => {});
