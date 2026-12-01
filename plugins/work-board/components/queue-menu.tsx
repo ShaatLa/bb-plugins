@@ -62,23 +62,23 @@ export function QueueMenu({ projectId }: { projectId: string }) {
         {current ? <Icon name="Play" className="size-3 shrink-0" /> : null}<span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : startCards ? `Start queue · ${startCards}` : queueStatus}</span>{others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
       </Button></DropdownMenuTrigger>
     </span>
-    <DropdownMenuContent ref={contentRef} align="start" className="max-h-96 w-96 overflow-y-auto p-2">
+    <DropdownMenuContent ref={contentRef} align="start" collisionPadding={8} className="max-h-96 overflow-y-auto p-2 md:w-max md:max-w-[min(48rem,calc(100vw_-_1rem))]">
       {query.error ? <p role="alert" className="text-destructive">{query.error}</p> : null}
       {!query.error && !queues.length ? <p role="status" className="px-2 py-1 text-sm text-muted-foreground">{query.data === undefined ? "Loading queue…" : "Queue is empty"}</p> : null}
       {queues.map((queue) => { const owner = queue.threadId ?? "start"; return <section key={owner} className="mb-2 text-xs">
         {queue.threadId ? <QueueHeading threadId={queue.threadId} working={states[queue.threadId]} /> : <div className="font-medium">Start queue</div>}
         {queue.entries.map((entry, index) => <div key={entry.taskId} draggable className={`relative flex items-center gap-2 py-1 ${drag?.taskId === entry.taskId && drag.threadId === owner ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ threadId: owner, taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (drag?.threadId !== owner || drag.taskId === entry.taskId) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag?.threadId === owner && drag.taskId !== entry.taskId) void act(owner, () => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
           {over?.taskId === entry.taskId && drag?.threadId === owner ? <span aria-hidden className={`absolute inset-x-0 h-0.5 bg-primary ${over.edge === "top" ? "top-0" : "bottom-0"}`} /> : null}
-          <span className="w-4 shrink-0">{entry.position === 1 && queue.kind !== "start" ? <Icon name="Play" className="size-4" /> : entry.position}</span>
-          <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 truncate text-left hover:underline" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
+          <span className="grid size-6 shrink-0 place-items-center tabular-nums">{entry.position === 1 && queue.kind !== "start" ? <Icon name="Play" className="size-4" /> : entry.position}</span>
+          <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 text-left max-md:hover:bg-state-hover" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
             const move = event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
             const remove = event.key === "Delete" || event.key === "Backspace";
             if (!move && !remove) return;
             event.preventDefault(); event.stopPropagation();
             if (move) { const position = entry.position + (event.key === "ArrowUp" ? -1 : 1); if (position < 1 || position > queue.entries.length) return; void act(owner, () => rpc.call("queueMove", { taskId: entry.taskId, position, actor: "owner" }), { taskId: entry.taskId, settled: (queues) => queues.some((item) => item.entries.some((other) => other.taskId === entry.taskId && other.position === position)) }); }
             else void act(owner, () => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }), { taskId: (queue.entries[index + 1] ?? queue.entries[index - 1])?.taskId ?? null, settled: (queues) => !queues.some((item) => item.entries.some((other) => other.taskId === entry.taskId)) });
-          }}>{entry.key} · {entry.title} · {statuses.label(entry.status)}{entry.waiting ? ` · ${entry.waiting.detail}` : ""}</DropdownMenuItem>
-          <button type="button" tabIndex={-1} aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(owner, () => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }))}><Icon name="Trash2" className="size-3.5" /></button>
+          }}><span className="min-w-0 break-words max-md:truncate">{entry.key} · {entry.title} · {statuses.label(entry.status)}{entry.waiting ? ` · ${entry.waiting.detail}` : ""}</span></DropdownMenuItem>
+          <button type="button" tabIndex={-1} className="grid size-6 shrink-0 place-items-center" aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(owner, () => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }))}><Icon name="Trash2" className="size-3.5" /></button>
         </div>)}
         {error?.threadId === owner ? <p role="alert" className="text-destructive">{error.message}</p> : null}
       </section>; })}
