@@ -963,7 +963,10 @@ line=$(
   bb slots acquire "$@"
 )
 status=$?
-[ "$status" -eq 0 ] || exit "$status"
+if [ "$status" -ne 0 ]; then
+  [ -z "$line" ] || printf '%s\n' "$line" >&2
+  exit "$status"
+fi
 case $line in *'
 '*) exit 70 ;; esac
 read -r label use label2 lease label3 renew label4 host extra <<EOF_LINE

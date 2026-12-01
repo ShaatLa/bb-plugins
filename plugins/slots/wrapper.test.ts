@@ -38,6 +38,15 @@ it("does not run commands on timeout or malformed acquire output", async () => {
   const malformed = await run('echo "use use-x lease lease-1 renew 30"', 'echo ran'); expect(malformed.result.status).toBe(70); expect(malformed.log).not.toContain('slots done');
   const unasked = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac', 'echo ran', '', ['--local']); expect(unasked.result.status).toBe(70); expect(unasked.result.stdout).toBe('');
 });
+it.each([
+  ["echo 'Slots reloaded; retry the same command'; exit 75", 75, "Slots reloaded; retry the same command\n"],
+  ["echo 'host not found'; exit 1", 1, "host not found\n"],
+  ["echo 'plugin not running' >&2; exit 1", 1, "plugin not running\n"],
+])("preserves acquire failures and reports the diagnostic once (%s)", async (body, status, stderr) => {
+  const { result, log } = await run(body, "echo ran");
+  expect(result).toMatchObject({ status, stdout: "", stderr });
+  expect(log).not.toContain("slots done");
+});
 it("passes placement and tool requirements to acquire", async () => {
   const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
   expect((await run(bb, 'true')).log).toContain('--place project');

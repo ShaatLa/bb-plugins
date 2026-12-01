@@ -72,6 +72,20 @@ export function renderResult(method: string, result: Result<unknown>, json: bool
   return { exitCode: !result.ok || gate?.passed === false ? 1 : 0,
     stdout: json ? JSON.stringify(result) : result.ok ? humanOutput(method, result.data) : result.error.message };
 }
+
+type AcquireGrant = Extract<UseOutcome, { kind: "leased" }>;
+type DetachedAcquire = AcquireGrant | { kind: "queued"; position: number };
+
+function acquireRetry(message: string, json: boolean): PluginCliResult {
+  return { exitCode: 75, stdout: json ? JSON.stringify({ ok: false, error: { code: "timeout", message } }) : message };
+}
+
+function stoppedByPluginLifecycle(signal?: AbortSignal): boolean {
+  // BB forwards the source reason. The plugin lifetime uses AbortController.abort(), while its HTTP adapter passes disconnects as strings.
+  const reason = signal?.reason;
+  return reason instanceof DOMException && reason.name === "AbortError";
+}
+
 export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: string) => Promise<{ placement: "auto" | "local" }>, projectSet?: (id: string, value: "auto" | "local") => Promise<{ placement: "auto" | "local" }>) {
   const json = { type: "boolean", description: "Return bounded JSON" } as const;
   const thread = { type: "string", description: "Caller thread when run outside a thread; inside a thread it must be your own" } as const;
@@ -195,47 +209,71 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       if (result.ok && (result.data as UseOutcome).kind === "busy") return { exitCode: 75, stdout: "lease busy; timed out" };
       if (!result.ok) return renderResult("acquire", result, !!o.json);
       const initial = result.data as Exclude<UseOutcome, { kind: "busy" }>, useId = initial.useId;
-      const status = await invoke("status", {});
-      if (!status.ok) { await invoke("done", { threadId: caller, useId }); return renderResult("acquire", status, !!o.json); }
-      const hostSettings = (status.data as StatusView).hostSettings[initial.kind === "leased" ? initial.lease.homeHostId ?? initial.lease.hostId : initial.request.hostId];
-      if (!hostSettings) { await invoke("done", { threadId: caller, useId }); return renderResult("acquire", { ok: false, error: { code: "not-found", message: "Host settings not found" } }, !!o.json); }
-      const ttl = hostSettings.heartbeatIntervalMs;
-      const renew = Math.max(30, Math.floor(ttl / 3000));
-      const success = (outcome: UseOutcome) => ({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome }) : `use ${useId} lease ${(outcome as Extract<UseOutcome, { kind: "leased" }>).lease.id} renew ${renew}${(outcome as Extract<UseOutcome, { kind: "leased" }>).lease.homeHostId ? ` host ${(outcome as Extract<UseOutcome, { kind: "leased" }>).lease.hostId}` : ""}` });
-      if (c.signal?.aborted) { await invoke("done", { threadId: caller, useId }); return renderResult("acquire", { ok: false, error: { code: "not-found", message: "canceled" } }, !!o.json); }
-      if (initial.kind === "leased") return success(initial);
-      const requestId = initial.kind === "queued" ? initial.request.id : "";
-      const renewMs = renew * 1000;
-      let lastRenew = Date.now();
+      const use = { threadId: caller, useId };
+      let ttl: number | undefined;
+      const success = (outcome: AcquireGrant, interval: number) => ({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome })
+        : `use ${useId} lease ${outcome.lease.id} renew ${Math.max(30, Math.floor(interval / 3000))}${outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
+      const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
+        await invoke("done", use);
+        return renderResult("acquire", failure, !!o.json);
+      };
+      const interrupted = async (detached?: Result<unknown>): Promise<PluginCliResult> => {
+        if (initial.kind !== "queued" || !stoppedByPluginLifecycle(c.signal)) {
+          return failUse({ ok: false, error: { code: "not-found", message: "canceled" } });
+        }
+        const unconfirmed = () => acquireRetry("Slots reloaded while waiting. Queue position could not be confirmed; retry the same command.", !!o.json);
+        try { detached ??= await invoke("detach", use); }
+        catch { return unconfirmed(); } // The old instance may already be closing. Let the original use expire.
+        if (!detached.ok) return unconfirmed();
+        const outcome = detached.data as DetachedAcquire;
+        if (outcome.kind === "leased") {
+          // A reload can interrupt the first status lookup before we know the host's renewal interval.
+          const grantedUse = outcome.lease.uses?.find(entry => entry.id === useId);
+          const interval = ttl ?? (grantedUse && grantedUse.expiresAt - grantedUse.startedAt);
+          return interval ? success(outcome, interval) : unconfirmed();
+        }
+        const grace = ttl === undefined ? "one heartbeat interval" : `${ttl / 60000}m`;
+        return acquireRetry(`Slots reloaded while waiting at position ${outcome.position}; retry the same command within ${grace} to keep it.`, !!o.json);
+      };
       try {
+        const status = await invoke("status", {});
+        const home = initial.kind === "leased" ? initial.lease.homeHostId ?? initial.lease.hostId : initial.request.hostId;
+        if (status.ok) ttl = (status.data as StatusView).hostSettings[home]?.heartbeatIntervalMs;
+        if (c.signal?.aborted) return interrupted();
+        if (!status.ok) return failUse(status);
+        if (ttl === undefined) return failUse({ ok: false, error: { code: "not-found", message: "Host settings not found" } });
+        if (initial.kind === "leased") return success(initial, ttl);
+        const requestId = initial.request.id;
+        const renewMs = Math.max(30, Math.floor(ttl / 3000)) * 1000;
+        let lastRenew = Date.now();
         while (Date.now() < deadline) {
           await sleep(Math.min(3000, deadline - Date.now()), undefined, { signal: c.signal });
           // Poll read-only status; heartbeatUse (a mutating, persisted call) only on grant, on renewal, or when the use vanished.
           const polled = await invoke("status", {});
-          if (c.signal?.aborted) throw new Error("canceled");
-          if (!polled.ok) { await invoke("done", { threadId: caller, useId }); return renderResult("acquire", polled, !!o.json); }
+          if (c.signal?.aborted) return interrupted();
+          if (!polled.ok) return failUse(polled);
           const pools = (polled.data as StatusView).pools;
           const lease = pools.flatMap(p => p.leases).find(l => l.requestId === requestId);
           const target = lease ?? pools.flatMap(p => p.queue).find(r => r.id === requestId);
           const useAlive = !!target?.uses?.some(u => u.id === useId);
           if (!lease && useAlive && Date.now() - lastRenew < renewMs) continue;
-          result = await invoke("heartbeatUse", { threadId: caller, useId });
+          result = await invoke("heartbeatUse", use);
           lastRenew = Date.now();
-          if (c.signal?.aborted) throw new Error("canceled");
-          if (!result.ok) { await invoke("done", { threadId: caller, useId }); return renderResult("acquire", result, !!o.json); }
-          if ((result.data as UseOutcome).kind === "leased") return success(result.data as UseOutcome);
+          if (c.signal?.aborted) return interrupted();
+          if (!result.ok) return failUse(result);
+          const outcome = result.data as UseOutcome;
+          if (outcome.kind === "leased") return success(outcome, ttl);
         }
-        if (c.signal?.aborted) throw new Error("canceled");
-        result = await invoke("detach", { threadId: caller, useId });
-        if (c.signal?.aborted) throw new Error("canceled");
+        if (c.signal?.aborted) return interrupted();
+        result = await invoke("detach", use);
+        if (c.signal?.aborted) return interrupted(result);
         if (!result.ok) return renderResult("acquire", result, !!o.json);
-        const outcome = result.data as UseOutcome | { kind: "queued"; position: number };
-        if (outcome.kind === "leased") return success(outcome);
-        const message = `still queued at position ${(outcome as { position: number }).position}; retry within ${ttl / 60000}m to keep it`;
-        return { exitCode: 75, stdout: o.json ? JSON.stringify({ ok: false, error: { code: "timeout", message } }) : message };
+        const outcome = result.data as DetachedAcquire;
+        if (outcome.kind === "leased") return success(outcome, ttl);
+        return acquireRetry(`still queued at position ${outcome.position}; retry within ${ttl / 60000}m to keep it`, !!o.json);
       } catch (error) {
-        await invoke("done", { threadId: caller, useId });
-        return renderResult("acquire", { ok: false, error: { code: "not-found", message: String(error) } }, !!o.json);
+        if (c.signal?.aborted) return interrupted();
+        return failUse({ ok: false, error: { code: "not-found", message: String(error) } });
       }
     } }),
     done: cliCommand({ summary: "Finish a wrapper use", options: { json, thread }, positionals: id("use"), async run(i,c) {

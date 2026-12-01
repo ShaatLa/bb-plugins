@@ -504,6 +504,33 @@ it("exposes acquire, use heartbeat and done through CLI and RPC", async () => {
   expect((await h.view()).pools[0].queue).toHaveLength(0);
 });
 
+it("keeps a prioritized request on disk across a CLI interruption and restart", async () => {
+  const h = await setup();
+  const controller = new AbortController();
+  const params = { hostId: "local", pool: "heavy", threadId: "a", job: "test", estMs: 60_000 };
+  const waiting = h.harness.behavior.runCli(["acquire", "--pool", "heavy", "--job", "test", "--est", "1m"], { threadId: "a", signal: controller.signal });
+  try {
+    await vi.waitFor(async () => expect((await h.view()).pools[0].queue).toHaveLength(1));
+    const [{ id, createdAt, uses }] = (await h.view()).pools[0].queue;
+    expect(await h.invoke("prioritize", { requestId: id, priority: "high" })).toMatchObject({ ok: true });
+    controller.abort(); // BB aborts its plugin lifetime before draining CLI calls.
+    expect(await waiting).toMatchObject({ exitCode: 75, stdout: expect.stringContaining("Slots reloaded") });
+    await h.harness.lifecycle.dispose();
+
+    const restored = await setup(h.path);
+    expect((await restored.view()).pools[0].queue).toEqual([expect.objectContaining({
+      id, createdAt, priority: "high", uses: [], graceUntil: createdAt + DEFAULT_SETTINGS.heartbeatIntervalMs,
+    })]);
+    const retry = await restored.invoke("acquire", params);
+    expect(retry).toMatchObject({ ok: true, data: { kind: "queued", request: { id, createdAt, priority: "high", graceUntil: null } } });
+    expect((await restored.view()).pools[0].queue[0].uses).toEqual([expect.objectContaining({ id: expect.any(String) })]);
+    expect((await restored.view()).pools[0].queue[0].uses?.[0].id).not.toBe(uses?.[0].id);
+  } finally {
+    controller.abort("Client connection prematurely closed.");
+    await waiting;
+  }
+});
+
 
 it("loads 0.3 state and restores active uses", async () => {
   const h = await setup(); await h.request();
@@ -514,7 +541,7 @@ it("loads 0.3 state and restores active uses", async () => {
   expect((await restored.view()).pools[0].queue[0].uses).toHaveLength(1);
 });
 
-it("acquire resolves a grant at its deadline and cleans up on abort", async () => {
+it("acquire resolves a grant at its deadline and cleans up on client disconnect", async () => {
   const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
   const lease = { id: "lease-2", requestId: "req-1" };
   const invoke = vi.fn(async (method: string) => {
@@ -529,7 +556,7 @@ it("acquire resolves a grant at its deadline and cleans up on abort", async () =
   const args = ["acquire", "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", "1ms"];
   const granted = await host.harness.behavior.runCli(args, { threadId: "a" });
   expect(granted).toMatchObject({ exitCode: 0, stdout: "use use-3 lease lease-2 renew 200" });
-  const controller = new AbortController(); controller.abort();
+  const controller = new AbortController(); controller.abort("Client connection prematurely closed.");
   expect((await host.harness.behavior.runCli(args, { threadId: "a", signal: controller.signal })).exitCode).toBe(1);
   expect(invoke).toHaveBeenCalledWith("done", { threadId: "a", useId: "use-3" });
   await host.harness.lifecycle.dispose();

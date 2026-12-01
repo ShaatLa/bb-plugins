@@ -19,7 +19,7 @@ const leaseOf = { id: "lease-1", requestId: REQ, uses: [{ id: USE }] };
 const queuedView = (uses: { id: string }[] = [{ id: USE }]) => ({ pools: [{ leases: [], queue: [{ id: REQ, uses }] }] });
 const args = (timeout: string) => ["acquire", "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", timeout];
 
-async function run(ttl: number, timeout: string, status: (elapsed: number) => unknown, extra: Record<string, (p: unknown) => unknown> = {}, signal?: AbortSignal) {
+async function run(ttl: number, timeout: string, status: (elapsed: number) => unknown, extra: Record<string, (p: unknown) => unknown> = {}, signal?: AbortSignal, json = false) {
   const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
   const calls: string[] = [];
   const start = Date.now();
@@ -32,7 +32,7 @@ async function run(ttl: number, timeout: string, status: (elapsed: number) => un
     return { ok: true, data: null };
   });
   registerCli(host.bb, invoke as Invoke);
-  const out = await host.harness.behavior.runCli(args(timeout), { threadId: "a", signal });
+  const out = await host.harness.behavior.runCli([...args(timeout), ...(json ? ["--json"] : [])], { threadId: "a", signal });
   await host.harness.lifecycle.dispose();
   return { out, calls, invoke };
 }
@@ -102,10 +102,56 @@ it("finishes the use when the status poll fails", async () => {
 it("cleans up when aborted while waiting", async () => {
   const controller = new AbortController();
   let polls = 0;
-  const { out, invoke } = await run(600_000, "5m", () => { if (++polls === 3) controller.abort(); return queuedView(); }, {}, controller.signal);
+  const { out, invoke } = await run(600_000, "5m", () => { if (++polls === 3) controller.abort("Client connection prematurely closed."); return queuedView(); }, {}, controller.signal);
   expect(out.exitCode).toBe(1);
   expect(invoke).toHaveBeenCalledWith("done", { threadId: "a", useId: USE });
   expect(invoke).not.toHaveBeenCalledWith("detach", expect.anything());
+});
+
+it.each([1, 3])("detaches on reload at status call %s and returns the retryable JSON result", async abortAt => {
+  const controller = new AbortController();
+  let polls = 0;
+  const { out, invoke } = await run(600_000, "5m", () => {
+    if (++polls === abortAt) controller.abort();
+    return queuedView();
+  }, { detach: () => ({ ok: true, data: { kind: "queued", position: 2 } }) }, controller.signal, true);
+  expect(out.exitCode).toBe(75);
+  expect(JSON.parse(out.stdout)).toEqual({ ok: false, error: {
+    code: "timeout", message: "Slots reloaded while waiting at position 2; retry the same command within 10m to keep it.",
+  } });
+  expect(invoke).toHaveBeenCalledWith("detach", { threadId: "a", useId: USE });
+  expect(invoke).not.toHaveBeenCalledWith("done", expect.anything());
+});
+
+it("keeps a grant that races reload even if the first status call failed", async () => {
+  const controller = new AbortController();
+  const lease = { ...leaseOf, uses: [{ id: USE, startedAt: 0, expiresAt: 600_000 }] };
+  const { out, calls } = await run(600_000, "5m", () => queuedView(), {
+    status: () => { controller.abort(); return { ok: false, error: { code: "internal", message: "unloaded" } }; },
+    detach: () => ({ ok: true, data: { kind: "leased", lease, useId: USE } }),
+  }, controller.signal);
+  expect(out).toMatchObject({ exitCode: 0, stdout: `use ${USE} lease lease-1 renew 200` });
+  expect(calls.at(-1)).toBe("detach");
+  expect(calls).not.toContain("done");
+});
+
+it("uses a detach already committed at the deadline when reload interrupts the response", async () => {
+  const controller = new AbortController();
+  const { out, calls } = await run(600_000, "10s", () => queuedView(), {
+    detach: () => { controller.abort(); return { ok: true, data: { kind: "queued", position: 2 } }; },
+  }, controller.signal);
+  expect(out).toMatchObject({ exitCode: 75, stdout: expect.stringContaining("position 2") });
+  expect(calls.filter(method => method === "detach")).toHaveLength(1);
+  expect(calls).not.toContain("done");
+});
+
+it("leaves the use to expire when detach cannot be confirmed on reload", async () => {
+  const controller = new AbortController();
+  const { out, calls } = await run(600_000, "5m", () => { controller.abort(); return queuedView(); }, {
+    detach: () => { throw new Error("Slots unloaded"); },
+  }, controller.signal);
+  expect(out).toMatchObject({ exitCode: 75, stdout: expect.stringContaining("Queue position could not be confirmed") });
+  expect(calls).not.toContain("done");
 });
 
 it("polls a busy remote lease and times out without creating a use", async () => {
