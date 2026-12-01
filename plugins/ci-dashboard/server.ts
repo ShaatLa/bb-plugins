@@ -1,5 +1,6 @@
 import { legacyRegistered, migrateId } from "./id-migration";
 import { sendOrAppend } from "./queued-notice";
+import { registerRecoveryWait } from "./recovery-wait";
 import { defaultDraftRules, draftRules, draftNameSchema, draftSettingLabels } from "./draft-deferrals";
 import { createHash } from "node:crypto";
 import { setTimeout as delay } from "node:timers/promises";
@@ -104,6 +105,7 @@ export const settingDescriptors = {
   } satisfies PluginSettingDescriptors;
 
 export default async function plugin(bb: BbPluginApi) {
+  registerRecoveryWait(bb);
   const settings = bb.settings.define(settingDescriptors);
   let migrationReason = "CI Dashboard migration is in progress; retry after startup.";
   let available = false, migrated = false, verifying = false;
@@ -853,7 +855,7 @@ export default async function plugin(bb: BbPluginApi) {
         refs: relatedRefs(problem, { classified: rt.analysis?.classified ?? [], massCancels: rt.analysis?.massCancels ?? [], pools: rt.pools, alerts: rt.alerts ?? [], runs: stored?.records.runs }, 8),
       }), bb.pluginId);
       let target = threadId;
-      if (target) await bb.sdk.threads.send({ threadId: target, mode: "queue-if-active", input: [{ type: "text", text: withHeader(prompt), mentions: [] }] });
+      if (target) await bb.sdk.threads.send({ threadId: target, originPluginId: bb.pluginId, mode: "queue-if-active", input: [{ type: "text", text: withHeader(prompt), mentions: [] }] });
       else {
         const projectId = projectIds.get(repo.toLowerCase());
         if (!projectId) throw new Error(`No BB project is linked to ${repo}. Link the repository to a BB project, or send the problem to an existing session.`);

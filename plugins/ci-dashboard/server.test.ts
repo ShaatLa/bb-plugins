@@ -1467,7 +1467,7 @@ test("investigate with a thread sends the seed prompt to it, queueing when it is
     await stalledPass(harness);
     expect(await harness.behavior.callRpc("investigate", { repository: "acme/widgets", id: stallId, threadId: "thr_existing" })).toEqual({ threadId: "thr_existing" });
     expect(spawn).not.toHaveBeenCalled();
-    expect(send).toHaveBeenCalledWith({ threadId: "thr_existing", mode: "queue-if-active", input: [{ type: "text", text: expect.stringContaining("Problem: Runner pool stalled: self-hosted"), mentions: [] }] });
+    expect(send).toHaveBeenCalledWith({ threadId: "thr_existing", originPluginId: "ci-dashboard", mode: "queue-if-active", input: [{ type: "text", text: expect.stringContaining("Problem: Runner pool stalled: self-hosted"), mentions: [] }] });
     expect((await problemsOf(harness)).problems[0].handled).toMatchObject({ state: "investigating", threadId: "thr_existing" });
     // A failed send leaves the problem unhandled.
     await harness.behavior.callRpc("problemAction", { repository: "acme/widgets", id: stallId, action: "restore" });
