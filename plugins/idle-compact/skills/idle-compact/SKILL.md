@@ -26,13 +26,14 @@ compaction within 9.5 s (it has taken under a second); a slower acceptance can d
 retry, and the log then has a warning that the thread may not resume on its own. Resume it
 by hand then.
 
-A Work Board-only dispatch to a thread in error leaves the mark available while Work
-Board holds the notice behind a listed retry. If bb cannot read the queue, the notice
-stays visibly queued for verification with a fresh check every 60 s, including after
-a restart. A successful read with no booked retry takes the ordinary compaction
-path. A thread that changes state during the read gets a fresh check after 1 s.
-The five-minute deadline applies to an in-progress compaction.
-Other notices stay eligible for compaction.
+A dispatch carrying only Work Board input or only Agent Hub input to a thread in error
+leaves the mark available while the sender holds the message behind a listed retry.
+If bb cannot read the queue, the message stays visibly queued for verification with a
+fresh check every 60 s, including after a restart. A successful read with no booked retry
+takes the ordinary compaction path. A thread that changes state during the read gets a
+fresh check after 1 s. The five-minute deadline applies to an in-progress compaction.
+Agent Hub drafts and other notices stay eligible for ordinary compaction, which can
+supersede a booked retry. The queue's **Send now** action bypasses dispatch hooks.
 A rate-limited compaction keeps the mark and releases the message.
 
 The Compact button in the open thread's header compacts that thread now, on any

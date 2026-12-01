@@ -150,7 +150,6 @@ it("treats the server refusing a thread that is no longer idle as a skip, not re
 });
 
 const WAIT = "Idle Compact is compacting the context first";
-const VERIFY = "Idle Compact is verifying the Work Board retry queue";
 const retryRow = (id = "queued_retry") => ({ id, payload: { kind: "retry" as const, attempt: 1, reason: "overloaded", retryOfTurnRequestId: "turn_example" } });
 const queueRow = (id: string, superseded = false) => makeQueueEntry({ threadId: "thr_a", ...retryRow(id), ...(superseded ? { waitingOn: { kind: "superseded" } as any } : {}) });
 const failedNow = async (h: Awaited<ReturnType<typeof setup>>) => { h.state.status = "error"; await h.emit("thread.failed"); await h.advance(0); };
@@ -200,242 +199,323 @@ it("proceeds with a warning when marking takes longer than two seconds", async (
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
 
-const noticeRow = makeQueueEntry({ id: "queued_notice", threadId: "thr_a", originPluginId: "work-board" });
-const inlineNotice = { originPluginId: "work-board" };
-const queuedNotice = { queuedMessages: [noticeRow] };
-it.each([
-  ["scheduled", inlineNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
-  ["failed-retrying", queuedNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
-  ["due", inlineNotice, { state: "scheduled", sendAt: T0 - 1 }],
-] as const)("preserves the mark when Work Board holds for a %s retry", async (_case, notice, booking) => {
-  const h = await setup({ status: "error" });
-  const timeline = deferred();
-  h.state.timeline = timeline.promise.then(() => undefined);
-  h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), ...booking })];
-  const failure = h.emit("thread.failed");
-  expect(await h.send(notice)).toEqual({ action: "proceed" });
-  timeline.resolve();
-  await failure;
-  expect(await h.send(notice)).toEqual({ action: "proceed" });
-  expect(h.reads()).toBe(2);
-  expect(h.compact).not.toHaveBeenCalled();
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+describe.each([
+  { sender: "work-board", name: "Work Board" },
+  { sender: "agent-hub", name: "Agent Hub" },
+])("$name recovery", ({ sender, name }) => {
+  const VERIFY = `Idle Compact is verifying the ${name} retry queue`;
+  const warning = `Compact thr_a: ${name} retry queue still unavailable; its message waits for verification`;
+  const noticeRow = makeQueueEntry({ id: "queued_notice", threadId: "thr_a", originPluginId: sender });
+  const inlineNotice = { originPluginId: sender };
+  const queuedNotice = { queuedMessages: [noticeRow] };
+  it.each([
+    ["scheduled (inline)", inlineNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
+    ["scheduled (queued)", queuedNotice, { state: "scheduled", sendAt: T0 + 1_000 }],
+    ["failed-retrying (inline)", inlineNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
+    ["failed-retrying", queuedNotice, { state: "failed_retrying", sendAt: T0 + 1_000 }],
+    ["due (inline)", inlineNotice, { state: "scheduled", sendAt: T0 - 1 }],
+    ["due (queued)", queuedNotice, { state: "scheduled", sendAt: T0 - 1 }],
+  ] as const)("preserves the mark when the sender holds for a %s retry", async (_case, notice, booking) => {
+    const h = await setup({ status: "error" });
+    const timeline = deferred();
+    h.state.timeline = timeline.promise.then(() => undefined);
+    h.state.queue = [makeQueueEntry({ threadId: "thr_a", ...retryRow(), ...booking })];
+    const failure = h.emit("thread.failed");
+    expect(await h.send(notice)).toEqual({ action: "proceed" });
+    timeline.resolve();
+    await failure;
+    expect(await h.send(notice)).toEqual({ action: "proceed" });
+    expect(h.reads()).toBe(2);
+    expect(h.compact).not.toHaveBeenCalled();
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
 
-  h.state.queue = [];
-  expect(await h.send(notice)).toMatchObject({ action: "wait" });
-  expect(h.compact).toHaveBeenCalledTimes(1);
-});
+    h.state.queue = [];
+    expect(await h.send(notice)).toMatchObject({ action: "wait" });
+    expect(h.compact).toHaveBeenCalledTimes(1);
+  });
 
-it.each([
-  ["missing or claimed outside the attempted batch", []],
-  ["exhausted", [makeQueueEntry({ threadId: "thr_a", ...retryRow(), state: "failed_exhausted" })]],
-  ["superseded", [queueRow("queued_retry", true)]],
-  ["another thread's", [makeQueueEntry({ threadId: "thr_example", ...retryRow(), state: "scheduled" })]],
-] as const)("compacts before a Work Board notice with a %s retry booking", async (_case, queue) => {
-  const h = await setup();
-  await failedNow(h);
-  h.state.queue = [...queue];
-  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
-  expect(h.reads()).toBe(1);
-  expect(h.compact).toHaveBeenCalledTimes(1);
-});
+  it.each([
+    ["missing or claimed outside the attempted batch", []],
+    ["exhausted", [makeQueueEntry({ threadId: "thr_a", ...retryRow(), state: "failed_exhausted" })]],
+    ["superseded", [queueRow("queued_retry", true)]],
+    ["another thread's", [makeQueueEntry({ threadId: "thr_example", ...retryRow(), state: "scheduled" })]],
+  ] as const)("compacts before a notice with a %s retry booking", async (_case, queue) => {
+    const h = await setup();
+    await failedNow(h);
+    h.state.queue = [...queue];
+    expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
+    expect(h.reads()).toBe(1);
+    expect(h.compact).toHaveBeenCalledTimes(1);
+  });
 
-it.each([
-  ["another plugin", { originPluginId: "example-notices" }],
-  ["mixed origins", { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: "example-notices" }] }],
-  ["missing origin", { queuedMessages: [{ ...noticeRow, originPluginId: null }] }],
-  ["a claimed retry in the batch with Work Board origin", {
-    queuedMessages: [noticeRow, makeQueueEntry({ threadId: "thr_a", ...retryRow(), originPluginId: "work-board", state: "claimed" })],
-  }],
-  ["an inline retry", { initiator: "system" }],
-  ["an owner message", { initiator: "user" }],
-  ["an agent message", { initiator: "agent" }],
-] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]][])("compacts before %s even with a booked retry", async (_case, context) => {
-  const h = await setup();
-  await failedNow(h);
-  h.state.queue = [queueRow("queued_retry")];
-  expect(await h.send(context)).toMatchObject({ action: "wait" });
-  expect(h.compact).toHaveBeenCalledTimes(1);
-});
+  it.each([
+    ["another plugin", { originPluginId: "example-notices" }],
+    ["mixed origins", { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: "example-notices" }] }],
+    ["Work Board and Agent Hub together", {
+      queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: sender === "work-board" ? "agent-hub" : "work-board" }],
+    }],
+    ["missing origin", { queuedMessages: [{ ...noticeRow, originPluginId: null }] }],
+    ["a claimed retry in the batch with sender origin", {
+      queuedMessages: [noticeRow, makeQueueEntry({ threadId: "thr_a", ...retryRow(), originPluginId: sender, state: "claimed" })],
+    }],
+    ["an inline retry", { initiator: "system" }],
+    ["an owner message", { initiator: "user" }],
+    ["an agent message", { initiator: "agent" }],
+  ] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]][])("compacts before %s even with a booked retry", async (_case, context) => {
+    const h = await setup();
+    await failedNow(h);
+    h.state.queue = [queueRow("queued_retry")];
+    expect(await h.send(context)).toMatchObject({ action: "wait" });
+    expect(h.reads()).toBe(0);
+    expect(h.compact).toHaveBeenCalledTimes(1);
+  });
 
-it("keeps normal idle, active and join-turn decisions for Work Board input", async () => {
-  const h = await setup();
-  await failedNow(h);
-  h.state.queue = [queueRow("queued_retry")];
-  expect(await h.send({ ...inlineNotice, attempt: "join-turn" })).toEqual({ action: "proceed" });
-  h.state.status = "active";
-  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
-  h.state.status = "idle";
-  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
-  expect(h.reads()).toBe(0);
-});
+  it("keeps normal idle, active and join-turn decisions for sender input", async () => {
+    const h = await setup();
+    await failedNow(h);
+    h.state.queue = [queueRow("queued_retry")];
+    expect(await h.send({ ...inlineNotice, attempt: "join-turn" })).toEqual({ action: "proceed" });
+    h.state.status = "active";
+    expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+    h.state.status = "idle";
+    expect(await h.send(inlineNotice)).toMatchObject({ action: "wait" });
+    expect(h.reads()).toBe(0);
+  });
 
-it("preserves the mark while verifying a Work Board notice after a failed queue read", async () => {
-  const h = await setup();
-  await failedNow(h);
-  h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
-  expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 60_000 });
-  expect(h.reads()).toBe(1);
-  expect(h.compact).not.toHaveBeenCalled();
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
-});
+  it("preserves the mark while verifying a notice after a failed queue read", async () => {
+    const h = await setup();
+    await failedNow(h);
+    h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
+    expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 60_000 });
+    expect(h.reads()).toBe(1);
+    expect(h.compact).not.toHaveBeenCalled();
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  });
 
-it.each([
-  ["kept", { seed: [["keep:thr_a", true]] }],
-  ["known-small", { used: 50_000 }],
-] as const)("does not verify a Work Board notice on a %s thread without a mark", async (_case, options) => {
-  const h = await setup(options);
-  await failedNow(h);
-  h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
-  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
-  expect(h.reads()).toBe(0);
-  expect(h.compact).not.toHaveBeenCalled();
-});
+  it.each([
+    ["kept", { seed: [["keep:thr_a", true]] }],
+    ["known-small", { used: 50_000 }],
+  ] as const)("does not verify a notice on a %s thread without a mark", async (_case, options) => {
+    const h = await setup(options);
+    await failedNow(h);
+    h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+    expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+    expect(h.reads()).toBe(0);
+    expect(h.compact).not.toHaveBeenCalled();
+  });
 
-it("does not hold a Work Board notice whose failure mark was cleared during lookup", async () => {
-  const h = await setup();
-  await failedNow(h);
-  const lookup = deferred();
-  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
-  const decision = h.hook(inlineNotice);
-  await h.advance(0);
-  expect(h.reads()).toBe(1);
-  await h.host.harness.behavior.runCli(["keep", "thr_a"]);
-  lookup.reject(new Error("Queue unavailable"));
-  expect(await decision).toEqual({ action: "proceed" });
-  expect(h.compact).not.toHaveBeenCalled();
-});
+  it("does not hold a notice whose failure mark was cleared during lookup", async () => {
+    const h = await setup();
+    await failedNow(h);
+    const lookup = deferred();
+    h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+    const decision = h.hook(inlineNotice);
+    await h.advance(0);
+    expect(h.reads()).toBe(1);
+    await h.host.harness.behavior.runCli(["keep", "thr_a"]);
+    lookup.reject(new Error("Queue unavailable"));
+    expect(await decision).toEqual({ action: "proceed" });
+    expect(h.compact).not.toHaveBeenCalled();
+  });
 
-it("waits for verification one second after a Work Board queue read stalls", async () => {
-  const h = await setup();
-  await failedNow(h);
-  const lookup = deferred();
-  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
-  const decision = h.hook(queuedNotice);
-  await h.advance(1_000);
-  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 61_000 });
-  expect(h.compact).not.toHaveBeenCalled();
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
-  lookup.resolve();
-});
+  it("waits for verification one second after a queue read stalls", async () => {
+    const h = await setup();
+    await failedNow(h);
+    const lookup = deferred();
+    h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+    const decision = h.hook(queuedNotice);
+    await h.advance(1_000);
+    expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: T0 + 61_000 });
+    expect(h.compact).not.toHaveBeenCalled();
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+    lookup.resolve();
+  });
 
-it("charges a successful Work Board queue read to the hook budget", async () => {
-  const h = await setup();
-  await failedNow(h);
-  const call = deferred();
-  const lookup = deferred();
-  h.compact.mockImplementationOnce(() => call.promise);
-  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
-  let answered = false;
-  const decision = h.hook(inlineNotice).then(value => { answered = true; return value; });
-  await h.advance(999);
-  expect(h.compact).not.toHaveBeenCalled();
-  lookup.resolve();
-  await h.advance(0);
-  expect(h.compact).toHaveBeenCalledTimes(1);
-  await h.advance(CALL_MS - 1_000);
-  expect(answered).toBe(false);
-  await h.advance(1);
-  expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 999 + HOLD_MS });
-  call.resolve();
-  await h.advance(0);
-});
+  it("charges a successful queue read to the hook budget", async () => {
+    const h = await setup();
+    await failedNow(h);
+    const call = deferred();
+    const lookup = deferred();
+    h.compact.mockImplementationOnce(() => call.promise);
+    h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+    let answered = false;
+    const decision = h.hook(inlineNotice).then(value => { answered = true; return value; });
+    await h.advance(999);
+    expect(h.compact).not.toHaveBeenCalled();
+    lookup.resolve();
+    await h.advance(0);
+    expect(h.compact).toHaveBeenCalledTimes(1);
+    await h.advance(CALL_MS - 1_000);
+    expect(answered).toBe(false);
+    await h.advance(1);
+    expect(await decision).toEqual({ action: "wait", reason: WAIT, sendAt: T0 + 999 + HOLD_MS });
+    call.resolve();
+    await h.advance(0);
+  });
 
-it("warns every five minutes and keeps verifying through reload until the queue is readable", async () => {
-  const h = await setup();
-  const warn = vi.spyOn(h.host.bb.log, "warn");
-  await failedNow(h);
-  h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
-  const warning = "Compact thr_a: Work Board retry queue still unavailable; its message waits for verification";
-  for (let minute = 0; minute <= 20; minute++) {
-    expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
-    expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(Math.floor(minute / 5));
+  it("warns every five minutes and keeps verifying through reload until the queue is readable", async () => {
+    const h = await setup();
+    const warn = vi.spyOn(h.host.bb.log, "warn");
+    await failedNow(h);
+    h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+    for (let minute = 0; minute <= 20; minute++) {
+      expect(await h.send(inlineNotice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
+      expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(Math.floor(minute / 5));
+      await h.advance(60_000);
+    }
+    expect(h.compact).not.toHaveBeenCalled();
+
+    h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
+    expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+    await h.advance(5 * 60_000);
+    expect(await h.send(inlineNotice)).toMatchObject({ action: "wait", reason: VERIFY });
+    expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(4);
+
+    const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
+    const hook = next.harness.registrations.hooks["message.dispatch"]!;
+    const notice = makeMessageDispatchHookContext({ ...inlineNotice, thread: { id: "thr_a", status: "error" }, attempt: "start-turn" });
+    await h.advance(60 * 60_000);
+    expect(await hook(notice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
+    expect(await next.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+    h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
+    expect(await hook(notice)).toEqual({ action: "proceed" });
+    expect(h.compact).not.toHaveBeenCalled();
+    h.listQueue.mockResolvedValueOnce([]);
+    expect(await hook(notice)).toEqual({ action: "wait", reason: WAIT, sendAt: h.now() + HOLD_MS });
+    expect(h.compact).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps the mark if compaction is rate-limited after verification confirms no retry", async () => {
+    const h = await setup();
+    await failedNow(h);
+    h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
+    expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
     await h.advance(60_000);
-  }
-  expect(h.compact).not.toHaveBeenCalled();
+    h.compact.mockRejectedValueOnce(Object.assign(new Error("Too Many Requests"), { status: 429 }));
+    expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
+    expect(h.compact).toHaveBeenCalledTimes(1);
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
+  });
 
-  h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
-  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
-  await h.advance(5 * 60_000);
-  expect(await h.send(inlineNotice)).toMatchObject({ action: "wait", reason: VERIFY });
-  expect(warn.mock.calls.filter(([line]) => line === warning)).toHaveLength(4);
+  it.each(["success", "failure"] as const)("rechecks a stale %s after recovery without changing the new verification warning", async outcome => {
+    const h = await setup();
+    const warn = vi.spyOn(h.host.bb.log, "warn");
+    await failedNow(h);
+    h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
+    expect(await h.send(inlineNotice)).toMatchObject({ reason: VERIFY });
+    await h.advance(60_000);
+    const lookup = deferred();
+    h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+    const decision = h.hook(queuedNotice);
+    await h.advance(0);
+    h.state.status = "active";
+    await h.emit("thread.active");
 
-  const next = await h.host.harness.lifecycle.reload(bb => plugin(bb, h.now));
-  const hook = next.harness.registrations.hooks["message.dispatch"]!;
-  const notice = makeMessageDispatchHookContext({ ...inlineNotice, thread: { id: "thr_a", status: "error" }, attempt: "start-turn" });
-  await h.advance(60 * 60_000);
-  expect(await hook(notice)).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 60_000 });
-  expect(await next.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
-  h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
-  expect(await hook(notice)).toEqual({ action: "proceed" });
-  expect(h.compact).not.toHaveBeenCalled();
-  h.listQueue.mockResolvedValueOnce([]);
-  expect(await hook(notice)).toEqual({ action: "wait", reason: WAIT, sendAt: h.now() + HOLD_MS });
-  expect(h.compact).toHaveBeenCalledTimes(1);
+    await failedNow(h);
+    expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY, sendAt: h.now() + 60_000 });
+    const mark = await h.host.bb.storage.kv.get("failed:thr_a");
+    await h.advance(200);
+    if (outcome === "success") lookup.resolve();
+    else lookup.reject(new Error("Queue unavailable"));
+    expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toEqual(mark);
+    expect(h.compact).not.toHaveBeenCalled();
+
+    await h.advance(5 * 60_000 - 200);
+    expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
+    expect(warn).toHaveBeenCalledExactlyOnceWith(
+      warning);
+  });
+
+  it.each([
+    ["thread.archived", "success"],
+    ["thread.archived", "failure"],
+    ["thread.deleted", "success"],
+    ["thread.deleted", "failure"],
+  ] as const)("rechecks a read returning %s / %s against the new thread state", async (event, outcome) => {
+    const h = await setup();
+    await failedNow(h);
+    const lookup = deferred();
+    h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
+    const decision = h.hook(queuedNotice);
+    await h.advance(0);
+    await h.emit(event);
+    if (outcome === "success") lookup.resolve();
+    else lookup.reject(new Error("Queue unavailable"));
+    expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
+    expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+    expect(h.compact).not.toHaveBeenCalled();
+    expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
+    expect(h.reads()).toBe(1);
+  });
 });
 
-it("keeps the mark if compaction is rate-limited after verification confirms no retry", async () => {
+const agentHubRow = makeQueueEntry({ id: "queued_agent_hub", threadId: "thr_a", originPluginId: "agent-hub" });
+const agentHubDraftWait = { kind: "plugin", pluginId: "agent-hub", reason: "Draft" } as const;
+it.each([
+  ["explicit Draft submission", {
+    originPluginId: "agent-hub", experimental_submission: { pluginId: "agent-hub", data: { kind: "draft" } },
+  }],
+  ["queued Draft at the head", {
+    queuedMessages: [{ ...agentHubRow, waitingOn: agentHubDraftWait }],
+  }],
+] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]][])("applies ordinary compaction to an Agent Hub %s", async (_case, input) => {
   const h = await setup();
   await failedNow(h);
-  h.listQueue.mockRejectedValueOnce(new Error("Queue unavailable"));
-  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
-  await h.advance(60_000);
-  h.compact.mockRejectedValueOnce(Object.assign(new Error("Too Many Requests"), { status: 429 }));
-  expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send(input)).toMatchObject({ action: "wait", reason: WAIT });
+  expect(h.reads()).toBe(0);
   expect(h.compact).toHaveBeenCalledTimes(1);
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
 });
 
-it.each(["success", "failure"] as const)("rechecks a stale %s after recovery without changing the new verification warning", async outcome => {
+it.each([
+  ["a queued recovery wait", {
+    queuedMessages: [{ ...agentHubRow, waitingOn: { ...agentHubDraftWait, reason: "Waiting for the thread to recover" } }],
+  }],
+  ["a queued verification wait", {
+    queuedMessages: [{ ...agentHubRow, waitingOn: { ...agentHubDraftWait, reason: "Checking whether a retry is booked" } }],
+  }],
+  ["a Draft wait from another plugin", {
+    queuedMessages: [{ ...agentHubRow, waitingOn: { ...agentHubDraftWait, pluginId: "work-board" } }],
+  }],
+  ["a Draft wait after the head", {
+    queuedMessages: [agentHubRow, { ...agentHubRow, id: "queued_draft", waitingOn: agentHubDraftWait }],
+  }],
+  ["a Draft submission from another plugin", {
+    originPluginId: "agent-hub", experimental_submission: { pluginId: "work-board", data: { kind: "draft" } },
+  }],
+] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]][])("uses Agent Hub recovery for %s", async (_case, input) => {
+  const h = await setup();
+  await failedNow(h);
+  h.state.queue = [queueRow("queued_retry")];
+  expect(await h.send(input)).toEqual({ action: "proceed" });
+  expect(h.reads()).toBe(1);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("keeps Work Board and Agent Hub verification warnings independent for the same thread", async () => {
   const h = await setup();
   const warn = vi.spyOn(h.host.bb.log, "warn");
   await failedNow(h);
+  const workBoard = { originPluginId: "work-board" };
+  const agentHub = { originPluginId: "agent-hub" };
   h.listQueue.mockRejectedValue(new Error("Queue unavailable"));
-  expect(await h.send(inlineNotice)).toMatchObject({ reason: VERIFY });
+  expect(await h.send(workBoard)).toMatchObject({ action: "wait" });
   await h.advance(60_000);
-  const lookup = deferred();
-  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
-  const decision = h.hook(queuedNotice);
-  await h.advance(0);
-  h.state.status = "active";
-  await h.emit("thread.active");
-
-  await failedNow(h);
-  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY, sendAt: h.now() + 60_000 });
-  const mark = await h.host.bb.storage.kv.get("failed:thr_a");
-  await h.advance(200);
-  if (outcome === "success") lookup.resolve();
-  else lookup.reject(new Error("Queue unavailable"));
-  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toEqual(mark);
-  expect(h.compact).not.toHaveBeenCalled();
-
-  await h.advance(5 * 60_000 - 200);
-  expect(await h.send(queuedNotice)).toMatchObject({ reason: VERIFY });
+  expect(await h.send(agentHub)).toMatchObject({ action: "wait" });
+  await h.advance(4 * 60_000);
+  expect(await h.send(workBoard)).toMatchObject({ action: "wait" });
+  expect(await h.send(agentHub)).toMatchObject({ action: "wait" });
   expect(warn).toHaveBeenCalledExactlyOnceWith(
     "Compact thr_a: Work Board retry queue still unavailable; its message waits for verification");
-});
-
-it.each([
-  ["thread.archived", "success"],
-  ["thread.archived", "failure"],
-  ["thread.deleted", "success"],
-  ["thread.deleted", "failure"],
-] as const)("rechecks a read returning %s / %s against the new thread state", async (event, outcome) => {
-  const h = await setup();
-  await failedNow(h);
-  const lookup = deferred();
-  h.listQueue.mockImplementationOnce(async () => { await lookup.promise; return []; });
-  const decision = h.hook(queuedNotice);
-  await h.advance(0);
-  await h.emit(event);
-  if (outcome === "success") lookup.resolve();
-  else lookup.reject(new Error("Queue unavailable"));
-  expect(await decision).toEqual({ action: "wait", reason: VERIFY, sendAt: h.now() + 1_000 });
-  expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeFalsy();
+  h.listQueue.mockResolvedValueOnce([queueRow("queued_retry")]);
+  expect(await h.send(workBoard)).toEqual({ action: "proceed" });
+  await h.advance(60_000);
+  expect(await h.send(agentHub)).toMatchObject({ action: "wait" });
+  expect(warn).toHaveBeenCalledTimes(2);
+  expect(warn).toHaveBeenLastCalledWith(
+    "Compact thr_a: Agent Hub retry queue still unavailable; its message waits for verification");
   expect(h.compact).not.toHaveBeenCalled();
-  expect(await h.send(queuedNotice)).toEqual({ action: "proceed" });
-  expect(h.reads()).toBe(1);
 });
 
 it("proceeds if automatic compaction was turned off after the failure was marked", async () => {
@@ -679,7 +759,7 @@ it.each([
   expect(await h.host.bb.storage.kv.get("failed:thr_a")).toBeTruthy();
 
   h.state.queue = [queueRow("queued_retry")];
-  expect(await h.send(inlineNotice)).toEqual({ action: "proceed" });
+  expect(await h.send({ originPluginId: "work-board" })).toEqual({ action: "proceed" });
   expect(await h.send()).toEqual({ action: "proceed" });
   expect(h.compact).toHaveBeenCalledTimes(1);
   expect(await h.send()).toMatchObject({ action: "wait" });

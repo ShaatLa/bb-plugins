@@ -19,9 +19,11 @@ export const LOG_RETENTION_MS = 30 * 86_400_000;
 // bb fails a dispatch hook that has not answered within 10 s; the hook answers by CALL_MS so its answer arrives in time.
 export const CALL_MS = 9_500;
 const MARK_MS = 2_000;
-const WORK_BOARD_QUEUE_MS = 1_000;
+const RETRY_LOOKUP_MS = 1_000;
 const VERIFY_DELAY_MS = 60_000;
 const VERIFY_WARN_MS = 5 * 60_000;
+const recoverySenderNames = { "work-board": "Work Board", "agent-hub": "Agent Hub" } as const;
+type RecoverySender = keyof typeof recoverySenderNames;
 // The longest a failed thread's next message waits for its compaction: the longest seen took 228 s.
 export const HOLD_MS = 5 * 60_000;
 
@@ -62,6 +64,12 @@ const QUEUED = "queued:";
 const FAILED = "failed:", HELD = "held:";
 type Held = { rows: string[] | "inline"; until: number };
 type Verification = { pending: number; warningAt?: number };
+function isAgentHubDraft({ experimental_submission: submission, queuedMessages: [firstRow] }: MessageDispatchHookContext) {
+  const data = submission?.pluginId === "agent-hub" ? submission.data : null;
+  const draft = !!data && typeof data === "object" && !Array.isArray(data) && data.kind === "draft";
+  const wait = firstRow?.waitingOn;
+  return draft || (wait?.kind === "plugin" && wait.pluginId === "agent-hub" && wait.reason === "Draft");
+}
 // bb's server refuses to compact a thread that is not idle or errored (409), and runs the compaction as a turn. Its check
 // reads a snapshot, though, and the dispatch that follows is not conditional: a turn (or a second compact) that starts in
 // the few awaits between them still goes through. Same for `bb thread compact` and any plugin. bb is not changed for this.
@@ -108,7 +116,13 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   const marking = new Map<string, Promise<void>>();
   const hasFailureDecision = (threadId: string) => failed.has(threadId) || marking.has(threadId);
   const releaseAfterLimit = new Set<string>();
-  const verification = new Map<string, Verification>();
+  const verification = {
+    "work-board": new Map<string, Verification>(),
+    "agent-hub": new Map<string, Verification>(),
+  };
+  const resetVerification = (threadId: string) => {
+    for (const observations of Object.values(verification)) observations.delete(threadId);
+  };
   const holdUntil = new Map<string, number>(), expired = new Set<string>();
   const restored = new Map<string, Held>(), checks = new Map<string, Promise<void>>(), heldTimers: ReturnType<typeof setTimeout>[] = [];
   // Every compaction this plugin dispatches. running is set before the call, since the compaction's stop can arrive before
@@ -325,48 +339,53 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     if (left) return now() < left.until ? { ...waiting, sendAt: left.until } : settle(thread.id).then(() => decide(context));
     if (thread.status !== "idle" && thread.status !== "error") return decide(context);
     if (!config.enabled) return decide(context);
-    const workBoardOnly = queuedMessages.length
-      ? queuedMessages.every(row => row.originPluginId === "work-board" && row.payload.kind !== "retry")
-      : originPluginId === "work-board";
-    if (thread.status === "error" && workBoardOnly && hasFailureDecision(thread.id)) return afterWorkBoardLookup(context, started);
+    const sender = queuedMessages.length ? queuedMessages[0].originPluginId : originPluginId;
+    if (thread.status === "error" && hasFailureDecision(thread.id) &&
+      (sender === "work-board" || sender === "agent-hub") &&
+      queuedMessages.every(row => row.originPluginId === sender && row.payload.kind !== "retry") &&
+      (sender !== "agent-hub" || !isAgentHubDraft(context))) {
+      return afterRetryLookup(context, started, sender);
+    }
     return startFailureDecision(context, started);
   });
-  async function afterWorkBoardLookup(context: MessageDispatchHookContext, started: number): Promise<MessageDispatchHookDecision> {
+  async function afterRetryLookup(context: MessageDispatchHookContext, started: number, sender: RecoverySender): Promise<MessageDispatchHookDecision> {
     const threadId = context.thread.id;
-    const observation = verification.get(threadId) ?? { pending: 0 };
+    const observations = verification[sender];
+    const observation = observations.get(threadId) ?? { pending: 0 };
+    const senderName = recoverySenderNames[sender];
+    const waitForVerification = (sendAt: number) => ({
+      action: "wait", reason: `Idle Compact is verifying the ${senderName} retry queue`, sendAt,
+    } as const);
     observation.pending++;
-    verification.set(threadId, observation);
-    const booked = await workBoardRetryBooked(threadId);
+    observations.set(threadId, observation);
+    const booked = await retryBooked(threadId);
     observation.pending--;
     // A lifecycle reset can leave the thread back in error before this read finishes.
     // Recheck with a fresh context instead of voting on behalf of the earlier attempt.
-    if (verification.get(threadId) !== observation) return waitForWorkBoardVerification(now() + WORK_BOARD_QUEUE_MS);
+    if (observations.get(threadId) !== observation) return waitForVerification(now() + RETRY_LOOKUP_MS);
     const eligible = config.enabled && hasFailureDecision(threadId);
     if (booked !== null || !eligible) {
       observation.warningAt = undefined;
-      if (!observation.pending) verification.delete(threadId);
+      if (!observation.pending) observations.delete(threadId);
       return booked === false && eligible ? startFailureDecision(context, started) : decide(context);
     }
 
     const checkedAt = now();
     const warningAt = observation.warningAt;
     if (warningAt == null || checkedAt >= warningAt) {
-      if (warningAt != null) bb.log.warn(`Compact ${threadId}: Work Board retry queue still unavailable; its message waits for verification`);
+      if (warningAt != null) bb.log.warn(`Compact ${threadId}: ${senderName} retry queue still unavailable; its message waits for verification`);
       observation.warningAt = checkedAt + VERIFY_WARN_MS;
     }
-    return waitForWorkBoardVerification(checkedAt + VERIFY_DELAY_MS);
+    return waitForVerification(checkedAt + VERIFY_DELAY_MS);
   }
-  function waitForWorkBoardVerification(sendAt: number): MessageDispatchHookDecision {
-    return { action: "wait", reason: "Idle Compact is verifying the Work Board retry queue", sendAt };
-  }
-  async function workBoardRetryBooked(threadId: string): Promise<boolean | null> {
+  async function retryBooked(threadId: string): Promise<boolean | null> {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
     const timeout = new Promise<null>(resolve => {
       timer = setTimeout(() => {
         resolve(null);
         controller.abort();
-      }, WORK_BOARD_QUEUE_MS);
+      }, RETRY_LOOKUP_MS);
     });
     try {
       const booked = bb.sdk.threads.queuedMessages.list({ threadId, signal: controller.signal }).then(rows =>
@@ -569,7 +588,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     } finally { stopped(threadId); }
   };
   bb.events.on("thread.idle", async ({ thread }) => {
-    verification.delete(thread.id);
+    resetVerification(thread.id);
     const since = now(), period = ++generation;
     periods.set(thread.id, period);
     // A request still queued after this plugin's own compaction turn (one that turn did not cover) runs now rather than
@@ -580,12 +599,12 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     schedule(thread.id, since, period);
   });
   bb.events.on("thread.active", async ({ thread }) => {
-    verification.delete(thread.id);
+    resetVerification(thread.id);
     releaseAfterLimit.delete(thread.id);
     await cancel(thread.id, "became active");
   });
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, async ({ thread }) => {
-    verification.delete(thread.id);
+    resetVerification(thread.id);
     stopped(thread.id);
     await unmark(thread.id);
     await unqueue(thread.id);

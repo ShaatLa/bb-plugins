@@ -56,16 +56,20 @@ thread.
   the compaction's turn ends, and runs on the compacted context.
 - The hook waits up to 2 s for marking in progress, within its 9.5 s response budget.
   If marking takes longer, the hook logs a warning and lets that message proceed.
-- A Work Board-only dispatch to a thread in error leaves the mark available while a
-  live retry is listed in its queue. A due row still counts. bb keeps claimed rows
-  out of that listing and protects them from supersession during the claim.
+- A dispatch carrying only Work Board input or only Agent Hub input to a thread in
+  error leaves the mark available while a live retry is listed in its queue. A due
+  row still counts. bb keeps claimed rows out of that listing and protects them from
+  supersession during the claim.
 - If that queue read fails or takes longer than 1 s, the notice stays visibly queued
   for verification, with a fresh check every 60 s. The wait survives restart and can
   continue as long as the queue is unreadable. A successful read with no booked retry
   takes the ordinary compaction path. A thread that changes state during the read
   gets a fresh check after 1 s. The five-minute hold applies to an in-progress
   compaction. While verification waits, Idle Compact warns at most every five
-  minutes. To cancel a queued notice, use `bb thread queue delete <threadId> <messageId>`.
+  minutes. To cancel a queued message, use `bb thread queue delete <threadId> <messageId>`.
+- Agent Hub drafts follow ordinary failure-compaction rules. A compaction triggered
+  by an eligible draft can supersede an already booked retry. The queue's **Send now**
+  action bypasses dispatch hooks.
 - A retry is held the same way. bb leaves alone the queued messages the hook is deciding
   about, but a compaction it accepts after the hook has answered supersedes a waiting
   retry. So the hook answers at 9.5 s, inside bb's 10 s limit for a hook, and a compaction
