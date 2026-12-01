@@ -235,9 +235,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   async function sendNotification(effect: Extract<Effect, { type: "notify" }>) {
     try {
       const text = formatNotification(effect);
-      if (effect.queue) await sendOrAppend(bb, { threadId: effect.threadId, text, guard: deadline });
-      else await deadline(bb.sdk.threads.send({ threadId: effect.threadId, mode: "auto", originPluginId: bb.pluginId,
-        input: [{ type: "text", text: `[bb message from plugin:${bb.pluginId}]\n\n${text}`, mentions: [] }] }));
+      await sendOrAppend(bb, { threadId: effect.threadId, text, guard: deadline });
     } catch (error) { bb.log.warn(`Slots notify ${effect.threadId} failed: ${String(error)}`); }
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {

@@ -208,13 +208,13 @@ describe("Slots deterministic engine", () => {
     expect(h.state.leases).toEqual([]);
   });
 
-  it("steers a released child but not the releasing owner, and queues grant and observer notices", () => {
+  it("notifies the holder and observer when the owner releases a transferred lease", () => {
     const h = harness({ observerThreadId: "manager", observerEvents: ["grant", "release"] }); h.request("owner");
     const granted = h.open().effects.filter(e => e.type === "notify");
-    expect(granted.map(e => [e.threadId, e.queue])).toEqual([["owner", true], ["manager", true]]);
+    expect(granted.map(e => e.threadId)).toEqual(["owner", "manager"]);
     h.send({ type: "transfer", threadId: "owner", toThreadId: "child", isChild: true });
     const freed = h.send({ type: "release", threadId: "owner" }).effects.filter(e => e.type === "notify");
-    expect(freed.map(e => [e.threadId, e.queue])).toEqual([["child", undefined], ["manager", true]]);
+    expect(freed.map(e => e.threadId)).toEqual(["child", "manager"]);
   });
 
   it("preserves live leases on capacity reduction, raises immediately, uses lowest free index", () => {
@@ -409,13 +409,13 @@ describe("Slots deterministic engine", () => {
 
   it("tells the thread and the observer once when a queued request is dropped because its use expired", () => {
     const h = harness({ observerThreadId: "obs", observerEvents: ["expire", "release"] });
-    const notices = (t: Transition) => t.effects.flatMap(e => e.type === "notify" ? [`${e.reason}:${e.threadId}${e.queue ? ":queued" : ""}`] : []);
+    const notices = (t: Transition) => t.effects.flatMap(e => e.type === "notify" ? [`${e.reason}:${e.threadId}`] : []);
     const queue = (threadId: string, pool: "heavy" | "local-model") => (h.send({ type: "acquire", threadId, hostId: "h", pool, job: "suite", estMs: minute }).result as { data: { kind: string; useId: string } }).data;
     h.sample(5, 99); // memory too low: both pools queue
     expect(queue("a", "heavy").kind).toBe("queued"); expect(queue("m", "local-model").kind).toBe("queued");
     h.now += 600_000;
     const tick = h.send({ type: "tick" });
-    expect(notices(tick).sort()).toEqual(["expire:a", "expire:obs:queued", "expire:obs:queued"]);
+    expect(notices(tick).sort()).toEqual(["expire:a", "expire:obs", "expire:obs"]);
     expect(tick.effects.find(e => e.type === "notify" && e.threadId === "a")).toMatchObject({ title: "Queued request dropped" });
     expect(tick.effects.filter(e => e.type === "audit").map(e => e.type === "audit" && e.event.type)).toEqual(["use-expired", "release", "use-expired", "release"]);
     expect(h.state.requests).toEqual([]);
@@ -426,7 +426,7 @@ describe("Slots deterministic engine", () => {
     // An observer that follows only `release` still gets exactly one notice.
     const r = harness({ observerThreadId: "obs", observerEvents: ["release"] }); r.sample(5, 99);
     r.send({ type: "acquire", threadId: "a", hostId: "h", pool: "heavy", job: "suite", estMs: minute }); r.now += 600_000;
-    expect(notices(r.send({ type: "tick" })).sort()).toEqual(["expire:a", "release:obs:queued"]);
+    expect(notices(r.send({ type: "tick" })).sort()).toEqual(["expire:a", "release:obs"]);
   });
 
   it("restore retains leases and ports but requires fresh samples", () => {
@@ -692,7 +692,6 @@ it.each(["release", "revoke", "expire", "archive"])("shows job and reason when a
   const notices = result.effects.filter(e => e.type === "notify");
   // The owner already saw its own release in the CLI.
   if (kind === "release") return expect(notices).toEqual([]);
-  expect(notices[0]).not.toHaveProperty("queue");
   const message = rendered(notices[0]);
   expect(message).toContain("\na tests\n- Lease:");
   const reason = {release:null, revoke:"revoked by manager", expire:null, archive:"`archived`"}[kind];

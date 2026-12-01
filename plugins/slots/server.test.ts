@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, makeMessageDispatchHookContext, makeQueueEntry, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
-import { mkdtemp, rm, readFile, writeFile, mkdir, readdir } from "node:fs/promises";
+import { mkdtemp, rm, readFile, writeFile, mkdir, readdir, realpath } from "node:fs/promises";
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
@@ -14,7 +14,7 @@ import type { Invoke } from "./server.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>) {
+async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"]) {
   const path = dir ?? await mkdtemp(join(tmpdir(), "slots-test-"));
   if (!dir) cleanups.push(() => rm(path, { recursive: true, force: true }));
   if (storedConfig) await new DiskStore(path).saveConfig(storedConfig);
@@ -32,7 +32,7 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
   const metrics = vi.fn(async () => ({ memFreePct: 75, load1: 1 }));
   let mono = 0;
   const presence = vi.fn(async (_hostId: string): Promise<RawPresence> => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8 }));
-  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono };
+  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono, watchCollector };
   const { invoke } = await register(host.bb, runtime);
   cleanups.push(() => host.harness.lifecycle.dispose());
   async function configure(values: Record<string, number | string>) {
@@ -83,13 +83,13 @@ it("serializes concurrent idempotent requests, persists and restores after a liv
   const gone = await setup(h.path); gone.threads.delete("a");
   expect((await gone.view()).pools[0].leases).toEqual([]);
 });
-it("archives release leases, cancel queues, and grant/warning notifications wake threads", async () => {
+it("archives release leases, cancel queues, and grant/warning notifications use the queue", async () => {
   const h = await setup(); const lease = await h.grant();
   expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a", mode: "queue-if-active", originPluginId: "slots", input: [expect.objectContaining({ text: expect.stringMatching(/^\[bb message from plugin:slots\]\n\n[\s\S]*bb slots wrapper/) })] }));
   h.advance(1200000);
   // The service heartbeats active holders only; idle holders get the warning.
   const service = h.harness.behavior.runService("sampler");
-  await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ input: [expect.objectContaining({ text: expect.stringContaining("bb slots heartbeat` to keep it") })], mode: "auto" })));
+  await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ input: [expect.objectContaining({ text: expect.stringContaining("bb slots heartbeat` to keep it") })], mode: "queue-if-active" })));
   service.controller.abort(); await service.done;
   const event = await h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("a")! });
   expect(event.errors).toEqual([]); expect((await h.view()).pools[0].leases).toEqual([]);
@@ -769,16 +769,74 @@ it.each([["slots", true], ["someone-else", false]])("a queued notification exten
     expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "a", mode: "queue-if-active" }));
   }
 });
-it("the auto-mode warning stays a plain send even when our row is queued", async () => {
+it("appends a lease warning to the last Slots queue row", async () => {
   const h = await setup(); await h.grant(); h.send.mockClear();
   const row = { id: "q1", content: [{ type: "text", text: "Earlier notice", mentions: [] }], originPluginId: "slots", state: "queued", editable: true, updatedAt: 42 };
   h.harness.sdk.stub("threads.queuedMessages.list", async () => [row] as never);
   h.harness.sdk.stub("threads.queuedMessages.update", async () => row as never);
   h.advance(1200000);
-  const service = h.harness.behavior.runService("sampler");
-  await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ mode: "auto", originPluginId: "slots" })));
-  service.controller.abort(); await service.done;
-  expect(h.harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([]);
+  await h.samplerPass(async () => h.harness.sdk.callsTo("threads.queuedMessages.update").length > 0);
+  expect(h.harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([[expect.objectContaining({
+    threadId: "a", queuedMessageId: "q1", expectedUpdatedAt: 42,
+    input: [expect.objectContaining({ text: expect.stringMatching(/^Earlier notice\n\n---\n\n[\s\S]*bb slots heartbeat/) })],
+  })]]);
+  expect(h.send).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["warn", "a", "bb slots heartbeat"],
+  ["revoke", "a", "Lease revoked"],
+  ["expire", "a", "Lease expired"],
+  ["release", "child", "Slot released"],
+  ["unleased-load", "a", "High load without a slot"],
+] as const)("queues %s and holds it behind the recipient's booked retry", async (reason, threadId, title) => {
+  const retry = makeQueueEntry({ threadId, state: "scheduled", sendAt: Date.now() + 180_000,
+    payload: { kind: "retry", attempt: 1, reason: "provider limit", retryOfTurnRequestId: "turn_example" } });
+  const cwd = await realpath(process.cwd());
+  const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, { watchWindowSeconds: 60 }, {
+    sample: async () => {
+      const startAt = h.runtime.now();
+      h.advance(30_000);
+      return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0,
+        perPid: [{ cwd, cores: 30 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } };
+    },
+  });
+  const sent = async () => h.send.mock.calls.length > 0;
+  if (reason === "unleased-load") {
+    h.harness.sdk.stub("threads.list", async () => [h.threads.get("a")!]);
+    h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+    h.harness.sdk.stub("threads.queuedMessages.list", async () => [retry]);
+    const service = h.harness.behavior.runService("watcher");
+    try { await vi.waitFor(async () => expect(await sent()).toBe(true)); }
+    finally { service.controller.abort(); await service.done; }
+  } else {
+    const lease = await h.grant();
+    if (reason === "release") {
+      expect(await h.invoke("transfer", { threadId: "a", toThreadId: "child", leaseId: lease.id })).toMatchObject({ ok: true });
+    }
+    h.send.mockClear();
+    h.harness.sdk.stub("threads.queuedMessages.list", async () => [retry]);
+    if (reason === "warn" || reason === "expire") {
+      h.advance(reason === "warn" ? 1_200_000 : lease.expiresAt - h.runtime.now());
+      await h.samplerPass(sent);
+    } else if (reason === "revoke") {
+      expect(await h.invoke("revoke", { leaseId: lease.id, reason: "test cleanup" })).toMatchObject({ ok: true });
+    } else {
+      expect(await h.invoke("release", { threadId: "a", leaseId: lease.id })).toMatchObject({ ok: true });
+    }
+  }
+
+  expect(h.send).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    threadId, originPluginId: "slots", mode: "queue-if-active",
+    input: [expect.objectContaining({ text: expect.stringContaining(title) })],
+  }));
+  const [[request]] = h.harness.sdk.callsTo("threads.send").slice(-1) as [[{
+    input: ReturnType<typeof makeQueueEntry>["content"];
+  }]];
+  const notice = makeQueueEntry({ threadId, originPluginId: "slots", content: request.input });
+  const hook = h.harness.registrations.hooks["message.dispatch"]!;
+  const attempt = makeMessageDispatchHookContext({ thread: { id: threadId, status: "error" }, originPluginId: "slots", queuedMessages: [notice] });
+  expect(await hook(attempt)).toMatchObject({ action: "wait", sendAt: retry.sendAt });
 });
 
 it("admits a held grant notice after release with its original text and no lease changes", async () => {

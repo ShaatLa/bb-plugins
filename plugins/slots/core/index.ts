@@ -45,7 +45,6 @@ export function validateSettings(settings: Settings): string | null {
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
 const priority = (value: unknown): value is Priority => value === "urgent" || value === "high" || value === "normal";
 const rank = { urgent: 0, high: 1, normal: 2 };
-const URGENT = new Set<AuditType>(["warn", "revoke", "expire", "release", "unleased-load"]);
 const sorted = (state: State) => state.requests.map((request, index) => ({ request, index }))
   .sort((a, b) => rank[a.request.priority] - rank[b.request.priority] ||
     a.request.createdAt - b.request.createdAt || a.index - b.index).map(x => x.request);
@@ -208,11 +207,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
   };
-  // Steer only notices the agent must act on now; the rest wait until it is free.
-  const notify = (threadId: string, reason: AuditType, message: NotificationMessage, queue = !URGENT.has(reason)) => effects.push({ type: "notify", threadId, reason, ...(queue ? { queue: true as const } : {}), ...message });
+  const notify = (threadId: string, reason: AuditType, message: NotificationMessage) => effects.push({ type: "notify", threadId, reason, ...message });
   const observer = (hostId: string, reason: ObserverEvent, message: NotificationMessage, ...recipients: string[]) => {
     const { observerThreadId: id, observerEvents } = settingsFor(ctx.settings, hostId);
-    if (id && !recipients.includes(id) && observerEvents.includes(reason)) notify(id, reason, message, true);
+    if (id && !recipients.includes(id) && observerEvents.includes(reason)) notify(id, reason, message);
   };
   const fields = (l: Lease) => ({ hostId: l.hostId, pool: l.pool, ...(l.device ? { device: l.device } : {}), threadId: l.holderThreadId, requestId: l.requestId, leaseId: l.id });
   const refresh = (l: Lease) => {
@@ -398,7 +396,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         const recipients = alert.reason === "unleased-load" && alert.subject.threadIds.length === 1 ? [...alert.subject.threadIds] : [];
         const config = settingsFor(ctx.settings, input.hostId);
         if (config.observerThreadId && config.observerEvents.includes(alert.reason) && !recipients.includes(config.observerThreadId)) recipients.push(config.observerThreadId);
-        for (const threadId of recipients) effects.push({ type: "notify", threadId, reason: alert.reason, ...(alert.subject.threadIds.includes(threadId) ? {} : { queue: true as const }), ...alert.message, watch: { hostId: input.hostId, subject: alert.subject, holderThreadId: alert.holderThreadId } });
+        for (const threadId of recipients) effects.push({ type: "notify", threadId, reason: alert.reason, ...alert.message, watch: { hostId: input.hostId, subject: alert.subject, holderThreadId: alert.holderThreadId } });
       }
       break;
     }

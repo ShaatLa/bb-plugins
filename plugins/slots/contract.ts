@@ -298,7 +298,7 @@ export type Input =
   | { type: "digest"; hostId: string; events: AuditEvent[] }
   | { type: "tick" } | { type: "restored" };
 export type NotificationMessage = { title: string; lines: { label?: string; value: string }[]; hint?: string };
-export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; queue?: true; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string } } & NotificationMessage) |
+export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string } } & NotificationMessage) |
   { type: "audit"; event: AuditEvent };
 export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | RequestOutcome | ReleaseOutcome | HeartbeatOutcome | GateOutcome |
   Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | ClockBeginOutcome | { kind: "stepping" } | { kind: "refused"; reason: string } | null;
