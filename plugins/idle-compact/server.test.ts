@@ -300,11 +300,15 @@ it("proceeds with a warning when marking takes longer than two seconds", async (
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
 
-describe.each([
+const recoverySenders = [
   { sender: "work-board", name: "Work Board" },
   { sender: "agent-hub", name: "Agent Hub" },
   { sender: "slots", name: "Slots" },
-])("$name recovery", ({ sender, name }) => {
+  { sender: "ci-dashboard", name: "CI Dashboard" },
+  { sender: "process-journal", name: "Process Journal" },
+];
+
+describe.each(recoverySenders)("$name recovery", ({ sender, name }) => {
   const VERIFY = `Idle Compact is verifying the ${name} retry queue`;
   const warning = `Compact thr_a: ${name} retry queue still unavailable; its message waits for verification`;
   const noticeRow = makeQueueEntry({ id: "queued_notice", threadId: "thr_a", originPluginId: sender });
@@ -359,7 +363,7 @@ describe.each([
   it.each([
     ["another plugin", { originPluginId: "example-notices" }],
     ["mixed origins", { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: "example-notices" }] }],
-    ...["work-board", "agent-hub", "slots"].filter(other => other !== sender).map(other => [
+    ...recoverySenders.map(entry => entry.sender).filter(other => other !== sender).map(other => [
       `another recovery sender (${other})`,
       { queuedMessages: [noticeRow, { ...noticeRow, id: "queued_other", originPluginId: other }] },
     ] satisfies [string, Parameters<typeof makeMessageDispatchHookContext>[0]]),

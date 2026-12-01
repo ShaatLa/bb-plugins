@@ -57,7 +57,7 @@ message.
   the compaction's turn ends, and runs on the compacted context.
 - The hook waits up to 2 s for marking in progress, within its 9.5 s response budget.
   If marking takes longer, the hook logs a warning and lets that message proceed.
-- Work Board, Agent Hub, and Slots notices leave the mark available when the attempted
+- Work Board, Agent Hub, Slots, CI Dashboard, and Process Journal notices leave the mark available when the attempted
   dispatch comes entirely from one of those plugins, carries no retry input, and
   targets a thread in error with a live retry listed in its queue. A due
   row still counts. bb keeps claimed rows out of that listing and protects them from

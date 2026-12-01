@@ -24,7 +24,7 @@ minutes for an in-progress compaction. A retry survives only if bb accepts the c
 within 9.5 s. A slower acceptance can drop the retry, which Idle Compact logs so it can be
 resumed manually.
 
-Work Board, Agent Hub, and Slots notices leave the mark available when the attempted
+Work Board, Agent Hub, Slots, CI Dashboard, and Process Journal notices leave the mark available when the attempted
 dispatch comes entirely from one of those plugins, carries no retry input, and
 targets a thread in error with a live retry listed in its queue.
 If bb cannot read the queue, the message stays visibly queued for verification with a
