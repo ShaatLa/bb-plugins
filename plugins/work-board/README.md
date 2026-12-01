@@ -135,6 +135,12 @@ Work Board watches for cards whose status looks stale and shows them on the boar
 - **Repository check reports.** While notices are on, the repository checks runner drops the script's `ACTION stale-status` lines from the findings it shows (the summary action count is lowered to match, and an exit 1 with nothing else left is a quiet run), so the board and the status do not say it twice.
 - **Local only.** The switch, the ledger and the manager setting are never exported, and an import never changes them.
 
+### Notices for failed sessions
+
+The dispatch gate checks for stale notices first. Before a start-turn attempt carrying only Work Board input on a failed session, it reads the session's queue. A listed retry counts even when it is due. Exhausted and superseded retries are excluded. A blocked notice stays queued without ending card pauses. It is checked again after the known retry time or with a fallback of one to fifteen minutes. Queue events and session recovery can prompt an earlier check.
+
+An unreadable queue leaves a visible verification wait with checks every 60 seconds. The wait has no age limit and is re-evaluated after a restart. A successful read with no booked retry lets the notice proceed through normal admission. Editable notices can still merge, and a delivery that needs its own receipt keeps a separate row. At the first confirmed hold of a failure episode, Work Board sends one line to the eligible parent. Idle Compact mirrors the recovery predicate so a held notice preserves the failure mark.
+
 ## Repository checks (0.64.0)
 
 Work Board can run a project's repository check script on an interval and deliver its findings to the manager thread. **It is off for every project.** Nothing runs until the owner enables it, and only one Work Board project may run the checks of a BB project.

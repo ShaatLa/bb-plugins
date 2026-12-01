@@ -5,6 +5,7 @@ import { EXECUTOR_MARKER_PREFIX, isExecutorReminderText } from "../steer";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
+import { registerRecoveryWait } from "./recovery-wait";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
@@ -45,8 +46,8 @@ export function reminderCard(db: Database, text: string): { valid: boolean; key:
  *
  * A reminder that went stale while it waited (its card was paused, closed or archived, or its occurrence cleared) is never
  * delivered: inline it is rejected, queued it is deleted. Only real input that starts a turn ends the pauses of the thread's
- * cards, so a reminder, which may arrive long after it was sent, never clears one. The handler reads local SQLite only and
- * never awaits the SDK: the deletion runs after the answer and asks core to decide again.
+ * cards, so a reminder, which may arrive long after it was sent, never clears one. The recovery gate runs only after
+ * stale notices have been handled and before any pause is ended.
  */
 export function registerDispatchGate(bb: BbPluginApi): void {
   const db = bb.storage.database();
@@ -54,6 +55,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
   const deleting = new Set<string>();
   const rounds = new Map<string, { key: string; ready: boolean }>();
   const store = createTasksStore(db);
+  const recoveryWait = registerRecoveryWait(bb);
   const batchId = (text: string, origin: string | null) => origin === bb.pluginId ? /<!-- work-board-attention:(\S+?) -->/.exec(text)?.[1] : undefined;
   const attemptFor = (batch: string) => db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE batch_id=?").get(batch)?.attempt_id;
   const batchItems = (attempt: string) => db.prepare<[string, string], { id: string; task_id: string; signal: string; cleared_at: string | null; status: string | null; archived_at: string | null; workflow_policy: string | null; paused: number }>(`SELECT o.id,o.task_id,o.signal,o.cleared_at,t.status,t.archived_at,p.workflow_policy,
@@ -103,7 +105,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
     if (removed) await bb.experimental_hooks.recheck("message.dispatch");
   }
 
-  function decide(ctx: MessageDispatchHookContext): MessageDispatchHookDecision {
+  async function decide(ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> {
     const batches = ctx.queuedMessages.length
       ? ctx.queuedMessages.map(row => ({ id: row.id, batch: batchId(rowText(row), row.originPluginId) })).filter(row => row.batch)
       : [{ id: "", batch: batchId(ctx.input.text, ctx.originPluginId) }].filter(row => row.batch);
@@ -134,9 +136,9 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       }
     }
     if (ctx.queuedMessages.length === 0) {
-      if (!isReminder(ctx.input.text, ctx.originPluginId)) return proceedWith(ctx, true);
+      if (!isReminder(ctx.input.text, ctx.originPluginId)) return admitFresh(ctx, true);
       const { valid, key } = reminderCard(db, ctx.input.text);
-      return valid ? { action: "proceed" } : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
+      return valid ? admitFresh(ctx, false) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
     }
     const stale: { id: string; key: string }[] = [];
     let real = false;
@@ -146,7 +148,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       const { valid, key } = reminderCard(db, text);
       if (!valid) stale.push({ id: row.id, key });
     }
-    if (!stale.length) return proceedWith(ctx, real);
+    if (!stale.length) return admitFresh(ctx, real);
     const schedule = real ? MIXED_BACKOFF_MS : REMINDER_BACKOFF_MS;
     let pass = 0;
     for (const row of stale) {
@@ -161,7 +163,9 @@ export function registerDispatchGate(bb: BbPluginApi): void {
   }
 
   /** Real input that starts a turn ends the manual and background pauses of every card linked to the thread. */
-  function proceedWith(ctx: MessageDispatchHookContext, real: boolean): MessageDispatchHookDecision {
+  async function admitFresh(ctx: MessageDispatchHookContext, real: boolean): Promise<MessageDispatchHookDecision> {
+    const wait = await recoveryWait(ctx);
+    if (wait) return wait;
     if (real && ctx.attempt === "start-turn") {
       db.transaction(() => {
         for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM task_threads WHERE thread_id=?").all(ctx.thread.id))
@@ -171,9 +175,9 @@ export function registerDispatchGate(bb: BbPluginApi): void {
     return { action: "proceed" };
   }
 
-  bb.experimental_hooks.on("message.dispatch", (ctx) => {
+  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
     try {
-      return decide(ctx);
+      return await decide(ctx);
     } catch (error) {
       // Answering is mandatory (a throw fails the attempt). Without its database the gate cannot tell a stale reminder,
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.

@@ -1318,6 +1318,12 @@ export const MIGRATIONS = [
      started_at TEXT NOT NULL,
      flagged_at TEXT
    );`,
+  // Claim the failure episode before sending. A restarted plugin must not resend a line the parent may have received.
+  `CREATE TABLE IF NOT EXISTS recovery_parent_notices (
+     thread_id TEXT NOT NULL,
+     retry_of_turn_request_id TEXT NOT NULL,
+     PRIMARY KEY (thread_id, retry_of_turn_request_id)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

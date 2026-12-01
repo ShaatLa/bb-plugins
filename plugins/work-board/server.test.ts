@@ -64,9 +64,13 @@ describe("Tasks plugin scaffold", () => {
   });
 
   it("registers the CLI and RPC surfaces after opening plugin storage", async () => {
-    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    const queued = vi.fn(async () => []);
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: { queue: { list: queued } } } });
 
     await plugin(bb);
+    expect(queued).not.toHaveBeenCalled();
+    await harness.behavior.runService("recover-retry-waits").done;
+    expect(queued).toHaveBeenCalledWith(expect.objectContaining({ waitHolder: "plugin:work-board" }));
 
     const { schedules, cli, rpcMethods } = harness.registrations;
     expect(schedules.map(job => job.name).sort()).toEqual(["attention-reconcile", "auto-archive-tasks", "capacity-waits", "checks", "git-pr-sync", "held-check-answers", "pause-samples", "pause-signals", "plan-debt", "queue-scan", "scheduled-starts", "start-queue", "storage-maintenance"]);
