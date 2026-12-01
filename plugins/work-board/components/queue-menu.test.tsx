@@ -2,7 +2,7 @@
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { QueueMenu } from "./queue-menu";
-const state = vi.hoisted(() => ({ queues: [] as any[], calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null }));
+const state = vi.hoisted(() => ({ queues: [] as any[] | undefined, calls: [] as any[], failure: false, error: "", refresh: vi.fn(), go: vi.fn(), gate: null as Promise<void> | null }));
 const sdk = { threads: { get: async ({ threadId }: { threadId: string }) => ({ title: threadId }), list: async () => [] } };
 vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => sdk, useRealtime: () => {} }));
 vi.mock("../shell/data", () => ({ useTasksQuery: () => ({ data: state.queues, error: state.error, refresh: state.refresh }), useTasksRpc: () => ({ call: async (method: string, input: unknown) => { state.calls.push([method, input]); if (state.gate) await state.gate; if (state.failure) throw new Error("Order refused"); } }) }));
@@ -18,7 +18,21 @@ it("opens a card and closes the menu", async () => {
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
 });
-it("hides the trigger when there are no queues", () => { render(<QueueMenu projectId="proj_example" />); expect(screen.queryByText(/Queue/)).toBeNull(); });
+it("keeps the trigger visible from loading to an empty queue and shows new entries", async () => {
+  state.queues = undefined;
+  const { rerender } = render(<QueueMenu projectId="proj_example" />);
+  const trigger = screen.getByRole("button", { name: "Queue: loading…" });
+  fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+  expect((await screen.findByRole("status")).textContent).toBe("Loading queue…");
+  state.queues = [];
+  rerender(<QueueMenu projectId="proj_example" />);
+  expect(trigger.getAttribute("aria-label")).toBe("Queue: empty");
+  expect(screen.getByRole("status").textContent).toBe("Queue is empty");
+  state.queues = [{ threadId: "thr_example", entries: [entry(1)] }];
+  rerender(<QueueMenu projectId="proj_example" />);
+  expect(await screen.findByRole("menuitem", { name: /EXA-1 · Card 1/ })).toBeTruthy();
+  expect(screen.queryByText("Queue is empty")).toBeNull();
+});
 it("exposes an initial read error and retries on opening", async () => {
   state.error = "Read failed";
   const { rerender } = render(<QueueMenu projectId="proj_example" />);

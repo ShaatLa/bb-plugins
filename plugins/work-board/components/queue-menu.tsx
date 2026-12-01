@@ -43,7 +43,7 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     focusTarget.current = null;
     if (target.taskId) Array.from(contentRef.current?.querySelectorAll<HTMLElement>("[data-task-id]") ?? []).find((node) => node.dataset.taskId === target.taskId)?.focus();
   }, [query.data]);
-  if (!queues.length && !query.error) return null;
+  const queueStatus = query.error ? "Unavailable" : query.data === undefined ? "Loading…" : "Empty";
   // The trigger shows an executor's current or next card; the project's start queue is one more section of the list.
   const executors = queues.filter((queue) => queue.kind !== "start");
   const first = executors[0]?.entries[1] ?? executors[0]?.entries[0];
@@ -58,12 +58,13 @@ export function QueueMenu({ projectId }: { projectId: string }) {
     {/* Shares the room the project name leaves with the manager control, as that control does, so the name is never cut. */}
     <span className="ml-2 flex min-w-14 grow basis-0 max-w-max items-center gap-1.5">
       <span className="min-w-0 truncate text-xs text-muted-foreground">Queue</span>
-      <DropdownMenuTrigger asChild><Button type="button" size="sm" variant="outline" className="h-6 min-w-11 max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none" aria-label={first ? `Queue: ${current ? "current" : "next"} ${first.key} ${first.title}${others ? `, ${others} more queues` : ""}` : startCards ? `Start queue: ${startCards} cards` : "Queue: unavailable"}>
-        {current ? <Icon name="Play" className="size-3 shrink-0" /> : null}<span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : startCards ? `Start queue · ${startCards}` : "Unavailable"}</span>{others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
+      <DropdownMenuTrigger asChild><Button type="button" size="sm" variant="outline" className="h-6 min-w-11 max-w-56 shrink-[20] gap-1.5 overflow-hidden rounded-md px-2 text-xs font-normal shadow-none" aria-label={first ? `Queue: ${current ? "current" : "next"} ${first.key} ${first.title}${others ? `, ${others} more queues` : ""}` : startCards ? `Start queue: ${startCards} cards` : `Queue: ${queueStatus.toLowerCase()}`}>
+        {current ? <Icon name="Play" className="size-3 shrink-0" /> : null}<span className="min-w-0 truncate">{first ? `${first.key} · ${first.title}` : startCards ? `Start queue · ${startCards}` : queueStatus}</span>{others ? <span className="shrink-0 text-muted-foreground">+{others}</span> : null}<Icon name="ChevronDown" className="size-3 shrink-0 text-muted-foreground" />
       </Button></DropdownMenuTrigger>
     </span>
     <DropdownMenuContent ref={contentRef} align="start" className="max-h-96 w-96 overflow-y-auto p-2">
       {query.error ? <p role="alert" className="text-destructive">{query.error}</p> : null}
+      {!query.error && !queues.length ? <p role="status" className="px-2 py-1 text-sm text-muted-foreground">{query.data === undefined ? "Loading queue…" : "Queue is empty"}</p> : null}
       {queues.map((queue) => { const owner = queue.threadId ?? "start"; return <section key={owner} className="mb-2 text-xs">
         {queue.threadId ? <QueueHeading threadId={queue.threadId} working={states[queue.threadId]} /> : <div className="font-medium">Start queue</div>}
         {queue.entries.map((entry, index) => <div key={entry.taskId} draggable className={`relative flex items-center gap-2 py-1 ${drag?.taskId === entry.taskId && drag.threadId === owner ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ threadId: owner, taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (drag?.threadId !== owner || drag.taskId === entry.taskId) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag?.threadId === owner && drag.taskId !== entry.taskId) void act(owner, () => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
