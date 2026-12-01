@@ -86,7 +86,7 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
   async function prepare(input: LaunchInput, ctx: Awaited<ReturnType<typeof context>>, parentThreadId: string, dryRun: boolean): Promise<Launch> {
     const { card, bbProjectId, mode } = ctx;
     if (input.kind === "gate") {
-      if (mode !== "spawn_gate") throw new Error("This project does not launch through Spawn Gate's Script mode: schedule with a preset instead");
+      if (mode !== "spawn_gate") throw new Error("This project does not launch through Spawn Gate's Script or Card mode: schedule with a preset instead");
       const args = fillKey(input.args?.length ? input.args : splitArgs(startArgsSetting(db, card.projectId)), card.key);
       if (dryRun) await callStart(bb, { projectId: bbProjectId, parentThreadId, args, dryRun: true }).catch((error: unknown) => {
         const message = errorMessage(error), code = reasonCodeOf(message);

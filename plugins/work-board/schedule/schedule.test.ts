@@ -34,7 +34,7 @@ describe("setting a start", () => {
     const f = fixture();
     await expect(f.schedule("+10m", f.viaPreset)).rejects.toThrow(/Spawn Gate launches this project's sessions/);
     f.world.installed = false;
-    await expect(f.schedule("+10m", f.gate)).rejects.toThrow(/does not launch through Spawn Gate's Script mode/);
+    await expect(f.schedule("+10m", f.gate)).rejects.toThrow(/does not launch through Spawn Gate's Script or Card mode/);
     f.world.installed = true; f.world.method = "instruction";
     await expect(f.schedule("+10m", f.gate)).rejects.toThrow(/does not launch through Spawn Gate/);
     expect((await f.schedule("+10m", f.viaPreset)).scheduledStart.mode).toBe("preset");
@@ -57,6 +57,18 @@ describe("setting a start", () => {
     f.world.configFail = false; f.world.listFail = true;
     await expect(f.schedule("+10m", f.viaPreset)).rejects.toThrow(/could not read the Spawn Gate launch policy/);
     expect(f.rows()).toHaveLength(0);
+  });
+
+  it("fails closed on an unknown method for immediate and scheduled starts", async () => {
+    const f = fixture();
+    f.world.method = "future-method";
+    await expect(f.schedule("+10m", f.viaPreset)).rejects.toThrow(/could not read the Spawn Gate launch policy/);
+    const manual = await f.run(["start", f.task.key]);
+    expect(manual.stderr).toMatch(/could not read the Spawn Gate launch policy/i);
+    expect(manual.exitCode).not.toBe(0);
+    expect(f.rows()).toHaveLength(0);
+    expect(f.world.starts).toHaveLength(0);
+    expect(f.world.spawned).toHaveLength(0);
   });
 
   it("allows one active start per card and points to change", async () => {
@@ -90,6 +102,29 @@ describe("setting a start", () => {
 });
 
 describe("launching", () => {
+  it("passes Card-mode arguments to Spawn Gate's dry run and launch on both entry points", async () => {
+    const f = fixture();
+    f.world.method = "card";
+    const args = ["--card", f.task.key, "--role", "lead", "--tier", "standard", "--effort", "medium", "--task", "Check card launch"];
+    const expected = { projectId: "proj_example", parentThreadId: "thr_setter", args };
+    const manual = await f.run(["start", f.task.key, "--", ...args]);
+    expect(manual.exitCode).toBe(0);
+    expect(manual.stdout).toContain(`Started ${f.task.key}: launched thr_launched`);
+    expect(f.world.starts).toEqual([{ ...expected, dryRun: true }, { ...expected, dryRun: false }]);
+
+    const scheduled = f.card("Scheduled card", "todo");
+    const scheduledArgs = ["--card", scheduled.key, ...args.slice(2)];
+    const scheduledExpected = { ...expected, args: scheduledArgs };
+    const start = await f.schedule("+10m", { kind: "gate", args: scheduledArgs }, "thr_setter", scheduled.id);
+    expect(start.scheduledStart).toMatchObject({ state: "scheduled", mode: "spawn_gate", builderArgs: scheduledArgs });
+    expect(f.world.starts.slice(2)).toEqual([{ ...scheduledExpected, dryRun: true }]);
+    f.due(undefined, scheduled.id);
+    await f.sweep();
+    expect(f.world.starts.slice(2)).toEqual([{ ...scheduledExpected, dryRun: true }, { ...scheduledExpected, dryRun: false }]);
+    expect(f.row(scheduled.id)).toMatchObject({ state: "launched", thread_id: "thr_launched" });
+    expect(f.world.spawned).toHaveLength(0);
+  });
+
   it("launches through Spawn Gate at its time only: nothing before, one start call after with the stored args and the resolved parent", async () => {
     const f = fixture();
     vi.useFakeTimers({ toFake: ["Date"] });

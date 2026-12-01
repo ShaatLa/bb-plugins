@@ -9,10 +9,10 @@ export class PolicyReadError extends Error {
   constructor(cause: unknown) { super(`could not read the Spawn Gate launch policy (${errorMessage(cause)}); try again`); this.name = "PolicyReadError"; }
 }
 const READ_TIMEOUT_MS = 10_000;
-const gateConfig = z.object({ enabled: z.boolean(), method: z.enum(["script", "instruction"]) }).passthrough();
+const gateConfig = z.object({ enabled: z.boolean(), method: z.enum(["script", "card", "instruction"]) }).passthrough();
 
 /**
- * How the bb project's sessions are launched: `spawn_gate` when Spawn Gate is installed with its Script launch on, else `preset`
+ * How the bb project's sessions are launched: `spawn_gate` when Spawn Gate is enabled in Script or Card mode, else `preset`
  * (Spawn Gate absent, off or in instruction mode). A failed or unreadable answer throws, never falls back to a preset.
  */
 export async function resolveMode(bb: BbPluginApi, bbProjectId: string): Promise<StartMode> {
@@ -23,7 +23,7 @@ export async function resolveMode(bb: BbPluginApi, bbProjectId: string): Promise
   if (!installed) return "preset";
   try {
     const config = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "config.get", input: { projectId: bbProjectId }, outputSchema: gateConfig, signal: AbortSignal.timeout(READ_TIMEOUT_MS) });
-    return config.enabled && config.method === "script" ? "spawn_gate" : "preset";
+    return config.enabled && config.method !== "instruction" ? "spawn_gate" : "preset";
   } catch (error) { throw new PolicyReadError(error); }
 }
 
@@ -38,7 +38,7 @@ export const reasonCodeOf = (message: string) => /"reasonCode"\s*:\s*"([a-z][a-z
 
 const REFUSING_CODES = new Set(["forbidden", "not_found", "conflict", "invalid", "invalid_json", "invalid_input", "unknown_method"]);
 // Spawn Gate's refusals before anything is minted or spawned (START-CONTRACT): builder failure, pace and provider refusals, parent, project and placement checks.
-const PRE_SPAWN = /(?:^|\s)(?:exited -?\d+:|timed out after 60 seconds|output exceeds 1 MiB)|^(?:Builder |Use a parent thread|start requires Script mode|Provider pace |Pinned provider |Set |Cannot resolve|Machine |Wait for the parent|Project has no source|The builder selected|Workspace directory|The project source|Heavy Slots|Provider ".+" is not ready|Could not load the verified|The fetched commit|Use a ready environment)/;
+const PRE_SPAWN = /(?:^|\s)(?:exited -?\d+:|timed out after 60 seconds|output exceeds 1 MiB)|^(?:Builder |Use a parent thread|start requires Script(?: or Card)? mode|Provider pace |Pinned provider |Set |Cannot resolve|Machine |Wait for the parent|Project has no source|The builder selected|Workspace directory|The project source|Heavy Slots|Provider ".+" is not ready|Could not load the verified|The fetched commit|Use a ready environment)/;
 /**
  * Only a definite answer is a refusal: the call was rejected at the plugin boundary, or its handler failed with one of Spawn Gate's
  * pre-spawn messages. Anything else (a lost response, a failed spawn call, an unknown message) may have started a session.

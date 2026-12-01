@@ -15,7 +15,7 @@ export function fixture() {
   f.threads.sendMode = "inline";
   const { db, bb, store, threads } = f;
   const world = {
-    installed: true, method: "script" as "script" | "instruction", enabled: true,
+    installed: true, method: "script", enabled: true,
     listFail: false, configFail: false,
     starts: [] as StartInput[],
     /** Replaces Spawn Gate's start answer; throws to simulate a failure. */

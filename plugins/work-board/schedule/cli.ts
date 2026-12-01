@@ -23,8 +23,8 @@ const AT_TEXT = "When to start: an ISO time with an offset (2026-11-29T02:00:00+
 const AT_REQUIRED = { type: "string", placeholder: "time", required: true, description: AT_TEXT } as const;
 const AT_OPTIONAL = { type: "string", placeholder: "time", description: AT_TEXT } as const;
 const GATE = { type: "boolean", description: "Launch through the project's Spawn Gate builder. Builder arguments go after `--` (default: the project's scheduledStartArgs, else `--card KEY --role impl`)" } as const;
-const PRESET = { type: "string", placeholder: "name-or-id", description: "Launch from this agent preset (for a project without Spawn Gate's Script mode)" } as const;
-const AGENT = { type: "string", placeholder: "provider/model", description: "Launch this provider and model itself in the project's default environment (for a project without Spawn Gate's Script mode), e.g. codex/gpt-5; the model must be one the provider lists" } as const;
+const PRESET = { type: "string", placeholder: "name-or-id", description: "Launch from this agent preset (for a project without Spawn Gate's Script or Card mode)" } as const;
+const AGENT = { type: "string", placeholder: "provider/model", description: "Launch this provider and model itself in the project's default environment (for a project without Spawn Gate's Script or Card mode), e.g. codex/gpt-5; the model must be one the provider lists" } as const;
 const REASONING = { type: "string", placeholder: "level", description: "With --agent: the reasoning level (default: the model's own)" } as const;
 const PERMISSION = { type: "string", placeholder: "mode", description: "With --agent: accept-edits, auto or full (default auto)" } as const;
 const RESOLVE = { type: "string", placeholder: "sent|not-sent", description: "Answer an earlier start to a session whose outcome is unknown: sent (it arrived) or not-sent (it did not; a new start is allowed)" } as const;
@@ -97,7 +97,7 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
         "  bb work-board schedule resolve KEY --launched thr_… | --not-launched   Answer a start whose outcome is unknown",
         "  bb work-board schedule log [KEY] [--project P]   The history of scheduled starts",
         "Example: bb work-board schedule EXA-1 --at +3h --gate -- --card EXA-1 --role impl",
-        "         bb work-board schedule EXA-1 --at +3h --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script mode)",
+        "         bb work-board schedule EXA-1 --at +3h --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script or Card mode)",
       ].join("\n"),
       positionals: [KEY],
       passthrough: true,
@@ -120,7 +120,7 @@ export function scheduleCliCommands(host: ScheduleCliHost) {
         "         bb work-board start EXA-2                       (first in an executor's queue: sent to that session)",
         "         bb work-board start EXA-2 --resolve sent        (answer an unknown start to a session)",
         "         bb work-board start EXA-1 -- --card EXA-1 --role impl --machine m1",
-        "         bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script mode)",
+        "         bb work-board start EXA-1 --agent codex/gpt-5 --reasoning high   (a project without Spawn Gate's Script or Card mode)",
       ].join("\n"),
       positionals: [KEY],
       passthrough: true,
