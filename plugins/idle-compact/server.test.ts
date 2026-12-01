@@ -6,7 +6,7 @@ const cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0)) await cleanup(); vi.useRealTimers(); });
 
 const T0 = Date.parse("2026-11-14T12:00:00Z");
-async function setup({ used = 250_000 as number | null, provider = "claude-code", status = "idle", archivedAt = null as string | null, seed = [] as readonly (readonly [string, unknown])[] } = {}) {
+async function setup({ used = 250_000 as number | null, window = 1_000_000, provider = "claude-code", status = "idle", archivedAt = null as string | null, getError = null as Error | null, seed = [] as readonly (readonly [string, unknown])[] } = {}) {
   vi.useFakeTimers();
   let clock = T0;
   const now = () => clock;
@@ -17,16 +17,17 @@ async function setup({ used = 250_000 as number | null, provider = "claude-code"
   const host = createFakePluginHost({ pluginId: "idle-compact", sdk: { threads: {
     get: async ({ threadId }: { threadId: string }) => {
       if (threadId === "thr_missing") throw Object.assign(new Error("Thread not found"), { status: 404 });
+      if (getError) throw getError;
       return makeThreadResponse({ id: threadId, status: state.status, providerId: state.provider, archivedAt: state.archivedAt } as any);
     },
-    timeline: async () => (await state.timeline, { contextWindowUsage: { usedTokens: state.used, modelContextWindow: 1_000_000, estimated: true } }) as any,
+    timeline: async () => (await state.timeline, { contextWindowUsage: { usedTokens: state.used, modelContextWindow: window, estimated: true } }) as any,
     compact,
     queuedMessages: { list: listQueue },
   } } as any });
   for (const [key, value] of seed) await host.bb.storage.kv.set(key, value as never);
   await plugin(host.bb, now);
   cleanups.push(() => host.harness.lifecycle.dispose());
-  const thread = makeThreadResponse({ id: "thr_a" } as any);
+  const thread = makeThreadResponse({ id: "thr_a", providerId: provider } as any);
   const advance = async (ms: number) => { clock += ms; await vi.advanceTimersByTimeAsync(ms); };
   const emit = (event: "thread.idle" | "thread.active" | "thread.failed" | "thread.archived" | "thread.deleted", error: string | null = null) => host.harness.behavior.emitThreadEvent(event, (event === "thread.idle" ? { thread, lastAssistantText: null } : event === "thread.failed" ? { thread, error } : { thread }) as any);
   // The next message reaching bb's dispatch, which runs the plugin's hook first.
@@ -49,6 +50,44 @@ it("compacts a large Claude Code thread after 50 minutes idle, once", async () =
   expect(h.compact).toHaveBeenCalledTimes(1);
 });
 
+it.each([
+  ["codex", 25],
+  ["example-provider", 50],
+] as const)("compacts a large below-share %s thread at its idle deadline", async (provider, minutes) => {
+  const h = await setup({ used: 100_000, window: 872_000, provider });
+  await h.emit("thread.idle");
+  const delay = minutes * 60_000;
+  expect((await status(h)).pending).toEqual({ thr_a: new Date(T0 + delay).toISOString() });
+  await h.advance(delay - 1);
+  expect(h.compact).not.toHaveBeenCalled();
+  await h.advance(1);
+  expect(h.compact).toHaveBeenCalledOnce();
+  expect((await status(h)).pending).toEqual({});
+});
+
+it.each([
+  [697_599, []],
+  [697_600, ["thr_a"]],
+] as const)("uses the reported 872,000-token window at %i tokens", async (used, beforeNextMessage) => {
+  const h = await setup({ used, window: 872_000, provider: "codex" });
+  await h.emit("thread.idle");
+  await h.advance(0);
+  expect((await status(h)).beforeNextMessage).toEqual(beforeNextMessage);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("logs an unsupported provider refusal and skips the same context on the next idle check", async () => {
+  const h = await setup({ provider: "example-provider" });
+  const info = vi.spyOn(h.host.bb.log, "info");
+  h.compact.mockRejectedValueOnce(new Error("Provider does not support manual compaction"));
+  await h.emit("thread.idle");
+  await h.advance(IDLE_MS);
+  expect(info).toHaveBeenCalledWith("Idle compact thr_a: skipped: provider example-provider cannot compact");
+  await h.emit("thread.idle");
+  await h.advance(IDLE_MS);
+  expect(h.compact).toHaveBeenCalledOnce();
+});
+
 it("cancels the timer when the thread goes active", async () => {
   const h = await setup();
   await h.emit("thread.idle"); await h.advance(IDLE_MS / 2);
@@ -58,7 +97,6 @@ it("cancels the timer when the thread goes active", async () => {
 
 it.each([
   ["a small context", { used: 99_999 }],
-  ["another provider", { provider: "codex" }],
   ["a thread that is no longer idle", { status: "active" }],
 ])("leaves %s alone", async (_name, options) => {
   const h = await setup(options);
@@ -99,6 +137,49 @@ it("reschedules an idle thread after a restart while its cache is still warm", a
   await h.host.harness.lifecycle.reload(bb => plugin(bb, () => Date.parse("2026-11-14T12:00:00Z") + IDLE_MS / 2));
   await vi.advanceTimersByTimeAsync(IDLE_MS / 2);
   expect(h.compact).toHaveBeenCalledTimes(1);
+});
+
+it("restores a Codex deadline from an existing numeric idle timestamp", async () => {
+  const h = await setup({ provider: "codex", seed: [["idle:thr_a", T0 - 20 * 60_000]] });
+  const delay = 5 * 60_000;
+  expect((await status(h)).pending).toEqual({ thr_a: new Date(T0 + delay).toISOString() });
+  await h.advance(delay - 1);
+  expect(h.compact).not.toHaveBeenCalled();
+  await h.advance(1);
+  expect(h.compact).toHaveBeenCalledOnce();
+});
+
+it.each([
+  ["past the Codex deadline", { seed: [["idle:thr_a", T0 - 29 * 60_000 - 1]] }],
+  ["active", { status: "active", seed: [["idle:thr_a", T0]] }],
+  ["archived", { archivedAt: new Date(T0).toISOString(), seed: [["idle:thr_a", T0]] }],
+] as const)("drops a persisted Codex idle period when the thread is %s", async (_case, options) => {
+  const h = await setup({ provider: "codex", ...options });
+  expect((await status(h)).pending).toEqual({});
+  expect(await h.host.bb.storage.kv.get("idle:thr_a")).toBeFalsy();
+  await h.advance(IDLE_MS);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("removes a missing thread's idle stamp but preserves it when the restore lookup fails", async () => {
+  const h = await setup({
+    getError: new Error("Thread lookup unavailable"),
+    seed: [["idle:thr_missing", T0], ["idle:thr_a", T0]],
+  });
+  expect(await h.host.bb.storage.kv.get("idle:thr_missing")).toBeFalsy();
+  expect(await h.host.bb.storage.kv.get("idle:thr_a")).toBe(T0);
+  expect((await status(h)).pending).toEqual({});
+  await h.advance(IDLE_MS);
+  expect(h.compact).not.toHaveBeenCalled();
+});
+
+it("skips a live Codex timer waking past its deadline", async () => {
+  const h = await setup({ provider: "codex" });
+  await h.emit("thread.idle");
+  h.setClock(4 * 60_000 + 1);
+  await h.advance(25 * 60_000);
+  expect(h.compact).not.toHaveBeenCalled();
+  expect((await status(h)).pending).toEqual({});
 });
 
 it("does not compact when the thread goes active while the check waits on the SDK", async () => {
@@ -889,12 +970,15 @@ describe("a restart while the compact call is open", () => {
   });
 });
 
-it.each(["claude-code", "codex"])("compacts a %s thread that stops at 80% of its window just before its next message, then lets the message run", async provider => {
+it.each([
+  ["claude-code", 50],
+  ["codex", 25],
+] as const)("compacts a %s thread that stops at 80% of its window just before its next message, then lets the message run", async (provider, minutes) => {
   const h = await setup({ used: 800_000, provider });
   const info = vi.spyOn(h.host.bb.log, "info"), rechecks = () => h.host.harness.recheckCount;
   await h.emit("thread.idle"); await h.advance(5 * 60_000);
   expect(h.compact).not.toHaveBeenCalled();
-  expect(info).toHaveBeenCalledWith("Compact thr_a: 800000 tokens at 80.0% of the window; compacting before its next message, or after 50 min idle");
+  expect(info).toHaveBeenCalledWith(`Compact thr_a: 800000 tokens at 80.0% of the window; compacting before its next message, or after ${minutes} min idle`);
   expect(JSON.parse((await h.host.harness.behavior.runCli(["status", "--json"])).stdout!)).toMatchObject({ beforeNextMessage: ["thr_a"] });
   expect(await h.send()).toMatchObject({ action: "wait" });
   expect(h.compact).toHaveBeenCalledTimes(1);
@@ -947,7 +1031,7 @@ it("calls the server once when it refuses the compaction at the next message, an
 
 it("compacts a full thread on any provider at 50 minutes idle when no message comes", async () => {
   const h = await setup({ used: 800_000, provider: "codex" });
-  await h.emit("thread.idle"); await h.advance(IDLE_MS);
+  await h.emit("thread.idle"); await h.advance(25 * 60_000);
   expect(h.compact).toHaveBeenCalledTimes(1);
   expect(await h.send()).toMatchObject({ action: "wait" }); // its compaction turn is still running
   expect(h.compact).toHaveBeenCalledTimes(1);

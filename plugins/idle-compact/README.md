@@ -1,19 +1,19 @@
 # Idle Compact
 
-Compacts a Claude Code thread in bb after it has been idle for 50 minutes with a context
-of 100k tokens or more, a thread on any provider whose context reaches a set share of the
-window (default 80%) before its next message, or after 50 minutes idle if none comes, and
-a thread that failed before its next message ([After a failure](#after-a-failure)).
+Compacts idle threads on providers that support compaction when their context reaches
+100,000 tokens or the configured window share (80% by default). It also compacts a thread
+near its window limit or [after a failure](#after-a-failure) before its next message.
 
-Claude's prompt cache lives one hour. A thread woken after that writes its whole context
-to the cache again. Compacting at 50 minutes, while the cache is warm, costs a cache read
-and the summary; the wake then writes only the summary. Threads found idle for more than
-57 minutes (a sleeping machine fires timers late) are skipped, since compacting a cold
-thread costs as much as waking it.
+Codex checks after 25 minutes idle and skips timers delayed past 29 minutes. That leaves
+a margin before the 30-minute default cache lifetime on newer OpenAI API models. Claude
+Code keeps its 50-minute check and 57-minute deadline for the one-hour cache policy. Other
+providers use the same 50/57-minute schedule as a fallback. These intervals are scheduling
+estimates. Cache retention varies by model and account, and a long turn still counts
+towards the provider's cache lifetime.
 
 - Starts a timer when a thread goes idle; going active, failing or being archived cancels it.
-- At the timer it compacts only if the thread is still idle, runs on Claude Code, is not
-  exempt, and its context is at or above the minimum.
+- At the timer it compacts a still-idle, non-exempt thread at or above the minimum or the
+  configured share. It logs a skip if its provider refuses compaction.
 - Timers survive a plugin restart: the idle start time is kept in plugin storage.
 - Like the former auto-compact plugin, it also compacts any thread (any provider) whose
   context is at 80% of the model's window or more, so its next turn does not run into the
@@ -22,19 +22,20 @@ thread costs as much as waking it.
     [After a failure](#after-a-failure).
   - A thread that goes idle that full is compacted just before its next message: the
     `message.dispatch` hook holds the message, the compaction runs, and the message then
-    runs on the compacted context. If no message comes, the 50-minute check compacts it,
-    on any provider and size, while the cache is still warm. A thread archived first is
+    runs on the compacted context. If no message comes, the provider's scheduled idle
+    check compacts it. A thread archived first is
     never compacted, so a parent can read a child's final report (`bb thread output`,
     which a compaction empties) and archive it without that cost.
   - The log records the decision at the stop and a compaction dropped by an archive or a
     turn started without passing the hook (Send now). The mark lives in memory: after a
-    plugin restart such a thread gets only the 50-minute check.
+    plugin restart such a thread gets only the scheduled idle check.
 - The stop that ends a compaction this plugin started runs no checks, so a thread still
   over the threshold after compaction waits for a real turn before the next one.
-- Settings: on/off, the minimum context in tokens for the 50-minute check, and the window
+- Settings: on/off, the minimum context in tokens for the idle check, and the window
   share for compacting a full thread (70–95%, default 80%, or off).
-- `bb idle-compact status` lists the full and the failed threads waiting for their next
-  message.
+- `bb idle-compact status` lists the pending idle checks and the full or failed threads
+  waiting for their next message. Its JSON `idleMinutes` field reports the default
+  interval. The `pending` timestamps use the schedule for each thread.
 - A Compact button in the open thread's header compacts that thread now, on any provider,
   whatever the settings, context size or keep. It is enabled only while the thread is idle
   or failed, since bb compacts nothing else; the stop ending that compaction runs no checks.
@@ -139,8 +140,7 @@ starts a turn in that moment still goes through alongside the compaction:
 
 - A message, queued message or agent message that arrives while a check runs. The
   window-share check runs the moment a thread goes idle; the other runs
-  around the 50-minute mark, and a delayed timer or a reschedule after a restart can move
-  it later.
+  at the provider's idle deadline. A restart can shift it within the allowed delay.
 - A second compaction after a plugin reload. The reload does not cancel a call the old
   instance already sent, and the new instance can check the same thread and send another
   before the first dispatch lands. The plugin's one-call-per-thread guard holds only
@@ -164,7 +164,7 @@ output: { items: { id, threadId, at, trigger: "idle" | "threshold" | "manual" | 
 - An entry means the server accepted the compaction, and is written then (`at`, ms). A
   refused call writes none; an accepted compaction whose turn later fails stays listed, and
   the plugin log has the outcome. Compactions started by anything else are not logged.
-- `trigger` is `idle` for the 50-minute check, `threshold` for compacting by window share
+- `trigger` is `idle` for the scheduled idle check, `threshold` for compacting by window share
   before the next message, `failure` for compacting a failed thread before its next
   message, and `manual` for the header button and other plugins' requests.
   `usedTokensBefore` is null only for `manual` and `failure`, when bb does not know the
@@ -188,7 +188,7 @@ bb idle-compact keep [thread-id]      # exempt a thread
 bb idle-compact release [thread-id]   # undo keep
 ```
 
-Keep exempts a thread from every automatic compaction (50-minute, before the next message,
+Keep exempts a thread from every automatic compaction (while idle, before the next message,
 after a failure). It does not stop the Compact buttons, `bb thread compact`, or the
 provider's own compaction at the window limit. Without an id, both commands act on the
 current thread; an unknown id is refused. A keep set from a thread can be released only from

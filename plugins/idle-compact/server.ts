@@ -1,20 +1,19 @@
-// Idle Compact: compact a Claude Code thread that has sat idle for 50 minutes with a large context.
-//
-// Claude's prompt cache lives one hour. A thread woken after that rewrites its whole context to the
-// cache; compacting it while the cache is still warm costs a cache read plus the summary, and the
-// wake then rewrites only the summary. Past the hour the compaction itself pays the full rewrite,
-// so a thread found idle longer than WARM_MS is left alone.
-//
-// It also compacts, as the former auto-compact plugin did, any thread whose context is at or past a share of the model's
-// window, so its next turn does not run into the provider's own limit: just before its next message (the dispatch hook
-// holds the message), or at 50 minutes idle if none comes. A child read and archived by its parent is then never
-// compacted, and its final output stays readable until then. A thread that fails, on any provider, is compacted before
-// its next message, a retry included (see compactFirst).
+// Idle Compact checks large contexts after a provider-specific idle interval. A thread near its context
+// limit is also checked before its next message. A failed thread's first eligible dispatch runs the
+// failure compaction policy (see compactFirst).
 import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext, type MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 export const IDLE_MS = 50 * 60_000;
 export const WARM_MS = 57 * 60_000;
+const CODEX_IDLE_MS = 25 * 60_000;
+const CODEX_WARM_MS = 29 * 60_000;
+
+function idleTiming(providerId: string) {
+  return providerId === "codex"
+    ? { delayMs: CODEX_IDLE_MS, latestMs: CODEX_WARM_MS }
+    : { delayMs: IDLE_MS, latestMs: WARM_MS };
+}
 export const LOG_RETENTION_MS = 30 * 86_400_000;
 // bb fails a dispatch hook that has not answered within 10 s; the hook answers by CALL_MS so its answer arrives in time.
 export const CALL_MS = 9_500;
@@ -85,13 +84,13 @@ function isLimitFailure(error: string | null) {
 
 export default async function plugin(bb: BbPluginApi, now: () => number = Date.now) {
   const settings = bb.settings.define({
-    enabled: { type: "boolean", label: "Compact idle threads", description: "Compact a Claude Code thread after 50 minutes idle, while its prompt cache is still warm, and any thread that stops with a nearly full context or fails.", default: true },
-    minTokens: { type: "number", label: "Minimum context, tokens", description: "Threads with a smaller context are left alone after 50 minutes idle (Claude Code) and after a failure (any provider), unless they are at the window share: compacting them saves less than it costs.", default: 100_000 },
-    thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", description: "Share of the model's context window from which a thread on any provider is compacted before its next message (or after 50 minutes idle if none comes).", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
+    enabled: { type: "boolean", label: "Compact idle threads", description: "Compact idle threads after 25 minutes for Codex or 50 minutes for other providers, and compact nearly full or failed threads before their next message.", default: true },
+    minTokens: { type: "number", label: "Minimum context, tokens", description: "Minimum context for idle and failure compaction, unless the thread reaches the window share.", default: 100_000 },
+    thresholdPercent: { type: "select", label: "Compact a full thread when context usage reaches", description: "Share of the model's context window at which the thread compacts before its next message or at its provider's idle deadline.", options: ["off", "70", "75", "80", "85", "90", "95"], default: "80" },
   });
   let config = await settings.get();
   settings.onChange(next => { config = next; });
-  const timers = new Map<string, ReturnType<typeof setTimeout>>();
+  const timers = new Map<string, { timer: ReturnType<typeof setTimeout>; dueAt: number }>();
   // Each idle period gets a generation, set and cleared synchronously by the events; a check re-reads it after every await,
   // so an active, failed or archived event (or keep) that lands mid-check stops it, and a stale check never touches a newer period.
   const periods = new Map<string, number>(), inflight = new Set<string>();
@@ -102,7 +101,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   const retry = new Map<string, Compaction["trigger"]>();
   const release = (threadId: string) => { inflight.delete(threadId); const trigger = retry.get(threadId); if (retry.delete(threadId)) void runQueued(threadId, trigger); };
   // Idle threads found at or past the share when they stopped, with that share: compacted before their next message.
-  // shortcut: kept in memory; after a plugin restart such a thread gets only the 50-minute check.
+  // shortcut: kept in memory; after a plugin restart such a thread gets only the scheduled idle check.
   const beforeNext = new Map<string, number>();
   // shortcut: a message arriving while the stop check is still reading the usage (well under a second) runs on the full
   // context. Holding it until the check decided (0.5.0) kept a live message waiting ~30 s; do not hold on the check.
@@ -163,35 +162,46 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
   }
   let generation = 0;
 
+  const clearIdleTimer = (threadId: string) => {
+    clearTimeout(timers.get(threadId)?.timer);
+    timers.delete(threadId);
+  };
   const cancel = async (threadId: string, why: string) => {
-    periods.delete(threadId); clearTimeout(timers.get(threadId)); timers.delete(threadId);
+    periods.delete(threadId);
+    clearIdleTimer(threadId);
     if (beforeNext.delete(threadId)) bb.log.info(`Compact ${threadId}: compaction before its next message dropped, thread ${why}`);
     await bb.storage.kv.delete(IDLE + threadId);
   };
-  const schedule = (threadId: string, since: number, period: number) => {
+  const schedule = async (threadId: string, since: number, period: number, timing: ReturnType<typeof idleTiming>) => {
     if (periods.get(threadId) !== period) return;
-    clearTimeout(timers.get(threadId));
-    if (now() - since > WARM_MS) { periods.delete(threadId); void bb.storage.kv.delete(IDLE + threadId); return; }
-    timers.set(threadId, setTimeout(() => {
+    clearIdleTimer(threadId);
+    if (now() - since > timing.latestMs) {
+      periods.delete(threadId);
+      await bb.storage.kv.delete(IDLE + threadId);
+      return;
+    }
+    const dueAt = since + timing.delayMs;
+    const timer = setTimeout(() => {
       timers.delete(threadId);
-      void check(threadId, since, period).then(result => bb.log.info(`Idle compact ${threadId}: ${result}`), error => bb.log.warn(`Idle compact ${threadId} failed: ${message(error)}`));
-    }, Math.max(0, since + IDLE_MS - now())));
+      void check(threadId, since, period, timing).then(result => bb.log.info(`Idle compact ${threadId}: ${result}`), error => bb.log.warn(`Idle compact ${threadId} failed: ${message(error)}`));
+    }, Math.max(0, dueAt - now()));
+    timers.set(threadId, { timer, dueAt });
   };
 
-  async function check(threadId: string, since: number, period: number): Promise<string> {
+  async function check(threadId: string, since: number, period: number, timing: ReturnType<typeof idleTiming>): Promise<string> {
     const live = () => periods.get(threadId) === period;
-    try { return await attempt(threadId, since, live); } finally { if (live()) { periods.delete(threadId); await bb.storage.kv.delete(IDLE + threadId); } }
+    try { return await attempt(threadId, since, live, timing); } finally { if (live()) { periods.delete(threadId); await bb.storage.kv.delete(IDLE + threadId); } }
   }
 
-  // `full`: the check made the moment a thread goes idle, by share of the window, which marks a thread over the share for
-  // compaction before its next message; otherwise the one after 50 minutes idle.
-  async function attempt(threadId: string, since: number, live: () => boolean, full = false): Promise<string> {
+  // `full` marks a thread over the window share for compaction before its next message.
+  // The scheduled idle check can also compact based on the minimum context size.
+  async function attempt(threadId: string, since: number, live: () => boolean, timing: ReturnType<typeof idleTiming>, full = false): Promise<string> {
     // The window share once read; stale() re-evaluates it against the current setting, which may change mid-check.
     let share: number | null = null;
     const below = () => full && share != null && !(share >= Number(config.thresholdPercent));
-    const stale = () => !live() ? "skipped: thread left idle during the check" : !config.enabled || (full && config.thresholdPercent === "off") ? "skipped: turned off" : below() ? `skipped: ${share!.toFixed(1)}% of the window, below ${config.thresholdPercent}%` : !full && now() - since > WARM_MS ? `skipped: idle ${Math.round((now() - since) / 60_000)} min, cache already cold` : null;
+    const stale = () => !live() ? "skipped: thread left idle during the check" : !config.enabled || (full && config.thresholdPercent === "off") ? "skipped: turned off" : below() ? `skipped: ${share!.toFixed(1)}% of the window, below ${config.thresholdPercent}%` : !full && now() - since > timing.latestMs ? `skipped: idle ${Math.round((now() - since) / 60_000)} min, past the idle compaction deadline` : null;
     if (!config.enabled) return "skipped: turned off";
-    // A sleeping machine fires the timer late, after the cache has gone cold.
+    // A sleeping machine may fire the timer after the compaction deadline.
     if (stale()) return stale()!;
     if (inflight.has(threadId)) return "skipped: an earlier compaction has not finished";
     if (await bb.storage.kv.get(KEEP + threadId)) return "skipped: keeps its full context";
@@ -203,14 +213,13 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     const percent = share == null ? "?" : share.toFixed(1);
     if (full && share == null) return "skipped: context window size unknown";
     if (below()) return stale()!;
-    // At 50 minutes a thread over the share (one whose next message never came) is compacted on any provider and size.
+    // A thread that reaches the window share is also eligible at its idle check.
     const over = !full && share != null && config.thresholdPercent !== "off" && share >= Number(config.thresholdPercent);
-    if (!full && !over && thread.providerId !== "claude-code") return `skipped: provider ${thread.providerId}`;
     if (!full && !over && used < config.minTokens) return `skipped: ${used} tokens, below ${config.minTokens}`;
     // The usage figure may still show the pre-compaction size until the next turn.
     if (await bb.storage.kv.get<number>(COMPACTED + threadId) === used) return "skipped: no turn since the last compaction";
     if (stale()) return stale()!;
-    if (full) { beforeNext.set(threadId, share!); return `${used} tokens at ${percent}% of the window; compacting before its next message, or after 50 min idle`; }
+    if (full) { beforeNext.set(threadId, share!); return `${used} tokens at ${percent}% of the window; compacting before its next message, or after ${timing.delayMs / 60_000} min idle`; }
     // The in-flight guard is taken before any marker is written and held until they are cleaned up, so this check never
     // touches the markers of a compaction (automatic or from the header) that another call is dispatching.
     if (inflight.has(threadId)) return "skipped: an earlier compaction has not finished";
@@ -566,9 +575,9 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     bb.log.info(`Compact ${threadId}: ${trigger === "manual" ? "compacted from the thread header" : "compacted before its next message"}`);
   }
 
-  const atStop = async (threadId: string, period: number) => {
+  const atStop = async (threadId: string, period: number, timing: ReturnType<typeof idleTiming>) => {
     if (config.thresholdPercent === "off") return;
-    await attempt(threadId, now(), () => periods.get(threadId) === period, true).then(result => bb.log.info(`Compact ${threadId}: ${result}`), error => bb.log.warn(`Compact ${threadId} failed: ${message(error)}`));
+    await attempt(threadId, now(), () => periods.get(threadId) === period, timing, true).then(result => bb.log.info(`Compact ${threadId}: ${result}`), error => bb.log.warn(`Compact ${threadId} failed: ${message(error)}`));
   };
 
   // The stop that ends this plugin's own compaction turn: consume the marker and start nothing.
@@ -595,9 +604,11 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     // A request still queued after this plugin's own compaction turn (one that turn did not cover) runs now rather than
     // leaving the thread's next message waiting.
     if (await ownTurnEnded(thread.id) || queued.has(thread.id)) { periods.delete(thread.id); return void runQueued(thread.id); }
-    void atStop(thread.id, period);
+    if (periods.get(thread.id) !== period) return;
+    const timing = idleTiming(thread.providerId);
+    void atStop(thread.id, period, timing);
     await bb.storage.kv.set(IDLE + thread.id, since);
-    schedule(thread.id, since, period);
+    await schedule(thread.id, since, period, timing);
   });
   bb.events.on("thread.active", async ({ thread }) => {
     resetVerification(thread.id);
@@ -632,12 +643,26 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     return mark;
   });
 
-  // Timers die with the server; threads that went idle before a restart are picked up again while still warm.
-  for (const key of await bb.storage.kv.list(IDLE)) {
+  // Restore numeric idle timestamps with the thread's current provider policy.
+  await Promise.all((await bb.storage.kv.list(IDLE)).map(async key => {
+    const threadId = key.slice(IDLE.length);
+    if (periods.has(threadId)) return;
+    const period = ++generation;
+    periods.set(threadId, period);
     const since = await bb.storage.kv.get<number>(key);
-    const threadId = key.slice(IDLE.length), period = ++generation;
-    if (typeof since === "number" && !periods.has(threadId)) { periods.set(threadId, period); schedule(threadId, since, period); }
-  }
+    const thread = await bb.sdk.threads.get({ threadId }).catch((error: unknown) => {
+      if (hasHttpStatus(error, 404)) return null;
+      bb.log.warn(`Idle compact ${threadId}: could not restore its idle timer: ${message(error)}`);
+      return undefined;
+    });
+    if (periods.get(threadId) !== period) return;
+    if (typeof since !== "number" || thread?.status !== "idle" || thread.archivedAt) {
+      periods.delete(threadId);
+      if (thread !== undefined) await bb.storage.kv.delete(key);
+      return;
+    }
+    await schedule(threadId, since, period, idleTiming(thread.providerId));
+  }));
   // Queued requests survive a restart; one whose thread stopped meanwhile runs now. The recheck releases messages a previous
   // instance kept waiting behind a compaction whose end this one never sees.
   // A compaction a previous instance dispatched may still be running: its thread's next turn keeps waiting until its stop.
@@ -671,13 +696,13 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     else if (thread.status === "idle" || thread.status === "error") void runQueued(threadId);
   }
   await bb.experimental_hooks.recheck("message.dispatch");
-  bb.onDispose(() => { periods.clear(); beforeNext.clear(); for (const timer of [...timers.values(), ...heldTimers]) clearTimeout(timer); timers.clear(); });
+  bb.onDispose(() => { periods.clear(); beforeNext.clear(); for (const { timer } of timers.values()) clearTimeout(timer); for (const timer of heldTimers) clearTimeout(timer); timers.clear(); });
 
   const usage = "Usage:\n  bb idle-compact status [--json]\n  bb idle-compact keep [thread-id]\n  bb idle-compact release [thread-id]";
   let keeping: Promise<unknown> = Promise.resolve();
   bb.cli.register({
     name: "idle-compact",
-    summary: "Compact idle Claude Code threads at 50 minutes, and full or failed threads on any provider before their next message",
+    summary: "Compact idle threads on supported providers and full or failed threads before their next message",
     commands: [
       { name: "status", summary: "Show settings, pending compactions and kept threads", usage: "bb idle-compact status [--json]" },
       { name: "keep", summary: "Exempt a thread from automatic compaction (Compact buttons and bb thread compact still work)", usage: "bb idle-compact keep [thread-id]" },
@@ -686,11 +711,10 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
     async run(argv, ctx) {
       const json = argv.includes("--json"), [command, ...rest] = argv.filter(arg => arg !== "--json");
       if (command === "status") {
-        const pending: Record<string, string> = {};
-        for (const key of await bb.storage.kv.list(IDLE)) { const since = await bb.storage.kv.get<number>(key); if (typeof since === "number") pending[key.slice(IDLE.length)] = new Date(since + IDLE_MS).toISOString(); }
+        const pending = Object.fromEntries([...timers].map(([threadId, { dueAt }]) => [threadId, new Date(dueAt).toISOString()]));
         const kept = (await bb.storage.kv.list(KEEP)).map(key => key.slice(KEEP.length));
         const value = { enabled: config.enabled, idleMinutes: IDLE_MS / 60_000, minTokens: config.minTokens, thresholdPercent: config.thresholdPercent, pending, beforeNextMessage: [...beforeNext.keys()], failedBeforeNextMessage: [...failed.keys()], kept };
-        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${value.idleMinutes} min idle, ${value.minTokens} tokens or more`, `compacts a full thread from: ${value.thresholdPercent === "off" ? "off" : `${value.thresholdPercent}% of the window, before its next message`}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `after a failure, before next message: ${value.failedBeforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
+        return { exitCode: 0, stdout: json ? JSON.stringify(value) : [`enabled: ${value.enabled}`, `compacts after: ${CODEX_IDLE_MS / 60_000} min idle for Codex, ${value.idleMinutes} min for other providers, ${value.minTokens} tokens or more`, `compacts a full thread from: ${value.thresholdPercent === "off" ? "off" : `${value.thresholdPercent}% of the window, before its next message`}`, `pending: ${Object.entries(pending).map(([id, at]) => `${id} at ${at}`).join(", ") || "none"}`, `before next message: ${value.beforeNextMessage.join(", ") || "none"}`, `after a failure, before next message: ${value.failedBeforeNextMessage.join(", ") || "none"}`, `kept (no automatic compaction): ${kept.join(", ") || "none"}`].join("\n") };
       }
       if (command === "keep" || command === "release") {
         // Serialized, so two concurrent keeps cannot both read an empty key and each record itself.
@@ -702,7 +726,7 @@ export default async function plugin(bb: BbPluginApi, now: () => number = Date.n
           // shortcut: guards against an accidental release, not a deliberate one: a caller that clears BB_THREAD_ID looks like a terminal.
           const by = await bb.storage.kv.get<string | true>(KEEP + threadId);
           if (command === "release" && typeof by === "string" && ctx.threadId && ctx.threadId !== by) return { exitCode: 1, stderr: `${threadId}: kept by thread ${by}. Release it from that thread, or ask the owner to run \`bb idle-compact release ${threadId}\` in a terminal.` };
-          if (command === "keep") { await unmark(threadId); beforeNext.delete(threadId); periods.delete(threadId); clearTimeout(timers.get(threadId)); timers.delete(threadId); if (!by) await bb.storage.kv.set(KEEP + threadId, ctx.threadId ?? true); } else await bb.storage.kv.delete(KEEP + threadId);
+          if (command === "keep") { await unmark(threadId); beforeNext.delete(threadId); periods.delete(threadId); clearIdleTimer(threadId); if (!by) await bb.storage.kv.set(KEEP + threadId, ctx.threadId ?? true); } else await bb.storage.kv.delete(KEEP + threadId);
           return { exitCode: 0, stdout: json ? JSON.stringify({ threadId, keep: command === "keep" }) : `${threadId}: ${command === "keep" ? "exempt from automatic compaction" : "automatic compaction may reach it again"}` };
         });
         keeping = turn.catch(() => {});
