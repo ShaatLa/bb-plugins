@@ -912,6 +912,59 @@ it("aborts a timed-out fetch and allows a later sync without late writes", async
   }
 });
 
+it("reads a requested PR in the foreground to its last enrichment while the background budget refuses", async () => {
+  const host = createFakePluginHost({ pluginId: "work-board" });
+  hosts.push(host);
+  const store = createStore(host.bb);
+  const service = gitSyncService(host.bb, store);
+  const project = store.tasks.createProject({ name: "Example", prefix: "ABC", color: "blue" });
+  const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
+  service.handlers.setGitSyncConfig({ projectId: project.id, config: gitSyncConfigSchema.parse({ repositories: ["example/service"], enabled: true, titleDiscovery: false }) });
+  const url = "https://github.com/example/service/pull/42";
+  service.remember(task.id, url, "manual", { role: "related", part: null });
+  let queueEntry: string | null = "MQ1";
+  // Every answer says 900 requests remain: inside the reserve, so a background request is refused after the first.
+  const fetcher = vi.fn(async (input: RequestInfo | URL, init?: RequestInit) => {
+    const path = new URL(String(input)).pathname;
+    const query = init?.body ? String((JSON.parse(String(init.body)) as { query: string }).query) : "";
+    let value: unknown = [];
+    if (path.endsWith("/pulls/42")) value = rawPull();
+    else if (path.endsWith("/check-runs")) value = { check_runs: [] };
+    else if (path.endsWith("/required_status_checks")) return new Response("{}", { status: 404, headers: limits() });
+    else if (path === "/graphql" && query.includes("timelineItems"))
+      value = { data: { repository: { pullRequest: { timelineItems: { pageInfo: { hasPreviousPage: false }, nodes: [
+        { __typename: "AddedToMergeQueueEvent", id: "A1", createdAt: "2026-01-01T00:00:01Z" },
+        { __typename: "RemovedFromMergeQueueEvent", id: "R1", createdAt: "2026-01-01T00:10:00Z", reason: "FAILED_CHECKS", beforeCommit: { oid: a } },
+      ] } } } } };
+    else if (path === "/graphql" && query.includes("statusCheckRollup"))
+      value = { data: { repository: { object: { statusCheckRollup: { contexts: { pageInfo: { hasNextPage: false }, nodes: [{ __typename: "CheckRun", name: "lint", conclusion: "FAILURE" }] } } } } } };
+    else if (path === "/graphql")
+      value = { data: { repository: { pullRequest: { reviewDecision: null, mergeQueueEntry: queueEntry && { id: queueEntry, enqueuedAt: "2026-01-01T00:00:00Z" }, autoMergeRequest: null, mergeStateStatus: "CLEAN", reviewThreads: { nodes: [], pageInfo: { hasNextPage: false } } } } } };
+    return new Response(JSON.stringify(value), { status: 200, headers: limits() });
+  });
+  const limits = () => ({ "x-ratelimit-limit": "5000", "x-ratelimit-remaining": "900", "x-ratelimit-reset": String(Math.floor(Date.now() / 1000) + 600) });
+  vi.stubGlobal("fetch", fetcher);
+  vi.stubEnv("GH_TOKEN", "test");
+  try {
+    // A forced read is foreground: it records the PR in the merge queue.
+    await service.syncProject(project.id, true);
+    const data = createGitSyncStore(host.bb.storage.database());
+    expect(data.snapshot(project.id, data.links(task.id)[0]!).snapshot?.queueEntryId).toBe("MQ1");
+    // The PR left the queue; a link request for a PR whose read failed asks for it ahead of ordinary work.
+    queueEntry = null;
+    data.fail(project.id, data.links(task.id)[0]!, "failed earlier");
+    await service.handlers.linkPr({ taskId: task.id, url, role: "related", part: null });
+    const events = () => host.bb.storage.database().prepare<[], { payload: string }>("SELECT payload FROM pr_events WHERE kind='queue_removed'").all();
+    await vi.waitFor(() => expect(events()).toHaveLength(1));
+    // The timeline and the failed checks were read in the foreground too, so the removal carries its reason and checks.
+    expect(JSON.parse(events()[0]!.payload)).toMatchObject({ reason: "FAILED_CHECKS", failedChecks: ["lint"] });
+    expect(data.snapshot(project.id, data.links(task.id)[0]!)).toMatchObject({ error: null, snapshot: { queueEntryId: null } });
+  } finally {
+    vi.unstubAllGlobals();
+    vi.unstubAllEnvs();
+  }
+});
+
 it("advances only confirmed delivering open PRs from early statuses", async () => {
   const f = setup();
   const url = "https://github.com/example/service/pull/42";

@@ -29,6 +29,7 @@ import {
   createGithubClient,
   githubToken,
   type GithubClient,
+  GithubDeferred,
   GithubError,
   type QueueRemoval,
 } from "./github";
@@ -74,6 +75,8 @@ export function createGitSyncService(
   let tokenPromise: Promise<string | undefined> | undefined;
   const github = createGithubClient({
     signal: controller.signal,
+    // Everything this service sends on a schedule is background traffic; only an explicit request opts out (see `syncProject`).
+    priority: "background",
     token: () => {
       if (!tokenPromise || Date.now() - tokenAt > 15_000) {
         tokenAt = Date.now();
@@ -82,6 +85,7 @@ export function createGitSyncService(
       return tokenPromise;
     },
   });
+  let pausedLogAt = 0, quotaLoggedAt = Date.now();
   const pending = new Map<string, Promise<SyncResult>>();
   const discovery = new Map<
     string,
@@ -164,12 +168,16 @@ export function createGitSyncService(
     requested.delete(projectId);
     // A run that never settles (an SDK or network await that hangs) must not block every later sync.
     const run = new AbortController();
-    const client = clientOverride ?? github.withSignal(run.signal);
+    // A forced pass is a person asking for fresh data now: it draws on the quota without the background reserve.
+    const client = clientOverride ?? github.withSignal(run.signal, force ? "foreground" : "background");
+    const urgent = force ? client : clientOverride ?? github.withSignal(run.signal, "foreground");
     const startedAt = Date.now();
     let phase = "start";
     let fingerprint: string | undefined;
     let checked = 0, deferred = 0, failures = 0, tolerated = 0, filesChanged = false, published = false;
     const errors: string[] = [];
+    // The quota guard refused a background request: the rest of the pass waits for the next one, with nothing recorded as failed.
+    let paused: GithubDeferred | undefined;
     // A changed head can change other tasks' overlaps; otherwise only refreshed PRs need an update.
     const refreshed = new Set<string>();
     let projectLinks: PrLink[] = [];
@@ -256,6 +264,7 @@ export function createGitSyncService(
           } catch (error) {
             if (!current()) return finish();
             discovery.delete(`${repository}:${config.lookbackDays}`);
+            if (error instanceof GithubDeferred) { paused ??= error; continue; }
             tolerated++;
             errors.push(report(repository, error));
           }
@@ -317,7 +326,8 @@ export function createGitSyncService(
           for (const taskId of members)
             if (matching.has(taskId))
               discovered(taskId, result.pullRequest.url, "environment");
-        } catch {
+        } catch (error) {
+          if (error instanceof GithubDeferred) { paused ??= error; continue; }
           tolerated++;
           /* Environment discovery is optional; direct PR links keep working. */
         }
@@ -397,7 +407,9 @@ export function createGitSyncService(
         try {
           data.markAttempt(projectId, link);
           forcedWaiting.delete(`${projectId} ${prIdentity(link)}`);
-          const snapshot = await client.snapshot(
+          // An explicitly requested read is foreground from its first request to the last enrichment.
+          const reader = tier === -1 ? urgent : client;
+          const snapshot = await reader.snapshot(
             link.repository,
             link.number,
             config,
@@ -410,20 +422,23 @@ export function createGitSyncService(
           let removal: QueueRemoval | null | undefined;
           if (departure) {
             try {
-              const paired = client.queueTimeline ? pairRemoval(await client.queueTimeline(snapshot.repository, snapshot.number), departure.enqueuedAt, snapshot.observedAt) : null;
+              const paired = reader.queueTimeline ? pairRemoval(await reader.queueTimeline(snapshot.repository, snapshot.number), departure.enqueuedAt, snapshot.observedAt) : null;
               const merge = paired?.reason?.toLowerCase() === "merged";
               removal = merge ? undefined : paired && { id: paired.id, createdAt: paired.createdAt, reason: paired.reason };
-              if (removal && paired?.beforeCommit && client.failedChecks && /^failed[ _]checks$/i.test(removal.reason ?? "")) {
+              if (removal && paired?.beforeCommit && reader.failedChecks && /^failed[ _]checks$/i.test(removal.reason ?? "")) {
                 // The rollup only adds detail: without it the message still carries the reason and the time.
                 try {
-                  const failed = await client.failedChecks(snapshot.repository, paired.beforeCommit);
+                  const failed = await reader.failedChecks(snapshot.repository, paired.beforeCommit);
                   if (failed) removal.failed = failed;
                   else bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: commit ${paired.beforeCommit} has no check rollup`);
                 } catch (error) {
+                  if (error instanceof GithubDeferred) throw error;
                   bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: failed checks unreadable: ${errorMessage(error)}`);
                 }
               }
             } catch (error) {
+              // A deferred lookup is not an unknown reason: the whole PR read waits, so the departure is seen again next pass.
+              if (error instanceof GithubDeferred) throw error;
               bb.log.warn(`Merge queue removal lookup for ${prIdentity(snapshot)} failed: ${errorMessage(error)}`);
               removal = null;
             }
@@ -475,6 +490,13 @@ export function createGitSyncService(
           checked++;
         } catch (error) {
           if (!current()) break;
+          if (error instanceof GithubDeferred) {
+            // Not tried, so neither a failure nor an attempt: the PR keeps its place in the due order.
+            data.restoreAttempt(projectId, link, attempts.get(prIdentity(link))?.lastAttemptAt ?? null);
+            paused ??= error;
+            deferred = due.length - index;
+            break;
+          }
           const message = report(link.repository, error);
           // Counted per PR before messages are deduplicated; a permission refusal is not a sync failure.
           if (error instanceof GithubError && [401, 403, 404].includes(error.status)) tolerated++;
@@ -488,6 +510,10 @@ export function createGitSyncService(
       }
       flush();
       void events.drain();
+      if (paused && Date.now() - pausedLogAt >= 10 * 60_000) {
+        pausedLogAt = Date.now();
+        bb.log.info(`Git sync paused its GitHub requests (${paused.reason}) until ${new Date(paused.until).toISOString().slice(11, 16)} UTC`);
+      }
       return finish();
     })();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -658,8 +684,10 @@ export function createGitSyncService(
       const budget = new AbortController();
       const timer = setTimeout(() => budget.abort(), SWEEP_BUDGET_MS);
       const running: Promise<void> = events.sweep(claimed, clientOverride ?? github.withSignal(budget.signal), budget.signal, Date.now() + SWEEP_BUDGET_MS)
-        .then(({ advanced, remaining }) => {
-          if (advanced || remaining) bb.log.info(`PR event sweep advanced ${advanced} deployment waits${remaining ? ` and stopped at its budget with ${remaining} left for the next run` : ""}`);
+        .then(({ advanced, remaining, paused }) => {
+          // A quota deferral is told apart from the sweep's own time budget, so a log reader sees which one held the waits back.
+          const why = paused ? `paused its GitHub requests (${paused.reason}) until ${new Date(paused.until).toISOString().slice(11, 16)} UTC` : "stopped at its budget";
+          if (advanced || remaining) bb.log.info(`PR event sweep advanced ${advanced} deployment waits${remaining ? ` and ${why} with ${remaining} left for the next run` : ""}`);
         })
         .catch((error: unknown) => bb.log.warn(`PR event sweep for ${claimed.join(", ")} failed: ${error instanceof Error ? error.message : String(error)}`))
         .finally(() => {
@@ -701,6 +729,13 @@ export function createGitSyncService(
       // Pruning scans the links of every recorded PR, so it runs hourly, not on every pass.
       if (Date.now() - prunedAt >= 3_600_000) { prunedAt = Date.now(); events.prune(); }
       await events.drain();
+      // The hourly request counters that tell how much of the shared quota this plugin spends; counts only, no credentials or URLs.
+      if (Date.now() - quotaLoggedAt >= 3_600_000) {
+        const stats = github.quota.take(), minutes = Math.round((Date.now() - quotaLoggedAt) / 60_000);
+        quotaLoggedAt = Date.now();
+        if (stats.requests.background + stats.requests.foreground + stats.deferred > 0)
+          bb.log.info(`GitHub requests in the last ${minutes} min: ${stats.requests.background} background, ${stats.requests.foreground} foreground, ${stats.debits} debited, ${stats.deferred} background requests deferred${stats.lowWater === null ? "" : `, lowest remaining quota ${stats.lowWater}`}`);
+      }
       if (problems.length) throw new Error(`Git sync incomplete: ${problems.join("; ")}`);
     },
   };

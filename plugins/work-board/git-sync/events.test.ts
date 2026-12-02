@@ -4,7 +4,7 @@ import { registerTasksCli } from "../cli";
 import { historyLimits, receiptPolling } from "../steer";
 import { prSnapshotSchema, type PrSnapshot } from "../shared/git-sync";
 import { createGitSyncService } from "./service";
-import { createGithubClient, GithubError, type DeployRun, type FailedChecks, type QueueEvent, type QueueTimeline } from "./github";
+import { createGithubClient, GithubDeferred, GithubError, type DeployRun, type FailedChecks, type QueueEvent, type QueueTimeline } from "./github";
 import { claimLease, ciVerdict, createPrEventService, deployBudgets, dropManagerDeliveries, environmentLookup, pairRemoval, prEventService, prEventText, recordPrEvents, setPrEventSetting } from "./events";
 import { createGitSyncStore } from "./store";
 
@@ -57,7 +57,7 @@ function setup(config: Record<string, unknown> = {}) {
       return { total: all.length, runs: page > 10 ? [] : all.slice((page - 1) * 100, page * 100) };
     }),
     workflowRunById: vi.fn(async (_repository: string, id: number) => runs.find((value) => value.id === id)!),
-    compareStatus: vi.fn(async (_repository: string, _base: string, head: string) => (head === x ? "diverged" : "ahead")),
+    compareStatus: vi.fn(async (_repository: string, _base: string, head: string): Promise<string> => (head === x ? "diverged" : "ahead")),
   };
   const service = createGitSyncService(f.bb, f.store, client);
   const events = prEventService(f.bb, f.store.tasks);
@@ -689,8 +689,8 @@ describe("refresh first, capped sweep and early delivery", () => {
     await f.sync();
     await f.sync(merged());
     f.deadline(Date.now() - 120_000);
-    // Three successes on descendants: each needs a compare, and each compare takes 20 s.
-    f.runs.push(run(1, { headSha: b }), run(2, { headSha: b, createdAt: new Date(Date.now() - DAY / 3).toISOString() }), run(3, { headSha: b, createdAt: new Date(Date.now() - DAY / 4).toISOString() }));
+    // Three successes on distinct descendants (a compare proves one pair only): each needs a compare, and each compare takes 20 s.
+    f.runs.push(run(1, { headSha: b }), run(2, { headSha: c, createdAt: new Date(Date.now() - DAY / 3).toISOString() }), run(3, { headSha: a, createdAt: new Date(Date.now() - DAY / 4).toISOString() }));
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     const refreshedBeforeCompare: number[] = [];
     f.client.compareStatus.mockImplementation(async () => {
@@ -729,6 +729,8 @@ describe("refresh first, capped sweep and early delivery", () => {
     await f.service.syncProject(other.id, true);
     // The tracker's wait has the earlier deadline, so ordering by deadline alone would always take it first.
     f.db.prepare("UPDATE pr_deploy_waits SET deadline=? WHERE project_id=?").run(new Date(Date.now() + 10 * DAY).toISOString(), other.id);
+    // Waits that read the same bounds share one listing, so this one starts an hour earlier and needs a listing of its own.
+    f.db.prepare("UPDATE pr_deploy_waits SET merged_at=? WHERE project_id=?").run(new Date(Date.now() - DAY - 3_600_000).toISOString(), other.id);
     vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout", "Date"] });
     // Each listing takes 30 s, so a 45 s sweep finishes one wait and is cut in the next.
     const list = f.client.pushRuns.getMockImplementation()!;
@@ -851,7 +853,7 @@ describe("refresh first, capped sweep and early delivery", () => {
     await f.sync();
     await f.sync(merged());
     f.deadline(Date.now() - 120_000);
-    f.runs.push(...[2, 3, 4, 5].map((part, index) => run(index + 1, { headSha: b, createdAt: new Date(Date.now() - DAY / part).toISOString() })));
+    f.runs.push(...[2, 3, 4, 5].map((part, index) => run(index + 1, { headSha: [b, c, a, "f".repeat(40)][index]!, createdAt: new Date(Date.now() - DAY / part).toISOString() })));
     // Only the clock moves: each compare takes 20 s of it, and the budget timer never fires during the sweep.
     vi.useFakeTimers({ toFake: ["Date"] });
     f.client.compareStatus.mockImplementation(async () => {
@@ -2086,5 +2088,160 @@ describe("PR message recipient", () => {
     expect(f.store.tasks.listTaskThreads(task.id).map((link) => link.threadId).sort()).toEqual(["thr_r1", "thr_r2"]);
     expect(rows(f)[0]).toMatchObject({ state: "awaiting_owner" });
     expect(f.threads.requests).toEqual([]);
+  });
+});
+
+describe("shared reads and quota deferral", () => {
+  const HOUR = 3_600_000;
+  const hex = (index: number) => index.toString(16).padStart(40, "0");
+  /** `count` merges oldest first, each in its own task and PR, over the last three hours; plus the wait rows that Work Board would arm. */
+  function waitsFor(f: ReturnType<typeof setup>, count: number) {
+    const now = Date.now();
+    const merges: { index: number; sha: string; mergedAt: number }[] = [];
+    const insert = f.db.prepare("INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state) VALUES (?, ?, ?, 'owner/repo', ?, 'main', ?, ?, ?, '[\"deploy\"]', 7, 'waiting')");
+    for (let index = 1; index <= count; index++) {
+      const task = f.store.tasks.createTask({ projectId: f.tracker.id, title: `Work ${index}` });
+      f.service.remember(task.id, `https://github.com/owner/repo/pull/${100 + index}`, "manual", { role: "related", part: null });
+      const mergedAt = now - 3 * HOUR + index * 90_000;
+      merges.push({ index, sha: hex(index), mergedAt });
+      insert.run(f.tracker.id, `PR_${100 + index}`, `github:github.com:owner/repo#${100 + index}`, 100 + index, hex(index), new Date(mergedAt).toISOString(), new Date(now + 5 * DAY).toISOString());
+    }
+    return merges;
+  }
+  const outcomes = (f: ReturnType<typeof setup>) => f.db.prepare<[], { number: number; state: string; found: string | null; final_passes: number }>("SELECT number, state, found, final_passes FROM pr_deploy_waits ORDER BY number").all();
+
+  it("reads the listing and the ancestry of 110 staggered waits once between them, with the outcome each wait would reach alone", async () => {
+    const f = setup();
+    const merges = waitsFor(f, 110);
+    // History is one line: merge n is commit n, a run's head is the newest merge before it, and every seventh run is a stale commit.
+    const index = new Map<string, number | "other">([[hex(9000), "other"]]);
+    for (const merge of merges) index.set(merge.sha, merge.index);
+    const created = (k: number) => Date.now() - 2.75 * HOUR + k * 5 * 60_000;
+    const heads: string[] = [];
+    for (let k = 0; k < 30; k++) {
+      const before = merges.filter((merge) => merge.mergedAt <= created(k)).length;
+      const head = k % 10 === 5 ? hex(9000) : k % 7 === 3 ? hex(40) : hex(before);
+      heads.push(head);
+      f.runs.push(run(k + 1, { headSha: head, createdAt: new Date(created(k)).toISOString(), updatedAt: new Date(created(k) + 60_000).toISOString() }));
+    }
+    f.client.compareStatus.mockImplementation(async (_repository: string, base: string, head: string) => {
+      const left = index.get(base) ?? Number.parseInt(base, 16), right = index.get(head) ?? Number.parseInt(head, 16);
+      if (right === "other" || left === "other") return base === head ? "identical" : "diverged";
+      return left === right ? "identical" : left < right ? "ahead" : "behind";
+    });
+    const expected = (merge: { index: number; mergedAt: number }) => {
+      const first = f.runs.find((value, k) => Date.parse(value.createdAt) >= merge.mergedAt - 999 && heads[k] !== hex(9000) && (index.get(heads[k]!) as number) >= merge.index);
+      return first?.id ?? null;
+    };
+    let sweeps = 0;
+    // The newest merges came after the last run, so they keep waiting.
+    const pending = merges.filter((merge) => expected(merge) === null).length;
+    expect(pending).toBeGreaterThan(0);
+    while (outcomes(f).filter((row) => row.state === "waiting").length > pending && sweeps < 60) { await f.sweep(); sweeps++; }
+    const rows = outcomes(f);
+    expect(rows.map((row) => row.state)).toEqual(merges.map((merge) => (expected(merge) === null ? "waiting" : "deployed")));
+    expect(rows.map((row) => (row.found ? JSON.parse(row.found).runId : null))).toEqual(merges.map(expected));
+    // The listing costs the slices of the sweeps (two at most each), not 110 reads per sweep; the same bounds are read once.
+    const listed = f.client.pushRuns.mock.calls.map((call) => `${call[2]}#${call[3]}`);
+    expect(listed.length).toBeLessThanOrEqual(2 * sweeps);
+    expect(f.client.workflowRunById).not.toHaveBeenCalled();
+    // One compare per chain link and a few per distinct head, against one per wait and run (about 2,000 here).
+    expect(f.client.compareStatus.mock.calls.length).toBeLessThan(109 + 30 * 9);
+    expect(new Set(f.client.compareStatus.mock.calls.map((call) => `${call[1]}>${call[2]}`)).size).toBe(f.client.compareStatus.mock.calls.length);
+  });
+
+  it("shares one status read per run among the waits that keep it", async () => {
+    const f = setup();
+    waitsFor(f, 12);
+    // Each run completed with a failure, so every wait keeps it for rechecks until its deadline.
+    for (let k = 0; k < 3; k++) f.runs.push(run(k + 1, { headSha: hex(12), conclusion: "failure", createdAt: new Date(Date.now() - 20 * 60_000 + k * 1000).toISOString() }));
+    f.client.compareStatus.mockImplementation(async () => "ahead");
+    await f.sweep();
+    await f.sweep();
+    // Two sweeps: each run is read once per sweep, not once per wait.
+    expect(f.client.workflowRunById.mock.calls.length).toBeLessThanOrEqual(6);
+    expect(outcomes(f).every((row) => row.state === "waiting")).toBe(true);
+  });
+
+  it("defers instead of failing when the quota guard refuses: no expiry, final pass or notice, and the wait resumes from its progress", async () => {
+    const f = setup();
+    f.card();
+    await f.sync();
+    await f.sync({ state: "merged", mergeSha: m, mergedAt: new Date(Date.now() - 2 * DAY).toISOString() });
+    f.deadline(Date.now() - 120_000);
+    f.db.prepare("UPDATE pr_deploy_waits SET final_passes=2").run();
+    const list = f.client.pushRuns.getMockImplementation()!;
+    f.client.pushRuns.mockRejectedValue(new GithubDeferred(Date.now() + 600_000, "quota reserve reached"));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "waiting", final_passes: 2, swept_at: null }]);
+    // The log names the quota deferral, apart from the sweep's own time budget.
+    expect(f.harness.logEntries).toContainEqual(expect.objectContaining({ level: "info", message: expect.stringContaining("paused its GitHub requests (quota reserve reached) until") }));
+    expect(f.harness.logEntries.filter((entry) => entry.level === "warn" && /deployment/.test(entry.message))).toEqual([]);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deploy_wait_ended'").get()).toEqual({ n: 0 });
+    f.client.pushRuns.mockImplementation(list);
+    await f.sweep();
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: expect.stringMatching(/expired|unverifiable/) }]);
+  });
+
+  it("judges a reused listing by when it was read, not by when a later wait of the sweep looked at it", async () => {
+    const f = setup();
+    f.card();
+    await f.sync();
+    const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+    await f.service.handlers.setGitSyncConfig({ projectId: other.id, config: { enabled: true, repositories: ["owner/repo"], titleDiscovery: false, pollMinutes: 5, lookbackDays: 30, requiredChecks: [], prWaitIgnoredChecks: [], postMergeWorkflows: ["deploy"], postMergeDays: 7 } as never });
+    f.service.remember(f.store.tasks.createTask({ projectId: other.id, title: "Other work" }).id, URL, "manual", { role: "related", part: null });
+    await f.service.syncProject(other.id, true);
+    await f.sync({ state: "merged", mergeSha: m, mergedAt: new Date(Date.now() - DAY).toISOString() });
+    await f.service.syncProject(other.id, true);
+    // Both waits read the same bounds, so the second one reuses the first one's listing.
+    f.db.prepare("UPDATE pr_deploy_waits SET merged_at=?, deadline=?").run(new Date(Date.now() - DAY).toISOString(), new Date(Date.now() + 10 * DAY).toISOString());
+    deployBudgets.pass.rechecks = 0;
+    f.runs.push(run(1, { headSha: m, status: "in_progress", conclusion: null, updatedAt: null }));
+    vi.useFakeTimers({ toFake: ["Date"] });
+    const list = f.client.pushRuns.getMockImplementation()!;
+    // The listing is read now; the clock moves half a minute before the first wait is done with it.
+    f.client.pushRuns.mockImplementation(async (...args) => {
+      const page = await list(...args);
+      vi.setSystemTime(Date.now() + 30_000);
+      return page;
+    });
+    const readAt = Date.now();
+    await f.service.sweep([f.tracker.id, other.id]);
+    expect(f.client.pushRuns).toHaveBeenCalledTimes(1);
+    const kept = f.db.prepare<[], { kept: string }>("SELECT kept FROM pr_deploy_waits").all().map((row) => JSON.parse(row.kept)[0]);
+    expect(kept).toHaveLength(2);
+    // Unfinished when listed: seen up to a listing lag before that read, for every wait that used the listing.
+    for (const entry of kept) expect(entry).toMatchObject({ id: 1, seen: new Date(readAt - 60_000).toISOString() });
+  });
+
+  it("answers the halves of a dense range a wait splits from the one read of the whole range", async () => {
+    const f = setup();
+    f.card();
+    await f.sync();
+    await f.sync({ state: "merged", mergeSha: m, mergedAt: new Date(Date.now() - DAY).toISOString() });
+    for (let id = 1; id <= 150; id++) f.runs.push(run(id, { headSha: m, createdAt: new Date(Date.now() - DAY / 2 + id * 10_000).toISOString() }));
+    await f.sweep();
+    const ranges = f.client.pushRuns.mock.calls.map((call) => call[2]);
+    // The whole range is read once (two pages); the wait's halves come from it without further requests.
+    expect(new Set(ranges).size).toBe(1);
+    expect(ranges).toHaveLength(2);
+  });
+
+  it("leaves a PR neither failed nor attempted when its read is deferred, and does not record a queue departure as unknown", async () => {
+    const f = setup();
+    f.card();
+    await f.sync();
+    const identity = "github:github.com:owner/repo#7";
+    const before = f.db.prepare<[string], { last_attempt_at: number | null }>("SELECT last_attempt_at FROM git_pr_snapshots WHERE identity=?").get(identity)!.last_attempt_at;
+    f.client.snapshot.mockRejectedValueOnce(new GithubDeferred(Date.now() + 600_000, "hourly background budget used"));
+    const result = await f.service.syncProject(f.tracker.id, true);
+    expect(result).toMatchObject({ errors: [], failures: 0, deferred: 1, checked: 0 });
+    expect(f.db.prepare("SELECT last_attempt_at, failure_count, error FROM git_pr_snapshots WHERE identity=?").get(identity)).toEqual({ last_attempt_at: before, failure_count: 0, error: null });
+    // A queue departure whose timeline read is deferred is not saved, so the next pass still sees the departure.
+    await f.sync({ queueEntryId: "Q1", observedAt: new Date().toISOString() });
+    f.client.queueTimeline.mockRejectedValueOnce(new GithubDeferred(Date.now() + 600_000, "quota reserve reached"));
+    await f.service.syncProject(f.tracker.id, true);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='queue_removed'").get()).toEqual({ n: 0 });
   });
 });

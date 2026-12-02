@@ -8,7 +8,9 @@ import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { parsePrUrl, prIdentity, prLinkSchema, type GitSyncConfig, type PrLink, type PrSnapshot } from "../shared/git-sync";
 import { environmentPullRequests, type EnvironmentPullRequest } from "./environment-prs";
-import { wholeSecond, type DeployRun, type GithubClient, type QueueEvent, type QueueRemoval, type QueueTimeline } from "./github";
+import { createAncestry } from "./ancestry";
+import { createRunShare, type RunShare } from "./run-share";
+import { GithubDeferred, wholeSecond, type DeployRun, type GithubClient, type QueueEvent, type QueueRemoval, type QueueTimeline } from "./github";
 import { createGitSyncStore } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -298,6 +300,8 @@ export function dropManagerDeliveries(db: Database, log: (message: string) => vo
 /** Exported so tests can run two independent drainers against one database; production code uses `prEventService`. */
 export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
   const db = bb.storage.database();
+  // Proven ancestry between commits never changes, so it outlives a sweep.
+  const ancestry = createAncestry();
   dropManagerDeliveries(db, (message) => bb.log.info(message));
   const iso = () => new Date().toISOString();
   // Fences this instance's claims: another drainer recovers them only once the lease has run out.
@@ -320,18 +324,22 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
    * but are not yet a qualifying success are kept and rechecked, least recently tried first. A success qualifies when it completed by
    * the deadline. The earliest candidate settles only when every run created before its completion was examined and no kept run was
    * last seen before it; after the deadline, an unfinished search counts a pass and the third one ends as unverifiable.
-   * At the sweep's `stopAt` (or when `signal` aborts) the pass keeps what it completed, counts no final pass and returns true.
+   * At the sweep's `stopAt` (or when `signal` aborts) the pass keeps what it completed, counts no final pass and returns true. So does a
+   * pass the GitHub quota guard deferred (returning that deferral): neither an error nor evidence about the wait, and no retry priority lost.
+   * Run listings, run statuses and ancestry come from the sweep's shared reads, so waits that overlap cost one read between them.
    * A turn is recorded as the sweep's start `turnAt`, also when a `fresh` turn (one that started with most of the budget) is cut,
    * so a slow wait cannot take every sweep.
    */
-  async function sweepWait(wait: WaitRow, client: GithubClient, pollMs: number, signal: AbortSignal, stopAt: number, turnAt: string, fresh: boolean) {
+  async function sweepWait(wait: WaitRow, client: GithubClient, share: RunShare, pollMs: number, signal: AbortSignal, stopAt: number, turnAt: string, fresh: boolean) {
     const now = Date.now(), final = now > at(wait.deadline);
     const budget = final ? deployBudgets.final : deployBudgets.pass;
     const workflows: string[] = JSON.parse(wait.workflows);
     const deadlineEnd = second(at(wait.deadline) + 999);
     // The final range waits out the same listing lag; until then a pass after the deadline is not a final pass yet.
-    const upperNow = second(Math.min(now - LISTING_LAG_MS, at(deadlineEnd)));
     const readable = now - LISTING_LAG_MS >= at(deadlineEnd);
+    // Not yet readable, the bound is the sweep's start (never later than now), so every wait of a sweep freezes the same one and
+    // shares its run listings.
+    const upperNow = second(readable ? at(deadlineEnd) : at(turnAt) - LISTING_LAG_MS);
     const lo = second(at(wait.merged_at));
     const walk: Walk = wait.walk ? JSON.parse(wait.walk) : { upper: second(at(lo) - 1000), walkedTo: second(at(lo) - 1000), ranges: [] };
     let kept: Kept[] = JSON.parse(wait.kept);
@@ -365,9 +373,10 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     const bounded = <T>(read: () => Promise<T>) => over()
       ? Promise.reject(new DOMException("Sweep budget used", "AbortError"))
       : Promise.race([read(), new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }))]);
-    let failed = false, cut = false;
+    let failed = false, cut = false, deferral: GithubDeferred | undefined;
     // A failed request cuts its own phase only: discovery and the kept-run rechecks each keep their progress.
     const failure = (phase: string, error: unknown) => {
+      if (error instanceof GithubDeferred) return deferral = error, cut = true, false;
       if (error instanceof Error && error.name === "AbortError") return !(cut = over());
       failed = true;
       bb.log.warn(`PR deployment ${phase} for ${wait.repository}#${wait.number} failed: ${errorMessage(error)}`);
@@ -375,7 +384,7 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     };
     try {
       if (!client.pushRuns || !client.compareStatus) throw new Error("GitHub run lookups unavailable");
-      const { pushRuns, compareStatus } = client;
+      const { pushRuns } = share;
       let pages = 0, compares = 0;
       /** Examine one page of a range oldest first; false when the compare budget ran out (the range cursor keeps the progress). */
       const examine = async (range: Range, runs: DeployRun[], readAt: string) => {
@@ -386,9 +395,9 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
           if (run.event === "push" && run.headBranch === wait.base_branch && workflowOf(run)) {
             let contains = run.headSha === wait.merge_sha;
             if (!contains) {
-              if (compares >= budget.compares) return false;
-              compares++;
-              contains = ["ahead", "identical"].includes(await bounded(() => compareStatus(wait.repository, wait.merge_sha, run.headSha)));
+              const proven = await share.contains(wait.repository, wait.merge_sha, run.headSha, () => (compares < budget.compares ? (compares++, true) : false), bounded);
+              if (proven === undefined) return false;
+              contains = proven;
             }
             const entry = contains ? classify(run, readAt) : null;
             if (entry && !kept.some((value) => value.id === run.id)) kept.push(entry);
@@ -399,7 +408,7 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
       };
       const done = (range: Range) => { walk.walkedTo = range.hi; walk.ranges.shift(); };
       while (walk.ranges.length && pages < budget.pages) {
-        const range = walk.ranges[0]!, readAt = iso();
+        const range = walk.ranges[0]!;
         const page = await bounded(() => pushRuns(wait.repository, wait.base_branch, `${range.lo}..${range.hi}`, range.page ?? 1));
         pages++;
         if (range.page === undefined) {
@@ -418,7 +427,8 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
           delete range.page; delete range.total;
           continue;
         }
-        if (!(await examine(range, page.runs, readAt))) break;
+        // The listing may be one an earlier wait of the sweep read: its runs were observed then, not now.
+        if (!(await examine(range, page.runs, page.readAt))) break;
         if (range.page === 1) done(range);
         else range.page--;
       }
@@ -428,17 +438,16 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     }
     if (!cut) try {
       if (!client.workflowRunById) throw new Error("GitHub run lookups unavailable");
-      const { workflowRunById } = client;
       // Least recently tried first, and errors per run, so one unreadable run never blocks the others.
       for (const entry of [...kept].sort((left, right) => at(left.tried) - at(right.tried)).slice(0, budget.rechecks)) {
-        const readAt = iso();
         try {
-          const next = classify(await bounded(() => workflowRunById(wait.repository, entry.id)), readAt);
+          const read = await bounded(() => share.run(wait.repository, entry.id));
+          const next = classify(read.run, read.readAt);
           kept = kept.filter((value) => value.id !== entry.id);
           if (next) kept.push(next);
         } catch (error) {
-          if (error instanceof Error && error.name === "AbortError") throw error;
-          Object.assign(entry, { tried: readAt, unresolved: true });
+          if (error instanceof GithubDeferred || (error instanceof Error && error.name === "AbortError")) throw error;
+          Object.assign(entry, { tried: iso(), unresolved: true });
         }
       }
     } catch (error) {
@@ -449,8 +458,8 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     // A last read that ended past the deadline counts as cut too, so it never settles the wait or charges a final pass.
     if (cut || over()) {
       db.prepare("UPDATE pr_deploy_waits SET walk=?, kept=?, found=?, swept_at=COALESCE(?, swept_at) WHERE project_id=? AND remote_id=? AND state='waiting'")
-        .run(JSON.stringify(walk), JSON.stringify(kept), settled ? JSON.stringify(settled) : null, fresh ? turnAt : null, wait.project_id, wait.remote_id);
-      return true;
+        .run(JSON.stringify(walk), JSON.stringify(kept), settled ? JSON.stringify(settled) : null, fresh && !deferral ? turnAt : null, wait.project_id, wait.remote_id);
+      return deferral ?? true;
     }
     if (settled && at(walk.walkedTo) >= at(settled.completedAt) && !kept.some((entry) => at(entry.seen) < at(settled.completedAt)))
       return settle(wait, wait.baseline_at && at(settled.completedAt) <= at(wait.baseline_at) ? "satisfied" : "deployed", settled);
@@ -478,13 +487,25 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     // SQLite sorts NULL first, so a wait never swept goes ahead. Turns of one sweep share its start time; a cut one kept its older due
     // time while a finished one moved it a poll ahead, so the cut wait gets the next sweep's first slot.
     const due = ids.length ? db.prepare<string[], WaitRow>(`SELECT * FROM pr_deploy_waits WHERE project_id IN (${ids.map(() => "?").join(",")}) AND state='waiting' AND (next_sweep_at IS NULL OR next_sweep_at <= ?) ORDER BY swept_at, next_sweep_at, deadline`).all(...ids, iso()) : [];
+    // Merges still waiting, oldest first, per repository: the order in which ancestry between them is proven link by link.
+    const chains = new Map<string, string[]>();
+    const chain = (repository: string) => {
+      let value = chains.get(repository);
+      if (!value) {
+        const rows = ids.length ? db.prepare<string[], { merge_sha: string }>(`SELECT DISTINCT merge_sha FROM pr_deploy_waits WHERE project_id IN (${ids.map(() => "?").join(",")}) AND state='waiting' AND repository=? ORDER BY merged_at, merge_sha`).all(...ids, repository) : [];
+        chains.set(repository, value = rows.map((row) => row.merge_sha));
+      }
+      return value;
+    };
+    const share = createRunShare(client, ancestry, chain);
     let advanced = 0;
     for (const [index, wait] of due.entries()) {
       if (signal.aborted || Date.now() >= stopAt) return { advanced, remaining: due.length - index };
       if (!eligibleLinks(db, tasks, wait.project_id, wait.remote_id, wait.identity, "deployed").length) continue;
       advanced++;
       const fresh = stopAt - Date.now() >= (stopAt - startedAt) / 2;
-      if (await sweepWait(wait, client, polls.get(wait.project_id)!, signal, stopAt, turnAt, fresh)) return { advanced, remaining: due.length - index };
+      const stopped = await sweepWait(wait, client, share, polls.get(wait.project_id)!, signal, stopAt, turnAt, fresh);
+      if (stopped) return { advanced, remaining: due.length - index, ...(stopped instanceof GithubDeferred ? { paused: stopped } : {}) };
     }
     return { advanced, remaining: 0 };
   }

@@ -204,6 +204,10 @@ export function createGitSyncStore(db: Database) {
         "INSERT INTO git_pr_snapshots(project_id, identity, last_attempt_at) VALUES (?, ?, ?) ON CONFLICT(project_id, identity) DO UPDATE SET last_attempt_at=excluded.last_attempt_at",
       ).run(projectId, prIdentity(link), Date.now());
     },
+    /** Put back the attempt time `markAttempt` replaced, when the read was deferred rather than tried. */
+    restoreAttempt(projectId: string, link: Pick<PrLink, "repository" | "number">, lastAttemptAt: number | null) {
+      db.prepare<[number | null, string, string]>("UPDATE git_pr_snapshots SET last_attempt_at=? WHERE project_id=? AND identity=?").run(lastAttemptAt, projectId, prIdentity(link));
+    },
     saveSnapshot(
       projectId: string,
       link: Pick<PrLink, "repository" | "number">,

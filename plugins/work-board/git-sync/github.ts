@@ -7,6 +7,7 @@ import {
   type GitSyncConfig,
   type PrSnapshot,
 } from "../shared/git-sync";
+import { createQuotaGuard, type Priority, type QuotaGuard } from "./quota";
 
 const run = promisify(execFile);
 const sha = z.string().regex(/^[a-f0-9]{40}$/i);
@@ -90,6 +91,12 @@ export class GithubError extends Error {
     super(message);
   }
 }
+/** A background request the quota guard refused: the work is deferred, not failed, and resumes once `until` passes. */
+export class GithubDeferred extends GithubError {
+  constructor(public readonly until: number, public readonly reason: string) {
+    super(429, `GitHub background budget: ${reason}`);
+  }
+}
 export async function githubToken(signal: AbortSignal) {
   if (process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim())
     return process.env.GH_TOKEN?.trim() || process.env.GITHUB_TOKEN?.trim();
@@ -110,10 +117,14 @@ export function createGithubClient(options: {
   token: () => Promise<string | undefined>;
   signal: AbortSignal;
   fetcher?: typeof fetch;
+  /** Default priority of the requests this client sends; scheduled work is "background", an explicit action "foreground". */
+  priority?: Priority;
+  guard?: QuotaGuard;
 }) {
   const cached = new Map<string, { etag?: string; body: unknown }>();
+  const guard = options.guard ?? createQuotaGuard();
   let retryAt = 0;
-  function withSignal(runSignal: AbortSignal) {
+  function withSignal(runSignal: AbortSignal, priority: Priority = options.priority ?? "foreground") {
   // A shared request belongs to one run; aborting it must not fail another run.
   const branchRequirements = new Map<
     string,
@@ -124,7 +135,7 @@ export function createGithubClient(options: {
   const branchPages = new Map<string, Promise<unknown>>();
   async function request(path: string, body?: unknown, suppliedToken?: { value: string | undefined }): Promise<unknown> {
     if (Date.now() < retryAt)
-      throw new GithubError(429, "GitHub rate limit: retry later");
+      throw priority === "background" ? new GithubDeferred(retryAt, "rate limited") : new GithubError(429, "GitHub rate limit: retry later");
     signal.throwIfAborted();
     const token = suppliedToken ? suppliedToken.value : await options.token();
     signal.throwIfAborted();
@@ -132,24 +143,36 @@ export function createGithubClient(options: {
       .update(token ?? "anonymous")
       .digest("hex");
     const key = `${scope}:${path}`;
+    // GraphQL has its own quota; everything else here draws on the REST (core) one.
+    const quota = `${scope}:${path === "/graphql" ? "graphql" : "core"}`;
     const previous = body === undefined ? cached.get(key) : undefined;
     let url = `https://api.github.com${path}`;
     let response: Response | undefined;
     for (let redirect = 0; redirect < 4; redirect++) {
-      response = await (options.fetcher ?? fetch)(url, {
-        method: body === undefined ? "GET" : "POST",
-        redirect: "manual",
-        signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]),
-        headers: {
-          Accept: "application/vnd.github+json",
-          "X-GitHub-Api-Version": "2022-11-28",
-          "User-Agent": "bb-work-board",
-          ...(token ? { Authorization: `Bearer ${token}` } : {}),
-          ...(previous?.etag ? { "If-None-Match": previous.etag } : {}),
-          ...(body ? { "Content-Type": "application/json" } : {}),
-        },
-        ...(body ? { body: JSON.stringify(body) } : {}),
-      });
+      const admitted = await guard.acquire(quota, priority, signal);
+      if (!admitted.ok) throw new GithubDeferred(admitted.until, admitted.reason);
+      const hop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+      try {
+        // The attempt ends with its signal even if a fetcher ignores it, so a hung probe never holds the quota guard.
+        response = await Promise.race([(options.fetcher ?? fetch)(url, {
+          method: body === undefined ? "GET" : "POST",
+          redirect: "manual",
+          signal: hop,
+          headers: {
+            Accept: "application/vnd.github+json",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "bb-work-board",
+            ...(token ? { Authorization: `Bearer ${token}` } : {}),
+            ...(previous?.etag ? { "If-None-Match": previous.etag } : {}),
+            ...(body ? { "Content-Type": "application/json" } : {}),
+          },
+          ...(body ? { body: JSON.stringify(body) } : {}),
+        }), new Promise<never>((_, reject) => hop.addEventListener("abort", () => reject(hop.reason), { once: true }))]);
+      } catch (error) {
+        admitted.done();
+        throw error;
+      }
+      admitted.done(response);
       if (![301, 302, 307, 308].includes(response.status)) break;
       const target = new URL(response.headers.get("location") ?? "", url);
       if (
@@ -174,6 +197,7 @@ export function createGithubClient(options: {
         (Number(response.headers.get("x-ratelimit-reset")) || 0) * 1000,
         Date.now() + (Number(response.headers.get("retry-after")) || 0) * 1000,
       );
+      guard.block(quota, retryAt);
       throw new GithubError(429, "GitHub rate limit: retry later");
     }
     if (!response.ok)
@@ -808,7 +832,7 @@ export function createGithubClient(options: {
   }
   return { discover, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, workflowRunById, compareStatus };
   }
-  return { ...withSignal(options.signal), withSignal };
+  return { ...withSignal(options.signal), withSignal, quota: guard };
 }
 export const wholeSecond = (iso: string) => Math.floor(Date.parse(iso) / 1000) * 1000;
 const FAILED_CONCLUSIONS = ["FAILURE", "TIMED_OUT", "CANCELLED", "ACTION_REQUIRED", "STARTUP_FAILURE"];
