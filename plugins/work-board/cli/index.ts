@@ -680,7 +680,7 @@ async function clientReceipt(bb: BbPluginApi, domain: TasksDomain, ctx: PluginCl
 
 const READINESS_OPTIONS = {
   receipt: { type: "string", description: "Read a UTF-8 check receipt from this machine (up to 256 KB)." },
-  smoke: { type: "string", description: `${READINESS_HINT}. Use --smoke for what you ran and saw (20–2000 characters).` },
+  smoke: { type: "string", description: `${READINESS_HINT}. Record what you ran and observed in the environment the owner will check. If the owner's steps run in a deployed environment, the observations must come from that environment itself (20–2000 characters).` },
   "beyond-design": { type: "string", description: "Deprecated: accepted and stored, never required or shown. Use --smoke." },
 } as const;
 

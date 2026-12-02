@@ -951,7 +951,7 @@ An in-progress card that has an unfinished blocked-by predecessor (one in any st
 
 ## Check readiness
 
-In project settings, turn on **Check readiness** to require a smoke note when someone adds, replaces, reopens or changes the prompt or steps of an owner check. Record what you ran on the linked feature (or the command for a card without UI) and what you saw.
+In project settings, turn on **Check readiness** to require a smoke note when someone adds, replaces, reopens or changes the prompt or steps of an owner check. Record what you ran and observed in the environment the owner will check. If the owner's steps run in a deployed environment, the observations must come from that environment itself (20–2000 characters). For a card without UI, include the command and its result.
 
 ```sh
 bb work-board question add EXA-1 --kind check --prompt "Does Save work?" --smoke "Saved a draft and reopened it successfully."

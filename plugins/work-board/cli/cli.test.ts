@@ -2749,6 +2749,13 @@ describe("bb work-board CLI", () => {
     expect(createHelp).toContain("--description-file <path>");
     expect(createHelp).toContain("At most one of:");
 
+    for (const command of ["add", "update"]) {
+      const questionHelp = stdout(await harness.runCli(["question", command, "--help"]));
+      expect(questionHelp).toContain("--smoke <value>");
+      expect(questionHelp).toContain("Record what you ran and observed in the environment the owner will check.");
+      expect(questionHelp).toContain("the observations must come from that environment itself (20–2000 characters).");
+    }
+
     const groupHelp = stdout(await harness.runCli(["preset", "--help"]));
     expect(groupHelp).toContain("bb work-board preset list");
     expect(groupHelp).toContain("bb work-board preset delete");
