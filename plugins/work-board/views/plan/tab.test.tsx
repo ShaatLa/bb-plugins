@@ -122,8 +122,14 @@ describe("Plan tab", () => {
   });
 
   it("lists the headings in the table of contents, leaves out a # line in a code block and scrolls on click", async () => {
+    const observed: Element[] = [];
+    vi.stubGlobal("IntersectionObserver", class {
+      observe(element: Element) { observed.push(element); }
+      disconnect() {}
+    });
     const { slot } = await open();
-    await waitFor(() => expect(rendered(slot)).toHaveLength(3));
+    // The editor can render headings before the TOC has bound its scroll targets.
+    await waitFor(() => expect(observed.map((element) => element.textContent)).toEqual(["Release plan", "Steps", "Risks"]));
     expect(tocLabels(slot)).toEqual(["Release plan", "Steps", "Risks"]);
     const scroll = vi.spyOn(Element.prototype, "scrollIntoView");
     fireEvent.click(within(slot.getByRole("navigation", { name: "Table of contents" })).getByRole("button", { name: "Risks" }));
