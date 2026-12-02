@@ -107,6 +107,7 @@ interface ProjectRow {
   done_from_statuses: string;
   strict_planning: string;
   archive_reviewer_on_approval: string;
+  notify_manager_on_plan_scope_change: string;
   planning: string | null;
   plan_flags_initialized: number;
   planning_changed_at: string | null;
@@ -424,6 +425,7 @@ function projectFromRow(row: ProjectRow): Project {
     doneFromStatuses: doneFromStatusesSchema.parse(JSON.parse(row.done_from_statuses)),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
+    notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
     planningChangedAt: row.planning_changed_at,
@@ -931,12 +933,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A tracker bound to manager attention keeps its BB project link; a bound BB project takes no second tracker.
       if (input.linkedBbProjectId !== undefined) assertLinkChangeAllowed(db, id, current.linkedBbProjectId ?? null, validateLinkedBbProjectId(input.linkedBbProjectId));
       db.prepare<
-        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string | null, string, string, string, string, string, number, string | null, string | null, string]
+        [string, string, string, string | null, string | null, string, string | null, string, string, string, string, string, string, string | null, string, string, string, string, string, number, string | null, string | null, string]
       >(
         `
       UPDATE projects
       SET name = ?, prefix = ?, color = ?, folder_id = ?, linked_bb_project_id = ?, statuses = ?, workflow_policy = ?,
-          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
+          auto_archive_after_days = ?, stale_idle_minutes = ?, status_notifications = ?, archive_threads_on_close = ?, archive_reviewer_on_approval = ?, notify_manager_on_plan_scope_change = ?, check_receipt = ?, check_readiness = ?, done_requires_review = ?, done_from_statuses = ?, strict_planning = ?, planning = ?, plan_flags_initialized = ?, planning_changed_at = ?, planning_previous = ?
       WHERE id = ?
     `,
       ).run(
@@ -960,6 +962,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         statusNotificationsSchema.parse(input.statusNotifications ?? current.statusNotifications ?? "off"),
         archiveSettingSchema.parse(input.archiveThreadsOnClose ?? current.archiveThreadsOnClose ?? "on"),
         archiveSettingSchema.parse(input.archiveReviewerOnApproval ?? current.archiveReviewerOnApproval ?? "on"),
+        archiveSettingSchema.parse(input.notifyManagerOnPlanScopeChange ?? current.notifyManagerOnPlanScopeChange ?? "on"),
         input.checkReceipt === null ? null : JSON.stringify(checkReceiptSchema.parse(input.checkReceipt ?? current.checkReceipt ?? null)),
         archiveSettingSchema.parse(input.checkReadiness ?? current.checkReadiness ?? "off"),
         archiveSettingSchema.parse(input.doneRequiresReview ?? current.doneRequiresReview ?? "off"),

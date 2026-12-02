@@ -487,6 +487,38 @@ describe("scope change on an approved plan", () => {
     expect(lonely.sentTo(MANAGER)).toEqual([]);
   });
 
+  it("tells the manager by default, and with the project switch off logs the change without a lookup or a delivery, until it is turned on again", async () => {
+    const { ok, run, approved, plan, comments, db, projectId, sentTo, harness } = await setup();
+    await approved();
+    db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(projectId, MANAGER);
+    const setting = async () => JSON.parse(await ok(["config", "get", "notifyManagerOnPlanScopeChange", "--project", "EXA", "--json"])).values.notifyManagerOnPlanScopeChange;
+    // Absent configuration reads as on; an explicit on behaves alike.
+    expect(await setting()).toBe("on");
+    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "on", "--project", "EXA"], AUTHOR);
+    await ok(scope(), AUTHOR);
+    expect(sentTo(MANAGER)).toHaveLength(1);
+    // A defect fix is no scope change: no notice either way.
+    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "off", "--project", "EXA"], AUTHOR);
+    expect(await setting()).toBe("off");
+    expect((await run(["plan", "edit", "EXA-1", "--section", "Risks", "--body", "## Risks\nstale base\n", "--base-version", "1", "--summary", "Stale", "--kind", "scope"], AUTHOR)).exitCode).not.toBe(0);
+    expect(comments().some((body) => body.includes("Scope change saved") && body.includes("Stale"))).toBe(false);
+    const lookups = () => harness.sdk.callsTo("threads.get").length + harness.sdk.callsTo("threads.send").length;
+    const asked = lookups();
+    const off = await run(scope("Third", "2", "A third part."), AUTHOR);
+    expect(off).toMatchObject({ exitCode: 0, stderr: "" });
+    expect(off.stdout).toContain("The manager was not told: the project turned these notices off; the change is logged on the card.");
+    expect(await plan()).toMatchObject({ version: 3, state: "draft", scopeChangedAt: expect.any(String) });
+    expect(comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Third (section, Risks). Manager: none · disabled (manager was not told: the project turned these notices off)`);
+    expect(sentTo(MANAGER)).toHaveLength(1);
+    expect(lookups()).toBe(asked);
+    const json = JSON.parse((await run([...scope("Fourth", "3", "A fourth part."), "--json"], AUTHOR)).stdout);
+    expect(json.notice).toEqual({ recipient: null, outcome: "disabled" });
+    expect(sentTo(MANAGER)).toHaveLength(1);
+    await ok(["config", "set", "notifyManagerOnPlanScopeChange", "on", "--project", "EXA"], AUTHOR);
+    await ok(scope("Fifth", "4", "A fifth part."), AUTHOR);
+    expect(sentTo(MANAGER)).toHaveLength(2);
+  });
+
   it("goes to review as a full review without any Recap, and the approval clears scopeChangedAt so the next defect fix gets the defect line", async () => {
     const { ok, approved, plan, setRecap, sentTo } = await setup();
     await approved();

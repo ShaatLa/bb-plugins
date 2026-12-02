@@ -30,6 +30,7 @@ const PROJECT_KEYS = {
   statusNotifications: statusNotificationsSchema,
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
+  notifyManagerOnPlanScopeChange: archiveSettingSchema,
   checkReceipt: checkReceiptSchema,
   checkReadiness: archiveSettingSchema,
   doneRequiresReview: archiveSettingSchema,

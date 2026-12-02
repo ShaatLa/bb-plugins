@@ -360,6 +360,8 @@ export const projectSchema = z
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
+    /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
+    notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -661,6 +663,8 @@ const updateProjectInputSchema = z
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
+    /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
+    notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -681,6 +685,7 @@ const updateProjectInputSchema = z
       input.doneFromStatuses !== undefined ||
       input.strictPlanning !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
+      input.notifyManagerOnPlanScopeChange !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||
@@ -845,9 +850,9 @@ export const planReviewSchema = z
   })
   .strict();
 const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "stale_recap"] as const;
-/** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none). */
+/** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none), or `disabled` (the project turned these notices off: no manager was looked up and nothing was sent). */
 export const scopeNoticeSchema = z
-  .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none"]), reason: z.string().optional() })
+  .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none", "disabled"]), reason: z.string().optional() })
   .strict();
 export type ScopeNotice = z.infer<typeof scopeNoticeSchema>;
 const planErrorSchema = z

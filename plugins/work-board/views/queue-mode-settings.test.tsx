@@ -93,3 +93,29 @@ it("selects the mode of the reminders for a session working on a not-started car
     await harness.dispose();
   }
 });
+
+it("shows the plan scope notice switch on by default and writes the one-key setting both ways", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    const notice = await settings.findByRole("switch", { name: "Tell the manager about plan scope changes" });
+    await waitFor(() => expect(notice).toHaveProperty("disabled", false));
+    expect(notice.getAttribute("aria-checked")).toBe("true");
+    fireEvent.click(notice);
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "notifyManagerOnPlanScopeChange", value: "off" } }));
+    await waitFor(() => expect(notice.getAttribute("aria-checked")).toBe("false"));
+    expect(store.tasks.getProject(project.id)?.notifyManagerOnPlanScopeChange).toBe("off");
+    fireEvent.click(notice);
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "notifyManagerOnPlanScopeChange", value: "on" } }));
+    await waitFor(() => expect(notice.getAttribute("aria-checked")).toBe("true"));
+  } finally {
+    await harness.dispose();
+  }
+});

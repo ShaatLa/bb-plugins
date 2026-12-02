@@ -1474,6 +1474,8 @@ export const MIGRATIONS = [
            CASE WHEN json_valid(payload) THEN json_extract(payload,'$.ownerThreadId') END AS owner,
            CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.excluded'),0) END AS excluded FROM task_pr_links) l
    JOIN tasks t ON t.id=l.task_id WHERE l.excluded=0 AND typeof(l.owner)='text' AND l.owner GLOB 'thr_*';`,
+  // Whether the project's manager is told about a saved scope change of an approved plan (on keeps the earlier behavior).
+  `ALTER TABLE projects ADD COLUMN notify_manager_on_plan_scope_change TEXT NOT NULL DEFAULT 'on' CHECK (notify_manager_on_plan_scope_change IN ('on', 'off'));`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

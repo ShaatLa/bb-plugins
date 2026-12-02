@@ -20,6 +20,7 @@ function safe(text: string, max: number, what: string): string {
 /** The sentence that says what happened to the manager's notice of a saved scope change. */
 export function noticeSentence(notice: ScopeNotice): string {
   if (notice.outcome === "told") return `The project manager ${notice.recipient} was told.`;
+  if (notice.outcome === "disabled") return "The manager was not told: the project turned these notices off; the change is logged on the card.";
   if (notice.outcome === "failed") return `Telling the project manager ${notice.recipient ?? "of this project"} failed (${notice.reason}); the change is logged on the card.`;
   return "This project has no live manager; the change is logged on the card.";
 }
@@ -37,8 +38,11 @@ export async function noticeScopeChange(bb: BbPluginApi, store: TasksApiStore, i
   const attempt = `${input.op}${target ? `, ${target}` : ""}`;
   let notice: ScopeNotice;
   try {
-    const manager = await liveManager(bb, db, task.projectId);
-    if (manager.state === "none") notice = { recipient: null, outcome: "none" };
+    // The project's switch comes first: with it off there is no manager lookup and no delivery.
+    const off = store.tasks.getProject(task.projectId)?.notifyManagerOnPlanScopeChange === "off";
+    const manager = off ? null : await liveManager(bb, db, task.projectId);
+    if (!manager) notice = { recipient: null, outcome: "disabled" };
+    else if (manager.state === "none") notice = { recipient: null, outcome: "none" };
     else if (manager.state === "gone") notice = { recipient: manager.threadId ?? null, outcome: "gone" };
     else {
       const text = [
@@ -54,7 +58,7 @@ export async function noticeScopeChange(bb: BbPluginApi, store: TasksApiStore, i
   } catch (error) {
     notice = { recipient: managerOf(db, task.projectId) ?? null, outcome: "failed", reason: errorMessage(error) };
   }
-  const line = `Scope change saved on approved plan v${change.approved} by ${by}: ${summary} (${attempt}). Manager: ${notice.recipient ?? "none"} · ${notice.outcome === "failed" ? `failed: ${notice.reason}` : notice.outcome}`;
+  const line = `Scope change saved on approved plan v${change.approved} by ${by}: ${summary} (${attempt}). Manager: ${notice.recipient ?? "none"} · ${notice.outcome === "failed" ? `failed: ${notice.reason}` : notice.outcome}${notice.outcome === "disabled" ? " (manager was not told: the project turned these notices off)" : ""}`;
   store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: line });
   bb.realtime.publish("comments:changed", { taskId: task.id });
   if (notice.outcome === "failed") bb.log.warn(`${task.key}: ${line}`);

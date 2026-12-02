@@ -44,6 +44,7 @@ export interface Project {
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
   strictPlanning?: ProjectContract["strictPlanning"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
+  notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
   planningChangedAt?: ProjectContract["planningChangedAt"];
@@ -181,6 +182,7 @@ export interface UpdateProjectInput {
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
   strictPlanning?: ProjectContract["strictPlanning"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
+  notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   planning?: ProjectContract["planning"];
   name?: string;
   prefix?: string;
