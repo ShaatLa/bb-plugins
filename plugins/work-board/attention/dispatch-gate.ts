@@ -9,6 +9,7 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { resolveCardExecutor } from "../notices/card-executor";
 import { inspectQueuedDigest, isQueueDigest, markDigestsAdmitted } from "../queue/idle-reminder";
 import { inspectQueuedStartReminder, isStartReminder } from "../queue/start-queue";
+import { inspectQueuedWorkingNotStarted, isWorkingNotStartedReminder, markWorkingNotStartedAdmitted, markWorkingNotStartedWithdrawn } from "../working-not-started/service";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type QueuedRow = MessageDispatchHookContext["queuedMessages"][number];
@@ -101,6 +102,8 @@ export function registerDispatchGate(bb: BbPluginApi): void {
         await bb.sdk.threads.queuedMessages.delete({ threadId, queuedMessageId: row.id });
         removed = true;
         passes.delete(row.id);
+        // Only after the removal is confirmed: a reminder of ours taken out of the queue unread was never delivered.
+        markWorkingNotStartedWithdrawn(bb, { queuedMessageId: row.id }, "removed from the queue by the pre-turn gate");
         if (row.state === "unknown") bb.log.info(`Withdrew an unverifiable executor reminder for ${row.key} to release queued input for ${threadId}`);
       } catch (error) {
         bb.log.warn(`stale_reminder_delete_failed card=${row.key} thread=${threadId}: ${errorMessage(error)}`);
@@ -155,12 +158,16 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       return { state, key: card.key } as const;
     };
     const classify = async (text: string, originPluginId: string | null): Promise<{
-      state: "real" | "stale" | "unknown" | "valid"; key: string; current?: () => boolean; digestId?: string;
+      state: "real" | "stale" | "unknown" | "valid"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string;
     }> => {
       if (isReminder(text, originPluginId)) return reminder(text);
       if (originPluginId === bb.pluginId && isStartReminder(text)) {
         const start = await inspectQueuedStartReminder(bb, text);
         if (start) return start;
+      }
+      if (originPluginId === bb.pluginId && isWorkingNotStartedReminder(text)) {
+        const reminder = await inspectQueuedWorkingNotStarted(bb, text, ctx.thread.id);
+        if (reminder) return reminder;
       }
       if (originPluginId === bb.pluginId && isQueueDigest(text)) {
         const digest = await inspectQueuedDigest(bb, text, ctx.thread.id);
@@ -170,12 +177,14 @@ export function registerDispatchGate(bb: BbPluginApi): void {
     };
     const cannotCheck = { action: "wait", reason: "Work Board cannot check the reminder recipient", sendAt: Date.now() + 30_000 } as const;
     if (ctx.queuedMessages.length === 0) {
-      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text)))
+      if (ctx.originPluginId !== bb.pluginId || (!isExecutorReminderText(ctx.input.text) && !isStartReminder(ctx.input.text) && !isQueueDigest(ctx.input.text) && !isWorkingNotStartedReminder(ctx.input.text)))
         return admitFresh(ctx, true);
-      const { state, key, current, digestId } = await classify(ctx.input.text, ctx.originPluginId);
+      const { state, key, current, digestId, workingNotStartedId } = await classify(ctx.input.text, ctx.originPluginId);
       if (state === "real") return admitFresh(ctx, true);
       if (state === "unknown" || (current && !current())) return cannotCheck;
-      return state === "valid" ? admitFresh(ctx, false, digestId ? [{ id: digestId, ...(current ? { current } : {}) }] : []) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
+      // An inline attempt rejected as stale was refused before any turn: the reminder never reached its recipient.
+      if (state !== "valid" && isWorkingNotStartedReminder(ctx.input.text)) markWorkingNotStartedWithdrawn(bb, { text: ctx.input.text }, "rejected by the pre-turn gate");
+      return state === "valid" ? admitFresh(ctx, false, digestId ? [{ id: digestId, ...(current ? { current } : {}) }] : workingNotStartedId ? [{ id: workingNotStartedId, reminder: true, ...(current ? { current } : {}) }] : []) : { action: "reject", message: `Work Board withdrew a stale reminder for ${key || "a card"}` };
     }
     // Resolve the cards together so a mixed queue still fits inside the dispatch hook's read budget.
     const checked = await Promise.all(ctx.queuedMessages.map(async row => ({ ...(await classify(rowText(row), row.originPluginId)), id: row.id })));
@@ -185,7 +194,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
     // its own can wait. In a mixed group, withdraw only our advisory row so the real
     // input can proceed on the next pass.
     const withdrawals = decisions.filter(row => row.state === "stale" || (real && row.state === "unknown"));
-    if (!withdrawals.length) return decisions.some(row => row.state === "unknown") ? cannotCheck : admitFresh(ctx, real, decisions.flatMap(row => row.state === "valid" && row.digestId ? [{ id: row.digestId, ...(row.current ? { current: row.current } : {}) }] : []));
+    if (!withdrawals.length) return decisions.some(row => row.state === "unknown") ? cannotCheck : admitFresh(ctx, real, decisions.flatMap(row => row.state === "valid" && (row.digestId || row.workingNotStartedId) ? [{ id: (row.digestId ?? row.workingNotStartedId)!, ...(row.digestId ? {} : { reminder: true }), ...(row.current ? { current: row.current } : {}) }] : []));
     const schedule = real ? MIXED_BACKOFF_MS : REMINDER_BACKOFF_MS;
     let pass = 0;
     for (const row of withdrawals) {
@@ -203,7 +212,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
   }
 
   /** Real input that starts a turn ends the manual and background pauses of every card linked to the thread. */
-  async function admitFresh(ctx: MessageDispatchHookContext, real: boolean, digests: readonly { id: string; current?: () => boolean }[] = []): Promise<MessageDispatchHookDecision> {
+  async function admitFresh(ctx: MessageDispatchHookContext, real: boolean, digests: readonly { id: string; current?: () => boolean; reminder?: boolean }[] = []): Promise<MessageDispatchHookDecision> {
     const wait = await recoveryWait(ctx);
     if (wait) return wait;
     // The digest was judged before the recovery wait above; it must still hold when the turn is let through.
@@ -215,7 +224,8 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       })();
     }
     // Last, so that anything above that throws (the gate then answers wait) never leaves a digest marked admitted.
-    if (digests.length) markDigestsAdmitted(bb, digests.map((digest) => digest.id));
+    if (digests.some((digest) => !digest.reminder)) markDigestsAdmitted(bb, digests.filter((digest) => !digest.reminder).map((digest) => digest.id));
+    if (digests.some((digest) => digest.reminder)) markWorkingNotStartedAdmitted(bb, digests.filter((digest) => digest.reminder).map((digest) => digest.id));
     return { action: "proceed" };
   }
 
@@ -227,7 +237,7 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       // so an attempt carrying one waits (never delivered unjudged); anything else goes through.
       bb.log.warn(`Dispatch gate failed for ${ctx.thread.id}: ${errorMessage(error)}`);
       const protectedNotice = (text: string, origin: string | null) =>
-        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (isStartReminder(text) || isQueueDigest(text)));
+        isReminder(text, origin) || !!batchId(text, origin) || (origin === bb.pluginId && (isStartReminder(text) || isQueueDigest(text) || isWorkingNotStartedReminder(text)));
       const reminder = ctx.queuedMessages.length
         ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
         : protectedNotice(ctx.input.text, ctx.originPluginId);

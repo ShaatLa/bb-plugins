@@ -1047,6 +1047,25 @@ export const tasksRpcContract = {
       digests: z.array(z.object({ createdAt: z.string(), cause: z.string(), state: z.string(), attempts: z.number().int(), ready: z.array(z.string()) }).strict()),
     }).strict(),
   },
+  // The daily evidence of the working-on-a-not-started-card reminders: distinct cards and observed card-hours (executor work and inherited parent links apart), confirmed reminders and what followed, and the sampling coverage.
+  workingNotStartedReport: {
+    input: z.object({ projectId: idSchema, days: z.number().int().min(1).max(120).optional() }).strict(),
+    output: z.object({
+      mode: z.enum(["off", "measure", "remind"]),
+      days: z.array(z.object({
+        day: z.string(),
+        executor: z.object({ cards: z.number().int(), cardHours: z.number() }).strict(),
+        parent: z.object({ cards: z.number().int(), cardHours: z.number() }).strict(),
+        reminders: z.object({
+          executor: z.object({ enqueued: z.number().int(), delivered: z.number().int(), withdrawn: z.number().int(), followedByMove: z.number().int() }).strict(),
+          parent: z.object({ enqueued: z.number().int(), delivered: z.number().int(), withdrawn: z.number().int(), followedByMove: z.number().int(), followedByDetach: z.number().int() }).strict(),
+        }).strict(),
+        measured: z.number().int(),
+        coverage: z.object({ sweeps: z.number().int(), unknownObservations: z.number().int() }).strict(),
+      }).strict()),
+      recent: z.array(z.object({ createdAt: z.string(), cause: z.string(), kind: z.enum(["executor", "parent"]), key: z.string(), status: z.string(), recipient: z.string().nullable(), state: z.string(), confirmedAt: z.string().nullable(), admittedAt: z.string().nullable(), withdrawnAt: z.string().nullable(), followed: z.enum(["status", "detached"]).nullable(), withdrawnBecause: z.string().nullable() }).strict()),
+    }).strict(),
+  },
   updateQueueMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "trial" ? "trial was removed; use on or off" : undefined) }) }).strict(),
     output: z.object({ mode: z.enum(["off", "on"]) }).strict(),

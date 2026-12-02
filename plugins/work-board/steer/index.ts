@@ -53,6 +53,8 @@ export const QUEUED_NOTICE_SEPARATOR = "\n\n---\n\n";
 export const EXECUTOR_MARKER_PREFIX = "<!-- work-board-executor:";
 export const executorMarker = (occurrenceId: string) => `${EXECUTOR_MARKER_PREFIX}${occurrenceId} -->`;
 export const isExecutorReminderText = (text: string) => text.includes(EXECUTOR_MARKER_PREFIX);
+/** The marker of a reminder about a card that is worked on while not started; like an executor reminder its queue row is never extended. */
+export const WORKING_NOT_STARTED_MARKER_PREFIX = "<!-- work-board-working-not-started:";
 
 /** bb's origin line, so the receiving agent reads a Work Board message as the plugin's, not the owner's words. */
 export const withPluginHeader = (pluginId: string, text: string) => `[bb message from plugin:${pluginId}]\n\n${text}`;
@@ -75,6 +77,7 @@ async function appendToQueuedNotice(
         !part ||
         part.type !== "text" ||
         isExecutorReminderText(part.text) ||
+        part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) ||
         last.originPluginId !== bb.pluginId ||
         // bb marks a row held for a busy thread `waiting`; both states are still unsent.
         (last.state !== "queued" && last.state !== "waiting") ||

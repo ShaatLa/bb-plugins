@@ -1,7 +1,7 @@
 import { cliCommand, type PluginCliContext, type PluginCliResult, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { tasksRpcContract } from "../shared/contract";
 
-type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport">;
+type Domain = Pick<PluginRpcHandlers<typeof tasksRpcContract>, "queueList" | "queueAdd" | "queueMove" | "queueRemove" | "queueIdleReport" | "workingNotStartedReport">;
 
 /** Helpers owned by cli/index.ts (addressing, error mapping), injected so this module never imports the big CLI file. */
 export interface QueueCliHost {
@@ -90,6 +90,24 @@ export function queueCliCommands(host: QueueCliHost) {
         return [
           report.days.length ? report.days.map((day) => `${day.day}  idle with a ready head ${day.idleReadyHours} h  (heads: ${heads(day)})  reminders ${day.reminders}`).join("\n") : "No idle time was measured in this period.",
           ...(report.digests.length ? ["", "Latest reminders:", ...report.digests.map((digest) => `${digest.createdAt}  ${digest.cause}  ${digest.state}  ${digest.ready.join(", ")}`)] : []),
+        ].join("\n");
+      }),
+    }),
+    "working-not-started": host.group("working-not-started", "Reminders to the session that works on a card still in Backlog or Todo; the mode is the project setting workingNotStartedMode (off, measure, remind)", [
+      ["report", "Per UTC day: distinct cards and observed card-hours, confirmed reminders and what followed them, and the sampling coverage"],
+    ]),
+    "working-not-started report": cliCommand({
+      summary: "Per UTC day: cards and card-hours worked on while not started (verified executors and inherited parent links apart), confirmed reminders, moves and detaches that followed, and coverage",
+      options: { project: { ...PROJECT_OPTION, required: true }, days: { type: "integer", min: 1, max: 120, default: 14, description: "How many days back" }, json: JSON_OPTION },
+      run: (input) => guard(async () => {
+        const project = await host.project(input.options.project);
+        const report = await domain.workingNotStartedReport({ projectId: project.id, days: input.options.days });
+        if (input.options.json) return JSON.stringify(report);
+        const part = (value: { cards: number; cardHours: number }) => `${value.cards} cards, ${value.cardHours} h`;
+        return [
+          `Mode: ${report.mode}`,
+          ...(report.days.length ? report.days.map((day) => `${day.day}  executors ${part(day.executor)}  parent links ${part(day.parent)}  reminders: executor ${day.reminders.executor.enqueued} queued, ${day.reminders.executor.delivered} delivered, ${day.reminders.executor.withdrawn} withdrawn, ${day.reminders.executor.followedByMove} moved; parent ${day.reminders.parent.enqueued} queued, ${day.reminders.parent.delivered} delivered, ${day.reminders.parent.withdrawn} withdrawn, ${day.reminders.parent.followedByMove} moved, ${day.reminders.parent.followedByDetach} detached  measured only ${day.measured}  sweeps ${day.coverage.sweeps}, unknown reads ${day.coverage.unknownObservations}`) : ["Nothing was measured in this period."]),
+          ...(report.recent.length ? ["", "Latest reminders:", ...report.recent.map((row) => `${row.createdAt}  ${row.cause}  ${row.kind}  ${row.key}  ${row.status}  ${row.state}${row.admittedAt ? "  delivered" : ""}${row.withdrawnAt ? "  withdrawn" : ""}${row.followed ? `  followed: ${row.followed}` : ""}${row.withdrawnBecause ? `  withdrawn: ${row.withdrawnBecause}` : ""}`)] : []),
         ].join("\n");
       }),
     }),

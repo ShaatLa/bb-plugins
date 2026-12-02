@@ -10,6 +10,7 @@ import { createStore, publishProjectsChanged, registerTasksApi } from "./api";
 import { registerAttachments } from "./attachments";
 import { registerAttention } from "./attention/rpc";
 import { registerQueue } from "./queue";
+import { registerWorkingNotStarted } from "./working-not-started/service";
 import { registerDispatchGate } from "./attention/dispatch-gate";
 import { registerChecks } from "./checks/rpc";
 import { registerTasksCli } from "./cli";
@@ -53,6 +54,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerAttention(bb);
   registerDispatchGate(bb);
   registerQueue(bb, store);
+  registerWorkingNotStarted(bb, store);
   registerChecks(bb);
   registerAttachments(bb, store.tasks);
   registerTasksCli(bb, store, statusPayload());

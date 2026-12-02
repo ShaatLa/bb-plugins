@@ -51,14 +51,14 @@ function assignment(db: Database, taskId: string) {
   return { card, links, priorHolders, reviewers, launch, queued, roles };
 }
 
-const reviewLabels = new Set<string>([...REVIEW_ROLES, "reader", "reviewer"]);
+export const reviewLabels = new Set<string>([...REVIEW_ROLES, "reader", "reviewer"]);
 
 function reviewTitle(title: string | null | undefined, key: string): boolean {
   const role = cardTitleRole(title, key);
   return !!reviewRoleOf(title, key) || (role !== null && reviewLabels.has(role));
 }
 
-async function initialBriefRole(bb: BbPluginApi, threadId: string, key: string, signal: AbortSignal): Promise<string | null> {
+export async function initialBriefRole(bb: BbPluginApi, threadId: string, key: string, signal: AbortSignal): Promise<string | null> {
   const [firstRequest] = await bb.sdk.threads.events.list({
     threadId, types: ["client/turn/requested"], order: "asc", limit: "1", signal,
   });

@@ -1381,6 +1381,80 @@ export const MIGRATIONS = [
    ALTER TABLE queue_digests ADD COLUMN episode_id TEXT;
    ALTER TABLE queue_digests ADD COLUMN admitted_at TEXT;
    ALTER TABLE queue_digests ADD COLUMN unreadable_since TEXT;`,
+  // Working on a card that is still not started: a project's mode (absent = off), the open stay of each card, the observed time per UTC day and card,
+  // the sampling coverage, and the reminders (one row per reminder; `measured` rows are the Measure only mode's would-be reminders).
+  `CREATE TABLE IF NOT EXISTS wns_settings (
+     project_id TEXT PRIMARY KEY,
+     mode TEXT NOT NULL CHECK (mode IN ('measure','remind'))
+   );
+   CREATE TABLE IF NOT EXISTS wns_stays (
+     task_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     task_key TEXT NOT NULL,
+     stay_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('executor','parent')),
+     status TEXT NOT NULL,
+     recipient TEXT NOT NULL,
+     link_id TEXT NOT NULL,
+     turn_key TEXT NOT NULL,
+     started_at TEXT NOT NULL,
+     grace_since TEXT NOT NULL,
+     observed_at TEXT NOT NULL
+   );
+   CREATE TABLE IF NOT EXISTS wns_day_cards (
+     project_id TEXT NOT NULL,
+     day TEXT NOT NULL,
+     task_id TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('executor','parent')),
+     ms INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (project_id, day, task_id, kind)
+   );
+   CREATE TABLE IF NOT EXISTS wns_day_stats (
+     project_id TEXT NOT NULL,
+     day TEXT NOT NULL,
+     sweeps INTEGER NOT NULL DEFAULT 0,
+     unknown INTEGER NOT NULL DEFAULT 0,
+     PRIMARY KEY (project_id, day)
+   );
+   CREATE TABLE IF NOT EXISTS wns_reminders (
+     reminder_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     task_id TEXT NOT NULL,
+     task_key TEXT NOT NULL,
+     setter TEXT NOT NULL,
+     cause TEXT NOT NULL DEFAULT 'working_not_started',
+     kind TEXT NOT NULL CHECK (kind IN ('executor','parent')),
+     status TEXT NOT NULL,
+     stay_id TEXT NOT NULL,
+     link_id TEXT NOT NULL,
+     state TEXT NOT NULL,
+     attempts INTEGER NOT NULL DEFAULT 0,
+     recipient TEXT,
+     attempted_at TEXT,
+     next_at TEXT,
+     cursor TEXT,
+     last_error TEXT,
+     created_at TEXT NOT NULL,
+     confirmed_at TEXT,
+     queued_message_id TEXT,
+     waiting INTEGER NOT NULL DEFAULT 0,
+     admitted_at TEXT,
+     cancel_reason TEXT,
+     followed_kind TEXT,
+     followed_at TEXT,
+     followed_comment TEXT,
+     stay_ended_at TEXT
+   );
+   CREATE INDEX IF NOT EXISTS wns_reminders_task ON wns_reminders(task_id, created_at);
+   CREATE UNIQUE INDEX IF NOT EXISTS wns_reminders_outstanding ON wns_reminders(task_id) WHERE state IN ('pending','sending','unknown','failed_on_card','unknown_on_card');`,
+  // When each candidate card was last sampled, whether or not it qualified, so a project with more candidates than one batch reads every card in turn.
+  `CREATE TABLE IF NOT EXISTS wns_sampled (
+     task_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     sampled_at TEXT NOT NULL
+   );`,
+  // A confirmed enqueue is not a delivery: `admitted_at` (the recipient's turn took it) says it was read, `withdrawn_at` that it was removed or found gone unread.
+  `ALTER TABLE wns_reminders ADD COLUMN withdrawn_at TEXT;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

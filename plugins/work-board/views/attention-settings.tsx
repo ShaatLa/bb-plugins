@@ -129,9 +129,25 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
+      <WorkingNotStarted projectId={projectId} save={save} value={query.data?.values.workingNotStartedMode} refresh={query.refresh} />
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
     </div>
   );
+}
+
+const WORKING_NOT_STARTED_MODES = [["off", "Off"], ["measure", "Measure only"], ["remind", "Remind"]] as const;
+
+/** Whether the session that works on a card still in Backlog or Todo is reminded to set its status; Measure only records the figures without sending. */
+function WorkingNotStarted({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
+  const rpc = useTasksRpc();
+  const mode = typeof value === "string" ? value : "off";
+  return <label className="flex items-center justify-between gap-3 text-sm">Remind a session working on a not-started card
+    <select aria-label="Working on a not-started card" value={mode} disabled={value === undefined} onChange={event => {
+      void save.track(async () => { await rpc.call("config.set", { projectId, key: "workingNotStartedMode", value: event.target.value }); await refresh(); }, undefined, "workingNotStartedMode");
+    }} className="rounded border border-border bg-background px-2 py-1">
+      {WORKING_NOT_STARTED_MODES.map(([id, label]) => <option key={id} value={id}>{label}</option>)}
+    </select>
+  </label>;
 }
 
 function AutomaticPause({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {

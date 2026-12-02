@@ -67,3 +67,29 @@ it("turns the repeating queue reminders on and sets their interval through the o
     await harness.dispose();
   }
 });
+
+it("selects the mode of the reminders for a session working on a not-started card, Off by default, through the one-key setting", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    const other = store.tasks.createProject({ name: "Beta", prefix: "BET", color: "red" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    const mode = await settings.findByLabelText("Working on a not-started card") as HTMLSelectElement;
+    await waitFor(() => expect(mode.disabled).toBe(false));
+    expect(mode.value).toBe("off");
+    expect([...mode.options].map((option) => option.textContent)).toEqual(["Off", "Measure only", "Remind"]);
+    fireEvent.change(mode, { target: { value: "measure" } });
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "workingNotStartedMode", value: "measure" } }));
+    await waitFor(() => expect((settings.getByLabelText("Working on a not-started card") as HTMLSelectElement).value).toBe("measure"));
+    expect(bb.storage.database().prepare("SELECT project_id, mode FROM wns_settings").all()).toEqual([{ project_id: project.id, mode: "measure" }]);
+    expect(other.id).not.toBe(project.id);
+  } finally {
+    await harness.dispose();
+  }
+});
