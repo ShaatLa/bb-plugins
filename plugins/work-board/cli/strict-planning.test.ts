@@ -552,6 +552,74 @@ describe("scope change on an approved plan", () => {
   });
 });
 
+describe("batch edit of an approved plan", () => {
+  const author = { kind: "agent", threadId: AUTHOR, name: AUTHOR };
+  const edits = [
+    { op: "section", section: "Risks", body: "## Risks\nA new report.\n" },
+    { op: "fragment", find: "Add the table.", replace: "Add the table and the report." },
+  ];
+  type Saved = { ok: boolean; error?: { code: string; message: string }; version?: { version: number; added: number; removed: number }; defectFixOf?: number | null; scopeChange?: { notice: { outcome: string } } };
+  const batch = async (ctx: Awaited<ReturnType<typeof setup>>, extra: Record<string, unknown> = {}, list: unknown[] = edits) =>
+    (await ctx.harness.callRpc("saveTaskPlan", { taskId: ctx.taskId, op: "batch", baseVersion: 1, summary: "One round", author, edits: list, ...extra })) as Saved;
+
+  it("refuses a batch without a kind on the frozen plan and leaves it alone", async () => {
+    const ctx = await setup();
+    await ctx.approved();
+    const before = ctx.comments().length;
+    const refused = await batch(ctx);
+    expect(refused).toMatchObject({ ok: false, error: { code: "plan_frozen" } });
+    expect(await ctx.plan()).toMatchObject({ version: 1, state: "approved" });
+    expect(ctx.comments()).toHaveLength(before);
+  });
+
+  it("saves a defect batch as one version that returns to draft and goes to review as the diff from the approved version", async () => {
+    const ctx = await setup();
+    await ctx.approved();
+    const saved = await batch(ctx, { editKind: "defect" });
+    expect(saved).toMatchObject({ ok: true, version: { version: 2, added: 2, removed: 2 }, defectFixOf: 1 });
+    expect(await ctx.plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, scopeChangedAt: null });
+    expect(JSON.parse(await ctx.ok(["plan", "diff", "EXA-1", "--from", "1", "--to", "2", "--json"]))).toMatchObject({ added: 2, removed: 2 });
+    expect(ctx.comments().at(-1)).toBe("Plan v2 by thr_author: One round · batch edit (2 edits) · defect fix of approved v1 · +2 −2 lines · state approved → draft");
+    expect(await ctx.ok(["plan", "log", "EXA-1"])).toContain("replace");
+  });
+
+  it("saves a scope batch once: one version, one scope time, one notice, and none for a refused batch", async () => {
+    const ctx = await setup();
+    await ctx.approved();
+    ctx.db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(ctx.projectId, MANAGER);
+    const refused = await batch(ctx, { editKind: "scope" }, [edits[0], { op: "fragment", find: "not in the plan", replace: "x" }]);
+    expect(refused).toMatchObject({ ok: false, error: { code: "plan_invalid" } });
+    expect(await ctx.plan()).toMatchObject({ version: 1, state: "approved", scopeChangedAt: null });
+    expect(ctx.sentTo(MANAGER)).toEqual([]);
+    const saved = await batch(ctx, { editKind: "scope" });
+    expect(saved).toMatchObject({ ok: true, version: { version: 2 }, scopeChange: { notice: { outcome: "told" } } });
+    expect(await ctx.plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, scopeChangedAt: expect.any(String) });
+    expect(ctx.sentTo(MANAGER)).toHaveLength(1);
+    expect(ctx.sentTo(MANAGER)[0]).toContain("One round (batch, 2 edits)");
+    expect(ctx.sentTo(MANAGER)[0]).not.toContain("the report");
+    expect(ctx.comments().at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: One round (batch, 2 edits). Manager: ${MANAGER} · told`);
+    expect(ctx.comments().at(-2)).toContain("batch edit (2 edits) · scope change of approved v1");
+  });
+
+  it("logs a scope batch without a delivery when the project turned the notices off", async () => {
+    const ctx = await setup();
+    await ctx.approved();
+    ctx.db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(ctx.projectId, MANAGER);
+    await ctx.ok(["config", "set", "notifyManagerOnPlanScopeChange", "off", "--project", "EXA"], AUTHOR);
+    expect(await batch(ctx, { editKind: "scope" })).toMatchObject({ ok: true, scopeChange: { notice: { outcome: "disabled" } } });
+    expect(ctx.sentTo(MANAGER)).toEqual([]);
+  });
+
+  it("supersedes the review of a plan in review", async () => {
+    const ctx = await setup();
+    await ctx.setPlan();
+    await ctx.ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
+    expect(await batch(ctx)).toMatchObject({ ok: true, version: { version: 2 } });
+    expect(await ctx.plan()).toMatchObject({ version: 2, state: "draft" });
+    expect(JSON.parse(await ctx.ok(["plan", "reviews", "EXA-1", "--json"])).reviews[0].outcome).toBe("superseded");
+  });
+});
+
 describe("stored understanding questions of release 0.126.0", () => {
   it("still refuses an agent's answer, through the context thread and through BB_THREAD_ID", async () => {
     const { strictOn, setPlan, legacySpec, run, db } = await setup();

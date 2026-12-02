@@ -35,7 +35,7 @@ export async function noticeScopeChange(bb: BbPluginApi, store: TasksApiStore, i
   const by = input.author.threadId ?? input.author.name;
   const summary = safe(input.summary, 300, "plan summary");
   const target = input.op === "section" ? safe(input.section, 200, "plan target") : input.op === "fragment" ? safe(input.find, 200, "plan target") : input.op === "restore" ? `v${input.restoreVersion}` : null;
-  const attempt = `${input.op}${target ? `, ${target}` : ""}`;
+  const attempt = input.op === "batch" ? `batch, ${input.edits.length} edits` : `${input.op}${target ? `, ${target}` : ""}`;
   let notice: ScopeNotice;
   try {
     // The project's switch comes first: with it off there is no manager lookup and no delivery.

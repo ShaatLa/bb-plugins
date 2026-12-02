@@ -80,6 +80,82 @@ describe("bb work-board plan", () => {
     expect(unknown.stderr).toContain("Plan > Steps 1–4");
   });
 
+  describe("plan edit --edits-file", () => {
+    const edits = [
+      { op: "section", section: "Steps 1–4", body: "## Steps 1–4\n- only\n" },
+      { op: "fragment", find: "None.", replace: "Low." },
+    ];
+    const args = (path: string, base = "1", extra: string[] = []) => ["plan", "edit", "EXA-1", "--edits-file", path, "--base-version", base, "--summary", "One round", ...extra];
+
+    it("saves several edits as one version, in the log and the history with one summary", async () => {
+      const { file, ok } = await setup();
+      await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial plan"]);
+      const saved = await ok(args(await file("edits.json", JSON.stringify(edits)), "1", ["--json"]));
+      expect(JSON.parse(saved)).toMatchObject({ plan: { version: 2, state: "draft" }, version: { version: 2, op: "replace", target: null, summary: "One round", added: 2, removed: 3 } });
+      expect((await ok(["plan", "show", "EXA-1"])).endsWith("## Steps 1–4\n- only\n\n## Risks\nLow.\n")).toBe(true);
+      const log = JSON.parse(await ok(["plan", "log", "EXA-1", "--json"])).versions;
+      expect(log).toHaveLength(2);
+      expect(await ok(["plan", "diff", "EXA-1"])).toContain("+2 −3 lines");
+      expect(await ok(["plan", "edit", "EXA-1", "--edits-file", await file("again.json", JSON.stringify([{ op: "fragment", find: "Low.", replace: "Lower." }])), "--base-version", "2", "--summary", "Again"])).toContain("saved as v3");
+    });
+
+    it("refuses a bad manifest before anything is sent, and names the edit", async () => {
+      const { file, run, ok } = await setup();
+      await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial plan"]);
+      const refuse = async (text: string) => {
+        const result = await run(args(await file("bad.json", text)));
+        expect(result.exitCode).toBe(1);
+        return result.stderr;
+      };
+      expect(await refuse("{")).toContain("not valid JSON");
+      expect(await refuse("{}")).toContain("array of 1-32 edits");
+      expect(await refuse("[]")).toContain("array of 1-32 edits");
+      expect(await refuse(JSON.stringify(Array.from({ length: 33 }, () => edits[1])))).toContain("array of 1-32 edits");
+      expect(await refuse(JSON.stringify([edits[1], { ...edits[1], extra: 1 }]))).toContain("edit 2:");
+      expect(await refuse(JSON.stringify([{ op: "restore", restoreVersion: 1 }]))).toContain("edit 1:");
+      expect(await refuse(JSON.stringify([{ op: "fragment", find: "a".repeat(512 * 1024), replace: "" }]))).toContain("exceeds 512 KiB");
+      expect(await refuse(JSON.stringify([edits[0], { op: "fragment", find: "Missing", replace: "x" }]))).toMatch(/Edit 2 of 2 \(fragment\).*0 matches.*Nothing was saved/s);
+      expect(JSON.parse(await ok(["plan", "show", "EXA-1", "--json"])).plan.version).toBe(1);
+    });
+
+    it("reports a malformed manifest or an unknown field without echoing any of its text", async () => {
+      const { file, run, ok } = await setup();
+      await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial plan"]);
+      const word = "zz_draft_marker";
+      const texts = [`{"find": "${word}`, `[{"op":"fragment","find":"a","replace":"b","${word}":1}]`, `[{"op":"${word}"}]`, `[{"op":"fragment","find":"a","replace":"b"},{"op":"${word}","${word}":"${word}"}]`, `${word}`];
+      for (const text of texts) {
+        const result = await run(args(await file("bad.json", text)));
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr + result.stdout).not.toContain(word);
+        expect(result.stderr).toContain("--edits-file");
+      }
+      for (const key of ["constructor", "toString", "__proto__"]) {
+        const result = await run(args(await file("own.json", `[{"op":"fragment","find":"a","replace":"b","${key}":1}]`)));
+        expect(result.exitCode).toBe(1);
+        expect(result.stderr).toContain("edit 1: Unknown field");
+        expect(result.stderr).not.toContain(key);
+      }
+      expect((await run(args(await file("a.json", "{")))).stderr).toBe("--edits-file is not valid JSON\n");
+      expect((await run(args(await file("b.json", `[{"op":"fragment","find":"a","replace":"b","${word}":1}]`)))).stderr).toContain("edit 1: Unknown field");
+    });
+
+    it("refuses the file combined with another edit input, a stale base and a task without a plan", async () => {
+      const { file, run, ok } = await setup();
+      const path = await file("edits.json", JSON.stringify(edits));
+      const none = await run(args(path, "0"));
+      expect(none.stderr).toContain("has no plan to edit");
+      await ok(["plan", "set", "EXA-1", "--body", PLAN, "--base-version", "0", "--summary", "Initial plan"]);
+      for (const extra of [["--section", "Risks"], ["--find-file", path], ["--replace-file", path], ["--file", path], ["--body", "x"]]) {
+        const result = await run(args(path, "1", extra));
+        expect(result.exitCode, extra.join(" ")).toBe(1);
+      }
+      expect((await run(args(path, "1", ["--file", path]))).stderr).toContain("do not combine it with --file");
+      expect((await run(args(path, "0"))).stderr).toMatch(/current version is v1/);
+      expect((await run(["plan", "edit", "EXA-1", "--base-version", "1", "--summary", "x"])).exitCode).toBe(1);
+      expect(JSON.parse(await ok(["plan", "show", "EXA-1", "--json"])).plan.version).toBe(1);
+    });
+  });
+
   it("accepts --body, records a person author without a thread and rejects both inputs", async () => {
     const { ok, run, file } = await setup();
     await ok(["plan", "set", "EXA-1", "--body", "# Inline", "--base-version", "0", "--summary", "Inline"]);

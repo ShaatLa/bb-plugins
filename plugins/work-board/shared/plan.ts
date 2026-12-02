@@ -141,6 +141,26 @@ export function replaceSection(body: string, target: string, replacement: string
   return [...before, ...replacement.replace(/(\r?\n)+$/, "").split("\n"), ...separator, ...after].join("\n");
 }
 
+/** One edit of a batch: a section replacement or an exact fragment replacement. */
+export type PlanBatchEdit = { op: "section"; section: string; body: string } | { op: "fragment"; find: string; replace: string };
+
+/**
+ * Applies the edits in order, each to the document the previous ones left. A refusal names the edit (one-based) and applies nothing:
+ * the caller gets either the final document or an error.
+ */
+export function applyPlanEdits(body: string, edits: readonly PlanBatchEdit[]): string {
+  let text = body;
+  edits.forEach((edit, index) => {
+    try {
+      text = edit.op === "section" ? replaceSection(text, edit.section, edit.body) : replaceFragment(text, edit.find, edit.replace);
+    } catch (error) {
+      if (error instanceof PlanEditError) throw new PlanEditError(`Edit ${index + 1} of ${edits.length} (${edit.op}): ${error.message}\nNothing was saved.`);
+      throw error;
+    }
+  });
+  return text;
+}
+
 /** Number of (possibly overlapping) occurrences of `find`. */
 export function countOccurrences(body: string, find: string): number {
   if (!find) return 0;

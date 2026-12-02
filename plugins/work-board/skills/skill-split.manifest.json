@@ -31,6 +31,12 @@
    "from": "- Link every working thread to its task with `bb work-board attach KEY`. A child thread's first `report` or `update --progress` on a card attaches it automatically unless its parent already holds the card.\n",
    "to": "- Link every working thread to its task with `bb work-board attach KEY`. A child thread's first action or ready `report` or `update --progress` on a card attaches it automatically unless its parent already holds the card.\n",
    "count": 1
+  },
+  {
+   "file": "references/plans.md",
+   "from": "`plan set` replaces everything;",
+   "to": "`plan edit KEY --edits-file edits.json --base-version N --summary \"...\"` saves several edits as one version: edits.json is a JSON array of 1–32 objects, each `{\"op\":\"section\",\"section\":\"Heading\",\"body\":\"Markdown\"}` or `{\"op\":\"fragment\",\"find\":\"Exact text\",\"replace\":\"Markdown\"}`; they apply in order to the evolving plan (a later edit may target text an earlier one wrote), and if any one fails, is ambiguous or holds a secret, nothing is saved and the error names the edit. Use it for one revision round instead of a save per fragment; it takes no `--section`, `--find-file`, `--replace-file`, `--file` or `--body`, and `--kind` works as for any edit. `plan set` replaces everything;",
+   "count": 1
   }
  ],
  "files": {

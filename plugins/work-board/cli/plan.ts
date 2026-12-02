@@ -1,6 +1,6 @@
 import { PluginCliError, cliCommand, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import type { createPlanReviewFlow, registerHandlers } from "../api";
-import { PLAN_EDIT_KINDS, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
+import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection, recapAdvisory } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
 import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
@@ -122,6 +122,25 @@ export function planCommands(deps: PlanCliDeps) {
     return readTextOption(bb, ctx, hostId, inline, file);
   }
 
+  /** The manifest of `plan edit --edits-file`: a strict JSON array, checked before anything is sent. */
+  function parseEdits(text: string | undefined) {
+    if (new TextEncoder().encode(text ?? "").length > PLAN_BATCH_MAX_BYTES) return fail(`--edits-file exceeds ${PLAN_BATCH_MAX_BYTES / 1024} KiB`, "invalid_value");
+    let raw: unknown;
+    try {
+      raw = JSON.parse(text ?? "");
+    } catch {
+      // The parser's own message quotes the source around the error, which is unguarded draft text.
+      return fail("--edits-file is not valid JSON", "invalid_value");
+    }
+    const parsed = planBatchEditsSchema.safeParse(raw);
+    if (parsed.success) return parsed.data;
+    // Only the position and a fixed reason are reported: a schema message may quote the input.
+    const issue = parsed.error.issues[0]!;
+    const reason = { invalid_type: "wrong type", too_small: "too few edits", too_big: "too many edits", custom: issue.message /* our two fixed refinements: Unknown field, size */ }[issue.code as string] ?? "invalid";
+    const at = typeof issue.path[0] === "number" ? `edit ${issue.path[0] + 1}: ` : "";
+    return fail(`--edits-file must be an array of 1-32 edits, each {"op":"section","section","body"} or {"op":"fragment","find","replace"} with no other fields; ${at}${reason}`, "invalid_value");
+  }
+
   const noPlan = (key: string) => `${key} has no plan yet; create it with \`bb work-board plan set ${key} --file plan.md --base-version 0 --summary "..."\``;
 
   return {
@@ -134,6 +153,7 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan set KEY (--file PATH | --body TEXT) --base-version N --summary TEXT",
         "  bb work-board plan edit KEY --section HEADING (--file PATH | --body TEXT) --base-version N --summary TEXT",
         "  bb work-board plan edit KEY --find-file PATH --replace-file PATH --base-version N --summary TEXT",
+        "  bb work-board plan edit KEY --edits-file edits.json --base-version N --summary TEXT   (1-32 edits as one version; see plan edit --help)",
         "  bb work-board plan restore KEY --version N --base-version N --summary TEXT",
         "  bb work-board plan recap KEY [--file PATH | --body TEXT | --clear]   (strict planning: the Recap for the owner, a field of the plan; no version, any state; no input prints it)",
         "  bb work-board plan log KEY",
@@ -222,7 +242,7 @@ export function planCommands(deps: PlanCliDeps) {
       },
     }),
     "plan edit": cliCommand({
-      summary: "Edit one section (by heading) or one exact fragment of the plan",
+      summary: "Edit one section (by heading) or one exact fragment of the plan, or several as one version (--edits-file)",
       positionals: [deps.keyPositional],
       options: {
         section: { type: "string", placeholder: "heading", description: 'Heading text or "Parent > Child" path; the replacement covers the heading line too, and an empty one deletes the section' },
@@ -230,11 +250,16 @@ export function planCommands(deps: PlanCliDeps) {
         body: { type: "string", description: "The new section as text" },
         "find-file": { type: "string", placeholder: "path", description: "File with the exact text to replace; it must occur exactly once in the plan" },
         "replace-file": { type: "string", placeholder: "path", description: "File with the replacement text (may be empty)" },
+        "edits-file": {
+          type: "string",
+          placeholder: "path",
+          description: `JSON file with 1-32 edits, at most ${PLAN_BATCH_MAX_BYTES / 1024} KiB: [{"op":"section","section":"Heading","body":"Markdown"},{"op":"fragment","find":"Exact text","replace":"Markdown"}]. They apply in order to the evolving plan and save as one version with one summary; if any fails, nothing is saved. Not combined with --section, --find-file, --replace-file, --file or --body`,
+        },
         machine: deps.machineOption,
         ...writeOptions,
       },
       constraints: [
-        { kind: "exactly-one", options: ["section", "find-file"] },
+        { kind: "exactly-one", options: ["section", "find-file", "edits-file"] },
         { kind: "at-most-one", options: ["file", "body"] },
         { kind: "requires", option: "find-file", needs: ["replace-file"] },
         { kind: "requires", option: "replace-file", needs: ["find-file"] },
@@ -242,6 +267,12 @@ export function planCommands(deps: PlanCliDeps) {
       run(input, ctx) {
         return guard(async () => {
           const { section } = input.options;
+          if (input.options["edits-file"] !== undefined) {
+            const clash = (["file", "body", "replace-file"] as const).filter((name) => input.options[name] !== undefined);
+            if (clash.length) fail(`--edits-file carries every edit itself; do not combine it with ${clash.map((name) => `--${name}`).join(", ")}`, "invalid_value");
+            const edits = parseEdits(await body(ctx, input.options.machine, input.options["edits-file"]));
+            return save(input, ctx, () => ({ op: "batch", edits }));
+          }
           if (section !== undefined) {
             if (input.options.file === undefined && input.options.body === undefined) fail("--section needs the new section from --file or --body", "missing_required");
             const text = await body(ctx, input.options.machine, input.options.file, input.options.body);

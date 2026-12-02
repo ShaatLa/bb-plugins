@@ -904,12 +904,53 @@ const planStateResultSchema = z.discriminatedUnion("ok", [
 /** On a frozen plan an agent declares what its change is: a fix inside the approved scope, or a new or changed part. */
 export const PLAN_EDIT_KINDS = ["defect", "scope"] as const;
 const planWriteBase = { taskId: idSchema, baseVersion: z.number().int().min(0), summary: z.string(), author: planAuthorSchema, editKind: z.enum(PLAN_EDIT_KINDS).optional() };
-const savePlanInputSchema = z.discriminatedUnion("op", [
+/** One save may carry 1 to 32 edits; their serialized JSON is at most 512 KiB. */
+export const PLAN_BATCH_MAX_EDITS = 32;
+export const PLAN_BATCH_MAX_BYTES = 512 * 1024;
+/**
+ * Strictness for the batch objects, checked on the raw input before zod reads it, with a fixed diagnostic that holds only the path.
+ * zod's own strict error carries the caller's key names, which are unguarded draft text, and a looseObject cannot be checked after
+ * the parse: it drops an own `__proto__` key that JSON.parse produced. Only own keys count, so `constructor` and `toString` are unknown.
+ */
+const hasUnknownField = (value: unknown, allowed: readonly string[]) =>
+  typeof value === "object" && value !== null && !Array.isArray(value) && Object.keys(value).some((key) => !allowed.includes(key));
+const BATCH_EDIT_FIELDS = { section: ["op", "section", "body"], fragment: ["op", "find", "replace"] } as const;
+const BATCH_INPUT_FIELDS = [...Object.keys(planWriteBase), "op", "edits"];
+const opOf = (value: unknown) => (typeof value === "object" && value !== null ? (value as { op?: unknown }).op : undefined);
+const batchEditsArray = z
+  .array(
+    z.discriminatedUnion("op", [
+      z.object({ op: z.literal("section"), section: z.string(), body: z.string() }),
+      z.object({ op: z.literal("fragment"), find: z.string(), replace: z.string() }),
+    ]),
+  )
+  .min(1)
+  .max(PLAN_BATCH_MAX_EDITS)
+  .refine((edits) => new TextEncoder().encode(JSON.stringify(edits)).length <= PLAN_BATCH_MAX_BYTES, { message: `The edits exceed ${PLAN_BATCH_MAX_BYTES / 1024} KiB` });
+// The cast keeps the declared type: the guard stage in front only adds the raw-key check.
+export const planBatchEditsSchema = z
+  .unknown()
+  .superRefine((raw, ctx) => {
+    if (!Array.isArray(raw)) return;
+    raw.forEach((edit, index) => {
+      const op = opOf(edit);
+      if ((op === "section" || op === "fragment") && hasUnknownField(edit, BATCH_EDIT_FIELDS[op])) ctx.addIssue({ code: "custom", message: "Unknown field", path: [index] });
+    });
+  })
+  .pipe(batchEditsArray) as unknown as typeof batchEditsArray;
+const savePlanUnion = z.discriminatedUnion("op", [
   z.object({ ...planWriteBase, op: z.literal("replace"), body: z.string() }).strict(),
   z.object({ ...planWriteBase, op: z.literal("section"), section: z.string(), body: z.string() }).strict(),
   z.object({ ...planWriteBase, op: z.literal("fragment"), find: z.string(), replace: z.string() }).strict(),
+  z.object({ ...planWriteBase, op: z.literal("batch"), edits: planBatchEditsSchema }),
   z.object({ ...planWriteBase, op: z.literal("restore"), restoreVersion: z.number().int().min(1) }).strict(),
 ]);
+const savePlanInputSchema = z
+  .unknown()
+  .superRefine((raw, ctx) => {
+    if (opOf(raw) === "batch" && hasUnknownField(raw, BATCH_INPUT_FIELDS)) ctx.addIssue({ code: "custom", message: "Unknown field" });
+  })
+  .pipe(savePlanUnion) as unknown as typeof savePlanUnion;
 export const SETTABLE_PLAN_STATES = ["in_review", "approved", "changes_requested"] as const;
 
 export const planNoteKindSchema = z.enum(PLAN_NOTE_KINDS);

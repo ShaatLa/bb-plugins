@@ -89,6 +89,154 @@ describe("task plan store", () => {
     expect(() => save({ op: "fragment", baseVersion: 3, find: "#", replace: "x" })).toThrow(/matches/);
   });
 
+  describe("batch edit", () => {
+    const section = (name: string, body: string) => ({ op: "section", section: name, body });
+    const fragment = (find: string, replace: string) => ({ op: "fragment", find, replace });
+    const code = (action: () => unknown) => {
+      try {
+        action();
+      } catch (error) {
+        return error instanceof PlanError ? { code: error.code, message: error.message } : { code: "other", message: String(error) };
+      }
+      return null;
+    };
+    /** Every row a refused save must leave alone. */
+    const rows = ({ host }: ReturnType<typeof setup>) =>
+      ["task_plans", "task_plan_versions", "task_plan_reviews", "plan_debt_episodes", "comments", "tasks"].map((table) => host.bb.storage.database().prepare(`SELECT * FROM ${table}`).all());
+
+    it("saves several sections and fragments as one version with one summary and the whole diff", () => {
+      const { plans, task, save, systemComments } = setup();
+      save({ op: "replace", baseVersion: 0, body: BODY, summary: "Initial" });
+      const result = save({ op: "batch", baseVersion: 1, summary: "One round", edits: [section("Steps", "## Steps\n- only\n"), fragment("None.", "Low."), section("Risks", "## Risks\nLow, watch it.\n")] });
+      expect(result.version).toMatchObject({ version: 2, baseVersion: 1, op: "replace", target: null, summary: "One round", added: 2, removed: 3 });
+      expect(plans.get(task.id)?.requested.body).toBe("# Plan\n\n## Steps\n- only\n\n## Risks\nLow, watch it.\n");
+      expect(plans.diff(task.id, 1, 2)).toMatchObject({ added: 2, removed: 3 });
+      expect(plans.listVersions(task.id).versions).toHaveLength(2);
+      expect(systemComments().slice(1)).toEqual(["Plan v2 by agent (thr_example): One round · batch edit (3 edits) · +2 −3 lines"]);
+    });
+
+    it("applies the edits in order to the evolving plan, including text an earlier edit added or removed", () => {
+      const { plans, task, save } = setup();
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      const result = save({
+        op: "batch",
+        baseVersion: 1,
+        edits: [
+          section("Risks", "## Risks\nNone.\n\n## Later\nTBD marker.\n"),
+          fragment("TBD marker.", "Done."),
+          section("Later", "## Later\nRewritten.\n"),
+          fragment("- one\n", "- one\n- one and a half\n"),
+          fragment("None.", "None.\n\n## Extra\nNote."),
+        ],
+      });
+      expect(result.version?.op).toBe("replace");
+      expect(plans.get(task.id)?.requested.body).toBe("# Plan\n\n## Steps\n- one\n- one and a half\n- two\n\n## Risks\nNone.\n\n## Extra\nNote.\n\n## Later\nRewritten.\n");
+    });
+
+    it("refuses an edit whose target an earlier edit removed or made ambiguous, and names its number", () => {
+      const { plans, task, save } = setup();
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      const removed = code(() => save({ op: "batch", baseVersion: 1, edits: [section("Risks", ""), fragment("None.", "Low.")] }));
+      expect(removed).toMatchObject({ code: "plan_invalid" });
+      expect(removed?.message).toMatch(/^Edit 2 of 2 \(fragment\): .*0 matches/s);
+      const ambiguous = code(() => save({ op: "batch", baseVersion: 1, edits: [fragment("None.", "- one"), fragment("- one", "x")] }));
+      expect(ambiguous?.message).toMatch(/^Edit 2 of 2 \(fragment\): .*not unique \(2 matches\)/s);
+      const heading = code(() => save({ op: "batch", baseVersion: 1, edits: [section("Risks", "## Steps\nDouble.\n"), section("Steps", "x")] }));
+      expect(heading?.message).toMatch(/^Edit 2 of 2 \(section\): .*ambiguous/s);
+      expect(plans.get(task.id)?.version).toBe(1);
+    });
+
+    it("allows an edit that changes nothing, refuses a batch that leaves the plan as it was, and an empty one", () => {
+      const { plans, task, save } = setup();
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      expect(save({ op: "batch", baseVersion: 1, edits: [fragment("None.", "None."), fragment("- two", "- 2")] }).version).toMatchObject({ version: 2, added: 1, removed: 1 });
+      expect(code(() => save({ op: "batch", baseVersion: 2, edits: [fragment("- 2", "- two"), fragment("- two", "- 2"), fragment("None.", "None.")] }))).toMatchObject({ code: "plan_no_change" });
+      expect(code(() => save({ op: "batch", baseVersion: 2, edits: [fragment("- 2", "- tmp"), fragment("- tmp", "- 2")] }))).toMatchObject({ code: "plan_no_change" });
+      expect(plans.get(task.id)?.version).toBe(2);
+      const schema = tasksRpcContract.saveTaskPlan.input;
+      const base = { taskId: task.id, baseVersion: 2, summary: "x", author: agent, op: "batch" };
+      expect(schema.safeParse({ ...base, edits: [] }).success).toBe(false);
+      expect(schema.safeParse({ ...base, edits: Array.from({ length: 33 }, () => fragment("a", "b")) }).success).toBe(false);
+      expect(schema.safeParse({ ...base, edits: Array.from({ length: 32 }, () => fragment("a", "b")) }).success).toBe(true);
+      expect(schema.safeParse({ ...base, edits: [fragment("a".repeat(512 * 1024), "")] }).success).toBe(false);
+      const unknown = schema.safeParse({ ...base, edits: [fragment("a", "b"), { ...fragment("a", "b"), extra: 1 }] });
+      expect(unknown.success).toBe(false);
+      expect(unknown.error?.issues[0]?.path.slice(0, 2)).toEqual(["edits", 1]);
+      expect(schema.safeParse({ ...base, edits: [{ op: "restore", restoreVersion: 1 }] }).success).toBe(false);
+      expect(schema.safeParse({ ...base, edits: [fragment("a", "b")], body: "x" }).success).toBe(false);
+    });
+
+    it("answers a malformed batch with fixed structural errors that carry the path and none of the caller's text", async () => {
+      const { host, task } = setup();
+      const word = "zz_draft_marker";
+      const input = (edits: unknown, extra: Record<string, unknown> = {}) => ({ taskId: task.id, baseVersion: 1, summary: "x", author: agent, op: "batch", edits, ...extra });
+      const issues = (value: unknown) => tasksRpcContract.saveTaskPlan.input.safeParse(value).error?.issues ?? [];
+      const bad = { ...fragment("a", "b"), [word]: 1 };
+      // The contract's own diagnostics (what a host validating the raw call reports): the path stays, the key names do not.
+      expect(issues(input([fragment("a", "b"), bad])).map((issue) => ({ path: issue.path, message: issue.message }))).toEqual([{ path: ["edits", 1], message: "Unknown field" }]);
+      expect(issues(input([fragment("a", "b")], { [word]: 1 })).map((issue) => issue.message)).toEqual(["Unknown field"]);
+      for (const value of [input([bad]), input([{ op: word, find: word }]), input([fragment("a", "b")], { [word]: 1 }), input([{ op: "section", section: 1, body: word }])]) {
+        expect(JSON.stringify(issues(value))).not.toContain(word);
+        const error = await Promise.resolve(host.harness.callRpc("saveTaskPlan", value)).then(() => null, (caught: unknown) => caught);
+        expect(String((error as Error | null)?.message ?? error)).not.toContain(word);
+      }
+    });
+
+    it("rejects every own key a batch does not name, at the edit and at the batch level, including inherited names and a JSON __proto__", () => {
+      const { task } = setup();
+      const issues = (value: unknown) => tasksRpcContract.saveTaskPlan.input.safeParse(value).error?.issues ?? [];
+      const wire = (text: string) => JSON.parse(text) as unknown;
+      const head = `"taskId":"${task.id}","baseVersion":1,"summary":"x","author":${JSON.stringify(agent)},"op":"batch"`;
+      expect(tasksRpcContract.saveTaskPlan.input.safeParse(wire(`{${head},"edits":[{"op":"fragment","find":"a","replace":"b"},{"op":"section","section":"S","body":"b"}]}`)).success).toBe(true);
+      for (const key of ["constructor", "toString", "hasOwnProperty", "__proto__", "zz_draft_marker"]) {
+        for (const value of [1, "text", { nested: true }, null]) {
+          const json = JSON.stringify(value);
+          // The key is an own property of the parsed object, as a JSON.parse of the wire text makes it.
+          const edit = wire(`{"op":"fragment","find":"a","replace":"b",${JSON.stringify(key)}:${json}}`);
+          expect(Object.keys(edit as object)).toContain(key);
+          expect(issues(wire(`{${head},"edits":[{"op":"section","section":"S","body":"b"},{"op":"fragment","find":"a","replace":"b",${JSON.stringify(key)}:${json}}]}`)), key).toEqual([expect.objectContaining({ path: ["edits", 1], message: "Unknown field" })]);
+          expect(issues(wire(`{${head},${JSON.stringify(key)}:${json},"edits":[{"op":"fragment","find":"a","replace":"b"}]}`)), key).toEqual([expect.objectContaining({ path: [], message: "Unknown field" })]);
+        }
+        const all = JSON.stringify(issues(wire(`{${head},"edits":[{"op":"section","section":"S","body":"b",${JSON.stringify(key)}:1}]}`)));
+        expect(all).not.toContain(key);
+      }
+    });
+
+    it("refuses a batch on a task without a plan, on a stale base and past the size limit, with the existing codes", () => {
+      const { plans, task, save } = setup();
+      expect(code(() => save({ op: "batch", baseVersion: 0, edits: [fragment("a", "b")] }))).toMatchObject({ code: "plan_invalid" });
+      expect(code(() => save({ op: "batch", baseVersion: 1, edits: [fragment("a", "b")] }))).toMatchObject({ code: "plan_conflict" });
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      expect(code(() => save({ op: "batch", baseVersion: 0, edits: [fragment("None.", "x")] }))).toMatchObject({ code: "plan_conflict" });
+      expect(code(() => save({ op: "batch", baseVersion: 1, edits: [fragment("None.", "x".repeat(300 * 1024)), fragment("x", "y")] }))).toMatchObject({ code: "plan_invalid" });
+      expect(code(() => save({ op: "batch", baseVersion: 1, summary: "", edits: [fragment("None.", "x")] }))).toMatchObject({ code: "plan_invalid" });
+      expect(plans.get(task.id)?.version).toBe(1);
+    });
+
+    it("leaves every row untouched when a later edit is invalid or an intermediate edit holds a secret", () => {
+      const host = setup();
+      const { save, plans, task } = host;
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      plans.submit(task.id, agent, "thr_reviewer");
+      const before = rows(host);
+      const secret = "ghp_" + "a".repeat(36);
+      expect(code(() => save({ op: "batch", baseVersion: 1, edits: [fragment("None.", "Low."), fragment("missing text", "x")] }))).toMatchObject({ code: "plan_invalid" });
+      expect(() => save({ op: "batch", baseVersion: 1, edits: [fragment("None.", `Low ${secret}`), fragment(`Low ${secret}`, "Low.")] })).toThrow(/secret|token/i);
+      expect(() => save({ op: "batch", baseVersion: 1, edits: [section(`Missing ${secret}`, "x")] })).toThrow(/Cannot save plan edit 1: detected GitHub token/);
+      expect(rows(host)).toEqual(before);
+    });
+
+    it("keeps the review and state handling of a single edit", () => {
+      const { plans, task, save } = setup();
+      save({ op: "replace", baseVersion: 0, body: BODY });
+      plans.submit(task.id, agent, "thr_reviewer");
+      expect(plans.get(task.id)?.state).toBe("in_review");
+      const result = save({ op: "batch", baseVersion: 1, edits: [fragment("None.", "Low.")] });
+      expect(result.plan.state).toBe("draft");
+      expect(plans.listReviews(task.id).at(-1)?.outcome).toBe("superseded");
+    });
+  });
+
   it("restores an earlier version as a new one", () => {
     const { plans, task, save } = setup();
     save({ op: "replace", baseVersion: 0, body: BODY });

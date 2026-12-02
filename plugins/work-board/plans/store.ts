@@ -10,6 +10,7 @@ import { isPaused, submitRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
 import {
+  applyPlanEdits,
   assertPlanText,
   PlanEditError,
   planAdvisory,
@@ -280,7 +281,8 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     }
 
     let body: string;
-    let op: PlanOp = input.op;
+    // A batch is stored as a rewrite: the history shows the whole diff, not the edits.
+    let op: PlanOp = input.op === "batch" ? "replace" : input.op;
     let target: string | null = null;
     try {
       if (input.op === "replace") {
@@ -289,6 +291,10 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       } else if (input.op === "section") {
         body = replaceSection(current!.body, input.section, input.body);
         target = input.section.trim();
+      } else if (input.op === "batch") {
+        // The edits are guarded before they run, so no error can echo an unguarded draft field; the result is saved as a rewrite.
+        input.edits.forEach((edit, index) => Object.values(edit).forEach((text) => assertNoSecrets(text, `plan edit ${index + 1}`)));
+        body = applyPlanEdits(current!.body, input.edits);
       } else if (input.op === "fragment") {
         body = replaceFragment(current!.body, input.find, input.replace);
         target = input.find.length > 200 ? `${input.find.slice(0, 200)}…` : input.find;
@@ -332,7 +338,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     closePendingReview(db, input.taskId, "superseded", by.name);
     const kind = {
       create: "new plan",
-      replace: "full rewrite",
+      replace: input.op === "batch" ? `batch edit (${input.edits.length} edits)` : "full rewrite",
       section: `section "${target}"`,
       fragment: "fragment",
       restore: `restored from ${target}`,
