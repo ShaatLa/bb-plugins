@@ -1115,8 +1115,12 @@ it("starts a card-mode child from the project template and refuses an exhausted 
   await writeFile(join(f.repo, "docs", "roles", "reader.md"), "Reader role.\n");
   f.git("add", "."); f.git("commit", "-m", "template");
   source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
-  const card = JSON.stringify({ task: { key: "EXA-1", description: "" }, project: { linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
-  await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nif [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_found"}}'; exit 1; fi\nprintf '%s' '${card}'\n`, { mode: 0o755 });
+  const card = JSON.stringify({ task: { id: "task_a", key: "EXA-1", description: "" }, plan: { version: 3, approvedVersion: 3, state: "approved" }, project: { linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
+  await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nif [ "$2" = plan ]; then
+  printf '%s' '{"requested":{"version":3},"section":"Build","body":"Implementation steps"}'
+  exit 0
+fi
+if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_found"}}'; exit 1; fi\nprintf '%s' '${card}'\n`, { mode: 0o755 });
   let used = 50, extra: number | null = null;
   const observedAt = Date.now() - 1000;
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
@@ -1148,7 +1152,19 @@ it("starts a card-mode child from the project template and refuses an exhausted 
   expect(brief).toContain("## Provider pace\ncodex:");
   expect(brief).not.toContain("terra-current");
 
+  Object.assign(f.policy, { planPartExperimentRole: "reader" });
+  const planned = [...args, "--plan-part", "Build"];
+  expect(await f.start({ ...f.request, args: planned, dryRun: true })).toMatchObject({
+    dryRun: true, experimentArm: "B", build: { brief: expect.stringContaining("## Routing\nRead the change") },
+  });
+  expect(await f.start({ ...f.request, args: planned })).toMatchObject({ experimentArm: "B", threadId: "thr_child" });
+  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({
+    experiment: { arm: "B", card: "EXA-1", planPartRequested: true },
+  }));
+  expect(await f.start({ ...f.request, args })).toMatchObject({ experimentArm: "B", threadId: "thr_child" });
+
   used = 96;
+  expect(await f.v2({ args: planned })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted" });
   expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "quota_exhausted", retryable: true, message: "codex weekly quota is 96% used (limit 95%). Retry after the window resets or choose another tier." });
   used = 90; extra = 96;
   // The 90% window has the higher pace; the limit still applies to the fuller 96% window.
@@ -1156,7 +1172,20 @@ it("starts a card-mode child from the project template and refuses an exhausted 
   expect(await f.v2({ args: ["--card", "EXA-404", ...args.slice(2)] })).toMatchObject({ outcome: "refused", reasonCode: "card_not_found", retryable: false });
   f.policy.templateFile = "";
   expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "invalid_builder_config", message: expect.stringContaining("set templateFile") });
-  expect(f.mint).toHaveBeenCalledOnce();
+  expect(f.mint).toHaveBeenCalledTimes(3);
+  expect(await f.report({ events: true })).toMatchObject({
+    projects: [{ experimentArms: [
+      { arm: "B", planPartRequested: false, starts: 1, refusals: 2 },
+      { arm: "B", planPartRequested: true, starts: 1, refusals: 1 },
+    ] }],
+    experimentEvents: [
+      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "quota_exhausted", childThreadId: null },
+      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "quota_exhausted", childThreadId: null },
+      { arm: "B", card: "EXA-1", planPartRequested: true, reason: "quota_exhausted", childThreadId: null },
+      { arm: "B", card: "EXA-1", planPartRequested: false, reason: "success", childThreadId: "thr_child" },
+      { arm: "B", card: "EXA-1", planPartRequested: true, reason: "success", childThreadId: "thr_child" },
+    ],
+  });
   const events = (await f.report({ events: true })).events ?? [];
   expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
 });

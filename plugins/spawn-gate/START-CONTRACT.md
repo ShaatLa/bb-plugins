@@ -204,7 +204,7 @@ Arguments after `--`, each at most once:
 --card KEY --role ROLE --tier TIER --effort LEVEL --task TEXT
 [--brief-file /absolute/path] [--consumers TEXT] [--boundary TEXT] [--reason TEXT]
 [--environment ENV_ID | --new-environment worktree [--base-branch BRANCH]]
-[--permission-mode accept-edits|auto|full]
+[--permission-mode accept-edits|auto|full] [--plan-part HEADING]
 ```
 
 The role is one word (`^[a-z][a-z0-9-]{0,31}$`). `--model` and `--provider` are
@@ -259,6 +259,46 @@ branch; otherwise the project default. It also sets
 `providerPolicy: {eligible:[{providerId, tier}]}`, so the brief gets the
 Provider pace section.
 
+### Approved plan parts
+
+Pass `--plan-part` with a Work Board heading or nested path such as
+`Build > Checks`. The selector is trimmed, limited to 500 characters, and
+must fit on one line without control characters. Spawn Gate requires the
+current plan version to be approved. It validates the section using
+`bb work-board plan show` at that exact version and puts this reference in
+the brief:
+
+    ## Approved plan part
+    Read this approved plan section before starting:
+        bb work-board plan show EXA-1 --version 3 --section 'Build > Checks'
+
+The command uses the canonical key and POSIX shell quoting for the selector.
+A selector starting with a dash uses `--section='…'`.
+
+Set `planPartExperimentRole` to the exact executor role to opt in per
+project. An empty string (the default) disables assignment. Card mode assigns
+eligible cards with a current approved plan by the parity of the first
+SHA-256 byte of the stable Work Board task ID (even A, odd B).
+
+- A validates the selector and keeps the existing brief.
+- B puts the generated reference and caller's `--task` text under separate
+  headings, `Approved plan part` and `Routing`. They replace `{task}` or
+  are appended if the template omits that content. Caller-supplied brief file,
+  consumers, boundary and reason content are omitted from the B brief.
+- Other Card-mode starts with the flag append the reference. Starts without the
+  flag keep the existing brief, including when an arm is assigned.
+
+Assigned starts and dry runs include `experimentArm` in the result. The
+arm follows the token into the consumed admission without changing the
+prompt marker. The report's per-project `experimentArms` groups real launch
+counts by `arm` and `planPartRequested`, with `starts` and `refusals` counts.
+For the comparison, use rows with `planPartRequested: true`.
+`report --events` adds `experimentEvents` with `timestamp`, `projectId`,
+`arm`, `card`, `planPartRequested`, `reason` and `childThreadId`.
+A successful start has `reason: "success"` and its child's thread ID.
+Failures after assignment have a reason and a null child ID. Dry runs and
+refusals before assignment are excluded from the experiment counts and events.
+
 | reasonCode | retryable | When |
 | --- | --- | --- |
 | `invalid_builder_config` | false | No Project Instructions source, no `templateFile` or no model tiers |
@@ -266,6 +306,9 @@ Provider pace section.
 | `invalid_template` | false | Missing file, front matter, unknown key or placeholder, bad pattern |
 | `card_not_found` / `wrong_project` | false | Unknown card / board project not linked to the launch project |
 | `board_unavailable` | true | Work Board did not answer |
+| `plan_not_approved` | false | No current approved plan |
+| `plan_part_not_found` | false | Work Board could not find the selected section |
+| `plan_unavailable` | true | Work Board could not verify the pinned section |
 | `unknown_tier` | false | Tier not in `modelTiers` |
 | `tier_not_allowed` | false | Not in the role's `tiers` |
 | `reason_required` | false | An `aboveTiers` tier without `--reason` |
@@ -330,7 +373,7 @@ regardless of the hint value.
 | Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
 | Pace policy or pinned pace rejects | over_pace | true |
 | Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
-| Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable` and `quota_exhausted` true, others false |
+| Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable`, `plan_unavailable` and `quota_exhausted` true, others false |
 | Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
 | Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |
 | Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |

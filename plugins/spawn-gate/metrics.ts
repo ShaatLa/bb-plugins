@@ -1,5 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { experimentArm, type ExperimentAssignment } from "./experiment";
 import { paceFallback, paceOverride, paceSource } from "./pace";
 
 const operation = z.enum(["start", "dry-run", "dispatch"]);
@@ -17,6 +18,9 @@ const projectReport = z.object({
   starts: z.number(),
   dryRuns: z.number(),
   blockedStarts: z.number(),
+  experimentArms: z.array(z.object({
+    arm: experimentArm, planPartRequested: z.boolean(), starts: z.number(), refusals: z.number(),
+  })).optional(),
   refusals: z.array(z.object({ operation, reason: z.string(), count: z.number() })),
 });
 const refusalEvent = z.object({
@@ -36,12 +40,17 @@ const paceEventFields = {
 const fallbackEvent = paceFallback.extend(paceEventFields);
 const overrideEvent = paceOverride.extend(paceEventFields);
 const paceReadingEvent = z.object({ ...paceEventFields, providers: z.array(paceSource) });
+const experimentEvent = z.object({
+  timestamp: z.iso.datetime(), projectId, arm: experimentArm, card: z.string(),
+  planPartRequested: z.boolean(), reason: z.string(), childThreadId: z.string().nullable(),
+});
 const reportOutput = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
   coverageStartedAt: z.iso.datetime(),
   projects: z.array(projectReport),
   events: z.array(refusalEvent).optional(),
+  experimentEvents: z.array(experimentEvent).optional(),
   fallbacks: z.array(fallbackEvent).optional(),
   overrides: z.array(overrideEvent).optional(),
   paceReadings: z.array(paceReadingEvent).optional(),
@@ -58,6 +67,8 @@ type RefusalEvent = z.infer<typeof refusalEvent>;
 type FallbackEvent = z.infer<typeof fallbackEvent>;
 type OverrideEvent = z.infer<typeof overrideEvent>;
 type MetricDetails = Partial<Pick<RefusalEvent, "parentThreadId" | "card" | "sourceCommit" | "stderr">> & {
+  experiment?: ExperimentAssignment;
+  childThreadId?: string;
   paceReadings?: z.infer<typeof paceSource>[];
   fallback?: z.infer<typeof paceFallback>;
   override?: z.infer<typeof paceOverride>;
@@ -75,6 +86,11 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     parentThreadId TEXT, card TEXT, sourceCommit TEXT, stderr TEXT
   );
   CREATE INDEX IF NOT EXISTS gate_refusal_events_timestamp ON gate_refusal_events(timestamp);
+  CREATE TABLE IF NOT EXISTS gate_experiment_events (
+    timestamp TEXT NOT NULL, projectId TEXT NOT NULL, arm TEXT NOT NULL, card TEXT NOT NULL,
+    planPartRequested INTEGER NOT NULL, reason TEXT NOT NULL, childThreadId TEXT
+  );
+  CREATE INDEX IF NOT EXISTS gate_experiment_events_timestamp ON gate_experiment_events(timestamp);
   CREATE TABLE IF NOT EXISTS gate_pace_decisions (
     timestamp TEXT NOT NULL, projectId TEXT NOT NULL, parentThreadId TEXT, card TEXT, sourceCommit TEXT,
     fromProviderId TEXT NOT NULL, toProviderId TEXT, pace REAL NOT NULL, threshold REAL NOT NULL, overrideReason TEXT,
@@ -105,6 +121,19 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     SELECT timestamp, projectId, operation, reason, parentThreadId, card, sourceCommit, stderr
     FROM gate_refusal_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
     ORDER BY timestamp DESC, rowid DESC`);
+  const insertExperiment = db.prepare("INSERT INTO gate_experiment_events VALUES (?, ?, ?, ?, ?, ?, ?)");
+  type ExperimentRange = [string, string, string | null, string | null];
+  type ExperimentEvent = z.infer<typeof experimentEvent>;
+  type ExperimentTotal = Omit<NonNullable<ProjectReport["experimentArms"]>[number], "planPartRequested">
+    & { projectId: string; planPartRequested: number };
+  const experimentTotals = db.prepare<ExperimentRange, ExperimentTotal>(`
+    SELECT projectId, arm, planPartRequested, sum(reason = 'success') AS starts, sum(reason <> 'success') AS refusals
+    FROM gate_experiment_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    GROUP BY projectId, arm, planPartRequested ORDER BY projectId, arm, planPartRequested`);
+  const experimentEvents = db.prepare<ExperimentRange, Omit<ExperimentEvent, "planPartRequested"> & { planPartRequested: number }>(`
+    SELECT timestamp, projectId, arm, card, planPartRequested, reason, childThreadId
+    FROM gate_experiment_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    ORDER BY timestamp DESC, rowid DESC`);
   const insertDecision = db.prepare(`INSERT INTO gate_pace_decisions
     (timestamp, projectId, parentThreadId, card, sourceCommit, fromProviderId, toProviderId, pace, threshold, overrideReason)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
@@ -125,10 +154,13 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     ORDER BY timestamp DESC, rowid DESC`);
   const recordMetric = db.transaction((projectId: string, operation: Operation, reason: string, {
     parentThreadId = null, card = null, sourceCommit = null, stderr = null,
-    fallback, override, paceReadings,
+    fallback, override, paceReadings, experiment, childThreadId,
   }: MetricDetails) => {
     const timestamp = new Date().toISOString();
     increment.run(timestamp.slice(0, 10), projectId, operation, reason);
+    if (experiment && operation === "start") {
+      insertExperiment.run(timestamp, projectId, experiment.arm, experiment.card, Number(experiment.planPartRequested), reason, childThreadId ?? null);
+    }
     if (reason !== "success") insertEvent.run(timestamp, projectId, operation, reason, parentThreadId, card, sourceCommit, stderr);
     if (reason === "success" && operation === "start") {
       if (paceReadings?.length) insertReadings.run(timestamp, projectId, parentThreadId, card, sourceCommit, JSON.stringify(paceReadings));
@@ -172,6 +204,12 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     }
     if (projectId && !projects.has(projectId)) throw new Error("Unknown project or no retained report data in this window");
     const eventRange = [`${from}T00:00:00.000Z`, `${to}T23:59:59.999Z`, projectId ?? null, projectId ?? null] as const;
+    for (const { projectId, planPartRequested, ...totals } of experimentTotals.all(...eventRange)) {
+      const project = projects.get(projectId) ?? addProject(projectId, projectId);
+      (project.experimentArms ??= []).push({ ...totals, planPartRequested: Boolean(planPartRequested) });
+    }
+    const armEvents = events ? experimentEvents.all(...eventRange).map(({ planPartRequested, ...event }) =>
+      ({ ...event, planPartRequested: Boolean(planPartRequested) })) : [];
     const fallbacks = events ? fallbackEvents.all(...eventRange) : [];
     const overrides = events ? overrideEvents.all(...eventRange) : [];
     const paceReadings = events ? readingEvents.all(...eventRange).map(({ providers, ...event }) =>
@@ -179,6 +217,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     return {
       from, to, coverageStartedAt, projects: [...projects.values()],
       ...(events ? { events: refusalEvents.all(...eventRange) } : {}),
+      ...(armEvents.length ? { experimentEvents: armEvents } : {}),
       ...(fallbacks.length ? { fallbacks } : {}),
       ...(overrides.length ? { overrides } : {}),
       ...(paceReadings.length ? { paceReadings } : {}),

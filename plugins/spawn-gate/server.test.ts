@@ -1,3 +1,4 @@
+import { createHash } from "node:crypto";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, readFile, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -456,4 +457,50 @@ it("configures card mode one field at a time and tells agents how to start a car
   expect(await h.harness.behavior.runCli(["instructions", "--project", PROJECT])).toMatchObject({ exitCode: 1, stderr: expect.stringContaining("Script or Card mode") });
   const read = await rpc("settings.read", null) as { projects: { values: { method: string; templateFile: string } }[] };
   expect(read.projects[0].values).toMatchObject({ method: "card", templateFile: ".bb/brief.md" });
+});
+
+it("sets the experiment role on one project and preserves it across unrelated writes", async () => {
+  const { harness } = await setup(false);
+  const key = "planPartExperimentRole";
+  const get = (projectId = PROJECT) => harness.behavior.callRpc("config.get", { projectId, key });
+  expect(await get()).toEqual({ [key]: "" });
+  const result = await harness.behavior.runCli(["config", "set", key, "executor", "--project", PROJECT]);
+  expect(JSON.parse(result.stdout)).toEqual({ [key]: "executor" });
+  await expect(harness.behavior.callRpc("config.set", { projectId: PROJECT, key, value: "invalid role" })).rejects.toThrow();
+  await harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { ttlMinutes: 20 } });
+  expect(await get()).toEqual({ [key]: "executor" });
+  expect(await get("proj_other")).toEqual({ [key]: "" });
+  expect(await harness.behavior.callRpc("config.set", { projectId: PROJECT, key, value: "" })).toEqual({ [key]: "" });
+});
+
+it("consumes tokens from the existing schema and transfers new arm data atomically", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", sdk: {
+    threads: { events: { list: async () => [] } },
+  } });
+  cleanups.push(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set("project-settings-v1", { enabled_proj_sample: true, method_proj_sample: "card" });
+  const db = bb.storage.database();
+  db.exec("CREATE TABLE admissions (thread TEXT PRIMARY KEY); INSERT INTO admissions VALUES ('thr_existing')");
+  db.exec("CREATE TABLE tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
+  const hash = (value: string) => createHash("sha256").update(value).digest("hex");
+  const save = (token: string) => db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)")
+    .run(hash(token), PROJECT, "thr_parent", hash(brief), Date.now() + TTL);
+  const legacyToken = "a".repeat(64), armedToken = "b".repeat(64);
+  save(legacyToken);
+  await plugin(bb);
+  save(armedToken);
+  db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(hash(armedToken), "B");
+  const dispatch = (id: string, token: string, suffix = "") =>
+    harness.registrations.hooks["message.dispatch"]!(makeMessageDispatchHookContext({
+      project: { id: PROJECT }, thread: { id, projectId: PROJECT }, initiator: "agent",
+      senderThreadId: "thr_parent", parentThreadId: "thr_parent",
+      input: { text: brief.replace("\n", "\nagent-admission v1 token=" + token + "\n") + suffix },
+    }));
+  expect((await dispatch("thr_existing", "")).action).toBe("proceed");
+  expect((await dispatch("thr_legacy", legacyToken)).action).toBe("proceed");
+  expect((await dispatch("thr_wrong", armedToken, " edited")).action).toBe("reject");
+  expect((await dispatch("thr_new", armedToken)).action).toBe("proceed");
+  expect((await dispatch("thr_replay", armedToken)).action).toBe("reject");
+  expect(db.prepare("SELECT thread, arm FROM gate_admission_arms").all()).toEqual([{ thread: "thr_new", arm: "B" }]);
+  expect(db.prepare("SELECT * FROM gate_token_arms").all()).toEqual([]);
 });

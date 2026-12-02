@@ -12,14 +12,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string> };
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string>; planPartExperimentRole?: string };
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled">;
 
 function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId: string, value: LaunchValues) => void }) {
   // Autosave sends the whole form, so leave out tiers that agents change one at a time.
-  const { enabled, modelTiers, ...settings } = project.values;
+  const { enabled, modelTiers, planPartExperimentRole, ...settings } = project.values;
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
   const lastChange = useRef(value);

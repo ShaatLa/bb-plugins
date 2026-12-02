@@ -6,6 +6,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { buildFromCard } from "./card";
+import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
@@ -45,7 +46,7 @@ export const startInput = z.object({
   machine: machineSetting.min(1).optional(), requiresHeavyLease: z.boolean().optional(),
 }).strict();
 const resultFields = { projectId, parentThreadId, sourceBranch: z.string().min(1), sourceCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
-  hostId: text.optional(), providerPace: paceReport.optional() };
+  hostId: text.optional(), experimentArm: experimentArm.optional(), providerPace: paceReport.optional() };
 export const startOutput = z.discriminatedUnion("dryRun", [
   z.object({ dryRun: z.literal(true), ...resultFields, build: buildSchema }).strict(),
   z.object({ dryRun: z.literal(false), ...resultFields, threadId: text }).strict(),
@@ -159,7 +160,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold) {
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
@@ -169,6 +170,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     const mode = request.dryRun ? "dry-run" : "start";
     let tracked = false, enteredMint = false, reason = "request_error";
     let sourceCommit: string | null = null;
+    let experiment: ExperimentAssignment | undefined;
     const diagnostics: { stderr: string; exitCode?: number | null } = { stderr: "" };
     const operation = async () => {
       signal.throwIfAborted();
@@ -198,6 +200,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         sourceCommit = source.commit;
         reason = "builder_error";
         const env = await builderEnvironment();
+        const board = (args: string[]) => execFileAsync(env.BB_CLI, ["work-board", ...args], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
+          .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; });
         let card: Awaited<ReturnType<typeof buildFromCard>>;
         try {
           card = await buildFromCard({
@@ -206,8 +210,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             readTemplate: path => readProcessInstructions(source, path, signal, "templateFile"),
             processFileExists: path => processFileExists(source, path, signal),
             // A failing bb --json command prints its error object on stdout.
-            showCard: key => execFileAsync(env.BB_CLI, ["work-board", "show", key, "--json", "--comments", "0"], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
-              .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; }),
+            showCard: key => board(["show", key, "--json", "--comments", "0"]),
+            showPlanPart: (key, version, part) => board(["plan", "show", key, "--version", String(version), "--section=" + part, "--json"]),
+            planPartExperimentRole: rules.planPartExperimentRole,
+            onAssignment: assignment => { experiment = assignment; },
           });
         } catch (error) {
           if (error instanceof StartRefusal) reason = error.reasonCode;
@@ -355,12 +361,13 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       signal.throwIfAborted();
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,
-        ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}) };
+        ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
+        ...(experiment ? { experimentArm: experiment.arm } : {}) };
       if (request.dryRun) return { dryRun: true as const, ...common, build };
       signal.throwIfAborted();
       reason = "admission_error";
       enteredMint = true;
-      const admission = await mint({ projectId: request.projectId, parentThreadId: request.parentThreadId, brief: build.brief });
+      const admission = await mint({ projectId: request.projectId, parentThreadId: request.parentThreadId, brief: build.brief, ...(experiment ? { experiment } : {}) });
       try {
         reason = "spawn_error";
         signal.throwIfAborted();
@@ -377,9 +384,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     try {
       const result = await next;
       const pace = result.dryRun ? undefined : result.providerPace;
-      record(request.projectId, mode, "success", pace ? {
-        fallback: pace.fallback, override: pace.override,
-        paceReadings: pace.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
+      record(request.projectId, mode, "success", pace || experiment ? {
+        fallback: pace?.fallback, override: pace?.override,
+        paceReadings: pace?.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
+        ...(experiment && !result.dryRun ? { experiment, childThreadId: result.threadId } : {}),
         parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
       } : undefined);
       return result;
@@ -394,6 +402,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         record(request.projectId, mode, signal.aborted ? "cancelled" : reason, {
           parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
           stderr: firstCode ? JSON.stringify({ reasonCode: firstCode }) : null,
+          ...(experiment && !request.dryRun ? { experiment } : {}),
         });
       }
       if ((!structured || enteredMint || signal.aborted) && error instanceof StartRefusal) throw new Error(error.message);

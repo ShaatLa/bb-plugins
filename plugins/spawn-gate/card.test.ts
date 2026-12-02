@@ -149,3 +149,69 @@ it("parses front matter and keeps literal braces", async () => {
   expect(renderBrief("One {consumers}\n\nTwo {{x}}\n\n{reason}", { consumers: "", reason: "" })).toBe("Two {x}\n");
   expect(parseTemplate(template(rules, 'JSON { "a": 1 } and {1}'), "t.md").body).toBe('JSON { "a": 1 } and {1}\n');
 });
+
+const approvedPlan = { version: 3, approvedVersion: 3, state: "approved" };
+const planCard = (id = "task_a", plan: unknown = approvedPlan) =>
+  card({ task: { id, key: "EXA-1", description: "**Done when:** it works" }, plan });
+const showPlanPart = async (_key: string, version: number, section: string) =>
+  JSON.stringify({ requested: { version }, section, body: "Private section text" });
+
+it("pins and quotes the selected plan heading even with the experiment disabled", async () => {
+  const part = "Build > Reviewer's checks";
+  const { build } = await buildFromCard(context([...base, "--plan-part", part], {
+    showCard: async () => planCard(),
+    showPlanPart: async (key, version, section) => {
+      expect([key, version, section]).toEqual(["EXA-1", 3, part]);
+      return showPlanPart(key, version, section);
+    },
+  }));
+  expect(build.brief).toMatch(/^marker v2/);
+  expect(build.brief).toContain("bb work-board plan show EXA-1 --version 3 --section 'Build > Reviewer'\\''s checks'");
+  expect(build.brief).toContain("## Task\nRead the change");
+  expect(build.brief).not.toContain("Private section text");
+});
+
+it("refuses unknown, unapproved and unverifiable plan parts with fixed codes", async () => {
+  const args = [...base, "--plan-part", "Build"];
+  for (const plan of [null, { ...approvedPlan, version: 4, state: "draft" }]) {
+    await refusal(buildFromCard(context(args, { showCard: async () => planCard("task_a", plan) })), "plan_not_approved", "current approved plan");
+  }
+  await refusal(buildFromCard(context(args, {
+    showCard: async () => planCard(), showPlanPart: async () => '{"ok":false,"error":{"code":"section_not_found"}}',
+  })), "plan_part_not_found", "matching section");
+  await refusal(buildFromCard(context(args, {
+    showCard: async () => planCard(), showPlanPart: async () => showPlanPart("EXA-1", 4, "Build"),
+  })), "plan_unavailable", "could not verify");
+  for (const selector of ["two\nlines", "heading\u0000", "h".repeat(501)]) {
+    await refusal(buildFromCard(context([...base, "--plan-part", selector])), "invalid_arguments", "one line");
+  }
+});
+
+it("assigns by canonical task ID and applies B routing only for opted-in plan-part starts", async () => {
+  const assignments: unknown[] = [];
+  const options = { planPartExperimentRole: "reader", showCard: async () => planCard(), showPlanPart,
+    onAssignment: (assignment: unknown) => assignments.push(assignment) };
+  const expected = (await buildFromCard(context(base))).build.brief;
+  expect((await buildFromCard(context(base, options))).build.brief).toBe(expected);
+  const a = await buildFromCard(context([...base, "--plan-part", "Build"], { ...options, showCard: async () => planCard("task_b") }));
+  expect(a.build.brief).toBe(expected);
+  const b = await buildFromCard(context(
+    ["--card", "OLD-1", ...base.slice(2), "--plan-part", "Build", "--brief-file", "unread", "--boundary", "Unused boundary"],
+    options,
+  ));
+  expect(b.build.brief).toContain("bb work-board plan show EXA-1 --version 3 --section 'Build'\n\n## Routing\nRead the change");
+  expect(b.build.brief).not.toContain("Unused boundary");
+  expect(assignments).toEqual([
+    { arm: "B", card: "EXA-1", planPartRequested: false },
+    { arm: "A", card: "EXA-1", planPartRequested: true },
+    { arm: "B", card: "EXA-1", planPartRequested: true },
+  ]);
+  const fallback = await buildFromCard(context([...base, "--plan-part", "Build"], {
+    ...options, planPartExperimentRole: "executor", readTemplate: async () => template(rules, "marker"),
+  }));
+  expect(fallback.build.brief).toMatch(/^marker\n\n## Approved plan part/);
+  expect(assignments).toHaveLength(3);
+  await refusal(buildFromCard(context([...base, "--brief-file", "relative"], {
+    ...options, showCard: async () => '{"ok":false,"error":{"code":"task_not_found"}}',
+  })), "invalid_brief_path", "absolute path");
+});

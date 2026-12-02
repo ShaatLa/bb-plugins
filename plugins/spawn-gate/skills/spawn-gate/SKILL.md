@@ -69,6 +69,20 @@ or `--new-environment worktree [--base-branch NAME]`, `--permission-mode`.
 Never pass `--model` or `--provider`. A refusal names its rule; fix the
 arguments or the card, not the template.
 
+Use `--plan-part "Build > Checks"` to select a section of the current
+approved Work Board plan. Spawn Gate validates it and pins the version in the
+child's brief. A project can opt its executor role into the experiment:
+
+```sh
+bb agent-spawn-gate config set planPartExperimentRole executor --project proj_example
+bb agent-spawn-gate report --project proj_example --events
+```
+
+Pass the flag on every launch in the comparison. A validates the selector
+and keeps the existing brief. B includes the pinned reference and the
+`--task` routing text. The report groups real starts and refusals by arm
+and whether the flag was supplied. Set the role to `''` to turn assignment off.
+
 ## Instruction mode and existing mint integrations
 
 Read and follow the current launch instructions first:

@@ -2,6 +2,8 @@ import { createHash, randomBytes } from "node:crypto";
 import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
+import { roleName } from "./card";
+import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
 import { migrateLegacyGate } from "./migration";
@@ -21,6 +23,7 @@ const projectValues = z.object({
   script: z.string().min(1).max(500), remote: z.string().max(2000).refine(isBuilderRemote, invalidRemote),
   branch: z.string().max(1024).refine(isBuilderBranch, invalidBranch),
   machine: machineSetting,
+  planPartExperimentRole: z.union([roleName, z.literal("")]),
   ttlMinutes: z.number().int().min(1).max(60), modelTiers,
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
@@ -29,7 +32,7 @@ const fieldInput = <K extends keyof ProjectValues>(key: K) =>
   z.object({ projectId: z.string(), key: z.literal(key), value: projectValues.shape[key] }).strict();
 const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("enabled"), fieldInput("method"), fieldInput("instruction"), fieldInput("script"),
-  fieldInput("instructionFile"), fieldInput("templateFile"),
+  fieldInput("instructionFile"), fieldInput("templateFile"), fieldInput("planPartExperimentRole"),
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
@@ -76,6 +79,7 @@ export default async function plugin(bb: BbPluginApi) {
     branch: String(config[`branch_${projectId}`] ?? ""),
     machine: String(config[`machine_${projectId}`] ?? ""),
     ttl: Number(config[`ttl_${projectId}`] ?? 10) * 60_000,
+    planPartExperimentRole: String(config[`planPartExperimentRole_${projectId}`] ?? ""),
     modelTiers: storedTiers(config[`modelTiers_${projectId}`]),
   });
   const view = (projectId: string) => { const { ttl, ...values } = policy(projectId); return { ...values, ttlMinutes: ttl / 60_000 }; };
@@ -83,7 +87,7 @@ export default async function plugin(bb: BbPluginApi) {
   const launchInstructions = (rules: ReturnType<typeof policy>, projectId: string, parentThreadId: string | null) => {
     const parent = parentThreadId ?? "<parent-thread-id>";
     if (rules.method === "card") {
-      return `Run bb agent-spawn-gate start --project ${projectId} --parent-thread ${parent} -- --card <KEY> --role <role> --tier <tier> --effort <level> --task "<text>" [--brief-file /absolute/path] [--consumers <text>] [--boundary <text>] [--reason <why>] [--environment <id> | --new-environment worktree [--base-branch <branch>]] [--permission-mode <mode>]. Spawn Gate builds the brief from the card and the project's template, and mints and submits the admission. Put --dry-run before -- to validate without minting or starting.`;
+      return `Run bb agent-spawn-gate start --project ${projectId} --parent-thread ${parent} -- --card <KEY> --role <role> --tier <tier> --effort <level> --task "<text>" [--brief-file /absolute/path] [--consumers <text>] [--boundary <text>] [--reason <why>] [--environment <id> | --new-environment worktree [--base-branch <branch>]] [--permission-mode <mode>] [--plan-part <heading>]. Spawn Gate builds the brief from the card and the project's template, and mints and submits the admission. Put --dry-run before -- to validate without minting or starting.`;
     }
     if (rules.method === "script") {
       return `Use this launch script: ${rules.script}. Run bb agent-spawn-gate start --project ${projectId} --parent-thread ${parent} -- <builder args>. The plugin resolves the project's launch source, runs the builder, and mints and submits the admission. Put --dry-run before -- to validate without minting or starting.`;
@@ -102,24 +106,44 @@ Use the configured workflow. Changing gate settings to get a child started chang
   });
   const db = bb.storage.database();
   db.exec(`CREATE TABLE IF NOT EXISTS admissions (thread TEXT PRIMARY KEY);
-    CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);`);
+    CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
   const metrics = await createMetrics(bb, db);
   const admitted = db.prepare("SELECT 1 FROM admissions WHERE thread = ?");
   const remember = db.prepare("INSERT OR IGNORE INTO admissions VALUES (?)");
+  const removeToken = db.prepare("DELETE FROM tokens WHERE digest = ?");
+  const removeTokenArm = db.prepare("DELETE FROM gate_token_arms WHERE digest = ?");
+  const revoke = db.transaction((token: string) => {
+    const digest = hash(token);
+    removeToken.run(digest);
+    removeTokenArm.run(digest);
+  });
   const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string) => {
+    const digest = hash(token);
     const result = db.prepare("DELETE FROM tokens WHERE digest = ? AND project = ? AND parent = ? AND brief = ? AND expires > ?")
-      .run(hash(token), project, parent, hash(brief), Date.now());
+      .run(digest, project, parent, hash(brief), Date.now());
     if (!result.changes) return false;
     remember.run(thread);
+    db.prepare("INSERT OR IGNORE INTO gate_admission_arms SELECT ?, arm FROM gate_token_arms WHERE digest = ?").run(thread, digest);
+    removeTokenArm.run(digest);
     return true;
   });
-  const mint = async ({ projectId, parentThreadId, brief }: { projectId: string; parentThreadId: string; brief: string }, verifySource?: () => Promise<void>) => {
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment) => {
+    const now = Date.now();
+    db.prepare("DELETE FROM gate_token_arms WHERE digest IN (SELECT digest FROM tokens WHERE expires <= ?)").run(now);
+    db.prepare("DELETE FROM tokens WHERE expires <= ?").run(now);
+    db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(digest, project, parent, hash(brief), expiresAt);
+    if (experiment) db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(digest, experiment.arm);
+  });
+  const mint = async ({ projectId, parentThreadId, brief, experiment }: {
+    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment;
+  }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    db.prepare("DELETE FROM tokens WHERE expires <= ?").run(Date.now());
-    db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(hash(token), projectId, parentThreadId, hash(brief), expiresAt);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment);
     const lines = brief.split("\n");
     lines.splice(1, 0, `agent-admission v1 token=${token}`);
     return { token, expiresAt, prompt: lines.join("\n") };
@@ -189,9 +213,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const start = createStart(bb, mint, policy, token => {
-    db.prepare("DELETE FROM tokens WHERE digest = ?").run(hash(token));
-  }, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold);
+  const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold);
   registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions });
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
