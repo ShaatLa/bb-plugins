@@ -1647,14 +1647,14 @@ describe("automatic In Review follows a reviewable PR", () => {
     expect(await f.poll("open", 1)).toBe("in_review");
   });
 
-  it("records the threads of the PR's environment as its authors, which outlive the PR", async () => {
+  it("does not record the threads of the PR's environment as its authors", async () => {
     const f = await reviewFixture();
     f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) =>
       (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_author" })));
-    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_author: { outcome: "available", pullRequest: { number: 42, title: "Work", state: "open", url, updatedAt: "2026-11-04T00:00:00.000Z" } } }));
+    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_author: { outcome: "available", pullRequest: { number: 42, title: "Work", state: "open", url, updatedAt: "2026-11-04T00:00:00.000Z" } } }))
     f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_author", title: "Worker", presetName: "Default", liveStatus: "working" });
     await f.poll("open", 1);
     await f.poll("merged", 1);
-    expect(f.bb.storage.database().prepare("SELECT identity, thread_id FROM pr_author_threads").all()).toEqual([{ identity: prIdentity({ repository: "example/service", number: 42 }), thread_id: "thr_author" }]);
+    expect(f.bb.storage.database().prepare("SELECT thread_id FROM pr_author_evidence").all()).toEqual([]);
   });
 });

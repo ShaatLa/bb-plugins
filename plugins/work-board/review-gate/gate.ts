@@ -9,17 +9,9 @@ import {
   type PrLink,
   type PrSnapshot,
 } from "../shared/git-sync";
-import { recordedPrAuthors } from "./authors";
+import { recordedPrAuthors, type PrAuthorSource } from "./authors";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
-
-/** Author threads resolved live by the caller; `failed` means the lookup could not be completed. */
-export interface GateAuthors {
-  failed: boolean;
-  /** The card's attached threads when the lookup started; the caller re-reads them before the move and fails the lookup if they changed. */
-  threads?: readonly string[];
-  byIdentity: ReadonlyMap<string, readonly string[]>;
-}
 
 export interface GateInput {
   task: { id: string; key: string; projectId: string };
@@ -28,7 +20,6 @@ export interface GateInput {
   progressLabel: string | null;
   /** The agent thread making the move; null when a caller checks the rule without one. */
   mover: string | null;
-  authors?: GateAuthors;
   now?: number;
 }
 
@@ -171,7 +162,10 @@ export function evaluateReviewGate(db: Database, input: GateInput): GateResult {
   const clauses: string[] = [];
   const prDetails: unknown[] = [];
   const remedies: string[] = [];
-  if (entries.size && input.authors?.failed) problems.push("could not resolve the PR's author threads; retry, or the owner can move the card");
+  // Authors come only from positive evidence (see authors.ts): the baseline and current explicit owners and self-declarations; a read that fails refuses the move instead of passing it with no author known.
+  const authorRecords = new Map<string, ReturnType<typeof recordedPrAuthors>>();
+  try { for (const entry of entries.values()) authorRecords.set(entry.identity, recordedPrAuthors(db, task.projectId, entry.identity)); }
+  catch { problems.push("could not resolve the PR's author threads; retry, or the owner can move the card"); }
   for (const entry of problems.length ? [] : entries.values()) {
     const name = `${entry.repository}#${entry.number}`;
     const { snapshot, error } = snapshotOf(entry.identity);
@@ -184,10 +178,8 @@ export function evaluateReviewGate(db: Database, input: GateInput): GateResult {
       if (snapshot.state === "merged") { headSource = "merged_snapshot"; head = snapshot.headSha; stale = false; }
       else if ((snapshot.state === "open" || snapshot.state === "draft") && !stale) { headSource = "open_snapshot"; head = snapshot.headSha; }
     } else if (mergeRecord) { headSource = "merge_evidence"; head = mergeRecord.evidence.head!; }
-    const live = input.authors?.byIdentity.get(entry.identity) ?? [];
-    const authors = new Map<string, "live" | "record">();
-    for (const thread of recordedPrAuthors(db, task.projectId, entry.identity)) authors.set(thread, "record");
-    for (const thread of live) authors.set(thread, "live");
+    const authors = new Map<string, PrAuthorSource>();
+    for (const { thread, source } of authorRecords.get(entry.identity) ?? []) authors.set(thread, source);
     const approvals = head === null ? [] : evidence.filter((row) =>
       (row.evidence.kind === "review" && row.evidence.verdict === "approve" || row.evidence.kind === "qa" && row.evidence.verdict === "pass")
       && row.evidence.pr === entry.number && same(row.evidence.head, head!));

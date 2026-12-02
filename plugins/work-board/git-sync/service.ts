@@ -1,7 +1,6 @@
 import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import { environmentPullRequests } from "./environment-prs";
 import { moveCardsToReview } from "./review-moves";
-import { recordPrAuthors } from "../review-gate/authors";
 import type { TasksApiStore } from "../api";
 import type { tasksRpcContract } from "../shared/contract";
 import { publishProjectsChanged, publishTasksChanged } from "../api";
@@ -288,14 +287,12 @@ export function createGitSyncService(
           /* Unavailable workers must not erase persistent links. */
         }
       }
-      const environmentThreads = new Map<string, Set<string>>();
       for (const link of links) {
         const environmentId = environments.get(link.threadId);
         if (!environmentId) continue;
         const members = environmentTasks.get(environmentId) ?? new Set<string>();
         members.add(link.taskId);
         environmentTasks.set(environmentId, members);
-        environmentThreads.set(environmentId, (environmentThreads.get(environmentId) ?? new Set<string>()).add(link.threadId));
       }
       if (!current()) return finish();
       phase = "environment PR read";
@@ -308,8 +305,6 @@ export function createGitSyncService(
         try {
           const parsed = parsePrUrl(result.pullRequest.url);
           const identity = prIdentity(parsed);
-          // The attached threads working in this PR's environment are its authors: kept even after the worktree is gone.
-          recordPrAuthors(db, projectId, identity, environmentThreads.get(environmentId) ?? []);
           if (!config.repositories.includes(parsed.repository)) continue;
           let text = references.get(identity);
           if (!text) {

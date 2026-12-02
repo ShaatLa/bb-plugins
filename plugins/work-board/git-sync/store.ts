@@ -17,6 +17,7 @@ import {
 import { prepareOverlaps } from "./overlap";
 import { touchAttention } from "../attention/ledger";
 import { recordPlanDebtEvent } from "../plan-debt/store";
+import { captureBaselineOwner } from "../review-gate/authors";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export function createGitSyncStore(db: Database) {
@@ -48,6 +49,8 @@ export function createGitSyncStore(db: Database) {
       // A link that becomes confirmed, from new or unconfirmed, is a plan-debt trigger of the card's open episode.
       const was = before ? prLinkSchema.parse(JSON.parse(before.payload)) : renamedFrom ?? null;
       if (link.confirmed && !link.excluded && !(was?.confirmed && !was.excluded)) recordPlanDebtEvent(db, link.taskId, `pr:${prIdentity(link)}`);
+      // The first explicit owner of a PR opened it: claimed once, in the transaction that writes the link. A later owner edit adds nothing durable.
+      if (link.ownerThreadId && !link.excluded) captureBaselineOwner(db, link.taskId, prIdentity(link), link.ownerThreadId);
       touchAttention(db, [link.taskId]);
       return link;
     })();

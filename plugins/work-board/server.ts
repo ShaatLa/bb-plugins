@@ -16,6 +16,7 @@ import { registerChecks } from "./checks/rpc";
 import { registerTasksCli } from "./cli";
 import { registerDelegation } from "./delegate";
 import { registerLifecycle } from "./lifecycle";
+import { registerPrContributorTool } from "./review-gate/contributor-tool";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
 import { planDebtService } from "./plan-debt/service";
@@ -64,6 +65,8 @@ export default async function plugin(bb: BbPluginApi) {
   planDebtService(bb, store.tasks).register();
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.
   checkOutbox(bb, store).register();
+  // Optional self-declaration of PR contribution. No `agents.configure` here on purpose: a configure callback would replace the plugin's skill selection.
+  registerPrContributorTool(bb, store);
   // Read when a provider session starts, so only threads started or resumed after install see it.
   bb.agents.contributeInstructions(({ projectId }) =>
     store.tasks.listProjects().some((project) => project.linkedBbProjectId === projectId)

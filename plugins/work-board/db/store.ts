@@ -11,8 +11,8 @@ import { leaveQueue, notifyStartQueueAttachmentChanged, onStatusChange as queueS
 import { epicTasksInWork, prSettled, projectPolicies, queuedWaiting, staleRows, staleStatusObservations as observeStaleStatus } from "../attention/observe";
 import { closeTaskOccurrences, markTrackerDirty, touchAttention } from "../attention/ledger";
 import { endPauses } from "../pause/store";
-import { recordPrAuthors } from "../review-gate/authors";
-import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateAuthors, type GateDecision, type GateResult } from "../review-gate/gate";
+import { copyPrEvidence } from "../review-gate/authors";
+import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
 import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
@@ -1641,7 +1641,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   /** The Done rule for an agent move; null when the project does not gate it. Reads only. */
-  function reviewGate(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null; authors?: GateAuthors } = {}): GateResult | null {
+  function reviewGate(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null } = {}): GateResult | null {
     if (!reviewGateApplies(task, target, project, source)) return null;
     const progress = effectiveInProgressStatus(project);
     const statuses = project.statuses ?? DEFAULT_TASK_STATUSES;
@@ -1656,23 +1656,16 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         });
       }
     }
-    // The authors were read before this transaction: threads attached since then may be authors too, so the lookup counts as failed.
-    let authors = context.authors;
-    if (authors?.threads) {
-      const now = new Set(listTaskThreads(task.id).map((attached) => attached.threadId));
-      if (now.size !== authors.threads.length || authors.threads.some((id) => !now.has(id))) authors = { ...authors, failed: true };
-    }
     return evaluateReviewGate(db, {
       task: { id: task.id, key: task.key, projectId: task.projectId },
       targetLabel: statusLabel(target, statuses),
       progressStatus: progress ?? null,
       progressLabel: progress ? statusLabel(progress, statuses) : null,
       mover: context.mover ?? null,
-      ...(authors ? { authors } : {}),
     });
   }
 
-  function reviewGateRefusal(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null; authors?: GateAuthors } = {}): string | null {
+  function reviewGateRefusal(task: Task, target: string, project = requireProject(task.projectId), source = project, context: { mover?: string | null } = {}): string | null {
     return reviewGate(task, target, project, source, context)?.refusal ?? null;
   }
 
@@ -1816,7 +1809,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   const scheduleTemplate = db.prepare("SELECT 1 FROM task_schedules WHERE template_task_id=?");
 
   const moveTaskToProjectTransaction = db.transaction(
-    (id: string, projectId: string, agentThreadId?: string | null, gateAuthors?: (taskId: string) => GateAuthors | undefined): MoveTaskToProjectResult => {
+    (id: string, projectId: string, agentThreadId?: string | null): MoveTaskToProjectResult => {
       const root = requireTask(id);
       const target = requireProject(projectId);
       if (root.projectId === target.id) return { task: root, moved: [] };
@@ -1836,7 +1829,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           }
         }
         const planRefusal = gateRefusal(task, task.status, source, target);
-        const gate = planRefusal || !agentThreadId ? null : reviewGate(task, task.status, target, source, { mover: agentThreadId, authors: gateAuthors?.(task.id) });
+        const gate = planRefusal || !agentThreadId ? null : reviewGate(task, task.status, target, source, { mover: agentThreadId });
         const refusal = planRefusal ?? gate?.refusal;
         if (refusal) {
           const message = `${refusal}; the whole family stays in ${source.prefix} because of ${task.key}`;
@@ -1934,6 +1927,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         syncPlanDebt(db, task.id);
         return { previousKey: task.key, task: requireTask(task.id) };
       });
+      copyPrEvidence(db, source.id, target.id, moving.map((task) => task.id));
       return { task: requireTask(root.id), moved };
     },
   );
@@ -1942,9 +1936,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     id: string,
     projectId: string,
     agentThreadId?: string | null,
-    gateAuthors?: (taskId: string) => GateAuthors | undefined,
   ): MoveTaskToProjectResult {
-    return moveTaskToProjectTransaction(id, projectId, agentThreadId, gateAuthors);
+    return moveTaskToProjectTransaction(id, projectId, agentThreadId);
   }
 
   function renormalizeColumn(
@@ -2940,7 +2933,6 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     reviewGateRefusal,
     reviewGate,
     reviewGateApplies,
-    recordPrAuthors: (projectId: string, identity: string, threadIds: Iterable<string>) => recordPrAuthors(db, projectId, identity, threadIds),
     recordReviewGateDecision: (decision: GateDecision) => recordReviewGateDecision(db, decision),
     archiveFamily,
     moveTaskToProject: moveTaskToProjectHooked,

@@ -1455,6 +1455,25 @@ export const MIGRATIONS = [
    );`,
   // A confirmed enqueue is not a delivery: `admitted_at` (the recipient's turn took it) says it was read, `withdrawn_at` that it was removed or found gone unread.
   `ALTER TABLE wns_reminders ADD COLUMN withdrawn_at TEXT;`,
+  // Authorship of a PR is positive evidence only (review-gate/authors.ts): the first explicit owner (a durable baseline, claimed once per project and PR),
+  // the owner a link has now (read live, never stored) and a thread's own declaration through the native tool.
+  // Every `pr_author_threads` row is retired: it recorded that a thread shared a checkout of the PR, which is not authorship. Gate decisions and review receipts keep their text.
+  // The baseline is seeded from the valid explicit owners of the links that are not excluded; a malformed owner id is skipped, so it never becomes a known author.
+  `CREATE TABLE IF NOT EXISTS pr_author_evidence (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     identity TEXT NOT NULL,
+     thread_id TEXT NOT NULL CHECK (thread_id GLOB 'thr_*'),
+     source TEXT NOT NULL CHECK (source IN ('baseline','declared')),
+     actor TEXT, at TEXT NOT NULL,
+     PRIMARY KEY(project_id, identity, thread_id, source)
+   );
+   DELETE FROM pr_author_threads;
+   INSERT OR IGNORE INTO pr_author_evidence(project_id, identity, thread_id, source, actor, at)
+   SELECT t.project_id, l.identity, l.owner, 'baseline', NULL, strftime('%Y-%m-%dT%H:%M:%fZ','now')
+   FROM (SELECT task_id, identity,
+           CASE WHEN json_valid(payload) THEN json_extract(payload,'$.ownerThreadId') END AS owner,
+           CASE WHEN json_valid(payload) THEN COALESCE(json_extract(payload,'$.excluded'),0) END AS excluded FROM task_pr_links) l
+   JOIN tasks t ON t.id=l.task_id WHERE l.excluded=0 AND typeof(l.owner)='text' AND l.owner GLOB 'thr_*';`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

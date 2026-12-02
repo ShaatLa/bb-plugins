@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
-import { backfillApprovalComments } from "../db/schema";
-import { prIdentity, prSnapshotSchema } from "../shared/git-sync";
-import { recordPrAuthors } from "./authors";
+import { backfillApprovalComments, initializeTasksSchema, MIGRATIONS } from "../db/schema";
+import { createGitSyncStore } from "../git-sync/store";
+import { prIdentity, prLinkSchema, prSnapshotSchema } from "../shared/git-sync";
+import { declarePrContributor, recordedPrAuthors } from "./authors";
+import { PR_CONTRIBUTOR_TOOL, registerPrContributorTool } from "./contributor-tool";
+import plugin from "../server";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => { await Promise.all(hosts.splice(0).map((host) => host.harness.dispose())); });
@@ -40,8 +43,8 @@ function fixture(repositories = ["owner/repo"]) {
   const approve = (number: number | undefined, head: string, thread: string, verdict = "approve", extra: Record<string, unknown> = { recordedByThread: thread }) =>
     comment({ kind: "review", ...(number ? { pr: number } : {}), head, verdict, thread, ...extra });
   const merge = (number: number, head = H1) => comment({ kind: "merge", pr: number, head, merge: H2 });
-  const gate = (authors?: { failed: boolean; byIdentity: Map<string, string[]> }, mover: string | null = MOVER) =>
-    store.tasks.reviewGate(store.tasks.getTask(task.id)!, "done", undefined, undefined, { mover, authors })!;
+  const gate = (mover: string | null = MOVER) =>
+    store.tasks.reviewGate(store.tasks.getTask(task.id)!, "done", undefined, undefined, { mover })!;
   const decisions = () => db.prepare<[], { path: string; result: string; detail: string }>("SELECT path, result, detail FROM review_gate_decisions ORDER BY id").all();
   return { ...host, store, db, project, task, addLink, addSnapshot, comment, approve, merge, gate, decisions };
 }
@@ -135,7 +138,7 @@ describe("Done gate: card that delivers PRs (path A)", () => {
     f.approve(12, H1, MOVER);
     expect(f.gate().refusal).toContain(`approved only by you (${MOVER})`);
     f.approve(12, H1, "thr_author");
-    recordPrAuthors(f.db, f.project.id, identity, ["thr_author"]);
+    declarePrContributor(f.db, f.project.id, identity, "thr_author");
     expect(f.gate().refusal).toContain("approved only by an author thread");
     expect(f.gate().refusal).toContain(`--kind review --pr 12 --head ${H1} --verdict approve --thread <its own id>`);
   });
@@ -231,28 +234,28 @@ describe("Done gate: card that delivers PRs (path A)", () => {
 
   it("excludes a known author, and only the known ones (best effort)", () => {
     const f = fixture();
-    const identity = f.addLink(12);
+    const identity = f.addLink(12, { ownerThreadId: "thr_owner" });
     f.addSnapshot(12);
-    f.approve(12, H1, "thr_live");
-    const live = { failed: false, byIdentity: new Map([[identity, ["thr_live"]]]) };
-    expect(f.gate(live).refusal).toContain("approved only by an author thread (thr_live)");
-    expect(f.gate().refusal).toBeNull(); // an author seen by nobody is not excluded
-    recordPrAuthors(f.db, f.project.id, identity, ["thr_recorded"]);
-    f.approve(12, H1, "thr_recorded");
-    const both = f.gate(live);
-    expect(both.refusal).toContain("approved only by an author thread (thr_live, thr_recorded)");
-    expect(both.decision.detail).toMatchObject({ prs: [{ authorsKnown: 2, authors: expect.arrayContaining([{ thread: "thr_live", source: "live" }, { thread: "thr_recorded", source: "record" }]) }] });
-    // The second author never recorded: its approval still qualifies. This is the documented limit.
+    f.approve(12, H1, "thr_owner");
+    expect(f.gate().refusal).toContain("approved only by an author thread (thr_owner)"); // the link's explicit owner opened the PR
+    declarePrContributor(f.db, f.project.id, identity, "thr_declared");
+    f.approve(12, H1, "thr_declared");
+    const both = f.gate();
+    expect(both.refusal).toContain("approved only by an author thread (thr_owner, thr_declared)");
+    expect(both.decision.detail).toMatchObject({ prs: [{ authorsKnown: 2, authors: expect.arrayContaining([{ thread: "thr_owner", source: "owner" }, { thread: "thr_declared", source: "declared" }]) }] });
+    // A writer nobody recorded is unknown to the gate: its approval still qualifies. This is the documented limit.
     f.approve(12, H1, "thr_unrecorded");
-    expect(f.gate(live).clause).toBe("review: #12 approve@1111111 by thr_unrecorded");
+    expect(f.gate().clause).toBe("review: #12 approve@1111111 by thr_unrecorded");
   });
 
-  it("refuses when the live author lookup failed", () => {
+  it("refuses when the author records cannot be read", () => {
     const f = fixture();
     f.addLink(12);
     f.addSnapshot(12);
     f.approve(12, H1, "thr_reviewer");
-    expect(f.gate({ failed: true, byIdentity: new Map() }).refusal).toContain("could not resolve the PR's author threads; retry, or the owner can move the card");
+    expect(f.gate().refusal).toBeNull();
+    f.db.exec("DROP TABLE pr_author_evidence");
+    expect(f.gate().refusal).toContain("could not resolve the PR's author threads; retry, or the owner can move the card");
   });
 });
 
@@ -328,7 +331,7 @@ describe("Done gate: an approval counts only when its reviewer recorded it", () 
     expect(f.gate().refusal).toContain(`the approval for ${MOVER} cannot count: ${MOVER} is you; ask an independent reviewer`);
     expect(f.gate().refusal).toContain("For #12: ask an independent reviewer thread");
     expect(f.gate().refusal).not.toContain("ask thr_mover to run");
-    recordPrAuthors(f.db, f.project.id, identity, ["thr_author"]);
+    declarePrContributor(f.db, f.project.id, identity, "thr_author");
     f.approve(12, H1, "thr_author", "approve", { recordedByThread: MOVER });
     expect(f.gate().refusal).toContain("the approval for thr_author cannot count: thr_author is an author thread of this PR; ask an independent reviewer");
     const b = fixture();
@@ -387,53 +390,18 @@ describe("Done gate through the API", () => {
     expect(f.decisions()).toHaveLength(2);
   });
 
-  it("learns authors live, keeps them after the worktree is gone, and refuses when the lookup fails", async () => {
+  it("ignores worktrees and environments: a reader sharing the PR's checkout counts, and an outage changes nothing", async () => {
     const f = fixture();
-    f.addLink(12);
+    f.addLink(12, { ownerThreadId: "thr_lead" });
     f.addSnapshot(12);
-    f.approve(12, H1, "thr_author");
-    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_author", title: "Worker", presetName: "Default", liveStatus: "working" });
-    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, environmentId: "env_a" }));
-    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_a: { outcome: "available", pullRequest: { number: 12, title: "Work", state: "merged", url: "https://github.com/owner/repo/pull/12", updatedAt: new Date().toISOString() } } }));
-    await expect(move(f)).rejects.toThrow(/approved only by an author thread \(thr_author\)/);
-    expect(f.db.prepare("SELECT thread_id FROM pr_author_threads").all()).toEqual([{ thread_id: "thr_author" }]);
-    f.harness.sdk.stub("threads.get", async () => { throw Object.assign(new Error("gone"), { code: "thread_not_found" }); });
-    await expect(move(f)).rejects.toThrow(/approved only by an author thread/);
-    f.harness.sdk.stub("threads.get", async () => { throw new Error("unavailable"); });
-    await expect(move(f)).rejects.toThrow(/could not resolve the PR's author threads/);
-    expect(f.decisions().map((row) => row.result)).toEqual(["refused", "refused", "refused"]);
-  });
-});
-
-describe("Done gate: the live author lookup", () => {
-  const move = (f: ReturnType<typeof fixture>) => f.harness.callRpc("updateTask", { taskId: f.task.id, agentThreadId: MOVER, status: "done" });
-  const attach = (f: ReturnType<typeof fixture>, threadId: string) =>
-    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId, title: "Worker", presetName: "Default", liveStatus: "working" });
-
-  it("fails the lookup, and so refuses, when an available PR's URL cannot be read", async () => {
-    const f = fixture();
-    f.addLink(12); f.addSnapshot(12); f.approve(12, H1, "thr_reviewer");
-    attach(f, "thr_worker");
-    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, environmentId: "env_a" }));
-    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_a: { outcome: "available", pullRequest: { number: 12, title: "Work", state: "merged", url: "not a url", updatedAt: new Date().toISOString() } } }));
-    await expect(move(f)).rejects.toThrow(/could not resolve the PR's author threads/);
-    expect(f.decisions().map((row) => row.result)).toEqual(["refused"]);
-  });
-
-  it("refuses when the card's threads changed while the lookup ran, and passes on the retry", async () => {
-    const f = fixture();
-    f.addLink(12); f.addSnapshot(12); f.approve(12, H1, "thr_reviewer");
-    attach(f, "thr_worker");
-    let late = true;
-    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
-      if (late) { late = false; attach(f, "thr_late"); }
-      return makeThreadResponse({ id: threadId, environmentId: "env_a" });
-    });
-    f.harness.sdk.stub("plugins.callRpc", async () => ({ env_a: { outcome: "absent" } }));
-    await expect(move(f)).rejects.toThrow(/could not resolve the PR's author threads; retry/);
-    expect(f.store.tasks.getTask(f.task.id)!.status).toBe("in_progress");
-    expect(f.decisions().map((row) => row.result)).toEqual(["refused"]);
+    f.approve(12, H1, "thr_reader");
+    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_reader", title: "Reader", presetName: "Default", liveStatus: "working" });
+    const read = vi.fn(async () => { throw new Error("unavailable"); });
+    f.harness.sdk.stub("threads.get", read);
+    f.harness.sdk.stub("threads.list", read);
+    f.harness.sdk.stub("plugins.callRpc", read);
     await move(f);
+    expect(read).not.toHaveBeenCalled();
     expect(f.store.tasks.getTask(f.task.id)!.status).toBe("done");
   });
 });
@@ -530,5 +498,248 @@ describe("Done gate: the statuses the owner allows an agent's Done from", () => 
     expect(f.decisions().map((row) => [row.path, row.result])).toEqual([["S", "refused"]]);
     await f.harness.callRpc("moveTaskToProject", input);
     expect(f.store.tasks.getTask(f.task.id)!.projectId).toBe(target.id);
+  });
+});
+
+describe("Done gate: authors are positive evidence, not shared checkouts", () => {
+  const LEAD = "thr_lead";
+  const READERS = ["thr_reader_1", "thr_reader_2", "thr_reader_3"];
+  /** The database as the previous release left it: checkout-only author marks, and none of the new evidence. */
+  const legacy = (f: ReturnType<typeof fixture>, identity: string, threads: string[]) => {
+    f.db.exec("DELETE FROM pr_author_evidence");
+    f.db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+    for (const thread of threads) f.db.prepare("INSERT INTO pr_author_threads(project_id, identity, thread_id, first_seen_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z')").run(f.project.id, identity, thread);
+    f.db.prepare("INSERT INTO review_gate_decisions(at, task_id, mover, path, result, detail) VALUES ('2026-12-01T00:00:00.000Z', ?, ?, 'A', 'refused', '{\"old\":true}')").run(f.task.id, MOVER);
+  };
+  const migrate = (f: ReturnType<typeof fixture>) => initializeTasksSchema(f.db);
+  const save = (f: ReturnType<typeof fixture>, number: number, over: Record<string, unknown> = {}, taskId = f.task.id) => {
+    const now = new Date().toISOString();
+    return createGitSyncStore(f.db).saveLink(prLinkSchema.parse({ taskId, provider: "github", host: "github.com", repository: "owner/repo", number, url: `https://github.com/owner/repo/pull/${number}`,
+      remoteId: null, role: "delivers", part: null, source: "manual", confirmed: true, excluded: false, createdAt: now, updatedAt: now, ...over }));
+  };
+  const rows = (f: ReturnType<typeof fixture>) => f.db.prepare("SELECT thread_id, source FROM pr_author_evidence ORDER BY thread_id, source").all();
+
+  it("passes the three self-recorded readers of a legacy PR and still refuses its owner after the migration", () => {
+    const f = fixture();
+    const identity = f.addLink(12, { ownerThreadId: LEAD });
+    f.addLink(13, { ownerThreadId: "thr_gone", excluded: true });
+    f.addSnapshot(12);
+    legacy(f, identity, [LEAD, ...READERS]);
+    for (const reader of READERS) f.approve(12, H1, reader);
+    migrate(f);
+    expect(f.db.prepare("SELECT thread_id FROM pr_author_threads").all()).toEqual([]);
+    expect(rows(f)).toEqual([{ thread_id: LEAD, source: "baseline" }]); // only a non-excluded link seeds the baseline
+    expect(f.db.prepare("SELECT detail FROM review_gate_decisions").all()).toEqual([{ detail: '{"old":true}' }]); // history is not rewritten
+    const passed = f.gate();
+    expect(passed.refusal).toBeNull();
+    expect(passed.decision.detail).toMatchObject({ prs: [{ authors: [{ thread: LEAD, source: "baseline" }], qualifying: expect.arrayContaining([expect.any(String)]) }] });
+    f.db.prepare("DELETE FROM comments WHERE evidence IS NOT NULL").run();
+    f.approve(12, H1, LEAD);
+    expect(f.gate().refusal).toContain(`approved only by an author thread (${LEAD})`);
+  });
+
+  it("skips a malformed owner when it seeds the baseline", () => {
+    const f = fixture();
+    const identity = f.addLink(12, { ownerThreadId: "not-a-thread" });
+    f.addLink(13, { ownerThreadId: "thr_ok" });
+    legacy(f, identity, []);
+    migrate(f);
+    expect(f.db.prepare("SELECT identity, thread_id FROM pr_author_evidence").all()).toEqual([{ identity: prIdentity({ repository: "owner/repo", number: 13 }), thread_id: "thr_ok" }]);
+    expect(() => f.db.prepare("INSERT INTO pr_author_evidence(project_id, identity, thread_id, source, at) VALUES (?, 'x', 'bad', 'baseline', 'now')").run(f.project.id)).toThrow();
+  });
+
+  it("claims the first explicit owner once: relink, unlink and relink, and handover add nothing durable", () => {
+    const f = fixture();
+    f.addSnapshot(12);
+    save(f, 12, { ownerThreadId: "thr_first" });
+    save(f, 12, { ownerThreadId: "thr_second" }); // a handover by relink
+    save(f, 12, { ownerThreadId: "thr_second", excluded: true, confirmed: false, role: "related" }); // unlink
+    save(f, 12, { ownerThreadId: "thr_third" }); // relink with another owner
+    expect(rows(f)).toEqual([{ thread_id: "thr_first", source: "baseline" }]);
+    f.approve(12, H1, "thr_first"); f.approve(12, H1, "thr_third");
+    expect(f.gate().refusal).toContain("approved only by an author thread (thr_first, thr_third)"); // the baseline, and the routing owner for as long as it stands
+    // The routing owner is read live: correcting it leaves no permanent evidence, but the first owner stays.
+    save(f, 12, { ownerThreadId: "thr_first" });
+    expect(f.gate().clause).toBe("review: #12 approve@1111111 by thr_third");
+    expect(f.gate().decision.detail).toMatchObject({ prs: [{ authors: [{ thread: "thr_first", source: "baseline" }] }] });
+    save(f, 12, { ownerThreadId: "thr_first", excluded: true, confirmed: false, role: "related" }); // an excluded link's owner no longer counts as current
+    save(f, 12, { ownerThreadId: "thr_first" });
+    expect(rows(f)).toEqual([{ thread_id: "thr_first", source: "baseline" }]);
+  });
+
+  it("a PR first linked without an owner takes the first owner that a later link names", () => {
+    const f = fixture();
+    save(f, 12);
+    expect(rows(f)).toEqual([]);
+    save(f, 12, { ownerThreadId: "thr_later" });
+    save(f, 12, { ownerThreadId: "thr_after" });
+    expect(rows(f)).toEqual([{ thread_id: "thr_later", source: "baseline" }]);
+  });
+
+  it("refuses a contributor labeled Reader, keeps the mover out, and knows no one without evidence", () => {
+    const f = fixture();
+    const identity = f.addLink(12);
+    f.addSnapshot(12);
+    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_labeled", title: "Reader", presetName: "Default", liveStatus: "working" });
+    f.approve(12, H1, "thr_labeled");
+    expect(f.gate().clause).toBe("review: #12 approve@1111111 by thr_labeled (no author known)"); // missing provenance: the existing best-effort result
+    declarePrContributor(f.db, f.project.id, identity, "thr_labeled"); // an ownerless PR still takes a self-declaration
+    expect(f.gate().refusal).toContain("approved only by an author thread (thr_labeled)");
+    f.approve(12, H1, MOVER);
+    expect(f.gate().refusal).toContain(`approved only by an author thread (thr_labeled, ${MOVER})`); // the mover's own approval never counts
+    expect(f.gate("thr_other").refusal).toBeNull(); // for any other mover it is an independent one
+  });
+
+  it("does not take a head other than the final one, or a proxied record, from a reader", () => {
+    const f = fixture();
+    f.addLink(12, { ownerThreadId: LEAD });
+    f.addSnapshot(12);
+    f.approve(12, H2, "thr_reader_1"); // stale head
+    f.approve(12, H1, "thr_reader_2", "approve", { recordedByThread: LEAD }); // recorded by someone else
+    expect(f.gate().refusal).toContain("owner/repo#12 (head 1111111)");
+    expect(f.gate().refusal).toContain("thr_reader_2 must record its own review");
+    f.approve(12, H1, "thr_reader_2");
+    expect(f.gate().refusal).toBeNull();
+  });
+
+  it("keys authors by PR: another repository's PR with the same number, and a second delivery PR, are separate", () => {
+    const f = fixture(["owner/repo", "owner/other"]);
+    f.addLink(12, { ownerThreadId: LEAD }); f.addLink(13);
+    f.addSnapshot(12); f.addSnapshot(13);
+    f.approve(12, H1, LEAD); f.approve(13, H1, LEAD); // the owner of #12 is no author of #13
+    const result = f.gate();
+    expect(result.refusal).toContain(`owner/repo#12 (head 1111111): approved only by an author thread (${LEAD})`);
+    expect(result.refusal).not.toContain("owner/repo#13");
+    declarePrContributor(f.db, f.project.id, prIdentity({ repository: "owner/other", number: 12 }), "thr_reader"); // not this PR
+    f.approve(12, H1, "thr_reader");
+    expect(f.gate().refusal).toBeNull();
+  });
+
+  it("an unreadable author record refuses through the API with a retryable message", async () => {
+    const f = fixture();
+    f.addLink(12); f.addSnapshot(12); f.approve(12, H1, "thr_reader");
+    f.db.exec("DROP TABLE pr_author_evidence");
+    await expect(f.harness.callRpc("updateTask", { taskId: f.task.id, agentThreadId: MOVER, status: "done" })).rejects.toThrow(/could not resolve the PR's author threads; retry/);
+    expect(f.store.tasks.getTask(f.task.id)!.status).toBe("in_progress");
+  });
+
+  it("carries the durable evidence of the PRs a moved card family links, and nothing else", () => {
+    const f = fixture();
+    const destination = f.store.tasks.createProject({ name: "Destination", prefix: "DST", color: "red" });
+    const id12 = f.addLink(12, { ownerThreadId: LEAD }); const id13 = f.addLink(13);
+    save(f, 12, { ownerThreadId: LEAD }); // claims the baseline
+    declarePrContributor(f.db, f.project.id, id12, "thr_declared");
+    declarePrContributor(f.db, f.project.id, id13, "thr_other_pr");
+    const bystander = f.store.tasks.createTask({ projectId: f.project.id, title: "Stays", status: "todo" });
+    save(f, 13, { ownerThreadId: "thr_stays" }, bystander.id); // a card that stays keeps its own evidence; this PR is linked by the family too
+    f.db.prepare("DELETE FROM task_pr_links WHERE task_id=? AND identity=?").run(f.task.id, id13);
+    declarePrContributor(f.db, destination.id, id12, "thr_in_destination");
+    f.db.prepare("INSERT INTO pr_author_evidence(project_id, identity, thread_id, source, at) VALUES (?, ?, 'thr_dest_owner', 'baseline', '2026-12-01T00:00:00.000Z')").run(destination.id, id12);
+    f.store.tasks.moveTaskToProject(f.task.id, destination.id);
+    expect(recordedPrAuthors(f.db, destination.id, id12).map((row) => [row.thread, row.source]).sort()).toEqual([
+      [LEAD, "baseline"], ["thr_declared", "declared"], ["thr_dest_owner", "baseline"], ["thr_in_destination", "declared"]].sort());
+    expect(recordedPrAuthors(f.db, destination.id, id13)).toEqual([]); // not linked by the family: left behind
+    expect(recordedPrAuthors(f.db, f.project.id, id12).map((row) => row.thread)).toContain("thr_declared"); // the source keeps its rows
+    // The destination's baseline slot was filled by the union, so a later owner adds nothing durable.
+    save(f, 12, { ownerThreadId: "thr_new" });
+    expect(f.db.prepare("SELECT thread_id FROM pr_author_evidence WHERE project_id=? AND source='baseline' ORDER BY thread_id").all(destination.id)).toEqual([{ thread_id: "thr_dest_owner" }, { thread_id: LEAD }]);
+  });
+});
+
+describe("work_board_pr_contributor_add", () => {
+  const WORKER = "thr_worker";
+  const url = "https://github.com/owner/repo/pull/12";
+  function tool() {
+    const f = fixture();
+    registerPrContributorTool(f.bb, f.store);
+    const identity = f.addLink(12);
+    const attached = f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: WORKER, title: "Worker", presetName: "Default", liveStatus: "working" });
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId }));
+    const call = (input: Record<string, unknown> = {}, ctx: Record<string, unknown> = { threadId: WORKER }) =>
+      f.harness.callAgentTool(PR_CONTRIBUTOR_TOOL, { key: f.task.key, url, ...input }, ctx as never) as Promise<{ content: { text: string }[]; isError?: boolean } | string>;
+    const declared = () => f.db.prepare("SELECT thread_id, source, actor FROM pr_author_evidence ORDER BY thread_id").all();
+    return { ...f, identity, attached, call, declared };
+  }
+  const text = (result: Awaited<ReturnType<ReturnType<typeof tool>["call"]>>) => typeof result === "string" ? result : result.content[0]!.text;
+  const refused = (result: Awaited<ReturnType<ReturnType<typeof tool>["call"]>>) => typeof result !== "string" && result.isError === true;
+
+  it("lets the calling thread declare itself once, recording actor and time, and an ownerless PR takes it", async () => {
+    const f = tool();
+    expect(text(await f.call())).toContain(`${WORKER} recorded as a contributor of owner/repo#12`);
+    expect(text(await f.call())).toContain("was already a contributor");
+    expect(f.declared()).toEqual([{ thread_id: WORKER, source: "declared", actor: WORKER }]);
+    expect(f.db.prepare("SELECT at FROM pr_author_evidence").get()).toEqual({ at: expect.stringMatching(/^\d{4}-/) });
+    f.approve(12, H1, WORKER); f.approve(12, H1, "thr_reviewer"); f.addSnapshot(12);
+    expect(f.gate().clause).toContain("by thr_reviewer"); // only the declaring thread is excluded
+  });
+
+  it("takes no actor or target argument, and writes nothing without a calling thread", async () => {
+    const f = tool();
+    for (const extra of [{ threadId: "thr_other" }, { actorThreadId: "thr_other" }, { thread: "thr_other" }, { target: "thr_other" }])
+      await expect(f.call(extra)).rejects.toThrow();
+    for (const ctx of [{ threadId: "" }, { threadId: undefined }, { threadId: "not-a-thread" }]) expect(refused(await f.call({}, ctx))).toBe(true);
+    expect(f.declared()).toEqual([]);
+  });
+
+  it("refuses an unattached thread, another card, an unlinked or excluded PR, an unknown thread and another bb project", async () => {
+    const f = tool();
+    expect(refused(await f.call({}, { threadId: "thr_unattached" }))).toBe(true);
+    const other = f.store.tasks.createTask({ projectId: f.project.id, title: "Other card", status: "in_progress" });
+    expect(refused(await f.call({ key: other.key }))).toBe(true); // attached to a different card
+    expect(refused(await f.call({ url: "https://github.com/owner/repo/pull/99" }))).toBe(true);
+    expect(refused(await f.call({ url: "not a url" }))).toBe(true);
+    expect(refused(await f.call({ key: "EXA-999" }))).toBe(true);
+    f.harness.sdk.stub("threads.get", async () => { throw Object.assign(new Error("gone"), { code: "thread_not_found" }); });
+    expect(text(await f.call())).toContain("not known to bb");
+    f.harness.sdk.stub("threads.get", async () => { throw new Error("unavailable"); });
+    expect(text(await f.call())).toContain("retry");
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: "proj_elsewhere" }));
+    f.store.tasks.updateProject(f.project.id, { linkedBbProjectId: "proj_linked" });
+    expect(text(await f.call())).toContain("does not belong to the bb project");
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: "proj_linked" }));
+    f.db.prepare("UPDATE task_pr_links SET payload=json_set(payload,'$.excluded',json('true')) WHERE task_id=?").run(f.task.id);
+    expect(text(await f.call())).toContain("no current link");
+    expect(f.declared()).toEqual([]);
+  });
+
+  it("rechecks the card, link and attachment in the write transaction after the thread read", async () => {
+    const detach = tool();
+    detach.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => { detach.store.tasks.deleteTaskThread(detach.attached.id); return makeThreadResponse({ id: threadId }); });
+    expect(text(await detach.call())).toContain("not attached");
+    expect(detach.declared()).toEqual([]);
+    const unlink = tool();
+    unlink.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+      unlink.db.prepare("UPDATE task_pr_links SET payload=json_set(payload,'$.excluded',json('true')) WHERE task_id=?").run(unlink.task.id);
+      return makeThreadResponse({ id: threadId });
+    });
+    expect(text(await unlink.call())).toContain("no current link");
+    expect(unlink.declared()).toEqual([]);
+    const moved = tool();
+    const destination = moved.store.tasks.createProject({ name: "Destination", prefix: "DST", color: "red" });
+    moved.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => { moved.store.tasks.moveTaskToProject(moved.task.id, destination.id); return makeThreadResponse({ id: threadId }); });
+    expect(text(await moved.call())).toContain("card changed");
+    expect(moved.declared()).toEqual([]);
+  });
+
+  it("keeps another project's evidence separate", async () => {
+    const f = tool();
+    await f.call();
+    const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
+    expect(recordedPrAuthors(f.db, other.id, f.identity)).toEqual([]);
+  });
+
+  it("is a registered tool only: no contributor RPC or CLI command, and the skills and instructions are as before", async () => {
+    const host = createFakePluginHost({ pluginId: "work-board" });
+    hosts.push(host);
+    await plugin(host.bb);
+    const registrations = host.harness.inspection.registrations;
+    expect(registrations.agentTools.map((entry) => entry.name)).toContain(PR_CONTRIBUTOR_TOOL);
+    expect(registrations.agentConfigurationProvider).toBeNull(); // a configure callback would replace the plugin's skill selection
+    expect(registrations.instructionProvider).toBeTypeOf("function");
+    const config = await host.harness.resolveAgentConfiguration({ thread: { id: "thr_t", title: null, parentThreadId: null, sourceThreadId: null }, project: { id: "proj_p", kind: "git", name: "P", gitRemoteUrl: null }, environment: { id: "env_e", name: "E", path: "/tmp", branchName: null, workspaceProvisionType: null }, host: { id: "host_h", name: "H" }, provider: { id: "claude-code", model: null, capabilities: { supportsNativeUserQuestion: true } }, origin: { kind: "user", pluginId: null }, pluginMetadata: {} } as never);
+    expect(config.tools.map((entry) => entry.name)).toContain(PR_CONTRIBUTOR_TOOL);
+    await expect(host.harness.callRpc("declarePrContributor", { taskId: "x", url, actorThreadId: "thr_a" })).rejects.toThrow();
+    const cli = await host.harness.runCli(["pr", "contributor", "add", "EXA-1", "--url", url]);
+    expect(cli.exitCode).not.toBe(0);
   });
 });
