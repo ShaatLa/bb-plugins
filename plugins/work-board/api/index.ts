@@ -50,7 +50,8 @@ import {
   deleteAttachmentById,
   removeAttachmentBlobs,
 } from "../attachments";
-import { deliverCommentToLatestAgent, notifyThread } from "../steer";
+import { deliverCommentToLatestAgent, notifyThread, steerThread } from "../steer";
+import { initialBriefRole } from "../notices/card-executor";
 import { getTaskCostSpans } from "../costs";
 import { reconcileTaskThreads, threadLiveStatus } from "../lifecycle/thread-links";
 import { truncateToWidth } from "../shared/text-measure";
@@ -760,6 +761,23 @@ function fitState(text: string, overflow: string): string {
   return kept + overflow;
 }
 
+// The first-brief roles whose ready and blocker reports are verdicts; other labels (qa, check, review, ...) do not qualify.
+const VERDICT_ROLES = new Set(["reader", "critic"]);
+
+/**
+ * Whether a report is a reviewer verdict to steer: the card's project opted in, the kind is ready or blocker, the direct parent
+ * holds the card, and the child's first brief for this very card names a reader or critic. A role that cannot be read queues.
+ */
+async function steersReport(bb: BbPluginApi, store: TasksApiStore, task: { key: string; projectId: string }, input: { threadId: string; kind: ReportKind }, helper: boolean): Promise<boolean> {
+  if (store.tasks.getProject(task.projectId)?.steerReviewerVerdicts !== "on" || !helper || (input.kind !== "ready" && input.kind !== "blocker")) return false;
+  try {
+    const role = await initialBriefRole(bb, input.threadId, task.key, AbortSignal.timeout(2000));
+    return role !== null && VERDICT_ROLES.has(role);
+  } catch {
+    return false;
+  }
+}
+
 /**
  * A child thread's report on its card wakes the child's own parent thread and
  * stays out of the card log. An action or ready report from the card's own
@@ -797,7 +815,7 @@ export async function reportToParent(
   }
   let notified = false;
   try {
-    await notifyThread(
+    await ((await steersReport(bb, store, task, input, role.helper)) ? steerThread : notifyThread)(
       bb,
       parentThreadId,
       `**${task.key} · ${label}** from @thread:${input.threadId}\n\n${body}\n\n[Open ${task.key}](/plugins/work-board/work-board/task/${task.key})`,
@@ -964,6 +982,9 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
     const outcome = runNoteWrite(bb, store, () => ({ taskId, note: write() }));
     return outcome.ok ? { ok: true as const, note: outcome.result.note } : outcome;
   };
+  // Only an agent reviewer's version-bound verdict can be steered, and only in a project that opted in; the owner's decisions queue.
+  const steersPlanVerdict = (taskId: string, reviewerVersion: number | undefined) =>
+    reviewerVersion !== undefined && store.tasks.getProject(store.tasks.getTask(taskId)!.projectId)?.steerReviewerVerdicts === "on";
   return {
     sendFeedback: async (taskId: string, by: PlanAuthor, reviewerVersion?: number) => {
       const before = plans.head(taskId)?.state;
@@ -980,6 +1001,7 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
         recipients,
         text,
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: text.split("\n")[0]!, actor }),
+        steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
       if (before === "approved")
         await noticeLeftApproved(bb, store.tasks, { taskId, version, state: plan.state, reason: "changes were requested", changedBy: by.threadId, inWork, exclude: [...Object.values(recipients), ...delivery.deliveries.map((entry) => entry.threadId)] });
@@ -995,6 +1017,7 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
         recipients: plans.resultRecipients(taskId, version),
         text: message,
         copyText: (actor) => buildResultCopyMessage({ taskKey, headline: message.split("\n")[0]!, actor }),
+        steerActor: steersPlanVerdict(taskId, reviewerVersion),
       });
       return { ok: true as const, plan, ...delivery, notes: 0 };
     },

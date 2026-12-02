@@ -31,6 +31,7 @@ const PROJECT_KEYS = {
   archiveThreadsOnClose: archiveSettingSchema,
   archiveReviewerOnApproval: archiveSettingSchema,
   notifyManagerOnPlanScopeChange: archiveSettingSchema,
+  steerReviewerVerdicts: archiveSettingSchema,
   checkReceipt: checkReceiptSchema,
   checkReadiness: archiveSettingSchema,
   doneRequiresReview: archiveSettingSchema,

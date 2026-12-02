@@ -1476,6 +1476,8 @@ export const MIGRATIONS = [
    JOIN tasks t ON t.id=l.task_id WHERE l.excluded=0 AND typeof(l.owner)='text' AND l.owner GLOB 'thr_*';`,
   // Whether the project's manager is told about a saved scope change of an approved plan (on keeps the earlier behavior).
   `ALTER TABLE projects ADD COLUMN notify_manager_on_plan_scope_change TEXT NOT NULL DEFAULT 'on' CHECK (notify_manager_on_plan_scope_change IN ('on', 'off'));`,
+  // Whether a reviewer's verdict is steered into its lead's running turn (off keeps queue delivery).
+  `ALTER TABLE projects ADD COLUMN steer_reviewer_verdicts TEXT NOT NULL DEFAULT 'off' CHECK (steer_reviewer_verdicts IN ('on', 'off'));`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

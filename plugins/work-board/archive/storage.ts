@@ -60,8 +60,8 @@ export function captureProject(
     const tasks = store.tasks
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
-    // A local validator and the scope-notice switch stay on this machine: neither is part of the snapshot.
-    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, ...archiveProject } = project;
+    // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
+    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, ...archiveProject } = project;
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
       version: 30,

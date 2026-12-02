@@ -362,6 +362,8 @@ export const projectSchema = z
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
+    /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
+    steerReviewerVerdicts: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -665,6 +667,8 @@ const updateProjectInputSchema = z
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
+    /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
+    steerReviewerVerdicts: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -686,6 +690,7 @@ const updateProjectInputSchema = z
       input.strictPlanning !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.notifyManagerOnPlanScopeChange !== undefined ||
+      input.steerReviewerVerdicts !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||

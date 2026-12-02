@@ -1,6 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { errorMessage } from "../shared/errors";
-import { notifyThread } from "../steer";
+import { notifyThread, steerThread } from "../steer";
 
 export type PlanDelivery = "sent" | "failed" | "no_thread";
 
@@ -48,7 +48,7 @@ export interface PlanDeliveryResult {
  */
 export async function deliverPlanReview(
   bb: BbPluginApi,
-  input: { taskId: string; recipients: { actor: string | null; copy: string | null }; text: string; copyText: (actor: string | null) => string },
+  input: { taskId: string; recipients: { actor: string | null; copy: string | null }; text: string; copyText: (actor: string | null) => string; steerActor?: boolean },
 ): Promise<PlanDeliveryResult> {
   const actor = await planReviewThread(bb, input.recipients.actor);
   const copy = await planReviewThread(bb, input.recipients.copy);
@@ -63,7 +63,8 @@ export async function deliverPlanReview(
       continue;
     }
     try {
-      await notifyThread(bb, target.threadId, target.text);
+      // Only the primary recipient of an opted-in verdict is steered; the copy is informational and stays queued.
+      await (target.role === "actor" && input.steerActor ? steerThread : notifyThread)(bb, target.threadId, target.text);
       deliveries.push({ role: target.role, delivered: "sent", threadId: target.threadId });
     } catch (error) {
       bb.log.warn(`failed to deliver the plan review of ${input.taskId} to ${target.threadId}: ${errorMessage(error)}`);

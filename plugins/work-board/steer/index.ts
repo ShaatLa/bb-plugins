@@ -119,6 +119,7 @@ function appendOrSend(
   message: string | (() => string),
   mode: "steer-if-active" | "queue-if-active",
   wanted?: () => boolean,
+  merge = true,
 ): Promise<boolean> {
   return serialPerThread(threadId, async () => {
     // The check runs inside the serialized job, right before each transport call, so a notice that went stale while it
@@ -127,7 +128,8 @@ function appendOrSend(
     // Built right before each transport call, retries included, so it reflects the state after every await.
     const text = () => (typeof message === "function" ? message() : message);
     // The outcome is the transport's own: once the update or send has started, its success is a delivery.
-    const appended = await appendToQueuedNotice(bb, threadId, text, wanted);
+    // A steered verdict never joins a queued notice: it would wait behind the running turn it is meant to reach.
+    const appended = merge ? await appendToQueuedNotice(bb, threadId, text, wanted) : "none";
     if (appended === "appended") return true;
     if (appended === "skipped" || (wanted && !wanted())) return false;
     await bb.sdk.threads.send({
@@ -152,6 +154,14 @@ export function notifyThread(
   wanted?: () => boolean,
 ): Promise<boolean> {
   return appendOrSend(bb, threadId, text, "queue-if-active", wanted);
+}
+
+/**
+ * Like `notifyThread` for a reviewer verdict a project chose to steer: it joins the thread's running turn, and no queued notice
+ * is merged into or extended, so an earlier queued report of the same sender stays as it is. Throws on failure.
+ */
+export function steerThread(bb: BbPluginApi, threadId: string, text: string | (() => string), wanted?: () => boolean): Promise<boolean> {
+  return appendOrSend(bb, threadId, text, "steer-if-active", wanted, false);
 }
 
 export async function deliverCommentToLatestAgent(

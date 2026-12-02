@@ -119,3 +119,29 @@ it("shows the plan scope notice switch on by default and writes the one-key sett
     await harness.dispose();
   }
 });
+
+it("shows the verdict steering switch off by default and writes the one-key setting both ways", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Alpha", prefix: "ALP", color: "blue", linkedBbProjectId: "proj_example" });
+    const settings = renderSlot(app.settingsSections[0]!, {}, {
+      rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
+      sdk: { threads: { list: async () => [] } },
+    });
+    const steer = await settings.findByRole("switch", { name: "Steer reviewer verdicts into the lead's running turn" });
+    await waitFor(() => expect(steer).toHaveProperty("disabled", false));
+    expect(steer.getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(steer);
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "steerReviewerVerdicts", value: "on" } }));
+    await waitFor(() => expect(steer.getAttribute("aria-checked")).toBe("true"));
+    expect(store.tasks.getProject(project.id)?.steerReviewerVerdicts).toBe("on");
+    fireEvent.click(steer);
+    await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "steerReviewerVerdicts", value: "off" } }));
+    await waitFor(() => expect(steer.getAttribute("aria-checked")).toBe("false"));
+  } finally {
+    await harness.dispose();
+  }
+});

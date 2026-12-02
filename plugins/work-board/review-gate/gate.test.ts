@@ -507,7 +507,7 @@ describe("Done gate: authors are positive evidence, not shared checkouts", () =>
   /** The database as the previous release left it: checkout-only author marks, and none of the new evidence. */
   const legacy = (f: ReturnType<typeof fixture>, identity: string, threads: string[]) => {
     f.db.exec("DELETE FROM pr_author_evidence");
-    f.db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 1);
+    f.db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 2);
     for (const thread of threads) f.db.prepare("INSERT INTO pr_author_threads(project_id, identity, thread_id, first_seen_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z')").run(f.project.id, identity, thread);
     f.db.prepare("INSERT INTO review_gate_decisions(at, task_id, mover, path, result, detail) VALUES ('2026-12-01T00:00:00.000Z', ?, ?, 'A', 'refused', '{\"old\":true}')").run(f.task.id, MOVER);
   };

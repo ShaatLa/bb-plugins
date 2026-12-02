@@ -129,6 +129,7 @@ function ManagerControls({ projectId, save }: { projectId: string; save: ReturnT
       <AutomaticPause projectId={projectId} save={save} value={query.data?.values.autoPause} refresh={query.refresh} />
       <WorkQueueMode projectId={projectId} save={save} value={query.data?.values.queueMode} refresh={query.refresh} />
       <PlanScopeNotice projectId={projectId} save={save} value={query.data?.values.notifyManagerOnPlanScopeChange} refresh={query.refresh} />
+      <SteerVerdicts projectId={projectId} save={save} value={query.data?.values.steerReviewerVerdicts} refresh={query.refresh} />
       <QueueReminders projectId={projectId} save={save} repeat={query.data?.values.queueReminderRepeat} minutes={query.data?.values.queueReminderIntervalMinutes} refresh={query.refresh} />
       <WorkingNotStarted projectId={projectId} save={save} value={query.data?.values.workingNotStartedMode} refresh={query.refresh} />
       {query.error && !query.data ? <p role="alert" className="text-xs text-destructive">{query.error}</p> : null}
@@ -178,6 +179,16 @@ function PlanScopeNotice({ projectId, save, value, refresh }: { projectId: strin
   return <label className="flex items-center justify-between gap-3 text-sm">Tell the manager about plan scope changes
     <Switch aria-label="Tell the manager about plan scope changes" checked={(value ?? "on") === "on"} disabled={value === undefined} onCheckedChange={checked => {
       void save.track(async () => { await rpc.call("config.set", { projectId, key: "notifyManagerOnPlanScopeChange", value: checked ? "on" : "off" }); await refresh(); }, undefined, "notifyManagerOnPlanScopeChange");
+    }} />
+  </label>;
+}
+
+/** Whether a reviewer's verdict reaches its lead during a running turn instead of waiting in the queue. */
+function SteerVerdicts({ projectId, save, value, refresh }: { projectId: string; save: ReturnType<typeof useSaveStatus>; value: unknown; refresh: () => Promise<unknown> }) {
+  const rpc = useTasksRpc();
+  return <label className="flex items-center justify-between gap-3 text-sm">Steer reviewer verdicts into the lead's running turn
+    <Switch aria-label="Steer reviewer verdicts into the lead's running turn" checked={(value ?? "off") === "on"} disabled={value === undefined} onCheckedChange={checked => {
+      void save.track(async () => { await rpc.call("config.set", { projectId, key: "steerReviewerVerdicts", value: checked ? "on" : "off" }); await refresh(); }, undefined, "steerReviewerVerdicts");
     }} />
   </label>;
 }
