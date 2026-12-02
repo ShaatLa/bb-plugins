@@ -266,8 +266,10 @@ type Cursor = { createdAt: string; id: number };
 type Kept = { id: number; seen: string; tried: string; unresolved?: boolean };
 /** A creation-time range, whole seconds, both ends inclusive. A multi-page range is read last page first, with its total. */
 type Range = { lo: string; hi: string; page?: number; total?: number; cursor?: Cursor };
-/** Discovery state: ranges still to read, oldest first, up to the frozen `upper`; every run created up to `walkedTo` was examined. */
-type Walk = { upper: string; walkedTo: string; ranges: Range[] };
+/** One event's discovery state: ranges still to read, oldest first, up to the frozen `upper`; every run of that event created up to `walkedTo` was examined. */
+type Stream = { upper: string; walkedTo: string; ranges: Range[] };
+/** Discovery state, one stream per event. A walk saved before version 2 is the push stream alone. */
+type Walk = { v: 2; push: Stream; dispatch: Stream };
 const at = (iso: string) => Date.parse(iso);
 const second = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
 const afterCursor = (run: DeployRun, cursor: Cursor | undefined) =>
@@ -341,13 +343,19 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     // shares its run listings.
     const upperNow = second(readable ? at(deadlineEnd) : at(turnAt) - LISTING_LAG_MS);
     const lo = second(at(wait.merged_at));
-    const walk: Walk = wait.walk ? JSON.parse(wait.walk) : { upper: second(at(lo) - 1000), walkedTo: second(at(lo) - 1000), ranges: [] };
+    // A dispatch stream starts at the merge, so a wait whose push stream is already past an earlier dispatch still finds it.
+    const blank = (): Stream => ({ upper: second(at(lo) - 1000), walkedTo: second(at(lo) - 1000), ranges: [] });
+    const saved = wait.walk ? JSON.parse(wait.walk) : null;
+    const walk: Walk = !saved ? { v: 2, push: blank(), dispatch: blank() } : saved.v === 2 ? saved : { v: 2, push: saved, dispatch: blank() };
+    const streams = [["push", walk.push], ["workflow_dispatch", walk.dispatch]] as const;
+    // Settlement and expiry rest on both streams: one ahead of the other cannot prove them alone.
+    const walkedTo = () => Math.min(at(walk.push.walkedTo), at(walk.dispatch.walkedTo));
     let kept: Kept[] = JSON.parse(wait.kept);
     let found: Found | null = wait.found ? JSON.parse(wait.found) : null;
-    // A walk that has read everything up to its frozen bound extends it to the next frozen bound.
-    if (!walk.ranges.length && at(walk.upper) < at(upperNow)) {
-      walk.ranges.push({ lo: second(at(walk.upper) + 1000), hi: upperNow });
-      walk.upper = upperNow;
+    // A stream that has read everything up to its frozen bound extends it to the next frozen bound.
+    for (const [, stream] of streams) if (!stream.ranges.length && at(stream.upper) < at(upperNow)) {
+      stream.ranges.push({ lo: second(at(stream.upper) + 1000), hi: upperNow });
+      stream.upper = upperNow;
     }
     const workflowOf = (run: DeployRun) => workflows.find((workflow) => run.name === workflow || String(run.workflowId) === workflow);
     const consider = (run: DeployRun, completedAt: string) => {
@@ -382,40 +390,40 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
       bb.log.warn(`PR deployment ${phase} for ${wait.repository}#${wait.number} failed: ${errorMessage(error)}`);
       return false;
     };
-    try {
-      if (!client.pushRuns || !client.compareStatus) throw new Error("GitHub run lookups unavailable");
-      const { pushRuns } = share;
-      let pages = 0, compares = 0;
-      /** Examine one page of a range oldest first; false when the compare budget ran out (the range cursor keeps the progress). */
-      const examine = async (range: Range, runs: DeployRun[], readAt: string) => {
-        for (const run of runs.filter((value) => afterCursor(value, range.cursor)).sort((left, right) => at(left.createdAt) - at(right.createdAt) || left.id - right.id)) {
-          // The page is the oldest unread part of a past range, so every run created before this one's second has been examined.
-          const before = second(at(run.createdAt) - 1000);
-          if (at(before) > at(walk.walkedTo)) walk.walkedTo = before;
-          if (run.event === "push" && run.headBranch === wait.base_branch && workflowOf(run)) {
-            let contains = run.headSha === wait.merge_sha;
-            if (!contains) {
-              const proven = await share.contains(wait.repository, wait.base_branch, wait.merge_sha, run.headSha, () => (compares < budget.compares ? (compares++, true) : false), bounded);
-              if (proven === undefined) return false;
-              contains = proven;
-            }
-            const entry = contains ? classify(run, readAt) : null;
-            if (entry && !kept.some((value) => value.id === run.id)) kept.push(entry);
+    /** Examine one page of a stream's range oldest first; false when the stream's compare allowance ran out (the range cursor keeps the progress). */
+    const examine = async (event: string, stream: Stream, range: Range, runs: DeployRun[], readAt: string, charge: () => boolean) => {
+      for (const run of runs.filter((value) => afterCursor(value, range.cursor)).sort((left, right) => at(left.createdAt) - at(right.createdAt) || left.id - right.id)) {
+        // The page is the oldest unread part of a past range, so every run created before this one's second has been examined.
+        const before = second(at(run.createdAt) - 1000);
+        if (at(before) > at(stream.walkedTo)) stream.walkedTo = before;
+        if (run.event === event && run.headBranch === wait.base_branch && workflowOf(run)) {
+          let contains = run.headSha === wait.merge_sha;
+          if (!contains) {
+            const proven = await share.contains(wait.repository, wait.base_branch, wait.merge_sha, run.headSha, charge, bounded);
+            if (proven === undefined) return false;
+            contains = proven;
           }
-          range.cursor = { createdAt: run.createdAt, id: run.id };
+          const entry = contains ? classify(run, readAt) : null;
+          if (entry && !kept.some((value) => value.id === run.id)) kept.push(entry);
         }
-        return true;
-      };
-      const done = (range: Range) => { walk.walkedTo = range.hi; walk.ranges.shift(); };
-      while (walk.ranges.length && pages < budget.pages) {
-        const range = walk.ranges[0]!;
-        const page = await bounded(() => pushRuns(wait.repository, wait.base_branch, `${range.lo}..${range.hi}`, range.page ?? 1));
+        range.cursor = { createdAt: run.createdAt, id: run.id };
+      }
+      return true;
+    };
+    /** Advance one event's stream by up to the pass's page and compare allowance; each stream has its own, so a long one never starves the other. Proven ancestry and the quota guard stay shared. */
+    const read = async (event: "push" | "workflow_dispatch", stream: Stream) => {
+      let pages = 0, compares = 0;
+      const charge = () => (compares < budget.compares ? (compares++, true) : false);
+      const done = (range: Range) => { stream.walkedTo = range.hi; stream.ranges.shift(); };
+      while (stream.ranges.length && pages < budget.pages) {
+        const range = stream.ranges[0]!;
+        const page = await bounded(() => share.runs(event, wait.repository, wait.base_branch, `${range.lo}..${range.hi}`, range.page ?? 1));
         pages++;
         if (range.page === undefined) {
           // GitHub caps a filtered listing at 1,000 runs and pages shift as totals change, so a busy range is split until one page holds it.
           if (page.total > 100 && at(range.hi) - at(range.lo) >= 1000) {
             const middle = second((at(range.lo) + at(range.hi)) / 2);
-            walk.ranges.splice(0, 1, { lo: range.lo, hi: middle }, { lo: second(at(middle) + 1000), hi: range.hi });
+            stream.ranges.splice(0, 1, { lo: range.lo, hi: middle }, { lo: second(at(middle) + 1000), hi: range.hi });
             continue;
           }
           // shortcut: more than 1,000 runs created in one second cannot be listed; the search stays unfinished.
@@ -428,13 +436,20 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
           continue;
         }
         // The listing may be one an earlier wait of the sweep read: its runs were observed then, not now.
-        if (!(await examine(range, page.runs, page.readAt))) break;
+        if (!(await examine(event, stream, range, page.runs, page.readAt, charge))) break;
         if (range.page === 1) done(range);
         else range.page--;
       }
-    } catch (error) {
-      // A disposed plugin cut the pass; that is no evidence about the wait.
-      if (failure("discovery", error)) return;
+    };
+    if (!client.pushRuns || !client.dispatchRuns || !client.compareStatus) failure("discovery", new Error("GitHub run lookups unavailable"));
+    else for (const [event, stream] of streams) {
+      if (cut) break;
+      try {
+        await read(event, stream);
+      } catch (error) {
+        // A disposed plugin cut the pass; that is no evidence about the wait.
+        if (failure(event === "push" ? "discovery" : "dispatch discovery", error)) return;
+      }
     }
     if (!cut) try {
       if (!client.workflowRunById) throw new Error("GitHub run lookups unavailable");
@@ -461,9 +476,9 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
         .run(JSON.stringify(walk), JSON.stringify(kept), settled ? JSON.stringify(settled) : null, fresh && !deferral ? turnAt : null, wait.project_id, wait.remote_id);
       return deferral ?? true;
     }
-    if (settled && at(walk.walkedTo) >= at(settled.completedAt) && !kept.some((entry) => at(entry.seen) < at(settled.completedAt)))
+    if (settled && walkedTo() >= at(settled.completedAt) && !kept.some((entry) => at(entry.seen) < at(settled.completedAt)))
       return settle(wait, wait.baseline_at && at(settled.completedAt) <= at(wait.baseline_at) ? "satisfied" : "deployed", settled);
-    if (final && !failed && !walk.ranges.length && at(walk.upper) >= at(deadlineEnd) && !kept.length && !settled) return settle(wait, "expired", null);
+    if (final && !failed && streams.every(([, stream]) => !stream.ranges.length && at(stream.upper) >= at(deadlineEnd)) && !kept.length && !settled) return settle(wait, "expired", null);
     const passes = final && readable ? wait.final_passes + 1 : wait.final_passes;
     if (final && readable && passes >= FINAL_PASSES) return settle(wait, "unverifiable", null);
     db.prepare("UPDATE pr_deploy_waits SET walk=?, kept=?, found=?, final_passes=?, next_sweep_at=?, swept_at=? WHERE project_id=? AND remote_id=? AND state='waiting'")

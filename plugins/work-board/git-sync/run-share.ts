@@ -6,6 +6,7 @@ const HOUR = 3_600_000;
 const GRID = 6 * HOUR, SHARED_SPAN = 12 * HOUR;
 const second = (ms: number) => new Date(Math.floor(ms / 1000) * 1000).toISOString().replace(".000Z", "Z");
 type Slice = { runs: DeployRun[]; overflow: boolean; readAt: string };
+export type RunEvent = "push" | "workflow_dispatch";
 export type PushRunPage = { total: number; runs: DeployRun[]; readAt: string };
 const older = (left: string, right: string) => (left < right ? left : right);
 
@@ -30,48 +31,49 @@ export function createRunShare(client: GithubClient, ancestry: Ancestry, chain: 
   const statuses = new Map<string, Promise<{ run: DeployRun; readAt: string }>>();
   const iso = () => new Date().toISOString();
 
-  function slice(repository: string, branch: string, lo: number, hi: number): Promise<Slice> {
-    const id = `${repository}\0${branch}\0${lo}\0${hi}`;
+  function slice(event: RunEvent, repository: string, branch: string, lo: number, hi: number): Promise<Slice> {
+    const id = `${event}\0${repository}\0${branch}\0${lo}\0${hi}`;
     let value = slices.get(id);
     if (!value) {
-      value = readSlice(repository, branch, lo, hi, 0);
+      value = readSlice(event, repository, branch, lo, hi, 0);
       slices.set(id, value);
-      const group = `${repository}\0${branch}`;
+      const group = `${event}\0${repository}\0${branch}`;
       void value.then((read) => { if (!read.overflow) complete.set(group, [...(complete.get(group) ?? []), { lo, hi, value: read }]); }, () => {});
     }
     return value;
   }
   /** Every run created in lo..hi: all pages of it, splitting a range GitHub cannot list whole. Never a partial answer. */
-  async function readSlice(repository: string, branch: string, lo: number, hi: number, attempt: number): Promise<Slice> {
+  async function readSlice(event: RunEvent, repository: string, branch: string, lo: number, hi: number, attempt: number): Promise<Slice> {
     const range = `${second(lo)}..${second(hi)}`, readAt = iso();
-    const first = await client.pushRuns!(repository, branch, range, 1);
+    const list = event === "push" ? client.pushRuns! : client.dispatchRuns!;
+    const first = await list(repository, branch, range, 1);
     if (first.total <= 100) return { runs: first.runs, overflow: false, readAt };
     if (first.total > 1000) {
       // shortcut: more than 1,000 runs created in one second cannot be listed; that slice is reported as overflowing.
       if (hi - lo < 1000) return { runs: [], overflow: true, readAt };
       const middle = Math.floor((lo + hi) / 2000) * 1000;
-      const left = await slice(repository, branch, lo, middle), right = await slice(repository, branch, middle + 1000, hi);
+      const left = await slice(event, repository, branch, lo, middle), right = await slice(event, repository, branch, middle + 1000, hi);
       return { runs: [...left.runs, ...right.runs], overflow: left.overflow || right.overflow, readAt: older(left.readAt, right.readAt) };
     }
     const runs = [...first.runs];
     let changed = false;
     for (let page = 2; page <= Math.ceil(first.total / 100) && !changed; page++) {
-      const next = await client.pushRuns!(repository, branch, range, page);
+      const next = await list(repository, branch, range, page);
       // Pages shift while the total changes, so a read whose total moved proves nothing.
       if (next.total !== first.total) changed = true;
       else runs.push(...next.runs);
     }
     if (!changed && runs.length === first.total) return { runs, overflow: false, readAt };
     if (attempt >= 2) throw new Error("GitHub run listing kept changing while it was read");
-    return readSlice(repository, branch, lo, hi, attempt + 1);
+    return readSlice(event, repository, branch, lo, hi, attempt + 1);
   }
 
   return {
-    /** `client.pushRuns` for one wait's range and page, answered from one complete shared slice with when it was read. */
-    async pushRuns(repository: string, branch: string, range: string, page: number): Promise<PushRunPage> {
+    /** The client's listing of one event's runs for one wait's range and page, answered from one complete shared slice with when it was read. */
+    async runs(event: RunEvent, repository: string, branch: string, range: string, page: number): Promise<PushRunPage> {
       const [lo, hi] = range.split("..").map((value) => Date.parse(value)) as [number, number];
-      const read = complete.get(`${repository}\0${branch}`)?.find((entry) => entry.lo <= lo && entry.hi >= hi);
-      const data = [read?.value ?? await slice(repository, branch, ...sliceFor(lo, hi))];
+      const read = complete.get(`${event}\0${repository}\0${branch}`)?.find((entry) => entry.lo <= lo && entry.hi >= hi);
+      const data = [read?.value ?? await slice(event, repository, branch, ...sliceFor(lo, hi))];
       const readAt = data.map((value) => value.readAt).reduce(older, iso());
       if (data.some((value) => value.overflow)) return { total: 1001, runs: [], readAt };
       const within = new Map<number, DeployRun>();

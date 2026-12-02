@@ -44,18 +44,20 @@ function setup(config: Record<string, unknown> = {}) {
   f.threads.sendMode = "inline";
   let next = snap();
   const runs: DeployRun[] = [];
+  const listing = (event: string) => async (_repository: string, _branch: string, range: string, page: number) => {
+    const [lo, hi] = range.split("..").map((value) => Date.parse(value));
+    const all = runs.filter((value) => value.event === event && Date.parse(value.createdAt) >= lo! && Date.parse(value.createdAt) < hi! + 1000).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt) || right.id - left.id);
+    return { total: all.length, runs: page > 10 ? [] : all.slice((page - 1) * 100, page * 100) };
+  };
   const client = {
     discover: vi.fn(async () => []),
     referenceText: vi.fn(async () => ""),
     snapshot: vi.fn(async () => structuredClone(next)),
     queueTimeline: vi.fn(async (_repository: string, _number: number): Promise<QueueTimeline> => ({ events: [], truncated: false })),
     failedChecks: vi.fn(async (_repository: string, _oid: string): Promise<FailedChecks | null> => null),
-    // GitHub lists runs created in an inclusive range newest first, with the total count, and serves at most 1,000 of them.
-    pushRuns: vi.fn(async (_repository: string, _branch: string, range: string, page: number) => {
-      const [lo, hi] = range.split("..").map((value) => Date.parse(value));
-      const all = runs.filter((value) => Date.parse(value.createdAt) >= lo! && Date.parse(value.createdAt) < hi! + 1000).sort((left, right) => Date.parse(right.createdAt) - Date.parse(left.createdAt) || right.id - left.id);
-      return { total: all.length, runs: page > 10 ? [] : all.slice((page - 1) * 100, page * 100) };
-    }),
+    // GitHub lists runs of one event created in an inclusive range newest first, with the total count, and serves at most 1,000 of them.
+    pushRuns: vi.fn(listing("push")),
+    dispatchRuns: vi.fn(listing("workflow_dispatch")),
     workflowRunById: vi.fn(async (_repository: string, id: number) => runs.find((value) => value.id === id)!),
     compareStatus: vi.fn(async (_repository: string, _base: string, head: string): Promise<string> => (head === x ? "diverged" : "ahead")),
   };
@@ -2291,5 +2293,215 @@ describe("shared reads and quota deferral", () => {
     f.client.queueTimeline.mockRejectedValueOnce(new GithubDeferred(Date.now() + 600_000, "quota reserve reached"));
     await f.service.syncProject(f.tracker.id, true);
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='queue_removed'").get()).toEqual({ n: 0 });
+  });
+});
+
+describe("post-merge deployment: workflow_dispatch runs", () => {
+  const merged = () => ({ state: "merged" as const, mergeSha: m, mergedAt: new Date(Date.now() - DAY).toISOString() });
+  const dispatch = (id: number, extra: Partial<DeployRun> = {}) => run(id, { event: "workflow_dispatch", ...extra });
+  const walkOf = (f: ReturnType<typeof setup>) => JSON.parse(f.db.prepare<[], { walk: string }>("SELECT walk FROM pr_deploy_waits").get()!.walk);
+  const armed = async (config: Record<string, unknown> = {}) => {
+    const f = setup(config);
+    f.card();
+    await f.sync();
+    await f.sync(merged());
+    return f;
+  };
+
+  it("lists push and workflow_dispatch runs of the base branch as separate event-filtered requests", async () => {
+    const urls: string[] = [];
+    const fetcher = (async (url: string) => {
+      urls.push(url.replace("https://api.github.com", ""));
+      return new Response(JSON.stringify({ total_count: 0, workflow_runs: [] }), { status: 200, headers: { "content-type": "application/json" } });
+    }) as typeof fetch;
+    const client = createGithubClient({ token: async () => "t", signal: new AbortController().signal, fetcher });
+    await client.pushRuns("owner/repo", "main", "2026-01-01T00:00:00Z..2026-01-02T00:00:00Z", 1);
+    await client.dispatchRuns("owner/repo", "main", "2026-01-01T00:00:00Z..2026-01-02T00:00:00Z", 2);
+    expect(urls.map((url) => url.replace(/&created=[^&]*/, ""))).toEqual([
+      "/repos/owner/repo/actions/runs?event=push&branch=main&per_page=100&page=1",
+      "/repos/owner/repo/actions/runs?event=workflow_dispatch&branch=main&per_page=100&page=2",
+    ]);
+  });
+
+  it("settles from a successful dispatch run while every push run failed, as the push proof would", async () => {
+    const f = await armed();
+    const start = Date.now() - DAY / 2;
+    // Two failed push runs, then two successful dispatch runs: one on the merge itself, one on a descendant.
+    f.runs.push(run(1, { conclusion: "failure" }), run(2, { headSha: b, conclusion: "failure", createdAt: new Date(start + 1000).toISOString() }),
+      dispatch(101, { createdAt: new Date(start + 3_600_000).toISOString(), updatedAt: new Date(start + 3_700_000).toISOString() }),
+      dispatch(102, { headSha: b, createdAt: new Date(start + 7_200_000).toISOString(), updatedAt: new Date(start + 7_300_000).toISOString() }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101, workflow: "deploy" });
+    expect(f.deliveries().filter((delivery) => delivery.kind === "deployed")).toHaveLength(1);
+  });
+
+  it("refuses a dispatch run on another branch, of another workflow, or whose commit does not contain the merge", async () => {
+    const f = await armed();
+    f.runs.push(dispatch(101, { headBranch: "release" }), dispatch(102, { name: "other", workflowId: 12 }), dispatch(103, { headSha: x }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "waiting", kept: "[]", found: null }]);
+    expect(f.deliveries().filter((delivery) => delivery.kind === "deployed")).toEqual([]);
+    // Only the diverged commit needed an ancestry read, and it was refused.
+    expect(f.client.compareStatus.mock.calls.map((call) => call[2])).toEqual([x]);
+  });
+
+  it("keeps an unfinished dispatch run for a recheck, and counts it once it succeeds", async () => {
+    const f = await armed();
+    f.runs.push(dispatch(101, { status: "in_progress", conclusion: null, updatedAt: null }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "waiting" }]);
+    expect(JSON.parse(f.waits()[0]!.kept)).toMatchObject([{ id: 101 }]);
+    f.runs[0] = dispatch(101);
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+  });
+
+  it("settles once, in time, from a dispatch rerun that succeeds after the cursor passed the run's failed attempt, past a cancelled qualifying push", async () => {
+    const f = await armed();
+    const start = Date.now() - DAY / 2;
+    const created = new Date(start + 3_600_000).toISOString();
+    // Attempt 1 of the dispatch run failed and a push run on the merge was cancelled: both qualify by ancestry and stay kept for a recheck.
+    f.runs.push(run(1, { status: "completed", conclusion: "cancelled", createdAt: new Date(start).toISOString(), updatedAt: new Date(start + 60_000).toISOString() }),
+      dispatch(101, { conclusion: "failure", attempt: 1, createdAt: created, updatedAt: new Date(start + 3_700_000).toISOString() }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "waiting", found: null, final_passes: 0 }]);
+    expect(JSON.parse(f.waits()[0]!.kept).map((entry: { id: number }) => entry.id).sort()).toEqual([1, 101]);
+    // The discovery cursor of both streams is past the run's creation.
+    expect(Date.parse(walkOf(f).dispatch.walkedTo)).toBeGreaterThan(Date.parse(created));
+    expect(Date.parse(walkOf(f).push.walkedTo)).toBeGreaterThan(Date.parse(created));
+    // The same run and creation time, rerun: attempt 2 completed successfully before the deadline and before the listing lag.
+    f.runs[1] = dispatch(101, { conclusion: "success", attempt: 2, createdAt: created, updatedAt: new Date(Date.now() - 600_000).toISOString() });
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed", final_passes: 0 }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101, workflow: "deploy" });
+    // Neither the cancelled push nor the rerun's first listing produced a second message or an expiry.
+    expect(f.db.prepare("SELECT kind, COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended') GROUP BY kind").all()).toEqual([{ kind: "deployed", n: 1 }]);
+    await f.sweep();
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 1 });
+  });
+
+  it("settles once when a push run and a dispatch run both qualify, on the earlier completion", async () => {
+    const f = await armed();
+    const start = Date.now() - DAY / 2;
+    f.runs.push(run(1, { createdAt: new Date(start).toISOString(), updatedAt: new Date(start + 5 * 3_600_000).toISOString() }),
+      dispatch(101, { createdAt: new Date(start + 3_600_000).toISOString(), updatedAt: new Date(start + 2 * 3_600_000).toISOString() }));
+    await f.sweep();
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deployed'").get()).toEqual({ n: 1 });
+  });
+
+  it("finds an earlier dispatch success for a wait whose saved push cursor is already past it, and keeps that cursor", async () => {
+    const f = await armed();
+    f.runs.push(dispatch(101));
+    const cursor = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d+Z$/, "Z");
+    f.db.prepare("UPDATE pr_deploy_waits SET walk=?").run(JSON.stringify({ upper: cursor, walkedTo: cursor, ranges: [] }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101 });
+    // Only the dispatch listing starts at the merge.
+    expect(f.client.dispatchRuns.mock.calls.some((call) => Date.parse(call[2].split("..")[0]!) < Date.parse(cursor))).toBe(true);
+  });
+
+  it("saves a version-2 walk with one stream per event, the push stream from the old cursor", async () => {
+    const f = await armed();
+    const cursor = new Date(Date.now() - 3_600_000).toISOString().replace(/\.\d+Z$/, "Z");
+    f.db.prepare("UPDATE pr_deploy_waits SET walk=?").run(JSON.stringify({ upper: cursor, walkedTo: cursor, ranges: [] }));
+    await f.sweep();
+    expect(walkOf(f)).toMatchObject({ v: 2, push: { ranges: [] }, dispatch: { ranges: [] } });
+    expect(Date.parse(walkOf(f).push.walkedTo)).toBeGreaterThanOrEqual(Date.parse(cursor));
+    expect(Date.parse(walkOf(f).dispatch.walkedTo)).toBeGreaterThan(Date.parse(cursor));
+  });
+
+  it("does not let a dispatch stream ahead of a busy push stream settle the wait alone, and settles once push catches up", async () => {
+    deployBudgets.pass.pages = 3;
+    const f = await armed();
+    const start = Date.now() - DAY / 2;
+    for (let id = 1; id <= 450; id++) f.runs.push(run(id, { name: "other", workflowId: 12, createdAt: new Date(start + id * 1000).toISOString() }));
+    // Completed long before the push stream gets to the end of its window.
+    f.runs.push(dispatch(700, { createdAt: new Date(start + 100_000).toISOString(), updatedAt: new Date(start + 160_000).toISOString() }));
+    await f.sweep();
+    // The push listing used its whole page budget, yet the dispatch stream still read its own and found the success.
+    expect(f.client.dispatchRuns).toHaveBeenCalled();
+    expect(f.waits()).toMatchObject([{ state: "waiting" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 700 });
+    expect(walkOf(f).dispatch.ranges).toEqual([]);
+    expect(walkOf(f).push.ranges.length).toBeGreaterThan(0);
+    for (let pass = 0; pass < 40 && f.waits()[0]!.state === "waiting"; pass++) await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 700 });
+  });
+
+  it("gives each stream its own compare allowance: a push backlog does not starve a dispatch that needs an ancestry comparison", async () => {
+    deployBudgets.pass.compares = 2;
+    const f = await armed();
+    const start = Date.now() - DAY / 2;
+    // Four failed push runs on four different commits: more comparisons than one pass's allowance.
+    for (let id = 11; id <= 14; id++) f.runs.push(run(id, { headSha: String(id - 10).repeat(40), conclusion: "failure", createdAt: new Date(start + id * 1000).toISOString(), updatedAt: new Date(start + id * 1000 + 60_000).toISOString() }));
+    const completed = new Date(start + 3_700_000).toISOString();
+    f.runs.push(dispatch(100, { headSha: b, createdAt: new Date(start + 3_600_000).toISOString(), updatedAt: completed }));
+    await f.sweep();
+    // The dispatch stream compared its own head and found the success, while push is still behind it, so nothing settles.
+    expect(f.client.compareStatus.mock.calls.map((call) => call[2])).toContain(b);
+    expect(f.client.compareStatus.mock.calls.filter((call) => call[2] !== b)).toHaveLength(2);
+    expect(f.waits()).toMatchObject([{ state: "waiting" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 100 });
+    expect(walkOf(f).dispatch.ranges).toEqual([]);
+    expect(Date.parse(walkOf(f).dispatch.walkedTo)).toBeGreaterThanOrEqual(Date.parse(completed));
+    expect(Date.parse(walkOf(f).push.walkedTo)).toBeLessThan(Date.parse(completed));
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 0 });
+    // The next pass finishes the push range; only then do both streams pass the proof bound and the wait settles, once.
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 100 });
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deployed'").get()).toEqual({ n: 1 });
+  });
+
+  it("reads each event's listing once for waits that share a slice", async () => {
+    const f = await armed();
+    const other = f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+    await f.service.handlers.setGitSyncConfig({ projectId: other.id, config: { enabled: true, repositories: ["owner/repo"], titleDiscovery: false, pollMinutes: 5, lookbackDays: 30, requiredChecks: [], prWaitIgnoredChecks: [], postMergeWorkflows: ["deploy"], postMergeDays: 7 } as never });
+    f.service.remember(f.store.tasks.createTask({ projectId: other.id, title: "Other work" }).id, URL, "manual", { role: "related", part: null });
+    await f.service.syncProject(other.id, true);
+    await f.sync(merged());
+    await f.service.syncProject(other.id, true);
+    f.runs.push(dispatch(101));
+    f.db.prepare("UPDATE pr_deploy_waits SET merged_at=?, deadline=?, baseline_at=NULL, next_sweep_at=NULL").run(new Date(Date.now() - DAY).toISOString(), new Date(Date.now() + 10 * DAY).toISOString());
+    await f.service.sweep([f.tracker.id, other.id]);
+    expect(f.waits()).toMatchObject([{ state: "deployed" }, { state: "deployed" }]);
+    expect(f.client.pushRuns).toHaveBeenCalledTimes(1);
+    expect(f.client.dispatchRuns).toHaveBeenCalledTimes(1);
+  });
+
+  it("keeps each stream's progress, the final pass and the notice when the quota guard cuts the dispatch read", async () => {
+    const f = await armed();
+    f.runs.push(dispatch(101));
+    f.deadline(Date.now() - 120_000);
+    f.db.prepare("UPDATE pr_deploy_waits SET final_passes=2").run();
+    const list = f.client.dispatchRuns.getMockImplementation()!;
+    f.client.dispatchRuns.mockRejectedValue(new GithubDeferred(Date.now() + 600_000, "quota reserve reached"));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "waiting", final_passes: 2, swept_at: null }]);
+    // The push stream finished its range; the dispatch stream still holds the range it could not read.
+    expect(walkOf(f).push.ranges).toEqual([]);
+    expect(walkOf(f).dispatch.ranges).toHaveLength(1);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 0 });
+    f.client.dispatchRuns.mockImplementation(list);
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+  });
+
+  it("keeps the push stream's progress when the push read is cut, and still reads the dispatch stream", async () => {
+    const f = await armed();
+    f.runs.push(dispatch(101));
+    f.client.pushRuns.mockRejectedValue(new GithubError(502, "down"));
+    await f.sweep();
+    // A failed push read is its own phase: the dispatch success is found, yet cannot settle without the push proof.
+    expect(f.waits()).toMatchObject([{ state: "waiting" }]);
+    expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101 });
+    expect(walkOf(f).push.ranges).toHaveLength(1);
+    expect(walkOf(f).dispatch.ranges).toEqual([]);
   });
 });

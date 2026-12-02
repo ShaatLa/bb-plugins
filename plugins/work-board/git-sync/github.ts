@@ -817,20 +817,21 @@ export function createGithubClient(options: {
     return { names: [...new Set(names)], hasNextPage: rollup.contexts.pageInfo.hasNextPage };
   }
   const deployRun = (value: WorkflowRun): DeployRun => ({ id: value.id, workflowId: value.workflow_id, name: value.name, headSha: value.head_sha, headBranch: value.head_branch, event: value.event, status: value.status, conclusion: value.conclusion, createdAt: value.created_at, updatedAt: value.updated_at ?? null, attempt: value.run_attempt });
-  /** One page of a branch's push runs created in `range` (`lo..hi`, inclusive), newest first as GitHub lists them, with the total count. */
-  async function pushRuns(repository: string, branch: string, range: string, page: number) {
+  /** One page of a branch's runs of one event created in `range` (`lo..hi`, inclusive), newest first as GitHub lists them, with the total count. */
+  const eventRuns = (event: "push" | "workflow_dispatch") => async (repository: string, branch: string, range: string, page: number) => {
     const data = z.object({ total_count: z.number(), workflow_runs: z.array(workflowRun) }).parse(await request(
-      `/repos/${repository}/actions/runs?event=push&branch=${encodeURIComponent(branch)}&created=${encodeURIComponent(range)}&per_page=100&page=${page}`,
+      `/repos/${repository}/actions/runs?event=${event}&branch=${encodeURIComponent(branch)}&created=${encodeURIComponent(range)}&per_page=100&page=${page}`,
     ));
     return { total: data.total_count, runs: data.workflow_runs.map(deployRun) };
-  }
+  };
+  const pushRuns = eventRuns("push"), dispatchRuns = eventRuns("workflow_dispatch");
   async function workflowRunById(repository: string, id: number) {
     return deployRun(workflowRun.parse(await request(`/repos/${repository}/actions/runs/${id}`)));
   }
   async function compareStatus(repository: string, base: string, head: string) {
     return z.object({ status: z.string() }).parse(await request(`/repos/${repository}/compare/${base}...${head}`)).status;
   }
-  return { discover, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, workflowRunById, compareStatus };
+  return { discover, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
   }
   return { ...withSignal(options.signal), withSignal, quota: guard };
 }
@@ -844,4 +845,4 @@ export type QueueRemoval = { id: string; createdAt: string; reason: string | nul
 export type DeployRun = { id: number; workflowId: number; name: string | null; headSha: string; headBranch: string | null; event: string; status: string; conclusion: string | null; createdAt: string; updatedAt: string | null; attempt: number };
 type FullClient = ReturnType<typeof createGithubClient>;
 /** The PR-event lookups are optional so a client that lacks them (an older test double) reads as "unavailable". */
-export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "queueTimeline" | "failedChecks" | "pushRuns" | "workflowRunById" | "compareStatus">>;
+export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;
