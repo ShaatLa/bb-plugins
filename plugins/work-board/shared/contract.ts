@@ -986,6 +986,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
 export const queueWaitingSchema = z.object({
   reason: z.enum(["blocked", "scheduled", "behind_head", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
   detail: z.string(), readAt: z.string().optional(),
+  blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
 const queueKindSchema = z.enum(["executor", "start"]);
 const queueEntrySchema = z.object({ taskId: idSchema, key: z.string(), title: z.string(), status: z.string(), position: z.number().int().positive(), addedBy: z.string(), addedAt: z.string(), waiting: queueWaitingSchema.optional() }).strict();

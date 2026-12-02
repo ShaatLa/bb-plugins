@@ -48,7 +48,11 @@ export function queueCards(db: Database, projectId: string, owner: string): Star
 export const startQueueHead = (cards: readonly StartQueueCard[]) => cards.find((card) => !card.blockedBy.length && !card.scheduledAt);
 
 export type WaitingReason = "blocked" | "scheduled" | "behind_head" | "capacity_full" | "capacity_unknown" | "no_manager" | "no_live_manager" | "ready" | "reminding" | "reminder_failed" | "reminded" | "reminder_unconfirmed" | "reminder_on_card";
-export interface Waiting { reason: WaitingReason; detail: string; readAt?: string }
+export interface Waiting { reason: WaitingReason; detail: string; readAt?: string; blockers?: StartQueueCard["blockedBy"] }
+
+function blockedWaiting(blockers: StartQueueCard["blockedBy"]): Waiting {
+  return { reason: "blocked", detail: `blocked by ${blockers.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}`, blockers };
+}
 
 interface ReminderState { created_at: string; state: string; attempts: number; last_error: string | null }
 const reminderOf = (db: Database, taskId: string, stayId: string | null) =>
@@ -74,7 +78,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string): Pro
   const cards = startQueueCards(db, projectId), head = startQueueHead(cards);
   const result = new Map<string, Waiting>();
   for (const card of cards) {
-    if (card.blockedBy.length) result.set(card.taskId, { reason: "blocked", detail: `blocked by ${card.blockedBy.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}` });
+    if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
     else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
     else if (head && card.taskId !== head.taskId) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${head.key}` });
   }
@@ -149,7 +153,7 @@ export async function executorQueueWaiting(bb: BbPluginApi, projectId: string): 
     const cards = queueCards(db, projectId, threadId), first = cards[0]!;
     for (const card of cards) {
       if (card.position === 1 && queuePhase(zoneOf(db, projectId), card.status) !== "pre") continue;
-      if (card.blockedBy.length) result.set(card.taskId, { reason: "blocked", detail: `blocked by ${card.blockedBy.map((blocker) => `${blocker.key} (${blocker.status})`).join(", ")}` });
+      if (card.blockedBy.length) result.set(card.taskId, blockedWaiting(card.blockedBy));
       else if (card.scheduledAt) result.set(card.taskId, { reason: "scheduled", detail: `scheduled for ${formatStartTime(card.scheduledAt)}: it starts in a new session then` });
       else if (card.position > 1) result.set(card.taskId, { reason: "behind_head", detail: `waiting behind ${first.key}` });
     }

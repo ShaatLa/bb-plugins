@@ -269,7 +269,10 @@ describe("head and waiting reasons", () => {
     dependsOn(f, b, canceled);
     expect(startQueueHead(startQueueCards(f.db, f.tracker.id))?.key).toBe(a.key);
     const list = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries;
-    expect(list.find((entry: any) => entry.key === b.key).waiting.detail).toMatch(/blocked by .* \(canceled\)/);
+    expect(list.find((entry: any) => entry.key === b.key).waiting).toMatchObject({
+      detail: `blocked by ${canceled.key} (canceled)`,
+      blockers: [{ key: canceled.key, status: "canceled" }],
+    });
   });
 
   it("shows capacity on the head only: full, unknown, ready, reminded and no manager", async () => {

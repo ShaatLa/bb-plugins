@@ -559,13 +559,18 @@ describe("waiting lines for an executor queue", () => {
   it("shows why each card waits, and what became of the first card's reminder", async () => {
     const f = fixture();
     const [a, b, c, d] = [f.card("A", "in_progress"), f.card("B", "todo"), f.card("C", "todo"), f.card("D", "todo")];
-    dependsOn(f, c, f.card("Blocker", "in_progress"));
+    const blocker = f.card("Blocker", "in_progress");
+    dependsOn(f, c, blocker);
     await queue(f, a); await queue(f, b); await queue(f, c); await queue(f, d);
     await f.schedule("+10m", f.gate, MANAGER, d.id);
     expect(await waiting(f)).toEqual({ [a.key]: null, [b.key]: "behind_head", [c.key]: "blocked", [d.key]: "scheduled" });
     review(f, a);
     expect(await waiting(f)).toEqual({ [b.key]: "ready", [c.key]: "blocked", [d.key]: "scheduled" });
     const list = await f.call("queueList", { threadId: EXEC });
+    expect(list.queues[0].entries.find((entry: any) => entry.key === c.key).waiting).toMatchObject({
+      detail: `blocked by ${blocker.key} (in_progress)`,
+      blockers: [{ key: blocker.key, status: "in_progress" }],
+    });
     expect(list.queues[0].entries.find((entry: any) => entry.key === d.key).waiting.detail).toMatch(/^scheduled for .+: it starts in a new session then$/);
     await sweep(f);
     expect((await waiting(f))[b.key]).toBe("reminded");

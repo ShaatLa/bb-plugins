@@ -7,7 +7,7 @@ const sdk = { threads: { get: async ({ threadId }: { threadId: string }) => ({ t
 vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useSdk: () => sdk, useRealtime: () => {} }));
 vi.mock("../shell/data", () => ({ useTasksQuery: () => ({ data: state.queues, error: state.error, refresh: state.refresh }), useTasksRpc: () => ({ call: async (method: string, input: unknown) => { state.calls.push([method, input]); if (state.gate) await state.gate; if (state.failure) throw new Error("Order refused"); } }) }));
 vi.mock("../shell/routes", () => ({ useTasksNavigation: () => ({ go: state.go }) }));
-vi.mock("../shell/task-statuses", () => ({ useTaskStatuses: () => ({ label: (status: string) => status }) }));
+vi.mock("../shell/task-statuses", () => ({ useTaskStatuses: () => ({ label: (status: string) => new Map([["todo", "Ready to start"], ["in_progress", "Building"], ["in_testing", "Verifying"]]).get(status) ?? status, icon: () => undefined, color: () => undefined }) }));
 const entry = (n: number, position = n) => ({ taskId: `task${n}`, key: `EXA-${n}`, title: `Card ${n}`, status: "todo", position });
 afterEach(() => { cleanup(); state.queues = []; state.calls = []; state.failure = false; state.error = ""; state.refresh.mockReset(); state.go.mockReset(); state.gate = null; });
 it("opens a card and closes the menu", async () => {
@@ -205,4 +205,22 @@ it("keeps Radix arrow navigation and Enter selection", async () => {
   fireEvent.keyDown(items[2]!, { key: "Enter" });
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-3" });
   await waitFor(() => expect(screen.queryByRole("menu")).toBeNull());
+});
+
+it("shows project status labels and icons for the queued card and every blocker", async () => {
+  state.queues = [{ kind: "start", threadId: null, entries: [{
+    ...entry(1),
+    waiting: {
+      detail: "blocked by EXA-2 (in_progress), EXA-3 (in_testing)",
+      blockers: [{ key: "EXA-2", status: "in_progress" }, { key: "EXA-3", status: "in_testing" }],
+    },
+  }] }];
+  render(<QueueMenu projectId="proj_example" />);
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Start queue: 1 cards" }), { button: 0, ctrlKey: false });
+  const row = await screen.findByRole("menuitem", { name: /EXA-1/ });
+  expect(within(row).getByText("Ready to start")).toBeTruthy();
+  expect(within(row).getByText("EXA-2 · Building")).toBeTruthy();
+  expect(within(row).getByText("EXA-3 · Verifying")).toBeTruthy();
+  expect(Array.from(row.querySelectorAll("[data-status-icon]"), (icon) => icon.getAttribute("data-status-icon"))).toEqual(["todo", "in_progress", "in_testing"]);
+  expect(row.textContent).not.toContain("(in_progress)");
 });
