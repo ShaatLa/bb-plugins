@@ -41,6 +41,15 @@ export function classifyJobs(jobs: JobRecord[], opts: ClassifyOptions = {}): Cla
   for (const job of jobs) if (job.conclusion === "success" && !job.carried && !passed.has(key(job))) passed.set(key(job), job);
   // An unknown sha must never pair unrelated jobs into a false flake.
   const passedElsewhere = (job: JobRecord) => job.headSha ? passed.get(key(job)) ?? null : null;
+  // A pass in another workflow cannot outweigh repeated failures of the same job in this run.
+  const rerunKey = (job: JobRecord) => `${job.repository}\0${job.runId}\0${job.jobName}`;
+  const failedAttempts = new Map<string, Set<number>>();
+  for (const job of jobs) {
+    if (job.status !== "completed" || job.conclusion !== "failure" || job.carried) continue;
+    const id = rerunKey(job);
+    if (!failedAttempts.has(id)) failedAttempts.set(id, new Set());
+    failedAttempts.get(id)!.add(job.attempt);
+  }
   // Failed or cancelled jobs per run attempt, aggregators aside: a job cancelled alone had nothing to be collateral to.
   const attemptOf = (job: JobRecord) => `${job.runId}:${job.attempt}`, troubled = new Map<string, number>();
   for (const job of jobs) if ((job.conclusion === "failure" || job.conclusion === "cancelled") && !(opts.aggregatorJobs ?? []).includes(job.jobName)) troubled.set(attemptOf(job), (troubled.get(attemptOf(job)) ?? 0) + 1);
@@ -83,6 +92,10 @@ export function classifyJobs(jobs: JobRecord[], opts: ClassifyOptions = {}): Cla
       // Nothing ran: no signature label and no pass at the same sha makes this a flake.
       const build = job.buildFailure?.match ?? buildFailureLine(job.annotations.filter((a) => a.level === "failure").map((a) => `${a.title}\n${a.message}`).join("\n"));
       if (build) return make("real", BUILD_REASON, build);
+    }
+    if (job.conclusion === "failure" && (failedAttempts.get(rerunKey(job))?.size ?? 0) > 1)
+      return make("real", "same job failed on multiple attempts of this run", job.failedSteps[0] ?? messages[0] ?? null);
+    if (job.failedSteps.length) {
       const policy = (opts.policyJobs ?? []).includes(job.jobName);
       // Annotations need no network; a stored scan counts only for the rules version it was made with.
       const stored = job.signature && opts.flakeHash && job.signature.rules === opts.flakeHash && job.signature.label ? { label: job.signature.label, match: job.signature.match ?? "" } : null;

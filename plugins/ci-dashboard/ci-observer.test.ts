@@ -322,6 +322,22 @@ describe("default branch red", () => {
     expect(defaultRedEvents(REPO, classified, [alert({ kind: "streak" })])).toEqual([]);
     expect(defaultRedEvents(REPO, [classify(onMain({ jobId: 1, attempt: 2 }), "real"), classify(onMain({ jobId: 2 }), "flake")], [alert()]).map((event) => event.key)).toEqual(["red:70:2"]);
   });
+  it("reports a repeat failure despite a same-SHA pass in another workflow", () => {
+    const jobName = "Checks / Package scan";
+    const earlierPass = job({ runId: 69, jobId: 1, workflowName: "Preview", jobName });
+    const first = onMain({ jobId: 2, jobName, failedSteps: ["Scan packages"], annotations: [failure("Process completed with exit code 125.")] });
+    const rerun = onMain({ jobId: 3, attempt: 2, jobName, failedSteps: ["Check scan results"] }, 10);
+    const gate = onMain({ jobId: 4, attempt: 2, jobName: "CI summary" }, 11);
+    const classified = classifyJobs([earlierPass, first, rerun, gate], { aggregatorJobs: [gate.jobName] });
+    expect(classified.map((result) => result.class)).toEqual(["real", "real", "consequence"]);
+    const [event] = defaultRedEvents(REPO, classified, [alert()]);
+    expect(text(event!)).toBe(`CI red on main · jobs: 1 real, 1 consequence · Code looks broken: yes · inspect \`run:70:2\` · [run 70](https://github.com/${REPO}/actions/runs/70)`);
+  });
+  it("keeps a single failure followed by a successful rerun classified as a flake", () => {
+    const first = onMain({ jobId: 1 });
+    const pass = job({ runId: first.runId, jobId: 2, attempt: 2, jobName: first.jobName });
+    expect(classifyJobs([first, pass])).toMatchObject([{ class: "flake" }]);
+  });
 });
 
 describe("pool stall and mass cancel", () => {
