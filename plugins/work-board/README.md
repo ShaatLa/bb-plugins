@@ -52,6 +52,18 @@ People read, compare and edit the plan without leaving the board.
 - **Editing by a person.** **Edit** opens the exact Markdown source in a plain text area (no rich-text round trip, so diffs stay meaningful). A summary of the change is required (up to 300 characters). **Save** writes a new version with author "You" from the version you started on. If someone saved meanwhile, the editor says "The plan changed to vN while you were editing" and offers **Show the new version** (your text stays as a draft notice with **Copy my text** and **Continue editing**) or **Overwrite with mine**. Other refusals (no change, invalid, secret detected, archived task) are shown inline. An unsaved draft is kept per task while the app stays open. Archived tasks are read-only.
 - **Links.** **Copy link** puts `[ABC-12 plan](/plugins/work-board/work-board/task/ABC-12/plan)` on the clipboard; in bb chat it opens the plan tab. **Copy Markdown** copies the source of the version on screen.
 
+## Plan validator at submit
+
+A project can opt in to checking the form of a plan before it goes to a reviewer. It is off unless the owner registers a validator for the tracker in the host-local file `~/.bb/work-board-plan-validators.json` (there is no CLI or RPC setter):
+
+```json
+{ "<tracker id>": { "project": "proj_example", "script": "checks/plan.py", "sha256": "<hex SHA-256 of the script bytes>" } }
+```
+
+`project` must be the bb project the tracker is linked to, and `script` a relative standalone Python script (standard library only) in that project's Project Instructions process clone. The script is trusted host code with the plugin account's access.
+
+`submitTaskPlan` (CLI `plan submit`) and the owner's entry into review (`setTaskPlanState` to `in_review`) run it after the existing refusals and before any state change or reviewer delivery. Work Board resolves the clone with `source.get` (`sync: false`; it must be enabled, clean and fresh), pins the commit, reads the script from that commit's object store, checks the SHA-256 and runs the checked bytes with `python3 -I -S` in a clean temporary directory with a minimal environment, 60 s and 1 MB limits. Stdin is `{"version":1,"taskKey":"…","planVersion":N,"body":"…"}`; exit code 0 and one strict JSON object are required: `{"version":1,"ok":true}` or `{"version":1,"ok":false,"reasonCode":"snake_case","diagnostics":["…"]}` (1–20 diagnostics of 1–500 characters). A refusal and any execution failure come back as `plan_invalid` with bounded diagnostics, write nothing and wake no reviewer. If the plan, the project link, the registration or the pinned commit changes while the validator runs, the submit is refused as `plan_conflict` and must be repeated. A repeated state that changes nothing skips validation; a resend or a reassignment through submit does not. The registry is read on every submit. A missing file, or a valid JSON object with no entry for the tracker, means off. A file that cannot be read or is not a UTF-8 JSON object refuses every tracker's submit until it is fixed: without a readable map Work Board cannot tell which tracker opted in. A malformed entry (unknown field, unsafe script path, bad digest) refuses only its own tracker; other trackers' entries are never inspected.
+
 ## Plan review: notes, feedback, approval (0.58.0)
 
 The owner reviews the current plan version in the Plan tab; the agent answers each note.

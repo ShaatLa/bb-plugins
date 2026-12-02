@@ -16,6 +16,7 @@ import { getBadgeCriteria, getBoardPreferences, getGlobalSettings, setBadgeCrite
 import { activityService } from "../activity/index.js";
 import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
+import { createPlanValidation } from "../plans/validator";
 import { createPlanNoteStore } from "../plans/notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
@@ -1055,6 +1056,8 @@ export function registerHandlers(
       throw error;
     }
   }
+  const validation = createPlanValidation(bb, store.tasks, plans);
+  const refusal = (error: unknown) => error instanceof PlanError ? { ok: false as const, error: { code: error.code, message: error.message } } : null;
   const planNotes = createPlanNoteStore(bb.storage.database(), store.tasks, plans.head);
   const review = createPlanReviewFlow(bb, store);
   /** Runs a note write; refusals come back as results, and a success refreshes the task feeds. */
@@ -1169,19 +1172,34 @@ export function registerHandlers(
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
-      // Without a reviewer a revised plan goes back to the reviewer of the latest attempt.
+      // Without a reviewer a revised plan goes back to the reviewer of the latest attempt. These lookups may be slow, so they
+      // run before the card's serialized step; the transaction rechecks that the choice still holds.
       let latest;
       try {
         latest = plans.listReviews(taskId).at(-1)?.reviewer;
       } catch (error) {
-        if (error instanceof PlanError) return { ok: false as const, error: { code: error.code, message: error.message } };
+        const refused = refusal(error);
+        if (refused) return refused;
         throw error;
       }
       const chosen = reviewer ?? (latest ? (latest.kind === "owner" ? "owner" : latest.threadId) : undefined);
       if (!chosen) return { ok: false as const, error: { code: "plan_invalid" as const, message: "This plan was never submitted with a reviewer: pass --reviewer owner (only when the user asked to approve the plan) or --reviewer <thread id>" } };
       const thread = chosen === "owner" ? null : chosen;
       const problem = thread ? await reviewerProblem(bb, thread, task?.key ?? taskId) : null;
-      const result = planWrite(() => plans.submit(taskId, author, thread, problem, reviewer === undefined ? (latest ?? null) : null, dedicatedReviewer === true));
+      const defaulted = reviewer === undefined ? (latest ?? null) : null;
+      // The preflight refusals, the validator and the transaction are one serialized step of the card.
+      const result = await validation.serialized(taskId, async () => {
+        let guard;
+        try {
+          plans.submitPreflight(taskId, author, thread, problem, defaulted);
+          guard = await validation.check(taskId);
+        } catch (error) {
+          const refused = refusal(error);
+          if (refused) return refused;
+          throw error;
+        }
+        return planWrite(() => plans.submit(taskId, author, thread, problem, defaulted, dedicatedReviewer === true, guard));
+      });
       if (!result.ok) return result;
       if (!thread) return { ...result, delivered: null, deliveryHint: null };
       const text = buildReviewRequestMessage({
@@ -1198,7 +1216,19 @@ export function registerHandlers(
     },
     setTaskPlanState: async ({ taskId, state, author }) => {
       const before = plans.head(taskId)?.state;
-      const result = planWrite(() => plans.setState(taskId, state, author));
+      const write = () => planWrite(() => plans.setState(taskId, state, author));
+      // The entry into review is validated like a submit, one step per card; a repeat of the state only snapshots the plan.
+      const result = !plans.entersReview(state) ? write() : await validation.serialized(taskId, async () => {
+        let guard;
+        try {
+          guard = await validation.check(taskId, { run: !plans.setStatePreflight(taskId, state).noop });
+        } catch (error) {
+          const refused = refusal(error);
+          if (refused) return refused;
+          throw error;
+        }
+        return planWrite(() => plans.setState(taskId, state, author, guard));
+      });
       if (!result.ok) return result;
       // A repeated state changed nothing and sends nothing. An approval or a request for changes reaches the waiting
       // author like the dedicated owner commands do, and the outcome is returned.

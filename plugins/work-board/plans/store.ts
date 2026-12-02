@@ -24,6 +24,9 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "stale_recap";
 
+/** The last check of a review entry, run inside its transaction on the stored plan; it throws a PlanError to refuse. */
+export type ReviewGuard = (plan: { version: number; state: PlanState }, task: { projectId: string; key: string }) => void;
+
 /** A refused plan write; the message is written for the agent that has to react to it. */
 export class PlanError extends Error {
   constructor(
@@ -390,7 +393,8 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
    * changes nothing (`resent`: the caller only wakes the reviewer again); another reviewer takes the review over.
    * `unusable` says why the reviewer thread cannot be used (archived, deleted); it refuses a new or reassigned review.
    */
-  const submit = db.transaction((taskId: string, by: PlanAuthor, reviewerThread: string | null, unusable: string | null = null, defaultedFrom: { kind: "owner" | "thread"; threadId: string | null } | null = null, dedicated = false) => {
+  /** The refusals of a submit that need no write. A resend returns early: it changes nothing, and its reviewer needs no further check. */
+  function checkSubmit(taskId: string, by: PlanAuthor, reviewerThread: string | null, unusable: string | null, defaultedFrom: { kind: "owner" | "thread"; threadId: string | null } | null) {
     const task = requireEditable(taskId);
     const row = planRow(taskId);
     // A bare resubmit chose the latest attempt's reviewer before an asynchronous lookup; that choice must still hold now.
@@ -410,9 +414,21 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       if (wrote || reviewerThread === by.threadId) throw new PlanError("plan_invalid", `${reviewerThread} wrote or submitted this plan; the reviewer must be another thread (or the owner, when the user asked to approve it)`);
     }
     const kind = reviewerThread ? "thread" : "owner";
-    if (row.state === "in_review" && (row.reviewer_kind ?? "owner") === kind && row.reviewer_thread === reviewerThread)
-      return { plan: headOf(row), version: null, outcome: "resent" as const };
-    if (unusable) throw new PlanError("plan_invalid", unusable);
+    const resent = row.state === "in_review" && (row.reviewer_kind ?? "owner") === kind && row.reviewer_thread === reviewerThread;
+    if (!resent && unusable) throw new PlanError("plan_invalid", unusable);
+    return { task, row, resent };
+  }
+
+  /**
+   * The author submits the plan to a reviewer: a reviewer thread, or null for the owner. A repeat to the same reviewer
+   * changes nothing (`resent`: the caller only wakes the reviewer again); another reviewer takes the review over.
+   * `unusable` says why the reviewer thread cannot be used (archived, deleted); it refuses a new or reassigned review.
+   * `guard` runs in the transaction, after those refusals and before any write: it is the last word of a validation done before.
+   */
+  const submit = db.transaction((taskId: string, by: PlanAuthor, reviewerThread: string | null, unusable: string | null = null, defaultedFrom: { kind: "owner" | "thread"; threadId: string | null } | null = null, dedicated = false, guard?: ReviewGuard) => {
+    const { task, row, resent } = checkSubmit(taskId, by, reviewerThread, unusable, defaultedFrom);
+    guard?.(row, task);
+    if (resent) return { plan: headOf(row), version: null, outcome: "resent" as const };
     const label = reviewerThread ?? "the owner";
     const reassigned = row.state === "in_review";
     if (reassigned) closePendingReview(db, taskId, "reassigned", by.name);
@@ -420,9 +436,13 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     comment(taskId, by, reassigned ? `Plan: review of v${row.version} reassigned to ${label}` : `Plan v${row.version} submitted for review by ${label}`);
     return { plan: headOf(planRow(taskId)!), version: null, outcome: reassigned ? ("reassigned" as const) : ("submitted" as const) };
   });
+  /** The refusals a submit would give, without writing. */
+  const submitPreflight = (taskId: string, by: PlanAuthor, reviewerThread: string | null, unusable: string | null, defaultedFrom: { kind: "owner" | "thread"; threadId: string | null } | null) => {
+    checkSubmit(taskId, by, reviewerThread, unusable, defaultedFrom);
+  };
 
-  /** Owner decisions on the plan; a repeated state is a no-op. */
-  const setState = db.transaction((taskId: string, state: "in_review" | "approved" | "changes_requested", by: PlanAuthor) => {
+  /** The refusals of an owner state change that need no write; `noop` is a repeat of the current state. */
+  function checkSetState(taskId: string, state: "in_review" | "approved" | "changes_requested") {
     const task = requireEditable(taskId);
     const row = planRow(taskId);
     if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan`);
@@ -431,7 +451,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       const refused = submitRefusal(db, task.key, taskId);
       if (refused) throw new PlanError("plan_state", refused);
     }
-    if (row.state === state) return { plan: headOf(row), version: null, changed: false, scopeChanged: false };
+    if (row.state === state) return { task, row, noop: true };
     // The same rules as `submit` and `approvePlan`, checked before any history write or delivery: a review is bound to a
     // version, so a plan that was decided needs a new version before it goes back to review, and unsent drafts block an approval.
     if (state === "in_review" && row.state !== "draft")
@@ -440,6 +460,17 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       const drafts = db.prepare<[string], { count: number }>("SELECT COUNT(*) AS count FROM task_plan_notes WHERE task_id = ? AND state = 'draft' AND author_kind = 'person'").get(taskId)!.count;
       if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${drafts} draft note${drafts === 1 ? "" : "s"} not sent yet; send them as feedback or delete them before approving`);
     }
+    return { task, row, noop: false };
+  }
+  /** Whether this owner state is the entry into review, which the plan validator guards. */
+  const entersReview = (state: string) => state === "in_review";
+  const setStatePreflight = (taskId: string, state: "in_review" | "approved" | "changes_requested") => ({ noop: checkSetState(taskId, state).noop });
+
+  /** Owner decisions on the plan; a repeated state is a no-op. `guard` runs for the entry into review, before any write. */
+  const setState = db.transaction((taskId: string, state: "in_review" | "approved" | "changes_requested", by: PlanAuthor, guard?: ReviewGuard) => {
+    const { task, row, noop } = checkSetState(taskId, state);
+    if (state === "in_review") guard?.(row, task);
+    if (noop) return { plan: headOf(row), version: null, changed: false, scopeChanged: false };
     const text = { in_review: "submitted for review", approved: "approved", changes_requested: "changes requested" }[state];
     if (state === "in_review") startReview(taskId, row.version, null, by);
     else closePendingReview(db, taskId, state, by.name);
@@ -623,7 +654,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   /** Whether the plan's review is paused on an open owner decision; derived from the live decisions. */
   const paused = (taskId: string): boolean => isPaused(db, taskId);
 
-  return { head, get, paused, listVersions, save, submit, setState, setRecap, acknowledgeRecap, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
+  return { head, get, paused, listVersions, save, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
 }
 
 export type PlanStore = ReturnType<typeof createPlanStore>;
