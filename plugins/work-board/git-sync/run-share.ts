@@ -23,7 +23,7 @@ export function sliceFor(lo: number, hi: number): [number, number] {
  * its own bounds; a run's status once per run. A read that failed is kept as the failure for the rest of the sweep, never as an empty
  * result, so waits neither retry it one by one nor mistake it for "no runs".
  */
-export function createRunShare(client: GithubClient, ancestry: Ancestry, chain: (repository: string) => readonly string[]) {
+export function createRunShare(client: GithubClient, ancestry: Ancestry, chain: (repository: string, branch: string) => readonly string[]) {
   const slices = new Map<string, Promise<Slice>>();
   // Complete slices already read, by repository and branch: a dense range a wait splits is answered from the one read of its whole.
   const complete = new Map<string, { lo: number; hi: number; value: Slice }[]>();
@@ -93,8 +93,8 @@ export function createRunShare(client: GithubClient, ancestry: Ancestry, chain: 
       return value;
     },
     /** Whether `head` contains the merge, with this wait's compare budget; undefined when it ran out. `read` bounds each GitHub read. */
-    contains(repository: string, merge: string, head: string, charge: () => boolean, read: <T>(read: () => Promise<T>) => Promise<T>) {
-      return ancestry.contains(repository, chain(repository), merge, head, { charge, compare: (base, other) => read(() => client.compareStatus!(repository, base, other)) });
+    contains(repository: string, branch: string, merge: string, head: string, charge: () => boolean, read: <T>(read: () => Promise<T>) => Promise<T>) {
+      return ancestry.contains(repository, chain(repository, branch), merge, head, { charge, compare: (base, other) => read(() => client.compareStatus!(repository, base, other)) });
     },
   };
 }

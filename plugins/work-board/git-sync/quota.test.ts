@@ -187,4 +187,93 @@ describe("ancestry reuse", () => {
     expect(await ancestry.contains("o/r", [sha(1), sha(2)], sha(1), sha(2), h.ops)).toBe(false);
     expect(ancestry.size()).toBe(0);
   });
+
+  describe("optional 404s", () => {
+    const notFound = () => new GithubError(404, "GitHub request failed (HTTP 404)");
+    const throwing = (when: (base: string, head: string) => Error | undefined) => harness(async (base, head) => {
+      const error = when(base, head);
+      if (error) throw error;
+      return status(base, head);
+    });
+    const head = sha(81);
+
+    it("answers from the wait's own pair when a chain link is 404, and does not ask that link again until it expires", async () => {
+      const time = { now: 0 };
+      const ancestry = createAncestry(20_000, () => time.now);
+      let broken = true;
+      const h = throwing((base, other) => (broken && base === chain[10] && other === chain[11] ? notFound() : undefined));
+      const link = `${chain[10]}>${chain[11]}`;
+      expect(await ancestry.contains("o/r", chain, chain[10]!, head, h.ops)).toBe(true);
+      expect(ancestry.unavailable()).toBe(1);
+      // Another wait whose walk reaches the same link does not ask it again.
+      expect(await ancestry.contains("o/r", chain, chain[11]!, sha(83), h.ops)).toBe(true);
+      expect(h.calls.filter((call) => call === link)).toHaveLength(1);
+      // It is no evidence either way: once the pair answers again after the pause, it proves the link like any other.
+      broken = false;
+      time.now += 31 * 60_000;
+      expect(await ancestry.contains("o/r", chain, chain[11]!, sha(85), h.ops)).toBe(true);
+      expect(h.calls.filter((call) => call === link)).toHaveLength(2);
+      expect(ancestry.unavailable()).toBe(0);
+    });
+
+    it("falls back to the wait's own pair when a bisection probe is 404, for this wait and the next", async () => {
+      const ancestry = createAncestry();
+      const probe = `${sha(64)}>${head}`;
+      const h = throwing((base, other) => (base === sha(64) && other === head ? notFound() : undefined));
+      // Merge 82 is newer than the head: the answer comes from its own pair, "behind".
+      expect(await ancestry.contains("o/r", chain, sha(82), head, h.ops)).toBe(false);
+      expect(h.calls).toContain(`${sha(82)}>${head}`);
+      expect(await ancestry.contains("o/r", chain, sha(84), head, h.ops)).toBe(false);
+      expect(h.calls.filter((call) => call === probe)).toHaveLength(1);
+      expect(ancestry.unavailable()).toBe(1);
+    });
+
+    it("never takes a 404 for ancestry, and never lets it stand in for the wait's own pair", async () => {
+      const ancestry = createAncestry();
+      // Every optional pair is unavailable; the head is a descendant of the merge and must read so from the own pair.
+      const optionalOnly = throwing((base, other) => (base !== sha(30) && other === head ? notFound() : undefined));
+      expect(await ancestry.contains("o/r", chain, sha(30), head, optionalOnly.ops)).toBe(true);
+      expect(ancestry.size()).toBeLessThanOrEqual(63 + 1);
+      // The own pair itself failing is that wait's failure, read again each time and never remembered.
+      const own = throwing((base, other) => (base === sha(30) && other === head ? notFound() : undefined));
+      for (const attempt of [1, 2]) {
+        await expect(createAncestry().contains("o/r", [sha(1), sha(2)], sha(30), head, own.ops)).rejects.toMatchObject({ status: 404 });
+        expect(own.calls.filter((call) => call === `${sha(30)}>${head}`)).toHaveLength(attempt);
+      }
+      const unreachable = throwing((base, other) => (other === head ? notFound() : undefined));
+      // Every optional pair and the own pair are 404: the wait fails on its own pair, on every attempt.
+      const failing = createAncestry();
+      await expect(failing.contains("o/r", chain, sha(30), head, unreachable.ops)).rejects.toMatchObject({ status: 404 });
+      await expect(failing.contains("o/r", chain, sha(30), head, unreachable.ops)).rejects.toMatchObject({ status: 404 });
+      expect(unreachable.calls.filter((call) => call === `${sha(30)}>${head}`).length).toBeGreaterThanOrEqual(2);
+      // A wait whose pair reads fine is untouched by the other's failure.
+      expect(await ancestry.contains("o/r", chain, sha(30), head, harness().ops)).toBe(true);
+    });
+
+    it("remembers a bounded number of unavailable pairs", async () => {
+      const ancestry = createAncestry();
+      const short = [sha(2), sha(4), sha(6)];
+      const probing = harness(async (base, other) => {
+        if (Number.parseInt(other, 16) >= 1000 && base === sha(4)) throw notFound();
+        return status(base, other);
+      });
+      for (let k = 0; k < 4200; k++) await ancestry.contains("o/r", short, sha(2), sha(1000 + k), probing.ops);
+      expect(ancestry.unavailable()).toBeLessThanOrEqual(4096);
+      expect(ancestry.unavailable()).toBeGreaterThan(4000);
+    });
+
+    it("lets quota deferral, abort and other failures through, and remembers none of them", async () => {
+      const failures = [new GithubDeferred(Date.now() + 60_000, "quota reserve reached"), new DOMException("aborted", "AbortError"), new GithubError(502, "down"), new Error("network")];
+      let remembered = 0;
+      for (const failure of failures) {
+        const ancestry = createAncestry();
+        const link = throwing((base, other) => (base === chain[10] && other === chain[11] ? failure : undefined));
+        await expect(ancestry.contains("o/r", chain, chain[10]!, head, link.ops)).rejects.toBe(failure);
+        const probe = throwing((base, other) => (base === sha(64) && other === head ? failure : undefined));
+        await expect(ancestry.contains("o/r", chain, sha(82), head, probe.ops)).rejects.toBe(failure);
+        remembered += ancestry.unavailable();
+      }
+      expect(remembered).toBe(0);
+    });
+  });
 });

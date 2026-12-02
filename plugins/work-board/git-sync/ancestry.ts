@@ -3,10 +3,17 @@
  *
  * Every fact is one definite compare result: "A is an ancestor of (or equal to) B" or not. Facts never change, so they are kept
  * (bounded) and a failed read records nothing. Neither the branch nor the time of a commit stands in for ancestry. Waits of one
- * repository are laid out oldest merge first; an adjacent pair is only a chain link once a compare proved it. Within a run of proven
- * links, "head contains merge k" is monotone in k, so one head is placed with a bisection that every wait reuses. Pairs with no
- * proven chain around them fall back to one compare each.
+ * repository and base branch are laid out oldest merge first; an adjacent pair is only a chain link once a compare proved it. Within
+ * a run of proven links, "head contains merge k" is monotone in k, so one head is placed with a bisection that every wait reuses.
+ * Pairs with no proven chain around them fall back to one compare each.
+ *
+ * A chain link or bisection probe is an optimization on commits that may belong to other waits. If GitHub answers 404 for one (no
+ * common ancestor, or a commit it cannot show), that pair is remembered for a while as unavailable so it is not asked again; it is
+ * never stored as ancestry, never read as evidence against it, and never stands in for the wait's own pair, which is always read
+ * and whose failure stays that wait's. Quota deferral, abort and every other error still stop the read as before.
  */
+import { GithubError } from "./github";
+
 export type CompareOps = {
   /** The raw `base...head` compare status, under the sweep's time bound; a rejection records nothing. Chain links are not charged. */
   compare: (base: string, head: string) => Promise<string>;
@@ -14,8 +21,32 @@ export type CompareOps = {
   charge: () => boolean;
 };
 
-export function createAncestry(limit = 20_000) {
+/** How long an optional pair that GitHub answered 404 is not asked again, and how many such pairs are remembered. */
+const UNAVAILABLE_MS = 30 * 60_000, UNAVAILABLE_LIMIT = 4096;
+
+export function createAncestry(limit = 20_000, clock: () => number = Date.now) {
   const facts = new Map<string, boolean>();
+  const unavailable = new Map<string, number>();
+  const isUnavailable = (id: string) => {
+    const until = unavailable.get(id);
+    if (until === undefined) return false;
+    if (until > clock()) return true;
+    unavailable.delete(id);
+    return false;
+  };
+  /** Run an optional compare: a 404 makes the pair unavailable and reads as "no answer" (undefined). */
+  async function optional(id: string, read: () => Promise<string>): Promise<string | undefined> {
+    if (isUnavailable(id)) return undefined;
+    try {
+      return await read();
+    } catch (error) {
+      if (!(error instanceof GithubError && error.status === 404)) throw error;
+      unavailable.delete(id);
+      unavailable.set(id, clock() + UNAVAILABLE_MS);
+      while (unavailable.size > UNAVAILABLE_LIMIT) unavailable.delete(unavailable.keys().next().value!);
+      return undefined;
+    }
+  }
   const key = (repo: string, base: string, head: string) => `${repo}\0${base}\0${head}`;
   const remember = (repo: string, base: string, head: string, value: boolean) => {
     const id = key(repo, base, head);
@@ -51,7 +82,8 @@ export function createAncestry(limit = 20_000) {
     const link = async (at: number) => {
       const fact = known(repo, chain[at]!, chain[at + 1]!);
       if (fact !== undefined) return fact;
-      return record(repo, chain[at]!, chain[at + 1]!, await ops.compare(chain[at]!, chain[at + 1]!)) === true;
+      const status = await optional(key(repo, chain[at]!, chain[at + 1]!), () => ops.compare(chain[at]!, chain[at + 1]!));
+      return status !== undefined && record(repo, chain[at]!, chain[at + 1]!, status) === true;
     };
     let first = index, last = index;
     while (first > 0 && (await link(first - 1))) first--;
@@ -64,16 +96,21 @@ export function createAncestry(limit = 20_000) {
     }
     while (index > lo && index < hi) {
       const middle = (lo + hi) >> 1;
-      if (!ops.charge()) return undefined;
-      const status = await ops.compare(chain[middle]!, head);
-      const proven = record(repo, chain[middle]!, head, status);
-      // A status that proves nothing cannot place the head in the chain: ask about this merge alone.
+      const probe = chain[middle]!;
+      // The probe at the wait's own merge is its own pair: read in full, with its failure the wait's.
+      if (probe === merge) return ops.charge() ? compareOne(merge) : undefined;
+      const id = key(repo, probe, head);
+      // An unavailable probe costs nothing to skip; the wait's own pair is read instead.
+      if (!isUnavailable(id) && !ops.charge()) return undefined;
+      const status = await optional(id, () => ops.compare(probe, head));
+      const proven = status === undefined ? undefined : record(repo, probe, head, status);
+      // A probe that proves nothing (404, or a status that says nothing) cannot place the head in the chain: ask about this merge alone.
       if (proven === undefined) return ops.charge() ? compareOne(merge) : undefined;
       if (proven) lo = middle;
       else hi = middle;
     }
     return index <= lo;
   }
-  return { contains, size: () => facts.size };
+  return { contains, size: () => facts.size, unavailable: () => unavailable.size };
 }
 export type Ancestry = ReturnType<typeof createAncestry>;

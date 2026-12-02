@@ -2095,16 +2095,16 @@ describe("shared reads and quota deferral", () => {
   const HOUR = 3_600_000;
   const hex = (index: number) => index.toString(16).padStart(40, "0");
   /** `count` merges oldest first, each in its own task and PR, over the last three hours; plus the wait rows that Work Board would arm. */
-  function waitsFor(f: ReturnType<typeof setup>, count: number) {
+  function waitsFor(f: ReturnType<typeof setup>, count: number, branchOf: (index: number) => string = () => "main") {
     const now = Date.now();
     const merges: { index: number; sha: string; mergedAt: number }[] = [];
-    const insert = f.db.prepare("INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state) VALUES (?, ?, ?, 'owner/repo', ?, 'main', ?, ?, ?, '[\"deploy\"]', 7, 'waiting')");
+    const insert = f.db.prepare("INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state) VALUES (?, ?, ?, 'owner/repo', ?, ?, ?, ?, ?, '[\"deploy\"]', 7, 'waiting')");
     for (let index = 1; index <= count; index++) {
       const task = f.store.tasks.createTask({ projectId: f.tracker.id, title: `Work ${index}` });
       f.service.remember(task.id, `https://github.com/owner/repo/pull/${100 + index}`, "manual", { role: "related", part: null });
       const mergedAt = now - 3 * HOUR + index * 90_000;
       merges.push({ index, sha: hex(index), mergedAt });
-      insert.run(f.tracker.id, `PR_${100 + index}`, `github:github.com:owner/repo#${100 + index}`, 100 + index, hex(index), new Date(mergedAt).toISOString(), new Date(now + 5 * DAY).toISOString());
+      insert.run(f.tracker.id, `PR_${100 + index}`, `github:github.com:owner/repo#${100 + index}`, 100 + index, branchOf(index), hex(index), new Date(mergedAt).toISOString(), new Date(now + 5 * DAY).toISOString());
     }
     return merges;
   }
@@ -2148,6 +2148,54 @@ describe("shared reads and quota deferral", () => {
     // One compare per chain link and a few per distinct head, against one per wait and run (about 2,000 here).
     expect(f.client.compareStatus.mock.calls.length).toBeLessThan(109 + 30 * 9);
     expect(new Set(f.client.compareStatus.mock.calls.map((call) => `${call[1]}>${call[2]}`)).size).toBe(f.client.compareStatus.mock.calls.length);
+  });
+
+  it("keeps the ancestry chains of different base branches apart, each wait reaching its own branch's run", async () => {
+    const f = setup();
+    // Odd merges are on one branch and even ones on another; GitHub answers 404 for two commits of unrelated branches.
+    const branchOf = (index: number) => (index % 2 ? "main" : "board");
+    waitsFor(f, 12, branchOf);
+    const side = (sha: string) => branchOf(Number.parseInt(sha, 16));
+    f.client.compareStatus.mockImplementation(async (_repository: string, base: string, head: string): Promise<string> => {
+      if (side(base) !== side(head)) throw new GithubError(404, "GitHub request failed (HTTP 404)");
+      const left = Number.parseInt(base, 16), right = Number.parseInt(head, 16);
+      return left === right ? "identical" : left < right ? "ahead" : "behind";
+    });
+    // Each branch's runs are heads past all of its merges.
+    for (const [offset, branch, head] of [[0, "main", hex(11)], [1, "board", hex(12)], [2, "main", hex(11)], [3, "board", hex(12)]] as const)
+      f.runs.push(run(offset + 1, { headSha: head, headBranch: branch, createdAt: new Date(Date.now() - 2.5 * HOUR + offset * 60_000).toISOString(), updatedAt: new Date(Date.now() - 2.5 * HOUR + offset * 60_000 + 30_000).toISOString() }));
+    // Merge 12 (board) is the newest: heads at 11 and 12 differ from most merges, so ancestry is really asked.
+    await f.sweep();
+    await f.sweep();
+    const rows = outcomes(f);
+    expect(rows.map((row) => row.state)).toEqual(rows.map(() => "deployed"));
+    expect(rows.map((row) => JSON.parse(row.found!).runId)).toEqual(rows.map((row) => (row.number % 2 ? 1 : 2)));
+    // No compare ever joined commits of two branches, and no wait logged a failed discovery.
+    for (const call of f.client.compareStatus.mock.calls) expect(side(call[1] as string)).toBe(side(call[2] as string));
+    expect(f.harness.logEntries.filter((entry) => entry.level === "warn" && /deployment/.test(entry.message))).toEqual([]);
+  });
+
+  it("does not fail a wait over a 404 on a link or probe that belongs to other waits, only over its own pair", async () => {
+    const f = setup();
+    waitsFor(f, 6);
+    f.runs.push(run(1, { headSha: hex(9000), createdAt: new Date(Date.now() - 2 * HOUR).toISOString(), updatedAt: new Date(Date.now() - 2 * HOUR + 30_000).toISOString() }));
+    const notFound = () => new GithubError(404, "GitHub request failed (HTTP 404)");
+    f.client.compareStatus.mockImplementation(async (_repository: string, base: string, head: string): Promise<string> => {
+      // One link between two merges is unavailable, and so is the last merge's own pair.
+      if ((base === hex(3) && head === hex(4)) || base === hex(6)) throw notFound();
+      const left = Number.parseInt(base, 16), right = Number.parseInt(head, 16);
+      return left === right ? "identical" : left < right ? "ahead" : "behind";
+    });
+    await f.sweep();
+    await f.sweep();
+    const rows = outcomes(f);
+    expect(rows.slice(0, 5).map((row) => row.state)).toEqual(rows.slice(0, 5).map(() => "deployed"));
+    expect(rows[5]).toMatchObject({ state: "waiting", final_passes: 0 });
+    const failed = f.harness.logEntries.filter((entry) => entry.level === "warn" && /deployment/.test(entry.message)).map((entry) => entry.message);
+    expect(failed.length).toBeGreaterThan(0);
+    expect(failed.every((message) => message.includes("owner/repo#106") && message.includes("HTTP 404"))).toBe(true);
+    // The unavailable link was asked once, not once per wait or per sweep.
+    expect(f.client.compareStatus.mock.calls.filter((call) => call[1] === hex(3) && call[2] === hex(4))).toHaveLength(1);
   });
 
   it("shares one status read per run among the waits that keep it", async () => {

@@ -395,7 +395,7 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
           if (run.event === "push" && run.headBranch === wait.base_branch && workflowOf(run)) {
             let contains = run.headSha === wait.merge_sha;
             if (!contains) {
-              const proven = await share.contains(wait.repository, wait.merge_sha, run.headSha, () => (compares < budget.compares ? (compares++, true) : false), bounded);
+              const proven = await share.contains(wait.repository, wait.base_branch, wait.merge_sha, run.headSha, () => (compares < budget.compares ? (compares++, true) : false), bounded);
               if (proven === undefined) return false;
               contains = proven;
             }
@@ -487,13 +487,14 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     // SQLite sorts NULL first, so a wait never swept goes ahead. Turns of one sweep share its start time; a cut one kept its older due
     // time while a finished one moved it a poll ahead, so the cut wait gets the next sweep's first slot.
     const due = ids.length ? db.prepare<string[], WaitRow>(`SELECT * FROM pr_deploy_waits WHERE project_id IN (${ids.map(() => "?").join(",")}) AND state='waiting' AND (next_sweep_at IS NULL OR next_sweep_at <= ?) ORDER BY swept_at, next_sweep_at, deadline`).all(...ids, iso()) : [];
-    // Merges still waiting, oldest first, per repository: the order in which ancestry between them is proven link by link.
+    // Merges still waiting, oldest first, per repository and base branch: the order in which ancestry between them is proven link by link.
     const chains = new Map<string, string[]>();
-    const chain = (repository: string) => {
-      let value = chains.get(repository);
+    const chain = (repository: string, branch: string) => {
+      const key = `${repository}\0${branch}`;
+      let value = chains.get(key);
       if (!value) {
-        const rows = ids.length ? db.prepare<string[], { merge_sha: string }>(`SELECT DISTINCT merge_sha FROM pr_deploy_waits WHERE project_id IN (${ids.map(() => "?").join(",")}) AND state='waiting' AND repository=? ORDER BY merged_at, merge_sha`).all(...ids, repository) : [];
-        chains.set(repository, value = rows.map((row) => row.merge_sha));
+        const rows = ids.length ? db.prepare<string[], { merge_sha: string }>(`SELECT DISTINCT merge_sha FROM pr_deploy_waits WHERE project_id IN (${ids.map(() => "?").join(",")}) AND state='waiting' AND repository=? AND base_branch=? ORDER BY merged_at, merge_sha`).all(...ids, repository, branch) : [];
+        chains.set(key, value = rows.map((row) => row.merge_sha));
       }
       return value;
     };
