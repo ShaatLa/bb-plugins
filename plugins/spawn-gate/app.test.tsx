@@ -164,16 +164,17 @@ it("shows the single project without an active selector and links to plugin sett
   expect(slot.getByRole("link", { name: "Plugin settings" }).getAttribute("href")).toBe("/settings/plugins/spawn-gate");
 });
 
-it("leaves model tiers out of autosaves so a stale form cannot revert a tier change", async () => {
+it("leaves separately managed settings out of autosaves", async () => {
   const projects = [{ id: "proj_sample", name: "Sample", values: {
-    enabled: false, method: "script", instruction: "", instructionFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: { example: "codex/model-example" },
+    enabled: false, method: "card", instruction: "", instructionFile: "", templateFile: ".bb/brief.md", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: { example: "codex/model-example" }, planPartExperimentRole: "executor",
   } }];
   const write = vi.fn(async ({ values }) => ({ ...projects[0].values, ...values }));
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": () => ({ projects }), "settings.write": write } });
-  const script = await slot.findByLabelText("Launch script");
-  await act(async () => { fireEvent.change(script, { target: { value: "tools/spawn.py" } }); });
-  expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ script: "tools/spawn.py" }) });
+  const template = await slot.findByLabelText("Brief template file");
+  await act(async () => { fireEvent.change(template, { target: { value: ".bb/new-brief.md" } }); });
+  expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ templateFile: ".bb/new-brief.md" }) });
   expect(write.mock.lastCall?.[0].values).not.toHaveProperty("modelTiers");
+  expect(write.mock.lastCall?.[0].values).not.toHaveProperty("planPartExperimentRole");
 });
 
 it("shows the brief template field in Card mode and saves it", async () => {

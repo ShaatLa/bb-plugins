@@ -1,8 +1,9 @@
+import { createHash } from "node:crypto";
 import { open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { parseArgs } from "node:util";
 import { z } from "zod";
-import { armForCard, type ExperimentAssignment } from "./experiment";
+import type { ExperimentAssignment } from "./experiment";
 import { isProcessPath } from "./process-source";
 import { StartRefusal } from "./refusal";
 import { resolveTier, tierName, type ModelTiers } from "./tiers";
@@ -149,6 +150,10 @@ function readCard(stdout: string, key: string, projectId: string) {
   if (!card.success) throw unavailable;
   if (card.data.project.linkedBbProjectId !== projectId) throw new StartRefusal("wrong_project", `${key} belongs to a Work Board project that is not linked to this bb project.`);
   return card.data;
+}
+
+export function armForCard(id: string): ExperimentAssignment["arm"] {
+  return createHash("sha256").update(id).digest()[0] % 2 === 0 ? "A" : "B";
 }
 
 function approvedVersion(raw: unknown) {
