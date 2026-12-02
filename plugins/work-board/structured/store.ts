@@ -57,7 +57,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     beyondDesign?: string;
     askedByThread?: string | null;
     authorName?: string;
-    supersedes?: { questionId: string; revision: number };
+    supersedes?: { questionId: string; revision: number; taskId?: string };
     reopen?: boolean;
   };
   const recordReadiness = (question: TaskQuestion, input: ReadinessWrite, previous?: TaskQuestion) => {
@@ -69,7 +69,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       if (store.tasks.getProject(task.projectId)?.checkReadiness === "on") {
         const command = previous
           ? `update ${task.key} --question ${question.id} --revision ${previous.revision}${input.reopen ? " --reopen" : ""}`
-          : `add ${task.key} --kind check${input.supersedes ? ` --supersedes ${input.supersedes.questionId} --supersedes-revision ${input.supersedes.revision}` : ""}`;
+          : `add ${task.key} --kind check${input.supersedes ? ` --supersedes ${input.supersedes.questionId} --supersedes-revision ${input.supersedes.revision}${input.supersedes.taskId && input.supersedes.taskId !== task.id ? ` --supersedes-task ${taskKey(input.supersedes.taskId)}` : ""}` : ""}`;
         const prompt = !previous || previous.prompt !== question.prompt ? ' --prompt "<prompt>"' : "";
         const steps = question.steps.length && (!previous || JSON.stringify(previous.steps) !== JSON.stringify(question.steps)) ? ' --step "<step>"' : "";
         throw new Error(`${READINESS_HINT}. Use \`bb work-board question ${command}${prompt}${steps} --smoke "<what you ran and saw>"\`.`);
@@ -193,6 +193,46 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const stateOf = (question: TaskQuestion) => {
     const answer = answerOf(question);
     return isQuestionOpen(question) ? "open" : `answered "${answer.length > 80 ? `${answer.slice(0, 80)}…` : answer}"`;
+  };
+  /**
+   * The check a cross-card replacement closes, after every fact it rests on is read again: two live cards of one tracker joined
+   * by a direct related or dependency link, and on the named source card a current, rejected check at the revision the caller
+   * read. It runs before any receipt work and again inside the write, so a change in between refuses the whole write.
+   */
+  const crossCardPredecessor = (targetId: string, ref: { questionId: string; revision: number; taskId: string }): TaskQuestion => {
+    const target = store.tasks.getTask(targetId);
+    const source = store.tasks.getTask(ref.taskId);
+    if (!target || !source) throw new Error(`Task not found: ${!source ? ref.taskId : targetId}`);
+    if (source.projectId !== target.projectId)
+      throw new Error(`${source.key} is in another tracker than ${target.key}; --supersedes-task names a card of the same tracker.`);
+    if (source.archivedAt || target.archivedAt)
+      throw new Error(`${source.archivedAt ? source.key : target.key} is archived; restore it before a check is replaced across cards.`);
+    const linkedBy = (table: "task_relations" | "task_dependencies") => db.prepare<[string, string, string, string], { found: number }>(
+      table === "task_relations"
+        ? "SELECT 1 AS found FROM task_relations WHERE (task_id = ? AND related_task_id = ?) OR (task_id = ? AND related_task_id = ?)"
+        : "SELECT 1 AS found FROM task_dependencies WHERE (task_id = ? AND blocking_task_id = ?) OR (task_id = ? AND blocking_task_id = ?)",
+    ).get(source.id, target.id, target.id, source.id) !== undefined;
+    if (!linkedBy("task_relations") && !linkedBy("task_dependencies"))
+      throw new Error(`${source.key} and ${target.key} are not linked; relate them or make one block the other first (bb work-board related add / dependency add).`);
+    const predecessor = findQuestion(ref.questionId);
+    if (!predecessor || predecessor.taskId !== source.id)
+      throw new Error(`Question ${ref.questionId} is not on ${source.key}; --supersedes names a check on the card given in --supersedes-task (see \`bb work-board question list ${source.key}\`).`);
+    assertNotWithdrawn(predecessor);
+    if (predecessor.kind !== "check")
+      throw new Error(`Question ${ref.questionId} is a decision; --supersedes replaces only a check.`);
+    if (predecessor.supersededBy)
+      throw new Error(`Question ${ref.questionId} is already superseded by ${predecessor.supersededBy}; supersede that check instead.`);
+    if (predecessor.revision !== ref.revision)
+      throw new Error(`Question ${ref.questionId} is now at revision ${predecessor.revision} (${stateOf(predecessor)}), not ${ref.revision}; read it with \`bb work-board question list ${source.key}\` and supersede the revision you mean to replace.`);
+    if (verdictOf(predecessor) !== "problem")
+      throw new Error(`Question ${ref.questionId} is ${isQuestionOpen(predecessor) ? "still open" : `not rejected (${stateOf(predecessor)})`}; a check is replaced across cards only after the owner rejected it.`);
+    return predecessor;
+  };
+  /** The card on the other end of a supersede link, when it is not the question's own card. */
+  const linkedTask = (question: TaskQuestion, otherId: string | undefined) => {
+    const other = otherId ? db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_questions WHERE id = ?").get(otherId) : undefined;
+    const task = other && other.task_id !== question.taskId ? store.tasks.getTask(other.task_id) : undefined;
+    return task ? { taskId: task.id, key: task.key, archived: Boolean(task.archivedAt) } : undefined;
   };
   /** A revision snapshot carries only the question's own state; the supersession links stay on the question. */
   const snapshotOf = (question: TaskQuestion) => {
@@ -422,13 +462,15 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (!threadId) { await remind(); return { ...result, question, notification: "none" as const, ...(planWake ? { planWake } : {}) }; }
     const key = taskKey(question.taskId);
     const successor = () => findQuestion(question.id)?.supersededBy;
+    // A successor on another card is read there: the message names that card, not this one.
+    const successorKey = () => { const other = successor() && findQuestion(successor()!); return other ? taskKey(other.taskId) : key; };
     const notifiedCount = await deliverCommentToLatestAgent(bb, store.tasks, {
       taskId: question.taskId,
       commentId: comment.id,
       // Built at dispatch, so a replacement committed by then is named; queued text cannot change later, so never call it open again.
       body: () => [
         notice,
-        ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead.`] : []),
+        ...(withdrawn ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor() ? ` This check is superseded by ${successor()}${successorKey() !== key ? ` on ${successorKey()}` : ""}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead${successorKey() !== key ? ` (\`bb work-board question list ${successorKey()}\`)` : ""}.`] : []),
         ...attachments.map(a => `Attachment: ${a.fileName} (${a.sizeBytes} bytes) — \`bb work-board attachment get ${a.id} --out <path>\``),
         `Read the current saved decision with \`bb work-board question list ${key} --json\` before continuing.`,
       ].join("\n\n"),
@@ -478,7 +520,9 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   > = {
     listQuestions: ({ taskId }) => ({ questions: listQuestions(taskId).map(question => {
       const commentId = answerCommentId(question);
-      return { ...question, answerCommentId: commentId,
+      const supersedesTask = linkedTask(question, question.supersedes);
+      const supersededByTask = linkedTask(question, question.supersededBy);
+      return { ...question, ...(supersedesTask ? { supersedesTask } : {}), ...(supersededByTask ? { supersededByTask } : {}), answerCommentId: commentId,
         answerAttachments: commentId ? store.tasks.listAttachmentsForComment(commentId).map(({ id, fileName, mime, sizeBytes }) => ({ id, fileName, mime, sizeBytes })) : [] };
     }) }),
     questionCounts: ({ taskIds }) => ({
@@ -524,16 +568,26 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         ...(input.supersedes ? { supersedes: input.supersedes.questionId } : {}),
       });
       assertNoSecretsInValue(question, "question");
-      const predecessor = input.supersedes ? findQuestion(input.supersedes.questionId) : undefined;
-      if (input.supersedes && (!predecessor || predecessor.taskId !== input.taskId))
+      // A named source other than the target's own card replaces the check across cards; its facts are read here and again in the write.
+      const cross = input.supersedes?.taskId && input.supersedes.taskId !== input.taskId ? { ...input.supersedes, taskId: input.supersedes.taskId } : undefined;
+      const predecessor = cross ? crossCardPredecessor(input.taskId, cross) : input.supersedes ? findQuestion(input.supersedes.questionId) : undefined;
+      if (input.supersedes && !cross && (!predecessor || predecessor.taskId !== input.taskId))
         throw new Error(`Question ${input.supersedes.questionId} is not on ${taskKey(input.taskId)}; --supersedes names a check on the same card (see \`bb work-board question list ${taskKey(input.taskId)}\`).`);
       const receipt = await prepareReceipt(input.supersedes ? "supersede" : "add", question, input, predecessor);
       const warnings: string[] = receipt.warnings;
+      let sourceTaskId: string | undefined;
       const wake = store.transaction(() => {
         receipt.verify?.();
         const before = openDecisionIds(db, question.taskId).length;
         const key = taskKey(question.taskId);
-        if (input.supersedes) {
+        if (cross) {
+          // Every fact is read again in this write, so of two replacements only one wins and a refusal leaves both cards as they were.
+          const target = crossCardPredecessor(question.taskId, cross);
+          sourceTaskId = target.taskId;
+          db.prepare<[string, string]>("UPDATE task_questions SET payload = ? WHERE id = ?")
+            .run(JSON.stringify(questionSchema.parse({ ...target, supersededBy: question.id, supersededAt: now })), target.id);
+          outbox.dropUnsent(target.id);
+        } else if (input.supersedes) {
           // Read and linked in the same write as the insert, so of two replacements of one check only one wins.
           const { questionId, revision } = input.supersedes;
           const target = findQuestion(questionId);
@@ -565,10 +619,13 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         recordReadiness(question, input);
         receipt.record?.(question);
         syncDecisionLabel(question.taskId);
+        // The source card lost a rejection from its active checks: its holds, label and pauses follow in the same write.
+        if (sourceTaskId) syncDecisionLabel(sourceTaskId);
         return decisionTransition(question.taskId, before);
       });
       if ((input.smoke || receipt.record) && question.kind === "check") bb.realtime.publish("comments:changed", { taskId: question.taskId });
       changed(question.taskId);
+      if (sourceTaskId) changed(sourceTaskId);
       outbox.kick();
       const planWake = await announce(wake);
       return { question, ...(planWake ? { planWake } : {}), ...(warnings.length ? { warnings } : {}) };

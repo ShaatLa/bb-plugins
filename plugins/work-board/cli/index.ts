@@ -1378,6 +1378,10 @@ export function registerTasksCli(
               max: Number.MAX_SAFE_INTEGER,
               description: "The revision of the --supersedes check you read; a newer revision or answer refuses the add",
             },
+            "supersedes-task": {
+              type: "string",
+              description: "Key or ID of the card that holds the --supersedes check, when it is not this card: the owner rejected it there and the work moved to this card, which must be related to it or in a dependency with it in the same tracker. Requires --supersedes and --supersedes-revision. The old check closes with its answer kept and links to the new one here; this card gets an ordinary pending check.",
+            },
             prompt: {
               type: "string",
               required: true,
@@ -1436,6 +1440,10 @@ export function registerTasksCli(
                 );
               if ((input.options.supersedes === undefined) !== (input.options["supersedes-revision"] === undefined))
                 throw new CliError("--supersedes and --supersedes-revision go together: name the check and the revision you read (bb work-board question list KEY)");
+              if (input.options["supersedes-task"] !== undefined && input.options.supersedes === undefined)
+                throw new CliError("--supersedes-task goes with --supersedes and --supersedes-revision: name the check, its revision and the card that holds it");
+              // The source is resolved once; the store reads every fact about it again in the write.
+              const supersedesTask = input.options["supersedes-task"] !== undefined ? (await resolveTask(domain, input.options["supersedes-task"])).id : undefined;
               const result = await domain.createQuestion(
                 tasksRpcContract.createQuestion.input.parse({
                   taskId: task.id,
@@ -1458,7 +1466,7 @@ export function registerTasksCli(
                       : label,
                   ),
                   mode: input.options.multiple ? "multiple" : "single",
-                  ...(input.options.supersedes ? { supersedes: { questionId: input.options.supersedes, revision: input.options["supersedes-revision"] } } : {}),
+                  ...(input.options.supersedes ? { supersedes: { questionId: input.options.supersedes, revision: input.options["supersedes-revision"], ...(supersedesTask ? { taskId: supersedesTask } : {}) } } : {}),
                 }),
               );
               const warnings = [
@@ -1491,7 +1499,7 @@ export function registerTasksCli(
               const placed = { questions: placeChecks(tasksRpcContract.listQuestions.output.parse(result).questions) };
               if (input.options.json) return JSON.stringify(placed);
               const held = placed.questions.filter((question) => question.heldBy).map(heldLine);
-              const superseded = result.questions.filter((question) => question.supersededBy).map((question) => `Question ${question.id} is superseded by ${question.supersededBy}; act on that question.`);
+              const superseded = result.questions.filter((question) => question.supersededBy).map((question) => `Question ${question.id} is superseded by ${question.supersededBy}${question.supersededByTask ? ` on ${question.supersededByTask.key}` : ""}; act on that question${question.supersededByTask ? ` (\`bb work-board question list ${question.supersededByTask.key}\`)` : ""}.`);
               const withdrawn = result.questions.filter(q => q.withdrawnAt).map(withdrawalLine);
               return { exitCode: 0, stdout: JSON.stringify(placed, null, 2), stderr: [...held, ...superseded, ...withdrawn].join("\n") };
             });
@@ -3082,6 +3090,8 @@ export function registerTasksCli(
                 verdict: question.verdict ?? null,
                 ...(question.supersedes ? { supersedes: question.supersedes } : {}),
                 ...(question.supersededBy ? { supersededBy: question.supersededBy, supersededAt: question.supersededAt } : {}),
+                ...(question.supersedesTask ? { supersedesTask: question.supersedesTask } : {}),
+                ...(question.supersededByTask ? { supersededByTask: question.supersededByTask } : {}),
               } : question) : questions;
               const latestCommentId = comments.at(-1)?.id ?? null;
               const cardMeta = (await domain.listTaskCardMeta({ taskIds: [task.id] })).metadata[0]!;
@@ -3161,7 +3171,7 @@ export function registerTasksCli(
               const hideBeyondDesign = (key: string, value: unknown) => key === "beyondDesign" ? undefined : value;
               const questionText = brief ? shownQuestions.map(q => {
                 if ("withdrawnAt" in q && q.withdrawnAt) return `${oneLine(q.prompt)} — ${withdrawalLine(q)}`;
-                if (q.supersededBy) return `superseded by ${q.supersededBy}: ${oneLine(q.prompt).slice(0, 160)}${"answer" in q && q.answer ? ` → ${oneLine(q.answer).slice(0, 160)}` : ""} (${q.id})`;
+                if (q.supersededBy) return `superseded by ${q.supersededBy}${"supersededByTask" in q && q.supersededByTask ? ` on ${q.supersededByTask.key}` : ""}: ${oneLine(q.prompt).slice(0, 160)}${"answer" in q && q.answer ? ` → ${oneLine(q.answer).slice(0, 160)}` : ""} (${q.id})`;
                 const place = "number" in q && q.number != null ? `check ${q.number} (${({ confirmed: "approved", problem: "rejected" } as Record<string, string>)[q.state as string] ?? q.state}) ` : "";
                 if ("answer" in q) return `✓ ${place}${oneLine(q.prompt).slice(0, 160)} → ${oneLine(q.answer).slice(0, 160)} (${q.id})`;
                 return `${"heldBy" in q && q.heldBy ? `${heldLine(q)}\n` : ""}${JSON.stringify(q, hideBeyondDesign)}`;

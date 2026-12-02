@@ -264,6 +264,9 @@ const questionStateSchema = z
       });
   });
 
+export const questionLinkedTaskSchema = z.object({ taskId: idSchema, key: z.string(), archived: z.boolean() }).strict();
+export type QuestionLinkedTask = z.infer<typeof questionLinkedTaskSchema>;
+
 /** The wake a question write sent the plan reviewer: `failed` lists the threads that could not be told, `hint` says what to do by hand. */
 export const planWakeSchema = z
   .object({ event: z.enum(["paused", "resumed"]), delivered: z.enum(["sent", "failed"]), failed: z.array(z.string()), hint: z.string().nullable() })
@@ -1347,6 +1350,9 @@ export const tasksRpcContract = {
   listQuestions: {
     input: z.object({ taskId: idSchema }).strict(),
     output: z.object({ questions: z.array(questionSchema.safeExtend({
+      /** The card that holds the other end of a supersede link that leaves this card (read side only; never stored or exported). */
+      supersedesTask: questionLinkedTaskSchema.optional(),
+      supersededByTask: questionLinkedTaskSchema.optional(),
       answerCommentId: idSchema.nullable().optional(),
       answerAttachments: z.array(z.object({ id: idSchema, fileName: z.string(), mime: z.string(), sizeBytes: z.number().int().nonnegative() }).strict()).optional(),
     })) }).strict(),
@@ -1391,7 +1397,12 @@ export const tasksRpcContract = {
           .min(0)
           .max(20).default([]),
         /** A check whose state changed replaces this check at the named revision; the old one closes. */
-        supersedes: z.object({ questionId: idSchema, revision: z.number().int().positive() }).strict().optional(),
+        supersedes: z.object({
+          questionId: idSchema,
+          revision: z.number().int().positive(),
+          /** The card that holds the replaced check, when it is not the card that gets the new one; it must be linked to it. */
+          taskId: idSchema.optional(),
+        }).strict().optional(),
       })
       .strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional(), warnings: z.array(z.string()).optional() }).strict(),

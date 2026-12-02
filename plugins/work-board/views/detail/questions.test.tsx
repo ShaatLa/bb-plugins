@@ -1038,3 +1038,28 @@ it("keeps only finished rounds, withdrawn checks and answered decisions under Ea
   for (const label of ["Round 1 · Check 1 · Approved", "Round 1 · Check 3 · Approved", "Round 2 · Check 2 · Withdrawn"]) expect(earlier.textContent).toContain(label);
   expect(slot.queryByRole("heading", { name: /^Round \d/ })).toBeNull();
 });
+
+it("names the card at the other end of a check replaced across cards, on both cards", async () => {
+  const { bb, store, project, task, rpc, structured } = setup();
+  const target = store.tasks.createTask({ projectId: project.id, title: "Follow-up" });
+  const [low, high] = [task.id, target.id].sort();
+  bb.storage.database().prepare("INSERT INTO task_relations (task_id, related_task_id) VALUES (?, ?)").run(low, high);
+  const { question: old } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Does the old list render?", mode: "single", options: [] });
+  await structured.handlers.answerQuestion({ questionId: old.id, revision: 1, selectedOptionIds: [], answerText: "Problem found: rows overlap", authorName: "Owner" });
+  await structured.handlers.createQuestion({
+    kind: "check", askedByThread: null, taskId: target.id, prompt: "Does the new list render?", mode: "single", options: [], supersedes: { questionId: old.id, revision: 2, taskId: task.id },
+  });
+  const source = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  fireEvent.click(await source.findByText(/^Earlier \(/));
+  const superseded = await source.findByLabelText(`Superseded check: ${old.prompt}`);
+  expect(within(superseded).getByText(/Problem found: rows overlap/)).toBeTruthy();
+  expect(within(superseded).getByText(/Replaced by a check on/).textContent).toContain(target.key);
+  expect(within(superseded).getByRole("link", { name: target.key }).getAttribute("href")).toBe(`/plugins/work-board/work-board/task/${target.key}`);
+  expect(within(superseded).queryByRole("button")).toBeNull();
+  cleanup();
+  const follow = renderSlot(app.navPanels[0]!, { subPath: `task/${target.key}` }, { rpc });
+  const group = await follow.findByRole("group", { name: "Does the new list render?" });
+  expect(within(group).getByRole("button", { name: "Save answer" })).toBeTruthy();
+  expect(follow.getByText(/Replaces a rejected check on/).textContent).toContain(task.key);
+  expect(follow.getByRole("link", { name: task.key }).getAttribute("href")).toBe(`/plugins/work-board/work-board/task/${task.key}`);
+});

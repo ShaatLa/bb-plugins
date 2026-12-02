@@ -609,6 +609,122 @@ describe("project archives", () => {
     expect(createStructuredStore(legacy.bb, legacy.store).listQuestions(source.task.id).map((question) => question.id)).toEqual([old.id]);
   });
 
+  describe("a check replaced across cards", () => {
+    async function crossCard() {
+      const source = await seed();
+      const structured = createStructuredStore(source.bb, source.store);
+      const second = source.store.tasks.createTask({ projectId: source.project.id, title: "Follow-up" });
+      const third = source.store.tasks.createTask({ projectId: source.project.id, title: "Unrelated" });
+      const [low, high] = [source.task.id, second.id].sort();
+      source.bb.storage.database().prepare("INSERT INTO task_relations (task_id, related_task_id) VALUES (?, ?)").run(low, high);
+      const ask = async (taskId: string, prompt: string, extra: object = {}) =>
+        (await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId, prompt, mode: "single", options: [], ...extra })).question;
+      const old = await ask(source.task.id, "Does the page load?");
+      const rejected = (await structured.handlers.answerQuestion({
+        questionId: old.id, revision: 1, selectedOptionIds: [old.options.find((option) => option.label === "Reject")!.id], answerText: "Does not load", authorName: "Owner",
+      })).question;
+      const { question: next } = await structured.handlers.createQuestion({
+        kind: "check", askedByThread: null, taskId: second.id, prompt: "Does the follow-up load?", mode: "single", options: [], supersedes: { questionId: old.id, revision: rejected.revision, taskId: source.task.id },
+      });
+      const plain = await ask(third.id, "Does the list render?");
+      const out = join(await directory(), "snapshot");
+      await exportProject(source.bb, source.store, source.project.id, out);
+      const read = async (id: string) => JSON.parse(await readFile(join(out, "tasks", `${id}.json`), "utf8"));
+      const write = (id: string, record: unknown) => writeFile(join(out, "tasks", `${id}.json`), jsonText(record));
+      const manifestPath = join(out, "project.json");
+      const manifest = async () => JSON.parse(await readFile(manifestPath, "utf8"));
+      const setManifest = async (change: (value: Record<string, unknown>) => void) => { const value = await manifest(); change(value); await writeFile(manifestPath, jsonText(value)); };
+      return { ...source, structured, second, third, old: rejected, next, plain, out, read, write, manifest, setManifest };
+    }
+
+    it("writes v31 only for a snapshot that holds a cross-card link, and round-trips both ends", async () => {
+      const f = await crossCard();
+      expect((await f.manifest()).version).toBe(31);
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      const restored = createStructuredStore(target.bb, target.store);
+      expect(restored.listQuestions(f.task.id)).toEqual(f.structured.listQuestions(f.task.id));
+      expect(restored.listQuestions(f.second.id)).toEqual(f.structured.listQuestions(f.second.id));
+      expect(restored.listQuestions(f.task.id)[0]).toMatchObject({ supersededBy: f.next.id });
+      expect(restored.listQuestions(f.second.id)[0]).toMatchObject({ supersedes: f.old.id });
+      // A snapshot of a project without such a link stays v30.
+      const plain = await seed();
+      const again = join(await directory(), "snapshot");
+      await exportProject(plain.bb, plain.store, plain.project.id, again);
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+    });
+
+    it("refuses a v30 archive that carries the link and malformed v31 graphs", async () => {
+      const f = await crossCard();
+      const fresh = setup();
+      await f.setManifest((value) => { value.version = 30; });
+      await expect(importProject(fresh.bb, fresh.store, f.out, false)).rejects.toThrow("question supersede links across cards require archive v31");
+      expect(fresh.store.tasks.listProjects()).toEqual([]);
+      await f.setManifest((value) => { value.version = 31; });
+      const source = await f.read(f.task.id);
+      const follow = await f.read(f.second.id);
+      const attempts: Array<[string, () => Promise<void>, string | RegExp]> = [
+        ["successor without its reciprocal", async () => { const copy = structuredClone(source); delete copy.questions[0].supersededBy; delete copy.questions[0].supersededAt; await f.write(f.task.id, copy); }, /without its other end/],
+        ["predecessor that is not rejected", async () => {
+          const copy = structuredClone(source);
+          copy.questions[0].selectedOptionIds = []; copy.questions[0].answerText = null; copy.questions[0].answeredBy = null;
+          await f.write(f.task.id, copy);
+        }, /not a rejected check/],
+        ["other end missing from the archive", async () => { const copy = structuredClone(follow); copy.questions = []; await f.write(f.second.id, copy); }, /without its other end/],
+        ["question listed on two cards", async () => { const copy = structuredClone(follow); copy.questions.push(structuredClone(source.questions[0])); await f.write(f.second.id, copy); }, /duplicate question ID|belongs to another task/i],
+        ["question owned by another task", async () => { const copy = structuredClone(follow); copy.questions[0].taskId = f.task.id; await f.write(f.second.id, copy); }, /belongs to another task/],
+      ];
+      for (const [name, change, message] of attempts) {
+        await f.write(f.task.id, source);
+        await f.write(f.second.id, follow);
+        await change();
+        const target = setup();
+        await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+        expect(target.store.tasks.listProjects(), name).toEqual([]);
+      }
+    });
+
+    it("checks the tracker's whole graph on import: an unrelated v30 record keeps local links, one that drops a link rolls back", async () => {
+      const f = await crossCard();
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      const local = createStructuredStore(target.bb, target.store);
+      const before = [local.listQuestions(f.task.id), local.listQuestions(f.second.id), local.listQuestions(f.third.id)];
+      const plain = await f.read(f.third.id);
+      const source = await f.read(f.task.id);
+      // An older snapshot of one unrelated card imports beside the intact local chain.
+      await f.setManifest((value) => { value.version = 30; value.taskIds = [f.third.id]; });
+      const manifest = await f.manifest();
+      expect(manifest.taskIds).toEqual([f.third.id]);
+      await f.write(f.third.id, { ...plain, task: { ...plain.task, title: "Renamed on import" } });
+      await importProject(target.bb, target.store, f.out, true);
+      expect(target.store.tasks.getTask(f.third.id)?.title).toBe("Renamed on import");
+      expect(local.listQuestions(f.task.id)).toEqual(before[0]);
+      expect(local.listQuestions(f.second.id)).toEqual(before[1]);
+      // A v30 snapshot of a card whose cross-card question it does not carry keeps that local question and its link.
+      const without = { ...structuredClone(source), questions: [], related: [] };
+      without.task.title = "Renamed without its question";
+      await f.write(f.task.id, without);
+      await f.setManifest((value) => { value.taskIds = [f.task.id]; });
+      await importProject(target.bb, target.store, f.out, true);
+      expect(target.store.tasks.getTask(f.task.id)?.title).toBe("Renamed without its question");
+      expect(local.listQuestions(f.task.id)).toEqual(before[0]);
+      expect(local.listQuestions(f.second.id)).toEqual(before[1]);
+      // A record that overwrites the predecessor without its link would strand the local successor: nothing of it is kept.
+      const dropped = structuredClone(source);
+      delete dropped.questions[0].supersededBy;
+      delete dropped.questions[0].supersededAt;
+      dropped.task.title = "Must not be written";
+      dropped.related = [];
+      await f.write(f.task.id, dropped);
+      await f.setManifest((value) => { value.taskIds = [f.task.id]; });
+      await expect(importProject(target.bb, target.store, f.out, true)).rejects.toThrow(`Question ${f.next.id} has a supersede link without its other end on the linked card`);
+      expect(local.listQuestions(f.task.id)).toEqual(before[0]);
+      expect(local.listQuestions(f.second.id)).toEqual(before[1]);
+      expect(target.store.tasks.getTask(f.task.id)?.title).toBe("Renamed without its question");
+    });
+  });
+
   it("rejects foreign or invalid answers on import, even with overwrite", async () => {
     const source = await seed();
     const structured = createStructuredStore(source.bb, source.store);

@@ -1,3 +1,4 @@
+import { verdictOf } from "./check-flow";
 import type { TaskQuestion } from "./contract";
 
 /** A superseded check is closed whatever its answer: its successor is the one the owner answers. */
@@ -46,16 +47,26 @@ export function checkGuidance(taskKey: string, existing: TaskQuestion, asked: { 
 }
 
 /**
- * Supersession links on one card must be reciprocal, between checks and acyclic. Imports check the state they leave
- * behind, because a merge can keep a local link whose other end the archive replaced.
+ * Supersession links must be reciprocal, between checks and acyclic. Pass every question of the scope the links may span:
+ * one card, or a whole tracker. A link to a question on another card is refused unless `crossCard` allows it for that
+ * question, and a cross-card predecessor must be a current rejection. Imports check the state they leave behind, because a
+ * merge can keep a local link whose other end the archive replaced.
  */
-export function assertSupersessionLinks(questions: readonly TaskQuestion[]): void {
+export function assertSupersessionLinks(questions: readonly TaskQuestion[], options: { crossCard?: (question: TaskQuestion) => boolean } = {}): void {
   const byId = new Map(questions.map((question) => [question.id, question]));
+  const linked = (question: TaskQuestion, other: TaskQuestion | undefined, id: string, field: "supersededBy" | "supersedes") => {
+    if (!other || other[field === "supersedes" ? "supersededBy" : "supersedes"] !== question.id)
+      throw new Error(`Question ${question.id} has a supersede link without its other end on the ${other && other.taskId !== question.taskId ? "linked" : "same"} card`);
+    if (other.taskId === question.taskId) return;
+    if (!options.crossCard?.(question) || !options.crossCard(other))
+      throw new Error(`Question ${question.id} has a supersede link to ${id} on another card; question supersede links across cards require archive v31`);
+    const predecessor = field === "supersededBy" ? question : other;
+    if (predecessor.kind !== "check" || predecessor.withdrawnAt || verdictOf(predecessor) !== "problem")
+      throw new Error(`Question ${predecessor.id} has a supersede link to another card but is not a rejected check`);
+  };
   for (const question of questions) {
-    const previous = question.supersedes && byId.get(question.supersedes);
-    const next = question.supersededBy && byId.get(question.supersededBy);
-    if ((question.supersedes && (!previous || previous.supersededBy !== question.id)) || (question.supersededBy && (!next || next.supersedes !== question.id)))
-      throw new Error(`Question ${question.id} has a supersede link without its other end on the same card`);
+    if (question.supersedes) linked(question, byId.get(question.supersedes), question.supersedes, "supersedes");
+    if (question.supersededBy) linked(question, byId.get(question.supersededBy), question.supersededBy, "supersededBy");
     if ((question.supersedes || question.supersededBy) && question.kind !== "check")
       throw new Error(`Question ${question.id} is linked by a supersede but is not a check`);
     const seen = new Set<string>();

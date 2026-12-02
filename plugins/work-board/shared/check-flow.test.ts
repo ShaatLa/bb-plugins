@@ -197,3 +197,27 @@ describe("checkFlow rounds", () => {
     expect(flow.rounds.map((round) => [round.round, round.visible])).toEqual([[1, false], [2, false], [3, true]]);
   });
 });
+
+describe("a chain that continues on another card", () => {
+  const away = (question: TaskQuestion, time: number): TaskQuestion => ({ ...question, supersededBy: "other_card_check", supersededAt: at(time) });
+  it("reads a head replaced on another card as history: not rejected, not holding, not unfinished", () => {
+    const failed = away(answered(check("c1", 1), 5, ["bad"]), 8);
+    const flow = checkFlow([failed, check("c2", 3), check("c3", 10)]);
+    expect(summary([failed, check("c2", 3), check("c3", 10)])).toEqual(["1:c1:superseded:r1", "2:c2:open:r1", "3:c3:open:r1"]);
+    expect(flow.chains[0]!.verdict).toBe("problem");
+    expect(flow.held.size).toBe(0);
+    // Before the replacement the rejection still holds the open check of its round.
+    expect(checkFlow([answered(check("c1", 1), 5, ["bad"]), check("c2", 3)]).held.get("c2")).toBe("c1");
+  });
+  it("finishes the round at the time of the replacement, so a later check starts the next one", () => {
+    const failed = away(answered(check("c1", 1), 5, ["bad"]), 8);
+    expect(checkFlow([failed, check("c2", 6)]).chains.map((chain) => chain.round)).toEqual([1, 1]);
+    expect(checkFlow([failed, check("c2", 9)]).chains.map((chain) => chain.round)).toEqual([1, 2]);
+    expect(stateOfQuestion(checkFlow([failed]), "c1")).toBe("superseded");
+  });
+  it("takes a replacement of a check from another card as a new root, in round one of an empty card", () => {
+    const successor = check("n1", 10, { supersedes: "other_card_check" });
+    expect(summary([successor])).toEqual(["1:n1:open:r1"]);
+    expect(summary([answered(check("c0", 1), 3, ["ok"]), successor])).toEqual(["1:c0:confirmed:r1", "1:n1:open:r2"]);
+  });
+});

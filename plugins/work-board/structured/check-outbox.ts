@@ -147,10 +147,13 @@ export function checkOutbox(bb: BbPluginApi, store: TasksApiStore) {
       : `${key}: ${withdrawn} ${withdrawn === 1 ? "answer" : "answers"} withdrawn.`;
     const blocks = payloads.map((item) => {
       const successor = successorOf(item.questionId);
+      // A successor on another card is read there: the message names that card.
+      const successorTask = successor ? db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_questions WHERE id = ?").get(successor)?.task_id : undefined;
+      const elsewhere = successorTask && successorTask !== taskId ? store.tasks.getTask(successorTask)?.key : undefined;
       return [
         item.block,
         ...(item.kind === "withdrawal-undelivered" ? [`The owner withdrew the answer \`${item.previousAnswer}\` before it was delivered; nothing to undo.`] : []),
-        ...(item.kind === "withdrawal-undo" ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor ? ` This check is superseded by ${successor}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead.`] : []),
+        ...(item.kind === "withdrawal-undo" ? [`The owner withdrew this answer. Do not act on the earlier answer, and undo or report anything you already did because of it (for example, move the task back if you changed its status).${successor ? ` This check is superseded by ${successor}${elsewhere ? ` on ${elsewhere}` : ""}: act on that question.` : ""} Before you act further, read this question's id, revision and \`supersededBy\` with \`bb work-board question list ${key}\`; when \`supersededBy\` is set, act on that successor instead${elsewhere ? ` (\`bb work-board question list ${elsewhere}\`)` : ""}.`] : []),
         ...item.attachments,
       ].join("\n\n");
     });

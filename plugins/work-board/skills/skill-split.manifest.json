@@ -37,6 +37,18 @@
    "from": "`plan set` replaces everything;",
    "to": "`plan edit KEY --edits-file edits.json --base-version N --summary \"...\"` saves several edits as one version: edits.json is a JSON array of 1–32 objects, each `{\"op\":\"section\",\"section\":\"Heading\",\"body\":\"Markdown\"}` or `{\"op\":\"fragment\",\"find\":\"Exact text\",\"replace\":\"Markdown\"}`; they apply in order to the evolving plan (a later edit may target text an earlier one wrote), and if any one fails, is ambiguous or holds a secret, nothing is saved and the error names the edit. Use it for one revision round instead of a save per fragment; it takes no `--section`, `--find-file`, `--replace-file`, `--file` or `--body`, and `--kind` works as for any edit. `plan set` replaces everything;",
    "count": 1
+  },
+  {
+   "file": "references/questions.md",
+   "from": "`state` keeps `confirmed` and `problem`; the `question list` text shows approved and rejected.",
+   "to": "`state` keeps `confirmed` and `problem`; the `question list` text shows approved and rejected.\n\nA check the owner rejected on one card can be replaced from a linked card where the work moved: `bb work-board question add TARGET --kind check --supersedes ID --supersedes-revision N --supersedes-task SOURCE --prompt ...` (RPC `supersedes: {questionId, revision, taskId}`). Give all three flags. SOURCE is the card that holds the rejected check, in the same tracker and directly related to TARGET or in a dependency with it, in either direction; neither card may be archived. The check must be current, rejected and not withdrawn at revision N, and the revision is read again in the write. TARGET gets an ordinary pending check: readiness, receipt, evidence and plan-debt rules apply to it as to any new check, and TARGET closes only when that check passes. SOURCE keeps the rejection with its answer, remark and history, and it gets `supersededBy` and `supersededAt`; the new check gets `supersedes`. `question list` shows `supersededByTask` and `supersedesTask` (key, id, `archived`) for the card at the other end. On SOURCE the rejected check leaves the active, rejected and held checks and the round it ended; on TARGET the new check starts its own chain under TARGET's numbering. A refused add changes neither card. A card with such a link cannot be deleted or moved to another tracker without the card at the other end. Archives with such a link are written as v31; all others stay v30.",
+   "count": 1
+  },
+  {
+   "file": "SKILL.md",
+   "from": "Refused: a target on another card, a decision target,",
+   "to": "Refused: a target on another card (unless `--supersedes-task`, see `references/questions.md`), a decision target,",
+   "count": 1
   }
  ],
  "files": {

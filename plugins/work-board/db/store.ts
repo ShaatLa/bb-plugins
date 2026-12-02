@@ -1812,6 +1812,23 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return closureScope(() => updateTaskTransaction(id, input), true);
   }
 
+  /**
+   * A check replaced across cards is one chain over two cards of one tracker. Leaving the tracker, or being deleted, is allowed
+   * only for a set that holds both ends; otherwise one end would be left with a link to a card that is gone or elsewhere.
+   */
+  function assertNoCrossCardChainSplit(taskIds: readonly string[], action: "delete" | "move"): void {
+    const ids = [...new Set(taskIds)];
+    const marks = ids.map(() => "?").join(",");
+    const split = db.prepare<string[], { id: string; other_task: string }>(`
+      SELECT q.id AS id, o.task_id AS other_task FROM task_questions q
+      JOIN task_questions o ON o.id IN (json_extract(q.payload, '$.supersededBy'), json_extract(q.payload, '$.supersedes'))
+      WHERE q.task_id IN (${marks}) AND o.task_id <> q.task_id AND o.task_id NOT IN (${marks}) LIMIT 1
+    `).get(...ids, ...ids);
+    if (!split) return;
+    const other = getTask(split.other_task);
+    throw new Error(`Question ${split.id} replaced or was replaced by a check on ${other?.key ?? split.other_task}, so this card cannot be ${action === "delete" ? "deleted" : "moved to another tracker"} without it: its supersede link would be stranded. ${action === "delete" ? "Delete or archive" : "Move"} both cards together, or archive this one.`);
+  }
+
   const scheduleTemplate = db.prepare("SELECT 1 FROM task_schedules WHERE template_task_id=?");
 
   const moveTaskToProjectTransaction = db.transaction(
@@ -1844,6 +1861,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         if (gate) recordReviewGateDecision(db, gate.decision);
       }
       const movingIds = new Set(moving.map((task) => task.id));
+      assertNoCrossCardChainSplit([...movingIds], "move");
 
       const allocated = db
         .prepare<[number, string, number]>(
@@ -2104,6 +2122,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     if (scheduleTemplate.get(id))
       throw new Error("This card was a schedule template and keeps its schedule history. Archive it instead; a card that is not finished needs Done or Canceled first.");
     return db.transaction(() => {
+      assertNoCrossCardChainSplit([id], "delete");
       leaveQueue(db, id, { cause: "deleted", actor: "Work Board" });
       return db.prepare<[string]>("DELETE FROM tasks WHERE id = ?").run(id).changes > 0;
     })();

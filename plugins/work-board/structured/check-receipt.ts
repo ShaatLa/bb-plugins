@@ -29,7 +29,8 @@ export function receiptGate(bb: BbPluginApi, store: TasksApiStore) {
     const project = store.tasks.getProject(task.projectId)!;
     const setting = project.checkReceipt ?? null;
     const rows = db.prepare<[string], { id: string; payload: string }>("SELECT id, payload FROM task_questions WHERE task_id=? ORDER BY id").all(taskId);
-    const target = previous && rows.find(row => row.id === previous.id);
+    // A check replaced across cards lives on another card: the predecessor is read by its id.
+    const target = previous && (rows.find(row => row.id === previous.id) ?? db.prepare<[string], { id: string; payload: string }>("SELECT id, payload FROM task_questions WHERE id=?").get(previous.id));
     return {
       target: target && revision(JSON.parse(target.payload)),
       projectId: project.id, prefix: project.prefix, key: task.key, setting,

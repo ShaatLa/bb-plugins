@@ -93,7 +93,10 @@ function answerAt(question: TaskQuestion, at: string): { state: AnswerState; wit
 }
 
 /** Was the chain finished at `at`? A chain with no member created before `at` is not (equal creation times share a round). */
-function finishedAt(members: readonly TaskQuestion[], at: string): boolean {
+function finishedAt(members: readonly TaskQuestion[], at: string, replacedAway: boolean): boolean {
+  // A chain whose head was replaced by a check on another card is finished from the replacement on.
+  const last = members.at(-1)!;
+  if (replacedAway && last.supersededAt && last.supersededAt < at) return true;
   let head: TaskQuestion | undefined;
   for (const member of members)
     if (member.createdAt < at && !(member.supersededAt && member.supersededAt < at)) head = member;
@@ -106,6 +109,9 @@ export function checkFlow(questions: readonly TaskQuestion[]): CheckFlow {
   const checks = questions.filter((question) => question.kind === "check");
   const byId = new Map(checks.map((question) => [question.id, question]));
   const members: TaskQuestion[][] = [];
+  // A chain that ends in a link to a question this card does not hold was continued on another card. That card owns the
+  // check from there; here the chain is history, outside the active, rejected and held checks.
+  const replacedAway = (chain: readonly TaskQuestion[]) => Boolean(chain.at(-1)!.supersededBy);
   for (const root of checks) {
     if (root.supersedes && byId.has(root.supersedes)) continue;
     const chain = [root];
@@ -124,14 +130,14 @@ export function checkFlow(questions: readonly TaskQuestion[]): CheckFlow {
     if (!index) return roundOf.push(1);
     const previous = roundOf[index - 1]!;
     const at = chain[0]!.createdAt;
-    const finished = members.slice(0, index).every((other, k) => roundOf[k] !== previous || finishedAt(other, at));
+    const finished = members.slice(0, index).every((other, k) => roundOf[k] !== previous || finishedAt(other, at, replacedAway(other)));
     roundOf.push(finished ? previous + 1 : previous);
   });
 
   const chains: CheckChain[] = members.map((chain, index) => {
     const head = chain.at(-1)!;
     const verdict = verdictOf(head, Boolean(head.withdrawnAt));
-    return { ids: chain.map((question) => question.id), rootId: chain[0]!.id, headId: head.id, round: roundOf[index]!, number: 0, verdict, state: verdict, heldBy: null };
+    return { ids: chain.map((question) => question.id), rootId: chain[0]!.id, headId: head.id, round: roundOf[index]!, number: 0, verdict, state: replacedAway(chain) ? "superseded" : verdict, heldBy: null };
   });
 
   // Round numbers stay as decided: a round whose checks were all withdrawn keeps its number, so later rounds never renumber.
@@ -144,14 +150,14 @@ export function checkFlow(questions: readonly TaskQuestion[]): CheckFlow {
     let round = rounds.find((entry) => entry.round === chain.round);
     if (!round) rounds.push((round = { round: chain.round, chains: [], finished: true, visible: false }));
     // The first failed check before this one in the same round holds it; replacing or reopening that check lifts the hold.
-    const failed = round.chains.find((other) => other.verdict === "problem");
+    const failed = round.chains.find((other) => other.verdict === "problem" && other.state !== "superseded");
     if (chain.verdict === "open" && failed) {
       chain.state = "held";
       chain.heldBy = { id: failed.headId, number: failed.number };
       held.set(chain.headId, failed.headId);
     }
     round.chains.push(chain);
-    if (!FINISHED.includes(chain.verdict)) round.finished = false;
+    if (!FINISHED.includes(chain.verdict) && chain.state !== "superseded") round.finished = false;
   }
   const last = [...rounds].reverse().find((round) => round.chains.some((chain) => chain.verdict !== "withdrawn"));
   for (const round of rounds) round.visible = !round.finished || round === last;

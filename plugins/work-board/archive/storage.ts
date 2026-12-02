@@ -62,9 +62,20 @@ export function captureProject(
       .sort((a, b) => a.id.localeCompare(b.id));
     // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
     const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, ...archiveProject } = project;
+    // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
+    const questionsByTask = structured.listQuestionsForProject(projectId);
+    const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
+    let crossCard = false;
+    for (const [taskId, list] of questionsByTask)
+      for (const question of list)
+        for (const other of [question.supersedes, question.supersededBy]) {
+          if (!other) continue;
+          if (!owner.has(other)) throw new Error(`Question ${question.id} is linked to ${other}, which is not in this project: the supersede chain is incomplete, so the snapshot cannot be written`);
+          if (owner.get(other) !== taskId) crossCard = true;
+        }
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: 30,
+      version: crossCard ? 31 : 30,
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
       folders,
@@ -97,7 +108,6 @@ export function captureProject(
     );
     const labelsByTask = group(store.tasks.listTaskLabelsForProject(projectId), (l) => l.taskId);
     const threadsByTask = group(store.tasks.listTaskThreadsForProject(projectId), (t) => t.taskId);
-    const questionsByTask = structured.listQuestionsForProject(projectId);
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
     const notesByTask = createPlanNoteStore(bb.storage.database(), store.tasks, planStore.head).captureProject(projectId);
@@ -611,10 +621,15 @@ export function restoreProject(
     }
     // Restored evidence is historical; only approvals actually recorded here open the gate.
     db.prepare<[number]>("DELETE FROM task_review_log WHERE id > ? AND kind = 'approval'").run(reviewMark);
-    // Validated against what the merge leaves behind: a kept local question may point at one the archive replaced.
-    for (const record of records)
-      assertSupersessionLinks(db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE task_id = ?").all(record.task.id)
-        .map((row) => questionSchema.parse(JSON.parse(row.payload))));
+    // Validated against what the merge leaves behind: a kept local question may point at one the archive replaced. The whole tracker's
+    // graph is read once, because a chain across cards ties two cards together and either end may be local. Only the questions this
+    // archive carries are held to its version; a local link between two cards that the archive does not touch stays as it is.
+    const incomingQuestions = new Set(records.flatMap((record) => record.questions.map((question) => question.id)));
+    assertSupersessionLinks(
+      db.prepare<[string], { payload: string; task_id: string }>("SELECT q.payload, q.task_id FROM task_questions q JOIN tasks t ON t.id = q.task_id WHERE t.project_id = ?")
+        .all(projectId).map((row) => ({ ...questionSchema.parse(JSON.parse(row.payload)), taskId: row.task_id })),
+      { crossCard: (question) => manifest.version >= 31 || !incomingQuestions.has(question.id) },
+    );
     // The held checks are derived data, so they are rebuilt from what the import leaves behind rather than exported.
     for (const record of records) refreshCheckFlow(db, record.task.id);
     for (const record of records)

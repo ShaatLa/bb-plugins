@@ -11,7 +11,8 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useTasksQuery, useTasksRpc } from "../../shell/data";
-import type { TaskQuestion } from "../../shared/contract";
+import type { QuestionLinkedTask, TaskQuestion } from "../../shared/contract";
+import { taskHref } from "../../shared/task-link";
 import { errorMessage } from "../../shared/errors";
 import { LinkedText } from "../../components/linked-text";
 import { clearAnswerDraft, readAnswerDraft, readAnswerFiles, sweepAnswerDrafts, writeAnswerDraft, writeAnswerFiles } from "./answer-draft";
@@ -117,6 +118,14 @@ function OptionText({ option }: { option: TaskQuestion["options"][number] }) {
   );
 }
 
+/** A question as the list returns it: the card on the other end of a supersede link that leaves this card comes with it. */
+type ListedQuestion = TaskQuestion & { supersedesTask?: QuestionLinkedTask; supersededByTask?: QuestionLinkedTask };
+
+/** Names the card on the other end of a check that was replaced across cards, with a link to it. */
+function CrossCardLink({ link, children }: { link: QuestionLinkedTask; children: React.ReactNode }) {
+  return <>{children} <a href={taskHref(link.key)} className="text-primary underline">{link.key}</a>{link.archived ? " (archived)" : ""}</>;
+}
+
 /** Read-only revision history; shared by live questions and superseded checks. */
 function QuestionHistory({ question }: { question: TaskQuestion }) {
   return meaningfulHistory(question).length ? (
@@ -211,7 +220,7 @@ function Replacement({ previous, question, targetId, now }: { previous: TaskQues
 }
 
 function SupersededQuestion({ question, successor, targetId, replacement }: {
-  question: TaskQuestion; successor: TaskQuestion | undefined; targetId: string; replacement: React.ReactNode;
+  question: ListedQuestion; successor: TaskQuestion | undefined; targetId: string; replacement: React.ReactNode;
 }) {
   const answer = answerOf(question);
   // A withdrawal, a reopen and an edit all leave the earlier answer only in history; the history view shows which.
@@ -221,7 +230,7 @@ function SupersededQuestion({ question, successor, targetId, replacement }: {
       {replacement}
       <div className="break-words"><LinkedText text={question.prompt} /> <span className="text-xs text-muted-foreground">Check</span></div>
       <div className="text-xs text-muted-foreground">
-        Replaced by a later check{successor && <>: <div className="inline-block max-w-[40ch] truncate align-bottom" title={successor.prompt}><LinkedText text={successor.prompt} copy={false} /></div></>}
+        {question.supersededByTask ? <CrossCardLink link={question.supersededByTask}>Replaced by a check on</CrossCardLink> : "Replaced by a later check"}{successor && <>: <div className="inline-block max-w-[40ch] truncate align-bottom" title={successor.prompt}><LinkedText text={successor.prompt} copy={false} /></div></>}
         {question.supersededAt ? ` · ${new Date(question.supersededAt).toLocaleString()}` : ""}
       </div>
       <p className="whitespace-pre-wrap break-words text-xs">
@@ -484,7 +493,7 @@ export function QuestionsSection({
 }: {
   taskId: string;
   checkReadiness?: boolean;
-  query: ReturnType<typeof useTasksQuery<TaskQuestion[]>>;
+  query: ReturnType<typeof useTasksQuery<ListedQuestion[]>>;
   adding: boolean;
   onAddingChange: (adding: boolean) => void;
   onError: (message: string) => void;
@@ -537,17 +546,19 @@ export function QuestionsSection({
   const sectionId = useId();
   const now = useNowTick();
   const targetId = (id: string) => `${sectionId}-check-${id}`;
-  const replacement = (question: TaskQuestion) => {
+  const replacement = (question: ListedQuestion) => {
+    // The replaced check of another card is not in this list; the note names that card instead.
+    if (question.supersedesTask) return <p className="text-xs text-muted-foreground"><CrossCardLink link={question.supersedesTask}>Replaces a rejected check on</CrossCardLink></p>;
     const previous = question.supersedes && byId.get(question.supersedes);
     return previous && previous.kind === "check" && previous.taskId === question.taskId
       ? <Replacement previous={previous} question={question} targetId={targetId(previous.id)} now={now} /> : null;
   };
-  const renderSuperseded = (question: TaskQuestion) => (
+  const renderSuperseded = (question: ListedQuestion) => (
     <SupersededQuestion key={question.id} question={question} successor={byId.get(question.supersededBy!)}
       targetId={targetId(question.id)} replacement={replacement(question)} />
   );
   /** `compact` shows a check as a read-only card; `form` is the usual answer form it opens on "Change answer". */
-  const renderQuestion = (question: TaskQuestion, compact?: (form: ReactNode) => ReactNode) => {
+  const renderQuestion = (question: ListedQuestion, compact?: (form: ReactNode) => ReactNode) => {
     const chain = predecessors(question);
     const body = question.supersededBy ? renderSuperseded(question) : <>
         {question.withdrawnAt ? <div className="space-y-1 rounded-md border border-border p-3">
@@ -622,7 +633,7 @@ export function QuestionsSection({
   const earlierDecisions = decisions.filter((question) => !isQuestionOpen(question) && !nested(question));
   const earlierCount = earlierChains.length + earlierDecisions.length;
   const stateLabel = (chain: CheckChain) =>
-    chain.state === "confirmed" ? "Approved" : chain.state === "problem" ? "Rejected" : chain.state === "answered" ? "Answered" : chain.state === "held" ? `On hold until check ${chain.heldBy!.number} is fixed` : chain.state === "withdrawn" ? "Withdrawn" : "Waiting";
+    chain.state === "confirmed" ? "Approved" : chain.state === "problem" ? "Rejected" : chain.state === "answered" ? "Answered" : chain.state === "held" ? `On hold until check ${chain.heldBy!.number} is fixed` : chain.state === "withdrawn" ? "Withdrawn" : chain.state === "superseded" ? "Replaced on another card" : "Waiting";
   const renderCheck = (chain: CheckChain) => {
     const head = heads(chain);
     if (chain.state === "problem") {

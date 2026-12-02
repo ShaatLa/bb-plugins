@@ -21,6 +21,7 @@ import {
   planReviewSchema,
 } from "../shared/contract";
 import { PLAN_FORMATS } from "../shared/plan";
+import { assertSupersessionLinks } from "../shared/questions";
 import { MAX_ATTACHMENT_SIZE_BYTES } from "../shared/attachments";
 import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shared/scheduled";
 
@@ -58,6 +59,7 @@ export const archiveProjectSchema = z
       z.literal(28),
       z.literal(29),
       z.literal(30),
+      z.literal(31),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -239,6 +241,20 @@ function validateScheduled({ manifest, records }: ProjectArchive): void {
   }
 }
 
+/**
+ * Supersede links. Up to v30 a chain stays on one card; v31 lets a check replaced across cards link two cards of this tracker,
+ * so it validates the whole archive as one graph: each question once, on its own card, linked back by the other end.
+ */
+function validateQuestionLinks({ manifest, records }: ProjectArchive): void {
+  const all = records.flatMap((record) => record.questions);
+  if (manifest.version >= 31) {
+    unique(all.map((question) => question.id), "question ID");
+    for (const record of records)
+      if (record.questions.some((question) => question.taskId !== record.task.id)) throw new Error(`A question of ${record.task.id} belongs to another task`);
+  }
+  assertSupersessionLinks(all, { crossCard: () => manifest.version >= 31 });
+}
+
 export function validateArchive(archive: ProjectArchive): void {
   const { manifest, records } = archive;
   validateScheduled(archive);
@@ -329,6 +345,7 @@ export function validateArchive(archive: ProjectArchive): void {
       successors.set(blocker, group);
     }
   }
+  validateQuestionLinks(archive);
   // Iterative topological validation avoids recursion limits on long dependency chains.
   const ready = [...incoming].filter(([, count]) => count === 0).map(([id]) => id);
   for (let i = 0; i < ready.length; i++) for (const successor of successors.get(ready[i]!) ?? []) {
