@@ -22,6 +22,7 @@ import {
 import { taskStatusSchema, taskStatusesSchema } from "./statuses.js";
 import { BADGE_CRITERIA } from "./badge.js";
 import { globalSettingsPatchSchema } from "./global-settings";
+import { roleKeySchema, sessionRoleCatalogSchema, sessionRoleSchema } from "./session-roles";
 import { cardPauseSchema } from "./pause";
 export { TASK_STATUSES } from "./statuses.js";
 export type { TaskStatusDefinition } from "./statuses.js";
@@ -486,6 +487,29 @@ export const taskThreadSchema = z
     liveStatus: z.enum(TASK_THREAD_LIVE_STATUSES),
     attachedAt: z.string(),
     updatedAt: z.string(),
+    // The session's role on this card: a key of the project's session roles (possibly removed from them since), or null.
+    role: roleKeySchema.nullable(),
+    // True on a lead another session replaced (role stays `lead`); the card's current lead is role lead with historicalLead false.
+    historicalLead: z.boolean(),
+  })
+  .strict();
+
+export const RETIRED_LEAD_REASONS = ["archived", "deleted", "missing", "released"] as const;
+
+// A lead whose link automatic cleanup removed. History only: never a live worker or a destination, and it does not return when its session is unarchived.
+export const retiredLeadSchema = z
+  .object({
+    id: idSchema,
+    taskId: idSchema,
+    threadId: z.string().startsWith("thr_"),
+    presetName: z.string(),
+    title: z.string(),
+    attachedAt: z.string(),
+    retiredAt: z.string(),
+    reason: z.enum(RETIRED_LEAD_REASONS),
+    // What the record keeps of the attachment: it was a lead, and it no longer holds the slot.
+    role: z.literal("lead"),
+    historicalLead: z.literal(true),
   })
   .strict();
 
@@ -1192,8 +1216,9 @@ export const tasksRpcContract = {
     output: z.object({ projectId: z.string(), values: z.record(z.string(), z.unknown()) }).strict(),
   },
   // `expected` (git.* keys): the stored value the change was built on; the write is refused when it differs.
+  // `expected` (sessionRoles): the revision the roles were read at; `authorization`: the manager's one-use reference for sessionRoles.
   "config.set": {
-    input: z.object({ projectId: z.string(), key: z.string(), value: z.unknown(), expected: z.unknown().optional() }).strict(),
+    input: z.object({ projectId: z.string(), key: z.string(), value: z.unknown(), expected: z.unknown().optional(), authorization: z.string().min(1).optional() }).strict(),
     output: z.object({ projectId: z.string(), key: z.string(), value: z.unknown() }).strict(),
   },
   // The native global fields Work Board owns, written only for the keys given; the settings page's General group.
@@ -1299,6 +1324,16 @@ export const tasksRpcContract = {
       })
       .strict(),
     output: z.object({ project: projectSchema }).strict(),
+  },
+  // The project's session roles. The write is the owner's app route (the general settings convention: no call proves the owner);
+  // the project's manager writes them through `config.set sessionRoles` with a one-use authorization instead.
+  getSessionRoles: {
+    input: z.object({ projectId: idSchema }).strict(),
+    output: sessionRoleCatalogSchema,
+  },
+  updateSessionRoles: {
+    input: z.object({ projectId: idSchema, roles: z.array(sessionRoleSchema), expectedRevision: z.number().int().min(0) }).strict(),
+    output: sessionRoleCatalogSchema,
   },
   updateProject: {
     input: updateProjectInputSchema,
@@ -1772,8 +1807,10 @@ export const tasksRpcContract = {
     output: z.object({ spans: z.array(costSpanSchema).max(2000), truncated: z.boolean(), taskCount: z.number() }).strict(),
   },
   listTaskThreads: {
-    input: z.object({ taskId: idSchema, reconcile: z.boolean().optional() }).strict(),
-    output: z.object({ taskThreads: z.array(taskThreadSchema) }).strict(),
+    // `role`: only the attachments holding exactly this role key, a removed one included.
+    input: z.object({ taskId: idSchema, reconcile: z.boolean().optional(), role: roleKeySchema.optional() }).strict(),
+    // `retiredLeads`: leads whose link cleanup removed (they read as former leads); they are listed when no role is asked for or `lead` is.
+    output: z.object({ taskThreads: z.array(taskThreadSchema), retiredLeads: z.array(retiredLeadSchema) }).strict(),
   },
   setTaskActivity: {
     input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_"), active: z.boolean() }).strict(),

@@ -1478,6 +1478,36 @@ export const MIGRATIONS = [
   `ALTER TABLE projects ADD COLUMN notify_manager_on_plan_scope_change TEXT NOT NULL DEFAULT 'on' CHECK (notify_manager_on_plan_scope_change IN ('on', 'off'));`,
   // Whether a reviewer's verdict is steered into its lead's running turn (off keeps queue delivery).
   `ALTER TABLE projects ADD COLUMN steer_reviewer_verdicts TEXT NOT NULL DEFAULT 'off' CHECK (steer_reviewer_verdicts IN ('on', 'off'));`,
+  // The role a session holds on a card (a slug from the project's session role catalog); existing attachments stay without one.
+  `ALTER TABLE task_threads ADD COLUMN role TEXT CHECK (role IS NULL OR (length(role) BETWEEN 1 AND 32 AND role GLOB '[a-z]*' AND role NOT GLOB '*[^a-z0-9-]*'));`,
+  // A lead replaced by another stays on its card with its role and this marker (only a lead can carry it); a card has at most one current lead.
+  `ALTER TABLE task_threads ADD COLUMN historical_lead INTEGER NOT NULL DEFAULT 0 CHECK (historical_lead IN (0, 1) AND (historical_lead = 0 OR role IS 'lead'));
+   CREATE UNIQUE INDEX IF NOT EXISTS idx_task_threads_one_lead ON task_threads(task_id) WHERE role = 'lead' AND historical_lead = 0;`,
+  // The per-project session role catalog (a missing row means the defaults) and the manager's one-use change authorizations.
+  `CREATE TABLE IF NOT EXISTS session_roles (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     roles TEXT NOT NULL,
+     revision INTEGER NOT NULL CHECK (revision >= 1),
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE IF NOT EXISTS session_role_grants (
+     digest TEXT PRIMARY KEY,
+     manager TEXT NOT NULL,
+     project_id TEXT NOT NULL,
+     request TEXT NOT NULL,
+     expires_at TEXT NOT NULL
+   );
+   CREATE TABLE IF NOT EXISTS task_retired_leads (
+     id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     thread_id TEXT NOT NULL CHECK (thread_id GLOB 'thr_*'),
+     preset_name TEXT NOT NULL,
+     title TEXT NOT NULL,
+     attached_at TEXT NOT NULL,
+     retired_at TEXT NOT NULL,
+     reason TEXT NOT NULL CHECK (reason IN ('archived', 'deleted', 'missing', 'released')),
+     UNIQUE (task_id, thread_id)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

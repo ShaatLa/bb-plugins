@@ -2719,4 +2719,183 @@ describe("archive v30: the Recap field of the plan", () => {
       expect(createPlanStore(target.bb.storage.database(), target.store.tasks).head(source.task.id)!.recap).toMatchObject({ body: null, acknowledged: false });
     }
   });
+
+  describe("session roles", () => {
+    const setRole = (bb: { storage: { database(): any } }, threadId: string, role: string | null) => bb.storage.database().prepare("UPDATE task_threads SET role=? WHERE thread_id=?").run(role, threadId);
+    const rolesOf = (bb: { storage: { database(): any } }) => bb.storage.database().prepare("SELECT thread_id, role FROM task_threads ORDER BY thread_id").all();
+    const catalogOf = (bb: { storage: { database(): any } }) => bb.storage.database().prepare("SELECT roles, revision FROM session_roles").all();
+    async function rolesSnapshot() {
+      const source = await seed();
+      setRole(source.bb, "thr_saved_worker", "reader");
+      source.bb.storage.database().prepare("INSERT INTO session_roles(project_id, roles, revision, updated_at) VALUES (?, ?, 4, ?)")
+        .run(source.project.id, JSON.stringify([{ key: "executor", label: "Implementer" }]), new Date().toISOString());
+      const out = join(await directory(), "snapshot");
+      await exportProject(source.bb, source.store, source.project.id, out);
+      const manifestPath = join(out, "project.json");
+      const recordPath = join(out, "tasks", `${source.task.id}.json`);
+      return { ...source, out, manifestPath, recordPath, manifest: async () => JSON.parse(await readFile(manifestPath, "utf8")), record: async () => JSON.parse(await readFile(recordPath, "utf8")) };
+    }
+
+    it("writes v32 only when a role or a custom catalog exists, and round-trips a role the catalog no longer lists", async () => {
+      const f = await rolesSnapshot();
+      const manifest = await f.manifest();
+      expect(manifest).toMatchObject({ version: 32, sessionRoles: [{ key: "executor", label: "Implementer" }] });
+      expect((await f.record()).threads).toEqual([expect.objectContaining({ threadId: "thr_saved_worker", role: "reader" })]);
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      expect(rolesOf(target.bb)).toEqual([{ thread_id: "thr_saved_worker", role: "reader" }]); // retired: not in the imported catalog
+      expect(catalogOf(target.bb)).toEqual([{ roles: JSON.stringify([{ key: "executor", label: "Implementer" }]), revision: 1 }]);
+      // A project with neither keeps the older version and writes no role fields.
+      const plain = await seed();
+      const again = join(await directory(), "snapshot");
+      await exportProject(plain.bb, plain.store, plain.project.id, again);
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8"))).not.toHaveProperty("sessionRoles");
+      expect(JSON.parse(await readFile(join(again, "tasks", `${plain.task.id}.json`), "utf8")).threads[0]).not.toHaveProperty("role");
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+      // A default catalog written explicitly is not a custom one.
+      plain.bb.storage.database().prepare("INSERT INTO session_roles(project_id, roles, revision, updated_at) VALUES (?, ?, 1, ?)").run(plain.project.id, JSON.stringify([
+        { key: "lead", label: "Lead" }, { key: "planner", label: "Planner" }, { key: "critic", label: "Critic" }, { key: "designer", label: "Designer" },
+        { key: "executor", label: "Executor" }, { key: "reader", label: "Reader" }, { key: "qa", label: "QA" }, { key: "scout", label: "Scout" }]), new Date().toISOString());
+      await rm(again, { recursive: true, force: true });
+      await exportProject(plain.bb, plain.store, plain.project.id, again);
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+    });
+
+    it("refuses role fields in an older format and malformed v32 data, importing nothing", async () => {
+      const f = await rolesSnapshot();
+      const record = await f.record();
+      const manifest = await f.manifest();
+      const attempts: Array<[string, () => Promise<void>, RegExp]> = [
+        ["role in v31", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 31, sessionRoles: undefined })); }, /require archive v32/],
+        ["catalog in v31", async () => { await writeFile(f.recordPath, jsonText({ ...record, threads: record.threads.map(({ role: _role, ...rest }: any) => rest) })); await writeFile(f.manifestPath, jsonText({ ...manifest, version: 31 })); }, /require archive v32/],
+        ["bad key", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, sessionRoles: [{ key: "Bad Key", label: "x" }] })); }, /key/],
+        ["duplicate key", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, sessionRoles: [{ key: "a", label: "x" }, { key: "a", label: "y" }] })); }, /duplicate key/],
+        ["bad role on a thread", async () => { await writeFile(f.recordPath, jsonText({ ...record, threads: [{ ...record.threads[0], role: "Not A Slug" }] })); }, /role/],
+        ["two leads", async () => { await writeFile(f.recordPath, jsonText({ ...record, threads: [{ ...record.threads[0], role: "lead" }, { ...record.threads[0], id: createUlid(), threadId: "thr_second", role: "lead" }] })); }, /more than one current lead/],
+      ];
+      for (const [name, change, message] of attempts) {
+        await writeFile(f.manifestPath, jsonText(manifest));
+        await writeFile(f.recordPath, jsonText(record));
+        await change();
+        const target = setup();
+        await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+        expect(target.store.tasks.listProjects(), name).toEqual([]);
+      }
+    });
+
+    it("round-trips a current and a former lead on one card, and refuses an inconsistent marker", async () => {
+      const f = await rolesSnapshot();
+      f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_current", presetName: "Preset", title: "Current", liveStatus: "idle" });
+      f.bb.storage.database().prepare("UPDATE task_threads SET role='lead', historical_lead=1 WHERE thread_id='thr_saved_worker'").run();
+      f.bb.storage.database().prepare("UPDATE task_threads SET role='lead' WHERE thread_id='thr_current'").run();
+      await rm(f.out, { recursive: true, force: true });
+      await exportProject(f.bb, f.store, f.project.id, f.out);
+      const record = await f.record();
+      expect(record.threads.map((thread: { threadId: string; role: string; historicalLead: boolean }) => [thread.threadId, thread.role, thread.historicalLead]).sort()).toEqual([["thr_current", "lead", false], ["thr_saved_worker", "lead", true]]);
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      expect(target.bb.storage.database().prepare("SELECT thread_id, role, historical_lead FROM task_threads ORDER BY thread_id").all()).toEqual([
+        { thread_id: "thr_current", role: "lead", historical_lead: 0 }, { thread_id: "thr_saved_worker", role: "lead", historical_lead: 1 }]);
+      // The marker needs the lead role, and an older format carries none, so an older snapshot cannot set or erase it.
+      const bad = [
+        async () => writeFile(f.recordPath, jsonText({ ...record, threads: record.threads.map((thread: any) => thread.historicalLead ? { ...thread, role: "reader" } : thread) })),
+        async () => { await writeFile(f.manifestPath, jsonText({ ...(await f.manifest()), version: 31, sessionRoles: undefined })); await writeFile(f.recordPath, jsonText({ ...record, threads: record.threads.map(({ role: _role, ...rest }: any) => rest) })); },
+      ];
+      for (const change of bad) {
+        await writeFile(f.recordPath, jsonText(record));
+        await change();
+        await expect(importProject(setup().bb, setup().store, f.out, false)).rejects.toThrow(/former lead without the lead role|require archive v32/);
+      }
+      const older = JSON.parse(JSON.stringify(record));
+      older.threads = older.threads.map(({ role: _role, historicalLead: _marker, ...rest }: any) => rest);
+      delete older.retiredLeads;
+      await writeFile(f.recordPath, jsonText(older));
+      await writeFile(f.manifestPath, jsonText({ ...(await f.manifest()), version: 30, sessionRoles: undefined }));
+      await importProject(target.bb, target.store, f.out, true);
+      expect(target.bb.storage.database().prepare("SELECT thread_id, historical_lead FROM task_threads ORDER BY thread_id").all()).toEqual([{ thread_id: "thr_current", historical_lead: 0 }, { thread_id: "thr_saved_worker", historical_lead: 1 }]);
+    });
+
+    it("keeps the local roles and catalog when an older snapshot is imported over them", async () => {
+      const f = await rolesSnapshot();
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      // What a v30 export of the same project holds: no role on a thread, no catalog.
+      const out = f.out;
+      const record = await f.record();
+      await writeFile(f.recordPath, jsonText((({ retiredLeads: _retired, ...kept }: any) => ({ ...kept, threads: record.threads.map(({ role: _role, historicalLead: _marker, ...rest }: any) => rest) }))(record)));
+      const { sessionRoles: _catalog, ...manifest } = await f.manifest();
+      await writeFile(f.manifestPath, jsonText({ ...manifest, version: 30 }));
+      await importProject(target.bb, target.store, out, true);
+      expect(rolesOf(target.bb)).toEqual([{ thread_id: "thr_saved_worker", role: "reader" }]);
+      expect(catalogOf(target.bb)).toHaveLength(1);
+    });
+
+    it("carries a retired lead as history: v32 without any catalog, imported once, never next to a live link of the same session", async () => {
+      const source = await seed();
+      setRole(source.bb, "thr_saved_worker", "lead");
+      const link = source.store.tasks.getTaskThreadByThreadId(source.task.id, "thr_saved_worker")!;
+      source.store.tasks.retireTaskThread(link.id, "archived"); // automatic cleanup removed the link of an archived lead
+      const out = join(await directory(), "snapshot");
+      await exportProject(source.bb, source.store, source.project.id, out);
+      expect(JSON.parse(await readFile(join(out, "project.json"), "utf8")).version).toBe(32);
+      const record = JSON.parse(await readFile(join(out, "tasks", `${source.task.id}.json`), "utf8"));
+      expect(record.threads).toEqual([]);
+      expect(record.retiredLeads).toEqual([expect.objectContaining({ id: link.id, threadId: "thr_saved_worker", role: "lead", historicalLead: true, reason: "archived" })]);
+      const retiredOf = (bb: { storage: { database(): any } }) => bb.storage.database().prepare("SELECT id, thread_id, reason, attached_at FROM task_retired_leads").all();
+      const target = setup();
+      await importProject(target.bb, target.store, out, false);
+      expect(retiredOf(target.bb)).toEqual([{ id: link.id, thread_id: "thr_saved_worker", reason: "archived", attached_at: link.attachedAt }]);
+      expect(rolesOf(target.bb)).toEqual([]);
+      await importProject(target.bb, target.store, out, false); // the same snapshot again changes nothing
+      expect(retiredOf(target.bb)).toHaveLength(1);
+      // The same session attached again locally is live: the imported record is not kept as a second line.
+      const live = setup();
+      live.store.tasks.createProject({ name: "x", prefix: "ZZZ", color: "blue" });
+      await importProject(live.bb, live.store, out, false);
+      live.store.tasks.upsertTaskThread({ taskId: source.task.id, threadId: "thr_saved_worker", presetName: "Preset", title: "Again", liveStatus: "idle" });
+      expect(retiredOf(live.bb)).toEqual([]);
+      // An older snapshot of the project leaves the local record alone; older formats and an attached-and-retired session are refused.
+      const older = JSON.parse(JSON.stringify(record));
+      delete older.retiredLeads;
+      await writeFile(join(out, "tasks", `${source.task.id}.json`), jsonText(older));
+      await importProject(target.bb, target.store, out, true);
+      expect(retiredOf(target.bb)).toHaveLength(1);
+      await writeFile(join(out, "tasks", `${source.task.id}.json`), jsonText(record));
+      const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
+      await writeFile(join(out, "project.json"), jsonText({ ...manifest, version: 31 }));
+      await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/Retired leads require archive v32/);
+      await writeFile(join(out, "project.json"), jsonText(manifest));
+      await writeFile(join(out, "tasks", `${source.task.id}.json`), jsonText({ ...record, threads: [{ ...link, role: "lead", historicalLead: true }] }));
+      await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/as attached and as a retired lead/);
+    });
+
+    it("hands a lead over within one import, and rolls back a merge that would leave two leads", async () => {
+      const f = await rolesSnapshot();
+      const target = setup();
+      setRole(f.bb, "thr_saved_worker", "lead");
+      const second = f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_second", presetName: "Preset", title: "Second", liveStatus: "idle" });
+      await rm(f.out, { recursive: true, force: true });
+      await exportProject(f.bb, f.store, f.project.id, f.out);
+      await importProject(target.bb, target.store, f.out, false);
+      expect(rolesOf(target.bb)).toEqual([{ thread_id: "thr_saved_worker", role: "lead" }, { thread_id: "thr_second", role: null }]);
+      // The snapshot hands the lead to the other session: the locally held lead is released first.
+      setRole(f.bb, "thr_saved_worker", null);
+      setRole(f.bb, "thr_second", "lead");
+      await rm(f.out, { recursive: true, force: true });
+      await exportProject(f.bb, f.store, f.project.id, f.out);
+      await importProject(target.bb, target.store, f.out, true);
+      expect(rolesOf(target.bb)).toEqual([{ thread_id: "thr_saved_worker", role: null }, { thread_id: "thr_second", role: "lead" }]);
+      // A local lead that the snapshot does not release collides with the snapshot's lead: nothing of the import stays.
+      setRole(target.bb, "thr_second", null);
+      setRole(target.bb, "thr_saved_worker", "lead");
+      const before = JSON.stringify([rolesOf(target.bb), catalogOf(target.bb)]);
+      const record = JSON.parse(await readFile(join(f.out, "tasks", `${f.task.id}.json`), "utf8"));
+      record.threads = record.threads.filter((thread: { threadId: string }) => thread.threadId === "thr_second");
+      await writeFile(join(f.out, "tasks", `${f.task.id}.json`), jsonText(record));
+      await writeFile(f.manifestPath, jsonText({ ...(await f.manifest()), sessionRoles: [{ key: "lead", label: "Boss" }] }));
+      await expect(importProject(target.bb, target.store, f.out, true)).rejects.toThrow(/two current lead sessions/);
+      expect(JSON.stringify([rolesOf(target.bb), catalogOf(target.bb)])).toBe(before);
+      expect(second.role).toBeNull();
+    });
+  });
 });

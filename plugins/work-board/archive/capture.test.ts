@@ -111,7 +111,8 @@ function legacyRecords(h: Host, projectId: string) {
           ...store.tasks.listAttachmentsForTask(task.id),
           ...comments.flatMap((comment) => store.tasks.listAttachmentsForComment(comment.id)),
         ].sort((a, b) => a.id.localeCompare(b.id)),
-        threads: store.tasks.listTaskThreads(task.id).sort((a, b) => a.id.localeCompare(b.id)),
+        // A project without a role or a custom catalog is a v30 snapshot, which carries neither role field.
+        threads: store.tasks.listTaskThreads(task.id).sort((a, b) => a.id.localeCompare(b.id)).map(({ role: _role, historicalLead: _marker, ...thread }) => thread),
         aliases: db.prepare<[string], { prefix: string; number: number }>("SELECT prefix, number FROM task_key_aliases WHERE task_id = ? ORDER BY prefix, number").all(task.id),
       };
     });
@@ -150,7 +151,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(20);
+    expect(counts[0]).toBeLessThanOrEqual(22);
   });
 
   it("keeps the statement count constant for populated questions, evidence, attachments and threads", async () => {
@@ -163,7 +164,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(20);
+    expect(counts[0]).toBeLessThanOrEqual(22);
   });
 
 

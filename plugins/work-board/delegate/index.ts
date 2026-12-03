@@ -8,7 +8,10 @@ import { activityService } from "../activity/index.js";
 import { recordThreadLink } from "../lifecycle/thread-links";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
 import { effectiveInProgressStatus, getWorkflowPolicy, startsFromStatus } from "../shared/workflow-policy";
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
+import { applyRoleOnAttach, checkRoleOnAttach, correctRole, type LeadTransfer, type RolePath } from "../session-roles/service";
+import { noticeFormerLead } from "../session-roles/notice";
+import { threadUnavailable } from "../lifecycle/thread-links";
 import { z } from "zod";
 import { createStructuredStore } from "../structured/store";
 import type { TaskQuestion } from "../shared/contract";
@@ -636,17 +639,46 @@ export async function recordExistingDispatch(
   publishCommentsChanged(bb, task.id);
 }
 
+/** The caller the host names, and the path the card history records for a manager write (the CLI says so; an RPC client is the manager RPC). */
+type Context = Pick<ExperimentalPluginRpcHandlerContext, "experimental_caller"> & { path?: "manager CLI" };
+
 export function handlers(
   bb: BbPluginApi,
   store: TasksApiStore,
-): PluginRpcHandlers<typeof delegationRpcContract> {
+) {
+  const publishRoleChange = (task: Task, transfer: LeadTransfer | null) => {
+    publishThreadsChanged(bb, task.id);
+    publishTasksChanged(bb, task.id, task.projectId);
+    if (transfer) publishCommentsChanged(bb, task.id);
+  };
+  /** The host still has the session and it is not archived, deleted or stopping; read before the write, never inside it. */
+  const sessionAvailable = async (threadId: string) => {
+    try { return !threadUnavailable(await bb.sdk.threads.get({ threadId })); } catch { return false; }
+  };
+  const correct = async (input: { taskId: string; threadId: string; role: string | null; expected?: { role: string | null; historicalLead: boolean } }, actor: Parameters<typeof correctRole>[1]["actor"], path: RolePath) => {
+    const task = requireTask(store.tasks, input.taskId);
+    if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
+    const before = store.tasks.getTaskThreadByThreadId(task.id, input.threadId);
+    // Bringing a former lead back needs its session to exist: the host is asked here, outside the write, and the write decides on that answer.
+    const available = before?.role === "lead" && before.historicalLead && input.role === "lead" ? await sessionAvailable(input.threadId) : undefined;
+    const transfer = store.transaction(() => {
+      // The state the caller saw is compared inside the write, so a role or a lead change made since then is never overwritten blindly.
+      const current = input.expected ? store.tasks.getTaskThreadByThreadId(task.id, input.threadId) : undefined;
+      if (input.expected && current && (current.role !== input.expected.role || current.historicalLead !== input.expected.historicalLead))
+        throw new Error(`The role of this session changed since the card was loaded (now ${current.role === "lead" ? (current.historicalLead ? "Former lead" : "Active lead") : current.role ?? "no role"}); reload and try again`);
+      return correctRole(bb.storage.database(), { task, threadId: input.threadId, role: input.role, actor, store: store.tasks, path, available });
+    });
+    publishRoleChange(task, transfer);
+    if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
+    return { taskThread: store.tasks.getTaskThreadByThreadId(task.id, input.threadId)! };
+  };
   return {
-    delegateToThread: (input) => delegateToExistingThread(bb, store, input),
-    async delegate(input) {
+    delegateToThread: (input: z.infer<typeof delegationRpcContract.delegateToThread.input>) => delegateToExistingThread(bb, store, input),
+    async delegate(input: z.infer<typeof delegationRpcContract.delegate.input>) {
       return dispatchToTarget(bb, store, input, presetTarget(bb, requirePreset(store.tasks, input.presetId)));
     },
 
-    async taskThreadsAttach(input) {
+    async taskThreadsAttach(input: z.infer<typeof delegationRpcContract.taskThreadsAttach.input>, context?: Context) {
       const task = requireTask(store.tasks, input.taskId);
       if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
       const thread = await bb.sdk.threads.get({ threadId: input.threadId });
@@ -664,7 +696,10 @@ export function handlers(
         MAX_DELEGATED_THREAD_TITLE_WIDTH,
       );
 
+      let transfer: LeadTransfer | null = null;
       store.transaction(() => {
+        // A role the attach asks for is checked before anything is written; a refusal leaves no link and no role, and a retry never needs a roleless attach.
+        const authorized = input.role !== undefined && checkRoleOnAttach(bb.storage.database(), { task, threadId: thread.id, role: input.role, authorization: input.authorization, caller: context?.experimental_caller });
         store.tasks.upsertTaskThread({
           taskId: task.id,
           threadId: thread.id,
@@ -673,6 +708,11 @@ export function handlers(
           liveStatus: taskThreadLiveStatus(thread),
           linkOrigin: "manual",
         });
+        if (authorized && input.role !== undefined)
+          transfer = applyRoleOnAttach(bb.storage.database(), task, thread.id, input.role, {
+            store: store.tasks, actor: authorized.actor,
+            path: authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : context?.path ?? "manager RPC",
+          });
 
         if (!existing) {
           recordThreadLink(
@@ -683,13 +723,22 @@ export function handlers(
           );
         }
       });
-      if (!existing) publishCommentsChanged(bb, task.id);
+      if (!existing || transfer) publishCommentsChanged(bb, task.id);
       publishThreadsChanged(bb, task.id);
       publishTasksChanged(bb, task.id, task.projectId);
+      if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
       return { threadId: thread.id };
     },
 
-    async taskThreadsDetach(input) {
+    setTaskThreadRole(input: z.infer<typeof delegationRpcContract.setTaskThreadRole.input>, context?: Context) {
+      return correct(input, { kind: "manager", authorization: input.authorization }, context?.path ?? "manager RPC");
+    },
+
+    updateTaskThreadRole(input: z.infer<typeof delegationRpcContract.updateTaskThreadRole.input>) {
+      return correct(input, { kind: "owner" }, "owner app");
+    },
+
+    async taskThreadsDetach(input: z.infer<typeof delegationRpcContract.taskThreadsDetach.input>) {
       const task = requireTask(store.tasks, input.taskId);
       if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
       const taskThread = store.tasks.getTaskThreadByThreadId(

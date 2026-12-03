@@ -1,0 +1,56 @@
+import { createHash, randomBytes } from "node:crypto";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { managerOf } from "../queue/store";
+import { roleKeySchema, sessionRoleSchema } from "./catalog";
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+
+export const GRANT_TTL_MS = 5 * 60 * 1000;
+export const MAX_OUTSTANDING_GRANTS = 64;
+const threadIdSchema = z.string().startsWith("thr_");
+
+/** The exact change a grant covers; the tool and the write normalize to this shape, so any difference is a different request. */
+export const grantRequestSchema = z.discriminatedUnion("kind", [
+  z.object({ kind: z.literal("catalog"), projectId: z.string(), roles: z.array(sessionRoleSchema), expectedRevision: z.number().int().min(0) }).strict(),
+  z.object({ kind: z.literal("attach"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema }).strict(),
+  z.object({ kind: z.literal("correct"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema.nullable(), expectedRole: roleKeySchema.nullable() }).strict(),
+]);
+export type GrantRequest = z.infer<typeof grantRequestSchema>;
+
+const digestOf = (reference: string) => createHash("sha256").update(reference).digest("hex");
+const canonical = (request: GrantRequest) => JSON.stringify(grantRequestSchema.parse(request));
+
+/** Store a grant for `manager` and return its opaque reference (only its digest is kept). Expired grants and the oldest past the bound are dropped. */
+export function issueGrant(db: Database, manager: string, projectId: string, request: GrantRequest, now = Date.now()): { reference: string; expiresAt: string } {
+  const reference = `wbsr_${randomBytes(24).toString("base64url")}`;
+  const expiresAt = new Date(now + GRANT_TTL_MS).toISOString();
+  db.transaction(() => {
+    db.prepare<[string]>("DELETE FROM session_role_grants WHERE expires_at <= ?").run(new Date(now).toISOString());
+    db.prepare<[number]>(
+      "DELETE FROM session_role_grants WHERE digest IN (SELECT digest FROM session_role_grants ORDER BY expires_at, digest LIMIT max(0, (SELECT COUNT(*) FROM session_role_grants) - ?))",
+    ).run(MAX_OUTSTANDING_GRANTS - 1);
+    db.prepare<[string, string, string, string, string]>("INSERT INTO session_role_grants(digest, manager, project_id, request, expires_at) VALUES (?, ?, ?, ?, ?)")
+      .run(digestOf(reference), manager, projectId, canonical(request), expiresAt);
+  })();
+  return { reference, expiresAt };
+}
+
+/**
+ * Check and consume a grant inside the caller's write transaction, so a refused or failed write keeps it.
+ * Returns the manager it was issued to. The project's manager must still be the one it was issued to and the request must be exactly the authorized one.
+ */
+export function consumeGrant(db: Database, reference: string | undefined, projectId: string, request: GrantRequest, now = Date.now()): string {
+  if (!reference) throw new Error("This change needs a manager authorization: prepare one with the work_board_authorize_session_role_change tool and pass it as --authorization");
+  const digest = digestOf(reference);
+  const row = db.prepare<[string], { manager: string; project_id: string; request: string; expires_at: string }>("SELECT manager, project_id, request, expires_at FROM session_role_grants WHERE digest = ?").get(digest);
+  if (!row) throw new Error("The authorization is unknown or was already used; prepare a new one");
+  if (Date.parse(row.expires_at) <= now) {
+    db.prepare<[string]>("DELETE FROM session_role_grants WHERE digest = ?").run(digest);
+    throw new Error("The authorization expired; prepare a new one");
+  }
+  if (row.project_id !== projectId || managerOf(db, projectId) !== row.manager) throw new Error("The authorization was issued to a session that is no longer this project's manager; prepare a new one");
+  if (row.request !== canonical(request)) throw new Error("The authorization was prepared for a different change; prepare one for exactly this change");
+  db.prepare<[string]>("DELETE FROM session_role_grants WHERE digest = ?").run(digest);
+  return row.manager;
+}

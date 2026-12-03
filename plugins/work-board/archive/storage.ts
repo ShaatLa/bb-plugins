@@ -32,6 +32,7 @@ import {
 import { planReviewSchema, questionSchema } from "../shared/contract";
 import { assertSupersessionLinks } from "../shared/questions";
 import { refreshCheckFlow } from "../db/check-flow";
+import { customCatalog, sessionRoleCatalog, writeCatalog } from "../session-roles/catalog";
 
 // Imported history is never operational: server-local thread/queue/request IDs must not be resumed on another BB.
 type SqlValue = string | number | null;
@@ -73,9 +74,15 @@ export function captureProject(
           if (!owner.has(other)) throw new Error(`Question ${question.id} is linked to ${other}, which is not in this project: the supersede chain is incomplete, so the snapshot cannot be written`);
           if (owner.get(other) !== taskId) crossCard = true;
         }
+    // A role on any attachment, or a custom role catalog, needs v32; every other snapshot keeps its older version.
+    const projectThreads = store.tasks.listTaskThreadsForProject(projectId);
+    const catalog = customCatalog(bb.storage.database(), projectId);
+    const retiredLeads = store.tasks.listRetiredLeadsForProject(projectId);
+    const roles = catalog !== null || projectThreads.some((thread) => thread.role !== null) || retiredLeads.length > 0;
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: crossCard ? 31 : 30,
+      version: roles ? 32 : crossCard ? 31 : 30,
+      ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
       folders,
@@ -107,7 +114,8 @@ export function captureProject(
       (a) => (a.taskId ?? commentTask.get(a.commentId!))!,
     );
     const labelsByTask = group(store.tasks.listTaskLabelsForProject(projectId), (l) => l.taskId);
-    const threadsByTask = group(store.tasks.listTaskThreadsForProject(projectId), (t) => t.taskId);
+    const threadsByTask = group(projectThreads.map(({ role, historicalLead, ...thread }) => (roles ? { ...thread, role, historicalLead } : thread)), (t) => t.taskId);
+    const retiredByTask = group(retiredLeads, (lead) => lead.taskId);
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
     const notesByTask = createPlanNoteStore(bb.storage.database(), store.tasks, planStore.head).captureProject(projectId);
@@ -155,6 +163,7 @@ export function captureProject(
       planReviews: reviewsByTask.get(task.id) ?? [],
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
       threads: [...(threadsByTask.get(task.id) ?? [])].sort(byId),
+      ...(retiredByTask.has(task.id) ? { retiredLeads: [...retiredByTask.get(task.id)!].sort(byId) } : {}),
       aliases: (aliasesByTask.get(task.id) ?? []).map(({ prefix, number }) => ({ prefix, number })),
     }));
     return { manifest, records };
@@ -540,7 +549,10 @@ export function restoreProject(
           ["task_id"],
         );
       for (const thread of record.threads)
-        plan("task_threads", dbRow(thread), ["id"], ["task_id"]);
+        // Before v32 the snapshot says nothing about roles, so the local one stays; v32 carries the role, null included.
+        plan("task_threads", dbRow(thread.role === undefined ? (({ role: _none, historicalLead: _kept, ...rest }) => rest)(thread) : { ...thread, historicalLead: thread.historicalLead ?? false }), ["id"], ["task_id"]);
+      for (const lead of record.retiredLeads ?? [])
+        plan("task_retired_leads", dbRow((({ role: _lead, historicalLead: _former, ...stored }) => stored)(lead)), ["task_id", "thread_id"]);
       for (const attachment of record.attachments) {
         const staged = blobs.get(attachment.id)!;
         const current = store.tasks.getAttachment(attachment.id);
@@ -599,7 +611,9 @@ export function restoreProject(
     const newlyConfirmed = changes.filter(({ table, row }) => table === "task_pr_links" && confirmedNow(row.payload as string) && !confirmedNow(db.prepare<[SqlValue, SqlValue], { payload: string }>("SELECT payload FROM task_pr_links WHERE task_id=? AND identity=?").get(row.task_id!, row.identity!)?.payload))
       .map(({ row }) => ({ taskId: row.task_id as string, identity: row.identity as string }));
     // A PR-link insert must see its task: the history trigger derives the project from it.
-    const orderedChanges = [...changes.filter(change => change.table !== "task_pr_links"), ...changes.filter(change => change.table === "task_pr_links")];
+    // A lead is written after every other attachment, so a lead handed from one session to another never meets the one-lead index half-way.
+    const lastly = (change: (typeof changes)[number]) => change.table === "task_pr_links" ? 2 : change.table === "task_threads" && change.row.role === "lead" && !change.row.historical_lead ? 1 : 0;
+    const orderedChanges = [...changes].sort((a, b) => lastly(a) - lastly(b));
     const statusChanges: Array<{ taskId: string; status: string }> = [];
     for (const { table, row, keys } of orderedChanges) {
       if (table === "tasks" && typeof row.id === "string" && typeof row.status === "string") {
@@ -614,11 +628,22 @@ export function restoreProject(
       const replacedLink = previousThread !== undefined && previousThread !== row.thread_id;
       const columns = Object.keys(row);
       const updates = columns.filter((key) => !keys.includes(key));
-      db.prepare<SqlValue[]>(
-        `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${updates.map((key) => `${key} = excluded.${key}`).join(", ")}`,
-      ).run(...columns.map((key) => row[key]!));
+      try {
+        db.prepare<SqlValue[]>(
+          `INSERT INTO ${table} (${columns.join(", ")}) VALUES (${columns.map(() => "?").join(", ")}) ON CONFLICT (${keys.join(", ")}) DO UPDATE SET ${updates.map((key) => `${key} = excluded.${key}`).join(", ")}`,
+        ).run(...columns.map((key) => row[key]!));
+      } catch (error) {
+        if (table === "task_threads" && error instanceof Error && /UNIQUE constraint failed: task_threads\.task_id/.test(error.message))
+          throw new Error(`Import conflict: ${String(row.task_id)} would have two current lead sessions; clear the local lead or import a snapshot that keeps it`);
+        throw error;
+      }
       if (replacedLink) db.prepare<[SqlValue]>("UPDATE task_threads SET created_for_task = 0, link_origin = NULL WHERE id = ?").run(row.id!);
     }
+    // A session that is attached after the merge is live, so a retired record of it (local or imported) would be a second line for it.
+    for (const record of records)
+      db.prepare<[string]>("DELETE FROM task_retired_leads WHERE task_id = ? AND thread_id IN (SELECT thread_id FROM task_threads WHERE task_id = task_retired_leads.task_id)").run(record.task.id);
+    // v32: the snapshot's custom catalog replaces the local one; a snapshot without it leaves the local catalog and every local role alone.
+    if (manifest.sessionRoles !== undefined) writeCatalog(db, projectId, manifest.sessionRoles, sessionRoleCatalog(db, projectId).revision);
     // Restored evidence is historical; only approvals actually recorded here open the gate.
     db.prepare<[number]>("DELETE FROM task_review_log WHERE id > ? AND kind = 'approval'").run(reviewMark);
     // Validated against what the merge leaves behind: a kept local question may point at one the archive replaced. The whole tracker's

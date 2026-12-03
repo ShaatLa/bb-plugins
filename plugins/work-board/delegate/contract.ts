@@ -1,6 +1,7 @@
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { idSchema } from "../shared/contract";
+import { idSchema, taskThreadSchema } from "../shared/contract";
+import { roleKeySchema } from "../shared/session-roles";
 
 const threadIdSchema = z.string().startsWith("thr_");
 
@@ -25,9 +26,21 @@ export const delegationRpcContract = defineRpcContract({
       .strict(),
     output: z.object({ threadId: threadIdSchema }).strict(),
   },
+  // `role` sets the session's role on a new attachment or an unassigned one; `authorization` is the manager's one-use reference
+  // (Spawn Gate, the plugin caller, sets an active role without one). A failed role-bearing attach changes nothing.
   taskThreadsAttach: {
-    input: z.object({ taskId: idSchema, threadId: threadIdSchema }).strict(),
+    input: z.object({ taskId: idSchema, threadId: threadIdSchema, role: roleKeySchema.optional(), authorization: z.string().min(1).optional() }).strict(),
     output: z.object({ threadId: threadIdSchema }).strict(),
+  },
+  // The manager corrects or clears the role of an attached session with a one-use authorization.
+  setTaskThreadRole: {
+    input: z.object({ taskId: idSchema, threadId: threadIdSchema, role: roleKeySchema.nullable(), authorization: z.string().min(1) }).strict(),
+    output: z.object({ taskThread: taskThreadSchema }).strict(),
+  },
+  // The owner's card role picker (the app route; never called from the CLI). `expected` is the role and former-lead state the card showed: a write over a changed state is refused.
+  updateTaskThreadRole: {
+    input: z.object({ taskId: idSchema, threadId: threadIdSchema, role: roleKeySchema.nullable(), expected: z.object({ role: roleKeySchema.nullable(), historicalLead: z.boolean() }).strict() }).strict(),
+    output: z.object({ taskThread: taskThreadSchema }).strict(),
   },
   taskThreadsDetach: {
     input: z.object({ taskId: idSchema, threadId: threadIdSchema }).strict(),

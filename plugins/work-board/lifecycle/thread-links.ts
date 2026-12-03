@@ -158,7 +158,6 @@ async function reconcile(
         const thread = snapshots.get(link.threadId);
         const replacedParent = inherited.has(link.threadId) && hasWorker;
         if (!thread || threadUnavailable(thread) || replacedParent) {
-          store.deleteTaskThread(link.id);
           const reason = replacedParent
             ? "replaced"
             : !thread
@@ -168,6 +167,9 @@ async function reconcile(
                 : thread.deletedAt != null
                   ? "deleted"
                   : "private";
+          // A lead keeps its history through this cleanup, except a private session: that never stays on a card.
+          if (reason === "archived" || reason === "deleted" || reason === "missing") store.retireTaskThread(link.id, reason);
+          else store.deleteTaskThread(link.id);
           recordThreadLink(
             store,
             taskId,

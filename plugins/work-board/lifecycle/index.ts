@@ -67,7 +67,7 @@ function releaseFromClosedTask(bb: BbPluginApi, store: TasksApiStore, thread: Ta
   // A session whose archive is still to be decided keeps its link until the decision is made (and releases it once then).
   if (store.tasks.closures.holdsLink(task.id, thread.threadId)) return false;
   store.transaction(() => {
-    store.tasks.deleteTaskThread(thread.id);
+    store.tasks.retireTaskThread(thread.id, "released");
     recordThreadLink(store.tasks, task.id, thread.threadId,
       `Thread detached (automatic): @thread:${thread.threadId} ${liveStatus === "idle" ? "finished its turn" : "started new work"} after ${task.key} was closed`);
   });
@@ -236,7 +236,7 @@ export async function registerLifecycle(
       // Only the link the archive was decided for goes; a reattached pair is reconciled like any other.
       const own = store.tasks.closures.ownArchive(link.taskId, thread.id);
       if (own && own.linkId === link.id && store.tasks.closures.linkUnchanged(own)) {
-        store.tasks.deleteTaskThread(link.id);
+        store.tasks.retireTaskThread(link.id, "archived");
         publishThreadsChanged(bb, link.taskId);
         continue;
       }

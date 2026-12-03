@@ -1,0 +1,88 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { Task, TasksStore } from "../db";
+import { consumeGrant } from "./grants";
+import { LEAD_ROLE, isActiveRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+
+/** Who calls: another plugin (named by the host, not by the caller) or any other client, which proves nothing about who it is. */
+export type RoleCaller = { kind: "plugin"; pluginId: string } | { kind: "client" };
+/** The only integration that sets a role without a manager authorization, and only on a new or unassigned attachment. */
+export const SPAWN_GATE_PLUGIN_ID = "spawn-gate";
+const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin" && caller.pluginId === SPAWN_GATE_PLUGIN_ID;
+
+/** The path of a role write, as the card history names it. */
+export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC";
+/** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
+export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
+export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string };
+
+type Row = { role: string | null; historical_lead: number };
+const rowOf = (db: Database, taskId: string, threadId: string) =>
+  db.prepare<[string, string], Row>("SELECT role, historical_lead FROM task_threads WHERE task_id = ? AND thread_id = ?").get(taskId, threadId);
+
+function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: string | null, historical = 0): void {
+  db.prepare<[string | null, number, string, string]>("UPDATE task_threads SET role = ?, historical_lead = ? WHERE task_id = ? AND thread_id = ?").run(role, historical, task.id, threadId);
+}
+
+/**
+ * Write a role. A lead takes the card's one current-lead slot: the incumbent, whatever its session is doing, is marked a former lead
+ * (it keeps the role) and the transfer is logged on the card, all in the caller's transaction. The partial unique index backs the invariant.
+ */
+function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext): LeadTransfer | null {
+  if (role !== LEAD_ROLE) { setRole(db, task, threadId, role); return null; }
+  const incumbent = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId);
+  if (incumbent) db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
+  setRole(db, task, threadId, LEAD_ROLE);
+  if (!incumbent) return null;
+  context.store.createComment({
+    taskId: task.id, threadId, kind: "system", authorName: "Work Board",
+    body: `Lead replaced on ${task.key}: @thread:${incumbent.thread_id} is now a former lead, @thread:${threadId} is the active lead (by ${context.actor}, ${context.path})`,
+  });
+  return { taskId: task.id, taskKey: task.key, previousThreadId: incumbent.thread_id, successorThreadId: threadId };
+}
+
+/**
+ * The checks of an attach that asks for a role, run inside the attach transaction before the link is written, so a refusal changes nothing.
+ * Returns the manager that authorized it (null for Spawn Gate) when the role must be written after the link is; `false` for a repeat of the
+ * assigned role, which writes nothing, spends no authorization and never brings a former lead back.
+ */
+export function checkRoleOnAttach(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string; authorization?: string; caller?: RoleCaller }): { actor: string } | false {
+  const { task, threadId, role } = input;
+  if (!isActiveRole(sessionRoleCatalog(db, task.projectId), role))
+    throw new Error(`Role ${role} is not one of the project's session roles; read them with config get sessionRoles. Nothing was attached.`);
+  const current = rowOf(db, task.id, threadId)?.role ?? null;
+  if (current === role) return false;
+  if (current !== null) throw new Error(`${threadId} already holds the role ${current} on ${task.key}; correct it with threads set-role (a manager authorization is needed)`);
+  if (isSpawnGate(input.caller)) return { actor: SPAWN_GATE_PLUGIN_ID };
+  if (!input.authorization) throw new Error("Setting a role needs a manager authorization (--authorization): prepare one with the work_board_authorize_session_role_change tool. Nothing was attached.");
+  return { actor: consumeGrant(db, input.authorization, task.projectId, { kind: "attach", taskId: task.id, threadId, role }) };
+}
+
+export function applyRoleOnAttach(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string, context: RoleWriteContext): LeadTransfer | null {
+  return writeRole(db, task, threadId, role, context);
+}
+
+/**
+ * Change, clear or reactivate the role of an attached session: the owner's card picker, or the manager with the grant prepared for exactly this change.
+ * Setting `lead` on a former lead brings it back and demotes the incumbent; `available` says the host still has that session.
+ */
+export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string | null; actor: { kind: "owner" } | { kind: "manager"; authorization: string }; store: TasksStore; path: RolePath; available?: boolean }): LeadTransfer | null {
+  const { task, threadId, role } = input;
+  const current = rowOf(db, task.id, threadId);
+  if (!current) throw new Error(`Thread ${threadId} is not attached to ${task.key}`);
+  if (role !== null && !isActiveRole(sessionRoleCatalog(db, task.projectId), role))
+    throw new Error(`Role ${role} is not one of the project's session roles; choose an active one or clear the role`);
+  const actor = input.actor.kind === "manager" ? consumeGrant(db, input.actor.authorization, task.projectId, { kind: "correct", taskId: task.id, threadId, role, expectedRole: current.role }) : "owner";
+  if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) return null;
+  if (current.role === LEAD_ROLE && current.historical_lead === 1 && role === LEAD_ROLE && input.available !== true)
+    throw new Error(`${threadId} is a former lead of ${task.key} and its session is no longer available, so it cannot take the lead role back`);
+  return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor });
+}
+
+/** Replace a project's catalog: the owner's settings, or the manager with a grant for exactly this catalog and revision. */
+export function replaceCatalog(db: Database, input: { projectId: string; roles: unknown; expectedRevision: number; actor: { kind: "owner" } | { kind: "manager"; authorization: string } }): SessionRoleCatalog {
+  const roles = normalizeCatalog(input.roles);
+  if (input.actor.kind === "manager") consumeGrant(db, input.actor.authorization, input.projectId, { kind: "catalog", projectId: input.projectId, roles, expectedRevision: input.expectedRevision });
+  return writeCatalog(db, input.projectId, roles, input.expectedRevision);
+}

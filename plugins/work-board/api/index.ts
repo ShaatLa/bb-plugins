@@ -25,6 +25,8 @@ import { actorLabel, buildApprovalMessage, buildFeedbackMessage, buildResultCopy
 import { storageService } from "../storage";
 import { gitSyncService } from "../git-sync/service";
 import { projectConfigHandlers } from "../config";
+import { replaceCatalog } from "../session-roles/service";
+import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
@@ -1265,6 +1267,16 @@ export function registerHandlers(
     ...structured.handlers,
     ...gitSyncService(bb, store).handlers,
     ...projectConfigHandlers(bb, store),
+    getSessionRoles({ projectId }) {
+      if (!store.tasks.getProject(projectId)) throw new Error(`Project not found: ${projectId}`);
+      return sessionRoleCatalog(bb.storage.database(), projectId);
+    },
+    updateSessionRoles({ projectId, roles, expectedRevision }) {
+      if (!store.tasks.getProject(projectId)) throw new Error(`Project not found: ${projectId}`);
+      const catalog = store.transaction(() => replaceCatalog(bb.storage.database(), { projectId, roles, expectedRevision, actor: { kind: "owner" } }));
+      publishProjectsChanged(bb, projectId);
+      return catalog;
+    },
     ...attentionUiHandlers(bb, store),
     ...queueHandlers(bb, store),
     ...scheduleHandlers(bb, store),
@@ -1928,9 +1940,13 @@ export function registerHandlers(
     },
     async listTaskThreads(input) {
       if (input.reconcile !== false) await discoverRunningTaskThreads(bb, store);
-      return { taskThreads: input.reconcile === false
+      const links = input.reconcile === false
         ? store.tasks.listTaskThreads(input.taskId)
-        : await reconcileTaskThreads(bb, store.tasks, input.taskId) };
+        : await reconcileTaskThreads(bb, store.tasks, input.taskId);
+      return {
+        taskThreads: input.role === undefined ? links : links.filter((link) => link.role === input.role),
+        retiredLeads: input.role === undefined || input.role === "lead" ? store.tasks.listRetiredLeads(input.taskId) : [],
+      };
     },
     async listTaskPullRequests(input) {
       return listTaskPullRequests(bb, store, input.taskId);

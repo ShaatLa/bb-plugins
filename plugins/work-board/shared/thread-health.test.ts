@@ -6,7 +6,7 @@ const T0 = Date.parse("2026-10-28T10:00:00.000Z");
 const iso = (minutesAgo: number) => new Date(T0 - minutesAgo * 60_000).toISOString();
 
 function link(threadId: string, liveStatus: TaskThread["liveStatus"], updatedAt: string): TaskThread {
-  return { id: `id_${threadId}`, taskId: "task", threadId, presetName: "p", title: `Title ${threadId}`, liveStatus, attachedAt: iso(500), updatedAt };
+  return { id: `id_${threadId}`, taskId: "task", threadId, presetName: "p", title: `Title ${threadId}`, liveStatus, attachedAt: iso(500), updatedAt, role: null, historicalLead: false };
 }
 
 const stale = (status: string, links: TaskThread[], activityAgo: number, threshold: number | null = 45) =>

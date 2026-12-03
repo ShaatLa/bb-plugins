@@ -6,11 +6,46 @@ import { ThreadPullRequestPill } from "./threads.js";
 import { ThreadChooserDialog } from "./thread-chooser-dialog.js";
 import type { Task, TaskPullRequest, TaskThread } from "../../shared/contract.js";
 import { useOpenThread } from "../../components/open-thread";
+import { useRpc } from "@get-bb/plugin-sdk/app";
+import type { DelegationRpcContract } from "../../delegate/contract.js";
+import { errorMessage } from "../../shared/errors.js";
+import { useTasksQuery } from "../../shell/data.js";
+
+const REACTIVATE = "__reactivate-lead";
+const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : label);
+
+/** The role of one attached session, set from the project's roles; a role removed from them stays visible, marked, until corrected. */
+function RolePicker({ task, thread, roles, onError }: { task: Task; thread: TaskThread; roles: { key: string; label: string }[]; onError: (message: string | null) => void }) {
+  const rpc = useRpc<DelegationRpcContract>();
+  const [busy, setBusy] = useState(false);
+  const retired = thread.role !== null && !roles.some((role) => role.key === thread.role);
+  const change = async (value: string) => {
+    setBusy(true);
+    onError(null);
+    try { await rpc.call("updateTaskThreadRole", { taskId: task.id, threadId: thread.threadId, role: value === "" ? null : value === REACTIVATE ? "lead" : value, expected: { role: thread.role, historicalLead: thread.historicalLead } }); }
+    catch (error) { onError(errorMessage(error)); }
+    finally { setBusy(false); }
+  };
+  return (
+    <select aria-label={`Role of ${thread.title || thread.threadId}`} value={thread.role ?? ""} disabled={busy || Boolean(task.archivedAt)} onChange={(event) => void change(event.target.value)}
+      className="h-5 max-w-28 shrink-0 rounded border border-border bg-background px-1 text-xs">
+      <option value="">No role</option>
+      {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
+      {/* The slot's holder reads Active lead and a replaced lead Former lead, from the stored fact: there is no second, plain Lead badge. */}
+      {roles.map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
+      {thread.role === "lead" && thread.historicalLead ? <option value={REACTIVATE}>Make active lead</option> : null}
+    </select>
+  );
+}
 
 /** The task's linked sessions in their own card, between the status card and the pause. */
 export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds }: { task: Task; threads: TaskThread[]; pullRequests?: TaskPullRequest[]; unavailableThreadIds: string[] }) {
   const openThread = useOpenThread();
   const [choosing, setChoosing] = useState(false);
+  const [roleError, setRoleError] = useState<string | null>(null);
+  const catalog = useTasksQuery((client) => client.call("getSessionRoles", { projectId: task.projectId }), ["projects:changed"], [task.projectId]);
+  // History of leads whose link cleanup removed (archived, deleted, missing, released): a stored read, since the thread list above already reconciled.
+  const retired = useTasksQuery(async (client) => (await client.call("listTaskThreads", { taskId: task.id, reconcile: false })).retiredLeads ?? [], ["threads:changed"], [task.id], { relevantTaskIds: [task.id] });
   return (
     <section aria-label="Sessions" className="mb-2 rounded-md border border-border px-3 py-2 text-xs">
       <div className="flex items-center gap-2">
@@ -26,12 +61,18 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
         return <div key={thread.threadId} data-thread-status={thread.liveStatus} className={cn("rounded py-1", thread.liveStatus === "failed" && "border border-destructive/60 bg-destructive/5 px-1 text-destructive")}>
           <div className="flex min-w-0 items-center gap-1">
             <span className={cn("flex shrink-0 items-center gap-1", meta.textClassName)}><span aria-hidden className={cn("size-1.5 rounded-full", meta.dotClassName)} />{meta.label}</span>
+            {catalog.data ? <RolePicker task={task} thread={thread} roles={catalog.data.roles} onError={setRoleError} /> : thread.role ? <span className="shrink-0 text-muted-foreground">{roleLabel(thread, thread.role)}</span> : null}
             <button type="button" title={title} aria-label={`Open thread ${title}`} className="min-w-0 flex-1 truncate text-left hover:underline" onClick={() => openThread(thread.threadId)}>{title}</button>
             <ThreadPullRequestPill pullRequest={pullRequests?.find((pr) => pr.threadIds.includes(thread.threadId))} unavailable={unavailableThreadIds.includes(thread.threadId)} />
           </div>
           <div className="text-muted-foreground [overflow-wrap:anywhere]">{thread.presetName} · attached {formatRelativeTime(thread.attachedAt)}{thread.liveStatus === "failed" ? <span className="text-destructive"> · failed {formatRelativeTime(thread.updatedAt)}</span> : null}</div>
         </div>;
-      }) : <span className="inline-block py-1 text-muted-foreground">None</span>}
+      }) : retired.data?.length ? null : <span className="inline-block py-1 text-muted-foreground">None</span>}
+      {retired.data?.map((lead) => <div key={lead.threadId} data-retired-lead={lead.reason} className="rounded py-1 text-muted-foreground">
+        <div className="flex min-w-0 items-center gap-1"><span className="shrink-0">Former lead</span><span title={lead.title} className="min-w-0 flex-1 truncate">{lead.title || lead.threadId}</span></div>
+        <div className="[overflow-wrap:anywhere]">{lead.presetName} · retired ({lead.reason}) {formatRelativeTime(lead.retiredAt)}</div>
+      </div>)}
+      {roleError ? <p role="alert" className="py-1 text-destructive">{roleError}</p> : null}
       {choosing ? <ThreadChooserDialog kind="task" taskId={task.id} projectId={task.projectId} onClose={() => setChoosing(false)} /> : null}
     </section>
   );

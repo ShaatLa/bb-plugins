@@ -1,3 +1,4 @@
+import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { RECEIPT_PROJECT_UPDATE_REFUSAL, RECEIPT_LIMIT } from "../shared/check-receipt";
 import { isQuestionOpen } from "../shared/questions";
 import { newestOpenQuestion, waitingOnOwner } from "../shared/waiting-on-owner";
@@ -107,6 +108,21 @@ const PRESET_ENVIRONMENTS = ["project-default", "worktree"] as const;
 const JSON_OPTION = {
   type: "boolean",
   description: "Emit machine-readable JSON",
+} as const;
+
+/** One line of the thread table for a lead whose link cleanup removed: history, with the reason. */
+const retiredLeadRow = (lead: { threadId: string; reason: string; presetName: string; title: string }) => [lead.threadId, "Former lead", `retired (${lead.reason})`, lead.presetName, lead.title];
+
+const ROLE_OPTION = {
+  type: "string",
+  placeholder: "role",
+  description: "Session role key from the project's session roles (config get sessionRoles)",
+} as const;
+
+const AUTHORIZATION_OPTION = {
+  type: "string",
+  placeholder: "id",
+  description: "The manager's one-use authorization, prepared with the work_board_authorize_session_role_change tool",
 } as const;
 
 const MACHINE_OPTION = {
@@ -1166,7 +1182,12 @@ export function registerTasksCli(
             { name: "value", description: "New value: JSON, or plain text" },
           ],
           passthrough: true,
-          options: { project: REQUIRED_PROJECT_OPTION, json: JSON_OPTION },
+          options: {
+            project: REQUIRED_PROJECT_OPTION,
+            "expected-revision": { type: "integer", min: 0, max: 2147483647, placeholder: "n", description: "sessionRoles: the sessionRolesRevision the roles were read at" },
+            authorization: AUTHORIZATION_OPTION,
+            json: JSON_OPTION,
+          },
           run(input, ctx) {
             return guard(async () => {
               const project = await requiredProject(domain, ctx, input.options.project);
@@ -1180,7 +1201,7 @@ export function registerTasksCli(
               if (!afterDashes && !LITERAL_TEXT_FIELDS.some((field) => input.positionals.key === `checks.${field}`)) {
                 try { value = JSON.parse(raw); } catch { /* plain text stays a string */ }
               }
-              const result = await domain["config.set"]({ projectId: project.id, key: input.positionals.key, value });
+              const result = await domain["config.set"]({ projectId: project.id, key: input.positionals.key, value, ...(input.options["expected-revision"] !== undefined ? { expected: input.options["expected-revision"] } : {}), ...(input.options.authorization !== undefined ? { authorization: input.options.authorization } : {}) });
               return input.options.json ? JSON.stringify(result) : `${result.key}=${typeof result.value === "string" ? result.value : JSON.stringify(result.value)}`;
             });
           },
@@ -3046,13 +3067,13 @@ export function registerTasksCli(
                     : { parentTaskId: task.id }),
                 }),
               );
-              const taskThreads = tasksRpcContract.listTaskThreads.output.parse(
+              const { taskThreads, retiredLeads } = tasksRpcContract.listTaskThreads.output.parse(
                 await domain.listTaskThreads(
                   tasksRpcContract.listTaskThreads.input.parse({
                     taskId: task.id,
                   }),
                 ),
-              ).taskThreads;
+              );
               const comments = tasksRpcContract.listComments.output.parse(
                 await domain.listComments(
                   tasksRpcContract.listComments.input.parse({
@@ -3148,6 +3169,7 @@ export function registerTasksCli(
                   ...(task.type === "epic" ? { epicTasks: subtasks } : {}),
                   attachments,
                   taskThreads,
+                  retiredLeads,
                   threadHealth,
                   staleStatusFlags: cardMeta.staleStatusFlags,
                   activity,
@@ -3243,13 +3265,17 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                   "(none)",
                 )}`,
                 `Attached threads\n${table(
-                  ["THREAD", "STATUS", "PRESET", "TITLE"],
-                  taskThreads.map((thread) => [
-                    thread.threadId,
-                    thread.liveStatus,
-                    thread.presetName,
-                    thread.title,
-                  ]),
+                  ["THREAD", "ROLE", "STATUS", "PRESET", "TITLE"],
+                  [
+                    ...taskThreads.map((thread) => [
+                      thread.threadId,
+                      thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : thread.role ?? "-",
+                      thread.liveStatus,
+                      thread.presetName,
+                      thread.title,
+                    ]),
+                    ...retiredLeads.map(retiredLeadRow),
+                  ],
                   "(none)",
                 )}`,
                 `Pull requests\n${table(
@@ -4634,10 +4660,13 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               description:
                 "Thread to attach; defaults to BB_THREAD_ID or the invoking thread",
             },
+            role: ROLE_OPTION,
+            authorization: AUTHORIZATION_OPTION,
             json: JSON_OPTION,
           },
           run(input, ctx) {
             return guard(async () => {
+              if (input.options.authorization !== undefined && input.options.role === undefined) throw new CliError("--authorization applies to --role", { code: "invalid_option" });
               const task = await resolveTask(
                 domain,
                 input.positionals["key-or-id"],
@@ -4647,18 +4676,22 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ctx,
               );
               const planWarning = createPlanStore(bb.storage.database(), store.tasks).advisoryFor(task);
+              // A CLI caller is a client: --role carries no authority of its own, only a manager's authorization does.
               const result =
                 delegationRpcContract.taskThreadsAttach.output.parse(
                   await delegationHandlers(bb, store).taskThreadsAttach(
                     delegationRpcContract.taskThreadsAttach.input.parse({
                       taskId: task.id,
                       threadId,
+                      ...(input.options.role !== undefined ? { role: input.options.role } : {}),
+                      ...(input.options.authorization !== undefined ? { authorization: input.options.authorization } : {}),
                     }),
+                    { experimental_caller: { kind: "client" }, path: "manager CLI" },
                   ),
                 );
               return input.options.json
-                ? JSON.stringify({ task, ...result, planWarning })
-                : `Attached ${result.threadId} to ${task.key}${planWarning ? `\n${planWarning}` : ""}`;
+                ? JSON.stringify({ task, ...result, ...(input.options.role !== undefined ? { role: input.options.role } : {}), planWarning })
+                : `Attached ${result.threadId} to ${task.key}${input.options.role !== undefined ? ` as ${input.options.role}` : ""}${planWarning ? `\n${planWarning}` : ""}`;
             });
           },
         }),
@@ -4703,9 +4736,12 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
         }),
 
         threads: cliCommand({
-          summary: "List agent threads attached to a task",
+          summary: "List agent threads attached to a task, optionally only those holding one role",
           positionals: [KEY_POSITIONAL],
-          options: { json: JSON_OPTION },
+          options: {
+            role: { type: "string", placeholder: "role", description: "Only the attachments holding exactly this role key (a removed key included)" },
+            json: JSON_OPTION,
+          },
           run(input) {
             return guard(async () => {
               const task = await resolveTask(
@@ -4716,21 +4752,56 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 await domain.listTaskThreads(
                   tasksRpcContract.listTaskThreads.input.parse({
                     taskId: task.id,
+                    ...(input.options.role !== undefined ? { role: input.options.role } : {}),
                   }),
                 ),
               );
+              if (input.options.json) return JSON.stringify({ task, taskThreads: result.taskThreads, retiredLeads: result.retiredLeads });
+              const catalog = sessionRoleCatalog(bb.storage.database(), task.projectId);
+              // The slot's holder and a replaced lead are named from the stored fact, never from a title; a key the catalog dropped says so separately.
+              const roleText = (thread: { role: string | null; historicalLead: boolean }) => {
+                if (thread.role === null) return "-";
+                const base = thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : thread.role;
+                return isActiveRole(catalog, thread.role) ? base : `${base} (retired)`;
+              };
+              return table(
+                ["THREAD", "ROLE", "STATUS", "PRESET", "TITLE"],
+                [
+                  ...result.taskThreads.map((thread) => [thread.threadId, roleText(thread), thread.liveStatus, thread.presetName, thread.title]),
+                  ...result.retiredLeads.map(retiredLeadRow),
+                ],
+                input.options.role !== undefined ? `No attached threads with the role ${input.options.role}.` : "No attached threads.",
+              );
+            });
+          },
+        }),
+
+        "threads set-role": cliCommand({
+          summary: "Correct or clear the role of an attached session (manager, with an authorization)",
+          description: "Needs the project manager's one-use authorization for exactly this change, prepared with the work_board_authorize_session_role_change tool. The owner uses the role picker on the card.",
+          positionals: [KEY_POSITIONAL],
+          options: {
+            thread: { type: "string", placeholder: "thread-id", aliases: ["thread-id"], description: "Attached session to change; defaults to BB_THREAD_ID or the invoking thread" },
+            role: ROLE_OPTION,
+            clear: { type: "boolean", description: "Clear the role instead of setting one" },
+            authorization: AUTHORIZATION_OPTION,
+            json: JSON_OPTION,
+          },
+          run(input, ctx) {
+            return guard(async () => {
+              if ((input.options.role === undefined) === !input.options.clear) throw new CliError("give exactly one of --role ROLE or --clear", { code: "invalid_option" });
+              if (!input.options.authorization) throw new CliError("--authorization is required: prepare one with the work_board_authorize_session_role_change tool", { code: "missing_required" });
+              const task = await resolveTask(domain, input.positionals["key-or-id"]);
+              const threadId = resolveInvokingThreadId(input.options.thread, ctx);
+              const result = delegationRpcContract.setTaskThreadRole.output.parse(
+                await delegationHandlers(bb, store).setTaskThreadRole(
+                  delegationRpcContract.setTaskThreadRole.input.parse({ taskId: task.id, threadId, role: input.options.clear ? null : input.options.role, authorization: input.options.authorization }),
+                  { experimental_caller: { kind: "client" }, path: "manager CLI" },
+                ),
+              );
               return input.options.json
-                ? JSON.stringify({ task, taskThreads: result.taskThreads })
-                : table(
-                    ["THREAD", "STATUS", "PRESET", "TITLE"],
-                    result.taskThreads.map((thread) => [
-                      thread.threadId,
-                      thread.liveStatus,
-                      thread.presetName,
-                      thread.title,
-                    ]),
-                    "No attached threads.",
-                  );
+                ? JSON.stringify({ task, ...result })
+                : `${result.taskThread.threadId} on ${task.key}: role ${result.taskThread.role ?? "cleared"}`;
             });
           },
         }),

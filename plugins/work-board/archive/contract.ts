@@ -10,6 +10,7 @@ import {
   projectSchema,
   PROJECT_PREFIX_PATTERN,
   taskSchema,
+  retiredLeadSchema,
   taskThreadSchema,
   questionSchema,
   templateSchema,
@@ -21,6 +22,8 @@ import {
   planReviewSchema,
 } from "../shared/contract";
 import { PLAN_FORMATS } from "../shared/plan";
+import { roleKeySchema, sessionRoleSchema } from "../shared/session-roles";
+import { normalizeCatalog } from "../session-roles/catalog";
 import { assertSupersessionLinks } from "../shared/questions";
 import { MAX_ATTACHMENT_SIZE_BYTES } from "../shared/attachments";
 import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shared/scheduled";
@@ -60,6 +63,7 @@ export const archiveProjectSchema = z
       z.literal(29),
       z.literal(30),
       z.literal(31),
+      z.literal(32),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -72,6 +76,8 @@ export const archiveProjectSchema = z
     schedules: z.array(scheduleSchema).optional(),
     scheduleSources: z.array(scheduleSourceSchema).optional(),
     scheduleRuns: z.array(scheduleRunSchema).optional(),
+    // v32: the project's custom session role catalog; omitted, the importing project keeps its own.
+    sessionRoles: z.array(sessionRoleSchema).optional(),
   })
   .strict();
 
@@ -168,7 +174,10 @@ export const archiveTaskSchema = z
           "Inline attachments must use a raster image MIME type",
         ),
     ),
-    threads: z.array(taskThreadSchema),
+    // v32: `role` is the attachment's role key, kept even when no catalog lists it, and `historicalLead` marks a lead another session replaced; before v32 a thread carries neither.
+    threads: z.array(taskThreadSchema.omit({ role: true, historicalLead: true }).extend({ role: roleKeySchema.nullable().optional(), historicalLead: z.boolean().optional() }).strict()),
+    // v32: leads whose link automatic cleanup removed (history only), written only for a task that has some; a snapshot without the field leaves the local ones alone.
+    retiredLeads: z.array(retiredLeadSchema).optional(),
     aliases: z.array(
       z
         .object({
@@ -270,7 +279,18 @@ export function validateArchive(archive: ProjectArchive): void {
     throw new Error("Strict planning requires archive v28");
   if (manifest.version < 24 && manifest.project.checkReadiness !== undefined)
     throw new Error("Check readiness requires archive v24");
+  if (manifest.version < 32 && manifest.sessionRoles !== undefined) throw new Error("Session roles require archive v32");
+  if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
   for (const record of records) {
+    if (manifest.version < 32 && record.threads.some((thread) => thread.role !== undefined || thread.historicalLead !== undefined)) throw new Error("Session roles require archive v32");
+    if (manifest.version < 32 && record.retiredLeads !== undefined) throw new Error("Retired leads require archive v32");
+    for (const lead of record.retiredLeads ?? []) {
+      if (lead.taskId !== record.task.id) throw new Error(`Retired lead ${lead.id} belongs to another task than ${record.task.id}`);
+      if (record.threads.some((thread) => thread.threadId === lead.threadId)) throw new Error(`Task ${record.task.id} lists session ${lead.threadId} as attached and as a retired lead`);
+    }
+    if (new Set((record.retiredLeads ?? []).map((lead) => lead.threadId)).size !== (record.retiredLeads ?? []).length) throw new Error(`Task ${record.task.id} lists a retired lead twice`);
+    if (record.threads.some((thread) => thread.historicalLead && thread.role !== "lead")) throw new Error(`Task ${record.task.id} marks a session as a former lead without the lead role`);
+    if (record.threads.filter((thread) => thread.role === "lead" && !thread.historicalLead).length > 1) throw new Error(`Task ${record.task.id} has more than one current lead session`);
     if (manifest.version < 28 && record.questions.some(q => q.spec !== undefined || q.history.some(h => h.spec !== undefined)))
       throw new Error("Understanding questions require archive v28");
     if (manifest.version < 24 && record.questions.some(q => q.beyondDesign !== undefined || q.history.some(h => h.beyondDesign !== undefined)))

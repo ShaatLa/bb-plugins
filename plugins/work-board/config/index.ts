@@ -20,6 +20,9 @@ import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PRE
 import { checksService } from "../checks/service";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
+import { SESSION_ROLES_KEY } from "../shared/session-roles";
+import { sessionRoleCatalog } from "../session-roles/catalog";
+import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
 import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
@@ -45,7 +48,7 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -77,6 +80,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [REMINDER_INTERVAL_KEY]: reminderSettings(bb.storage.database(), projectId).intervalMinutes,
       [WNS_MODE_KEY]: wnsMode(bb.storage.database(), projectId),
       [EXECUTOR_HOLDER_ROLES]: executorHolderRoles(bb.storage.database(), projectId),
+      [SESSION_ROLES_KEY]: sessionRoleCatalog(bb.storage.database(), projectId).roles,
+      [`${SESSION_ROLES_KEY}Revision`]: sessionRoleCatalog(bb.storage.database(), projectId).revision,
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };
@@ -91,10 +96,20 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       requireKey(key);
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
-    async "config.set"({ projectId, key, value, expected }: { projectId: string; key: string; value?: unknown; expected?: unknown }) {
+    async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }) {
+      if (key === `${SESSION_ROLES_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${SESSION_ROLES_KEY} was read at`);
+      if (key === SESSION_ROLES_KEY) {
+        // The manager replaces the catalog with a one-use authorization prepared for exactly this value and the revision it was read at; the owner uses the project settings.
+        requireProject(projectId);
+        if (typeof expected !== "number" || !Number.isInteger(expected) || expected < 0) throw new Error(`${SESSION_ROLES_KEY} is written against the revision it was read at: pass expected (CLI: --expected-revision), the ${SESSION_ROLES_KEY}Revision value of config get`);
+        const catalog = store.transaction(() => replaceCatalog(bb.storage.database(), { projectId, roles: value, expectedRevision: expected, actor: { kind: "manager", authorization: authorization ?? "" } }));
+        publishProjectsChanged(bb, projectId);
+        return { projectId, key, value: catalog.roles };
+      }
+      if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} only, not ${key}`);
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       requireKey(key);
-      if (expected !== undefined && !key.startsWith("git.")) throw new Error(`expected applies to git.* keys only, not ${key}`);
+      if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);
       if (key === "checkReceipt") {
         const next = checkReceiptSchema.parse(value);
         const change = store.transaction(() => {

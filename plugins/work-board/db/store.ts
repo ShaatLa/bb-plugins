@@ -67,6 +67,7 @@ import type {
   Project,
   Task,
   TaskLabel,
+  RetiredLead,
   TaskThread,
   TaskThreadLiveStatus,
   UpdateAttachmentInput,
@@ -207,6 +208,8 @@ interface TaskThreadRow {
   live_status: TaskThreadLiveStatus;
   attached_at: string;
   updated_at: string;
+  role: string | null;
+  historical_lead: number;
 }
 
 interface PresetRow {
@@ -515,6 +518,21 @@ function attachmentFromRow(row: AttachmentRow): Attachment {
   };
 }
 
+interface RetiredLeadRow {
+  id: string;
+  task_id: string;
+  thread_id: string;
+  preset_name: string;
+  title: string;
+  attached_at: string;
+  retired_at: string;
+  reason: RetiredLead["reason"];
+}
+
+function retiredLeadFromRow(row: RetiredLeadRow): RetiredLead {
+  return { id: row.id, taskId: row.task_id, threadId: row.thread_id, presetName: row.preset_name, title: row.title, attachedAt: row.attached_at, retiredAt: row.retired_at, reason: row.reason, role: "lead", historicalLead: true };
+}
+
 function taskThreadFromRow(row: TaskThreadRow): TaskThread {
   return {
     id: row.id,
@@ -525,6 +543,8 @@ function taskThreadFromRow(row: TaskThreadRow): TaskThread {
     liveStatus: row.live_status,
     attachedAt: row.attached_at,
     updatedAt: row.updated_at,
+    role: row.role ?? null,
+    historicalLead: row.historical_lead === 1,
   };
 }
 
@@ -2553,7 +2573,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function upsertTaskThread(input: UpsertTaskThreadInput): TaskThread {
     requireTask(input.taskId);
     const previous = getTaskThreadByThreadId(input.taskId, input.threadId);
-    if (!previous) endPauses(db, input.taskId, "takeover", input.threadId);
+    if (!previous) {
+      endPauses(db, input.taskId, "takeover", input.threadId);
+      // A session attached again is live again; its retired record would be a second line for the same session.
+      db.prepare<[string, string]>("DELETE FROM task_retired_leads WHERE task_id = ? AND thread_id = ?").run(input.taskId, input.threadId);
+    }
     const id = createUlid();
     const timestamp = nextLinkTime(previous?.updatedAt);
     db.prepare<
@@ -2675,6 +2699,28 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const removed = db.prepare<[string], { task_id: string }>("DELETE FROM task_threads WHERE id = ? RETURNING task_id").get(id);
     if (removed) notifyStartQueueAttachmentChanged(db, removed.task_id);
     return !!removed;
+  }
+
+  /**
+   * Automatic cleanup of a link: a lead (current or former) leaves a retired record, so its history survives the removal; any other
+   * link just goes. An explicit detach uses `deleteTaskThread` and keeps no record.
+   */
+  function retireTaskThread(id: string, reason: RetiredLead["reason"]): boolean {
+    const link = getTaskThread(id);
+    if (link?.role === "lead")
+      db.prepare<[string, string, string, string, string, string, string, string]>(
+        `INSERT INTO task_retired_leads (id, task_id, thread_id, preset_name, title, attached_at, retired_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+         ON CONFLICT (task_id, thread_id) DO UPDATE SET id = excluded.id, preset_name = excluded.preset_name, title = excluded.title, attached_at = excluded.attached_at, retired_at = excluded.retired_at, reason = excluded.reason`,
+      ).run(link.id, link.taskId, link.threadId, link.presetName, link.title, link.attachedAt, new Date().toISOString(), reason);
+    return deleteTaskThread(id);
+  }
+
+  function listRetiredLeads(taskId: string): RetiredLead[] {
+    return db.prepare<[string], RetiredLeadRow>("SELECT * FROM task_retired_leads WHERE task_id = ? ORDER BY retired_at, id").all(taskId).map(retiredLeadFromRow);
+  }
+
+  function listRetiredLeadsForProject(projectId: string): RetiredLead[] {
+    return db.prepare<[string], RetiredLeadRow>("SELECT r.* FROM task_retired_leads r JOIN tasks t ON t.id = r.task_id WHERE t.project_id = ? ORDER BY r.task_id, r.id").all(projectId).map(retiredLeadFromRow);
   }
 
   function getPreset(id: string): Preset | undefined {
@@ -2910,6 +2956,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return removed;
   });
   const deleteTaskThreadHooked = (id: string): boolean => deleteTaskThreadTransaction(id);
+  const retireTaskThreadTransaction = db.transaction((id: string, reason: RetiredLead["reason"]): boolean => {
+    const taskId = getTaskThread(id)?.taskId;
+    const removed = retireTaskThread(id, reason);
+    if (taskId) touchAttention(db, [taskId]);
+    return removed;
+  });
+  const retireTaskThreadHooked = (id: string, reason: RetiredLead["reason"]): boolean => retireTaskThreadTransaction(id, reason);
   const deleteTaskTransaction = db.transaction((id: string): boolean => {
     // A deleted card has nothing left to observe, so its occurrences close first and the cards it blocked are recomputed after.
     const blocked = db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_dependencies WHERE blocking_task_id=?").all(id).map((row) => row.task_id);
@@ -3002,6 +3055,9 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     updateTaskThreadStatus: updateTaskThreadStatusHooked,
     setLinkLiveStatusIf: setLinkLiveStatusIfHooked,
     deleteTaskThread: deleteTaskThreadHooked,
+    retireTaskThread: retireTaskThreadHooked,
+    listRetiredLeads,
+    listRetiredLeadsForProject,
     createPreset,
     getPreset,
     listPresets,

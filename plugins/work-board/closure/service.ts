@@ -123,7 +123,7 @@ export function createClosureService(bb: BbPluginApi, tasks: TasksStore) {
   function release(entry: ClosureThread, text: string, always = false): void {
     const linked = closures.linkUnchanged(entry);
     if (!linked && !always) return;
-    if (linked) tasks.deleteTaskThread(entry.linkId!);
+    if (linked) tasks.retireTaskThread(entry.linkId!, "released");
     tasks.createComment({ taskId: entry.taskId, threadId: entry.threadId, kind: "system", authorName: "Work Board", body: text });
     publish(entry.taskId, "threads:changed", "comments:changed");
   }

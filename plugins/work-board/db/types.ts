@@ -129,7 +129,27 @@ export interface TaskThread {
   liveStatus: TaskThreadLiveStatus;
   attachedAt: string;
   updatedAt: string;
+  /** The role this session holds on the card (a catalog key, possibly retired since); null when none was assigned. */
+  role: string | null;
+  /** True on a lead that another session replaced: it keeps the role as history and is no longer the card's current lead. */
+  historicalLead: boolean;
 }
+
+/** A lead whose link automatic cleanup removed (its session was archived, deleted, missing, or released from a closed card): history only, never a live worker or a destination. */
+export interface RetiredLead {
+  id: string;
+  taskId: string;
+  threadId: string;
+  presetName: string;
+  title: string;
+  attachedAt: string;
+  retiredAt: string;
+  reason: RetiredLeadReason;
+  role: "lead";
+  historicalLead: true;
+}
+
+export type RetiredLeadReason = "archived" | "deleted" | "missing" | "released";
 
 export interface Preset {
   id: string;
