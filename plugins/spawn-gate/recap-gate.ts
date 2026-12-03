@@ -1,32 +1,9 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
+import { legacyWorkBoardSetting, type WorkBoardCard } from "./work-board";
 
 const gatedRoles = new Set(["executor", "designer", "qa"]);
-
-export function scriptRecapCard(args: string[]) {
-  const cards: string[] = [], roles: string[] = [];
-  for (let index = 0; index < args.length; index++) {
-    const arg = args[index];
-    if (arg === "--") break;
-    const equals = arg.indexOf("=");
-    const name = equals < 0 ? arg : arg.slice(0, equals);
-    const values = name === "--card" ? cards : name === "--role" ? roles : undefined;
-    if (!values) continue;
-    const next = args[index + 1];
-    values.push(equals >= 0 ? arg.slice(equals + 1) : next && !next.startsWith("-") ? args[++index] : "");
-  }
-  if (!cards.length || !roles.some(role => gatedRoles.has(role))) return;
-  if (cards.length !== 1 || roles.length !== 1 || !cards[0].trim()) {
-    throw new StartRefusal("invalid_arguments", "Pass --card and --role once each for a Work Board start.");
-  }
-  return { key: cards[0], role: roles[0] };
-}
-
-type RecapCard = {
-  task: { id?: string; key: string };
-  project: { id?: string };
-};
 
 const revision = z.number().int().nonnegative().nullable();
 const allowedReasons = new Set(["off", "approved", "fast_path", "planning_not_required"]);
@@ -50,11 +27,6 @@ const configResponse = z.object({
   values: z.object({ requireRecapApproval: z.enum(["on", "off"]).nullish() }),
 });
 
-function legacySetting(error: unknown) {
-  return error instanceof Error && "code" in error && error.code === "handler_error"
-    && /^(?:HTTP 500: )?Unknown setting requireRecapApproval; known: [\w., ]+$/.test(error.message);
-}
-
 function blockedMessage(key: string, gate: z.infer<typeof gateState>) {
   const prefix = gate.recapRevision === null
     ? `${key}: no current Recap revision.`
@@ -76,7 +48,7 @@ function blockedMessage(key: string, gate: z.infer<typeof gateState>) {
   }
 }
 
-export async function requireRecapApproval(sdk: BbPluginApi["sdk"], card: RecapCard, role: string, signal: AbortSignal) {
+export async function requireRecapApproval(sdk: BbPluginApi["sdk"], card: WorkBoardCard, role: string, signal: AbortSignal) {
   if (!gatedRoles.has(role)) return;
   const rpcSignal = () => AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
   if (card.task.id) {
@@ -97,7 +69,7 @@ export async function requireRecapApproval(sdk: BbPluginApi["sdk"], card: RecapC
     const result = await sdk.plugins.callRpc({
       pluginId: "work-board", method: "config.get", input: { projectId: card.project.id, key: "requireRecapApproval" },
       outputSchema: configResponse, signal: rpcSignal(),
-    }).catch((error: unknown) => legacySetting(error) ? "legacy" as const : undefined);
+    }).catch((error: unknown) => legacyWorkBoardSetting(error, "requireRecapApproval") ? "legacy" as const : undefined);
     signal.throwIfAborted();
     if (result === "legacy") return;
     const config = configResponse.safeParse(result);

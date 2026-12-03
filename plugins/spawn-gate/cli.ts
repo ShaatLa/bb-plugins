@@ -1,7 +1,10 @@
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { createMetrics } from "./metrics";
-import type { createStart } from "./start";
+import { roleName } from "./card";
+import { findSessionsByRole } from "./session-roles";
+import { builderEnvironment, type createStart } from "./start";
+import { cardKey, readCard, showWorkBoardCard } from "./work-board";
 
 function oneSelection(flag: string, values?: string[]) {
   if (values && values.length > 1) throw new Error(`Pass ${flag} only once`);
@@ -16,6 +19,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   readInstructions: (projectId: string, signal?: AbortSignal) => Promise<{ instruction: string; sourceBranch?: string; sourceCommit?: string }>;
 }) {
   const usage = "bb agent-spawn-gate start [--project <id>] [--parent-thread <id>] [--machine <id-or-name>] [--requires-heavy-lease] [--dry-run] -- <builder args...>";
+  const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
   const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
   const configUsage = [
@@ -30,6 +34,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
       "Use --machine to override the project's execution machine. Use --requires-heavy-lease if the child will need a heavy Slots lease.",
       "Example: bb agent-spawn-gate start --project proj_example --parent-thread thr_example --dry-run -- --card EXA-1",
     ].join("\n"),
+    sessions: [sessionsUsage, "List Work Board sessions attached with the exact role. For lead, return the current assignment."].join("\n"),
     report: [
       reportUsage,
       "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks and pinned overrides.",
@@ -47,6 +52,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   bb.cli.register({ name: "agent-spawn-gate", summary: "Start children with admission, configure projects, and report gate activity", rendersHelp: true,
     commands: [
       { name: "start", summary: "Refresh the builder, validate its JSON, mint and start", usage },
+      { name: "sessions", summary: "Find Work Board card sessions by attachment role", usage: sessionsUsage },
       { name: "report", summary: "Report gate activity over an inclusive UTC date window", usage: reportUsage },
       { name: "instructions", summary: "Read the current launch instructions", usage: instructionsUsage },
       { name: "config", summary: "Read or change per-project settings", usage: configUsage },
@@ -57,8 +63,8 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         const options = argv.slice(1, separator < 0 ? undefined : separator);
         if (!argv.length || argv[0] === "--help" || options.includes("--help")) {
           const command = argv[0];
-          const stdout = command === "start" || command === "report" || command === "config" || command === "instructions"
-            ? help[command] : [usage, reportUsage, instructionsUsage, configUsage].join("\n");
+          const stdout = command === "start" || command === "sessions" || command === "report" || command === "config" || command === "instructions"
+            ? help[command] : [usage, sessionsUsage, reportUsage, instructionsUsage, configUsage].join("\n");
           return { exitCode: 0, stdout };
         }
         if (argv[0] === "instructions") {
@@ -69,6 +75,20 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           if (!projectId) throw new Error("Supply --project when no bb project context is available");
           const result = await readInstructions(projectId, ctx.signal);
           return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : result.instruction };
+        }
+        if (argv[0] === "sessions") {
+          const { values } = parseArgs({ args: argv.slice(1), options: {
+            project: { type: "string", multiple: true }, card: { type: "string", multiple: true }, role: { type: "string", multiple: true },
+          } });
+          const projectId = oneSelection("--project", values.project) ?? ctx.projectId;
+          const key = cardKey.safeParse(oneSelection("--card", values.card));
+          const role = roleName.safeParse(oneSelection("--role", values.role));
+          if (!projectId || !key.success || !role.success) throw new Error(sessionsUsage);
+          const signal = ctx.signal ?? new AbortController().signal;
+          const env = await builderEnvironment();
+          const card = readCard(await showWorkBoardCard(env, key.data, signal), key.data, projectId);
+          const sessions = await findSessionsByRole(bb.sdk, card, role.data, signal);
+          return { exitCode: 0, stdout: JSON.stringify(sessions) };
         }
         if (argv[0] === "report") {
           const { values } = parseArgs({ args: argv.slice(1), options: {

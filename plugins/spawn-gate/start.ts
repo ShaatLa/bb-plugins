@@ -1,16 +1,17 @@
-import { execFile, spawn } from "node:child_process";
+import { spawn } from "node:child_process";
 import { access, constants, mkdir, realpath, stat } from "node:fs/promises";
 import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
-import { promisify } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
-import { buildFromCard, readCard } from "./card";
+import { buildFromCard } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
-import { requireRecapApproval, scriptRecapCard } from "./recap-gate";
+import { requireRecapApproval } from "./recap-gate";
+import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
+import { readCard, readWorkBoard, scriptCardSelectors, showWorkBoardCard, type WorkBoardCard } from "./work-board";
 import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
@@ -50,7 +51,7 @@ const resultFields = { projectId, parentThreadId, sourceBranch: z.string().min(1
   hostId: text.optional(), experimentArm: experimentArm.optional(), providerPace: paceReport.optional() };
 export const startOutput = z.discriminatedUnion("dryRun", [
   z.object({ dryRun: z.literal(true), ...resultFields, build: buildSchema }).strict(),
-  z.object({ dryRun: z.literal(false), ...resultFields, threadId: text }).strict(),
+  z.object({ dryRun: z.literal(false), ...resultFields, threadId: text, attachment: attachmentResult.optional() }).strict(),
 ]);
 export const startV2Output = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("success"), result: startOutput }).strict(),
@@ -137,8 +138,6 @@ function builderCard(args: string[]) {
   return null;
 }
 
-const execFileAsync = promisify(execFile);
-
 export async function processFileExists(source: ProcessSource, path: string, signal: AbortSignal) {
   const entry = await run("git", ["--no-replace-objects", "--literal-pathspecs", "ls-tree", "--full-tree", "--format=%(objectmode) %(objecttype)", source.commit, "--", path], source.clonePath, signal).catch(() => "");
   return /^100(?:644|755) blob\n?$/.test(entry);
@@ -193,11 +192,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
-      const board = (env: Awaited<ReturnType<typeof builderEnvironment>>, args: string[]) =>
-        execFileAsync(env.BB_CLI, ["work-board", ...args], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
-          .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; });
-      const showCard = (env: Awaited<ReturnType<typeof builderEnvironment>>, key: string) =>
-        board(env, ["show", key, "--json", "--comments", "0"]);
+      let attachment: Awaited<ReturnType<typeof prepareRoleAttachment>>;
+      const checkCard = async (card: WorkBoardCard, role: string) => {
+        await requireRecapApproval(bb.sdk, card, role, signal);
+        attachment = await prepareRoleAttachment(bb.sdk, card, role, signal);
+      };
       let sourceBranch: string, build: Build, quotaLimit: number | undefined;
       if (rules.method === "card") {
         if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
@@ -214,9 +213,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             readTemplate: path => readProcessInstructions(source, path, signal, "templateFile"),
             processFileExists: path => processFileExists(source, path, signal),
             // A failing bb --json command prints its error object on stdout.
-            showCard: key => showCard(env, key),
-            checkRecap: (card, role) => requireRecapApproval(bb.sdk, card, role, signal),
-            showPlanPart: (key, version, part) => board(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"]),
+            showCard: key => showWorkBoardCard(env, key, signal),
+            checkCard,
+            showPlanPart: (key, version, part) => readWorkBoard(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"], signal),
             planPartExperimentRole: rules.planPartExperimentRole,
             onAssignment: assignment => { experiment = assignment; },
           });
@@ -292,10 +291,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
         build = validated.data;
         try {
-          const selectedCard = scriptRecapCard(request.args);
+          const selectedCard = scriptCardSelectors(request.args);
           if (selectedCard) {
-            const card = readCard(await showCard(env, selectedCard.key), selectedCard.key, request.projectId);
-            await requireRecapApproval(bb.sdk, card, selectedCard.role, signal);
+            const card = readCard(await showWorkBoardCard(env, selectedCard.key, signal), selectedCard.key, request.projectId);
+            await checkCard(card, selectedCard.role);
           }
         } catch (error) {
           if (error instanceof StartRefusal) reason = error.reasonCode;
@@ -383,16 +382,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "admission_error";
       enteredMint = true;
       const admission = await mint({ projectId: request.projectId, parentThreadId: request.parentThreadId, brief: build.brief, ...(experiment ? { experiment } : {}) });
+      let threadId: string;
       try {
         reason = "spawn_error";
         signal.throwIfAborted();
         const thread = await bb.sdk.threads.spawn({ ...build.spawn, projectId: request.projectId, prompt: admission.prompt,
           environment: build.spawn.environment ?? { type: "project-default" }, senderThreadId: request.parentThreadId });
-        return { dryRun: false as const, ...common, threadId: thread.id };
+        threadId = thread.id;
       } catch (error) {
         revoke(admission.token);
         throw error;
       }
+      const result = attachment ? await attachStartedThread(bb, attachment, threadId) : undefined;
+      return { dryRun: false as const, ...common, threadId, ...(result ? { attachment: result } : {}) };
     };
     const next = (queues.get(request.projectId) ?? Promise.resolve()).catch(() => {}).then(operation);
     queues.set(request.projectId, next);

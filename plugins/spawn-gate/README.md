@@ -154,6 +154,31 @@ Work Board blocks these card starts when Spawn Gate cannot verify the policy.
 Confirmed off and older Work Board versions that report the setting as unknown
 keep the existing behavior. See [the start contract](START-CONTRACT.md#work-board-recap-approval).
 
+## Work Board session roles
+
+When a start names a Work Board card and role, Spawn Gate verifies that the
+role key is active in the linked Work Board project's `sessionRoles` catalog.
+It attaches a successfully started child with that exact key. Card mode uses
+its validated arguments. Script mode reads explicit `--card` and `--role`
+before any argument terminator. Projects with custom launch roles must add
+them to the catalog before adopting role-bearing starts.
+
+Find sessions by their attachment role, including roles retired from the
+catalog:
+
+```sh
+bb agent-spawn-gate sessions --card EXA-1 --role lead
+```
+
+For `lead`, the result includes only the current assignment. Check that
+session's availability separately. An empty lookup exits nonzero and names
+the card and role. Older Work Board versions that lack the catalog keep
+legacy launches and require an upgrade for this lookup.
+
+Confirmed starts still return their child ID if the attachment could not be
+confirmed. Use that ID to check or correct the existing child's attachment
+in Work Board. See the [start contract](START-CONTRACT.md#work-board-session-roles).
+
 ## Card mode
 
 Card mode replaces a project builder script. Spawn Gate itself builds the

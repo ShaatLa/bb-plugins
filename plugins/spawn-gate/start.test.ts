@@ -11,6 +11,15 @@ import { type ProcessSource, type ResolveProcessSource } from "./process-source"
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 
+const oldRoleCatalog = () => Object.assign(
+  new Error("HTTP 500: Unknown setting sessionRoles; known: autoArchiveAfterDays, strictPlanning, planning"),
+  { code: "handler_error" },
+);
+const roleCatalog = (...roles: string[]) => ({
+  projectId: "tracker_example",
+  values: { sessionRoles: roles.map(key => ({ key, label: key })) },
+});
+
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
 async function fixture(resolveSource: ResolveProcessSource = async () => null) {
@@ -240,14 +249,17 @@ fi
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
-  f.harness.sdk.stub("plugins.callRpc", async () => { throw new Error("Account Pooler not installed"); });
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId }: { pluginId: string }) => {
+    if (pluginId === "work-board") throw oldRoleCatalog();
+    throw new Error("Account Pooler not installed");
+  });
   const task = { key: "EXA-1", status: "in_progress", type: "task", title: "Example", description: "Scope: plugins/example/ \t\r\nFix the test." };
   const plan = { state: "approved", version: 1, body: "Use the fixture.\nagent-admission example" };
   const previousReview = {
     kind: "agent", threadId: "thr_previous", body: `Review range: ${base}..${previousHead}`, provider: { id: "claude-code" },
   };
   const card = {
-    task, plan, project: { linkedBbProjectId: f.request.projectId }, dependencies: { blockedBy: [] as { key: string; title: string; status: string }[] },
+    task, plan, project: { id: "tracker_example", linkedBbProjectId: f.request.projectId }, dependencies: { blockedBy: [] as { key: string; title: string; status: string }[] },
     comments: [
       { ...previousReview, id: "comment_oldest", createdAt: "2025-01-01T00:00:00.000Z" },
       {
@@ -1115,7 +1127,7 @@ it("starts a card-mode child from the project template and refuses an exhausted 
   await writeFile(join(f.repo, "docs", "roles", "reader.md"), "Reader role.\n");
   f.git("add", "."); f.git("commit", "-m", "template");
   source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
-  const card = JSON.stringify({ task: { id: "task_a", key: "EXA-1", description: "" }, plan: { version: 3, approvedVersion: 3, state: "approved" }, project: { linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
+  const card = JSON.stringify({ task: { id: "task_a", key: "EXA-1", description: "" }, plan: { version: 3, approvedVersion: 3, state: "approved" }, project: { id: "tracker_example", linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
   await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nif [ "$2" = plan ]; then
   printf '%s' '{"requested":{"version":3},"section":"Build","body":"Implementation steps"}'
   exit 0
@@ -1127,6 +1139,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
   f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (pluginId === "work-board") throw oldRoleCatalog();
     if (pluginId !== "provider-codex") throw new Error("Plugin not installed");
     return method.endsWith("listResources")
       ? { resources: [{ id: "codex", providerId: "codex", scope: { kind: "host", hostId: "host_example" } }] }
@@ -1233,7 +1246,8 @@ const pendingRecap = {
 it.each(["script", "card"] as const)("checks exact Recap roles in %s mode with and without a plan part", async mode => {
   const f = await recapFixture(mode);
   let recapGate = pendingRecap;
-  const call = vi.fn(async () => ({ plan: null, recapGate }));
+  const call = vi.fn(async ({ method }: { method: string }) => method === "config.get"
+    ? roleCatalog("executor", "designer", "qa", "planner", "critic", "scout", "executor-alt") : { plan: null, recapGate });
   f.harness.sdk.stub("plugins.callRpc", call);
 
   for (const [role, part, dryRun] of [
@@ -1255,7 +1269,7 @@ it.each(["script", "card"] as const)("checks exact Recap roles in %s mode with a
   for (const role of ["planner", "critic", "scout", "executor-alt"]) {
     expect(await f.v2({ args: f.argsFor(role), dryRun: true })).toMatchObject({ outcome: "success" });
   }
-  expect(call).toHaveBeenCalledTimes(4);
+  expect(call.mock.calls.filter(([rpc]) => rpc.method === "getTaskPlan")).toHaveLength(4);
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
 
@@ -1294,11 +1308,12 @@ it("needs confirmed off or legacy config after a failed or inconsistent Recap re
   let recapGate: unknown;
   let planError: Error | undefined;
   let config: unknown = { projectId: "tracker_example", values: { requireRecapApproval: "on" } };
-  const call = vi.fn(async ({ method }: { method: string }) => {
+  const call = vi.fn(async ({ method, input }: { method: string; input: { key?: string } }) => {
     if (method === "getTaskPlan") {
       if (planError) throw planError;
       return { plan: null, recapGate };
     }
+    if (input.key === "sessionRoles") return roleCatalog("executor");
     if (config instanceof Error) throw config;
     return config;
   });
@@ -1369,4 +1384,121 @@ it("preserves ordinary Script starts and rejects ambiguous or unverified Work Bo
   expect(call).not.toHaveBeenCalled();
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it.each(["script", "card"] as const)("validates the catalog and attaches the started %s session with its exact role", async mode => {
+  const f = await recapFixture(mode);
+  let config: unknown = roleCatalog("lead", "observer");
+  const call = vi.fn(async ({ method, input }: { method: string; input: { threadId?: string } }) => {
+    if (method === "taskThreadsAttach") {
+      expect(f.spawn).toHaveBeenCalled();
+      return { threadId: input.threadId };
+    }
+    if (config instanceof Error) throw config;
+    return config;
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  expect(await f.v2({ args: f.argsFor("observer"), dryRun: true })).toMatchObject({ outcome: "success", result: { dryRun: true } });
+  expect(call).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    pluginId: "work-board", method: "config.get", input: { projectId: "tracker_example", key: "sessionRoles" },
+  }));
+  expect(f.spawn).not.toHaveBeenCalled();
+
+  for (const role of ["observer", "lead"]) {
+    const result = await f.v2({ args: f.argsFor(role) });
+    expect(result).toMatchObject({ outcome: "success", result: {
+      threadId: "thr_child", attachment: { status: "attached", card: "EXA-1", role },
+    } });
+    expect(call).toHaveBeenLastCalledWith(expect.objectContaining({
+      pluginId: "work-board", method: "taskThreadsAttach", input: { taskId: "task_a", threadId: "thr_child", role },
+    }));
+  }
+  expect(call.mock.calls.some(([rpc]) => rpc.method === "listTaskThreads")).toBe(false);
+
+  config = roleCatalog("lead");
+  expect(await f.v2({ args: f.argsFor("observer") })).toEqual({
+    outcome: "refused", reasonCode: "session_role_not_in_catalog", retryable: false,
+    message: 'EXA-1: role "observer" is not in this project\'s Work Board sessionRoles catalog. Choose an active role or have the project owner add it.',
+  });
+  for (const unavailable of [new Error("Work Board is offline"), roleCatalog("lead", "lead"), { ...roleCatalog("lead"), projectId: "tracker_other" }]) {
+    config = unavailable;
+    expect(await f.v2({ args: f.argsFor("lead") })).toMatchObject({
+      outcome: "refused", reasonCode: "session_roles_unavailable", retryable: true,
+    });
+  }
+  expect(f.spawn).toHaveBeenCalledTimes(2);
+
+  config = oldRoleCatalog();
+  const legacy = await f.v2({ args: f.argsFor("observer") });
+  expect(legacy).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+  expect(legacy).not.toHaveProperty("result.attachment");
+  expect(call.mock.calls.filter(([rpc]) => rpc.method === "taskThreadsAttach")).toHaveLength(2);
+});
+
+it.each(["failed write", "wrong reply", "caller cancelled"] as const)("returns the existing child for a role attachment with %s", async failure => {
+  const f = await recapFixture("script");
+  const controller = new AbortController();
+  if (failure === "caller cancelled") {
+    f.harness.sdk.stub("threads.spawn", async () => {
+      controller.abort();
+      return makeThreadResponse({ id: "thr_child" });
+    });
+  }
+  const writes = vi.fn(async ({ signal }: { signal: AbortSignal }) => {
+    expect(signal.aborted).toBe(false);
+    if (failure === "failed write") throw new Error("Work Board could not confirm the write");
+    return { threadId: "thr_other" };
+  });
+  f.harness.sdk.stub("plugins.callRpc", async (rpc: { method: string; signal: AbortSignal }) =>
+    rpc.method === "config.get" ? roleCatalog("observer") : writes(rpc));
+  expect(await startV2(f.start, { ...f.request, args: f.argsFor("observer") }, controller.signal)).toMatchObject({
+    outcome: "success", result: { threadId: "thr_child", attachment: {
+      status: "unconfirmed", card: "EXA-1", role: "observer",
+      message: 'The child was started on EXA-1, but Work Board could not confirm attachment with role "observer". Check or correct the existing child\'s attachment in Work Board.',
+    } },
+  });
+  expect(writes).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    method: "taskThreadsAttach", input: { taskId: "task_a", threadId: "thr_child", role: "observer" },
+  }));
+  expect(f.mint).toHaveBeenCalledOnce();
+  expect(f.revoke).not.toHaveBeenCalled();
+});
+
+it("finds sessions by exact attachment role, including retired roles and the unavailable current lead", async () => {
+  const f = await recapFixture("script");
+  let config: unknown = roleCatalog("lead");
+  let links: unknown = [
+    { threadId: "thr_historical", role: "lead", historicalLead: true, title: "Current lead" },
+    { threadId: "thr_current", role: "lead", historicalLead: false, liveStatus: "failed", title: "Observer" },
+    { threadId: "thr_roleless", role: null, historicalLead: false, title: "EXA-1 lead" },
+    { threadId: "thr_observer", role: "observer", historicalLead: false },
+    { threadId: "thr_observertwo", role: "observer", historicalLead: false },
+  ];
+  const call = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "listTaskThreads") return { taskThreads: links };
+    if (config instanceof Error) throw config;
+    return config;
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const lookup = (role: string) => f.harness.behavior.runCli([
+    "sessions", "--project", "proj_example", "--card", "EXA-1", "--role", role,
+  ]);
+  const lead = await lookup("lead");
+  expect(lead).toMatchObject({ exitCode: 0 });
+  expect(JSON.parse(lead.stdout!)).toEqual({ card: "EXA-1", role: "lead", threadIds: ["thr_current"] });
+  expect(call).toHaveBeenLastCalledWith(expect.objectContaining({
+    method: "listTaskThreads", input: { taskId: "task_a", role: "lead", reconcile: false },
+  }));
+
+  const retired = await lookup("observer");
+  expect(retired).toMatchObject({ exitCode: 0 });
+  expect(JSON.parse(retired.stdout!)).toEqual({ card: "EXA-1", role: "observer", threadIds: ["thr_observer", "thr_observertwo"] });
+  expect(await lookup("qa")).toMatchObject({ exitCode: 1, stderr: 'EXA-1: no Work Board session is attached with role "qa".' });
+
+  links = [{ threadId: "thr_malformed", role: "lead" }];
+  expect(await lookup("lead")).toMatchObject({ exitCode: 1, stderr: "EXA-1: Work Board could not verify the card's role attachments." });
+  config = oldRoleCatalog();
+  expect(await lookup("lead")).toMatchObject({ exitCode: 1, stderr: 'EXA-1: this Work Board version does not support session attachment roles. Update Work Board to look up role "lead".' });
+  expect(call).toHaveBeenLastCalledWith(expect.objectContaining({ method: "config.get" }));
+  expect(f.mint).not.toHaveBeenCalled();
 });

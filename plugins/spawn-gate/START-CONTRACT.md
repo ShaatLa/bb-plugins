@@ -208,6 +208,36 @@ setting. A confirmed off setting or a Work Board version that reports the
 setting as unknown preserves legacy behavior. A Work Board outage or other
 unverified policy refuses a governed launch.
 
+## Work Board session roles
+
+Spawn Gate reads the linked Work Board project's `sessionRoles` catalog for
+Card starts and Script starts with both explicit `--card` and `--role` before
+the argument terminator. Split and equals forms work in Script mode. The
+launch role must be an active key in that catalog, including in dry runs.
+Launch policies and the Recap check still apply. An older Work Board that
+reports the setting as unknown preserves legacy launch behavior.
+
+On a confirmed real start, Spawn Gate requests a Work Board attachment with
+the stable task ID, the new child ID and the exact role. Work Board owns
+idempotency and lead replacement. A successful new lead assignment makes the
+previous holder historical in the same Work Board transaction. A dry run
+performs no attachment write.
+
+A real success in CLI, legacy RPC and `start.v2` keeps `threadId` and adds
+an optional `attachment` for participating launches:
+
+- `{status:"attached", card:"EXA-1", role:"observer"}` confirms the link.
+- `{status:"unconfirmed", card:"EXA-1", role:"observer", message:"..."}`
+  reports that Work Board did not confirm the requested attachment. Check or
+  correct the existing child using its returned `threadId`.
+
+The read-only command
+`bb agent-spawn-gate sessions [--project ID] --card KEY --role ROLE` returns
+`{card, role, threadIds}` for exact Work Board links. It searches retired
+roles too. A lead lookup includes only the current assignment, even if its
+thread is unavailable. The consumer checks availability separately. An empty
+lookup or older Work Board gives an actionable error.
+
 ## Card mode
 
 Card mode builds the launch inside Spawn Gate from a Work Board card, the
@@ -394,6 +424,8 @@ regardless of the hint value.
 | Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
 | Pace policy or pinned pace rejects | over_pace | true |
 | Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
+| The launch role is absent from the active Work Board sessionRoles catalog | `session_role_not_in_catalog` | false |
+| Spawn Gate could not verify the Work Board sessionRoles catalog | `session_roles_unavailable` | true |
 | A linked Work Board card still needs Recap approval | `recap_approval_required` | false |
 | Spawn Gate could not verify the Recap gate or establish that it is off | `recap_gate_unavailable` | true |
 | Script-mode Work Board selectors are ambiguous, the card is missing or it belongs to another tracker | `invalid_arguments`, `card_not_found`, `wrong_project` | false |

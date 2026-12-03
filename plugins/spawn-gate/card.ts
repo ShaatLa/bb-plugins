@@ -6,10 +6,10 @@ import { z } from "zod";
 import type { ExperimentAssignment } from "./experiment";
 import { isProcessPath } from "./process-source";
 import { StartRefusal } from "./refusal";
+import { boardError, cardKey, readCard } from "./work-board";
 import { resolveTier, tierName, type ModelTiers } from "./tiers";
 
 export const roleName = z.string().regex(/^[a-z][a-z0-9-]{0,31}$/, "Use a one-word role of lowercase letters, digits and hyphens");
-const cardKey = z.string().regex(/^[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}$/);
 const providerId = z.string().regex(/^[a-z0-9][a-z0-9_-]{0,99}$/);
 const permissionMode = z.enum(["accept-edits", "auto", "full"]);
 const pattern = z.string().min(1).max(500).refine(source => { try { new RegExp(source, "i"); return true; } catch { return false; } }, "Use a valid JavaScript regular expression");
@@ -130,28 +130,6 @@ async function readBriefFile(path: string) {
 }
 
 const planHead = z.object({ state: z.string(), version: z.number().int().positive(), approvedVersion: z.number().int().positive().nullable() });
-const cardSchema = z.object({
-  task: z.object({ id: z.string().min(1).optional(), key: cardKey, description: z.string().nullable().optional() }).passthrough(),
-  project: z.object({ id: z.string().min(1).optional(), linkedBbProjectId: z.string().nullable().optional() }).passthrough(),
-  plan: z.unknown().optional(),
-  dependencies: z.object({ blockedBy: z.array(z.object({ key: z.string(), status: z.string() }).passthrough()) }).passthrough(),
-}).passthrough();
-const boardError = z.object({ ok: z.literal(false), error: z.object({ code: z.string() }).passthrough() }).passthrough();
-export function readCard(stdout: string, key: string, projectId: string) {
-  const unavailable = new StartRefusal("board_unavailable", "Work Board did not answer. Check that it is installed and the bb server is reachable, then retry.", true);
-  let json: unknown;
-  try { json = JSON.parse(stdout); } catch { throw unavailable; }
-  const failure = boardError.safeParse(json);
-  if (failure.success) {
-    if (failure.data.error.code === "task_not_found") throw new StartRefusal("card_not_found", `${key} is not a Work Board card. Use the key of an existing card.`);
-    throw unavailable;
-  }
-  const card = cardSchema.safeParse(json);
-  if (!card.success) throw unavailable;
-  if (card.data.project.linkedBbProjectId !== projectId) throw new StartRefusal("wrong_project", `${key} belongs to a Work Board project that is not linked to this bb project.`);
-  return card.data;
-}
-
 export function armForCard(id: string): ExperimentAssignment["arm"] {
   return createHash("sha256").update(id).digest()[0] % 2 === 0 ? "A" : "B";
 }
@@ -188,7 +166,7 @@ export type CardContext = {
   readTemplate: (path: string) => Promise<string>;
   processFileExists: (path: string) => Promise<boolean>;
   showCard: (key: string) => Promise<string>;
-  checkRecap?: (card: z.infer<typeof cardSchema>, role: string) => Promise<void>;
+  checkCard?: (card: ReturnType<typeof readCard>, role: string) => Promise<void>;
   showPlanPart?: (key: string, version: number, part: string) => Promise<string>;
   planPartExperimentRole?: string;
   onAssignment?: (assignment: ExperimentAssignment) => void;
@@ -236,7 +214,7 @@ export async function buildFromCard(context: CardContext) {
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
-  await context.checkRecap?.(card, args.role);
+  await context.checkCard?.(card, args.role);
   const reference = args.planPart === undefined ? undefined
     : await referenceForPart(context, card.task.key, approvedVersion(card.plan), args.planPart);
   const planTask = treatment && reference ? reference + "\n\n## Routing\n" + args.task.trim() : undefined;
