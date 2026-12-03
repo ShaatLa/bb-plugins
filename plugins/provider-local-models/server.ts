@@ -20,15 +20,13 @@ export function createPlugin(bb: BbPluginApi, testing: Pick<Parameters<typeof sp
   const settings = bb.settings.define({
     baseUrl: { type: "string", label: "Local server URLs", default: DEFAULT_BASE_URL, experimental_multiline: true, description: "OpenAI-compatible endpoints such as llama.cpp's llama serve or Splash, one per line. On duplicate model ids the first server wins." },
     defaultModel: { type: "string", label: "Default model", default: "", description: "Model id for new threads. Empty picks the first model the servers list." },
-    modelGuidance: { type: "string", label: "Model guidance", default: "", experimental_multiline: true, description: "Which model suits which work, e.g. 'org/Large-GGUF:Q4_K_M for spec-heavy work, org/Small-GGUF:Q4_K_M for drafts'. Added to other agents' instructions from their next start." },
+    modelGuidance: { type: "string", label: "Model guidance", default: "", experimental_multiline: true, description: "Which model suits which work, e.g. 'org/Large-GGUF:Q4_K_M for spec-heavy work, org/Small-GGUF:Q4_K_M for drafts'. Read on demand through the agent tool or bb local-models guidance." },
     splash: { type: "boolean", label: "Use Splash", default: false },
     splashBinary: { type: "string", label: "Splash binary", default: "/opt/homebrew/bin/splash" },
     splashPort: { type: "number", label: "Splash engine port", default: 8010, experimental_schema: z.number().int().min(1).max(65535) },
     splashProxyPort: { type: "number", label: "Splash proxy port", default: 8011, experimental_schema: z.number().int().min(1).max(65535) },
     splashIdleMinutes: { type: "number", label: "Splash idle minutes", default: 10, experimental_schema: z.number().positive().finite() },
   });
-  // configure() must answer synchronously, so the guidance is cached from the settings.
-  let guidance = "";
   let splash: Awaited<ReturnType<typeof startSplash>> | undefined, splashKey = "", disposed = false;
   // A failed start (e.g. EADDRINUSE) is remembered per settings key so polls and env resolution do not retry it every call.
   let splashFail: { key: string; at: number; error: string } | undefined;
@@ -81,10 +79,10 @@ export function createPlugin(bb: BbPluginApi, testing: Pick<Parameters<typeof sp
     doctor(input) { return controls.detect(input?.force); },
     installSplash({command,confirmed}) { void controls.install(command,confirmed).catch(error => bb.log.error(String(error))); return ok; },
   });
-  const apply = (value: Awaited<ReturnType<typeof settings.get>>) => { guidance = String(value.modelGuidance ?? "").trim(); return syncSplash(value); };
-  const ready = settings.get().then(apply);
+  const readGuidance = async () => (await settings.get()).modelGuidance?.trim() || "No model guidance configured.";
+  const ready = settings.get().then(syncSplash);
   void ready.catch(error => bb.log.error('Splash proxy failed: ' + String(error)));
-  settings.onChange(value => { void apply(value).catch(error => bb.log.error('Splash proxy failed: ' + String(error))); });
+  settings.onChange(value => { void syncSplash(value).catch(error => bb.log.error('Splash proxy failed: ' + String(error))); });
   bb.onDispose(async () => { disposed = true; clearInterval(devicesTimer); await controls.dispose(); await ready.catch(() => {}); await lifecycle.catch(() => {}); await splash?.dispose(); });
   bb.providers.register({
     id: PROVIDER_ID, displayName: "Local models", icon: "./icons/local-models.svg",
@@ -145,21 +143,31 @@ export function createPlugin(bb: BbPluginApi, testing: Pick<Parameters<typeof sp
   const devicesTimer = setInterval(() => void registerDevices(), 60_000); devicesTimer.unref(); setTimeout(() => void registerDevices(), 5_000).unref();
   bb.agents.registerTool({
     name: 'local_models_ask',
-    description: 'One-shot prompt (no tools) to a local llama.cpp model: private and free but slow; for summaries, drafts, classification. Queues behind other Machine Slots local-model work and fails after 20 minutes.',
-    parameters: z.object({prompt:z.string().min(1).max(200000),model:z.string().optional().describe('Model id from `bb local-models status`, e.g. ggml-org/gpt-oss-20b-GGUF:MXFP4; omit for the default model'),system:z.string().optional().describe('System prompt text'),max_tokens:z.number().int().min(1).max(8192).default(1024).describe('Output token limit, reasoning included'),effort:z.enum(['none','low','medium','high','xhigh']).optional().describe('Reasoning level; omit for the model default'),anyDevice:z.boolean().default(false).describe('Run on whichever machine Machine Slots grants first when several serve this model; by default the id decides: <device>/... runs on that device, other ids on this Mac')}),
+    description: 'One-shot prompt (no tools) to a local llama.cpp model: private and free but slow; for summaries, drafts, classification. Queues behind other Machine Slots local-model work and fails after 20 minutes. Call without a prompt to read guidance before choosing a model or Slots device.',
+    parameters: z.object({prompt:z.string().min(1).max(200000).optional(),model:z.string().optional().describe('Model id from `bb local-models status`, e.g. org/Large-GGUF:Q4_K_M; omit for the default model'),system:z.string().optional().describe('System prompt text'),max_tokens:z.number().int().min(1).max(8192).default(1024).describe('Output token limit, reasoning included'),effort:z.enum(['none','low','medium','high','xhigh']).optional().describe('Reasoning level; omit for the model default'),anyDevice:z.boolean().default(false).describe('Run on whichever machine Machine Slots grants first when several serve this model; by default the id decides: <device>/... runs on that device, other ids on this Mac')}),
     presentation: {label:{pending:'Asking local model',completed:'Asked local model'}},
     async execute(input,ctx) {
-      try {const abort=signal(ctx.signal);const result=await leasedAsk(ctx.threadId,'local_models_ask · '+(input.model??'default model'),input,abort);void journal('tool',ctx.threadId,result);return result.content;}
+      try {
+        const {prompt, ...options} = input;
+        if (prompt === undefined) return await readGuidance();
+        const abort = signal(ctx.signal);
+        const result = await leasedAsk(ctx.threadId, 'local_models_ask · ' + (input.model ?? 'default model'), {prompt, ...options}, abort);
+        void journal('tool', ctx.threadId, result);
+        return result.content;
+      }
       catch(error) {return {content:[{type:'text' as const,text:'Local model request failed: '+(error instanceof Error ? error.message : String(error))+(error instanceof PluginCliError && error.hint ? ' '+error.hint : '')}],isError:true};}
     },
   });
   bb.agents.configure(context => context.provider.id === PROVIDER_ID ? {tools:[],skills:['local-models']}
-    : {tools:['local_models_ask'],skills:['local-models'],...(guidance ? {instructions:'Owner guidance for choosing a local model (local_models_ask, local-models threads); it overrides general advice:\n'+guidance} : {})});
+    : {tools:['local_models_ask'],skills:['local-models']});
   const json = {type:'boolean' as const,description:'Print JSON'};
   bb.cli.register(defineCli({name:'local-models',summary:'Inspect and query the local model router',commands:{
     status:cliCommand({summary:'Show router and model status',options:{json},async run({options},ctx){
       const result=await (await client()).status(signal(ctx.signal,10000));
       return {exitCode:0,stdout:(options.json?JSON.stringify(result):result.models.map(m=>m.id+' · '+m.displayName+' · '+m.status+' · context '+(m.contextSize??'Splash default')+(m.reasoningLevels?' · reasoning '+(m.reasoningLevels.join(', ')||'not adjustable'):'')).join('\n'))+'\n'};
+    }}),
+    guidance:cliCommand({summary:'Show the current model selection guidance',async run(){
+      return {exitCode:0,stdout:(await readGuidance())+'\n'};
     }}),
     ask:cliCommand({summary:'Send one prompt without tools',positionals:[{name:'prompt',description:'Prompt text',required:true}],options:{json,model:{type:'string',description:'Model id'},system:{type:'string',description:'System text'},'max-tokens':{type:'integer',min:1,max:8192,default:1024,description:'Output token limit'},effort:{type:'enum',values:REASONING_EFFORTS,description:'Reasoning level'},'any-device':{type:'boolean',description:'Run on whichever machine Machine Slots grants when several serve the model (default: <device>/... on that device, other ids on this Mac)'},timeout:{type:'duration',defaultUnit:'m',default:1200000,min:1,max:2147483647,description:'Request timeout such as 90s or 20m; a bare number means minutes. Default 20m (shown in ms)'}},async run({options,positionals},ctx){
       const abort=signal(ctx.signal,options.timeout),result=await leasedAsk(ctx.threadId,'bb local-models ask · '+(options.model??'default model'),{prompt:positionals.prompt,model:options.model,system:options.system,max_tokens:options['max-tokens'],effort:options.effort,anyDevice:options['any-device']},abort);

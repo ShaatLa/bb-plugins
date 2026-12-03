@@ -24,7 +24,7 @@ bb provider models local-models
 | --- | --- | --- |
 | `baseUrl` | `http://127.0.0.1:9931/v1` | Local server endpoints, one per line (commas and spaces also work); first wins on duplicate ids. A server on another Mac can name its models `<machine>/owner/Model-GGUF:QUANT` (in that Mac's `models.user.ini`), and the model list shows them as `Model (QUANT) · <machine>`. |
 | `defaultModel` | empty | Model for new threads; empty picks the first listed model. |
-| `modelGuidance` | empty | Which model suits which work; added to every agent's instructions except local-models threads, from the next thread start. |
+| `modelGuidance` | empty | Which model suits which work. Read the current guidance with `bb local-models guidance` or `local_models_ask` without a prompt. |
 | `splash` | `false` | Supervise Splash on demand using Llama.app’s GGUF pool. |
 | `splashBinary` | `/opt/homebrew/bin/splash` | Splash executable. |
 | `splashPort` | `8010` | Loopback engine port. |
@@ -79,6 +79,12 @@ bb local-models status [--json]
 ```
 Shows router reachability and model ids, display names, load state, context size
 and known reasoning levels.
+
+```sh
+bb local-models guidance
+```
+Prints the current model guidance before you choose a model or Slots device.
+Agents can also call `local_models_ask` without a prompt to read it.
 
 ```sh
 bb local-models ask "<prompt>" [--model <id>] [--system <text>] [--max-tokens <n>] [--effort <none|low|medium|high|xhigh>] [--timeout <duration>] [--json]

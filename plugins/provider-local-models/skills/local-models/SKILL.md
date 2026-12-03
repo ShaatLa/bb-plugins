@@ -6,8 +6,10 @@ Run `bb local-models status --json` for installed model ids, load state, context
 size and known reasoning levels. The router usually keeps one model loaded:
 switching costs seconds for small MoE models and minutes for large dense ones.
 
-When the owner set model guidance in the plugin settings, it is in your
-instructions: pick models by it.
+Run `bb local-models guidance` before choosing a model or Slots device, including
+when dispatching a thread. For a one-shot request, you can also call
+`local_models_ask` without a prompt to read the guidance before sending the prompt.
+Follow any configured guidance when choosing a model.
 
 Rules for dispatching a local-models thread:
 - Run at most one local-models thread per GPU at a time. Each turn of the

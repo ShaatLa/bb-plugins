@@ -21,16 +21,25 @@ test('registers CLI and native tool, queries fake router and excludes self',asyn
   const {startModelsServer}=await import('./test/models-server.ts');
   const server=await startModelsServer();let cli:any,tool:any,configure:any;
   let baseUrl=server.baseUrl;
-  const bb={log:{error:()=>{},info:()=>{}},onDispose:()=>{},pluginId:'local-models',server:{experimental_dataDir:'/tmp'},settings:{define:()=>({onChange:()=>{},get:async()=>({baseUrl,defaultModel:'',modelGuidance:' Use org/Large for specs. '})})},providers:{register:()=>{},experimental_contributeEnv:()=>{}},rpc:{register:()=>{}},agents:{registerTool:(v:any)=>tool=v,configure:(v:any)=>configure=v},cli:{register:(v:any)=>cli=v}} as unknown as BbPluginApi;
+  const guidance = "Use box2/org/Large-GGUF:Q4_K_M for specs.";
+  let modelGuidance = ` ${guidance} `;
+  const bb={log:{error:()=>{},info:()=>{}},onDispose:()=>{},pluginId:'local-models',server:{experimental_dataDir:'/tmp'},settings:{define:()=>({onChange:()=>{},get:async()=>({baseUrl,defaultModel:'',modelGuidance})})},providers:{register:()=>{},experimental_contributeEnv:()=>{}},rpc:{register:()=>{}},agents:{registerTool:(v:any)=>tool=v,configure:(v:any)=>configure=v},cli:{register:(v:any)=>cli=v}} as unknown as BbPluginApi;
   plugin(bb);
   const ctx={signal:new AbortController().signal};
   try{
-    assert.deepEqual(cli.commands.map((c:any)=>c.name),['status','ask','splash-setup','splash-models','splash-delete','splash-status','context','doctor','install-splash','unload']);
+    assert.deepEqual(cli.commands.map((c:any)=>c.name),['status','guidance','ask','splash-setup','splash-models','splash-delete','splash-status','context','doctor','install-splash','unload']);
     assert.equal((await cli.run(['splash-status','--json'],ctx)).exitCode,0);
     assert.equal((await cli.run(['splash-setup','org/Unknown'],ctx)).exitCode,1);
-    assert.equal(tool.name,'local_models_ask');assert.deepEqual(configure({provider:{id:'local-models'}}).tools,[]);
-    assert.deepEqual(configure({provider:{id:'codex'}}).tools,['local_models_ask']);
-    assert.match(configure({provider:{id:'codex'}}).instructions,/\nUse org\/Large for specs\.$/);assert.equal(configure({provider:{id:'local-models'}}).instructions,undefined);
+    assert.equal(tool.name, 'local_models_ask');
+    assert.match(tool.description, /read guidance before choosing a model or Slots device/);
+    assert.deepEqual(configure({provider:{id:'local-models'}}), {tools:[], skills:['local-models']});
+    assert.deepEqual(configure({provider:{id:'codex'}}), {tools:['local_models_ask'], skills:['local-models']});
+    const toolGuidance = () => tool.execute(tool.parameters.parse({}), {...ctx, threadId:'thr_example'});
+    const cliGuidance = () => cli.run(['guidance'], ctx);
+    assert.equal(tool.parameters.safeParse({prompt:''}).success, false);
+    assert.equal(await toolGuidance(), guidance);
+    assert.deepEqual(await cliGuidance(), {exitCode:0, stdout:guidance+'\n'});
+
     const result=await cli.run(['ask','hello','--effort','high','--json'],ctx);
     assert.equal(result.exitCode,0);assert.equal(JSON.parse(result.stdout).content,'fixture reply');
     assert.equal(server.chats.at(-1).reasoning_effort,'xhigh');
@@ -41,6 +50,12 @@ test('registers CLI and native tool, queries fake router and excludes self',asyn
     assert.equal((await cli.run(['unload','m','--all'],ctx)).exitCode,1);
     assert.match((await tool.execute({prompt:'hello',model:'missing'},ctx)).content[0].text,/Run bb local-models status/);
     baseUrl='http://127.0.0.1:1/v1';
+    modelGuidance = 'Use org/Small-GGUF:Q4_K_M for drafts.';
+    assert.equal(await toolGuidance(), modelGuidance);
+    assert.deepEqual(await cliGuidance(), {exitCode:0, stdout:modelGuidance+'\n'});
+    modelGuidance = ' \n ';
+    assert.equal(await toolGuidance(), 'No model guidance configured.');
+    assert.deepEqual(await cliGuidance(), {exitCode:0, stdout:'No model guidance configured.\n'});
     assert.equal((await tool.execute({prompt:'hello'},ctx)).isError,true);
   }finally{await server.close();}
 });
