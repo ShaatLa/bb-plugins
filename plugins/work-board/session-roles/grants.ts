@@ -15,6 +15,8 @@ export const grantRequestSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("catalog"), projectId: z.string(), roles: z.array(sessionRoleSchema), expectedRevision: z.number().int().min(0) }).strict(),
   z.object({ kind: z.literal("attach"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema }).strict(),
   z.object({ kind: z.literal("correct"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema.nullable(), expectedRole: roleKeySchema.nullable() }).strict(),
+  // A plan exemption on one card: the grant holder (the `manager` column) is judged again at the write as the project's manager or the card's active lead; `hadRecord` is the card's state when it was prepared.
+  z.object({ kind: z.literal("plan_exemption"), taskId: z.string(), enabled: z.boolean(), reason: z.string(), hadRecord: z.boolean() }).strict(),
 ]);
 export type GrantRequest = z.infer<typeof grantRequestSchema>;
 
@@ -40,7 +42,7 @@ export function issueGrant(db: Database, manager: string, projectId: string, req
  * Check and consume a grant inside the caller's write transaction, so a refused or failed write keeps it.
  * Returns the manager it was issued to. The project's manager must still be the one it was issued to and the request must be exactly the authorized one.
  */
-export function consumeGrant(db: Database, reference: string | undefined, projectId: string, request: GrantRequest, now = Date.now()): string {
+export function consumeGrant(db: Database, reference: string | undefined, projectId: string, request: GrantRequest, now = Date.now(), holderRefusal?: (holder: string) => string | null): string {
   if (!reference) throw new Error("This change needs a manager authorization: prepare one with the work_board_authorize_session_role_change tool and pass it as --authorization");
   const digest = digestOf(reference);
   const row = db.prepare<[string], { manager: string; project_id: string; request: string; expires_at: string }>("SELECT manager, project_id, request, expires_at FROM session_role_grants WHERE digest = ?").get(digest);
@@ -49,7 +51,10 @@ export function consumeGrant(db: Database, reference: string | undefined, projec
     db.prepare<[string]>("DELETE FROM session_role_grants WHERE digest = ?").run(digest);
     throw new Error("The authorization expired; prepare a new one");
   }
-  if (row.project_id !== projectId || managerOf(db, projectId) !== row.manager) throw new Error("The authorization was issued to a session that is no longer this project's manager; prepare a new one");
+  if (row.project_id !== projectId) throw new Error("The authorization was prepared for another project; prepare a new one");
+  // A grant for a manager change needs the same manager still; another kind judges its holder itself.
+  const refusal = holderRefusal ? holderRefusal(row.manager) : managerOf(db, projectId) !== row.manager ? "The authorization was issued to a session that is no longer this project's manager; prepare a new one" : null;
+  if (refusal) throw new Error(refusal);
   if (row.request !== canonical(request)) throw new Error("The authorization was prepared for a different change; prepare one for exactly this change");
   db.prepare<[string]>("DELETE FROM session_role_grants WHERE digest = ?").run(digest);
   return row.manager;

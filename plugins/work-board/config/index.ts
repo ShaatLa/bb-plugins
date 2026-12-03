@@ -24,7 +24,7 @@ import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -41,6 +41,7 @@ const PROJECT_KEYS = {
   doneFromStatuses: doneFromStatusesSchema,
   strictPlanning: archiveSettingSchema,
   planning: planningSchema,
+  planExemptionPolicy: planExemptionPolicySchema,
 } as const;
 type ProjectKey = keyof typeof PROJECT_KEYS;
 const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof gitSyncConfigSchema>)[];
@@ -132,6 +133,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "checkReadiness") throw new Error(READINESS_OWNER_ONLY);
       if (key === "doneRequiresReview") throw new Error(DONE_REVIEW_OWNER_ONLY);
       if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
+      if (key === "planExemptionPolicy") throw new PluginCliError(PLAN_EXEMPTION_POLICY_OWNER_ONLY, { code: "owner_only" });
       // Agents turn strict planning on (the project manager does); turning it off is the owner's.
       if (key === "strictPlanning" && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });
       if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");

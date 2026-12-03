@@ -8,6 +8,9 @@ export const statusNotificationsSchema = z.enum(["off", "all", "done"]);
  * refusal; `required` also keeps a card out of In progress until its plan is approved. Only the owner changes it.
  */
 export const planningSchema = z.enum(["off", "optional", "required"]);
+/** Who may record a plan exemption on a card: nobody (default), the project's manager, or the manager or the card's active lead. Only the owner changes it. */
+export const planExemptionPolicySchema = z.enum(["off", "manager", "lead_or_manager"]);
+export const PLAN_EXEMPTION_POLICY_OWNER_ONLY = "the plan exemption policy is changed by the owner in the project settings";
 export const planningOn = (project: { planning?: string | null }) => project.planning === "optional" || project.planning === "required";
 export const planningRequired = (project: { planning?: string | null }) => project.planning === "required";
 export const planningOffMessage = (prefix: string) => `planning is off for project ${prefix}; the owner can enable it in the project settings`;

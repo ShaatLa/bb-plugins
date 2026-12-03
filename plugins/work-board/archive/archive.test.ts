@@ -2898,4 +2898,102 @@ describe("archive v30: the Recap field of the plan", () => {
       expect(second.role).toBeNull();
     });
   });
+
+  describe("plan exemption", () => {
+    const exempt = (bb: { storage: { database(): any } }, taskId: string, reason = "small change", by = "thr_manager") =>
+      bb.storage.database().prepare("INSERT OR REPLACE INTO task_plan_exemptions(task_id, reason, by_thread_id, at) VALUES (?, ?, ?, ?)").run(taskId, reason, by, "2026-12-03T10:00:00.000Z");
+    const recordsOf = (bb: { storage: { database(): any } }) => bb.storage.database().prepare("SELECT task_id, reason, by_thread_id FROM task_plan_exemptions ORDER BY task_id").all();
+    async function exemptSnapshot() {
+      const source = await seed();
+      exempt(source.bb, source.task.id);
+      source.bb.storage.database().prepare("UPDATE projects SET plan_exemption_policy='lead_or_manager' WHERE id=?").run(source.project.id);
+      const out = join(await directory(), "snapshot");
+      await exportProject(source.bb, source.store, source.project.id, out);
+      const manifestPath = join(out, "project.json");
+      const recordPath = join(out, "tasks", `${source.task.id}.json`);
+      return { ...source, out, manifestPath, recordPath, manifest: async () => JSON.parse(await readFile(manifestPath, "utf8")), record: async () => JSON.parse(await readFile(recordPath, "utf8")) };
+    }
+
+    it("writes v33 only when a record exists, never exports the policy, and round-trips the record", async () => {
+      const f = await exemptSnapshot();
+      const manifest = await f.manifest();
+      expect(manifest.version).toBe(33);
+      expect(JSON.stringify(manifest)).not.toMatch(/planExemptionPolicy|plan_exemption_policy|lead_or_manager/);
+      expect((await f.record()).planExemption).toEqual({ reason: "small change", byThreadId: "thr_manager", at: "2026-12-03T10:00:00.000Z" });
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      expect(recordsOf(target.bb)).toEqual([{ task_id: f.task.id, reason: "small change", by_thread_id: "thr_manager" }]);
+      // The policy is local: the restored record acts only once this machine enables it.
+      expect(target.store.tasks.getProject(f.project.id)?.planExemptionPolicy).toBe("off");
+      expect(target.store.tasks.planExemptions([target.store.tasks.getTask(f.task.id)!]).get(f.task.id)).toMatchObject({ active: false });
+      // Without a record the version selection is what it was, and no field is written.
+      const plain = await seed();
+      const again = join(await directory(), "snapshot");
+      await exportProject(plain.bb, plain.store, plain.project.id, again);
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+      expect(JSON.parse(await readFile(join(again, "tasks", `${plain.task.id}.json`), "utf8"))).not.toHaveProperty("planExemption");
+      // A role keeps v32 and a record raises it to v33.
+      plain.bb.storage.database().prepare("UPDATE task_threads SET role='reader'").run();
+      await rm(again, { recursive: true, force: true });
+      await exportProject(plain.bb, plain.store, plain.project.id, again);
+      expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(32);
+    });
+
+    it("refuses an older manifest, a record with a plan, malformed actor metadata and an unsafe reason, importing nothing", async () => {
+      const f = await exemptSnapshot();
+      const record = await f.record();
+      const manifest = await f.manifest();
+      const planned = createPlanStore(f.bb.storage.database(), f.store.tasks);
+      planned.save({ taskId: f.child.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: { kind: "person", threadId: null, name: "Owner" } });
+      const withPlan = JSON.parse(JSON.stringify(planned.capture(f.child.id)));
+      const attempts: Array<[string, () => Promise<void>, RegExp]> = [
+        ["v32", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 32 })); }, /requires archive v33/],
+        ["a plan", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: withPlan })); }, /exemption and a plan/],
+        ["actor", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, byThreadId: "someone" } })); }, /malformed plan exemption/],
+        ["secret", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, reason: "ghp_" + "a".repeat(36) } })); }, /malformed plan exemption/],
+        ["lines", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, reason: "two\nlines" } })); }, /malformed plan exemption/],
+        ["empty", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, reason: " " } })); }, /malformed plan exemption/],
+        ["time", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, at: "yesterday" } })); }, /malformed plan exemption/],
+        ["extra field", async () => { await writeFile(f.recordPath, jsonText({ ...record, planExemption: { ...record.planExemption, active: true } })); }, /active|Unrecognized/],
+        ["policy", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, project: { ...manifest.project, planExemptionPolicy: "manager" } })); }, /planExemptionPolicy|Unrecognized/],
+      ];
+      for (const [name, change, message] of attempts) {
+        await writeFile(f.manifestPath, jsonText(manifest));
+        await writeFile(f.recordPath, jsonText(record));
+        await change();
+        const target = setup();
+        await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+        expect(target.store.tasks.listProjects(), name).toEqual([]);
+      }
+    });
+
+    it("leaves local records alone for an older snapshot, replaces them for v33, and lets an imported plan end the exemption", async () => {
+      const f = await exemptSnapshot();
+      const target = setup();
+      await importProject(target.bb, target.store, f.out, false);
+      exempt(target.bb, f.child.id, "local only");
+      // A v30 snapshot of the same project says nothing about exemptions.
+      const older = await seed();
+      const olderOut = join(await directory(), "older");
+      await exportProject(older.bb, older.store, older.project.id, olderOut);
+      const olderTarget = setup();
+      await importProject(olderTarget.bb, olderTarget.store, olderOut, false);
+      exempt(olderTarget.bb, older.task.id, "kept");
+      await importProject(olderTarget.bb, olderTarget.store, olderOut, true);
+      expect(recordsOf(olderTarget.bb)).toEqual([{ task_id: older.task.id, reason: "kept", by_thread_id: "thr_manager" }]);
+      // A v33 snapshot is the whole truth: a card without a record has none afterwards.
+      await importProject(target.bb, target.store, f.out, true);
+      expect(recordsOf(target.bb)).toEqual([{ task_id: f.task.id, reason: "small change", by_thread_id: "thr_manager" }]);
+      // An older snapshot that carries a plan for the card ends a local exemption, whatever it says about exemptions.
+      const planOut = join(await directory(), "planned");
+      const holder = setup();
+      await importProject(holder.bb, holder.store, olderOut, false);
+      exempt(holder.bb, older.task.id, "will end");
+      createPlanStore(older.bb.storage.database(), older.store.tasks).save({ taskId: older.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: { kind: "person", threadId: null, name: "Owner" } });
+      await exportProject(older.bb, older.store, older.project.id, planOut);
+      expect(JSON.parse(await readFile(join(planOut, "project.json"), "utf8")).version).toBe(30);
+      await importProject(holder.bb, holder.store, planOut, true);
+      expect(recordsOf(holder.bb)).toEqual([]);
+    });
+  });
 });

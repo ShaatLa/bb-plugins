@@ -18,6 +18,7 @@ import { createStructuredStore } from "../structured/store";
 import { createPlanStore, deriveApprovedVersions } from "../plans/store";
 import { legacyRecap } from "../plans/recap";
 import { createPlanNoteStore } from "../plans/notes";
+import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } from "../plan-exemption/record";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
@@ -62,7 +63,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
-    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, ...archiveProject } = project;
+    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, ...archiveProject } = project;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId);
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
@@ -79,9 +80,11 @@ export function captureProject(
     const catalog = customCatalog(bb.storage.database(), projectId);
     const retiredLeads = store.tasks.listRetiredLeadsForProject(projectId);
     const roles = catalog !== null || projectThreads.some((thread) => thread.role !== null) || retiredLeads.length > 0;
+    // A recorded plan exemption needs v33; the policy and the grants are local and never exported.
+    const exemptions = exemptionRecordsForProject(bb.storage.database(), projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: roles ? 32 : crossCard ? 31 : 30,
+      version: exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
@@ -164,6 +167,7 @@ export function captureProject(
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
       threads: [...(threadsByTask.get(task.id) ?? [])].sort(byId),
       ...(retiredByTask.has(task.id) ? { retiredLeads: [...retiredByTask.get(task.id)!].sort(byId) } : {}),
+      ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
       aliases: (aliasesByTask.get(task.id) ?? []).map(({ prefix, number }) => ({ prefix, number })),
     }));
     return { manifest, records };
@@ -672,6 +676,8 @@ export function restoreProject(
     for (const record of records) {
       const imported = planOf(record);
       if (imported === undefined) continue;
+      // A card that arrives with a plan is no longer on the fast path, whatever the local record said.
+      if (imported) removeExemption(db, record.task.id);
       const local = plans.capture(record.task.id);
       if (planKey(local && archivePlanSchema.parse(local)) !== planKey(imported)) {
         // An older-format import of the same text and version keeps the review binding of its pending attempt.
@@ -693,6 +699,13 @@ export function restoreProject(
         plans.restore(record.task.id, { ...imported, ...keptReview, ...approved });
       }
     }
+    // v33 carries the record of every card that has one, so a card without it has none; an older snapshot leaves the local records alone.
+    if (manifest.version >= 33)
+      for (const record of records) {
+        removeExemption(db, record.task.id);
+        // A card that keeps a local plan after the import is no longer on the fast path.
+        if (record.planExemption && !hasPlan(db, record.task.id)) writeExemption(db, record.task.id, record.planExemption);
+      }
     for (const record of records) {
       const imported = notesOf(record);
       if (imported !== undefined && JSON.stringify(localNotes(record.task.id)) !== JSON.stringify(imported)) planNotes.restore(record.task.id, imported);

@@ -34,7 +34,7 @@ import {
 } from "../shared/statuses.js";
 import type { Project } from "../shared/contract.js";
 import { errorMessage } from "../shared/errors.js";
-import type { archiveSettingSchema, autoArchiveAfterDaysSchema, planningSchema, statusNotificationsSchema, staleIdleThresholdSchema } from "../shared/project-settings";
+import type { archiveSettingSchema, autoArchiveAfterDaysSchema, planExemptionPolicySchema, planningSchema, statusNotificationsSchema, staleIdleThresholdSchema } from "../shared/project-settings";
 import type { z } from "zod";
 import { NewProjectDialog } from "./manage/new-project-dialog.js";
 import { DeleteStatusDialog, type StatusDeletion } from "./status-delete-dialog.js";
@@ -427,6 +427,7 @@ type ProjectChanges = {
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
   strictPlanning?: z.infer<typeof archiveSettingSchema>;
   planning?: z.infer<typeof planningSchema>;
+  planExemptionPolicy?: z.infer<typeof planExemptionPolicySchema>;
 };
 
 /** Saves one project setting at a time; the card's save status shows the write and offers Retry when it fails. */
@@ -682,6 +683,15 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         <SwitchRow label="Plan freeze and Recap" checked={project.strictPlanning === "on"} disabled={busy}
           onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
           hint="The lead writes a Recap for you after approval; approved plans freeze." details="With this on, once a plan is approved the lead writes its Recap (what you get and see, what is out of scope, the assumptions) as a field of the plan, and the card waits on you to read it; work does not wait. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved; a full review, and an updated Recap)." />
+      ) : null}
+      {planning === "required" ? (
+        <SelectRow label="Plan exemption" value={project.planExemptionPolicy ?? "off"} disabled={busy} onChange={(value) => void update({ planExemptionPolicy: value })}
+          options={[["off", "Nobody"], ["manager", "Manager"], ["lead_or_manager", "Lead or manager"]]}
+          hint="Who may let a card without a plan start work."
+          details={<>
+            <p>A card with an exemption can enter In Progress and In Review without an approved plan; Done still needs an approving review or passing QA. The first plan saved on the card ends its exemption.</p>
+            <p>The manager (or the card's active lead) records it with a reason, and it shows on the card and in its history. Nobody keeps every card on the plan requirement. Only you change this setting.</p>
+          </>} />
       ) : null}
       {planning !== "off" ? (
         <SwitchRow label="Archive the plan reviewer after approval" checked={(project.archiveReviewerOnApproval ?? "on") === "on"} disabled={busy}

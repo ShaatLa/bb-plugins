@@ -323,6 +323,35 @@ export function planCommands(deps: PlanCliDeps) {
         });
       },
     }),
+    "plan exemption": cliCommand({
+      summary: "Fast path: record (--set) or clear (--clear) that a card without a plan may enter In Progress and In Review; with neither, print its record",
+      description: "Needs a one-use authorization prepared with the work_board_authorize_plan_exemption tool by the project's manager (or the card's active lead, when the owner's planExemptionPolicy allows it). The first plan saved on the card clears the exemption. Done keeps its approval or QA evidence rule.",
+      positionals: [deps.keyPositional],
+      options: {
+        set: { type: "boolean", description: "Record the exemption" },
+        clear: { type: "boolean", description: "Clear the exemption" },
+        reason: { type: "string", placeholder: "text", description: "Why, one line of at most 512 bytes (required with --set or --clear)" },
+        authorization: { type: "string", placeholder: "id", description: "The one-use authorization prepared with the work_board_authorize_plan_exemption tool" },
+        ...common,
+      },
+      constraints: [{ kind: "at-most-one", options: ["set", "clear"] }],
+      run(input) {
+        return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          if (!input.options.set && !input.options.clear) {
+            if (input.options.reason !== undefined || input.options.authorization !== undefined) return fail("--reason and --authorization apply to --set or --clear; give one of them", "invalid_option");
+            const record = task.planExemption ?? null;
+            if (input.options.json) return JSON.stringify({ taskKey: task.key, planExemption: record });
+            return record ? `${task.key} plan exemption: ${record.active ? "active" : "inactive"} · ${record.reason} · @thread:${record.byThreadId} · ${record.at}` : `${task.key} has no plan exemption`;
+          }
+          if (input.options.reason === undefined) return fail("--reason is required with --set and --clear", "missing_required");
+          if (!input.options.authorization) return fail("--authorization is required: prepare one with the work_board_authorize_plan_exemption tool", "missing_required");
+          const { task: updated } = tasksRpcContract.setTaskPlanExemption.output.parse(await domain.setTaskPlanExemption({ taskId: task.id, enabled: input.options.set === true, reason: input.options.reason, authorization: input.options.authorization }));
+          if (input.options.json) return JSON.stringify({ taskKey: updated.key, planExemption: updated.planExemption ?? null });
+          return input.options.set ? `${updated.key} plan exemption recorded` : `${updated.key} plan exemption cleared`;
+        });
+      },
+    }),
     "plan log": cliCommand({
       summary: "List plan versions: who changed what and how much",
       positionals: [deps.keyPositional],

@@ -3229,6 +3229,7 @@ export function registerTasksCli(
                     labels.map((label) => label.name).join(", ") || "-",
                   ],
                   ["Plan", taskPlan ? `v${taskPlan.version} · ${taskPlan.state}${taskPlan.paused ? " · waiting for the owner's decision" : ""}${taskPlan.noteCounts.open ? ` · ${taskPlan.noteCounts.open} open note${taskPlan.noteCounts.open === 1 ? "" : "s"}` : ""} · reviewer ${taskPlan.reviewer.threadId ?? "owner"} · bb work-board plan show ${task.key}` : planning === "off" ? "planning is off for this project" : "-"],
+                  ...(task.planExemption ? [["Plan exemption", `${task.planExemption.active ? "active" : "inactive"} · ${task.planExemption.reason} · @thread:${task.planExemption.byThreadId} · ${task.planExemption.at}`] as const] : []),
                   ["Created", task.createdAt],
                   ["Updated", task.updatedAt],
                 ]),

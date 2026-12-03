@@ -1,4 +1,5 @@
 import { logReceiptChange } from "../checks/receipt-log";
+import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
@@ -295,17 +296,16 @@ export function publishCommentsChanged(bb: BbPluginApi, taskId: string): void {
 }
 
 function apiTask(store: TasksApiStore, task: StoredTask): Task {
-  return {
-    ...task,
-    labelIds: store.taskLabelIds([task.id]).get(task.id) ?? [],
-  };
+  return apiTasks(store, [task])[0]!;
 }
 
 function apiTasks(store: TasksApiStore, tasks: StoredTask[]): Task[] {
   const labelsByTask = store.taskLabelIds(tasks.map((task) => task.id));
+  const exemptions = store.tasks.planExemptions(tasks);
   return tasks.map((task) => ({
     ...task,
     labelIds: labelsByTask.get(task.id) ?? [],
+    ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
   }));
 }
 
@@ -1168,6 +1168,17 @@ export function registerHandlers(
       return { ...saved, scopeChange: { notice } };
     },
     setPlanRecap: ({ taskId, body, author }) => planWrite(() => plans.setRecap(taskId, body, author)),
+    async setTaskPlanExemption({ taskId, enabled, reason, authorization }) {
+      const task = store.tasks.getTask(taskId);
+      if (!task) throw new Error(`Task not found: ${taskId}`);
+      // The host is asked about the card's current lead here, outside the write; the write decides on that answer.
+      const lead = activeLeadOf(bb.storage.database(), task.id);
+      const confirmedLead = lead && await sessionAvailable(bb, lead) ? lead : null;
+      store.transaction(() => setPlanExemption(bb.storage.database(), { task, enabled, reason, authorization, confirmedLead, store: store.tasks }));
+      publishTasksChanged(bb, task.id, task.projectId);
+      publishCommentsChanged(bb, task.id);
+      return { task: apiTask(store, store.tasks.getTask(task.id)!) };
+    },
     acknowledgePlanRecap: ({ taskId, revision, author }) => {
       const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author));
       return result.ok ? { ok: true as const, plan: result.plan } : result;
@@ -1347,6 +1358,7 @@ export function registerHandlers(
       if (project.doneRequiresReview !== before?.doneRequiresReview) bb.log.info(`done after review for ${project.prefix}: ${before?.doneRequiresReview} → ${project.doneRequiresReview}`);
       if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
       if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
+      if ((project.planExemptionPolicy ?? "off") !== (before?.planExemptionPolicy ?? "off")) bb.log.info(`plan exemption policy for ${project.prefix}: ${before?.planExemptionPolicy ?? "off"} → ${project.planExemptionPolicy}`);
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);

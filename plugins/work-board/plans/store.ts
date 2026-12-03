@@ -1,4 +1,5 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { removeExemption } from "../plan-exemption/record";
 import type { TasksStore } from "../db";
 import { RECAP_MAX_BYTES, type PlanAuthor, type PlanRecap, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
 import { assertNoSecrets } from "../shared/secret-guard.js";
@@ -334,6 +335,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
        ON CONFLICT (task_id) DO UPDATE SET version = excluded.version, body = excluded.body, state = excluded.state,
          updated_at = excluded.updated_at, author_kind = excluded.author_kind, author_thread = excluded.author_thread, author_name = excluded.author_name`,
     ).run(input.taskId, version, body, state, createdAt, by.kind, by.threadId, by.name);
+    // The first saved plan ends the fast path: the record goes with the plan, in this same write (a failed save never reaches here).
+    const exemption = current ? null : removeExemption(db, input.taskId);
+    if (exemption) comment(input.taskId, by, `Plan exemption cleared: the first plan (v1) was saved (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})`);
     // Every scope change moves scope_changed_at to the latest one.
     if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ? WHERE task_id = ?").run(createdAt, input.taskId);
     syncPlanDebt(db, input.taskId);

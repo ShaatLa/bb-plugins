@@ -12,7 +12,7 @@ import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -368,6 +368,8 @@ export const projectSchema = z
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
+    /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
+    planExemptionPolicy: planExemptionPolicySchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -403,6 +405,8 @@ export const taskSchema = z
     createdAt: z.string(),
     updatedAt: z.string(),
     labelIds: z.array(idSchema),
+    /** Present only while the card is recorded as using the fast path; `active` is false when the project's policy is off or the card has a plan. */
+    planExemption: z.object({ reason: z.string(), byThreadId: z.string(), at: z.string(), active: z.boolean() }).strict().optional(),
   })
   .strict();
 
@@ -696,6 +700,8 @@ const updateProjectInputSchema = z
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
+    /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
+    planExemptionPolicy: planExemptionPolicySchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -718,6 +724,7 @@ const updateProjectInputSchema = z
       input.archiveReviewerOnApproval !== undefined ||
       input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||
+      input.planExemptionPolicy !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||
@@ -1615,6 +1622,11 @@ export const tasksRpcContract = {
       z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, revision: z.number().int().min(1) }).strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
+  },
+  // Records (enabled) or clears a card's plan exemption with the one-use authorization a manager or lead prepared for exactly this change.
+  setTaskPlanExemption: {
+    input: z.object({ taskId: idSchema, enabled: z.boolean(), reason: z.string(), authorization: z.string().min(1) }).strict(),
+    output: z.object({ task: taskSchema }).strict(),
   },
   // The owner marks a revision of the Recap as read; an agent author and a stale revision are refused.
   acknowledgePlanRecap: {

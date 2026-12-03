@@ -18,6 +18,7 @@ import { registerDelegation } from "./delegate";
 import { registerLifecycle } from "./lifecycle";
 import { registerPrContributorTool } from "./review-gate/contributor-tool";
 import { registerSessionRoleAuthorizeTool } from "./session-roles/tool";
+import { registerPlanExemptionAuthorizeTool } from "./plan-exemption/tool";
 import { TASK_LINK_INSTRUCTIONS } from "./shared/task-link";
 import { registerMentions } from "./mentions";
 import { planDebtService } from "./plan-debt/service";
@@ -69,6 +70,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Optional self-declaration of PR contribution. No `agents.configure` here on purpose: a configure callback would replace the plugin's skill selection.
   registerPrContributorTool(bb, store);
   registerSessionRoleAuthorizeTool(bb, store);
+  registerPlanExemptionAuthorizeTool(bb, store);
   // Read when a provider session starts, so only threads started or resumed after install see it.
   bb.agents.contributeInstructions(({ projectId }) =>
     store.tasks.listProjects().some((project) => project.linkedBbProjectId === projectId)

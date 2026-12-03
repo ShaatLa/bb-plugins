@@ -1508,6 +1508,15 @@ export const MIGRATIONS = [
      reason TEXT NOT NULL CHECK (reason IN ('archived', 'deleted', 'missing', 'released')),
      UNIQUE (task_id, thread_id)
    );`,
+  // Who may record that a card without a plan uses the fast path (owner's project setting; off keeps every refusal as it was).
+  `ALTER TABLE projects ADD COLUMN plan_exemption_policy TEXT NOT NULL DEFAULT 'off' CHECK (plan_exemption_policy IN ('off', 'manager', 'lead_or_manager'));`,
+  // The optional per-card record of that exemption; the first saved plan of the card deletes it.
+  `CREATE TABLE IF NOT EXISTS task_plan_exemptions (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     reason TEXT NOT NULL,
+     by_thread_id TEXT NOT NULL CHECK (by_thread_id GLOB 'thr_*'),
+     at TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

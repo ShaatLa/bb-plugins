@@ -15,7 +15,8 @@ import { copyPrEvidence } from "../review-gate/authors";
 import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, ReviewGateRefused, type GateDecision, type GateResult } from "../review-gate/gate";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { exemptionViews, exemptStatuses, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
+import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -110,6 +111,7 @@ interface ProjectRow {
   archive_reviewer_on_approval: string;
   notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
+  plan_exemption_policy: string;
   planning: string | null;
   plan_flags_initialized: number;
   planning_changed_at: string | null;
@@ -431,6 +433,7 @@ function projectFromRow(row: ProjectRow): Project {
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
+    planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
     planningChangedAt: row.planning_changed_at,
@@ -997,6 +1000,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         planningChanged ? (current.planning ?? "off") : (current.planningPrevious ?? null),
         id,
       );
+      if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
 
       const ids = new Set(statuses.map((status) => status.id));
       // Archived cards count too: the query takes every card of the project.
@@ -1653,6 +1657,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function gateRefusal(task: Task, status: string, source: Project, destination: Project): string | null {
     if (destination.planning !== "required" || task.type === "epic" || inWorkZone(source, task.status) || !inWorkZone(destination, status)) return null;
     const project = destination;
+    // A recorded exemption admits a card of the same project to In progress or In review only; a card moving between projects never brings it along.
+    if (source.id === destination.id && exemptStatuses(destination).includes(status) && planExemptionActive(db, task, destination)) return null;
     const target = statusLabel(status, project.statuses);
     const plan = db.prepare<[string], { version: number; state: PlanState }>("SELECT version, state FROM task_plans WHERE task_id = ?").get(task.id);
     return plan ? planGateRefusal(task.key, plan, target) : noPlanGateRefusal(task.key, target);
@@ -1695,6 +1701,14 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return reviewGate(task, target, project, source, context)?.refusal ?? null;
   }
 
+  /** The plan exemption records of these cards (only cards that have one), with whether each acts now. */
+  function planExemptions(tasks: readonly Task[]): Map<string, PlanExemptionView> {
+    const projects = new Map<string, Project | undefined>();
+    return exemptionViews(db, tasks, (projectId) => {
+      if (!projects.has(projectId)) projects.set(projectId, getProject(projectId));
+      return projects.get(projectId);
+    });
+  }
   function planGate(task: Task, status: string): string | null {
     const project = requireProject(task.projectId);
     return gateRefusal(task, status, project, project);
@@ -1956,6 +1970,9 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           updatedAt,
           task.id,
         );
+        // The exemption was granted for the source tracker's policy; it does not follow the card.
+        const exemption = removeExemption(db, task.id);
+        if (exemption) createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption cleared: ${task.key} moved to ${target.prefix} (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})` });
         clearTaskLabels.run(task.id);
         for (const label of sourceLabels) {
           const row = targetLabelByName.get(target.id, label.name);
@@ -3008,6 +3025,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     onClosure: (listener: (closureId: string) => void) => { closureListener = listener; },
     onEpicMoved: (listener: (move: { epicId: string; commentId: string; projectId: string }) => void) => { epicMoveListener = listener; },
     planGate,
+    planExemptions,
     reviewGateRefusal,
     reviewGate,
     reviewGateApplies,

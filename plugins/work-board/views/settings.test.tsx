@@ -544,6 +544,31 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
   } finally { cleanup(); await harness.dispose(); }
 });
 
+it("lets the owner choose who may record a plan exemption, only while planning is required", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
+    store.tasks.updateProject(alpha.id, { planning: "optional" });
+    registerTasksApi(bb, store);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const region = () => within(settings.getByRole("region", { name: "Planning" }));
+    await settings.findByRole("combobox", { name: "Mode" });
+    expect(region().queryByRole("combobox", { name: "Plan exemption" })).toBeNull();
+    fireEvent.click(region().getByRole("combobox", { name: "Mode" }));
+    fireEvent.click(await settings.findByRole("option", { name: "Required" }));
+    const policy = async () => region().findByRole("combobox", { name: "Plan exemption" });
+    expect((await policy()).textContent).toContain("Nobody");
+    expect(store.tasks.getProject(alpha.id)?.planExemptionPolicy).toBe("off");
+    for (const [label, value] of [["Lead or manager", "lead_or_manager"], ["Manager", "manager"], ["Nobody", "off"]] as const) {
+      fireEvent.click(await policy());
+      fireEvent.click(await settings.findByRole("option", { name: label }));
+      await waitFor(() => expect(store.tasks.getProject(alpha.id)?.planExemptionPolicy).toBe(value));
+    }
+  } finally { cleanup(); await harness.dispose(); }
+});
+
 it("lets the owner switch the two thread-archive settings, each in its own section", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

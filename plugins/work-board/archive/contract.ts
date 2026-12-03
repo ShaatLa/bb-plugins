@@ -1,4 +1,5 @@
 import { gitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared/git-sync";
+import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
 import {
@@ -64,9 +65,10 @@ export const archiveProjectSchema = z
       z.literal(30),
       z.literal(31),
       z.literal(32),
+      z.literal(33),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ checkReceipt: true }).extend({ specLabels: z.array(z.string()).optional() }),
+    project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true }).extend({ specLabels: z.array(z.string()).optional() }),
     gitSync: gitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
@@ -127,7 +129,7 @@ export const archivePlanNoteSchema = planNoteSchema.omit({ taskId: true });
 
 export const archiveTaskSchema = z
   .object({
-    task: taskSchema.extend({
+    task: taskSchema.omit({ planExemption: true }).extend({
       ordinaryVisible: z.boolean().optional(),
       scheduledRole: z.enum(["template", "recurring_run", "one_time_run"]).optional(),
     }).transform(({ ordinaryVisible, scheduledRole, ...task }) => task),
@@ -178,6 +180,8 @@ export const archiveTaskSchema = z
     threads: z.array(taskThreadSchema.omit({ role: true, historicalLead: true }).extend({ role: roleKeySchema.nullable().optional(), historicalLead: z.boolean().optional() }).strict()),
     // v32: leads whose link automatic cleanup removed (history only), written only for a task that has some; a snapshot without the field leaves the local ones alone.
     retiredLeads: z.array(retiredLeadSchema).optional(),
+    // v33: the card's plan exemption record, written only for a card that has one (a card with a plan never has one); the project policy is local and not exported.
+    planExemption: z.object({ reason: z.string(), byThreadId: z.string(), at: z.string() }).strict().optional(),
     aliases: z.array(
       z
         .object({
@@ -284,6 +288,11 @@ export function validateArchive(archive: ProjectArchive): void {
   for (const record of records) {
     if (manifest.version < 32 && record.threads.some((thread) => thread.role !== undefined || thread.historicalLead !== undefined)) throw new Error("Session roles require archive v32");
     if (manifest.version < 32 && record.retiredLeads !== undefined) throw new Error("Retired leads require archive v32");
+    if (record.planExemption) {
+      if (manifest.version < 33) throw new Error("A plan exemption requires archive v33");
+      if (record.plan) throw new Error(`Task ${record.task.id} has a plan exemption and a plan; the first plan ends the exemption`);
+      if (!isSafeExemptionRecord(record.planExemption)) throw new Error(`Task ${record.task.id} has a malformed plan exemption record`);
+    }
     for (const lead of record.retiredLeads ?? []) {
       if (lead.taskId !== record.task.id) throw new Error(`Retired lead ${lead.id} belongs to another task than ${record.task.id}`);
       if (record.threads.some((thread) => thread.threadId === lead.threadId)) throw new Error(`Task ${record.task.id} lists session ${lead.threadId} as attached and as a retired lead`);

@@ -46,6 +46,7 @@ export interface Project {
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
+  planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
   planningChangedAt?: ProjectContract["planningChangedAt"];
@@ -205,6 +206,7 @@ export interface UpdateProjectInput {
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
+  planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   planning?: ProjectContract["planning"];
   name?: string;
   prefix?: string;
