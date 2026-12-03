@@ -71,6 +71,10 @@ const rawCheckRun = z.object({
 const rawStatus = z.object({ context: z.string(), state: z.string(), target_url: z.string().url().nullable() });
 const statusState = (state: string): CheckState =>
   state === "success" ? "passed" : ["error", "failure"].includes(state) ? "failed" : "pending";
+/** Open PRs and the recently updated ones of a repository; `complete` is true only for a scan that reached the end of both listings. */
+export type Discovery = z.infer<typeof pull>[] & { complete?: boolean; requests?: number; error?: unknown };
+// The listing bound: 100 pages of 100, per listing.
+const DISCOVERY_PAGES = 100;
 export type RequiredRule = { context: string; appId: number | null };
 /** One required-check rule set for a PR's CI wait; `required` is null when GitHub would not say. */
 export type CiState = {
@@ -133,6 +137,8 @@ export function createGithubClient(options: {
   const signal = AbortSignal.any([options.signal, runSignal]);
   // Page promises belong to one run and credential so cancellation and accounts stay isolated.
   const branchPages = new Map<string, Promise<unknown>>();
+  // Every request this client sent (a redirect hop counts), for the pass report.
+  let requestCount = 0;
   async function request(path: string, body?: unknown, suppliedToken?: { value: string | undefined }): Promise<unknown> {
     if (Date.now() < retryAt)
       throw priority === "background" ? new GithubDeferred(retryAt, "rate limited") : new GithubError(429, "GitHub rate limit: retry later");
@@ -151,6 +157,7 @@ export function createGithubClient(options: {
     for (let redirect = 0; redirect < 4; redirect++) {
       const admitted = await guard.acquire(quota, priority, signal);
       if (!admitted.ok) throw new GithubDeferred(admitted.until, admitted.reason);
+      requestCount++;
       const hop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
       try {
         // The attempt ends with its signal even if a fetcher ignores it, so a hung probe never holds the quota guard.
@@ -389,32 +396,35 @@ export function createGithubClient(options: {
       runs,
     };
   }
-  async function discover(repository: string, days: number) {
+  /**
+   * Open PRs of any age plus the PRs updated since the cutoff. A scan that hits the page bound or fails after reading
+   * something still returns what it found, with `complete` false: absence from it proves nothing.
+   * `requests` counts the listing pages read, for the pass report.
+   */
+  async function discover(repository: string, days: number): Promise<Discovery> {
     const rows = new Map<number, z.infer<typeof pull>>();
-    for (const raw of await pages(
-      `/repos/${repository}/pulls?state=open&sort=created&direction=asc`,
-    )) {
-      const value = pull.parse(raw);
-      rows.set(value.number, value);
-    }
+    // One cutoff per scan, so every page is judged against the same instant.
     const cutoff = new Date(Date.now() - days * 86400000).toISOString();
-    for (let page = 1; page <= 20; page++) {
-      const batch = z
-        .array(pull)
-        .parse(
-          await request(
-            `/repos/${repository}/pulls?state=all&sort=updated&direction=desc&per_page=100&page=${page}`,
-          ),
-        );
-      for (const value of batch)
-        if (value.updated_at >= cutoff) rows.set(value.number, value);
-      if (batch.length < 100 || batch.at(-1)!.updated_at < cutoff)
-        return [...rows.values()];
+    let complete = true, failure: unknown, requests = 0;
+    const scan = async (query: string, keep: (value: z.infer<typeof pull>) => boolean, last: (batch: z.infer<typeof pull>[]) => boolean) => {
+      for (let page = 1; ; page++) {
+        if (page > DISCOVERY_PAGES) { complete = false; return; }
+        requests++;
+        const batch = z.array(pull).parse(await request(`/repos/${repository}/pulls?${query}&per_page=100&page=${page}`));
+        for (const value of batch) if (keep(value)) rows.set(value.number, value);
+        if (batch.length < 100 || last(batch)) return;
+      }
+    };
+    try {
+      await scan("state=open&sort=created&direction=asc", () => true, () => false);
+      await scan("state=all&sort=updated&direction=desc", (value) => value.updated_at >= cutoff, (batch) => batch.at(-1)!.updated_at < cutoff);
+    } catch (error) {
+      // An abort is the caller's stop, and a scan that read nothing has no partial result to give.
+      if (signal.aborted || !rows.size) throw error;
+      complete = false;
+      failure = error;
     }
-    throw new GithubError(
-      422,
-      "Discovery window exceeds 2000 PRs; narrow the lookback",
-    );
+    return Object.assign([...rows.values()], { complete, requests, ...(failure === undefined ? {} : { error: failure }) });
   }
   async function branchPage(path: string) {
     signal.throwIfAborted();
@@ -831,7 +841,7 @@ export function createGithubClient(options: {
   async function compareStatus(repository: string, base: string, head: string) {
     return z.object({ status: z.string() }).parse(await request(`/repos/${repository}/compare/${base}...${head}`)).status;
   }
-  return { discover, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
+  return { discover, requests: () => requestCount, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
   }
   return { ...withSignal(options.signal), withSignal, quota: guard };
 }
@@ -845,4 +855,4 @@ export type QueueRemoval = { id: string; createdAt: string; reason: string | nul
 export type DeployRun = { id: number; workflowId: number; name: string | null; headSha: string; headBranch: string | null; event: string; status: string; conclusion: string | null; createdAt: string; updatedAt: string | null; attempt: number };
 type FullClient = ReturnType<typeof createGithubClient>;
 /** The PR-event lookups are optional so a client that lacks them (an older test double) reads as "unavailable". */
-export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;
+export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "requests" | "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;

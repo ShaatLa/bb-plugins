@@ -60,7 +60,8 @@ const snapshot = (repository = "example/service", number = 42) =>
     unresolvedThreads: null,
     coverage: [],
   });
-function setup() {
+// Most tests model a slow read by moving the clock inside the mock, which only adds up when reads run one at a time.
+function setup(snapshotReads = 1) {
   const host = createFakePluginHost({ pluginId: "work-board" });
   hosts.push(host);
   const store = createStore(host.bb);
@@ -71,7 +72,7 @@ function setup() {
       snapshot(repository, number),
     ),
   };
-  const service = gitSyncService(host.bb, store, client);
+  const service = gitSyncService(host.bb, store, client, { snapshotReads });
   registerTasksApi(host.bb, store);
   registerTasksCli(host.bb, store, { name: "Work Board", version: "0.9.0" });
   const project = store.tasks.createProject({
@@ -1256,9 +1257,13 @@ it("orders a forced pass by last attempt with open PRs first, so history does no
     await f.service.syncProject(f.project.id, true);
     passes.push(fetched(f));
   }
-  for (const numbers of passes) expect(numbers.slice(0, 2)).toEqual([42, 43]);
-  expect(new Set(passes.flat())).toEqual(new Set([42, 43, 50, 60, 61]));
+  // The first pass starts a cohort of all five and reads open work first; the next one finishes the cohort without rereading it;
+  // the third starts a new cohort, so open work leads again.
+  expect(passes[0]!.slice(0, 2)).toEqual([42, 43]);
   expect(passes[0]![2]).toBe(60);
+  expect(new Set(passes[1])).toEqual(new Set([50, 61]));
+  expect(passes[2]!.slice(0, 2)).toEqual([42, 43]);
+  expect(new Set(passes.slice(0, 2).flat())).toEqual(new Set([42, 43, 50, 60, 61]));
 });
 
 it("stops starting PRs at the budget, publishes what it committed and reports a deferral as ok", async () => {
@@ -1502,10 +1507,10 @@ it("promotes terminal history in bounded time under repeated saturated forced pa
     await f.service.syncProject(f.project.id, true);
     passes.push(fetched(f));
   }
-  // Open work fills the first passes; the terminal PR left unread since pass 1 goes first once it has waited 15 min.
+  // Open work fills the first pass; the cohort keeps the terminal PR it left unread, so the next pass reads it, not a third of the history again.
   expect(passes[0]).toEqual([42, 43, 44]);
-  expect(passes.findIndex((numbers) => numbers.includes(60))).toBe(3);
-  expect(passes[3]![0]).toBe(60);
+  expect(passes[1]).toEqual([60]);
+  expect(passes[2]).toEqual([42, 43, 44]);
 });
 
 it("keeps an old closed PR on its plain hourly due time, without the settled spread", async () => {
@@ -1559,10 +1564,9 @@ it("starts the forced wait when the queue is built, so a pass cut by the hard de
     await f.service.syncProject(f.project.id, true);
     passes.push(fetched(f));
   }
-  // Waiting since the cut pass at 0 min, it goes first at 15 min although open work filled the passes between.
+  // The cut pass keeps its cohort: open work fills the next pass and the unread terminal PR is read in the one after.
   expect(passes[0]).not.toContain(60);
-  expect(passes[1]).not.toContain(60);
-  expect(passes[2]![0]).toBe(60);
+  expect(passes[1]).toEqual([60]);
 });
 
 it("drops the forced wait of a PR that leaves eligibility, so re-linking it starts a fresh wait", async () => {

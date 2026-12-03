@@ -41,10 +41,20 @@ const SYNC_BUDGET_MS = SYNC_DEADLINE_MS - 60_000;
 const LEAD_MS = 15 * 60_000;
 // One budget per run for the post-merge sweep, shared by every project, so the next run's PR refresh is never held.
 const SWEEP_BUDGET_MS = 45_000;
+// Snapshot reads of one project in flight at once; commits still happen in due order, one read per PR.
+const SNAPSHOT_READS = 4;
 
 /** `failures`: required PR snapshot requests that failed for a non-permission reason; `tolerated`: optional lookups and permission refusals. */
-type SyncResult = { checked: number; errors: string[]; deferred: number; failures: number; tolerated: number; timedOut: boolean };
+type SyncResult = { checked: number; errors: string[]; deferred: number; failures: number; tolerated: number; timedOut: boolean; report?: PassReport };
+/** The forced refresh of a project in progress: `members` is every PR it ever held, `remaining` the unread ones. */
+type Cohort = { fingerprint: string; startedAt: number; members: Set<string>; remaining: Set<string> };
+// A cohort older than this is dropped, so a manual Sync long after an unfinished one reads fresh data.
+const COHORT_TTL_MS = 60 * 60_000;
+/** Where a pass spent its time and requests; counts and times only. */
+type PassReport = { phases: Record<string, number>; listingRequests: number; requests: number | undefined; eligible: number; pruned: number };
 
+/** `snapshotReads`: how many PR snapshot reads of one project may be in flight at once. */
+type ServiceOptions = { snapshotReads?: number };
 const services = new WeakMap<
   TasksApiStore,
   ReturnType<typeof createGitSyncService>
@@ -53,10 +63,11 @@ export function gitSyncService(
   bb: BbPluginApi,
   store: TasksApiStore,
   clientOverride?: GithubClient,
+  options?: ServiceOptions,
 ) {
   let service = services.get(store);
   if (!service) {
-    service = createGitSyncService(bb, store, clientOverride);
+    service = createGitSyncService(bb, store, clientOverride, options);
     services.set(store, service);
   }
   return service;
@@ -65,7 +76,9 @@ export function createGitSyncService(
   bb: BbPluginApi,
   store: TasksApiStore,
   clientOverride?: GithubClient,
+  options: ServiceOptions = {},
 ) {
+  const snapshotReads = options.snapshotReads ?? SNAPSHOT_READS;
   const db = bb.storage.database();
   const data = createGitSyncStore(db);
   const events = prEventService(bb, store.tasks);
@@ -94,6 +107,9 @@ export function createGitSyncService(
   const deadlineWarnings = new Map<string, number>();
   // When a forced pass first left a PR unread, by project and PR, so repeated forced passes promote it in bounded time.
   const forcedWaiting = new Map<string, number>();
+  // The unfinished part of a forced refresh, by project: a forced pass works through it across budget stops instead of rereading
+  // what an earlier pass of the same cohort already read. It is rebuilt when it drains or the configuration changes.
+  const forcedCohorts = new Map<string, Cohort>();
   // PRs a manual link asked to have read first, by project. A pass takes the whole set when it starts, so a request expedites at most one pass.
   const requested = new Map<string, Set<string>>();
   // A refresh that arrived during a pass, or after it, runs as one ordinary pass; its own errors are logged, never thrown.
@@ -172,7 +188,20 @@ export function createGitSyncService(
     const client = clientOverride ?? github.withSignal(run.signal, force ? "foreground" : "background");
     const urgent = force ? client : clientOverride ?? github.withSignal(run.signal, "foreground");
     const startedAt = Date.now();
-    let phase = "start";
+    let phase = "start", phaseAt = startedAt, listingRequests = 0, eligible = 0, pruned = 0;
+    const timings: Record<string, number> = {};
+    // Time is charged to the phase it was spent in, whichever way the pass ends.
+    const enter = (next: string) => {
+      const at = Date.now();
+      timings[phase] = (timings[phase] ?? 0) + at - phaseAt;
+      phase = next;
+      phaseAt = at;
+    };
+    let cohort: Cohort | undefined;
+    // Gives back the attempt bookkeeping of reads that never committed. It runs once, from whichever ends the pass first: the pass itself
+    // or the hard deadline, which frees the project for the next pass before the abandoned operation unwinds, so a late cleanup must not write.
+    let released = false;
+    let releaseReads: (abandoned: boolean) => void = () => { released = true; };
     let fingerprint: string | undefined;
     let checked = 0, deferred = 0, failures = 0, tolerated = 0, filesChanged = false, published = false;
     const errors: string[] = [];
@@ -189,7 +218,10 @@ export function createGitSyncService(
       Boolean(store.tasks.getProject(projectId)) &&
       JSON.stringify(data.config(projectId)) === fingerprint;
     const current = () => live() && !run.signal.aborted;
-    const finish = (extra: string[] = []): SyncResult => ({ checked, errors: [...new Set([...extra, ...errors])], deferred, failures, tolerated, timedOut: false });
+    const finish = (extra: string[] = []): SyncResult => {
+      enter(phase);
+      return { checked, errors: [...new Set([...extra, ...errors])], deferred, failures, tolerated, timedOut: false, report: { phases: { ...timings }, listingRequests, requests: client.requests?.(), eligible, pruned } };
+    };
     const flush = () => {
       if (published || !live()) return;
       published = true;
@@ -240,13 +272,16 @@ export function createGitSyncService(
         }
         return ids;
       };
-      phase = "title discovery";
+      enter("title discovery");
+      // Repositories whose scan reached the end of both listings: only these can show that a PR is outside the window.
+      const inventory = new Map<string, Set<string>>();
       if (config.titleDiscovery)
         for (const repository of config.repositories) {
           try {
             const key = `${repository}:${config.lookbackDays}`;
-            let scan = discovery.get(key);
+            let scan = discovery.get(key), mine = false;
             if (!scan || Date.now() - scan.at > 30_000) {
+              mine = true;
               scan = {
                 at: Date.now(),
                 promise: client.discover(repository, config.lookbackDays),
@@ -261,6 +296,18 @@ export function createGitSyncService(
             for (const pr of pulls)
               for (const taskId of referencedTaskIds(pr.title))
                 discovered(taskId, pr.html_url, "title");
+            // Only a scan this pass started cost requests here; a shared one was paid for by the pass that began it.
+            if (mine) listingRequests += pulls.requests ?? 0;
+            if (pulls.complete === true) inventory.set(repository, new Set(pulls.map((pr) => prIdentity({ repository, number: pr.number }))));
+            else if (pulls.complete === false) {
+              // What was found is kept; the part not scanned is reported, and proves nothing about absence.
+              if (pulls.error !== undefined) discovery.delete(key);
+              if (pulls.error instanceof GithubDeferred) paused ??= pulls.error;
+              else {
+                tolerated++;
+                errors.push(pulls.error === undefined ? `${repository}: Discovery stopped at its page bound; older PRs in the window were not scanned` : report(repository, pulls.error));
+              }
+            }
           } catch (error) {
             if (!current()) return finish();
             discovery.delete(`${repository}:${config.lookbackDays}`);
@@ -279,7 +326,7 @@ export function createGitSyncService(
         ).all(projectId);
         for (const row of evidence) discovered(row.taskId, `https://github.com/${config.repositories[0]}/pull/${row.pr}`, "evidence");
       }
-      phase = "worker thread lookup";
+      enter("worker thread lookup");
       // Resolve each attached thread once, in bounded batches, while retaining persistent links on failure.
       const links = store.tasks.listTaskThreadsForTasks(tasks.map((task) => task.id));
       const ids = [...new Set(links.map((link) => link.threadId))];
@@ -304,7 +351,7 @@ export function createGitSyncService(
         environmentTasks.set(environmentId, members);
       }
       if (!current()) return finish();
-      phase = "environment PR read";
+      enter("environment PR read");
       const lookups = await environmentPullRequests(bb, environmentTasks.keys(), () => current());
       if (!current()) return finish();
       const references = new Map<string, Promise<string>>();
@@ -332,7 +379,7 @@ export function createGitSyncService(
           /* Environment discovery is optional; direct PR links keep working. */
         }
       }
-      phase = "PR snapshots";
+      enter("PR snapshots");
       const unique = new Map<string, PrLink>();
       projectLinks = data.linksForProject(projectId);
       for (const link of projectLinks) {
@@ -349,6 +396,38 @@ export function createGitSyncService(
         "SELECT remote_id AS remoteId, merge_sha AS marker, merge_seen_at AS seenAt FROM pr_event_state WHERE project_id=? AND merge_sha IN ('?', '!') AND merge_seen_at IS NOT NULL",
       ).all(projectId).map((row) => [row.remoteId, row]) : []);
       const now = Date.now(), poll = config.pollMinutes * 60_000;
+      // Deployment waits keep their saved deadline, so a shorter postMergeDays or lookback never ends one by dropping its PR's reads.
+      const waiting = new Set(db.prepare<[string], { remoteId: string; identity: string }>("SELECT remote_id AS remoteId, identity FROM pr_deploy_waits WHERE project_id=? AND state='waiting'")
+        .all(projectId).flatMap((row) => [row.remoteId, row.identity]));
+      // A PR found only by title, which a complete current scan shows is neither open nor updated inside the lookback, is no longer
+      // refreshed: its links and last snapshot stay. A link made any other way, a requested read and a merge still being
+      // followed keep it, and a repository without a complete scan this pass supplies no evidence at all.
+      for (const [identity, link] of unique) {
+        const scanned = inventory.get(link.repository);
+        const last = attempts.get(identity);
+        if (!scanned || scanned.has(identity) || expedited.has(identity) || shaPending.has(last?.remoteId ?? "") || waiting.has(identity) || waiting.has(last?.remoteId ?? "")) continue;
+        // The scan window is the lookback, but an open PR, or a merge still inside the post-merge window, is followed regardless.
+        if (last?.state === "open" || last?.state === "draft") continue;
+        if (last?.state === "merged" && last.mergedAt && now - Date.parse(last.mergedAt) <= config.postMergeDays * 86_400_000) continue;
+        const eligibleLinks = (linksByPr.get(identity) ?? []).filter((item) => !item.excluded && config.repositories.includes(item.repository));
+        if (!eligibleLinks.every((item) => item.source === "title" && !item.confirmed)) continue;
+        unique.delete(identity);
+        pruned++;
+      }
+      eligible = unique.size;
+      if (force) {
+        const known = forcedCohorts.get(projectId);
+        const resumed = known && known.fingerprint === fingerprint && known.remaining.size > 0 && now - known.startedAt < COHORT_TTL_MS;
+        if (resumed) {
+          for (const identity of known.remaining) if (!unique.has(identity)) known.remaining.delete(identity);
+          // A PR that became eligible since the cohort began joins it.
+          for (const identity of unique.keys()) if (!known.members.has(identity)) { known.members.add(identity); known.remaining.add(identity); }
+        }
+        // A drained or expired cohort, or one of another configuration, starts over with every eligible PR.
+        cohort = resumed && known.remaining.size > 0 ? known : { fingerprint: fingerprint!, startedAt: now, members: new Set(unique.keys()), remaining: new Set(unique.keys()) };
+        forcedCohorts.set(projectId, cohort);
+        deferred = cohort.remaining.size;
+      }
       // A PR that left eligibility (excluded, unlinked, repository removed) starts a fresh wait if it comes back.
       for (const key of forcedWaiting.keys())
         if (key.startsWith(`${projectId} `) && !unique.has(key.slice(projectId.length + 1))) forcedWaiting.delete(key);
@@ -377,6 +456,7 @@ export function createGitSyncService(
         const lead = !seen || seen.state === "open" || seen.state === "draft" || (cutoffIn !== null && cutoffIn >= 0 && cutoffIn <= poll);
         const lastAttemptAt = attempt?.lastAttemptAt ?? 0;
         if (force) {
+          if (cohort && !cohort.remaining.has(prIdentity(link))) continue;
           // Everything is due, so a scheduled due time means nothing: order by last attempt, and count waiting from the
           // first forced pass that left the PR unread, so old history neither jumps open work at once nor starves.
           // Seeded here, not at the budget stop, so a pass cut by the hard deadline still starts the clock.
@@ -394,27 +474,56 @@ export function createGitSyncService(
         due.push({ link, tier: active ? (overdue ? 0 : 1) : overdue ? 2 : lead ? 3 : 4, order: dueAt, seen });
       }
       due.sort((left, right) => left.tier - right.tier || left.order - right.order);
-      for (let index = 0; index < due.length; index++) {
-        if (!current()) break;
-        if (Date.now() - startedAt >= SYNC_BUDGET_MS) {
-          deferred = due.length - index;
-          break;
-        }
-        const { link, seen, tier } = due[index]!;
-        // The request was taken before the pass: read it only while it is still an eligible link of this configuration.
-        if (tier === -1 && !data.linksForProject(projectId).some((item) => prIdentity(item) === prIdentity(link) && !item.excluded && config.repositories.includes(item.repository))) continue;
-        const previous = data.snapshot(projectId, link);
-        try {
+      type Read = { link: PrLink; seen: Seen | null; tier: number; previous: ReturnType<typeof data.snapshot>; lastAttemptAt: number | null; settled: boolean; outcome: Promise<{ snapshot: PrSnapshot } | { error: unknown }> };
+      // Reads start up to SNAPSHOT_READS entries ahead of the one being committed; null is a requested PR that is no longer eligible.
+      const reads = new Map<number, Read | null>(), finished = new Set<number>();
+      let started = 0;
+      // At the hard deadline a read still waiting for GitHub keeps its attempt, as a timed-out read always has, so a hung PR does not lead
+      // the next pass; a read that already has its result, or never got one, goes back uncharged.
+      releaseReads = (abandoned) => {
+        if (released) return;
+        released = true;
+        for (const [index, read] of reads) if (read && !finished.has(index) && !(abandoned && !read.settled)) data.restoreAttempt(projectId, read.link, read.lastAttemptAt);
+      };
+      const startReads = (from: number) => {
+        while (started < due.length && started - from < snapshotReads && current() && Date.now() - startedAt < SYNC_BUDGET_MS) {
+          const { link, seen, tier } = due[started]!;
+          // The request was taken before the pass: read it only while it is still an eligible link of this configuration.
+          if (tier === -1 && !data.linksForProject(projectId).some((item) => prIdentity(item) === prIdentity(link) && !item.excluded && config.repositories.includes(item.repository))) { reads.set(started++, null); continue; }
+          const previous = data.snapshot(projectId, link);
+          const lastAttemptAt = attempts.get(prIdentity(link))?.lastAttemptAt ?? null;
           data.markAttempt(projectId, link);
           forcedWaiting.delete(`${projectId} ${prIdentity(link)}`);
           // An explicitly requested read is foreground from its first request to the last enrichment.
           const reader = tier === -1 ? urgent : client;
-          const snapshot = await reader.snapshot(
-            link.repository,
-            link.number,
-            config,
-            previous.snapshot,
-          );
+          const entry = { link, seen, tier, previous, lastAttemptAt, settled: false } as Read;
+          entry.outcome = Promise.resolve().then(() => reader.snapshot(link.repository, link.number, config, previous.snapshot))
+            .then((snapshot) => ({ snapshot }), (error: unknown) => ({ error }))
+            .finally(() => { entry.settled = true; });
+          reads.set(started++, entry);
+        }
+      };
+      // A PR whose read ended, in any way but a quota pause, leaves the forced cohort.
+      const leaveCohort = (link: PrLink) => {
+        if (!cohort) return;
+        cohort.remaining.delete(prIdentity(link));
+        deferred = cohort.remaining.size;
+      };
+      for (let index = 0; index < due.length; index++) {
+        if (!current()) break;
+        startReads(index);
+        if (!reads.has(index)) {
+          if (!cohort) deferred = due.length - index;
+          break;
+        }
+        const read = reads.get(index);
+        if (!read) continue;
+        const { link, seen, tier, previous } = read;
+        const reader = tier === -1 ? urgent : client;
+        try {
+          const outcome = await read.outcome;
+          if ("error" in outcome) throw outcome.error;
+          const snapshot = outcome.snapshot;
           if (!current()) break;
           // The timeline is read only when a known queue entry is gone, so ordinary polls cost no extra request.
           const departure = config.enabled && prEventSettings(db, projectId).events === "on" ? queueDeparture(db, projectId, snapshot) : null;
@@ -469,6 +578,7 @@ export function createGitSyncService(
                 ],
               });
               fingerprint = JSON.stringify(config);
+              if (cohort) cohort.fingerprint = fingerprint;
               data.attempted(projectId);
               publishProjectsChanged(bb, projectId);
             }
@@ -488,15 +598,20 @@ export function createGitSyncService(
           if (previous.error || renewed || JSON.stringify(oldVisible) !== JSON.stringify(visible)) refreshed.add(prIdentity(link));
           if (snapshot.headSha !== previous.snapshot?.headSha || snapshot.baseSha !== previous.snapshot?.baseSha) filesChanged = true;
           checked++;
+          finished.add(index);
+          leaveCohort(link);
         } catch (error) {
           if (!current()) break;
           if (error instanceof GithubDeferred) {
             // Not tried, so neither a failure nor an attempt: the PR keeps its place in the due order.
-            data.restoreAttempt(projectId, link, attempts.get(prIdentity(link))?.lastAttemptAt ?? null);
+            data.restoreAttempt(projectId, link, read.lastAttemptAt);
+            finished.add(index);
             paused ??= error;
-            deferred = due.length - index;
+            if (!cohort) deferred = due.length - index;
             break;
           }
+          finished.add(index);
+          leaveCohort(link);
           const message = report(link.repository, error);
           // Counted per PR before messages are deduplicated; a permission refusal is not a sync failure.
           if (error instanceof GithubError && [401, 403, 404].includes(error.status)) tolerated++;
@@ -508,6 +623,11 @@ export function createGitSyncService(
           errors.push(message);
         }
       }
+      // Reads started ahead of a stop were never committed: they keep their place, uncharged.
+      releaseReads(false);
+      if (cohort && !cohort.remaining.size) forcedCohorts.delete(projectId);
+      // Reads still in flight belong to a stopped pass: their results are dropped, so they stop spending the quota.
+      if ([...reads].some(([index, read]) => read && !finished.has(index))) run.abort();
       flush();
       void events.drain();
       if (paused && Date.now() - pausedLogAt >= 10 * 60_000) {
@@ -520,6 +640,7 @@ export function createGitSyncService(
     const deadline = new Promise<SyncResult>((resolve) => {
       timer = setTimeout(() => {
         run.abort();
+        releaseReads(true);
         if (!deadlineWarnings.has(projectId) || Date.now() - deadlineWarnings.get(projectId)! >= 3_600_000) {
           deadlineWarnings.set(projectId, Date.now());
           bb.log.warn(`Git sync for project ${projectId} exceeded ${SYNC_DEADLINE_MS / 60_000} min during ${phase}; abandoned`);
@@ -532,7 +653,14 @@ export function createGitSyncService(
     const guarded = Promise.race([operation, deadline]).finally(() => clearTimeout(timer));
     pending.set(projectId, guarded);
     try {
-      return await guarded;
+      const result = await guarded;
+      const elapsed = Date.now() - startedAt;
+      // Times and counts only. A quiet scheduled pass says nothing.
+      if (result.report && (force || result.deferred || elapsed >= 30_000)) {
+        const { phases, listingRequests: listing, requests, eligible: scope, pruned: skipped } = result.report;
+        bb.log.info(`Git sync for project ${projectId} (${force ? "manual" : "scheduled"}): ${result.checked} PRs read of ${scope} eligible, ${skipped} outside the window, ${result.deferred} left, ${result.failures} failed, in ${(elapsed / 1000).toFixed(1)} s; phases ${Object.entries(phases).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(", ")}; GitHub requests ${listing} listing of ${requests ?? "unknown"} total`);
+      }
+      return result;
     } finally {
       pending.delete(projectId);
       followUp(projectId);
