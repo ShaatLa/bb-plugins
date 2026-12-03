@@ -187,6 +187,27 @@ Spawn Gate never writes a model ID into a brief or the injected instructions.
 | `model_not_current` | Any other pair, including a stale or unknown ID or a provider with no tier. The message names the current model of the tier whose name is a token of the ID, or lists the provider's tiers. |
 | `tier_required` | No tier and no model, or a blank provider at dispatch. |
 
+## Work Board Recap approval
+
+Work Board owns the optional project setting `requireRecapApproval`. When a
+Work Board card starts with the exact role key `executor`, `designer` or
+`qa`, Spawn Gate uses the current `recapGate` decision from `getTaskPlan`
+before a start can mint an admission. The same check applies in dry runs and
+with `--plan-part`. Work Board determines fast-path and planning exemptions.
+
+In Script mode, this applies to builders invoked with both `--card` and
+`--role` before the argument terminator. Both split and equals forms work.
+The check runs after a successful builder result and requires a card in the
+linked Work Board project. Builders using other selectors, implicit roles,
+or different role keys are outside this convention. In Card mode, Spawn Gate
+uses the validated card and role directly. A Work Board change after the check
+can take effect on the next start.
+
+When the gate response is unavailable, Spawn Gate checks the Work Board
+setting. A confirmed off setting or a Work Board version that reports the
+setting as unknown preserves legacy behavior. A Work Board outage or other
+unverified policy refuses a governed launch.
+
 ## Card mode
 
 Card mode builds the launch inside Spawn Gate from a Work Board card, the
@@ -373,6 +394,10 @@ regardless of the hint value.
 | Active parent waiting for its environment assignment in the implicit-host path | parent_not_ready | true |
 | Pace policy or pinned pace rejects | over_pace | true |
 | Tier missing from the map; pair not a current tier model; no tier and no model (see Model tiers) | unknown_tier / model_not_current / tier_required | false |
+| A linked Work Board card still needs Recap approval | `recap_approval_required` | false |
+| Spawn Gate could not verify the Recap gate or establish that it is off | `recap_gate_unavailable` | true |
+| Script-mode Work Board selectors are ambiguous, the card is missing or it belongs to another tracker | `invalid_arguments`, `card_not_found`, `wrong_project` | false |
+| Script-mode Work Board card lookup is unavailable | `board_unavailable` | true |
 | Card-mode argument, template, card, role, environment, brief file or quota refusal (see Card mode) | listed in Card mode | `board_unavailable`, `plan_unavailable` and `quota_exhausted` true, others false |
 | Explicit machine provider state is not ready, including an unavailable providerStates RPC fallback | provider_not_ready | true |
 | Heavy Slots RPC fails, fails schema validation or returns legacy localHostId only for a different host | slots_status_unavailable | true |

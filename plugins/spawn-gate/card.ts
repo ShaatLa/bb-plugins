@@ -132,12 +132,12 @@ async function readBriefFile(path: string) {
 const planHead = z.object({ state: z.string(), version: z.number().int().positive(), approvedVersion: z.number().int().positive().nullable() });
 const cardSchema = z.object({
   task: z.object({ id: z.string().min(1).optional(), key: cardKey, description: z.string().nullable().optional() }).passthrough(),
-  project: z.object({ linkedBbProjectId: z.string().nullable().optional() }).passthrough(),
+  project: z.object({ id: z.string().min(1).optional(), linkedBbProjectId: z.string().nullable().optional() }).passthrough(),
   plan: z.unknown().optional(),
   dependencies: z.object({ blockedBy: z.array(z.object({ key: z.string(), status: z.string() }).passthrough()) }).passthrough(),
 }).passthrough();
 const boardError = z.object({ ok: z.literal(false), error: z.object({ code: z.string() }).passthrough() }).passthrough();
-function readCard(stdout: string, key: string, projectId: string) {
+export function readCard(stdout: string, key: string, projectId: string) {
   const unavailable = new StartRefusal("board_unavailable", "Work Board did not answer. Check that it is installed and the bb server is reachable, then retry.", true);
   let json: unknown;
   try { json = JSON.parse(stdout); } catch { throw unavailable; }
@@ -188,6 +188,7 @@ export type CardContext = {
   readTemplate: (path: string) => Promise<string>;
   processFileExists: (path: string) => Promise<boolean>;
   showCard: (key: string) => Promise<string>;
+  checkRecap?: (card: z.infer<typeof cardSchema>, role: string) => Promise<void>;
   showPlanPart?: (key: string, version: number, part: string) => Promise<string>;
   planPartExperimentRole?: string;
   onAssignment?: (assignment: ExperimentAssignment) => void;
@@ -235,6 +236,7 @@ export async function buildFromCard(context: CardContext) {
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
+  await context.checkRecap?.(card, args.role);
   const reference = args.planPart === undefined ? undefined
     : await referenceForPart(context, card.task.key, approvedVersion(card.plan), args.planPart);
   const planTask = treatment && reference ? reference + "\n\n## Routing\n" + args.task.trim() : undefined;

@@ -5,11 +5,12 @@ import { promisify } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
-import { buildFromCard } from "./card";
+import { buildFromCard, readCard } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
+import { requireRecapApproval, scriptRecapCard } from "./recap-gate";
 import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
@@ -192,6 +193,11 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
+      const board = (env: Awaited<ReturnType<typeof builderEnvironment>>, args: string[]) =>
+        execFileAsync(env.BB_CLI, ["work-board", ...args], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
+          .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; });
+      const showCard = (env: Awaited<ReturnType<typeof builderEnvironment>>, key: string) =>
+        board(env, ["show", key, "--json", "--comments", "0"]);
       let sourceBranch: string, build: Build, quotaLimit: number | undefined;
       if (rules.method === "card") {
         if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
@@ -200,8 +206,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         sourceCommit = source.commit;
         reason = "builder_error";
         const env = await builderEnvironment();
-        const board = (args: string[]) => execFileAsync(env.BB_CLI, ["work-board", ...args], { env, signal, timeout: 60_000, maxBuffer: 16 << 20 })
-          .then(({ stdout }) => stdout, (error: { stdout?: string }) => { signal.throwIfAborted(); return error.stdout ?? ""; });
         let card: Awaited<ReturnType<typeof buildFromCard>>;
         try {
           card = await buildFromCard({
@@ -210,8 +214,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             readTemplate: path => readProcessInstructions(source, path, signal, "templateFile"),
             processFileExists: path => processFileExists(source, path, signal),
             // A failing bb --json command prints its error object on stdout.
-            showCard: key => board(["show", key, "--json", "--comments", "0"]),
-            showPlanPart: (key, version, part) => board(["plan", "show", key, "--version", String(version), "--section=" + part, "--json"]),
+            showCard: key => showCard(env, key),
+            checkRecap: (card, role) => requireRecapApproval(bb.sdk, card, role, signal),
+            showPlanPart: (key, version, part) => board(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"]),
             planPartExperimentRole: rules.planPartExperimentRole,
             onAssignment: assignment => { experiment = assignment; },
           });
@@ -286,6 +291,16 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw new StartRefusal("invalid_builder_output", validated.error.message);
         }
         build = validated.data;
+        try {
+          const selectedCard = scriptRecapCard(request.args);
+          if (selectedCard) {
+            const card = readCard(await showCard(env, selectedCard.key), selectedCard.key, request.projectId);
+            await requireRecapApproval(bb.sdk, card, selectedCard.role, signal);
+          }
+        } catch (error) {
+          if (error instanceof StartRefusal) reason = error.reasonCode;
+          throw error;
+        }
       }
       if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
       try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], rules.modelTiers); }

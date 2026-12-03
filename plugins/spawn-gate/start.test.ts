@@ -1189,3 +1189,184 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   const events = (await f.report({ events: true })).events ?? [];
   expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
 });
+
+async function recapFixture(mode: "script" | "card") {
+  let source: ProcessSource | null = null;
+  const f = await fixture(async () => source);
+  const card = {
+    task: { id: "task_a", key: "EXA-1" },
+    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId },
+    plan: { version: 3, approvedVersion: 3, state: "approved" },
+    dependencies: { blockedBy: [] },
+  };
+  const setCard = async (result: unknown) => {
+    await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh
+if [ "$2" = plan ]; then
+  printf '%s' '{"requested":{"version":3},"section":"Build","body":"Implementation steps"}'
+  exit 0
+fi
+printf '%s' '${JSON.stringify(result)}'
+`, { mode: 0o755 });
+  };
+  await setCard(card);
+
+  if (mode === "card") {
+    f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, archivedAt: Date.now() }));
+    await writeFile(join(f.repo, "brief.md"), '---\n{"version":1,"title":"{role} {card}"}\n---\n{task}\n');
+    f.git("add", "brief.md");
+    f.git("commit", "-m", "Add launch template");
+    source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
+    Object.assign(f.policy, { method: mode, templateFile: "brief.md", modelTiers: { standard: "codex/example-model" }, planPartExperimentRole: "executor" });
+  }
+  const argsFor = (role: string, part = false) => [
+    "--card=EXA-1", "--role", role,
+    ...(mode === "card" ? ["--tier", "standard", "--effort", "medium", "--task", "Build the change"] : []),
+    ...(part ? ["--plan-part", "Build"] : []),
+  ];
+  return { ...f, card, setCard, argsFor };
+}
+
+const pendingRecap = {
+  enabled: true, blocked: true, reason: "recap_not_approved", recapRevision: 3, approvedRecapRevision: 2,
+};
+
+it.each(["script", "card"] as const)("checks exact Recap roles in %s mode with and without a plan part", async mode => {
+  const f = await recapFixture(mode);
+  let recapGate = pendingRecap;
+  const call = vi.fn(async () => ({ plan: null, recapGate }));
+  f.harness.sdk.stub("plugins.callRpc", call);
+
+  for (const [role, part, dryRun] of [
+    ["executor", false, false],
+    ["executor", true, true],
+    ["designer", true, false],
+    ["qa", false, true],
+  ] as const) {
+    expect(await f.v2({ args: f.argsFor(role, part), dryRun })).toEqual({
+      outcome: "refused", reasonCode: "recap_approval_required", retryable: false,
+      message: "EXA-1: Recap revision 3. The owner must press Approve on this Recap before starting.",
+    });
+  }
+  expect(call).toHaveBeenCalledTimes(4);
+  expect(call).toHaveBeenCalledWith(expect.objectContaining({
+    pluginId: "work-board", method: "getTaskPlan", input: { taskId: "task_a" }, signal: expect.any(AbortSignal),
+  }));
+
+  for (const role of ["planner", "critic", "scout", "executor-alt"]) {
+    expect(await f.v2({ args: f.argsFor(role), dryRun: true })).toMatchObject({ outcome: "success" });
+  }
+  expect(call).toHaveBeenCalledTimes(4);
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+
+  for (const reason of ["approved", "fast_path", "planning_not_required", "off"]) {
+    recapGate = {
+      enabled: reason !== "off", blocked: false, reason, recapRevision: 3,
+      approvedRecapRevision: reason === "approved" ? 3 : 2,
+    };
+    expect(await f.v2({ args: f.argsFor("executor", reason === "approved"), dryRun: true })).toMatchObject({ outcome: "success" });
+  }
+});
+
+it("uses the current Recap prerequisite and refuses an unfamiliar blocked reason", async () => {
+  const f = await recapFixture("card");
+  let recapGate: Record<string, unknown> = pendingRecap;
+  f.harness.sdk.stub("plugins.callRpc", async () => ({ plan: null, recapGate }));
+  for (const [reason, revision, message] of [
+    ["plan_not_approved", null, "EXA-1: no current Recap revision. The card needs an approved plan. The owner must press Approve on the current Recap once it is ready."],
+    ["recap_refresh_required", 3, "EXA-1: Recap revision 3. Refresh the Recap after the scope change. The owner must press Approve on the refreshed Recap."],
+    ["recap_missing", null, "EXA-1: no current Recap revision. Add the current Recap. The owner must press Approve once it is available."],
+    ["recap_changes_requested", 3, "EXA-1: Recap revision 3. Address the requested changes. The owner must press Approve on the updated Recap."],
+    ["recap_not_approved", null, "EXA-1: no current Recap revision. The owner must press Approve on the current Recap once it is available."],
+    ["future_reason", 3, "EXA-1: Recap revision 3. The owner must press Approve on the current Recap once it is ready."],
+  ] as const) {
+    recapGate = { ...pendingRecap, reason, recapRevision: revision };
+    expect(await f.v2({ args: f.argsFor("executor") })).toEqual({
+      outcome: "refused", reasonCode: "recap_approval_required", retryable: false, message,
+    });
+  }
+});
+
+it("needs confirmed off or legacy config after a failed or inconsistent Recap read", async () => {
+  const f = await recapFixture("script");
+  // Diagnostic emitted by the Work Board handler predating the Recap approval setting.
+  const legacyDiagnostic = "Unknown setting requireRecapApproval; known: autoArchiveAfterDays, staleIdleMinutes, statusNotifications, archiveThreadsOnClose, archiveReviewerOnApproval, notifyManagerOnPlanScopeChange, steerReviewerVerdicts, checkReceipt, checkReadiness, doneRequiresReview, doneFromStatuses, strictPlanning, planning, attentionMode, manager, autoPause, queueMode, scheduledStartArgs, queueReminderRepeat, queueReminderIntervalMinutes, workingNotStartedMode, executorHolderRoles, prEvents, git.overlapRules, git.overlapEnabled, git.enabled, git.repositories, git.pollMinutes, git.lookbackDays, git.titleDiscovery, git.requiredChecks, git.prWaitIgnoredChecks, git.postMergeWorkflows, git.postMergeDays, checks.enabled, checks.remote, checks.branch, checks.script, checks.args, checks.intervalMinutes, checks.reminderHours, checks.snapshots";
+  let recapGate: unknown;
+  let planError: Error | undefined;
+  let config: unknown = { projectId: "tracker_example", values: { requireRecapApproval: "on" } };
+  const call = vi.fn(async ({ method }: { method: string }) => {
+    if (method === "getTaskPlan") {
+      if (planError) throw planError;
+      return { plan: null, recapGate };
+    }
+    if (config instanceof Error) throw config;
+    return config;
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const args = ["--card", "EXA-1", "--role=executor"];
+  const refused = {
+    outcome: "refused", reasonCode: "recap_gate_unavailable", retryable: true,
+    message: "EXA-1: Work Board could not verify Recap approval. Restore Work Board access and retry.",
+  };
+  for (const malformed of [
+    undefined,
+    { ...pendingRecap, enabled: false },
+    { ...pendingRecap, blocked: false },
+    { ...pendingRecap, reason: "approved" },
+    { ...pendingRecap, reason: "approved", blocked: false },
+    { ...pendingRecap, reason: "approved", blocked: false, recapRevision: null, approvedRecapRevision: null },
+    { ...pendingRecap, recapRevision: "3" },
+  ]) {
+    recapGate = malformed;
+    expect(await f.v2({ args })).toEqual(refused);
+  }
+  expect(call).toHaveBeenLastCalledWith(expect.objectContaining({
+    pluginId: "work-board", method: "config.get", input: { projectId: "tracker_example", key: "requireRecapApproval" },
+  }));
+
+  planError = Object.assign(new Error("Work Board method unavailable"), { code: "unknown_method" });
+  for (const unavailable of [
+    Object.assign(new Error("config method unavailable"), { code: "unknown_method" }),
+    new Error("Work Board is offline"),
+    Object.assign(new Error("Unknown setting unrelated; known: planning"), { code: "handler_error" }),
+    new Error(legacyDiagnostic),
+    { projectId: "tracker_other", values: { requireRecapApproval: "off" } },
+  ]) {
+    config = unavailable;
+    expect(await f.v2({ args })).toEqual(refused);
+  }
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  for (const offOrLegacy of [
+    { projectId: "tracker_example", values: { requireRecapApproval: "off" } },
+    { projectId: "tracker_example", values: { requireRecapApproval: null } },
+    { projectId: "tracker_example", values: {} },
+    Object.assign(new Error(`HTTP 500: ${legacyDiagnostic}`), { code: "handler_error" }),
+  ]) {
+    config = offOrLegacy;
+    expect(await f.v2({ args, dryRun: true })).toMatchObject({ outcome: "success" });
+  }
+});
+
+it("preserves ordinary Script starts and rejects ambiguous or unverified Work Board cards", async () => {
+  const f = await recapFixture("script");
+  const call = vi.fn();
+  f.harness.sdk.stub("plugins.callRpc", call);
+  expect(await f.v2({ args: ["--role=executor"], dryRun: true })).toMatchObject({ outcome: "success" });
+  expect(await f.v2({ args: ["--card", "EXA-1", "--", "--role=executor"], dryRun: true })).toMatchObject({ outcome: "success" });
+  const selected = ["--card", "EXA-1", "--role", "executor"];
+  for (const duplicate of [["--card=EXA-2"], ["--role=scout"]]) {
+    expect(await f.v2({ args: [...selected, ...duplicate] })).toMatchObject({ outcome: "refused", reasonCode: "invalid_arguments" });
+  }
+  await f.setCard({ ok: false, error: { code: "task_not_found" } });
+  expect(await f.v2({ args: selected })).toMatchObject({ outcome: "refused", reasonCode: "card_not_found" });
+  for (const linkedBbProjectId of ["proj_other", null]) {
+    await f.setCard({ ...f.card, project: { ...f.card.project, linkedBbProjectId } });
+    expect(await f.v2({ args: selected })).toMatchObject({ outcome: "refused", reasonCode: "wrong_project" });
+  }
+  await f.setCard({ ok: false, error: { code: "command_failed" } });
+  expect(await f.v2({ args: selected })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
+  expect(call).not.toHaveBeenCalled();
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});

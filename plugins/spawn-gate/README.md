@@ -139,6 +139,21 @@ starts are exempt. A project with enforcement off checks only `start`.
 Agents see the tier names, never model IDs. See
 [START-CONTRACT.md](START-CONTRACT.md#model-tiers) for the fields and codes.
 
+## Work Board Recap approval
+
+Projects can turn on `requireRecapApproval` in Work Board. Spawn Gate checks
+the current card before minting an admission for `executor`, `designer`, and
+`qa`. It applies the same check in dry runs and with `--plan-part`. Work Board
+determines which cards are exempt. A blocked start names the card and the Recap
+revision when one exists.
+
+In Script mode this applies when the builder receives both `--card` and
+`--role` before any argument terminator. Builders with different selectors,
+implicit roles, or different role keys keep their own behavior. An unreachable
+Work Board blocks these card starts when Spawn Gate cannot verify the policy.
+Confirmed off and older Work Board versions that report the setting as unknown
+keep the existing behavior. See [the start contract](START-CONTRACT.md#work-board-recap-approval).
+
 ## Card mode
 
 Card mode replaces a project builder script. Spawn Gate itself builds the
