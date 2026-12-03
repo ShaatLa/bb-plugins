@@ -12,6 +12,16 @@ export type SessionRole = z.infer<typeof sessionRoleSchema>;
 
 export const sessionRoleCatalogSchema = z.object({ roles: z.array(sessionRoleSchema), revision: z.number().int().min(0), explicit: z.boolean() }).strict();
 
+/** Moves the role `key` to the boundary `slot` (0 = before the first row, length = after the last); the same array comes back when that is its own place or the boundary does not exist. */
+export function reorderRoles(roles: SessionRole[], key: string, slot: number): SessionRole[] {
+  const from = roles.findIndex((role) => role.key === key);
+  const to = slot > from ? slot - 1 : slot;
+  if (from < 0 || slot < 0 || slot > roles.length || to === from) return roles;
+  const next = [...roles];
+  next.splice(to, 0, next.splice(from, 1)[0]!);
+  return next;
+}
+
 export const DEFAULT_SESSION_ROLES: readonly SessionRole[] = [
   { key: "lead", label: "Lead" },
   { key: "planner", label: "Planner" },

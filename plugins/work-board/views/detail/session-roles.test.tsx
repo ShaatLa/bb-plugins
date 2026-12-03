@@ -77,10 +77,56 @@ it("edits the session roles in the settings with a revision-checked save", async
   fireEvent.change(slot.getByLabelText("New role label"), { target: { value: "Auditor" } });
   fireEvent.click(slot.getByRole("button", { name: "Add role" }));
   fireEvent.click(slot.getByRole("button", { name: "Remove lead" }));
-  fireEvent.click(slot.getByRole("button", { name: "Move auditor up" }));
+  fireEvent.keyDown(slot.getByRole("button", { name: /^Move auditor/ }), { key: "ArrowUp", altKey: true });
   expect(save).toHaveProperty("disabled", false);
   fireEvent.click(save);
   await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 2, roles: [{ key: "auditor", label: "Auditor" }, { key: "executor", label: "Implementer" }] } }));
+});
+
+it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the reordered list", async () => {
+  const three = { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }, { key: "scout", label: "Scout" }], revision: 5, explicit: true };
+  const slot = renderSlot({ component: Settings }, {}, { rpc: { getSessionRoles: () => three, updateSessionRoles: (input: unknown) => ({ ...three, roles: rpcInput(input).roles, revision: 6 }) } });
+  await slot.findByLabelText("Label of lead");
+  // The inputs can render from the query before the effect initializes the editable draft.
+  await act(async () => {});
+  const order = () => Array.from(slot.container.querySelectorAll("[data-role-handle]")).map((node) => (node as HTMLElement).dataset.roleHandle);
+  const handle = (key: string) => slot.getByRole("button", { name: new RegExp(`^Move ${key} `) });
+  const row = (key: string) => handle(key).closest("li")!;
+  const said = () => slot.container.querySelector("p.sr-only[role=status]")!.textContent;
+  const dataTransfer = { effectAllowed: "", setData() {} };
+  for (const li of slot.container.querySelectorAll("li")) li.getBoundingClientRect = () => ({ top: 0, height: 40 } as DOMRect);
+  expect(slot.queryByRole("button", { name: "Move executor up" })).toBeNull();
+  expect(handle("lead").getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
+  const save = slot.getByRole("button", { name: "Save roles" });
+  // Dropping on the lower half of the last row puts the role last; a drop at its own boundary changes nothing.
+  fireEvent.dragStart(handle("lead"), { dataTransfer });
+  fireEvent.dragOver(row("scout"), { clientY: 30, dataTransfer });
+  expect(row("scout").querySelector("[aria-hidden].bg-primary")).not.toBeNull();
+  fireEvent.drop(row("scout"), { dataTransfer });
+  expect(order()).toEqual(["executor", "scout", "lead"]);
+  fireEvent.dragStart(handle("lead"), { dataTransfer });
+  fireEvent.dragOver(row("executor"), { clientY: 30, dataTransfer }); // the lower half of executor: between executor and scout
+  fireEvent.drop(row("executor"), { dataTransfer });
+  expect(order()).toEqual(["executor", "lead", "scout"]);
+  fireEvent.dragStart(handle("lead"), { dataTransfer });
+  fireEvent.dragOver(row("executor"), { clientY: 30, dataTransfer }); // the boundary right above lead itself
+  fireEvent.drop(row("executor"), { dataTransfer });
+  expect(order()).toEqual(["executor", "lead", "scout"]);
+  expect(slot.container.querySelector("[aria-hidden].bg-primary")).toBeNull();
+  // Keyboard: Alt+Up moves, announces and keeps focus; at the top it is a no-op.
+  fireEvent.keyDown(handle("lead"), { key: "ArrowUp", altKey: true });
+  expect(order()).toEqual(["lead", "executor", "scout"]);
+  expect(said()).toBe("lead moved to position 1 of 3");
+  await waitFor(() => expect(document.activeElement).toBe(handle("lead")));
+  fireEvent.keyDown(handle("lead"), { key: "ArrowUp", altKey: true });
+  expect(order()).toEqual(["lead", "executor", "scout"]);
+  expect(said()).toBe("lead is already first");
+  fireEvent.keyDown(handle("lead"), { key: "ArrowDown" }); // without Alt nothing moves
+  expect(order()).toEqual(["lead", "executor", "scout"]);
+  fireEvent.keyDown(handle("scout"), { key: "ArrowUp", altKey: true });
+  expect(save).toHaveProperty("disabled", false);
+  fireEvent.click(save);
+  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 5, roles: [{ key: "lead", label: "Lead" }, { key: "scout", label: "Scout" }, { key: "executor", label: "Executor" }] } }));
 });
 
 it("lists a retired lead as a former lead with its reason, without a role picker or any action", async () => {
@@ -111,7 +157,7 @@ it("keeps the owner's edits when the roles change elsewhere, pauses saving, and 
   // The manager saves another catalog meanwhile: the edits stay, saving pauses, and the page says why.
   current = { roles: [{ key: "lead", label: "Boss" }, { key: "qa", label: "QA" }], revision: 3, explicit: true };
   await slot.emitRealtime("projects:changed", { projectId: task.projectId });
-  await waitFor(() => expect(slot.getByRole("status").textContent).toContain("changed elsewhere"));
+  await waitFor(() => expect(slot.getByText(/changed elsewhere/)).toBeTruthy());
   expect((slot.getByLabelText("Label of executor") as HTMLInputElement).value).toBe("Implementer");
   expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", true);
   expect(slot.rpcCalls.some((call) => call.method === "updateSessionRoles")).toBe(false);
@@ -119,7 +165,7 @@ it("keeps the owner's edits when the roles change elsewhere, pauses saving, and 
   fireEvent.click(slot.getByRole("button", { name: "Discard edits and reload" }));
   await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Boss"));
   expect(slot.queryByLabelText("Label of executor")).toBeNull();
-  expect(slot.queryByRole("status")).toBeNull();
+  expect(slot.queryByText(/changed elsewhere/)).toBeNull();
   expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", true);
 });
 

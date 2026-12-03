@@ -103,6 +103,20 @@ describe("session roles", () => {
     await f.harness.dispose();
   });
 
+  it("lets several sessions hold the same non-lead role on one card, with one current lead", async () => {
+    const f = await setup();
+    const taskId = f.taskId("EXA-1");
+    for (const [threadId, role] of [["thr_one", "scout"], ["thr_two", "scout"], ["thr_three", "executor"], ["thr_four", "executor"]] as const)
+      await f.call("taskThreadsAttach", { taskId, threadId, role }, GATE);
+    expect(f.roles("EXA-1").filter((entry) => entry.role === "scout")).toHaveLength(2);
+    expect(f.roles("EXA-1").filter((entry) => entry.role === "executor")).toHaveLength(2);
+    await f.call("taskThreadsAttach", { taskId, threadId: "thr_lead_a", role: "lead" }, GATE);
+    await f.call("taskThreadsAttach", { taskId, threadId: "thr_lead_b", role: "lead" }, GATE);
+    // Only the lead is exclusive: the second lead replaced the first, which stays on the card as a former lead.
+    expect(f.roles("EXA-1").filter((entry) => entry.role === "lead")).toHaveLength(2);
+    await f.harness.dispose();
+  });
+
   it("lets only the spawn-gate plugin set a role on a new or unassigned attachment, and refuses everyone else", async () => {
     const f = await setup();
     const input = { taskId: f.taskId("EXA-1"), threadId: "thr_child", role: "executor" };

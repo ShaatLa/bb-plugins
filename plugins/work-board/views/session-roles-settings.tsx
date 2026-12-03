@@ -1,8 +1,9 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
-import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, roleKeySchema, type SessionRole } from "../shared/session-roles.js";
+import { cn } from "@/lib/utils";
+import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, reorderRoles, roleKeySchema, type SessionRole } from "../shared/session-roles.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { SettingsCard, useSaveStatus } from "./settings-card.js";
 
@@ -30,7 +31,25 @@ export function SessionRolesSettings({ projectId }: { projectId: string }) {
   const roles = draft?.roles ?? stored?.roles ?? [];
   const keyError = newKey && !roleKeySchema.safeParse(newKey).success ? "Use 1-32 lowercase letters, digits or hyphens, starting with a letter" : roles.some((role) => role.key === newKey) ? "That key already exists" : null;
   const edit = (next: SessionRole[]) => setDraft((current) => (current ? { ...current, roles: next } : current));
-  const move = (index: number, by: -1 | 1) => { const next = [...roles]; const [role] = next.splice(index, 1); next.splice(index + by, 0, role!); edit(next); };
+  // Drag and drop and Alt+Arrow both come here: `to` is the final index of the role. Rows are found by key, so the draft stays the one source of order.
+  const [drag, setDrag] = useState<string | null>(null);
+  const [over, setOver] = useState<{ key: string; edge: "top" | "bottom" } | null>(null);
+  const [announcement, setAnnouncement] = useState("");
+  const refocus = useRef<string | null>(null);
+  const list = useRef<HTMLUListElement>(null);
+  const moveTo = (key: string, slot: number) => {
+    const next = reorderRoles(roles, key, slot);
+    if (next === roles) return false;
+    edit(next);
+    setAnnouncement(`${key} moved to position ${next.findIndex((role) => role.key === key) + 1} of ${next.length}`);
+    return true;
+  };
+  // A keyboard move re-inserts the row, which drops focus: put it back on the same handle once the new order is rendered.
+  useEffect(() => {
+    const key = refocus.current;
+    refocus.current = null;
+    if (key) Array.from(list.current?.querySelectorAll<HTMLElement>("[data-role-handle]") ?? []).find((node) => node.dataset.roleHandle === key)?.focus();
+  }, [roles]);
   const save = () => void saving.track(async () => {
     if (!stored || !draft) return;
     try { await rpc.call("updateSessionRoles", { projectId, roles: draft.roles, expectedRevision: draft.revision }); }
@@ -41,7 +60,7 @@ export function SessionRolesSettings({ projectId }: { projectId: string }) {
   return (
     <SettingsCard title="Session roles" description="The roles a session can hold on a card."
       save={saving.status}
-      details={<p>Each attached session can hold one role on a card, and a card has at most one lead. Removing a role only stops new assignments: sessions that hold it keep it, marked as removed, until you or the manager correct them, and adding the key back makes them current again. The manager session changes this list from the CLI (<code>config set sessionRoles</code>) with an authorization.</p>}
+      details={<p>A card has one current lead; any other role can be held by several sessions at once (several critics or scouts, for example). Each session holds one role. Removing a role only stops new assignments: sessions that hold it keep it, marked as removed, until you or the manager correct them, and adding the key back makes them current again. The manager session changes this list from the CLI (<code>config set sessionRoles</code>) with an authorization. Drag the handle to reorder the roles, or press Alt+Up or Alt+Down on it; Save roles stores the order.</p>}
       actions={<>
         <Button size="sm" variant="outline" className="h-7" disabled={saving.busy || !stored || sameRoles(roles, DEFAULT_SESSION_ROLES)} onClick={() => edit(DEFAULT_SESSION_ROLES.map((role) => ({ ...role })))}>Restore defaults</Button>
         <Button size="sm" variant="outline" className="h-7" disabled={saving.busy || !stored || (!dirty && !behind)} onClick={reload}>{dirty ? "Discard edits and reload" : "Reload roles"}</Button>
@@ -49,15 +68,38 @@ export function SessionRolesSettings({ projectId }: { projectId: string }) {
       </>}>
       {query.error && !stored ? <p className="text-xs text-destructive">{query.error}</p> : null}
       {behind && dirty ? <p role="status" className="text-xs text-amber-600">The roles were changed elsewhere since you opened them. Your edits are kept here, but saving is paused: reload to take the current roles (this discards your edits).</p> : null}
-      <ul aria-label="Session roles" className="divide-y divide-border rounded-lg border border-border">
+      <p className="sr-only" role="status">{announcement}</p>
+      <ul ref={list} aria-label="Session roles" className="divide-y divide-border rounded-lg border border-border"
+        onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(null); }}>
         {roles.length === 0 ? <li className="px-3 py-2 text-xs text-muted-foreground">No roles: sessions cannot be given a role until you add one.</li> : null}
         {roles.map((role, index) => (
-          <li key={role.key} className="flex items-center gap-2 px-3 py-1.5 text-xs">
+          <li key={role.key} className={cn("relative flex items-center gap-2 px-3 py-1.5 text-xs", drag === role.key && "opacity-50")}
+            onDragOver={(event) => {
+              if (!drag || drag === role.key) { setOver(null); return; }
+              event.preventDefault();
+              const box = event.currentTarget.getBoundingClientRect();
+              setOver({ key: role.key, edge: event.clientY < box.top + box.height / 2 ? "top" : "bottom" });
+            }}
+            onDrop={(event) => {
+              event.preventDefault();
+              if (drag && over?.key === role.key) moveTo(drag, index + (over.edge === "top" ? 0 : 1));
+              setDrag(null); setOver(null);
+            }}>
+            {over?.key === role.key && drag ? <span aria-hidden className={cn("pointer-events-none absolute inset-x-0 h-0.5 bg-primary", over.edge === "top" ? "-top-px" : "-bottom-px")} /> : null}
+            <button type="button" draggable data-role-handle={role.key} aria-label={`Move ${role.key} (Alt+Up or Alt+Down)`} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
+              className="grid size-7 shrink-0 cursor-grab place-items-center rounded text-muted-foreground hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
+              onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", role.key); setDrag(role.key); }}
+              onDragEnd={() => { setDrag(null); setOver(null); }}
+              onKeyDown={(event) => {
+                if (!event.altKey || (event.key !== "ArrowUp" && event.key !== "ArrowDown")) return;
+                event.preventDefault();
+                const up = event.key === "ArrowUp";
+                if (moveTo(role.key, up ? index - 1 : index + 2)) refocus.current = role.key;
+                else setAnnouncement(`${role.key} is already ${up ? "first" : "last"}`);
+              }}><svg aria-hidden="true" viewBox="0 0 12 16" className="size-3.5 fill-current"><circle cx="4" cy="3" r="1" /><circle cx="8" cy="3" r="1" /><circle cx="4" cy="8" r="1" /><circle cx="8" cy="8" r="1" /><circle cx="4" cy="13" r="1" /><circle cx="8" cy="13" r="1" /></svg></button>
             <code className="w-28 shrink-0 truncate text-muted-foreground" title={role.key}>{role.key}</code>
             <Input aria-label={`Label of ${role.key}`} className="h-7 min-w-0 flex-1" maxLength={64} value={role.label}
               onChange={(event) => edit(roles.map((entry) => (entry.key === role.key ? { ...entry, label: event.target.value } : entry)))} />
-            <Button size="icon" variant="ghost" className="size-7" aria-label={`Move ${role.key} up`} disabled={index === 0} onClick={() => move(index, -1)}><Icon name="ChevronUp" className="size-3.5" /></Button>
-            <Button size="icon" variant="ghost" className="size-7" aria-label={`Move ${role.key} down`} disabled={index === roles.length - 1} onClick={() => move(index, 1)}><Icon name="ChevronDown" className="size-3.5" /></Button>
             <Button size="icon" variant="ghost" className="size-7" aria-label={`Remove ${role.key}`} onClick={() => edit(roles.filter((entry) => entry.key !== role.key))}><Icon name="Trash2" className="size-3.5" /></Button>
           </li>
         ))}
