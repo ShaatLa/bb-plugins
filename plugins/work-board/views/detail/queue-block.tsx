@@ -51,7 +51,7 @@ export function QueueBlock({ taskId, projectId, queue }: { taskId: string; proje
             <IconButton label="Remove from queue" icon="Trash2" disabled={busy} onClick={() => void act(() => rpc.call("queueRemove", { taskId, actor: "owner" }))} />
           ) : (
             <>
-              <IconButton label="Add to the start queue" icon="ListOrdered" disabled={busy} onClick={() => void act(() => rpc.call("queueAdd", { taskId, start: true, actor: "owner" }))} />
+              <IconButton label="Add to the start queue" icon="ListTodo" disabled={busy} onClick={() => void act(() => rpc.call("queueAdd", { taskId, start: true, actor: "owner" }))} />
               <IconButton label="Add to queue" icon="Plus" onClick={() => setChoosing(true)} />
             </>
           )}

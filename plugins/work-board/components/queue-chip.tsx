@@ -37,7 +37,7 @@ function QueueChipText({ queue, threadId, total, compactOpen }: { queue: CardQue
   if (compactOpen) {
     return (
       <button type="button" className={`${CHIP} relative shrink-0 gap-1 tabular-nums`} title={label} aria-label={label} onClick={compactOpen}>
-        <Icon name="ListOrdered" className="size-3 shrink-0" aria-hidden />
+        <Icon name="ListTodo" className="size-3 shrink-0" aria-hidden />
         {queue.position > 1 ? `#${queue.position}` : null}
       </button>
     );
