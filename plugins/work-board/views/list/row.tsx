@@ -193,7 +193,7 @@ export const TaskRow = memo(function TaskRow({
           ) : null}
           <TaskActivityIndicator activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} failureMarker={!!meta?.threadHealth.failed.length} />
           <PausedChip activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} />
-          <QueueChip queue={meta?.queue} total={queueTotal} />
+          <QueueChip queue={meta?.queue} total={queueTotal} compactOpen={() => onOpen(task.key)} />
           <ScheduleChip start={meta?.scheduledStart} />
           <DependencyWarning blockedBy={meta?.blockedBy} />
           <TaskAdvisories items={meta?.advisories} compact />
