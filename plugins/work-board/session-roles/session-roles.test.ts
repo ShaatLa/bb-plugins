@@ -55,6 +55,43 @@ const owner = (f: Awaited<ReturnType<typeof setup>>, taskId: string, threadId: s
 };
 
 describe("session roles", () => {
+  it("publishes typed grant fields and refuses arguments from another operation", async () => {
+    const f = await setup();
+    try {
+      const tool = f.harness.inspection.registrations.agentTools.find(({ name }) => name === SESSION_ROLE_AUTHORIZE_TOOL);
+      if (!tool) throw new Error("The authorization tool was not registered");
+      expect(tool.inputSchema).toMatchObject({
+        type: "object",
+        required: ["kind"],
+        properties: {
+          kind: { enum: ["catalog", "attach", "correct"] },
+          expectedRevision: { type: "integer", minimum: 0 },
+          roles: {
+            type: "array",
+            items: { type: "object", properties: { key: { type: "string" }, label: { type: "string" } } },
+          },
+        },
+      });
+
+      const catalogRequest = { kind: "catalog", project: "EXA", roles: DEFAULT_SESSION_ROLES, expectedRevision: 0 };
+      expect(tool.parse(catalogRequest)).toMatchObject({ ok: true });
+      expect(tool.parse({ ...catalogRequest, roles: JSON.stringify(catalogRequest.roles) })).toMatchObject({ ok: false });
+      expect(tool.parse({ ...catalogRequest, expectedRevision: "0" })).toMatchObject({ ok: false });
+
+      for (const payload of [
+        { kind: "catalog", project: "EXA", roles: DEFAULT_SESSION_ROLES },
+        { kind: "catalog", project: "EXA", roles: DEFAULT_SESSION_ROLES, expectedRevision: 0, key: "EXA-1" },
+        { kind: "attach", key: "EXA-1", threadId: "thr_child", role: null },
+        { kind: "correct", key: "EXA-1", threadId: "thr_child" },
+      ]) {
+        expect((await f.authorize(payload)).result).toSatisfy(refused);
+      }
+      expect(f.db.prepare("SELECT COUNT(*) AS n FROM session_role_grants").get()).toEqual({ n: 0 });
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
   it("seeds the default catalog and keeps a legacy attachment roleless", async () => {
     const f = await setup();
     const catalog = JSON.parse(await f.ok("config", "get", "sessionRoles", "--project", "EXA", "--json"));

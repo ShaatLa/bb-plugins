@@ -379,6 +379,8 @@ export function createGitSyncService(
           /* Environment discovery is optional; direct PR links keep working. */
         }
       }
+      // A pass abandoned at the hard deadline can resume here from an await that cannot be cancelled: it must not touch shared state.
+      if (!current()) return finish();
       enter("PR snapshots");
       const unique = new Map<string, PrLink>();
       projectLinks = data.linksForProject(projectId);
@@ -396,16 +398,13 @@ export function createGitSyncService(
         "SELECT remote_id AS remoteId, merge_sha AS marker, merge_seen_at AS seenAt FROM pr_event_state WHERE project_id=? AND merge_sha IN ('?', '!') AND merge_seen_at IS NOT NULL",
       ).all(projectId).map((row) => [row.remoteId, row]) : []);
       const now = Date.now(), poll = config.pollMinutes * 60_000;
-      // Deployment waits keep their saved deadline, so a shorter postMergeDays or lookback never ends one by dropping its PR's reads.
-      const waiting = new Set(db.prepare<[string], { remoteId: string; identity: string }>("SELECT remote_id AS remoteId, identity FROM pr_deploy_waits WHERE project_id=? AND state='waiting'")
-        .all(projectId).flatMap((row) => [row.remoteId, row.identity]));
       // A PR found only by title, which a complete current scan shows is neither open nor updated inside the lookback, is no longer
-      // refreshed: its links and last snapshot stay. A link made any other way, a requested read and a merge still being
-      // followed keep it, and a repository without a complete scan this pass supplies no evidence at all.
+      // refreshed: its links and last snapshot stay. A link made any other way, a requested read and a merge whose SHA is still awaited
+      // keep it (an armed deployment wait is swept on its own, with its saved deadline, so it needs no snapshots), and a repository without a complete scan this pass supplies no evidence at all.
       for (const [identity, link] of unique) {
         const scanned = inventory.get(link.repository);
         const last = attempts.get(identity);
-        if (!scanned || scanned.has(identity) || expedited.has(identity) || shaPending.has(last?.remoteId ?? "") || waiting.has(identity) || waiting.has(last?.remoteId ?? "")) continue;
+        if (!scanned || scanned.has(identity) || expedited.has(identity) || shaPending.has(last?.remoteId ?? "")) continue;
         // The scan window is the lookback, but an open PR, or a merge still inside the post-merge window, is followed regardless.
         if (last?.state === "open" || last?.state === "draft") continue;
         if (last?.state === "merged" && last.mergedAt && now - Date.parse(last.mergedAt) <= config.postMergeDays * 86_400_000) continue;
@@ -625,7 +624,8 @@ export function createGitSyncService(
       }
       // Reads started ahead of a stop were never committed: they keep their place, uncharged.
       releaseReads(false);
-      if (cohort && !cohort.remaining.size) forcedCohorts.delete(projectId);
+      // Only this pass's own cohort: after an abandonment the next pass may have replaced it.
+      if (cohort && !cohort.remaining.size && forcedCohorts.get(projectId) === cohort) forcedCohorts.delete(projectId);
       // Reads still in flight belong to a stopped pass: their results are dropped, so they stop spending the quota.
       if ([...reads].some(([index, read]) => read && !finished.has(index))) run.abort();
       flush();

@@ -8,12 +8,32 @@ import { GRANT_TTL_MS, issueGrant, type GrantRequest } from "./grants";
 export const SESSION_ROLE_AUTHORIZE_TOOL = "work_board_authorize_session_role_change";
 
 const refuse = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
-const threadId = z.string().startsWith("thr_").describe("The attached session's thread id");
 
-const parameters = z.discriminatedUnion("kind", [
-  z.object({ kind: z.literal("catalog"), project: z.string().min(1).describe("Tracker project prefix or id"), roles: z.array(sessionRoleSchema).describe("The complete new list of session roles, in order"), expectedRevision: z.number().int().min(0).describe("sessionRolesRevision from config get, the revision the new list was built on") }).strict(),
-  z.object({ kind: z.literal("attach"), key: z.string().min(1).describe("Card key, e.g. ABC-12"), threadId, role: roleKeySchema }).strict(),
-  z.object({ kind: z.literal("correct"), key: z.string().min(1).describe("Card key, e.g. ABC-12"), threadId, role: roleKeySchema.nullable().describe("The role to set, or null to clear it") }).strict(),
+const catalogFields = {
+  project: z.string().min(1).describe("Tracker project prefix or id; required for catalog"),
+  roles: z.array(sessionRoleSchema).describe("The complete new list of session roles, in order; required for catalog"),
+  expectedRevision: z.number().int().min(0).describe("sessionRolesRevision from config get; required for catalog"),
+};
+const attachmentFields = {
+  key: z.string().min(1).describe("Card key, e.g. ABC-12; required for attach and correct"),
+  threadId: z.string().startsWith("thr_").describe("The target session's thread ID; required for attach and correct"),
+};
+const role = roleKeySchema.nullable().describe("Role key for attach or correct; null clears the role on correct only");
+
+// Provider bridges read the properties of a top-level object to build the tool form.
+const parameters = z.strictObject({
+  kind: z.enum(["catalog", "attach", "correct"]),
+  project: catalogFields.project.optional(),
+  roles: catalogFields.roles.optional(),
+  expectedRevision: catalogFields.expectedRevision.optional(),
+  key: attachmentFields.key.optional(),
+  threadId: attachmentFields.threadId.optional(),
+  role: role.optional(),
+});
+const requestSchema = z.discriminatedUnion("kind", [
+  z.strictObject({ kind: z.literal("catalog"), ...catalogFields }),
+  z.strictObject({ kind: z.literal("attach"), ...attachmentFields, role: roleKeySchema }),
+  z.strictObject({ kind: z.literal("correct"), ...attachmentFields, role }),
 ]);
 
 /**
@@ -27,9 +47,15 @@ export function registerSessionRoleAuthorizeTool(bb: BbPluginApi, store: TasksAp
     name: SESSION_ROLE_AUTHORIZE_TOOL,
     description: "Manager only: prepare a one-use authorization (valid 5 minutes) for one Work Board session-role change in a project you manage: replace the project's role list (kind catalog), attach a session with a role (kind attach), or correct or clear an attached session's role (kind correct). Pass the returned reference as --authorization to the matching bb work-board command.",
     parameters,
-    async execute(params, ctx) {
+    async execute(input, ctx) {
       const caller = typeof ctx?.threadId === "string" ? ctx.threadId : "";
       if (!/^thr_/.test(caller)) return refuse("no calling thread context; nothing was authorized");
+      const parsed = requestSchema.safeParse(input);
+      if (!parsed.success) {
+        const fields = input.kind === "catalog" ? "project, roles and expectedRevision" : "key, threadId and role";
+        return refuse(`For ${input.kind}, provide exactly ${fields}; null role is allowed only for correct. Nothing was authorized.`);
+      }
+      const params = parsed.data;
       let projectId: string;
       let request: GrantRequest;
       let command: string;

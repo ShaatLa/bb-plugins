@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, expect, it } from "vitest";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -103,10 +103,11 @@ it("keeps the owner's edits when the roles change elsewhere, pauses saving, and 
   const slot = renderSlot({ component: Settings }, {}, {
     rpc: { getSessionRoles: () => current, updateSessionRoles: () => { throw new Error("The session roles changed since they were read"); } },
   });
-  const label = await slot.findByLabelText("Label of executor") as HTMLInputElement;
-  fireEvent.change(label, { target: { value: "Implementer" } });
-  const save = slot.getByRole("button", { name: "Save roles" });
-  expect(save).toHaveProperty("disabled", false);
+  await slot.findByLabelText("Label of executor");
+  // The inputs can render from the query before the effect initializes the editable draft.
+  await act(async () => {});
+  fireEvent.change(slot.getByLabelText("Label of executor"), { target: { value: "Implementer" } });
+  await waitFor(() => expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", false));
   // The manager saves another catalog meanwhile: the edits stay, saving pauses, and the page says why.
   current = { roles: [{ key: "lead", label: "Boss" }, { key: "qa", label: "QA" }], revision: 3, explicit: true };
   await slot.emitRealtime("projects:changed", { projectId: task.projectId });

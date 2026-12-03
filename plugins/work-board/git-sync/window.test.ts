@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { writeFileSync } from "node:fs";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { createGithubClient, GithubDeferred, GithubError, type Discovery } from "./github";
 import { gitSyncService } from "./service";
@@ -197,25 +197,34 @@ describe("a narrowed lookback", () => {
     expect(result.report).toMatchObject({ eligible: 2, pruned: 1 });
   });
 
-  it("keeps reading a PR with a waiting deployment even when a shorter postMergeDays and lookback now exclude it", async () => {
+  it("keeps reading a merge whose SHA is still awaited when a shorter window excludes it, and leaves an armed deployment wait to its own sweep", async () => {
     vi.useFakeTimers({ toFake: ["Date"] });
     vi.setSystemTime(NOW);
     const f = setup(1);
-    await f.configure({ lookbackDays: 1, postMergeDays: 1 });
+    await f.configure({ lookbackDays: 1, postMergeDays: 1, enabled: true });
+    const db = f.host.bb.storage.database();
     const merge = (number: number) => {
       const link = f.seed(number);
       f.data.saveSnapshot(f.project.id, link, { ...snap("example/service", number), state: "merged", mergedAt: new Date(NOW - 3 * DAY).toISOString(), mergeSha: sha, observedAt: new Date(NOW - 10 * DAY).toISOString() });
-      return link;
     };
-    merge(301);
-    merge(302);
-    // The wait was armed under a 7-day postMergeDays: its deadline is saved, and it still has four days to run.
-    f.host.bb.storage.database().prepare(`INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state)
-      VALUES (?, ?, ?, 'example/service', 301, 'trunk', ?, ?, ?, '["Deploy"]', 7, 'waiting')`)
-      .run(f.project.id, "PR_example/service_301", prIdentity({ repository: "example/service", number: 301 }), sha, new Date(NOW - 3 * DAY).toISOString(), new Date(NOW + 4 * DAY).toISOString());
+    for (const number of [301, 302, 303, 304]) merge(number);
+    const remote = (number: number) => `PR_example/service_${number}`;
+    // 301 and 302: the merge SHA is not known yet ("?" and "!" are the two awaiting markers).
+    for (const [number, marker] of [[301, "?"], [302, "!"]] as const)
+      db.prepare("INSERT INTO pr_event_state(project_id, remote_id, initialized_at, merge_sha, merge_seen_at) VALUES (?, ?, ?, ?, ?)")
+        .run(f.project.id, remote(number), new Date(NOW - 3 * DAY).toISOString(), marker, new Date(NOW - 3 * DAY).toISOString());
+    // 303: a deployment wait armed under a 7-day postMergeDays, still waiting with its saved deadline.
+    db.prepare(`INSERT INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state)
+      VALUES (?, ?, ?, 'example/service', 303, 'trunk', ?, ?, ?, '["Deploy"]', 7, 'waiting')`)
+      .run(f.project.id, remote(303), prIdentity({ repository: "example/service", number: 303 }), sha, new Date(NOW - 3 * DAY).toISOString(), new Date(NOW + 4 * DAY).toISOString());
+    const wait = () => db.prepare("SELECT * FROM pr_deploy_waits WHERE project_id=?").all(f.project.id);
+    const before = wait();
     const result = await f.service.syncProject(f.project.id, true);
-    expect(f.read()).toEqual([301]);
-    expect(result.report).toMatchObject({ eligible: 1, pruned: 1 });
+    // 304 has nothing pending; 303 is left to its sweep, which is the only thing that settles it.
+    expect(f.read().sort()).toEqual([301, 302]);
+    expect(result.report).toMatchObject({ eligible: 2, pruned: 2 });
+    expect(wait()).toEqual(before);
+    expect(wait()).toMatchObject([{ state: "waiting", days: 7 }]);
   });
 
   it("lets a PR that became eligible join a resumed forced cohort, and drops a cohort that is an hour old", async () => {
@@ -331,6 +340,42 @@ describe("parallel snapshot reads", () => {
     void second.finally(() => { done = true; });
     while (!done) { gates.splice(0).forEach((open) => open()); await vi.advanceTimersByTimeAsync(10); }
     expect(await second).toMatchObject({ checked: 3, deferred: 0 });
+  });
+
+  it("keeps an abandoned pass that resumes from an await nothing can cancel away from the next pass's cohort and attempts", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout"] });
+    vi.setSystemTime(NOW);
+    const f = setup(1);
+    await f.configure({ titleDiscovery: false });
+    const numbers = [101, 102, 103, 104, 105, 106];
+    for (const number of numbers) f.seed(number, "manual");
+    // A worker whose environment PR names a card makes the pass read PR text before its snapshots.
+    f.host.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: readonly string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, environmentId: "env_example" })));
+    f.host.harness.sdk.stub("plugins.callRpc", async () => ({ env_example: { outcome: "available", pullRequest: { number: 101, title: "Worker PR", state: "open", url: "https://github.com/example/service/pull/101", updatedAt: "2026-12-01T00:00:00.000Z" } } }));
+    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_worker", title: "Worker", presetName: "Default", liveStatus: "working" });
+    let resume!: (error: Error) => void;
+    f.client.referenceText.mockImplementationOnce(() => new Promise<string>((_, reject) => { resume = reject; }));
+    f.client.snapshot.mockImplementation(async (repository: string, number: number) => {
+      vi.setSystemTime(Date.now() + 70_000);
+      return snap(repository, number);
+    });
+    const first = f.service.syncProject(f.project.id, true);
+    await vi.waitFor(() => expect(f.client.referenceText).toHaveBeenCalledTimes(1));
+    await vi.advanceTimersByTimeAsync(4 * 60_000);
+    expect(await first).toMatchObject({ timedOut: true, checked: 0 });
+    // The next pass runs while the old one is still stuck: it reads three of six and leaves three in its cohort.
+    expect(await f.service.syncProject(f.project.id, true)).toMatchObject({ checked: 3, deferred: 3 });
+    const marks = new Map(numbers.map((number) => [number, f.data.attempts(f.project.id).get(prIdentity({ repository: "example/service", number }))?.lastAttemptAt ?? null]));
+    const calls = f.client.snapshot.mock.calls.length;
+    // The old pass wakes up, long after the hard deadline, the way an aborted token lookup would.
+    resume(new Error("aborted"));
+    await vi.advanceTimersByTimeAsync(10);
+    expect(f.client.snapshot.mock.calls.length).toBe(calls);
+    for (const number of numbers)
+      expect(f.data.attempts(f.project.id).get(prIdentity({ repository: "example/service", number }))?.lastAttemptAt ?? null).toBe(marks.get(number));
+    // The cohort is the next pass's, not a fresh one built by the old pass: it reads the other three and reaches zero.
+    expect(await f.service.syncProject(f.project.id, true)).toMatchObject({ checked: 3, deferred: 0 });
+    expect(f.read().sort()).toEqual(numbers);
   });
 
   it("keeps the whole unread cohort on a quota pause and charges no attempt for reads that never committed", async () => {
