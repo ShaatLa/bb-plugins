@@ -1647,6 +1647,61 @@ it('uses the provider default for a thread without a previous execution', async 
   await waitFor(() => expect(send).toHaveBeenCalled());
   expect(send.mock.calls[0][0]).not.toHaveProperty('permissionMode');
 });
+it('renders a separate drag overlay without adding a sortable row', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Queued note', mentions:[] }], sendAt:null, updatedAt:1 };
+  const { slot, recipients } = setup({ queuedMessages:{ list: async () => [row] } });
+  fireEvent.click(await recipients.findByRole('option'));
+  const handle = await slot.findByRole('button', { name:'Reorder queued message 1' });
+  const source = slot.container.querySelector('[data-queue-row="q1"]')!;
+  vi.spyOn(source, 'getBoundingClientRect').mockReturnValue(new DOMRect(10, 10, 180, 40));
+  const pointer = (node: Node, type: string, clientY: number) => fireEvent(node, Object.assign(
+    new MouseEvent(type, {bubbles:true, cancelable:true, button:0, clientX:22, clientY}),
+    {isPrimary:true},
+  ));
+  pointer(handle, 'pointerdown', 20);
+  pointer(document, 'pointermove', 30);
+  await waitFor(() => expect(slot.container.querySelector('[data-queue-drag-overlay="q1"]')).toBeTruthy());
+  expect(slot.container.querySelectorAll('[data-queue-row]')).toHaveLength(1);
+  expect(source.classList.contains('opacity-0')).toBe(true);
+  pointer(document, 'pointercancel', 30);
+  await waitFor(() => expect(slot.container.querySelector('[data-queue-drag-overlay]')).toBeNull());
+  expect(source.classList.contains('opacity-0')).toBe(false);
+  // PointerSensor keeps its capture-phase click listener briefly after cancellation.
+  await new Promise(resolve => setTimeout(resolve, 60));
+});
+
+it.each([
+  { direction:'up', source:3, initialScroll:80, finalScroll:0, delta:-96, top:100, target:'q1' },
+  { direction:'down', source:0, initialScroll:0, finalScroll:80, delta:96, top:140, target:'q4' },
+])('clamps the overlay and hits the edge row after scrolling $direction', async ({
+  source, initialScroll, finalScroll, delta, top, target,
+}) => {
+  const { keepInList } = await import('./inbox');
+  const { rectIntersection } = await import('@dnd-kit/core');
+  const rowRect = (index: number, scroll: number) => new DOMRect(10,100 + index * 40 - scroll,180,40);
+  const overlay = rowRect(source,initialScroll);
+  const ids = ['q1','q2','q3','q4'];
+  const candidates = ids.filter((_,index) => index !== source);
+  const droppableRects = new Map(candidates.map(id => [id,rowRect(ids.indexOf(id),finalScroll)]));
+  const transform = keepInList({
+    activatorEvent:null, active:null, over:null, containerNodeRect:null, windowRect:null,
+    overlayNodeRect:overlay, scrollableAncestors:[],
+    transform:{x:12,y:delta,scaleX:1,scaleY:1},
+    draggingNodeRect:overlay,
+    activeNodeRect:rowRect(source,finalScroll),
+    scrollableAncestorRects:[new DOMRect(10,100,180,80)],
+  });
+  const collisionRect = new DOMRect(overlay.x + transform.x,overlay.y + transform.y,overlay.width,overlay.height);
+  expect([collisionRect.left,collisionRect.top,collisionRect.bottom]).toEqual([10,top,top + 40]);
+  expect(rectIntersection({
+    collisionRect,
+    droppableRects,
+    active:{id:ids[source]!, data:{current:undefined}, rect:{current:{initial:overlay,translated:collisionRect}}},
+    pointerCoordinates:null,
+    droppableContainers:candidates.map(id => ({id,key:id,data:{current:undefined},disabled:false,node:{current:null},rect:{current:droppableRects.get(id)!}})),
+  })[0]?.id).toBe(target);
+});
+
 it('keeps the queue drag handle visible without hover, so touch screens and light themes show it', async () => {
   const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Queued note', mentions:[] }], sendAt:null, updatedAt:1 };
   const { slot, recipients } = setup({ queuedMessages:{ list: async () => [row] } });
