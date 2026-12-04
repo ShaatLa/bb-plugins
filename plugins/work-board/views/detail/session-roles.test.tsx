@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, expect, it } from "vitest";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -48,6 +48,9 @@ it("labels a replaced lead Former lead beside the Active lead, and offers to mak
     rpc: { getSessionRoles: () => catalog, updateTaskThreadRole: () => ({ taskThread: former }) },
   });
   const old = await slot.findByLabelText("Role of Old lead") as HTMLSelectElement;
+  const leadSection = slot.getByRole("group", { name: "Current lead" });
+  expect(within(leadSection).getByRole("button", { name: "Open thread New lead" })).toBeTruthy();
+  expect(leadSection.contains(old)).toBe(false);
   expect(old.selectedOptions[0]!.textContent).toBe("Former lead");
   expect((slot.getByLabelText("Role of New lead") as HTMLSelectElement).selectedOptions[0]!.textContent).toBe("Active lead");
   expect(slot.queryAllByText("Lead")).toHaveLength(0);
@@ -136,6 +139,8 @@ it("lists a retired lead as a former lead with its reason, without a role picker
   });
   const row = await waitFor(() => { const found = slot.container.querySelector("[data-retired-lead]"); if (!found) throw new Error("no retired lead yet"); return found; });
   expect(row.getAttribute("data-retired-lead")).toBe("archived");
+  expect(slot.getByRole("group", { name: "Current lead" }).nextElementSibling).toBe(row);
+  expect(slot.queryByText("None")).toBeNull();
   expect(row.textContent).toContain("Former lead");
   expect(row.textContent).toContain("Archived lead");
   expect(row.textContent).toContain("retired (archived)");
@@ -179,4 +184,35 @@ it("takes a catalog saved elsewhere into an untouched editor, and checks a save 
   fireEvent.change(slot.getByLabelText("Label of lead"), { target: { value: "Chief" } });
   fireEvent.click(slot.getByRole("button", { name: "Save roles" }));
   await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 3, roles: [{ key: "lead", label: "Chief" }] } }));
+});
+
+it("puts the lead first, keeps the remaining order, and puts PR metadata below the full name", async () => {
+  const title = "Example executor with a long title " + "LongToken".repeat(12);
+  const slot = renderSlot({ component: Sessions }, {
+    threads: [link("thr_aaa", title, "executor"), link("thr_bbb", "Reader session", null), link("thr_ccc", "Lead session", "lead")],
+    pullRequests: [{ url: "https://github.com/example/service/pull/42", number: 42, title: "Example change", state: "open", updatedAt: task.updatedAt, threadIds: ["thr_aaa"] }],
+  }, {
+    rpc: { getSessionRoles: () => catalog, updateTaskThreadRole: () => ({}) },
+  });
+  const caption = await slot.findByLabelText(`Role of ${title}`);
+  const name = slot.getByRole("button", { name: `Open thread ${title}` });
+  const pr = slot.getByRole("link", { name: /Pull request #42/ });
+  expect(slot.getAllByRole("button", { name: /^Open thread / }).map((node) => node.textContent)).toEqual(["Lead session", title, "Reader session"]);
+  expect(caption.nextElementSibling).toBe(name);
+  expect(name.textContent).toBe(title);
+  expect(name.nextElementSibling?.contains(pr)).toBe(true);
+  caption.focus();
+  expect(document.activeElement).toBe(caption);
+  fireEvent.change(caption, { target: { value: "" } });
+  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateTaskThreadRole", input: { taskId: task.id, threadId: "thr_aaa", role: null, expected: { role: "executor", historicalLead: false } } }));
+});
+
+it.each([true, false])("shows the lead group only if a current lead exists (%s)", async (hasLead) => {
+  const slot = renderSlot({ component: Sessions }, { threads: [link("thr_aaa", "Example session", hasLead ? "lead" : null)] }, {
+    rpc: { getSessionRoles: () => catalog },
+  });
+  const caption = await slot.findByLabelText("Role of Example session") as HTMLSelectElement;
+  expect(Boolean(slot.queryByRole("group", { name: "Current lead" }))).toBe(hasLead);
+  expect(caption.selectedOptions[0]!.textContent).toBe(hasLead ? "Active lead" : "No role");
+  expect(slot.queryByText("None")).toBeNull();
 });
