@@ -253,13 +253,13 @@ fi
     if (pluginId === "work-board") throw oldRoleCatalog();
     throw new Error("Account Pooler not installed");
   });
-  const task = { key: "EXA-1", status: "in_progress", type: "task", title: "Example", description: "Scope: plugins/example/ \t\r\nFix the test." };
+  const task = { id: "task_a", key: "EXA-1", status: "in_progress", archivedAt: null, type: "task", title: "Example", description: "Scope: plugins/example/ \t\r\nFix the test." };
   const plan = { state: "approved", version: 1, body: "Use the fixture.\nagent-admission example" };
   const previousReview = {
     kind: "agent", threadId: "thr_previous", body: `Review range: ${base}..${previousHead}`, provider: { id: "claude-code" },
   };
   const card = {
-    task, plan, project: { id: "tracker_example", linkedBbProjectId: f.request.projectId }, dependencies: { blockedBy: [] as { key: string; title: string; status: string }[] },
+    task, plan, project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] }, dependencies: { blockedBy: [] as { key: string; title: string; status: string }[] },
     comments: [
       { ...previousReview, id: "comment_oldest", createdAt: "2025-01-01T00:00:00.000Z" },
       {
@@ -1127,7 +1127,7 @@ it("starts a card-mode child from the project template and refuses an exhausted 
   await writeFile(join(f.repo, "docs", "roles", "reader.md"), "Reader role.\n");
   f.git("add", "."); f.git("commit", "-m", "template");
   source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
-  const card = JSON.stringify({ task: { id: "task_a", key: "EXA-1", description: "" }, plan: { version: 3, approvedVersion: 3, state: "approved" }, project: { id: "tracker_example", linkedBbProjectId: "proj_example" }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
+  const card = JSON.stringify({ task: { id: "task_a", key: "EXA-1", description: "", status: "in_progress", archivedAt: null }, plan: { version: 3, approvedVersion: 3, state: "approved" }, project: { id: "tracker_example", linkedBbProjectId: "proj_example", statuses: [{ id: "in_progress" }] }, dependencies: { blockedBy: [{ key: "EXA-0", status: "in_progress" }] } });
   await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nif [ "$2" = plan ]; then
   printf '%s' '{"requested":{"version":3},"section":"Build","body":"Implementation steps"}'
   exit 0
@@ -1207,8 +1207,11 @@ async function recapFixture(mode: "script" | "card") {
   let source: ProcessSource | null = null;
   const f = await fixture(async () => source);
   const card = {
-    task: { id: "task_a", key: "EXA-1" },
-    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId },
+    task: { id: "task_a", key: "EXA-1", status: "in_progress", archivedAt: null },
+    project: {
+      id: "tracker_example", linkedBbProjectId: f.request.projectId,
+      statuses: ["in_progress", "done", "canceled", "released", "abandoned"].map(id => ({ id })),
+    },
     plan: { version: 3, approvedVersion: 3, state: "approved" },
     dependencies: { blockedBy: [] },
   };
@@ -1382,6 +1385,57 @@ it("preserves ordinary Script starts and rejects ambiguous or unverified Work Bo
   await f.setCard({ ok: false, error: { code: "command_failed" } });
   expect(await f.v2({ args: selected })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
   expect(call).not.toHaveBeenCalled();
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it.each(["script", "card"] as const)("rejects closed or unverifiable cards in %s mode before admission", async mode => {
+  const f = await recapFixture(mode);
+  const call = vi.fn();
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const args = f.argsFor("observer");
+  const message = "EXA-1: Restore or reopen this card, or choose another.";
+  for (const [task, workflowPolicy] of [
+    [{ archivedAt: "2025-01-01T00:00:00.000Z" }, {}],
+    [{ status: "done" }, {}],
+    [{ status: "canceled" }, { doneStatus: "done" }],
+    [{ status: "released" }, { doneStatus: "released" }],
+    [{ status: "abandoned" }, { canceledStatus: "abandoned" }],
+  ] as const) {
+    await f.setCard({ ...f.card, task: { ...f.card.task, ...task }, project: { ...f.card.project, workflowPolicy } });
+    expect(await f.v2({ args })).toEqual({ outcome: "refused", reasonCode: "card_not_open", retryable: false, message });
+  }
+  await expect(f.start({ ...f.request, args, dryRun: true })).rejects.toThrow(message);
+
+  for (const task of [{ archivedAt: undefined }, { archivedAt: false }, { status: "unlisted" }]) {
+    await f.setCard({ ...f.card, task: { ...f.card.task, ...task } });
+    expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
+  }
+  await f.setCard({ ok: false, error: { code: "command_failed" } });
+  expect(await f.v2({ args })).toMatchObject({ outcome: "refused", reasonCode: "board_unavailable", retryable: true });
+  expect(call).not.toHaveBeenCalled();
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+
+  await f.setCard({
+    ...f.card, task: { ...f.card.task, status: "canceled" },
+    project: { ...f.card.project, workflowPolicy: { canceledStatus: null } },
+  });
+  f.harness.sdk.stub("plugins.callRpc", async () => { throw oldRoleCatalog(); });
+  expect(await f.v2({ args })).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+});
+
+it.each(["script", "card"] as const)("refreshes card lifecycle immediately before mint in %s mode", async mode => {
+  const f = await recapFixture(mode);
+  const call = vi.fn(async () => {
+    await f.setCard({ ...f.card, task: { ...f.card.task, status: "done" } });
+    return roleCatalog("observer");
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  expect(await f.v2({ args: f.argsFor("observer") })).toMatchObject({
+    outcome: "refused", reasonCode: "card_not_open", retryable: false,
+  });
+  expect(call).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ method: "config.get" }));
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
 });

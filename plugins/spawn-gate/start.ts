@@ -11,7 +11,7 @@ import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
-import { readCard, readWorkBoard, scriptCardSelectors, showWorkBoardCard, type WorkBoardCard } from "./work-board";
+import { readCard, readWorkBoard, requireOpenCard, scriptCardSelectors, showWorkBoardCard, type WorkBoardCard } from "./work-board";
 import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
@@ -193,9 +193,19 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
       let attachment: Awaited<ReturnType<typeof prepareRoleAttachment>>;
-      const checkCard = async (card: WorkBoardCard, role: string) => {
+      let refreshCard: (() => Promise<void>) | undefined;
+      const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>) => {
+        requireOpenCard(card);
         await requireRecapApproval(bb.sdk, card, role, signal);
         attachment = await prepareRoleAttachment(bb.sdk, card, role, signal);
+        refreshCard = async () => {
+          const key = card.task.key;
+          const latest = readCard(await showWorkBoardCard(env, key, signal), key, request.projectId);
+          requireOpenCard(latest);
+          if (latest.task.id !== card.task.id || latest.project.id !== card.project.id) {
+            throw new StartRefusal("board_unavailable", `${key}: Work Board returned a different card identity. Check the card and retry.`);
+          }
+        };
       };
       let sourceBranch: string, build: Build, quotaLimit: number | undefined;
       if (rules.method === "card") {
@@ -214,7 +224,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             processFileExists: path => processFileExists(source, path, signal),
             // A failing bb --json command prints its error object on stdout.
             showCard: key => showWorkBoardCard(env, key, signal),
-            checkCard,
+            checkCard: (card, role) => checkCard(card, role, env),
             showPlanPart: (key, version, part) => readWorkBoard(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"], signal),
             planPartExperimentRole: rules.planPartExperimentRole,
             onAssignment: assignment => { experiment = assignment; },
@@ -294,7 +304,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           const selectedCard = scriptCardSelectors(request.args);
           if (selectedCard) {
             const card = readCard(await showWorkBoardCard(env, selectedCard.key, signal), selectedCard.key, request.projectId);
-            await checkCard(card, selectedCard.role);
+            await checkCard(card, selectedCard.role, env);
           }
         } catch (error) {
           if (error instanceof StartRefusal) reason = error.reasonCode;
@@ -378,6 +388,12 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
         ...(experiment ? { experimentArm: experiment.arm } : {}) };
       if (request.dryRun) return { dryRun: true as const, ...common, build };
+      try {
+        await refreshCard?.();
+      } catch (error) {
+        if (error instanceof StartRefusal) reason = error.reasonCode;
+        throw error;
+      }
       signal.throwIfAborted();
       reason = "admission_error";
       enteredMint = true;

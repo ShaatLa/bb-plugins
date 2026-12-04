@@ -44,6 +44,11 @@ refusal with `reasonCode`, `retryable`, and `message`. Bound retries, and
 reconcile ambiguous RPC errors before trying again. Fall back to legacy
 `start` only on `unknown_method`. See the code list in START-CONTRACT.md.
 
+Card mode and Script mode with both `--card` and `--role` refuse archived,
+Done or canceled cards before admission. Restore or reopen the card, or choose
+another. If Work Board cannot verify the card's status, retry once its access
+is restored.
+
 ## Model tiers
 
 When a project configures model tiers, name a tier (for example `sol`), never

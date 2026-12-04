@@ -70,3 +70,26 @@ export function readCard(stdout: string, key: string, projectId: string) {
 }
 
 export type WorkBoardCard = z.infer<typeof cardSchema>;
+
+const launchLifecycle = z.object({
+  task: z.object({ id: z.string().min(1), status: z.string().min(1), archivedAt: z.string().min(1).nullable() }),
+  project: z.object({
+    statuses: z.array(z.object({ id: z.string().min(1) })).min(1),
+    workflowPolicy: z.object({
+      doneStatus: z.string().min(1).nullable().optional(),
+      canceledStatus: z.string().min(1).nullable().optional(),
+    }).nullish(),
+  }),
+});
+
+export function requireOpenCard(card: WorkBoardCard) {
+  const { data } = launchLifecycle.safeParse(card);
+  if (!data || !data.project.statuses.some(status => status.id === data.task.status)) {
+    throw new StartRefusal("board_unavailable", `${card.task.key}: Work Board did not return verifiable card lifecycle data. Check Work Board and retry.`);
+  }
+  const { task, project } = data;
+  const { doneStatus = "done", canceledStatus = "canceled" } = project.workflowPolicy ?? {};
+  if (task.archivedAt !== null || task.status === doneStatus || task.status === canceledStatus) {
+    throw new StartRefusal("card_not_open", `${card.task.key}: Restore or reopen this card, or choose another.`);
+  }
+}

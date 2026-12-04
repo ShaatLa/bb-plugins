@@ -5,7 +5,7 @@ type RetryableCode = typeof retryableCodes[number];
 type RefusalCode = RetryableCode | "invalid_parent" | "wrong_mode" | "invalid_builder_config" |
   "builder_unavailable" | "builder_timeout" | "builder_output_limit" | "builder_error" |
   "invalid_builder_output" | "provider_not_allowed" | "invalid_machine" |
-  "invalid_placement" | "heavy_slots_unsupported" | "unknown_tier" | "model_not_current" | "tier_required" | "invalid_arguments" | "invalid_template" | "card_not_found" |
+  "invalid_placement" | "heavy_slots_unsupported" | "unknown_tier" | "model_not_current" | "tier_required" | "invalid_arguments" | "invalid_template" | "card_not_found" | "card_not_open" |
   "wrong_project" | "tier_not_allowed" | "reason_required" | "invalid_permission_mode" | "role_needs_worktree" |
   "invalid_environment" | "invalid_brief_path" | "unreadable_brief" | "role_required" | "missing_sections" | "plan_not_approved" | "plan_part_not_found" | "recap_approval_required" | "session_role_not_in_catalog" | `builder:${string}`;
 

@@ -356,7 +356,8 @@ refusals before assignment are excluded from the experiment counts and events.
 | `invalid_arguments` | false | Usage, `--model` or `--provider` |
 | `invalid_template` | false | Missing file, front matter, unknown key or placeholder, bad pattern |
 | `card_not_found` / `wrong_project` | false | Unknown card / board project not linked to the launch project |
-| `board_unavailable` | true | Work Board did not answer |
+| `card_not_open` | false | The card is archived, Done or canceled |
+| `board_unavailable` | true | Work Board did not answer or could not verify card lifecycle |
 | `plan_not_approved` | false | No current approved plan |
 | `plan_part_not_found` | false | Work Board could not find the selected section |
 | `plan_unavailable` | true | Work Board could not verify the pinned section |
@@ -371,6 +372,20 @@ refusals before assignment are excluded from the experiment counts and events.
 | `role_required` | false | A `taskRoles` pattern matched |
 | `missing_sections` | false | A required section is absent or empty |
 | `quota_exhausted` | true | A confirmed weekly window of the measured reading at or above `quotaLimits` (the fullest window, not the highest-pace one) |
+
+## Card lifecycle before admission
+
+Card mode and Script starts that declare both `--card` and `--role` check
+the named Work Board card before admission. An archived card or a card in the
+tracker's Done or Canceled status returns `card_not_open`. Restore or reopen
+the card, or choose another. Dry runs use the same check. A real start reads
+the card again immediately before minting. That narrows the race with a
+concurrent Work Board update, but the read and admission are separate operations.
+
+If the lifecycle cannot be verified, `board_unavailable` is retryable so the
+caller can retry after Work Board recovers. No child is admitted while the
+lifecycle is unknown. A bare mint or a Script start with opaque arguments has
+no reliable Work Board card identity and follows its existing path.
 
 ## Versioned start result
 
