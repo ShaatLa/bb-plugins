@@ -314,7 +314,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
         ...(mode === 'draft' ? {pluginSubmission:{pluginId:bb.pluginId,data:{kind:'draft'}}} : {}),
       });
       if (!result.ok) throw new Error('Not sent: bb refused the message');
-      return {ok: true as const, delivery: result.delivery};
+      return result;
     } catch (error) {
       throw new Error(deliveryError(error));
     }
@@ -330,8 +330,15 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       ...(text.trim() ? [{type:'text' as const, mentions:mentionsForText(text, id => labels.get(id)), text}] : []),
       ...inputs,
     ];
-    const {delivery} = await sendToThread({threadId,input,...(opts.sendAt ? {sendAt:opts.sendAt} : {})},opts.mode);
-    return {delivery};
+    const result = await sendToThread({threadId,input,...(opts.sendAt ? {sendAt:opts.sendAt} : {})},opts.mode);
+    const acceptedAt = Date.now();
+    return {
+      delivery: result.delivery,
+      acceptedAt,
+      answeredAt: opts.mode === 'draft' ? null : acceptedAt,
+      queueId: result.delivery === 'queued' && opts.mode === 'queue' && opts.sendAt === undefined
+        ? result.queuedMessage?.id ?? null : null,
+    };
   }
   function checkSources(threadId:string,entries:Row[]) {
     for (const entry of entries) if (entry.item_id) {
@@ -339,12 +346,17 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       if (item.thread_id!==threadId || item.thread_deleted || item.kind==='saved') throw new Error('item cannot receive replies in this thread');
     }
   }
-  function applyReplies(threadId:string,entries:Row[]) {
+  function recordOwnerAnswer(threadId: string, id: string, answer: string, {acceptedAt,answeredAt,queueId}: Awaited<ReturnType<typeof deliver>>) {
+    const pendingId = queueOutcomes.get(threadId)?.some(outcome => outcome.id === queueId) ? null : queueId;
+    db.prepare(`UPDATE items SET status='replied',answer=?,answer_source='user',answered_at=?,updated_at=?,owner_answer_queue_id=?
+      WHERE id=? AND thread_id=? AND kind='for_me' AND status='open'`).run(answer,answeredAt,acceptedAt,pendingId,id,threadId);
+  }
+  function applyReplies(threadId:string,entries:Row[], result: Awaited<ReturnType<typeof deliver>>) {
     for (const id of new Set(entries.map(e=>e.item_id).filter(Boolean))) {
       const linked=entries.filter(e=>e.item_id===id);
       const notes=linked.map(e=>e.note).filter(n=>n.length>0);
       const answer=(notes.length ? notes : linked.map(e=>e.quote)).join('\n\n');
-      db.prepare("UPDATE items SET status='replied',answer=?,answer_source='user',updated_at=? WHERE id=? AND thread_id=? AND kind='for_me' AND status='open'").run(answer,Date.now(),id,threadId);
+      recordOwnerAnswer(threadId,id,answer,result);
     }
   }
   async function noticeThread(id?: string) {
@@ -376,7 +388,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   const handlers = {
     async sendChat(raw:z.infer<typeof inputs.sendChat>) {
       const {mode, ...request} = inputs.sendChat.parse(raw);
-      return sendToThread(request, mode);
+      const {delivery} = await sendToThread(request, mode);
+      return {ok: true as const, delivery};
     },
     // Where a click on a push about a thread went: the landing the client saw, and whether Agent Hub had just pushed that thread.
     pushLanding(raw:{threadId:string;redirected:boolean;reason:string}) {const at=notifier.pushedAt(raw.threadId); bb.log.info(`push landing thread=${raw.threadId} redirected=${raw.redirected} reason=${raw.reason} agentHubPush=${at===null ? 'none' : `${Math.round((Date.now()-at)/1000)}s ago`}`); return {ok:true as const};},
@@ -558,7 +571,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
         await bb.sdk.threads.get({threadId:p.threadId});
         const entries=[{quote:p.quote,note:p.text,item_id:p.itemId}]; checkSources(p.threadId,entries);
         const result=await deliver(p.threadId,buildReplyMessage(entries),p.attachments,p.send);
-        db.transaction(()=>applyReplies(p.threadId,entries))(); invalidate(); return result;
+        db.transaction(()=>applyReplies(p.threadId,entries,result))(); invalidate(); return {delivery:result.delivery};
       });
     },
     async poolSend(raw:z.infer<typeof inputs.poolSend>) {
@@ -578,9 +591,9 @@ function start(bb: BbPluginApi, migrationError: string | null) {
             db.prepare('DELETE FROM pool_entries WHERE id=? AND revision=?').run(entry.id,entry.revision);
             if (db.prepare('SELECT 1 FROM pool_entries WHERE id=?').get(entry.id)) keptEdited++;
           }
-          applyReplies(p.threadId,entries);
+          applyReplies(p.threadId,entries,result);
         })();
-        invalidatePools(); invalidate(); return {...result,sent:entries.length,keptEdited};
+        invalidatePools(); invalidate(); return {delivery:result.delivery,sent:entries.length,keptEdited};
       });
     },
     markRead: markReadFromUi,
@@ -612,8 +625,11 @@ function start(bb: BbPluginApi, migrationError: string | null) {
         if (item.thread_deleted || item.kind==='saved' || item.kind==='update') throw new Error('item cannot receive replies');
         if (item.kind==='for_me' && item.status!=='open') throw new Error('question already replied');
         const result=await deliver(threadId,buildReplyMessage([{quote:item.question,note:p.text}]),p.attachments,p.send);
-        if (item.kind==='for_me') commit("UPDATE items SET status='replied',answer=?,answer_source='user',updated_at=? WHERE id=? AND status='open'",p.text,Date.now(),p.id);
-        return result;
+        if (item.kind==='for_me') {
+          recordOwnerAnswer(threadId,p.id,p.text,result);
+          invalidate();
+        }
+        return {delivery:result.delivery};
       });
     },
     // The manager thread when it can show the notice; otherwise the placeholder, so the report still reaches the owner.
@@ -706,23 +722,45 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       return {...saved,created:saved.id===id};
     },
   };
+  function listOpenQuestions(threadId: string) {
+    const now = Date.now();
+    expireOwed(threadId);
+    const rows=db.prepare("SELECT id,question,note,created_at FROM items WHERE thread_id=? AND kind='mine' AND status IN ('waiting','deferred') AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(threadId) as Row[];
+    const asked=db.prepare("SELECT id,question,created_at FROM items WHERE thread_id=? AND kind='for_me' AND status='open' AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(threadId) as Row[];
+    const line=(r:Row)=>`${r.id} ${Math.max(0,Math.floor((now-r.created_at)/1000))}s ${r.question.slice(0,160)}${r.note ? ' — '+r.note : ''}`;
+    return [rows.length ? rows.map(line).join('\n') : 'No pending questions.',asked.length ? 'Your open questions to the user:\n'+asked.map(line).join('\n') : ''].filter(Boolean).join('\n');
+  }
+  async function pendingOwnerAnswers(threadId: string) {
+    const where = "thread_id=? AND kind='for_me' AND status='replied' AND answer_source='user' AND owner_answer_queue_id IS NOT NULL AND dismissed_at IS NULL";
+    if (!db.prepare(`SELECT 1 FROM items WHERE ${where} LIMIT 1`).get(threadId)) return '';
+    const signal = AbortSignal.timeout(1000);
+    const queue = await Promise.race([
+      Promise.resolve().then(() => bb.sdk.threads.queuedMessages.list({threadId,signal})).catch(() => null),
+      new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), {once:true})),
+    ]);
+    const active = queue === null ? '' : ' AND owner_answer_queue_id IN (SELECT value FROM json_each(?))';
+    const args = queue === null ? [threadId] : [threadId,JSON.stringify(queue.map(row => row.id))];
+    const rows = db.prepare(`SELECT id,question FROM items WHERE ${where}${active} ORDER BY answered_at DESC,id DESC LIMIT 20`).all(...args) as {id:string;question:string}[];
+    if (!rows.length) return '';
+    const label = queue === null ? 'Owner answered; delivery unconfirmed:' : 'Owner answered; delivery pending:';
+    return label+'\n'+rows.map(row => `${row.id} ${row.question.slice(0,160)}`).join('\n');
+  }
   bb.rpc.register(rpcContract,handlers);
   for (const method of Object.keys(toolInputs) as (keyof typeof toolInputs)[]) {
     // Short on purpose: these load into every turn; the detail lives in the agent-hub skill, and bad input is refused with the fix.
-    bb.agents.registerTool({name:`agent_hub_${method}`,description:{list:'This thread’s pending owner messages (ids for agent_hub_defer and agent_hub_resolve) and your open questions to the owner (ids for agent_hub_withdraw). No arguments.',withdraw:'Withdraw your own unanswered question of this thread once it needs no answer. id and reason are required; it stays in the owner’s history.',defer:'Defer an owner message to a later turn, e.g. while delegated work runs. Without id: this thread’s newest waiting message.',resolve:'When a deferred answer arrives: call agent_hub_list, then this with the listed id. This turn’s final message becomes the answer.',report:'Show this turn’s final message in the user’s history as a report, not a background update: a result the owner awaits or work handed to them, when no question of theirs is pending. No arguments.',ask:'Ask the owner a question or decision. You must use this instead of asking in your reply; then end the turn, and the answer arrives later as a user message quoting the question. One question: question, optional options (1–6), multiSelect, recommended (one of options) and reason. Several related decisions: questions (2–10 parts) instead. urgency: blocking, normal or low. deadlineMinutes auto-answers if the owner does not reply: with recommended, or Your call for a part without one. Bad input is refused with the fix; details: agent-hub skill.'}[method],parameters:toolInputs[method],
+    bb.agents.registerTool({name:`agent_hub_${method}`,description:{list:'This thread’s pending owner messages (ids for agent_hub_defer and agent_hub_resolve), your open questions to the owner (ids for agent_hub_withdraw), and owner answers awaiting delivery. No arguments.',withdraw:'Withdraw your own unanswered question of this thread once it needs no answer. id and reason are required; it stays in the owner’s history.',defer:'Defer an owner message to a later turn, e.g. while delegated work runs. Without id: this thread’s newest waiting message.',resolve:'When a deferred answer arrives: call agent_hub_list, then this with the listed id. This turn’s final message becomes the answer.',report:'Show this turn’s final message in the user’s history as a report, not a background update: a result the owner awaits or work handed to them, when no question of theirs is pending. No arguments.',ask:'Ask the owner a question or decision. You must use this instead of asking in your reply; then end the turn, and the answer arrives later as a user message quoting the question. One question: question, optional options (1–6), multiSelect, recommended (one of options) and reason. Several related decisions: questions (2–10 parts) instead. urgency: blocking, normal or low. deadlineMinutes auto-answers if the owner does not reply: with recommended, or Your call for a part without one. Bad input is refused with the fix; details: agent-hub skill.'}[method],parameters:toolInputs[method],
       async execute(raw,ctx) {
         if (migrationPending) throw new Error('Agent Hub migration failed; restart to retry before writing');
         const p=toolInputs[method].parse(raw);
+        if (method==='list') {
+          const text = await driver.withThread(ctx.threadId, () => listOpenQuestions(ctx.threadId));
+          const delivery = await pendingOwnerAnswers(ctx.threadId);
+          if (!delivery) return cap(text,2000);
+          const questions = cap(text,1500);
+          return `${questions}\n\n${cap(delivery,1998-questions.length)}`;
+        }
         return driver.withThread(ctx.threadId,() => {
           const now=Date.now();
-          if (method==='list') {
-            expireOwed(ctx.threadId);
-            const rows=db.prepare("SELECT id,question,note,created_at FROM items WHERE thread_id=? AND kind='mine' AND status IN ('waiting','deferred') AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(ctx.threadId) as Row[];
-            const asked=db.prepare("SELECT id,question,created_at FROM items WHERE thread_id=? AND kind='for_me' AND status='open' AND dismissed_at IS NULL ORDER BY created_at DESC LIMIT 20").all(ctx.threadId) as Row[];
-            const line=(r:Row)=>`${r.id} ${Math.max(0,Math.floor((now-r.created_at)/1000))}s ${r.question.slice(0,160)}${r.note ? ' — '+r.note : ''}`;
-            const text=[rows.length ? rows.map(line).join('\n') : 'No pending questions.',asked.length ? 'Your open questions to the user:\n'+asked.map(line).join('\n') : ''].filter(Boolean).join('\n');
-            return cap(text,2000);
-          }
           if (method==='ask') {
             const id='ans_'+randomUUID();
             const ask=p as z.infer<typeof toolInputs.ask>;
@@ -810,6 +848,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   for (const name of ['message.queued','message.dispatched','message.cancelled'] as const) bb.events.on(name,({entry}) => {
     const {id, threadId} = entry;
     if (name !== 'message.queued') {
+      if (!migrationPending) db.prepare('UPDATE items SET owner_answer_queue_id=NULL WHERE thread_id=? AND owner_answer_queue_id=?').run(threadId,id);
       const at = Date.now();
       for (const [thread, outcomes] of queueOutcomes) {
         if (at - outcomes.at(-1)!.at >= QUEUE_OUTCOME_MS) queueOutcomes.delete(thread);

@@ -206,6 +206,65 @@ describe('server',()=>{
   expect(send).toHaveBeenCalledTimes(1);
   expect(send.mock.calls[0][0]).toMatchObject({threadId:'t',mode:'queue-if-active',input:[{type:'text',text:'> Question\n\nresponse',mentions:[]}]});
  });
+ it('stamps owner replies and keeps confirmed and unconfirmed delivery distinct', async()=>{
+  const send = vi.fn(async()=>({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_direct'}}));
+  const {harness,db} = setup(send as any);
+  seed(db,'ans_direct');
+  seed(db,'ans_open');
+  db.prepare('UPDATE items SET created_at=100 WHERE id=?').run('ans_open');
+  const call = (name:string, input:object) => harness.behavior.callRpc(name,input) as Promise<any>;
+  const list = () => harness.behavior.callAgentTool('agent_hub_list',{}, {threadId:'t'});
+  await call('reply',{id:'ans_direct',text:'Yes'});
+  const data = await call('list',{threadId:'t',view:'all',order:'activity'});
+  expect(data.items.map((row:any)=>row.id)).toEqual(['ans_direct','ans_open']);
+  expect(data.items[0].answeredAt).toBeGreaterThan(100);
+  expect(data.items[0].answeredAt).toBe(data.items[0].updatedAt);
+  expect(JSON.parse((await harness.behavior.runCli(['digest','--json'])).stdout).newAnswers.total).toBe(0);
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[{id:'qmsg_direct'}] as any);
+  expect(String(await list())).toContain('Owner answered; delivery pending:\nans_direct');
+  harness.sdk.stub('threads.queuedMessages.list',async()=>{throw new Error('offline');});
+  const unavailable = String(await list());
+  expect(unavailable).toContain('Owner answered; delivery unconfirmed:\nans_direct');
+  expect(unavailable).toContain('Your open questions to the user:\nans_open');
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[]);
+  expect(String(await list())).not.toContain('ans_direct');
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_direct',threadId:'t'}} as any);
+  expect(db.prepare("SELECT owner_answer_queue_id FROM items WHERE id='ans_direct'").get()).toEqual({owner_answer_queue_id:null});
+ });
+ it('does not present a draft or a scheduled reply as an immediate pending answer', async()=>{
+  const send = vi.fn(async()=>({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_held'}}));
+  const {harness,db} = setup(send as any);
+  seed(db,'ans_draft');
+  seed(db,'ans_scheduled');
+  await harness.behavior.callRpc('reply',{id:'ans_draft',text:'Yes',send:{mode:'draft'}});
+  await harness.behavior.callRpc('reply',{id:'ans_scheduled',text:'Yes',send:{mode:'queue',sendAt:Date.now()+60_000}});
+  expect(db.prepare('SELECT id,answered_at,owner_answer_queue_id FROM items ORDER BY id').all()).toEqual([
+    {id:'ans_draft',answered_at:null,owner_answer_queue_id:null},
+    {id:'ans_scheduled',answered_at:expect.any(Number),owner_answer_queue_id:null},
+  ]);
+  const listQueue = vi.fn(async()=>[{id:'qmsg_held'}] as any);
+  harness.sdk.stub('threads.queuedMessages.list',listQueue);
+  expect(String(await harness.behavior.callAgentTool('agent_hub_list',{}, {threadId:'t'}))).not.toContain('delivery pending');
+  expect(listQueue).not.toHaveBeenCalled();
+ });
+ it('shares one live queue row across owner replies sent as a pool', async()=>{
+  const send = vi.fn(async()=>({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_pool'}}));
+  const {harness,db} = setup(send as any);
+  seed(db,'ans_first');
+  seed(db,'ans_second');
+  const call = (name:string, input:object) => harness.behavior.callRpc(name,input);
+  for (const id of ['ans_first','ans_second']) await call('poolAdd',{threadId:'t',itemId:id,quote:'Question',note:'Yes'});
+  await call('poolSend',{threadId:'t'});
+  const rows = db.prepare('SELECT owner_answer_queue_id,answered_at,updated_at FROM items').all() as {owner_answer_queue_id:string;answered_at:number;updated_at:number}[];
+  expect(rows).toHaveLength(2);
+  expect(rows[0]).toEqual(rows[1]);
+  expect(rows[0]).toMatchObject({owner_answer_queue_id:'qmsg_pool',answered_at:expect.any(Number),updated_at:rows[0].answered_at});
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[{id:'qmsg_pool'}] as any);
+  const output = String(await harness.behavior.callAgentTool('agent_hub_list',{}, {threadId:'t'}));
+  expect(output).toContain('delivery pending');
+  expect(output).toContain('ans_first');
+  expect(output).toContain('ans_second');
+ });
  it('leaves a failed send open, releases its guard and never retries automatically',async()=>{
   const send=vi.fn(async()=>{throw new Error('network');}); const {harness,db}=setup(send); seed(db);
   await expect(harness.behavior.callRpc('reply',{id:'ans_one',text:'reply'})).rejects.toThrow('Delivery uncertain');

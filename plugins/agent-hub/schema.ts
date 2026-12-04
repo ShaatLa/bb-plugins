@@ -214,4 +214,6 @@ ALTER TABLE items ADD COLUMN failure_title TEXT;`,
  retry_request_id TEXT NOT NULL,
  PRIMARY KEY (child_thread_id, retry_request_id)
 );`,
+  `ALTER TABLE items ADD COLUMN owner_answer_queue_id TEXT;
+CREATE INDEX items_owner_answer_queue ON items(thread_id, owner_answer_queue_id) WHERE owner_answer_queue_id IS NOT NULL;`,
 ];
