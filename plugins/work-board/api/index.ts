@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
@@ -206,7 +207,7 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
               p.id AS project_id,
               COUNT(DISTINCT t.id) AS task_count,
               COUNT(DISTINCT CASE
-                WHEN tt.live_status IN ('starting', 'working') THEN tt.thread_id
+                WHEN tt.live_status IN ('starting', 'working') AND ${workerAttachmentSql("tt")} THEN tt.thread_id
               END) AS active_agent_count
             FROM projects p
             LEFT JOIN tasks t

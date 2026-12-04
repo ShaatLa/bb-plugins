@@ -1,3 +1,4 @@
+import { parentAttachmentSql, workerAttachmentSql } from "./qualification";
 import { z } from "zod";
 import { dispatchedTask } from "./dispatch.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
@@ -39,7 +40,10 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
   const active = (thread: Pick<Thread, "status" | "runtime" | "archivedAt" | "deletedAt">) => thread.status === "active" && thread.runtime.displayStatus === "active" && thread.archivedAt == null && thread.deletedAt == null;
   return {
     async start(taskId: string, threadId: string): Promise<void> {
-      const link = store.tasks.listTaskThreads(taskId).find((item) => item.threadId === threadId && item.presetName !== "Parent thread");
+      const workerLink = () => db.prepare<[string, string], { id: string }>(
+        `SELECT id FROM task_threads WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`,
+      ).get(taskId, threadId);
+      const link = workerLink();
       if (!link) throw new Error("An attached worker is required");
       const thread = await bb.sdk.threads.get({ threadId });
       if (!active(thread)) throw new Error("Thread is not actively executing");
@@ -47,9 +51,10 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       if (!turnId) throw new Error("Current turn identity is unavailable");
       // Recheck both the link and execution after the asynchronous reads.
       const current = await bb.sdk.threads.get({ threadId });
-      if (!active(current) || !store.tasks.listTaskThreads(taskId).some((item) => item.id === link.id)) throw new Error("Thread or attachment changed");
+      if (!active(current)) throw new Error("Thread is not actively executing");
       if (await latestTurn(threadId) !== turnId) throw new Error("Current turn changed");
       store.transaction(() => {
+        if (workerLink()?.id !== link.id) throw new Error("The worker attachment changed");
         db.prepare("INSERT INTO task_activity_claims(thread_id, task_id, turn_id) VALUES (?, ?, ?) ON CONFLICT(thread_id) DO UPDATE SET task_id=excluded.task_id, turn_id=excluded.turn_id").run(threadId, taskId, turnId);
         db.prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(taskId);
       });
@@ -155,6 +160,15 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       const claims = new Map(threadIds.length ? db.prepare<string[], { thread_id: string; task_id: string; turn_id: string }>(`SELECT thread_id, task_id, turn_id FROM task_activity_claims WHERE thread_id IN (${threadIds.map(() => "?").join(",")})`).all(...threadIds).map((row) => [row.thread_id, row] as const) : []);
       // Agent comments are work evidence, not assignment; only a confirmed lost link permits Abandoned.
       const lost = new Set(db.prepare<string[], { task_id: string }>(`SELECT DISTINCT task_id FROM comments WHERE task_id IN (${placeholders}) AND kind='system' AND (body LIKE 'Thread detached (archived):%' OR body LIKE 'Thread detached (deleted):%' OR body LIKE 'Thread detached (missing):%' OR body LIKE 'Thread detached (manual):%' OR body LIKE 'Thread detached (private):%')`).all(...ids).map(row => row.task_id));
+      // Roles can change while a host read is pending. Qualify against the current saved link.
+      const assignments = new Map(db.prepare<string[], { id: string; worker: number; parent: number }>(
+        `SELECT id, ${workerAttachmentSql("task_threads")} AS worker, ${parentAttachmentSql("task_threads")} AS parent
+         FROM task_threads WHERE task_id IN (${placeholders})`,
+      ).all(...ids).map(row => [row.id, row]));
+      const capacityThreads = threadIds.filter(threadId => snapshots.get(threadId)?.capacity != null);
+      const attachmentsPerThread = new Map(capacityThreads.length ? db.prepare<string[], { thread_id: string; links: number }>(
+        `SELECT thread_id, count(*) AS links FROM task_threads WHERE thread_id IN (${capacityThreads.map(() => "?").join(",")}) GROUP BY thread_id`,
+      ).all(...capacityThreads).map(row => [row.thread_id, row.links]) : []);
       const taskData = store.tasks.listTaskActivity(ids);
       // The pauses that make a card Paused: applied, not run out, not a wait on a predecessor, and only on a card with no
       // open predecessor (the Blocked marker's rule): Blocked is its own state. The first reason explains the Paused state.
@@ -174,29 +188,34 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         const sessions: TaskActivitySession[] = [];
         const inactiveSessions: NonNullable<TaskActivity["diagnostics"]>["inactiveSessions"] = [];
         for (const link of taskLinks) {
+          const assignment = assignments.get(link.id);
+          if (!assignment) continue;
           const snapshot = snapshots.get(link.threadId)!;
           if (snapshot.known && (!snapshot.thread || snapshot.thread.archivedAt != null || snapshot.thread.deletedAt != null)) {
             inactiveSessions.push({ threadId: link.threadId, title: link.title, reason: !snapshot.thread ? "missing" : snapshot.thread.deletedAt != null ? "deleted" : "archived" });
             continue;
           }
           const claim = claims.get(link.threadId);
-          const explicit = claim?.turn_id === snapshot.claimKey || claim?.turn_id === `stopped:${snapshot.claimKey}`;
           const executing = snapshot.thread !== null && active(snapshot.thread);
-          if (executing && !history.has(id)) {
+          const explicit = snapshot.claimKey !== null && claim?.turn_id === snapshot.claimKey;
+          const focusedTaskId = explicit ? claim!.task_id : snapshot.dispatchTaskId;
+          const qualifies = Boolean(assignment.worker) && (focusedTaskId === null || focusedTaskId === id);
+          if (executing && qualifies && !history.has(id)) {
             db.prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(id);
             history.add(id);
           }
           const queueIds = (queuesByThread.get(link.threadId)?.get(id) ?? []).filter((queueId) => snapshot.queue.has(queueId));
-          const queued = snapshot.complete && (queueIds.length > 0 || snapshot.capacity !== null);
-          const state = executing ? (snapshot.pending ? "waiting-owner" : "working") : snapshot.thread?.status === "error" ? "error" : queued ? "queued" : "attached";
-          const focusedTaskId = explicit ? (claim!.turn_id === snapshot.claimKey ? claim!.task_id : null) : snapshot.dispatchTaskId;
+          const queued = Boolean(assignment.worker) && snapshot.complete && (queueIds.length > 0 ||
+            (snapshot.capacity !== null && (focusedTaskId === id || (focusedTaskId === null && attachmentsPerThread.get(link.threadId) === 1))));
+          const state = executing && qualifies ? (snapshot.pending ? "waiting-owner" : "working") : snapshot.thread?.status === "error" ? "error" : queued ? "queued" : "attached";
           const explanation = !snapshot.known ? "Session data is unavailable; execution cannot be verified."
+            : executing && !qualifies ? "The session is executing, but its attachment or turn focus does not establish work on this card."
             : executing ? (snapshot.pending ? "The attached session has a pending owner interaction." : "The attached session is actively executing.")
             : state === "error" ? "The attached session reports an error."
             : queued && snapshot.capacity !== null ? `Waiting for a free session slot: ${snapshot.capacity}`
             : queued ? "A dispatched request is queued; the attached session is not actively executing."
             : "The session is attached but is not actively executing.";
-          sessions.push({ threadId: link.threadId, title: link.title, role: link.presetName === "Parent thread" ? "parent" : "worker", state,
+          sessions.push({ threadId: link.threadId, title: link.title, role: assignment.parent ? "parent" : "worker", state,
             diagnostics: { explanation, threadStatus: snapshot.thread?.status ?? null, runtimeStatus: snapshot.thread?.runtime.displayStatus ?? null, turnId: snapshot.turnId, requestId: snapshot.requestId, focusedTaskId, focusedTaskKey: focusedKey(focusedTaskId), queueIds, interactionIds: executing ? snapshot.interactionIds : [] } });
         }
         const task = taskData.get(id);

@@ -549,6 +549,30 @@ it("starts independent worker lookups in parallel", async () => {
   }
 });
 
+it("retires the archived current lead without inheriting a parent, even if another lost link is newer", async () => {
+  const f = setup();
+  const { thread, link } = f.add("thr_lead", true);
+  f.bb.storage.database().prepare("UPDATE task_threads SET role='lead' WHERE id=?").run(link.id);
+  f.add("thr_last_other", true);
+  expect(await reconcileTaskThreads(f.bb, f.store.tasks, f.task.id, thread)).toEqual([]);
+  expect(f.store.tasks.listRetiredLeads(f.task.id)).toMatchObject([{ threadId: "thr_lead", reason: "archived" }]);
+  expect(f.store.tasks.listComments(f.task.id).some(comment => comment.body.includes("parent fallback"))).toBe(false);
+});
+
+it("keeps a replacement worker attached when it arrives during the old lead archive read", async () => {
+  const f = setup();
+  const { link } = f.add("thr_lead", true);
+  f.bb.storage.database().prepare("UPDATE task_threads SET role='lead' WHERE id=?").run(link.id);
+  let attached = false;
+  f.harness.sdk.stub("threads.get", async ({ threadId }) => {
+    if (threadId === "thr_lead" && !attached) { attached = true; f.add("thr_replacement"); }
+    return f.threads.get(threadId)!;
+  });
+  expect(await reconcileTaskThreads(f.bb, f.store.tasks, f.task.id)).toMatchObject([{ threadId: "thr_replacement" }]);
+  expect(f.store.tasks.listRetiredLeads(f.task.id)).toMatchObject([{ threadId: "thr_lead" }]);
+  expect(f.store.tasks.listComments(f.task.id).some(comment => comment.body.includes("parent fallback"))).toBe(false);
+});
+
 it("does not hand a finished task to the parent and releases a fallback parent when the task finishes", async () => {
   const done = setup();
   done.add("thr_worker", true);

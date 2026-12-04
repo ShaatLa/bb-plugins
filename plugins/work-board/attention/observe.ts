@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isDoneIn, notStartedSql } from "../db/status-sql";
@@ -79,7 +80,7 @@ export function staleRows(db: Database, taskIds?: readonly string[], projectId?:
       SELECT t.id, t.project_id, p.prefix || '-' || t.number AS key, t.status, t.type,
         CASE WHEN t.archived_at IS NULL THEN 0 ELSE 1 END AS archived,
         CASE WHEN t.type='epic' AND EXISTS(SELECT 1 FROM task_labels tl JOIN labels l ON l.id=tl.label_id WHERE tl.task_id=t.id AND l.name='ongoing') THEN 1 ELSE 0 END AS ongoing,
-        EXISTS(SELECT 1 FROM task_threads x WHERE x.task_id=t.id AND x.live_status IN ('starting','working')) AS active,
+        EXISTS(SELECT 1 FROM task_threads x WHERE x.task_id=t.id AND x.live_status IN ('starting','working') AND ${workerAttachmentSql("x")}) AS active,
         EXISTS(SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=t.id AND NOT ${isDoneIn("b")}) AS held,
         EXISTS(SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) AS waiting_owner,
         EXISTS(SELECT 1 FROM task_pauses x WHERE x.task_id=t.id AND x.applied=1 AND x.signal IN ('manual','background') AND x.until > ?) AS paused,

@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { inPilotScope, projectPolicies, staleRows } from "../attention/observe";
 import { planningStatusOf } from "../shared/workflow-policy";
@@ -19,7 +20,8 @@ export function samplePauses(bb: BbPluginApi, nowMs = Date.now()): void {
         if (card.archived || (!inPilotScope(policy, card.status) && card.status !== planning)) continue;
         const prior = db.prepare<[string], { status: string }>("SELECT status FROM pause_samples WHERE task_id=? ORDER BY at DESC LIMIT 1").get(card.id);
         const cutoff = previous ?? now;
-        const working = db.prepare<[string, string], { found: number }>("SELECT 1 AS found FROM task_threads WHERE task_id=? AND (live_status IN ('starting','working') OR last_working_at>?) LIMIT 1").get(card.id, cutoff);
+        const working = db.prepare<[string, string], { found: number }>(`SELECT 1 AS found FROM task_threads WHERE task_id=? AND ${workerAttachmentSql("task_threads")}
+          AND (live_status IN ('starting','working') OR last_working_at>?) LIMIT 1`).get(card.id, cutoff);
         const comment = db.prepare<[string, string], { found: number }>("SELECT 1 AS found FROM comments WHERE task_id=? AND kind IN ('agent','user') AND created_at>? LIMIT 1").get(card.id, cutoff);
         const worked = Boolean(working || comment || (prior && prior.status !== card.status));
         db.prepare<(string | number)[]>("INSERT OR IGNORE INTO pause_samples(at,project_id,task_id,arm,status,in_scope,held,waiting_owner,paused,worked) VALUES (?,?,?,?,?,?,?,?,?,?)")

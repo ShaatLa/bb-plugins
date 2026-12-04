@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
 import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
@@ -1446,7 +1447,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     if (filters.activeOnly === true) {
       clauses.push(`EXISTS (
         SELECT 1 FROM task_threads tt
-        WHERE tt.task_id = t.id AND tt.live_status IN ('starting', 'working')
+        WHERE tt.task_id = t.id AND tt.live_status IN ('starting', 'working') AND ${workerAttachmentSql("tt")}
       )`);
     }
     if (filters.parentTaskId !== undefined) {
@@ -2646,7 +2647,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       input.linkOrigin ?? null,
     );
     if ((input.liveStatus === "starting" || input.liveStatus === "working") && previous?.liveStatus !== input.liveStatus)
-      db.prepare<[string, string, string]>("UPDATE task_threads SET last_working_at=? WHERE task_id=? AND thread_id=?").run(timestamp, input.taskId, input.threadId);
+      db.prepare<[string, string, string]>(`UPDATE task_threads SET last_working_at=? WHERE task_id=? AND thread_id=? AND ${workerAttachmentSql("task_threads")}`).run(timestamp, input.taskId, input.threadId);
     const thread = getTaskThreadByThreadId(input.taskId, input.threadId);
     if (!thread) throw new Error("Task thread upsert failed");
     notifyStartQueueAttachmentChanged(db, input.taskId);
@@ -2710,7 +2711,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     if (!previous) throw new Error(`Task thread not found: ${id}`);
     const at = nextLinkTime(previous.updatedAt);
     db.prepare<[TaskThreadLiveStatus, string, TaskThreadLiveStatus, TaskThreadLiveStatus, string, string]>(
-      "UPDATE task_threads SET live_status = ?, updated_at = ?, last_working_at = CASE WHEN ? IN ('starting','working') AND live_status <> ? THEN ? ELSE last_working_at END WHERE id = ?",
+      `UPDATE task_threads SET live_status = ?, updated_at = ?, last_working_at = CASE WHEN ? IN ('starting','working') AND live_status <> ? AND ${workerAttachmentSql("task_threads")} THEN ? ELSE last_working_at END WHERE id = ?`,
     ).run(liveStatus, at, liveStatus, liveStatus, at, id);
     if (previous.liveStatus !== liveStatus) notifyStartQueueAttachmentChanged(db, previous.taskId);
     return requireTaskThread(id);

@@ -31,7 +31,7 @@ it("shows a capacity wait on a linked session without a dispatch queue", async (
   } finally { await harness.dispose(); }
 });
 
-it("follows live attached sessions on every linked card without requiring request scope", async () => {
+it("keeps legacy live workers and inherited references distinct without request scope", async () => {
   const host = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(host.bb);
@@ -51,16 +51,18 @@ it("follows live attached sessions on every linked card without requiring reques
     const service = uncached(activityService(host.bb, store));
     service.queued(b.id, thread.id, "q1");
     let result = await service.metadata([a.id, b.id]);
-    for (const id of [a.id, b.id]) expect(result.get(id)).toMatchObject({ state: "working", workingCount: 1, diagnostics: { hasWorked: true, complete: true } });
+    expect(result.get(a.id)).toMatchObject({ state: "working", workingCount: 1, diagnostics: { hasWorked: true, complete: true } });
+    expect(result.get(b.id)).toMatchObject({ state: "attached", workingCount: 0, diagnostics: { hasWorked: false, complete: true } });
     expect(host.harness.sdk.callsTo("threads.list")).toHaveLength(1);
     pending = true;
     result = await service.metadata([a.id, b.id]);
-    for (const id of [a.id, b.id]) expect(result.get(id)).toMatchObject({ state: "waiting-owner", sessions: [{ diagnostics: { interactionIds: ["i1"] } }] });
+    expect(result.get(a.id)).toMatchObject({ state: "waiting-owner", sessions: [{ diagnostics: { interactionIds: ["i1"] } }] });
+    expect(result.get(b.id)?.state).toBe("attached");
     pending = false;
     thread.status = "idle"; thread.runtime.displayStatus = "idle";
     result = await service.metadata([a.id, b.id]);
     expect(result.get(a.id)?.state).toBe("attached");
-    expect(result.get(b.id)).toMatchObject({ state: "queued", sessions: [{ diagnostics: { queueIds: ["q1"] } }] });
+    expect(result.get(b.id)).toMatchObject({ state: "attached", sessions: [{ diagnostics: { queueIds: ["q1"] } }] });
     thread.status = "active"; thread.runtime.displayStatus = "waiting-for-host";
     expect((await service.metadata([a.id])).get(a.id)?.state).toBe("attached");
     thread.status = "idle"; thread.runtime.displayStatus = "active";
@@ -75,7 +77,7 @@ it("follows live attached sessions on every linked card without requiring reques
     expect((await service.metadata([a.id])).get(a.id)).toMatchObject({ state: "attached", diagnostics: { complete: false } });
     offline = false;
     host.harness.sdk.stub("threads.list", async () => []);
-    expect((await service.metadata([b.id])).get(b.id)).toMatchObject({ state: "abandoned", diagnostics: { inactiveSessions: [{ threadId: "thr_shared", reason: "missing" }] } });
+    expect((await service.metadata([b.id])).get(b.id)).toMatchObject({ state: null, diagnostics: { hasWorked: false, inactiveSessions: [{ threadId: "thr_shared", reason: "missing" }] } });
     const fresh = store.tasks.createTask({ projectId: project.id, title: "Unattached" });
     expect((await service.metadata([fresh.id])).get(fresh.id)?.state).toBeNull();
   } finally { await host.harness.dispose(); }
@@ -147,13 +149,13 @@ it("keeps request diagnostics without letting claims or unrelated inputs suppres
     body = dispatchMarker(a.id) + "\n# A"; request = "r1b";
     result = await service.metadata([a.id, b.id]);
     expect(result.get(a.id)).toMatchObject({ state: "working", sessions: [{ diagnostics: { explanation: expect.stringContaining("actively executing"), requestId: "r1b", focusedTaskId: a.id } }] });
-    expect(result.get(b.id)?.state).toBe("working");
+    expect(result.get(b.id)?.state).toBe("queued");
     expect(host.bb.storage.database().prepare("SELECT task_id FROM task_activity_history WHERE task_id=?").get(a.id)).toBeDefined();
     pending = true;
     expect((await service.metadata([a.id])).get(a.id)?.state).toBe("waiting-owner");
     pending = false; queued = false; turn = "turn-2"; request = "r2"; body = dispatchMarker(b.id) + "\n# B";
     result = await service.metadata([a.id, b.id]);
-    expect(result.get(a.id)?.state).toBe("working");
+    expect(result.get(a.id)?.state).toBe("attached");
     expect(result.get(b.id)?.state).toBe("working");
     await service.stop(b.id, thread.id);
     expect((await service.metadata([b.id])).get(b.id)?.state).toBe("working");
@@ -163,15 +165,97 @@ it("keeps request diagnostics without letting claims or unrelated inputs suppres
     expect((await service.metadata([b.id])).get(b.id)?.state).toBe("working");
     body = dispatchMarker(a.id) + "\n# A";
     await service.start(b.id, thread.id);
-    expect((await service.metadata([a.id])).get(a.id)?.state).toBe("working");
+    expect((await service.metadata([a.id])).get(a.id)?.state).toBe("attached");
     request = "r4";
     result = await service.metadata([a.id, b.id]);
     expect(result.get(a.id)?.state).toBe("working");
-    expect(result.get(b.id)?.state).toBe("working");
+    expect(result.get(b.id)?.state).toBe("attached");
     completed = true;
     expect((await service.metadata([a.id])).get(a.id)?.state).toBe("working");
     thread.status = "idle"; thread.runtime.displayStatus = "idle";
     expect((await service.metadata([a.id])).get(a.id)?.state).toBe("attached");
+  } finally { await host.harness.dispose(); }
+});
+
+it("keeps live manager, inherited and former-lead links visible without writing work history", async () => {
+  const host = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(host.bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+    const cases = [
+      { role: "manager", preset: "Manual", working: false },
+      { role: null, preset: "Inherited", origin: "parent", working: false },
+      { role: null, preset: "Parent thread", working: false },
+      { role: "lead", preset: "Former", former: true, working: false },
+      { role: "lead", preset: "Manual", working: true },
+      { role: "executor", preset: "Manual", working: true },
+      { role: null, preset: "Manual", working: true },
+    ] as const;
+    const db = host.bb.storage.database();
+    const tasks = cases.map((item, index) => {
+      const task = store.tasks.createTask({ projectId: project.id, title: `Example ${index}` });
+      const link = store.tasks.upsertTaskThread({
+        taskId: task.id, threadId: `thr_work_${index}`, title: "Work", presetName: item.preset,
+        liveStatus: "working", ...("origin" in item ? { linkOrigin: item.origin } : {}),
+      });
+      db.prepare("UPDATE task_threads SET role=?, historical_lead=? WHERE id=?").run(item.role, "former" in item ? 1 : 0, link.id);
+      return task;
+    });
+    const threads = tasks.map((_, index) => makeThreadResponse({ id: `thr_work_${index}`, status: "active", runtime: { displayStatus: "active" } }));
+    host.harness.sdk.stub("threads.list", async () => threads as never);
+    let ownerPending = false;
+    host.harness.sdk.stub("threads.events.list", async ({ types }: { types?: readonly string[] }) => types?.includes("client/turn/requested") ? [] : [{
+      type: "turn/input/accepted", seq: 1, scope: { kind: "turn", turnId: "turn" }, data: { clientRequestId: "request" },
+    }] as never);
+    host.harness.sdk.stub("threads.interactions.list", async () => ownerPending ? [{ id: "owner", turnId: "turn", status: "pending" }] as never : []);
+    const service = uncached(activityService(host.bb, store));
+    let activity = await service.metadata(tasks.map(task => task.id));
+    cases.forEach((item, index) => expect(activity.get(tasks[index]!.id)).toMatchObject({
+      state: item.working ? "working" : "attached", attachedCount: 1, workingCount: item.working ? 1 : 0,
+      diagnostics: { hasWorked: item.working },
+    }));
+    expect(activity.get(tasks[1]!.id)?.sessions[0]?.role).toBe("parent");
+    expect(store.sidebarSummary()[0]).toMatchObject({ activeAgentCount: 3, taskCount: 7 });
+    expect(store.tasks.listTasks({ projectId: project.id, activeOnly: true }).map(task => task.id).sort())
+      .toEqual(tasks.slice(4).map(task => task.id).sort());
+    for (const task of tasks.slice(4)) {
+      const link = store.tasks.listTaskThreads(task.id)[0]!;
+      store.tasks.updateTaskThreadStatus(link.id, "idle");
+    }
+    expect(store.sidebarSummary()[0]).toMatchObject({ activeAgentCount: 0, taskCount: 7 });
+    expect(store.tasks.listTasks({ projectId: project.id, activeOnly: true })).toEqual([]);
+
+    ownerPending = true;
+    service.queued(tasks[0]!.id, threads[0]!.id, "queued");
+    host.harness.sdk.stub("threads.queuedMessages.list", async () => [{ id: "queued" }] as never);
+    activity = await service.metadata(tasks.slice(0, 5).map(task => task.id));
+    expect(activity.get(tasks[0]!.id)).toMatchObject({ state: "attached", diagnostics: { hasWorked: false } });
+    expect(activity.get(tasks[4]!.id)?.state).toBe("waiting-owner");
+    for (const index of [0, 1, 2, 3])
+      await expect(service.start(tasks[index]!.id, threads[index]!.id)).rejects.toThrow("attached worker");
+  } finally { await host.harness.dispose(); }
+});
+
+it("does not claim work if the attachment becomes a manager while the turn is checked", async () => {
+  const host = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(host.bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "RAC", color: "blue" });
+    const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
+    const thread = makeThreadResponse({ id: "thr_changed", status: "active", runtime: { displayStatus: "active" } });
+    const link = store.tasks.upsertTaskThread({
+      taskId: task.id, threadId: thread.id, title: "Worker", presetName: "Manual", liveStatus: "working",
+    });
+    const db = host.bb.storage.database();
+    let turnReads = 0;
+    host.harness.sdk.stub("threads.get", async () => thread);
+    host.harness.sdk.stub("threads.events.list", async () => {
+      if (++turnReads === 2) db.prepare("UPDATE task_threads SET role='manager' WHERE id=?").run(link.id);
+      return [{ type: "turn/input/accepted", seq: 1, scope: { kind: "turn", turnId: "turn" }, data: { clientRequestId: "request" } }] as never;
+    });
+    await expect(activityService(host.bb, store).start(task.id, thread.id)).rejects.toThrow("worker attachment changed");
+    expect(db.prepare("SELECT task_id FROM task_activity_claims").all()).toEqual([]);
+    expect(db.prepare("SELECT task_id FROM task_activity_history").all()).toEqual([]);
   } finally { await host.harness.dispose(); }
 });
 
@@ -295,7 +379,7 @@ it("expires runtime and owner interactions but keeps attribution of an unchanged
     expect(f.state.interactions).toBe(1);
     later();
     const owner = await f.service.metadata(ids);
-    expect(owner.get(ids[1]!)).toMatchObject({ state: "waiting-owner", sessions: [{ diagnostics: { focusedTaskId: ids[0] } }] });
+    expect(owner.get(ids[1]!)).toMatchObject({ state: "attached", sessions: [{ diagnostics: { focusedTaskId: ids[0] } }] });
     expect(f.state).toMatchObject({ accepted: 2, interactions: 2, history: 1 }); // repeated history: one read
     for (let i = 0; i < 3; i++) { later(); await f.service.metadata(ids); }
     expect(f.state.history).toBe(1);
@@ -341,9 +425,9 @@ it("keeps verified Working and queue records when an optional read fails, and re
     expect(queueRows()).toEqual([]);
     // Interactions failing keeps Working but is reported incomplete, then recovers.
     later(); f.state.failInteractions = true;
-    expect((await f.service.metadata(ids)).get(ids[1]!)).toMatchObject({ state: "working", diagnostics: { complete: false } });
+    expect((await f.service.metadata(ids)).get(ids[1]!)).toMatchObject({ state: "attached", diagnostics: { complete: false } });
     f.state.failInteractions = false;
-    expect((await f.service.metadata(ids)).get(ids[1]!)).toMatchObject({ state: "working", diagnostics: { complete: true } });
+    expect((await f.service.metadata(ids)).get(ids[1]!)).toMatchObject({ state: "attached", diagnostics: { complete: true } });
     // A failed history read is retried (not cached) while the accepted sample is reused.
     f.state.request = "req-history"; f.state.failHistory = true; later();
     expect((await f.service.metadata(ids)).get(ids[0]!)).toMatchObject({ state: "working", diagnostics: { complete: false } });

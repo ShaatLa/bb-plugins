@@ -222,128 +222,37 @@ describe("a verified executor", () => {
   });
 });
 
-describe("an inherited Parent thread link", () => {
-  it("makes a parent reminder, not an executor one, when the linked session works on something else", async () => {
+describe("inherited and manager references", () => {
+  it("does not measure or remind those links, even when active or focused, and still reminds an actual worker", async () => {
     const [f, w] = make();
     await mode(f, "remind");
-    const a = card(f, "A", "backlog");
-    parentLink(f, a, "thr_lead");
-    w.set("thr_lead", { active: true, focus: null });
+    const inherited = card(f, "Inherited");
+    parentLink(f, inherited, "thr_parent");
+    w.set("thr_parent", { active: true, focus: inherited.id });
+    const managed = card(f, "Managed");
+    attach(f, managed, MANAGER, "manual");
+    f.db.prepare("UPDATE task_threads SET role='manager' WHERE task_id=?").run(managed.id);
+    w.set(MANAGER, { active: true, focus: managed.id });
+    const work = executorCard(f, w, "Worker");
+    parentLink(f, work, "thr_parent");
     await reach(f);
-    expect(reminders(f)).toMatchObject([{ kind: "parent", recipient: "thr_lead", status: "backlog", state: "sent", cause: "working_not_started" }]);
-    const text = queued(f, "thr_lead")[0]!;
-    expect(text).toContain(`bb work-board update ${a.key} --status <status>`);
-    expect(text).toContain(`bb work-board detach ${a.key}`);
-    expect(text).toMatch(/parent thread/);
+    expect(stays(f)).toMatchObject([{ task_id: work.id, kind: "executor" }]);
+    expect(reminders(f)).toMatchObject([{ task_id: work.id, recipient: "thr_exec", kind: "executor" }]);
+    expect(queued(f, "thr_parent")).toEqual([]);
+    expect(queued(f, MANAGER)).toEqual([]);
   });
 
-  it("is sent to the manager only when the manager is itself the linked parent", async () => {
+  it("withdraws a queued reminder recorded by the old parent-link rule", async () => {
     const [f, w] = make();
     await mode(f, "remind");
-    const a = card(f, "A");
-    parentLink(f, a, MANAGER);
-    w.set(MANAGER, { active: true, focus: null });
+    const task = executorCard(f, w);
     await reach(f);
-    expect(reminders(f)).toMatchObject([{ kind: "parent", recipient: MANAGER }]);
-    const other = card(f, "B");
-    attach(f, other, "thr_worker", "delegate_existing");
-    w.set("thr_worker", { active: false });
-    await run(f, 12);
-    expect(reminders(f).filter((row) => row.task_id === other.id)).toEqual([]);
-  });
-
-  it("is the executor's reminder when the parent has positive evidence for this very card, and the manager is never promoted", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    const a = card(f, "A");
-    parentLink(f, a, "thr_lead");
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,thread_id,created_at,updated_at) VALUES ('s1',?,?,?,'spawn_gate','[]','owner','launched','thr_lead',?,?)").run(a.id, f.tracker.id, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
-    w.set("thr_lead", { active: true, focus: a.id });
-    await reach(f);
-    expect(reminders(f)).toMatchObject([{ kind: "executor", recipient: "thr_lead" }]);
-    const b = card(f, "B");
-    parentLink(f, b, MANAGER);
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,thread_id,created_at,updated_at) VALUES ('s2',?,?,?,'spawn_gate','[]','owner','launched',?,?,?)").run(b.id, f.tracker.id, new Date().toISOString(), MANAGER, new Date().toISOString(), new Date().toISOString());
-    w.set(MANAGER, { active: true, focus: b.id });
-    await run(f, 12);
-    expect(reminders(f).filter((row) => row.task_id === b.id)).toMatchObject([{ kind: "parent", recipient: MANAGER }]);
-  });
-
-  it("stays a link reminder, never an executor one, when a different live executor is resolved, even an idle one", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    const a = card(f, "A");
-    attach(f, a, "thr_exec", "delegate_existing");
-    w.set("thr_exec", { active: false }); // the card's live executor, idle between turns
-    parentLink(f, a, "thr_lead");
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,thread_id,created_at,updated_at) VALUES ('s1',?,?,?,'spawn_gate','[]','owner','launched','thr_lead',?,?)").run(a.id, f.tracker.id, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
-    w.set("thr_lead", { active: true, focus: a.id }); // focused, with a recorded launch: evidence that would promote it alone
-    await reach(f);
-    expect(reminders(f)).toMatchObject([{ kind: "parent", recipient: "thr_lead" }]);
+    expect(reminders(f)).toHaveLength(1);
+    // Reproduce a pending row from before inherited links stopped counting.
+    f.db.prepare("UPDATE wns_reminders SET kind='parent' WHERE task_id=?").run(task.id);
+    parentLink(f, task, "thr_exec");
+    expect(await gateFor(f, "thr_exec")()).toMatchObject({ action: "wait" });
     expect(queued(f, "thr_exec")).toEqual([]);
-    // Without the other executor the same parent is an executor.
-    const b = card(f, "B");
-    parentLink(f, b, "thr_lead2");
-    f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,thread_id,created_at,updated_at) VALUES ('s2',?,?,?,'spawn_gate','[]','owner','launched','thr_lead2',?,?)").run(b.id, f.tracker.id, new Date().toISOString(), new Date().toISOString(), new Date().toISOString());
-    w.set("thr_lead2", { active: true, focus: b.id });
-    await run(f, 12);
-    expect(reminders(f).filter((row) => row.task_id === b.id)).toMatchObject([{ kind: "executor", recipient: "thr_lead2" }]);
-  });
-
-  it("is a first work brief naming this card and a configured holder role that makes the parent an executor", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    await f.call("config.set", { projectId: f.tracker.id, key: "executorHolderRoles", value: ["impl"] });
-    const a = card(f, "A");
-    parentLink(f, a, "thr_lead");
-    w.set("thr_lead", { active: true, focus: a.id, brief: `card=${a.key} role=impl` });
-    await reach(f);
-    expect(reminders(f)).toMatchObject([{ kind: "executor" }]);
-    const b = card(f, "B");
-    parentLink(f, b, "thr_lead2");
-    w.set("thr_lead2", { active: true, focus: b.id, brief: `card=${b.key} role=lead` });
-    await run(f, 12);
-    expect(reminders(f).filter((row) => row.task_id === b.id)).toMatchObject([{ kind: "parent" }]);
-  });
-
-  it("is dropped for ambiguity, a plan reviewer, a competing worker, or an unreadable brief; and an executor takes priority", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    const two = card(f, "Two");
-    parentLink(f, two, "thr_p1"); parentLink(f, two, "thr_p2");
-    w.set("thr_p1", { active: true }); w.set("thr_p2", { active: true });
-    const reviewer = card(f, "Reviewer");
-    parentLink(f, reviewer, "thr_rev");
-    f.db.prepare("INSERT INTO task_plan_reviews(task_id, version, reviewer_kind, reviewer_thread, submitted_at, outcome) VALUES (?,1,'thread','thr_rev',?,'pending')").run(reviewer.id, new Date().toISOString());
-    w.set("thr_rev", { active: true });
-    const compete = card(f, "Compete");
-    parentLink(f, compete, "thr_p3"); attach(f, compete, "thr_helper", "discovery");
-    w.set("thr_p3", { active: true }); w.set("thr_helper", { active: true, focus: compete.id });
-    const unreadable = card(f, "Unreadable");
-    parentLink(f, unreadable, "thr_p4"); attach(f, unreadable, "thr_h2", "discovery");
-    w.set("thr_p4", { active: true }); w.set("thr_h2", { active: true, briefFails: true });
-    const both = executorCard(f, w, "Both");
-    parentLink(f, both, "thr_p5"); w.set("thr_p5", { active: true });
-    await reach(f);
-    expect(stays(f).map((stay) => [stay.task_id === both.id, stay.kind])).toEqual([[true, "executor"]]);
-  });
-
-  it("is withdrawn from the queue once the link or the recipient changed, or an executor now stands in for it, but not when a turn ends", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    const a = card(f, "A");
-    parentLink(f, a, "thr_lead");
-    w.set("thr_lead", { active: true });
-    await reach(f);
-    registerDispatchGate(f.bb);
-    const decide = f.harness.registrations.hooks["message.dispatch"]!;
-    const ctx = () => makeMessageDispatchHookContext({ thread: { id: "thr_lead" }, attempt: "start-turn", queuedMessages: f.threads.rows.filter((row) => row.threadId === "thr_lead").map((row) => ({ id: row.id, content: row.content, originPluginId: row.originPluginId, senderThreadId: null })) });
-    w.set("thr_lead", { active: false }); // the turn ended: the notice still stands for the next input
-    expect(await decide(ctx())).toEqual({ action: "proceed" });
-    expect(f.db.prepare("SELECT waiting, admitted_at FROM wns_reminders").get()).toMatchObject({ waiting: 0 });
-    f.threads.addRow("thr_lead", f.threads.text(f.threads.rows[0]!), "work-board");
-    attach(f, a, "thr_new", "delegate_existing"); w.set("thr_new", { active: true, focus: a.id });
-    expect(await decide(ctx())).toMatchObject({ action: "wait" });
   });
 });
 
@@ -521,24 +430,6 @@ describe("the reminder's guards", () => {
     expect(Date.parse(reminders(f)[1]?.created_at ?? new Date(START + 10 * COOLDOWN_MS).toISOString()) - Date.parse(reminders(f)[0].confirmed_at)).toBeGreaterThanOrEqual(COOLDOWN_MS);
   });
 
-  it("reminds a parent link once per attachment and status stay", async () => {
-    const [f, w] = make();
-    await mode(f, "remind");
-    const a = card(f, "A");
-    parentLink(f, a, "thr_lead");
-    w.set("thr_lead", { active: true });
-    await reach(f);
-    read(f);
-    await run(f, 2 * 60);
-    expect(reminders(f).filter((row) => row.kind === "parent")).toHaveLength(1);
-    // The card leaves and returns: a new status stay.
-    f.store.tasks.updateTask(a.id, { status: "in_progress" });
-    await run(f, 2);
-    f.store.tasks.updateTask(a.id, { status: "todo" });
-    await run(f, 2 * 60);
-    expect(reminders(f).filter((row) => row.kind === "parent")).toHaveLength(2);
-  });
-
   it("never resends a reminder a restart interrupted, and retries only a confirmed non-write", async () => {
     const [f, w] = make();
     await mode(f, "remind");
@@ -613,11 +504,15 @@ describe("the metrics", () => {
     await mode(f, "remind");
     const a = executorCard(f, w);
     const b = card(f, "B");
-    parentLink(f, b, "thr_lead");
-    w.set("thr_lead", { active: true });
+    attach(f, b, "thr_lead", "delegate_existing");
+    w.set("thr_lead", { active: true, focus: b.id });
     await reach(f);
     expect(reminders(f)).toHaveLength(2);
     admit(f);
+    // Historical parent entries remain reportable and keep attribution.
+    f.db.prepare("UPDATE wns_reminders SET kind='parent' WHERE task_id=?").run(b.id);
+    f.db.prepare("UPDATE wns_day_cards SET kind='parent' WHERE task_id=?").run(b.id);
+    parentLink(f, b, "thr_lead");
     advance(5 * MINUTE);
     f.store.tasks.updateTask(a.id, { status: "backlog" }); // not-started to not-started: no credit
     f.store.tasks.updateTask(a.id, { status: "in_progress" });

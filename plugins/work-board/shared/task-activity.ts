@@ -47,7 +47,7 @@ export type TaskActivity = z.infer<typeof taskActivitySchema>;
 
 const tasksInWorkText = (keys: string[]) => keys.length > 5 ? `${keys.slice(0, 5).join(", ")} and ${keys.length - 5} more` : keys.join(", ");
 
-/** Live execution of any attached session determines activity; idle attachment is not work. */
+/** Aggregates already qualified card sessions; a link can stay attached without establishing work. */
 export function evaluateTaskActivity(input: {
   sessions: TaskActivitySession[];
   hasWorked: boolean;

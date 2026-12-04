@@ -1,9 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { activityService } from "../activity";
 import type { TasksApiStore } from "../api";
-import { executorHolderRoles } from "../config/executor-holder-roles";
 import { isClosedIn, notStartedSql } from "../db/status-sql";
-import { initialBriefRole, resolveCardExecutor, reviewLabels } from "../notices/card-executor";
+import { resolveCardExecutor } from "../notices/card-executor";
 import { managerOf } from "../queue/store";
 import { errorMessage } from "../shared/errors";
 import type { TaskActivity, TaskActivitySession } from "../shared/task-activity";
@@ -15,21 +14,20 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
  * link, the executor assignment (queue head, recorded launch) and the structured first work brief. A session title never decides anything here.
  */
 export interface Candidate { id: string; projectId: string; key: string; status: string }
-/** `executor`: a session verified as executing this very card. `parent`: an inherited Parent thread link that makes the card show Working; whether it works on the card is not known. */
+/** Only a verified executor contributes new observations. Inherited links remain references. */
 export type Seen =
-  | { kind: "executor" | "parent"; threadId: string; linkId: string; turnKey: string }
+  | { kind: "executor"; threadId: string; linkId: string; turnKey: string }
   | { kind: "none" }
   | { kind: "unknown"; reason: string };
 
 const NONE: Seen = { kind: "none" };
 const unknown = (reason: string): Seen => ({ kind: "unknown", reason });
-const BRIEF_MS = 750;
 const PARALLEL = 4;
 const PROVENANCE_ORIGINS = ["delegate_spawn", "delegate_existing", "scheduled_spawn", "scheduled_existing", "manual"];
 
 interface LinkRow { id: string; thread_id: string; preset_name: string; link_origin: string | null; created_for_task: number }
 /** A Parent thread link is the accountability fallback, never a recorded assignment: recognized by its stored origin or its legacy preset name. */
-export const isParentLink = (link: Pick<LinkRow, "preset_name" | "link_origin">) => link.link_origin === "parent" || link.preset_name === "Parent thread";
+const isParentLink = (link: Pick<LinkRow, "preset_name" | "link_origin">) => link.link_origin === "parent" || link.preset_name === "Parent thread";
 
 /** The unarchived, non-epic cards of the project in a not-started status that have a session attached. */
 export function candidatesOf(db: Database, projectId: string, taskId?: string): Candidate[] {
@@ -56,18 +54,6 @@ function otherAssignedCards(db: Database, taskId: string, threadId: string): num
     .all(threadId, taskId).filter((row) => hasProvenance(db, row.task_id, row)).length;
 }
 
-const isPlanReviewer = (db: Database, taskId: string, threadId: string) => Boolean(db.prepare<[string, string], { found: number }>(
-  "SELECT 1 AS found FROM task_plan_reviews WHERE task_id=? AND reviewer_thread=?").get(taskId, threadId));
-
-/** A reader, reviewer or check session by its recorded plan review or its structured first brief; `undefined` when the brief could not be read. */
-async function reviewerOnly(bb: BbPluginApi, db: Database, candidate: Candidate, threadId: string): Promise<boolean | undefined> {
-  if (isPlanReviewer(db, candidate.id, threadId)) return true;
-  try {
-    const role = await initialBriefRole(bb, threadId, candidate.key, AbortSignal.timeout(BRIEF_MS));
-    return role !== null && reviewLabels.has(role);
-  } catch { return undefined; }
-}
-
 async function observeOne(bb: BbPluginApi, candidate: Candidate, activity: TaskActivity | undefined): Promise<Seen> {
   const db = bb.storage.database();
   if (!activity?.diagnostics?.complete) return unknown("session activity could not be read completely");
@@ -78,10 +64,10 @@ async function observeOne(bb: BbPluginApi, candidate: Candidate, activity: TaskA
   const manager = managerOf(db, candidate.projectId);
   const resolved = await resolveCardExecutor(bb, candidate.id, { liveOnly: true });
   if (resolved.kind === "unknown") return unknown("the card's executor could not be resolved");
-  const result = (kind: "executor" | "parent", session: TaskActivitySession, link: LinkRow): Seen => {
+  const result = (session: TaskActivitySession, link: LinkRow): Seen => {
     // The same card, thread and attachment must still hold after every read above.
     if (!resolved.current()) return unknown("the card's assignment changed while it was read");
-    return session.diagnostics?.turnId ? { kind, threadId: session.threadId, linkId: link.id, turnKey: session.diagnostics.turnId } : unknown("the current turn could not be identified");
+    return session.diagnostics?.turnId ? { kind: "executor", threadId: session.threadId, linkId: link.id, turnKey: session.diagnostics.turnId } : unknown("the current turn could not be identified");
   };
 
   // An ordinary executor: the one live executor the card's assignment names, executing now, whose turn is aimed at this card.
@@ -93,38 +79,11 @@ async function observeOne(bb: BbPluginApi, candidate: Candidate, activity: TaskA
       const focus = session.diagnostics?.focusedTaskId ?? null;
       if (focus !== null && focus !== candidate.id) return NONE;
       if (focus === null && (!hasProvenance(db, candidate.id, link) || otherAssignedCards(db, candidate.id, link.thread_id) > 0)) return NONE;
-      return result("executor", session, link);
+      return result(session, link);
     }
   }
 
-  // An inherited Parent thread link that makes the card show Working.
-  const parents = links.filter((link) => isParentLink(link) && working.some((session) => session.threadId === link.thread_id));
-  if (parents.length !== 1) return NONE;
-  const link = parents[0]!, session = working.find((item) => item.threadId === link.thread_id)!;
-  const others = working.filter((item) => item.threadId !== link.thread_id);
-  // The linked session must not be a reviewer, and any other working session is a competing worker unless it is one.
-  const own = await reviewerOnly(bb, db, candidate, link.thread_id);
-  if (own === undefined) return unknown("the linked session's role could not be read");
-  if (own) return NONE;
-  for (const other of others) {
-    const role = await reviewerOnly(bb, db, candidate, other.threadId);
-    if (role === undefined) return unknown("a competing session's role could not be read");
-    if (!role) return NONE;
-  }
-  // A different live executor the card's assignment resolves to (even an idle one) is the executor: the parent only keeps the link reminder.
-  const otherExecutor = resolved.kind === "executor" && resolved.thread.id !== link.thread_id;
-  if (!otherExecutor && link.thread_id !== manager && (session.diagnostics?.focusedTaskId ?? null) === candidate.id) {
-    // Positive evidence for this very card: an explicit assignment, or a structured first brief naming the card with a configured holder role.
-    let evidence = assignedTo(db, candidate.id, link.thread_id);
-    if (!evidence) {
-      const holders = executorHolderRoles(db, candidate.projectId);
-      const role = holders.length ? await initialBriefRole(bb, link.thread_id, candidate.key, AbortSignal.timeout(BRIEF_MS)).catch(() => undefined) : null;
-      if (role === undefined) return unknown("the linked session's brief could not be read");
-      evidence = role !== null && holders.includes(role);
-    }
-    if (evidence) return result("executor", session, link);
-  }
-  return result("parent", session, link);
+  return NONE;
 }
 
 /**

@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
@@ -8,7 +9,7 @@ import { errorMessage } from "../shared/errors";
 import { isNotStarted, resolveRoles } from "../shared/status-roles";
 import { statusLabel } from "../shared/statuses";
 import { taskMarkdownLink } from "../shared/task-link";
-import { candidatesOf, isParentLink, observeCandidates, type Candidate, type Seen } from "./observe";
+import { candidatesOf, observeCandidates, type Candidate, type Seen } from "./observe";
 import { enabledProjects, wnsMode, type WnsMode } from "./settings";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -47,15 +48,15 @@ interface StayRow { task_id: string; project_id: string; task_key: string; stay_
 /** The card and the recipient's attachment as they are now: what both the send and the pre-turn gate check without any session read. */
 function staleReason(db: Database, row: Pick<ReminderRow, "task_id" | "project_id" | "kind" | "status" | "recipient" | "link_id" | "cancel_reason">, mode: WnsMode): string | null {
   if (row.cancel_reason) return row.cancel_reason;
+  if (row.kind === "parent") return "an inherited parent attachment is not a work assignment";
   if (mode !== "remind") return "the setting is not on Remind";
   const card = db.prepare<[string], { status: string; archived_at: string | null; project_id: string; statuses: string | null; workflow_policy: string | null }>(
     "SELECT t.status, t.archived_at, t.project_id, p.statuses, p.workflow_policy FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(row.task_id);
   if (!card || card.archived_at) return "the card was archived";
   if (card.status !== row.status || !isNotStarted(projectOf(card), card.status)) return "the card moved";
-  const link = db.prepare<[string, string], { id: string; preset_name: string; link_origin: string | null; thread_id: string }>(
-    "SELECT id, preset_name, link_origin, thread_id FROM task_threads WHERE task_id=? AND id=?").get(row.task_id, row.link_id);
-  if (!link || link.thread_id !== row.recipient) return "the recipient's attachment changed";
-  if (row.kind === "parent" && !isParentLink(link)) return "the link is no longer a parent link";
+  const link = db.prepare<[string, string], { thread_id: string }>(
+    `SELECT thread_id FROM task_threads WHERE task_id=? AND id=? AND ${workerAttachmentSql("task_threads")}`).get(row.task_id, row.link_id);
+  if (!link || link.thread_id !== row.recipient) return "the recipient's worker attachment changed";
   return null;
 }
 const projectOf = (card: { statuses: string | null; workflow_policy: string | null }) => ({ statuses: card.statuses ? JSON.parse(card.statuses) : null, workflowPolicy: card.workflow_policy ? JSON.parse(card.workflow_policy) : null });
@@ -64,9 +65,7 @@ function reminderText(db: Database, row: ReminderRow): string {
   const card = db.prepare<[string], { statuses: string | null }>("SELECT statuses FROM projects WHERE id=?").get(row.project_id);
   const label = statusLabel(row.status, card?.statuses ? JSON.parse(card.statuses) : undefined);
   const link = taskMarkdownLink(row.task_key);
-  if (row.kind === "executor")
-    return `${link} is in ${label}, but your session is working on it. Set the status that fits where the work really is, for example In Progress, or In Review once it waits for review: \`bb work-board update ${row.task_key} --status <status>\`. The status is yours to choose; Work Board changed nothing.`;
-  return `${link} is in ${label}, and your session is linked to it as its parent thread, which makes the card show Working. If you are working on this card, set the status that fits: \`bb work-board update ${row.task_key} --status <status>\`. If you are not, detach this link: \`bb work-board detach ${row.task_key}\`. Work Board changed nothing.`;
+  return `${link} is in ${label}, but your session is working on it. Set the status that fits where the work really is, for example In Progress, or In Review once it waits for review: \`bb work-board update ${row.task_key} --status <status>\`. The status is yours to choose; Work Board changed nothing.`;
 }
 
 const logLine = (bb: BbPluginApi, row: Pick<ReminderRow, "reminder_id" | "task_key" | "kind" | "status" | "recipient">, outcome: string) =>
@@ -96,7 +95,7 @@ const deliver = createOnceNotices<ReminderRow>({
     if (found === "gone") return cancel("the card is no longer a not-started card with a session");
     const { seen } = found;
     if (seen.kind === "unknown") return undefined;
-    // Working is required right before the enqueue; an executor that now stands in for the link supersedes a parent reminder.
+    // Working is required right before the enqueue.
     if (seen.kind === "none") return cancel("the session is no longer working on the card");
     if (seen.kind !== row.kind || seen.threadId !== row.recipient || seen.linkId !== row.link_id) return cancel("the recipient or its role changed");
     return () => staleReason(db, row, wnsMode(db, row.project_id)) === null;
@@ -117,7 +116,7 @@ const deliver = createOnceNotices<ReminderRow>({
   },
 });
 
-/** The pre-turn gate's view of a queued reminder: still true while the card, the recipient and the link stand, and no executor now supersedes a parent reminder. */
+/** The pre-turn gate's view of a queued reminder: still true while the card and the worker assignment stand. */
 export async function inspectQueuedWorkingNotStarted(bb: BbPluginApi, text: string, threadId: string) {
   const db = bb.storage.database(), id = markerId.exec(text)?.[1];
   if (!id) return null;
@@ -126,21 +125,11 @@ export async function inspectQueuedWorkingNotStarted(bb: BbPluginApi, text: stri
   const mine = () => row.recipient === threadId && staleReason(db, row, wnsMode(db, row.project_id)) === null;
   if (!mine()) return { state: "stale", key: row.task_key } as const;
   try {
-    if (row.kind === "parent") {
-      const found = await seenNow(bb, row.task_id);
-      if (found === "unknown") return { state: "unknown", key: row.task_key } as const;
-      if (found !== "gone" && found.seen.kind === "unknown") return { state: "unknown", key: row.task_key } as const;
-      // Another session confirmed as executing this very card supersedes the link reminder; the recipient itself proving it does not.
-      if (found !== "gone" && found.seen.kind === "executor" && found.seen.threadId !== threadId) return { state: "stale", key: row.task_key } as const;
-    } else {
-      // The executor must still be this thread: a parent fallback is never the resolver's pick, so it only has to stand alone.
-      const link = db.prepare<[string], { preset_name: string; link_origin: string | null }>("SELECT preset_name, link_origin FROM task_threads WHERE id=?").get(row.link_id);
-      // The sweep's rules: a live executor that can be reminded. The original turn having ended is not a change: an idle live thread still qualifies.
-      const executor = await resolveCardExecutor(bb, row.task_id, { liveOnly: true });
-      if (executor.kind === "unknown" || !executor.current()) return { state: "unknown", key: row.task_key } as const;
-      const same = link && isParentLink(link) ? executor.kind === "none" : executor.kind === "executor" && executor.canRemind && executor.thread.id === threadId;
-      if (!same) return { state: "stale", key: row.task_key } as const;
-    }
+    // A real worker may be idle between turns. Resolve its current assignment, not its transient turn state.
+    const executor = await resolveCardExecutor(bb, row.task_id, { liveOnly: true });
+    if (executor.kind === "unknown" || !executor.current()) return { state: "unknown", key: row.task_key } as const;
+    if (executor.kind !== "executor" || !executor.canRemind || executor.thread.id !== threadId)
+      return { state: "stale", key: row.task_key } as const;
   } catch { return { state: "unknown", key: row.task_key } as const; }
   return { state: "valid", key: row.task_key, current: mine, workingNotStartedId: row.reminder_id } as const;
 }
@@ -205,8 +194,6 @@ function recordReminder(bb: BbPluginApi, db: Database, mode: WnsMode, stay: Stay
   if (taskRows(`state IN ${OUTSTANDING}`) || taskRows("waiting=1")) return;
   // From the confirmed enqueue, or from the attempt of one that could not be told apart from a delivery.
   if (taskRows("COALESCE(confirmed_at, CASE WHEN cancel_reason='unconfirmed' THEN attempted_at END) > ?", new Date(nowMs - COOLDOWN_MS).toISOString())) return;
-  // One reminder per attachment and status stay for a link that may not be working on the card at all.
-  if (stay.kind === "parent" && taskRows("kind='parent' AND link_id=? AND status=? AND confirmed_at IS NOT NULL AND stay_ended_at IS NULL", stay.link_id, stay.status)) return;
   insert("pending");
 }
 
@@ -227,7 +214,7 @@ function applyObservations(bb: BbPluginApi, projectId: string, candidates: reado
       if (result?.kind === "unknown") unknownCount++;
       const current = db.prepare<[string], { status: string; archived_at: string | null }>("SELECT status, archived_at FROM tasks WHERE id=?").get(candidate.id);
       // Anything but a confirmed qualifying observation of the card as it still is breaks the run.
-      if (!result || (result.kind !== "executor" && result.kind !== "parent") || !current || current.archived_at || current.status !== candidate.status) { drop(); continue; }
+      if (!result || result.kind !== "executor" || !current || current.archived_at || current.status !== candidate.status) { drop(); continue; }
       const same = stay && stay.kind === result.kind && stay.status === candidate.status && stay.recipient === result.threadId && stay.link_id === result.linkId
         && nowMs >= Date.parse(stay.observed_at) && nowMs - Date.parse(stay.observed_at) <= MAX_GAP_MS;
       let open: StayRow;

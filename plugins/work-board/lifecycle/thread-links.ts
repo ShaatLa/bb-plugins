@@ -118,7 +118,9 @@ async function reconcile(
       );
     });
     let parent: SdkThread | null = null;
-    if (unavailable.length === links.length) {
+    const archivedLead = unavailable.some(link =>
+      link.role === "lead" && !link.historicalLead && snapshots.get(link.threadId)?.archivedAt != null);
+    if (!archivedLead && unavailable.length === links.length) {
       const latest = [...links].sort(
         (a, b) =>
           b.attachedAt.localeCompare(a.attachedAt) || b.id.localeCompare(a.id),

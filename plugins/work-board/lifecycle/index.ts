@@ -1,3 +1,4 @@
+import { workerAttachmentSql } from "../activity/qualification";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { publishCommentsChanged, type TasksApiStore } from "../api";
 import type { TaskThread, TaskThreadLiveStatus } from "../db";
@@ -127,7 +128,7 @@ function transitionTrackedThread(
     const db = bb.storage.database();
     const at = new Date().toISOString();
     for (const link of links) {
-      if (link.sampling) db.prepare<[string, string]>("UPDATE task_threads SET last_working_at=? WHERE id=?").run(at, link.id);
+      if (link.sampling) db.prepare<[string, string]>(`UPDATE task_threads SET last_working_at=? WHERE id=? AND ${workerAttachmentSql("task_threads")}`).run(at, link.id);
     }
   });
   if (event === "idle" && links.some(link => link.hasLatch)) bb.storage.database().prepare<[string]>("DELETE FROM pause_latches WHERE thread_id=? AND release_on='idle'").run(threadId);

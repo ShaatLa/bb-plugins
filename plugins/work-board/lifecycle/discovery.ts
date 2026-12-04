@@ -46,8 +46,6 @@ export function attachNamedTaskThread(bb: BbPluginApi, store: TasksApiStore, thr
       });
       recordThreadLink(store.tasks, task.id, thread.id,
         `Thread attached: @thread:${thread.id} (automatic: title references ${key})`);
-      if (thread.status === "active" && thread.runtime.displayStatus === "active")
-        db.prepare("INSERT OR IGNORE INTO task_activity_history(task_id) VALUES (?)").run(task.id);
     });
     attached.add(task.id);
     bb.realtime.publish("threads:changed", { taskId: task.id });
