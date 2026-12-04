@@ -2572,6 +2572,7 @@ describe('merging queued messages', () => {
   };
   const later = {
     ...earlier, id: 'late', updatedAt: 2, sendAt: sendAt + 60_000, model: 'second-model',
+    origin: 'plugin', originPluginId: 'agent-hub',
     content: [{ type: 'text', text: '\n@thread:thr_one second', mentions: [{ ...mention, start: 1, end: 16 }] }],
   };
   async function openQueue(outcome?: 'update-fails' | 'delete-fails' | 'later-changed' | 'hold-expired', more: object[] = []) {

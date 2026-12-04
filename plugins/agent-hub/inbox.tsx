@@ -273,7 +273,9 @@ const displayQueueOrder = (rows: QueueRow[]) => [
 
 function mergeableQueueRows(rows: QueueRow[]) {
   return new Set(rows.filter((row, index) =>
-    row.editable && row.initiator === 'user' && !row.originPluginId && row.origin !== 'plugin' &&
+    row.editable && row.initiator === 'user' &&
+    // Sending from Chats stamps owner-authored input with Agent Hub's own origin.
+    (row.originPluginId === 'agent-hub' || (!row.originPluginId && row.origin !== 'plugin')) &&
     !row.senderThreadId && !row.systemNotice && row.payload.kind === 'inline' &&
     !row.groupWithNext && !rows[index - 1]?.groupWithNext && row.waitingOn?.kind !== 'plugin' &&
     !row.failureReason && ['queued', 'waiting', 'scheduled'].includes(row.state) &&
