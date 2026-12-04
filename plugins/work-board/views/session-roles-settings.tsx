@@ -32,15 +32,18 @@ export function SessionRolesSettings({ projectId, instructions, onSaved }: { pro
   const [newKey, setNewKey] = useState("");
   const [newLabel, setNewLabel] = useState("");
   const stored = query.data;
-  const dirty = draft !== null && !sameRoles(draft.roles, draft.base);
-  // The catalog moved since the draft was loaded (saved elsewhere, for instance by the manager).
+  const dirty = draft !== null;
+  // A clean form follows the stored catalog. A dirty draft keeps the revision the owner edited.
   const behind = stored !== undefined && draft !== null && stored.revision !== draft.revision;
-  // A catalog saved elsewhere replaces an untouched draft; a touched one keeps its edits until the owner chooses to reload.
-  useEffect(() => { if (stored && (draft === null || (behind && !dirty))) setDraft({ roles: stored.roles, base: stored.roles, revision: stored.revision }); }, [stored, draft, behind, dirty]);
   const reload = () => { setDraft(null); query.refresh(); };
   const roles = draft?.roles ?? stored?.roles ?? [];
   const keyError = newKey && !roleKeySchema.safeParse(newKey).success ? "Use 1-32 lowercase letters, digits or hyphens, starting with a letter" : roles.some((role) => role.key === newKey) ? "That key already exists" : null;
-  const edit = (next: SessionRole[]) => setDraft((current) => (current ? { ...current, roles: next } : current));
+  const edit = (next: SessionRole[]) => {
+    const base = draft?.base ?? stored?.roles;
+    const revision = draft?.revision ?? stored?.revision;
+    if (base === undefined || revision === undefined) return;
+    setDraft(sameRoles(next, base) ? null : { roles: next, base, revision });
+  };
   // Drag and drop and Alt+Arrow both come here: `to` is the final index of the role. Rows are found by key, so the draft stays the one source of order.
   const [drag, setDrag] = useState<string | null>(null);
   const [over, setOver] = useState<{ key: string; edge: "top" | "bottom" } | null>(null);
@@ -118,7 +121,7 @@ export function SessionRolesSettings({ projectId, instructions, onSaved }: { pro
       <div className="flex flex-wrap items-start gap-2 text-xs">
         <Input aria-label="New role key" className="h-7 w-32" placeholder="key" maxLength={32} value={newKey} onChange={(event) => setNewKey(event.target.value)} />
         <Input aria-label="New role label" className="h-7 w-44" placeholder="Label" maxLength={64} value={newLabel} onChange={(event) => setNewLabel(event.target.value)} />
-        <Button size="sm" variant="outline" className="h-7" disabled={!newKey || !newLabel.trim() || keyError !== null || roles.length >= MAX_SESSION_ROLES}
+        <Button size="sm" variant="outline" className="h-7" disabled={!stored || !newKey || !newLabel.trim() || keyError !== null || roles.length >= MAX_SESSION_ROLES}
           onClick={() => { edit([...roles, { key: newKey, label: newLabel.trim() }]); setNewKey(""); setNewLabel(""); }}>Add role</Button>
         {keyError ? <span role="alert" className="text-destructive">{keyError}</span> : null}
       </div>

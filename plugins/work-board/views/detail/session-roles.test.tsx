@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import type { ComponentProps } from "react";
 import { afterEach, expect, it } from "vitest";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -74,6 +74,7 @@ it("edits the session roles in the settings with a revision-checked save", async
   const save = slot.getByRole("button", { name: "Save roles" });
   expect(save).toHaveProperty("disabled", true);
   fireEvent.change(label, { target: { value: "Implementer" } });
+  expect(slot.getByLabelText("Label of executor")).toHaveProperty("value", "Implementer");
   fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "Bad Key" } });
   expect(slot.getByRole("button", { name: "Add role" })).toHaveProperty("disabled", true);
   fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "auditor" } });
@@ -90,8 +91,6 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   const three = { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }, { key: "scout", label: "Scout" }], revision: 5, explicit: true };
   const slot = renderSlot({ component: Settings }, {}, { rpc: { getSessionRoles: () => three, updateSessionRoles: (input: unknown) => ({ ...three, roles: rpcInput(input).roles, revision: 6 }) } });
   await slot.findByLabelText("Label of lead");
-  // The inputs can render from the query before the effect initializes the editable draft.
-  await act(async () => {});
   const order = () => Array.from(slot.container.querySelectorAll("[data-role-handle]")).map((node) => (node as HTMLElement).dataset.roleHandle);
   const handle = (key: string) => slot.getByRole("button", { name: new RegExp(`^Move ${key} `) });
   const row = (key: string) => handle(key).closest("li")!;
@@ -155,8 +154,6 @@ it("keeps the owner's edits when the roles change elsewhere, pauses saving, and 
     rpc: { getSessionRoles: () => current, updateSessionRoles: () => { throw new Error("The session roles changed since they were read"); } },
   });
   await slot.findByLabelText("Label of executor");
-  // The inputs can render from the query before the effect initializes the editable draft.
-  await act(async () => {});
   fireEvent.change(slot.getByLabelText("Label of executor"), { target: { value: "Implementer" } });
   await waitFor(() => expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", false));
   // The manager saves another catalog meanwhile: the edits stay, saving pauses, and the page says why.
