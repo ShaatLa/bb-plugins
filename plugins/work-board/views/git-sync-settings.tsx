@@ -27,7 +27,7 @@ const lines = (value: string) =>
     .filter(Boolean);
 const FIELD_NAMES: Record<string, string> = {
   pollMinutes: "Refresh interval", lookbackDays: "Discovery lookback", postMergeDays: "Observe after merge", repositories: "Repositories",
-  requiredChecks: "Required checks", prWaitIgnoredChecks: "Checks outside CI", postMergeWorkflows: "Post-merge workflows", overlapRules: "Highlight shared files",
+  requiredChecks: "Required checks", prWaitIgnoredChecks: "Checks outside CI", postMergeWorkflows: "Post-merge workflows", postMergeBranches: "Deployment base branches", overlapRules: "Highlight shared files",
 };
 const describe = (error: z.ZodError) => error.issues.map((issue) => `${FIELD_NAMES[String(issue.path[0])] ?? "Settings"}: ${issue.message}`).join("; ");
 // Compared the way the server stores it (trimmed, normalized), with the effective switch.
@@ -223,7 +223,7 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
     });
   };
   /** A tag list edit: saves at once, except a name kept on blur, which the card's own blur commits if focus leaves. */
-  const tags = (key: "requiredChecks" | "prWaitIgnoredChecks" | "postMergeWorkflows") => (values: string[], blur?: FocusEvent<HTMLInputElement>) => {
+  const tags = (key: "requiredChecks" | "prWaitIgnoredChecks" | "postMergeWorkflows" | "postMergeBranches") => (values: string[], blur?: FocusEvent<HTMLInputElement>) => {
     if (!blur) return change(() => ({ [key]: values }));
     // The form is updated at once, so the card's blur that follows this one sees the name kept here.
     setDraft(() => ({ [key]: values }));
@@ -466,6 +466,19 @@ export function GitSyncSettings({ projectId }: { projectId: string }) {
                 describedBy={`${id}-workflows-help`}
                 values={draft.postMergeWorkflows}
                 onChange={tags("postMergeWorkflows")}
+              />
+            </div>
+            <div className="space-y-1.5">
+              <label htmlFor={`${id}-deployment-bases`} className="font-medium">Deployment base branches</label>
+              <p id={`${id}-deployment-bases-help`} className="text-muted-foreground">
+                Exact branch names. Leave empty to watch deployments on any base branch.
+              </p>
+              <TagInput
+                id={`${id}-deployment-bases`}
+                label="Deployment base branches"
+                describedBy={`${id}-deployment-bases-help`}
+                values={draft.postMergeBranches ?? []}
+                onChange={tags("postMergeBranches")}
               />
             </div>
             <div className="space-y-1.5">

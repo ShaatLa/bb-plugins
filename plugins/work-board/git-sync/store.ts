@@ -101,14 +101,14 @@ export function createGitSyncStore(db: Database) {
       const rows = db.prepare<string[], {
         taskId: string; projectId: string; repository: string; state: string | null;
         ci: string | null; observedAt: string | null; error: string | null;
-        mergedAt: string | null; updatedAt: string | null; coverage: string | null;
+        mergedAt: string | null; updatedAt: string | null; coverage: string | null; baseBranch: string | null;
       }>(`SELECT l.task_id AS taskId, t.project_id AS projectId,
         json_extract(l.payload, '$.repository') AS repository,
         json_extract(s.payload, '$.state') AS state,
         json_extract(s.payload, '$.ci') AS ci,
         json_extract(s.payload, '$.observedAt') AS observedAt, s.error,
         json_extract(s.payload, '$.mergedAt') AS mergedAt, json_extract(s.payload, '$.updatedAt') AS updatedAt,
-        json_extract(s.payload, '$.coverage') AS coverage
+        json_extract(s.payload, '$.coverage') AS coverage, json_extract(s.payload, '$.baseBranch') AS baseBranch
         FROM task_pr_links l JOIN tasks t ON t.id=l.task_id
         LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
         WHERE l.task_id IN (${taskIds.map(() => "?").join(",")})
@@ -140,13 +140,13 @@ export function createGitSyncStore(db: Database) {
       return new Map(db.prepare<[string], {
         identity: string; lastAttemptAt: number | null; failureCount: number; error: string | null;
         state: PrSnapshot["state"] | null; mergedAt: string | null; updatedAt: string | null; observedAt: string | null; coverage: string | null;
-        remoteId: string | null; mergeSha: string | null;
+        remoteId: string | null; mergeSha: string | null; baseBranch: string | null;
       }>(
         `SELECT identity, last_attempt_at AS lastAttemptAt, failure_count AS failureCount, error,
           json_extract(payload, '$.remoteId') AS remoteId, json_extract(payload, '$.mergeSha') AS mergeSha,
           json_extract(payload, '$.state') AS state, json_extract(payload, '$.mergedAt') AS mergedAt,
           json_extract(payload, '$.updatedAt') AS updatedAt, json_extract(payload, '$.observedAt') AS observedAt,
-          json_extract(payload, '$.coverage') AS coverage
+          json_extract(payload, '$.coverage') AS coverage, json_extract(payload, '$.baseBranch') AS baseBranch
         FROM git_pr_snapshots WHERE project_id=?`,
       ).all(projectId).map((row) => [row.identity, row]));
     },

@@ -2505,3 +2505,91 @@ describe("post-merge deployment: workflow_dispatch runs", () => {
     expect(walkOf(f).dispatch.ranges).toEqual([]);
   });
 });
+
+describe("deployment base selection", () => {
+  const merged = (baseBranch: string) => ({ state: "merged" as const, mergeSha: m, mergedAt: new Date(Date.now() - DAY).toISOString(), baseBranch });
+  const restrict = (f: ReturnType<typeof setup>) => {
+    const store = createGitSyncStore(f.db);
+    store.setConfig(f.tracker.id, { ...store.config(f.tracker.id), postMergeBranches: ["main"] });
+  };
+
+  it.each([
+    { branches: undefined, base: "process", waits: 1 },
+    { branches: [], base: "process", waits: 1 },
+    { branches: ["main"], base: "", waits: 1 },
+    { branches: ["release/stable"], base: "release/stable", waits: 1 },
+    { branches: ["main"], base: "Main", waits: 0 },
+  ])("arms $waits wait(s) for base $base with $branches", async ({ branches, base, waits }) => {
+    const f = setup({ postMergeBranches: branches });
+    f.card();
+    await f.sync();
+    await f.sync({ baseBranch: base, ...green(b) });
+    await f.sync(merged(base));
+    expect(f.waits()).toHaveLength(waits);
+    expect(f.deliveries().map(({ kind }) => kind)).toEqual(expect.arrayContaining(["merged", "ci"]));
+  });
+
+  it.each(["push", "workflow_dispatch"] as const)("retires an old excluded wait while the same card deploys via %s", async (event) => {
+    const f = setup();
+    const card = f.card();
+    await f.sync();
+    await f.sync(merged("process"));
+    restrict(f);
+    f.service.remember(card.id, "https://github.com/owner/repo/pull/8", "manual", { role: "related", part: null });
+    let secondMerged = false;
+    f.client.snapshot.mockImplementation(async (_repository?: string, number?: number) => number === 8
+      ? snap({ ...(secondMerged ? merged("main") : {}), number: 8, remoteId: "PR_8", url: "https://github.com/owner/repo/pull/8" })
+      : snap(merged("process")));
+    await f.sync();
+    secondMerged = true;
+    await f.sync();
+    expect(f.waits()).toHaveLength(2);
+    f.db.prepare("UPDATE pr_deploy_waits SET deadline=? WHERE remote_id='PR_7'").run(new Date(Date.now() - 600_000).toISOString());
+    f.runs.push(run(123, { event }));
+    await f.sweep();
+    expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+    expect(f.client.pushRuns.mock.calls.every((call) => call[1] === "main")).toBe(true);
+    expect(f.deliveries().map(({ kind }) => kind)).toEqual(["merged", "merged", "deployed"]);
+  });
+
+  it.each([false, true])("suppresses delivery when the config changes %s during discovery", async (duringDiscovery) => {
+    const f = setup();
+    f.card();
+    await f.sync();
+    await f.sync(merged("process"));
+    f.runs.push(run(123, { headBranch: "process" }));
+    if (duringDiscovery) f.client.pushRuns.mockImplementationOnce(async () => {
+      restrict(f);
+      return { total: 1, runs: f.runs };
+    });
+    f.db.prepare("UPDATE pr_deploy_waits SET next_sweep_at=NULL").run();
+    await f.events.sweep([f.tracker.id], f.client as never, new AbortController().signal, Date.now() + 10_000);
+    if (!duringDiscovery) {
+      expect(f.waits()).toMatchObject([{ state: "deployed" }]);
+      restrict(f);
+    }
+    await f.events.drain();
+    expect(f.to("thr_worker").join("\n")).not.toContain("deployed");
+    expect(f.deliveries().filter(({ kind }) => kind === "deployed").map(({ state }) => state))
+      .toEqual(duringDiscovery ? [] : ["skipped:deployment_base_excluded"]);
+  });
+});
+
+it("skips a queued expiry for an excluded base and retains the delivered merge notice", async () => {
+  const f = setup();
+  f.card();
+  await f.sync();
+  const baseBranch = "process";
+  await f.sync({ baseBranch, state: "merged", mergeSha: m, mergedAt: new Date(Date.now() - DAY).toISOString() });
+  f.deadline(Date.now() - 3_600_000);
+  f.db.prepare("UPDATE pr_deploy_waits SET next_sweep_at=NULL").run();
+  await f.events.sweep([f.tracker.id], f.client as never, new AbortController().signal, Date.now() + 10_000);
+  expect(f.waits()).toMatchObject([{ state: "expired" }]);
+  const git = createGitSyncStore(f.db);
+  git.setConfig(f.tracker.id, { ...git.config(f.tracker.id), postMergeBranches: ["main"] });
+  await f.events.drain();
+  expect(f.deliveries()).toMatchObject([
+    { kind: "merged", state: "sent" },
+    { kind: "deploy_wait_ended", state: "skipped:deployment_base_excluded" },
+  ]);
+});

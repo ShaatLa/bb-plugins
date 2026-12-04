@@ -5,7 +5,7 @@ import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { gitSyncService } from "./service";
 import { createGithubClient, GithubError } from "./github";
-import { gitSyncConfigSchema, prIdentity, prSnapshotSchema, settledSpreadMs } from "../shared/git-sync";
+import { gitSyncConfigSchema, observationTtl, prIdentity, prSnapshotSchema, settledSpreadMs } from "../shared/git-sync";
 import {
   archiveRecords,
   captureProject,
@@ -1119,6 +1119,36 @@ it("re-reads a settled merged PR hourly and a pending one on every pass, while f
   expect(fetched(f).sort()).toEqual([42, 43]);
 });
 
+it("skips a merged PR on an excluded base until the settled due time", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
+  const f = setup();
+  const config = gitSyncConfigSchema.parse({
+    repositories: ["example/service"], titleDiscovery: false,
+    postMergeWorkflows: ["Deploy"], postMergeBranches: ["trunk"],
+  });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
+  await linkAll(f, [42, 43, 44]);
+  const bases: Record<number, string> = { 42: "process", 43: "trunk", 44: "" };
+  f.client.snapshot.mockImplementation(async (_repository, number) => ({
+    ...merged(number, "2026-11-10T12:00:00.000Z", []),
+    baseBranch: bases[number]!,
+  }));
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f).sort()).toEqual([42, 43, 44]);
+
+  f.client.snapshot.mockClear();
+  const dueAt = Date.parse("2026-11-11T12:55:00.000Z") - spread(42);
+  vi.setSystemTime(dueAt - 1);
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f).sort()).toEqual([43, 44]);
+
+  f.client.snapshot.mockClear();
+  vi.setSystemTime(dueAt);
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f).sort()).toEqual([42, 43, 44]);
+});
+
 it("gives a settled merged PR a final in-window read before polling stops at its cutoff", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T11:40:00.000Z"));
@@ -1714,4 +1744,31 @@ describe("automatic In Review follows a reviewable PR", () => {
     await f.poll("merged", 1);
     expect(f.bb.storage.database().prepare("SELECT thread_id FROM pr_author_evidence").all()).toEqual([]);
   });
+});
+
+it("skips post-merge Actions coverage reads for an excluded base", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-25T13:00:00Z"));
+  const f = githubFixture({ merged: true });
+  const value = await f.client.snapshot("example/service", 42, gitSyncConfigSchema.parse({
+    postMergeWorkflows: ["Publish"], postMergeBranches: ["release/stable"],
+  }));
+  expect(value.state).toBe("merged");
+  expect(value.coverage).toEqual([]);
+  expect(f.requests.some((path) => path.includes("/actions/runs?"))).toBe(false);
+});
+
+it("refreshes merged PRs with excluded bases on the settled interval", () => {
+  const now = Date.parse("2026-10-25T13:00:00Z");
+  const config = gitSyncConfigSchema.parse({ postMergeWorkflows: ["Publish"], postMergeBranches: ["main"] });
+  const observation = {
+    state: "merged" as const,
+    mergedAt: new Date(now - 60_000).toISOString(),
+    updatedAt: new Date(now).toISOString(),
+    observedAt: new Date(now).toISOString(),
+    coverage: [],
+  };
+  expect(observationTtl({ ...observation, baseBranch: "process" }, config, now)).toBe(3_600_000);
+  expect(observationTtl({ ...observation, baseBranch: "main" }, config, now)).toBe(300_000);
+  expect(observationTtl({ ...observation, baseBranch: "" }, config, now)).toBe(300_000);
 });

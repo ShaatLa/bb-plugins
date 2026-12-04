@@ -1,4 +1,4 @@
-import { gitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared/git-sync";
+import { archivedGitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared/git-sync";
 import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
@@ -70,7 +70,7 @@ export const archiveProjectSchema = z
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
-    gitSync: gitSyncConfigSchema.optional(),
+    gitSync: archivedGitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
     taskIds: z.array(idSchema),

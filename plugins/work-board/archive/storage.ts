@@ -86,11 +86,12 @@ export function captureProject(
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
     const gateFacts = [...plansByTask.values()].some(hasGateFacts);
+    const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
       version: gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
-      gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
+      gitSync,
       project: archiveProject,
       folders,
       labels: store.tasks
@@ -482,7 +483,10 @@ export function restoreProject(
     const labels = new Map(
       store.tasks.listLabels(projectId).map((label) => [label.id, label]),
     );
-    if (manifest.gitSync) plan("git_sync_projects", { project_id: projectId, payload: JSON.stringify(manifest.gitSync) }, ["project_id"]);
+    if (manifest.gitSync) {
+      const { postMergeBranches } = createGitSyncStore(db).config(projectId);
+      plan("git_sync_projects", { project_id: projectId, payload: JSON.stringify({ ...manifest.gitSync, postMergeBranches }) }, ["project_id"]);
+    }
     for (const record of records) for (const link of record.pullRequests ?? []) plan("task_pr_links", { task_id: record.task.id, identity: prIdentity(link), payload: JSON.stringify(link) }, ["task_id", "identity"]);
     for (const label of manifest.labels) {
       plan("labels", dbRow(label), ["id"], ["project_id"]);

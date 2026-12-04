@@ -6,7 +6,7 @@ import { configuredManager } from "../attention/modes";
 import { deliverWithReceipt, resolvePrRecipient, searchAttentionMarker, type HistoryCursor, type Receipt } from "../steer";
 import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
-import { parsePrUrl, prIdentity, prLinkSchema, type GitSyncConfig, type PrLink, type PrSnapshot } from "../shared/git-sync";
+import { parsePrUrl, prIdentity, prLinkSchema, watchesDeploymentBase, type GitSyncConfig, type PrLink, type PrSnapshot } from "../shared/git-sync";
 import { environmentPullRequests, type EnvironmentPullRequest } from "./environment-prs";
 import { createAncestry } from "./ancestry";
 import { createRunShare, type RunShare } from "./run-share";
@@ -206,7 +206,7 @@ export function recordPrEvents(db: Database, tasks: TasksStore, input: { project
   const deadline = merged ? new Date(Date.parse(snapshot.mergedAt!) + config.postMergeDays * DAY).toISOString() : null;
   // A baselined wait carries its observation time: the search settles a success that completed before it silently.
   const arm = (baselineAt: string | null) => {
-    if (!on || !snapshot.mergeSha || !deadline || !config.postMergeWorkflows.length) return;
+    if (!on || !snapshot.mergeSha || !deadline || !config.postMergeWorkflows.length || !watchesDeploymentBase(config, snapshot.baseBranch)) return;
     db.prepare(`INSERT OR IGNORE INTO pr_deploy_waits(project_id, remote_id, identity, repository, number, base_branch, merge_sha, merged_at, deadline, workflows, days, state, baseline_at)
       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'waiting', ?)`).run(projectId, remoteId, identity, snapshot.repository, snapshot.number, snapshot.baseBranch, snapshot.mergeSha,
       snapshot.mergedAt, deadline, JSON.stringify(config.postMergeWorkflows), config.postMergeDays, baselineAt);
@@ -309,8 +309,17 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
   // Fences this instance's claims: another drainer recovers them only once the lease has run out.
   const owner = randomUUID();
 
+  function removeWait(wait: WaitRow) {
+    db.prepare("DELETE FROM pr_deploy_waits WHERE project_id=? AND remote_id=? AND state='waiting'")
+      .run(wait.project_id, wait.remote_id);
+  }
+
   function settle(wait: WaitRow, state: "deployed" | "satisfied" | "expired" | "unverifiable", found: Found | null) {
     db.transaction(() => {
+      if (!watchesDeploymentBase(createGitSyncStore(db).config(wait.project_id), wait.base_branch)) {
+        removeWait(wait);
+        return;
+      }
       const changed = db.prepare("UPDATE pr_deploy_waits SET state=?, found=?, settled_at=? WHERE project_id=? AND remote_id=? AND state='waiting'")
         .run(state, found ? JSON.stringify(found) : null, iso(), wait.project_id, wait.remote_id).changes;
       if (!changed || state === "satisfied" || prEventSettings(db, wait.project_id).events !== "on") return;
@@ -496,7 +505,17 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     const polls = new Map<string, number>();
     for (const projectId of projectIds) {
       const config = createGitSyncStore(db).config(projectId);
-      if (config.enabled && prEventSettings(db, projectId).events === "on") polls.set(projectId, config.pollMinutes * 60_000);
+      if (!config.enabled || prEventSettings(db, projectId).events !== "on") continue;
+      polls.set(projectId, config.pollMinutes * 60_000);
+      if (config.postMergeBranches?.length) {
+        const bases = db.prepare<[string], { base_branch: string }>(
+          "SELECT DISTINCT base_branch FROM pr_deploy_waits WHERE project_id=? AND state='waiting'",
+        ).all(projectId);
+        for (const { base_branch } of bases) {
+          if (!watchesDeploymentBase(config, base_branch))
+            db.prepare("DELETE FROM pr_deploy_waits WHERE project_id=? AND base_branch=? AND state='waiting'").run(projectId, base_branch);
+        }
+      }
     }
     const ids = [...polls.keys()];
     // SQLite sorts NULL first, so a wait never swept goes ahead. Turns of one sweep share its start time; a cut one kept its older due
@@ -517,6 +536,10 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     let advanced = 0;
     for (const [index, wait] of due.entries()) {
       if (signal.aborted || Date.now() >= stopAt) return { advanced, remaining: due.length - index };
+      if (!watchesDeploymentBase(createGitSyncStore(db).config(wait.project_id), wait.base_branch)) {
+        removeWait(wait);
+        continue;
+      }
       if (!eligibleLinks(db, tasks, wait.project_id, wait.remote_id, wait.identity, "deployed").length) continue;
       advanced++;
       const fresh = stopAt - Date.now() >= (stopAt - startedAt) / 2;
@@ -541,6 +564,18 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     if (!config.enabled || settings.events !== "on") return "off";
     if (row.role === "manager") return "manager_off";
     if (!tasks.getTask(row.task_id)) return "card_gone";
+    if (config.postMergeBranches?.length && (row.kind === "deployed" || row.kind === "deploy_wait_ended")) {
+      const { mergeSha } = JSON.parse(row.payload);
+      const wait = db.prepare<[string, string, string], { base: string }>(
+        "SELECT base_branch AS base FROM pr_deploy_waits WHERE project_id=? AND remote_id=? AND merge_sha=?",
+      ).get(row.project_id, row.remote_id, mergeSha);
+      const snapshot = !wait?.base?.trim() ? db.prepare<[string, string, string, string], { base: string | null }>(
+        `SELECT json_extract(payload, '$.baseBranch') AS base FROM git_pr_snapshots
+         WHERE project_id=? AND identity=? AND json_extract(payload, '$.remoteId')=?
+         AND json_extract(payload, '$.state')='merged' AND json_extract(payload, '$.mergeSha')=?`,
+      ).get(row.project_id, row.identity, row.remote_id, mergeSha) : undefined;
+      if (!watchesDeploymentBase(config, snapshot?.base ?? wait?.base)) return "deployment_base_excluded";
+    }
     return eligibleLinks(db, tasks, row.project_id, row.remote_id, row.identity, row.kind).includes(row.task_id) ? null : "not_eligible";
   }
 

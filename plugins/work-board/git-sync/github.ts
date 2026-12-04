@@ -4,6 +4,7 @@ import { promisify } from "node:util";
 import { z } from "zod";
 import {
   prSnapshotSchema,
+  watchesDeploymentBase,
   type GitSyncConfig,
   type PrSnapshot,
 } from "../shared/git-sync";
@@ -448,7 +449,8 @@ export function createGithubClient(options: {
     if (
       !pr.merged_at ||
       !pr.merge_commit_sha ||
-      !config.postMergeWorkflows.length
+      !config.postMergeWorkflows.length ||
+      !watchesDeploymentBase(config, pr.base.ref)
     )
       return [];
     if (Date.now() - Date.parse(pr.merged_at) > config.postMergeDays * 86400000)

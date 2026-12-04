@@ -39,7 +39,7 @@ const names = z
 export const overlapRuleSchema = z.object({ pattern: z.string().trim().min(1).max(500), match: z.enum(["added", "changed"]) }).strict();
 export const overlapSchema = z.object({ pr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), otherTaskKey: z.string(), otherPr: z.object({ repository: repositorySchema, number: z.number().int().positive() }).strict(), rule: overlapRuleSchema.nullable(), files: z.array(z.string()) }).strict();
 export type Overlap = z.infer<typeof overlapSchema>;
-export const gitSyncConfigSchema = z
+const portableGitSyncConfig = z
   .object({
     overlapRules: z.array(overlapRuleSchema).max(50).optional(),
     // Absent means "follow the rules": see `overlapEnabled`.
@@ -55,11 +55,17 @@ export const gitSyncConfigSchema = z
     postMergeWorkflows: names.max(10).default([]),
     postMergeDays: z.number().int().min(1).max(90).default(7),
   })
-  .strict()
-  .refine(
-    (value) => new Set(value.repositories).size === value.repositories.length,
-    "Duplicate repositories",
-  );
+  .strict();
+const uniqueRepositories = (value: { repositories: string[] }) =>
+  new Set(value.repositories).size === value.repositories.length;
+export const archivedGitSyncConfigSchema = portableGitSyncConfig.refine(uniqueRepositories, "Duplicate repositories");
+export const gitSyncConfigSchema = portableGitSyncConfig.extend({
+  postMergeBranches: names.optional(),
+}).refine(uniqueRepositories, "Duplicate repositories");
+
+export function watchesDeploymentBase(config: Pick<GitSyncConfig, "postMergeBranches">, base: string | null | undefined): boolean {
+  return !config.postMergeBranches?.length || !base?.trim() || config.postMergeBranches.includes(base);
+}
 export const prLinkSchema = z
   .object({
     taskId: z.string().regex(/^[0-9A-HJKMNP-TV-Z]{26}$/),
@@ -201,8 +207,8 @@ export const overlapEnabled = (config: Pick<GitSyncConfig, "overlapEnabled" | "o
 export type PrLink = z.infer<typeof prLinkSchema>;
 export type PrSnapshot = z.infer<typeof prSnapshotSchema>;
 export type PrLinkState = z.infer<typeof prLinkStateSchema>;
-type Observation = Pick<PrSnapshot, "state" | "mergedAt" | "updatedAt" | "observedAt"> & { coverage: readonly { workflow: string; state: string }[] };
-type FreshnessConfig = Pick<GitSyncConfig, "pollMinutes" | "postMergeDays" | "lookbackDays" | "postMergeWorkflows">;
+type Observation = Pick<PrSnapshot, "state" | "mergedAt" | "updatedAt" | "observedAt"> & { coverage: readonly { workflow: string; state: string }[]; baseBranch: string | null };
+type FreshnessConfig = Pick<GitSyncConfig, "pollMinutes" | "postMergeDays" | "lookbackDays" | "postMergeWorkflows" | "postMergeBranches">;
 const SETTLED_TTL_MS = 3_600_000;
 /** How long a successful observation stays current; null once polling has stopped for good. Shared by polling, stale flags and advisories. */
 export function observationTtl(value: Observation, config: FreshnessConfig, now: number): number | null {
@@ -210,7 +216,7 @@ export function observationTtl(value: Observation, config: FreshnessConfig, now:
   if (value.state === "merged" && value.mergedAt) {
     const cutoff = Date.parse(value.mergedAt) + config.postMergeDays * 86_400_000;
     if (now > cutoff) return null;
-    const settled = config.postMergeWorkflows.every((workflow) =>
+    const settled = !watchesDeploymentBase(config, value.baseBranch) || config.postMergeWorkflows.every((workflow) =>
       value.coverage.some((entry) => entry.workflow === workflow && ["passed", "failed", "skipped"].includes(entry.state)));
     // The clamp gives a settled PR one last in-window read before its cutoff, so a late rerun is not lost.
     return settled ? Math.max(poll, Math.min(SETTLED_TTL_MS, cutoff - Date.parse(value.observedAt))) : poll;

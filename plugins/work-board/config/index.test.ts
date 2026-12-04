@@ -178,3 +178,17 @@ it("lets an agent turn strictPlanning on and refuses turning it off, as an owner
     expect(store.tasks.getProject(project.id)?.strictPlanning).toBe("on");
   } finally { await harness.dispose(); }
 });
+
+it("reads and writes deployment base branches as one project setting", async () => {
+  const { harness, project, data, set } = setup();
+  const key = "git.postMergeBranches";
+  const get = () => harness.callRpc("config.get", { projectId: project.id, key });
+  try {
+    expect(await get()).toMatchObject({ values: { [key]: null } });
+    expect(await set(key, "main, release/stable")).toMatchObject({ value: ["main", "release/stable"] });
+    await expect(set(key, ["main", "main"])).rejects.toThrow("Duplicate names");
+    expect(await get()).toMatchObject({ values: { [key]: ["main", "release/stable"] } });
+    expect(data.config(project.id).postMergeWorkflows).toEqual([]);
+    expect(await set(key, [])).toMatchObject({ value: [] });
+  } finally { await harness.dispose(); }
+});

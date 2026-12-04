@@ -3090,3 +3090,18 @@ describe("archive v34: the Recap gate facts", () => {
     expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: null, recap_refresh_required: 0, recap_changes_revision: null });
   });
 });
+
+it("omits the deployment branch selection from archives and keeps the local value on import", async () => {
+  const f = await seed();
+  const git = createGitSyncStore(f.bb.storage.database());
+  const config = git.config(f.project.id);
+  git.setConfig(f.project.id, { ...config, postMergeBranches: ["main"], postMergeWorkflows: ["Publish"] });
+  const out = join(await directory(), "deployment-bases");
+  await exportProject(f.bb, f.store, f.project.id, out);
+  const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
+  expect(manifest.version).toBe(30);
+  expect(manifest.gitSync).not.toHaveProperty("postMergeBranches");
+  git.setConfig(f.project.id, { ...config, postMergeBranches: ["release/stable"] });
+  await importProject(f.bb, f.store, out, true);
+  expect(git.config(f.project.id)).toMatchObject({ postMergeBranches: ["release/stable"], postMergeWorkflows: ["Publish"] });
+});

@@ -8,6 +8,7 @@ import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
 import {
   gitSyncConfigSchema,
+  watchesDeploymentBase,
   repositorySchema,
   parsePrUrl,
   prIdentity,
@@ -430,13 +431,13 @@ export function createGitSyncService(
       // A PR that left eligibility (excluded, unlinked, repository removed) starts a fresh wait if it comes back.
       for (const key of forcedWaiting.keys())
         if (key.startsWith(`${projectId} `) && !unique.has(key.slice(projectId.length + 1))) forcedWaiting.delete(key);
-      type Seen = { state: PrSnapshot["state"]; mergedAt: string | null; updatedAt: string; observedAt: string; coverage: { workflow: string; state: string }[] };
+      type Seen = { baseBranch: string | null; state: PrSnapshot["state"]; mergedAt: string | null; updatedAt: string; observedAt: string; coverage: { workflow: string; state: string }[] };
       const due: { link: PrLink; tier: number; order: number; seen: Seen | null }[] = [];
       // Skips and order come from lightweight rows; full payloads are parsed only for PRs actually fetched.
       for (const link of unique.values()) {
         const attempt = attempts.get(prIdentity(link));
         const seen: Seen | null = attempt?.state && attempt.observedAt && !attempt.error
-          ? { state: attempt.state, mergedAt: attempt.mergedAt, updatedAt: attempt.updatedAt ?? "", observedAt: attempt.observedAt, coverage: JSON.parse(attempt.coverage ?? "[]") }
+          ? { baseBranch: attempt.baseBranch, state: attempt.state, mergedAt: attempt.mergedAt, updatedAt: attempt.updatedAt ?? "", observedAt: attempt.observedAt, coverage: JSON.parse(attempt.coverage ?? "[]") }
           : null;
         // A requested PR (a manual link of an unread or failed one) goes ahead of all ordinary work, past its TTL and failure backoff.
         if (expedited.has(prIdentity(link))) { due.push({ link, tier: -1, order: attempt?.lastAttemptAt ?? 0, seen }); continue; }
@@ -553,6 +554,7 @@ export function createGitSyncService(
             if (!current()) break;
           }
           if (
+            watchesDeploymentBase(config, snapshot.baseBranch) &&
             !snapshot.coverage.length &&
             snapshot.mergeSha &&
             snapshot.mergeSha === previous.snapshot?.mergeSha

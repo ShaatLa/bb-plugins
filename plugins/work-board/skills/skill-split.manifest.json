@@ -2,6 +2,7 @@
  "fixture": "skill-split.fixture.md",
  "base": "work-board/",
  "substitutions": [
+  {"file": "references/pr-ci.md", "from": "postMergeDays 1–90 (7). The connector", "to": "postMergeDays 1–90 (7), postMergeBranches (exact deployment base branches, empty or unknown base keeps the usual behavior; local to this tracker). The connector", "count": 1},
   {"file": "SKILL.md", "from": "   command. Start with `bb work-board show ABC-12 --brief` before any comments.\n", "to": "   command. Start with `bb work-board show ABC-12 --brief` before any comments.\n   After start, that read shows your role on the card. See [Session roles](references/threads.md#session-roles).\n", "count": 1},
   {
    "file": "SKILL.md",

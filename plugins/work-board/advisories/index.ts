@@ -10,7 +10,7 @@ import { epicTasksInWork } from "../attention/observe";
 import { isDoneIn } from "../db/status-sql";
 import { openPlanDebts } from "../plan-debt/store";
 
-const deliverySnapshot = prSnapshotSchema.pick({ repository: true, number: true, url: true, state: true, mergeSha: true, mergedAt: true, observedAt: true, updatedAt: true, coverage: true });
+const deliverySnapshot = prSnapshotSchema.pick({ repository: true, number: true, url: true, state: true, mergeSha: true, mergedAt: true, observedAt: true, updatedAt: true, coverage: true, baseBranch: true }).extend({ baseBranch: prSnapshotSchema.shape.baseBranch.nullable() });
 
 export function taskAdvisories(bb: BbPluginApi, tasks: ReturnType<TasksApiStore["tasks"]["listTaskActivity"]>, blockers: Map<string, DependencyTask[]>, activities: Map<string, TaskActivity>, threads: Map<string, TaskThread[]>) {
   const now = Date.now(), db = bb.storage.database(), git = createGitSyncStore(db);
@@ -26,7 +26,7 @@ export function taskAdvisories(bb: BbPluginApi, tasks: ReturnType<TasksApiStore[
         'url', json_extract(s.payload, '$.url'), 'state', json_extract(s.payload, '$.state'),
         'mergeSha', json_extract(s.payload, '$.mergeSha'), 'mergedAt', json_extract(s.payload, '$.mergedAt'),
         'observedAt', json_extract(s.payload, '$.observedAt'), 'updatedAt', json_extract(s.payload, '$.updatedAt'),
-        'coverage', json_extract(s.payload, '$.coverage')) AS snapshot, s.error
+        'coverage', json_extract(s.payload, '$.coverage'), 'baseBranch', json_extract(s.payload, '$.baseBranch')) AS snapshot, s.error
       FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_pr_links l ON l.task_id=t.id
       JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
       WHERE t.id IN (${ids.map(() => "?").join(",")}) AND NOT ${isDoneIn("t")} AND s.payload IS NOT NULL
