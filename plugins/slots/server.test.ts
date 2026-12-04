@@ -921,6 +921,39 @@ it("applies the native preferred host setting and its unset default", async () =
   expect(await acquire("b")).toMatchObject({ ok: true, data: { lease: { hostId: "local" } } });
 });
 
+it("acquires two explicit heavy targets from one thread and reports the target on both CLI surfaces", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+  await h.configure({ remoteHosts: "host_example=2", gateSamples: 1 });
+  await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+  const cli = (host: string, job: string, extra: string[] = []) => h.harness.behavior.runCli(
+    ["acquire", "--pool", "heavy", "--job", job, "--est", "1m", "--target-host", host, ...extra], { threadId: "a" },
+  );
+  expect((await cli("host_example", "conflict", ["--anywhere"])).exitCode).not.toBe(0);
+  expect((await cli("host_unknown", "invalid")).exitCode).not.toBe(0);
+  const rpc = (params: Record<string, unknown>) => h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "rpc", estMs: 60000, ...params });
+  expect(await rpc({ targetHostId: "host_unknown" })).toMatchObject({ ok: false, error: { code: "invalid-input", message: expect.stringContaining("configured") } });
+  expect(await rpc({ targetHostId: "host_example", place: "project" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+  expect(await rpc({ targetHostId: "local", pool: "service" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+  const remote = JSON.parse((await cli("host_example", "remote", ["--json"])).stdout!);
+  expect(remote.error).toBeUndefined();
+  expect(remote).toMatchObject({ ok: true, data: { useId: expect.any(String), lease: { hostId: "host_example", job: "remote", uses: [{ job: "remote" }] } } });
+  expect(await rpc({ targetHostId: "local" })).toMatchObject({ ok: true, data: { kind: "queued" } });
+  await h.invoke("gate", { hostId: "local", threadId: "a" });
+  expect((await h.view()).pools.find(pool => pool.hostId === "local" && pool.pool === "heavy")?.leases).toHaveLength(1);
+  const local = await cli("local", "local", ["--timeout", "1ms"]);
+  expect(local).toMatchObject({ exitCode: 0, stdout: expect.stringMatching(/^use (\S+) lease (\S+) renew \d+ host local$/) });
+  const second = JSON.parse((await cli("host_example", "second use", ["--json"])).stdout!);
+  expect(second.data.lease.id).toBe(remote.data.lease.id);
+  expect(second.data.useId).not.toBe(remote.data.useId);
+  expect(second.data.lease.uses).toContainEqual(expect.objectContaining({ id: second.data.useId, job: "second use" }));
+  const renew = await h.invoke("heartbeatUse", { threadId: "a", useId: remote.data.useId });
+  expect(renew).toMatchObject({ ok: true, data: { lease: { hostId: "host_example" } } });
+  await h.invoke("done", { threadId: "a", useId: remote.data.useId });
+  await h.invoke("done", { threadId: "a", useId: second.data.useId });
+  expect((await h.view()).pools.flatMap(pool => pool.leases).map(lease => lease.hostId)).toEqual(["local"]);
+});
+
 it("requires a reason to override heavy placement and audits refusals separately from placement", async () => {
   const h = await setup();
   await h.configure({ remoteHosts: "host_example=1", heavyCapacity: 1 });

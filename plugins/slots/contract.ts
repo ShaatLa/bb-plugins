@@ -76,7 +76,7 @@ export function placeReasonText(reason: PlaceReason, prefer = "the preferred mac
   };
   return text[reason];
 }
-export interface Use { id: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
+export interface Use { id: string; job?: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
   /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
   clock?: "pending" | "done" }
 export const CLOCK_RESULTS = ["in-range", "synced", "still-skewed", "failed", "skipped", "unconfirmed", "confirmed", "released"] as const;
@@ -90,6 +90,8 @@ export interface ClockHold { useId: string; leaseId: string; threadId: string; t
 export interface SlotRequest {
   id: string; hostId: string; pool: PoolName; threadId: string;
   job: string; estMs: number; priority: Priority; createdAt: number;
+  /** Origin machine for an explicitly targeted acquire; hostId is the physical target. */
+  targetOriginHostId?: string;
   queueWaitAlerted?: boolean; uses?: Use[]; autoRelease?: boolean; graceUntil?: number | null;
   /** local-model only: a registered device or `local` (this Mac) pins the request; absent takes the first free device, then this Mac. */
   device?: string;
@@ -110,6 +112,7 @@ export interface Lease {
   device?: string;
   /** Host of the request when a spilled lease runs on another machine (`hostId`). */
   homeHostId?: string;
+  explicitHost?: true;
   /** Heavy only: relative to the thread's machine, with the reason and the preferred host at grant time. */
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string;
 }
@@ -219,6 +222,7 @@ export interface RequestParams {
   placementWarning?: string;
   /** Waiting is implemented by the server, never by the reducer. */
   wait?: boolean; timeoutMs?: number;
+  targetHostId?: string;
 }
 export type UseOutcome = ({ kind: "busy" } | { kind: "queued"; request: SlotRequest; useId: string } | { kind: "leased"; lease: Lease; useId: string });
 export type RequestOutcome = { kind: "queued"; request: SlotRequest } | { kind: "leased"; lease: Lease };

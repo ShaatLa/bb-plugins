@@ -195,6 +195,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     acquire: cliCommand({ summary: "Acquire a use and wait for a slot", options: {
       json, thread, pool, job: { type: "string", required: true, description: "Job description" },
       est: { type: "duration", defaultUnit: "m", required: true, description: "Estimated duration" }, priority, device,
+      "target-host": { type: "string", description: "Heavy only: book this configured host ID, without fallback" },
       place: { type: "enum", values: ["project", "auto", "local"], description: "Placement policy" },
       anywhere: { type: "boolean", description: "Allow another machine" },
       local: { type: "boolean", description: "Stay on this machine with an allowed --local-reason" },
@@ -209,9 +210,13 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       if (i.options.thread && c.threadId && i.options.thread !== c.threadId) return renderResult("acquire", foreign(c.threadId), !!i.options.json);
       const o = i.options, caller = o.thread ?? c.threadId, timeout = o.timeout ?? 1800000;
       if (timeout <= 0 || timeout > 3600000) return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "timeout must be positive and at most 60m" } }, !!o.json);
+      const targetHostId = o["target-host"];
+      if (targetHostId !== undefined && (o.anywhere || o.spill || o.local || o["clock-check"] || [o.place, o["local-reason"], o.why, o["retry-of"]].some(value => value !== undefined))) {
+        return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "--target-host cannot be combined with placement or wrapper flags" } }, !!o.json);
+      }
       const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
       const localReason = o["local-reason"] ?? (o.local ? "" : undefined);
-      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
+      const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(targetHostId === undefined ? {} : { targetHostId }), ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
       const deadline = Date.now() + timeout;
       let result = await call("acquire", params, c);
       const warning = result.ok ? result.warning : undefined;
@@ -227,7 +232,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const use = { threadId: caller, useId };
       let ttl: number | undefined;
       const success = (outcome: AcquireGrant, interval: number) => withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome, warning })
-        : `use ${useId} lease ${outcome.lease.id} renew ${Math.max(30, Math.floor(interval / 3000))}${outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
+        : `use ${useId} lease ${outcome.lease.id} renew ${Math.max(30, Math.floor(interval / 3000))}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
       const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
         await invoke("done", use);
         return withWarning(renderResult("acquire", failure, !!o.json));
@@ -252,7 +257,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       };
       try {
         const status = await invoke("status", {});
-        const home = initial.kind === "leased" ? initial.lease.homeHostId ?? initial.lease.hostId : initial.request.hostId;
+        const home = initial.kind === "queued" ? initial.request.hostId
+          : targetHostId !== undefined ? initial.lease.hostId : initial.lease.homeHostId ?? initial.lease.hostId;
         if (status.ok) ttl = (status.data as StatusView).hostSettings[home]?.heartbeatIntervalMs;
         if (c.signal?.aborted) return interrupted();
         if (!status.ok) return failUse(status);

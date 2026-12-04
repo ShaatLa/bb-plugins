@@ -94,7 +94,7 @@ const same = (item: { hostId: string; pool: PoolName; device?: string }, hostId:
   item.hostId === hostId && item.pool === pool && group(item) === device;
 /** A lease serves a call: an unpinned call takes the thread's lease on any device, a pinned one only on its device. */
 const serves = (l: Lease, hostId: string, pool: PoolName, device?: string) =>
-  home(l) === hostId && l.pool === pool && (device === undefined || l.device === group({ device }));
+  (l.explicitHost ? l.hostId : home(l)) === hostId && l.pool === pool && (device === undefined || l.device === group({ device }));
 export function deviceList(state: State, hostId: string): DeviceInfo[] {
   return structuredClone(state.hosts[hostId]?.devices ?? []);
 }
@@ -183,6 +183,9 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
   });
 }
 
+const ownedOrHeld = (lease: Lease, threadId: string) => lease.ownerThreadId === threadId || lease.holderThreadId === threadId;
+const optedIn = (lease: Lease) => lease.explicitHost || lease.uses?.some(use => use.job !== undefined);
+
 function dockerHeld(host?: HostState) {
   return host?.dockerHealth?.mode === "hold" && dockerHealthReasons(host.dockerHealth).length > 0;
 }
@@ -231,6 +234,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const registered = (hostId: string) => (state.hosts[hostId]?.devices ?? []).map(d => d.name);
   const prefer = ctx.settings.preferHost;
   /** Why the preferred host cannot take auto heavy work with these tools, or null when it is a candidate. */
+  const supportsTools = (hostId: string, tools: string[] = []) =>
+    tools.every(tool => (ctx.settings.hosts[hostId]?.tools ?? ctx.settings.machineTools?.[hostId] ?? []).includes(tool));
+  const targetAvailable = (hostId: string) => hostId === ctx.settings.primaryHostId
+    || Object.hasOwn(ctx.settings.hosts, hostId) && ctx.settings.hosts[hostId].connected !== false;
   const preferBlock = (needs: string[] = []): PlaceReason | null =>
     !prefer || !(prefer === ctx.settings.primaryHostId || ctx.settings.hosts[prefer]) ? "no-prefer"
       : prefer !== ctx.settings.primaryHostId && ctx.settings.hosts[prefer].connected === false ? "prefer-offline"
@@ -279,7 +286,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use) => {
     const spare = !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
     const threadId = use?.threadId ?? lease.holderThreadId;
-    const event = audit("place", { ...fields(lease), threadId, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: lease.job.slice(0, 200), preferFree: spare } : {}),
+    const event = audit("place", { ...fields(lease), threadId, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
       ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}) });
     (state.placeOutbox ??= []).push(structuredClone(event));
     if (spare) observer(lease.hostId, "avoidable-local", { title: "Heavy work ran off the preferred host", lines: [{ value: lease.job }, { label: "Thread", value: `\`${threadId}\`` },
@@ -318,6 +325,15 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     let hostId = request.hostId, device: string | undefined, index = 0;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
     for ({ hostId, device } of candidates(request)) {
+      if (request.targetOriginHostId && (!targetAvailable(hostId) || !supportsTools(hostId, request.needs))) {
+        failure = { code: "capacity", message: "Selected host is unavailable or lacks the required tools" };
+        continue;
+      }
+      if (pool === "heavy" && state.leases.some(lease => same(lease, hostId, pool, device) &&
+        ownedOrHeld(lease, request.threadId) && (request.targetOriginHostId || optedIn(lease)))) {
+        failure = { code: "capacity", message: "Thread already has a heavy slot on this host" };
+        continue;
+      }
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
       if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { failure = { code: "capacity", message: "Local model queued on this machine" }; continue; }
       if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { failure = { code: "capacity", message: "Waiting for heavy jobs to finish" }; continue; }
@@ -325,6 +341,11 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
       if (hold && !(hold.state === "unconfirmed" && request.clockCheck)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
       const gate = host(hostId).gate;
+      if (request.targetOriginHostId && hostId !== ctx.settings.primaryHostId &&
+        (!gate.latest || ctx.now - gate.latest.at > REMOTE_READING_MS)) {
+        failure = { code: "gate-closed", message: "Selected host is waiting for a fresh machine check" };
+        continue;
+      }
       // This Mac's readings say nothing about another device, so a registered device has no machine check.
       if (device === undefined && !poolGateOpen(gate, settingsFor(ctx.settings, hostId), pool, manual, ctx.now, freshAway(hostId))) {
         failure = { code: "gate-closed", message: "Host gate is closed", ...(gate.latest ? { readings: gate.latest } : {}) }; continue;
@@ -342,16 +363,17 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       failure = { code: "capacity", message: "Pool is at capacity" };
     }
     if (failure) return { ok: false, error: failure };
+    const originHostId = request.targetOriginHostId ?? request.hostId;
     const lease: Lease = { id: `lease-${state.nextId++}`, requestId, hostId, pool, slotIndex: index,
       ownerThreadId: request.threadId, holderThreadId: request.threadId, job: request.job, estMs: request.estMs,
       grantedAt: ctx.now, lastHeartbeatAt: ctx.now, expiresAt: 0, warnedAt: null,
-      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === request.hostId ? {} : { homeHostId: request.hostId }) };
+      uses: request.uses ?? [], autoRelease: request.autoRelease ?? false, graceUntil: request.graceUntil ?? null, ...(device === undefined ? {} : { device }), ...(hostId === originHostId ? {} : { homeHostId: originHostId }), ...(request.targetOriginHostId ? { explicitHost: true } : {}) };
     refresh(lease);
     // Per run: the preferred host first, then the use's own local reason, then an auto run kept local by another run of the request, then why the preferred host was not taken.
     const auto = request.place === "auto" || !!request.spill;
     const reasonOf = (use?: Use): PlaceReason => hostId === prefer ? "preferred" : use?.why ?? (use && !auto ? "held-lease" : auto ? preferBlock(request.needs) ?? "prefer-busy" : "direct");
     if (pool === "heavy") {
-      Object.assign(lease, { placement: hostId === request.hostId ? "local" : "remote", placeReason: reasonOf(lease.autoRelease ? lease.uses?.[0] : undefined), ...(prefer ? { preferHost: prefer } : {}) });
+      Object.assign(lease, { placement: hostId === originHostId ? "local" : "remote", placeReason: reasonOf(lease.autoRelease ? lease.uses?.[0] : undefined), ...(prefer ? { preferHost: prefer } : {}) });
       for (const use of lease.uses ?? []) use.placeReason = reasonOf(use);
     }
     state.leases.push(lease);
@@ -433,7 +455,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
       heartbeat(input.threadId);
       if (lease) { data = { kind: "leased", lease }; break; }
-      const existing = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId);
+      const existing = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId && !r.targetOriginHostId);
       if (existing) { data = { kind: "queued", request: existing }; break; }
       const request = { id: `req-${state.nextId++}`, hostId: input.hostId, pool: input.pool,
         threadId: input.threadId, job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, ...(input.device === undefined ? {} : { device: input.device }) };
@@ -447,18 +469,25 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (!text(input.job) || !Number.isSafeInteger(input.estMs) || input.estMs <= 0 ||
           !Number.isSafeInteger(ctx.now + input.estMs + 900_000) ||
           (input.priority !== undefined && !priority(input.priority))) return fail("invalid-input", "Job, positive estimate and valid priority required, e.g. --job \"full test suite\" --est 20m");
-      const estCap = settingsFor(ctx.settings, input.hostId).maxEstimateMs;
+      const target = input.targetHostId;
+      const requestedHost = target ?? input.hostId;
+      if (target !== undefined && (!text(target) || input.pool !== "heavy" ||
+        target !== ctx.settings.primaryHostId && !Object.hasOwn(ctx.settings.hosts, target) ||
+        [input.place, input.spill, input.localReason, input.why, input.retryOf, input.clockCheck].some(value => value !== undefined))) {
+        return fail("invalid-input", "Explicit targets require a configured heavy host without placement overrides");
+      }
+      const estCap = settingsFor(ctx.settings, requestedHost).maxEstimateMs;
       if (input.estMs > estCap) return fail("invalid-input", `Estimate ${minutes(input.estMs)} is above the ${minutes(estCap)} ceiling. Pass a realistic estimate with a unit, e.g. --est 45m or --est 2h (a bare --est number means minutes; the tool's estMs is milliseconds). Heartbeats keep a longer job's lease alive.`);
       if (input.spill && input.pool !== "heavy") return fail("invalid-input", "--spill applies only to heavy work; local-model already picks a device");
       const deviceError = checkDevice(input.hostId, input.pool, input.device);
       if (deviceError) return fail("invalid-input", deviceError);
       if (serviceOff(input.hostId, input.pool)) return fail("capacity", SERVICE_OFF);
-      const lease = state.leases.find(l => serves(l, input.hostId, input.pool, input.device) && (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
+      const lease = state.leases.find(l => (target ? same(l, target, input.pool, undefined) : serves(l, input.hostId, input.pool, input.device)) && ownedOrHeld(l, input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
       if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
-      if (lease && lease.hostId !== input.hostId && (place === "local" || !(input.needs ?? []).every(tool => (ctx.settings.hosts[lease.hostId]?.tools ?? ctx.settings.machineTools?.[lease.hostId] ?? []).includes(tool)))) { data = { kind: "busy" }; break; }
-      let request = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId);
+      if (lease && (target ? !targetAvailable(target) || !supportsTools(target, input.needs) : lease.hostId !== input.hostId && (place === "local" || !supportsTools(lease.hostId, input.needs)))) { data = { kind: "busy" }; break; }
+      let request = state.requests.find(r => r.hostId === requestedHost && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId && Boolean(r.targetOriginHostId) === Boolean(target));
       if (request && input.pool === "heavy") {
         request.place = request.place === "local" || (!request.place && !request.spill) || place === "local" ? "local" : "auto";
         request.spill = request.place === "auto";
@@ -466,8 +495,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         if (input.clockCheck) request.clockCheck = true;
       }
       if (!lease && !request) {
-        request = { id: `req-${state.nextId++}`, hostId: input.hostId, pool: input.pool, threadId: input.threadId,
-          job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [], ...(input.clockCheck ? { clockCheck: true } : {}) } : {}) };
+        request = { id: `req-${state.nextId++}`, hostId: requestedHost, pool: input.pool, threadId: input.threadId,
+          ...(target ? { targetOriginHostId: input.hostId } : {}), job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [], ...(input.clockCheck ? { clockCheck: true } : {}) } : {}) };
         state.requests.push(request);
         audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       }
@@ -475,14 +504,14 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         hostId: input.hostId, pool: input.pool, threadId: input.threadId, reason: input.placementWarning,
         ...(request ? { requestId: request.id } : {}),
       });
-      const target = lease ?? request!;
+      const booking = lease ?? request!;
       const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
-        expiresAt: ctx.now + settingsFor(ctx.settings, input.hostId).heartbeatIntervalMs, ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}) };
-      (target.uses ??= []).push(use); target.graceUntil = null;
-      if (!lease && (target.pool !== "heavy" || (request!.place === "auto" || request!.spill) || gateless(target.hostId))) {
+        expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}) };
+      (booking.uses ??= []).push(use); booking.graceUntil = null;
+      if (!lease && (booking.pool !== "heavy" || request!.place === "auto" || request!.spill || gateless(booking.hostId))) {
         schedule();
-        const granted = state.leases.find(l => l.requestId === target.id);
+        const granted = state.leases.find(l => l.requestId === booking.id);
         if (granted) { data = { kind: "leased", lease: granted, useId: use.id }; break; }
       }
       if (lease) {
@@ -571,8 +600,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (!input.isChild) return fail("forbidden", "Target must be a child thread you spawned; transfer only to your own children");
       const lease = owned[0];
       if (lease.uses?.length || lease.graceUntil != null) return fail("in-use", "Lease has active uses or grace; transfer after its slots-run or acquire uses finish");
-      if (state.leases.some(l => l.id !== lease.id && home(l) === home(lease) && l.pool === lease.pool &&
-          (l.ownerThreadId === input.toThreadId || l.holderThreadId === input.toThreadId)) ||
+      if (state.leases.some(l => l.id !== lease.id && l.pool === lease.pool && ownedOrHeld(l, input.toThreadId) &&
+          (home(l) === home(lease) || l.hostId === lease.hostId && (optedIn(l) || optedIn(lease)))) ||
           state.requests.some(r => r.hostId === home(lease) && r.pool === lease.pool && r.threadId === input.toThreadId)) return fail("invalid-input", "Target already has an open request or lease in this pool; the child can use its own slot instead");
       lease.holderThreadId = input.toThreadId; refresh(lease);
       audit("transfer", { ...fields(lease), reason: `from ${input.threadId}` });

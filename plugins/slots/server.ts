@@ -375,6 +375,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       const thread = p.threadId ? await localThread(p.threadId) : null;
       const threadHost = thread?.slotsHostId ?? null;
       if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
+      if (method === "acquire" && p.targetHostId !== undefined) {
+        if (p.pool !== "heavy" || [p.place, p.spill, p.localReason, p.why, p.retryOf, p.clockCheck].some(value => value !== undefined))
+          return invalid("targetHostId is for a heavy acquire without placement or wrapper fields");
+        if (p.targetHostId !== localHostId && !Object.hasOwn(settings.hosts, p.targetHostId))
+          return invalid("targetHostId must be the BB server host or a host configured in Slots");
+      }
       if (method === "acquire" && p.pool === "heavy" && p.place === "local") {
         if (p.why === "flag" && p.localReason === undefined) {
           return invalid("Refresh your saved slots-run wrapper with bb slots wrapper before using --local.");
@@ -530,7 +536,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   // Agent-facing rules live here, in the skill and in CLI help; keep the three in step.
   const TOOL_DESCRIPTIONS: Partial<Record<keyof RpcMethods, string>> = {
     request: "Queue a heavy, local-model or service slot for your thread and return at once (granted or queued). pool \"service\" holds a port for a long-lived light server on this Mac (a preview or dev server) without a heavy slot: no machine check, then `slots_port`. Example: {pool:\"heavy\", job:\"full test suite\", estMs:1200000} (estMs is milliseconds; estimates above maxEstimateMinutes, default 12 h, are refused). For a command, prefer the slots-run wrapper from `bb slots wrapper`; it waits and releases for you. local-model only: device pins a registered inference device (\"local\" = this Mac); without it the first free device is granted, then this Mac.",
-    acquire: "Queue a use for a script and return a use ID at once. Renew with slots_heartbeatUse while it runs and finish with slots_done; an unrenewed use expires. Heavy placement overrides accept localReason canvas-replay, same-machine-timing or local-dependency; an empty or unknown reason falls back to the project policy. local-model: device works as in slots_request.",
+    acquire: "Queue a use for a script and return a use ID at once. Renew with slots_heartbeatUse while it runs and finish with slots_done; an unrenewed use expires. Heavy placement overrides accept localReason canvas-replay, same-machine-timing or local-dependency; an empty or unknown reason falls back to the project policy. Use targetHostId to acquire a heavy slot on a configured physical host without fallback; omit other placement fields. A thread can hold one heavy slot on each explicit target. local-model: device works as in slots_request.",
     done: "Finish one of your uses. The lease is released when its last use is done.",
     detach: "Stop waiting for a queued use while keeping its queue place for one heartbeat interval.",
     heartbeatUse: "Renew one of your uses so it does not expire.",

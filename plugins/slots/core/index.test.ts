@@ -1088,6 +1088,73 @@ describe("heavy run placement", () => {
   });
 });
 
+describe("explicit host acquires", () => {
+  const setup = () => harness({
+    primaryHostId: "h",
+    hosts: { r: { ...structuredClone(DEFAULT_SETTINGS), capacities: { heavy: 1, "local-model": 0 }, gated: false, connected: true, tools: ["node"] } },
+  });
+  const acquire = (h: ReturnType<typeof setup>, threadId: string, targetHostId?: string) =>
+    h.send({ type: "acquire", threadId, hostId: "h", pool: "heavy", job: "suite", estMs: minute, ...(targetHostId ? { targetHostId } : {}) });
+
+  it("keeps a remote request in its target queue through missing readings, capacity pressure and reload", () => {
+    const h = setup();
+    h.open();
+    const waiting = acquire(h, "first", "r");
+    expect(waiting.result).toMatchObject({ ok: true, data: { kind: "queued", request: { hostId: "r", targetOriginHostId: "h" } } });
+    h.sample(10, 99, "r");
+    expect(h.state.leases).toHaveLength(0);
+    h.sample(50, 1, "r");
+    expect(h.state.leases).toHaveLength(1);
+    expect(acquire(h, "second", "r").result).toMatchObject({ ok: true, data: { kind: "queued", request: { hostId: "r" } } });
+    const parsed = stateSchema.parse(h.state);
+    const lease = parsed.leases[0];
+    const request = parsed.requests[0];
+    expect(lease).toMatchObject({ explicitHost: true, homeHostId: "h", hostId: "r" });
+    const freed = apply(parsed, { type: "done", threadId: "first", useId: lease.uses![0].id }, { now: h.now, settings: h.settings });
+    expect(freed.state.leases).toMatchObject([{ hostId: "r", requestId: request.id, ownerThreadId: "second" }]);
+  });
+
+  it("joins an existing plain or legacy slot on the target without taking another", () => {
+    const h = setup();
+    h.sample(50, 1, "r");
+    h.request("same", "normal", "heavy", "r");
+    const id = h.state.leases[0].id;
+    expect(acquire(h, "same", "r").result).toMatchObject({ ok: true, data: { lease: { id } } });
+    expect(acquire(h, "same").result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    h.open();
+    expect(h.state.leases[1]).toMatchObject({ hostId: "h" });
+    expect(acquire(h, "same", "h").result).toMatchObject({ ok: true, data: { lease: { id: h.state.leases[1].id } } });
+    expect(h.state.leases).toHaveLength(2);
+  });
+
+  it("keeps new targeted work behind both Docker holds", () => {
+    const h = setup();
+    h.sample(50, 1, "r");
+    const sample = { files: { used: 80, limit: 100 }, containers: [] };
+    const first = evaluateDocker(undefined, "hold", sample, 70, 60, new Set(), 0, true);
+    const health = evaluateDocker(first, "hold", sample, 70, 60, new Set(), 0, true);
+    h.send({ type: "dockerHealth", hostId: "r", health });
+    expect(acquire(h, "first", "r").result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    const clockHold = { useId: "use-99", leaseId: "lease-99", threadId: "clock", token: "a".repeat(24), state: "unconfirmed" as const, since: h.now };
+    const state = structuredClone(h.state);
+    state.hosts.r.clockHold = clockHold;
+    const changed = apply(state, { type: "dockerHealth", hostId: "r" }, { now: h.now, settings: h.settings });
+    expect(changed.state.leases).toHaveLength(0);
+    expect(changed.state.requests).toHaveLength(1);
+  });
+
+  it("rejects a transfer that would give the child another heavy lease on the physical host", () => {
+    const h = setup();
+    h.settings.hosts.r.capacities.heavy = 2;
+    h.sample(50, 1, "r");
+    h.request("parent", "normal", "heavy", "r");
+    acquire(h, "child", "r");
+    expect(h.send({ type: "transfer", threadId: "parent", toThreadId: "child", isChild: true }).result)
+      .toMatchObject({ ok: false, error: { code: "invalid-input" } });
+    expect(h.state.leases.map(l => l.holderThreadId)).toEqual(["parent", "child"]);
+  });
+});
+
 describe("Docker clock hold", () => {
   const remote = { ...structuredClone(DEFAULT_SETTINGS), hosts: undefined, capacities: { heavy: 3, "local-model": 0 }, gated: false, connected: true, tools: [], observerThreadId: "obs" };
   // Another machine copies the observer settings (as the server builds them).

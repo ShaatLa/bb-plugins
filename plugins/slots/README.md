@@ -533,3 +533,23 @@ Docker Desktop incident. Linux file-table exhaustion inside the VM and the VM
 process's effective descriptor limit are outside this measurement. The kernel
 that emitted the original ENFILE is unconfirmed, so the feature does not
 guarantee detection of a recurrence.
+
+### Book heavy slots on specific machines
+
+A scheduler can hold one heavy lease on each explicitly selected host under
+its own thread. Run one acquire per configured host ID, each with its own job:
+
+```sh
+bb slots acquire --pool heavy --target-host host_example --job "Remote lanes" --est 20m --json
+```
+
+RPC and the acquire tool take `targetHostId`. RPC `hostId` remains the
+caller's host. The request waits for the selected machine, subject to normal
+capacity and health checks. The JSON result names the physical host in
+`lease.hostId`; a queued RPC response names it in `request.hostId`. Use the
+returned use ID with `bb slots heartbeat --use <id>` and `bb slots done <id>`.
+A second acquire for the same host joins its lease and gets another use ID.
+
+Explicit targets are incompatible with placement overrides and wrapper-only
+flags. The scheduler runs commands and handles files on each host itself.
+Ordinary acquire and `slots-run` retain their existing placement policy.

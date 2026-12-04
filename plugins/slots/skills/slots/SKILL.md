@@ -143,3 +143,11 @@ Every sampler tick (15 s) Slots probes each machine through its host entry: inpu
 While away, heavy capacity rises to `heavyCapacityAway` on this Mac and `remoteHostsAway` (`host_id=capacity`) on other machines, and the load limit to `loadMaxAway` / `remoteLoadMaxAway`. Only the tick's scheduling pass grants above the ordinary capacity: one slot per machine per tick, on a probe at most 5 s old. A local-model mode wins over away. When the owner returns no new extra slots are granted; running leases continue. Unset values add nothing.
 
 Other machines are checked on their probe readings (memory free, load below `remoteLoadMax`, default their core count); without a reading from the last minute (no host entry there, offline, or a failed probe) the machine works as before presence probing: no check and no extra slots, so placement never stops. The panel and `bb slots status` show each machine's mode, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`.
+
+For a scheduler that launches its own work on each machine,
+`bb slots acquire --pool heavy --target-host <host-id>` books the exact host
+without fallback. A thread may hold one heavy lease per explicitly selected
+host. Use a separate job and heartbeat/completion by use ID for each group.
+Do not pass placement or wrapper flags with `--target-host`. This form only
+books the resource. Use `slots-run` for routine command execution and file
+transfer.
