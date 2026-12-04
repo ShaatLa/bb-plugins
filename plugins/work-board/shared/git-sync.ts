@@ -207,26 +207,36 @@ export const overlapEnabled = (config: Pick<GitSyncConfig, "overlapEnabled" | "o
 export type PrLink = z.infer<typeof prLinkSchema>;
 export type PrSnapshot = z.infer<typeof prSnapshotSchema>;
 export type PrLinkState = z.infer<typeof prLinkStateSchema>;
-type Observation = Pick<PrSnapshot, "state" | "mergedAt" | "updatedAt" | "observedAt"> & { coverage: readonly { workflow: string; state: string }[]; baseBranch: string | null };
+type Observation = Pick<PrSnapshot, "state" | "mergeSha" | "mergedAt" | "updatedAt" | "observedAt">
+  & { coverage: readonly Pick<PrSnapshot["coverage"][number], "workflow" | "state" | "runId" | "sha">[]; baseBranch: string | null };
 type FreshnessConfig = Pick<GitSyncConfig, "pollMinutes" | "postMergeDays" | "lookbackDays" | "postMergeWorkflows" | "postMergeBranches">;
-const SETTLED_TTL_MS = 3_600_000;
-/** How long a successful observation stays current; null once polling has stopped for good. Shared by polling, stale flags and advisories. */
-export function observationTtl(value: Observation, config: FreshnessConfig, now: number): number | null {
+const HOUR_MS = 3_600_000;
+const DAY_MS = 24 * HOUR_MS;
+const MERGED_BACKSTOP_MS = 6 * HOUR_MS;
+/** Freshness of a successful observation. Pending deployment work can make the scheduler check sooner. */
+export function observationTtl(value: Observation, config: FreshnessConfig, now: number, waitingForDeploy = false): number | null {
   const poll = config.pollMinutes * 60_000;
   if (value.state === "merged" && value.mergedAt) {
-    const cutoff = Date.parse(value.mergedAt) + config.postMergeDays * 86_400_000;
+    const cutoff = Date.parse(value.mergedAt) + config.postMergeDays * DAY_MS;
     if (now > cutoff) return null;
-    const settled = !watchesDeploymentBase(config, value.baseBranch) || config.postMergeWorkflows.every((workflow) =>
+    const excluded = !watchesDeploymentBase(config, value.baseBranch);
+    const settled = excluded || config.postMergeWorkflows.every((workflow) =>
       value.coverage.some((entry) => entry.workflow === workflow && ["passed", "failed", "skipped"].includes(entry.state)));
-    // The clamp gives a settled PR one last in-window read before its cutoff, so a late rerun is not lost.
-    return settled ? Math.max(poll, Math.min(SETTLED_TTL_MS, cutoff - Date.parse(value.observedAt))) : poll;
+    if (!settled) return poll;
+    const complete = config.postMergeWorkflows.length === 0 || excluded || (Boolean(value.baseBranch?.trim()) &&
+      config.postMergeWorkflows.every((workflow) => value.coverage.some((entry) =>
+        entry.workflow === workflow && entry.state === "passed" && entry.runId !== null && entry.runId !== undefined &&
+        typeof entry.sha === "string" && /^[a-f0-9]{40}$/i.test(entry.sha))));
+    const interval = !waitingForDeploy && complete && /^[a-f0-9]{40}$/i.test(value.mergeSha ?? "") ? MERGED_BACKSTOP_MS : HOUR_MS;
+    // Keep an in-window read before the cutoff even when the ordinary backstop is later.
+    return Math.max(poll, Math.min(interval, cutoff - Date.parse(value.observedAt)));
   }
-  if (value.state === "closed" && now - Date.parse(value.updatedAt) > config.lookbackDays * 86_400_000) return Math.max(poll, SETTLED_TTL_MS);
+  if (value.state === "closed" && now - Date.parse(value.updatedAt) > config.lookbackDays * DAY_MS) return Math.max(poll, DAY_MS);
   return poll;
 }
 export const observationStale = (observedAt: string, ttl: number | null, now: number) =>
   ttl !== null && now - Date.parse(observedAt) > ttl;
-// Hourly PRs come due up to this much early, by a fixed per-PR amount, so PRs observed together drift apart.
+// Settled merges come due up to this much early, by a fixed per-PR amount, so PRs observed together drift apart.
 const SETTLED_SPREAD_MS = 30 * 60_000;
 export function settledSpreadMs(identity: string) {
   let hash = 2166136261;

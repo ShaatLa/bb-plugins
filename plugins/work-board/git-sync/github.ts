@@ -9,6 +9,8 @@ import {
   type PrSnapshot,
 } from "../shared/git-sync";
 import { createQuotaGuard, type Priority, type QuotaGuard } from "./quota";
+import { CACHE_BODY_BYTES, CACHE_MAX_AGE, type GithubHttpCache } from "./http-cache";
+import { assertNoSecretsInValue } from "../shared/secret-guard";
 
 const run = promisify(execFile);
 const sha = z.string().regex(/^[a-f0-9]{40}$/i);
@@ -70,6 +72,45 @@ const rawCheckRun = z.object({
   app: z.object({ id: z.number(), slug: z.string().optional() }).nullable(),
 });
 const rawStatus = z.object({ context: z.string(), state: z.string(), target_url: z.string().url().nullable() });
+const GITHUB_ORIGIN = "https://api.github.com";
+const ACCEPT = "application/vnd.github+json";
+const API_VERSION = "2022-11-28";
+const USER_AGENT = "bb-work-board";
+const CACHE_PROJECTION_VERSION = 1;
+const MEMORY_CACHE_BYTES = 8 * 1024 * 1024;
+const CACHE_VARY = new Set(["accept", "accept-encoding", "authorization", "cookie", "user-agent", "x-github-api-version", "x-requested-with"]);
+
+const persistableResponses: readonly [RegExp, z.ZodType][] = [
+  [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/, pull],
+  [/^\/repos\/[^/]+\/[^/]+\/pulls$/, z.array(pull)],
+  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/check-runs$/i, z.object({ check_runs: z.array(rawCheckRun) })],
+  [/^\/repos\/[^/]+\/[^/]+\/commits\/[a-f0-9]{40}\/statuses$/i, z.array(rawStatus)],
+  [/^\/repos\/[^/]+\/[^/]+\/actions\/runs$/, z.object({ total_count: z.number().optional(), workflow_runs: z.array(workflowRun) })],
+  [/^\/repos\/[^/]+\/[^/]+\/actions\/runs\/\d+$/, workflowRun],
+];
+const countedRunPage = z.object({ total_count: z.number(), workflow_runs: z.array(workflowRun) });
+function responseProjection(url: URL) {
+  if (url.pathname.endsWith("/actions/runs") && url.searchParams.has("created")) return countedRunPage;
+  return persistableResponses.find(([pattern]) => pattern.test(url.pathname))?.[1];
+}
+const validEtag = (etag: string | null | undefined): etag is string =>
+  Boolean(etag && etag.length <= 512 && /^[!-~]+$/.test(etag));
+const cacheable = (response: Response) =>
+  !response.headers.get("cache-control")?.split(",").some(value => value.trim().toLowerCase() === "no-store") &&
+  (response.headers.get("vary") ?? "").split(",").every(value => !value.trim() || CACHE_VARY.has(value.trim().toLowerCase()));
+type CachePair = { etag: string; body: unknown };
+type MemoryPair = CachePair & { bytes: number; validatedAt: number };
+
+function validatedPair(schema: z.ZodType, stored: { etag: string; body: string; validatedAt: number }, now: number): CachePair | undefined {
+  if (!validEtag(stored.etag) || stored.validatedAt > now || now - stored.validatedAt > CACHE_MAX_AGE || Buffer.byteLength(stored.body) > CACHE_BODY_BYTES)
+    return undefined;
+  try {
+    const body = schema.parse(JSON.parse(stored.body));
+    assertNoSecretsInValue(body, "GitHub cache body");
+    return { etag: stored.etag, body };
+  } catch { return undefined; }
+}
+
 const statusState = (state: string): CheckState =>
   state === "success" ? "passed" : ["error", "failure"].includes(state) ? "failed" : "pending";
 /** Open PRs and the recently updated ones of a repository; `complete` is true only for a scan that reached the end of both listings. */
@@ -125,8 +166,21 @@ export function createGithubClient(options: {
   /** Default priority of the requests this client sends; scheduled work is "background", an explicit action "foreground". */
   priority?: Priority;
   guard?: QuotaGuard;
+  persistentCache?: GithubHttpCache;
 }) {
-  const cached = new Map<string, { etag?: string; body: unknown }>();
+  const cached = new Map<string, MemoryPair>();
+  const cacheRequests = new Map<string, { inFlight: number; newest: symbol }>();
+  let memoryBytes = 0;
+  function forget(key: string) {
+    memoryBytes -= cached.get(key)?.bytes ?? 0;
+    cached.delete(key);
+  }
+  function remember(key: string, entry: MemoryPair) {
+    forget(key);
+    cached.set(key, entry);
+    memoryBytes += entry.bytes;
+    while (cached.size > 256 || memoryBytes > MEMORY_CACHE_BYTES) forget(cached.keys().next().value!);
+  }
   const guard = options.guard ?? createQuotaGuard();
   let retryAt = 0;
   function withSignal(runSignal: AbortSignal, priority: Priority = options.priority ?? "foreground") {
@@ -139,91 +193,144 @@ export function createGithubClient(options: {
   // Page promises belong to one run and credential so cancellation and accounts stay isolated.
   const branchPages = new Map<string, Promise<unknown>>();
   // Every request this client sent (a redirect hop counts), for the pass report.
-  let requestCount = 0;
-  async function request(path: string, body?: unknown, suppliedToken?: { value: string | undefined }): Promise<unknown> {
+  let requestCount = 0, authenticatedNotModified = 0;
+  async function request(path: string, body?: unknown, requestOptions?: { token?: { value: string | undefined }; referenceText?: true }): Promise<unknown> {
     if (Date.now() < retryAt)
       throw priority === "background" ? new GithubDeferred(retryAt, "rate limited") : new GithubError(429, "GitHub rate limit: retry later");
     signal.throwIfAborted();
-    const token = suppliedToken ? suppliedToken.value : await options.token();
+    const token = requestOptions?.token ? requestOptions.token.value : await options.token();
     signal.throwIfAborted();
-    const scope = createHash("sha256")
-      .update(token ?? "anonymous")
-      .digest("hex");
-    const key = `${scope}:${path}`;
-    // GraphQL has its own quota; everything else here draws on the REST (core) one.
+    const scope = createHash("sha256").update(token ?? "anonymous").digest("hex");
     const quota = `${scope}:${path === "/graphql" ? "graphql" : "core"}`;
-    const previous = body === undefined ? cached.get(key) : undefined;
-    let url = `https://api.github.com${path}`;
-    let response: Response | undefined;
-    for (let redirect = 0; redirect < 4; redirect++) {
-      const admitted = await guard.acquire(quota, priority, signal);
-      if (!admitted.ok) throw new GithubDeferred(admitted.until, admitted.reason);
-      requestCount++;
-      const hop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
-      try {
-        // The attempt ends with its signal even if a fetcher ignores it, so a hung probe never holds the quota guard.
-        response = await Promise.race([(options.fetcher ?? fetch)(url, {
-          method: body === undefined ? "GET" : "POST",
-          redirect: "manual",
-          signal: hop,
-          headers: {
-            Accept: "application/vnd.github+json",
-            "X-GitHub-Api-Version": "2022-11-28",
-            "User-Agent": "bb-work-board",
-            ...(token ? { Authorization: `Bearer ${token}` } : {}),
-            ...(previous?.etag ? { "If-None-Match": previous.etag } : {}),
-            ...(body ? { "Content-Type": "application/json" } : {}),
-          },
-          ...(body ? { body: JSON.stringify(body) } : {}),
-        }), new Promise<never>((_, reject) => hop.addEventListener("abort", () => reject(hop.reason), { once: true }))]);
-      } catch (error) {
-        admitted.done();
-        throw error;
+    const get = body === undefined;
+    const url = new URL(`${GITHUB_ORIGIN}${path}`);
+    if (url.origin !== GITHUB_ORIGIN || url.username || url.password) throw new GithubError(502, "Unexpected GitHub URL");
+    const projection = get && token && !requestOptions?.referenceText && options.persistentCache
+      ? responseProjection(url)
+      : undefined;
+    const disk = projection ? options.persistentCache : undefined;
+    const key = createHash("sha256").update(JSON.stringify([
+      "work-board-github-rest", CACHE_PROJECTION_VERSION, token !== undefined, scope,
+      url.href, ACCEPT, API_VERSION, USER_AGENT, projection ? "identity" : "", requestOptions?.referenceText ?? false,
+    ])).digest("hex");
+    const stored = disk?.load(key);
+    const memory = get && !disk ? cached.get(key) : undefined;
+    const now = Date.now();
+    const previous = stored && projection ? validatedPair(projection, stored, now)
+      : memory && memory.validatedAt <= now && now - memory.validatedAt <= CACHE_MAX_AGE ? memory : undefined;
+    const stamp = Symbol();
+    const active = get ? cacheRequests.get(key) ?? { inFlight: 0, newest: stamp } : undefined;
+    if (active) {
+      active.newest = stamp;
+      active.inFlight++;
+      cacheRequests.set(key, active);
+    }
+
+    try {
+      let target = url;
+      let conditional = previous;
+      let redirects = 0;
+      let recovered = false;
+      for (;;) {
+        const admitted = await guard.acquire(quota, priority, signal);
+        if (!admitted.ok) throw new GithubDeferred(admitted.until, admitted.reason);
+        requestCount++;
+        const hop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
+        let response: Response;
+        try {
+          response = await Promise.race([(options.fetcher ?? fetch)(target.href, {
+            method: get ? "GET" : "POST",
+            redirect: "manual",
+            signal: hop,
+            headers: {
+              Accept: ACCEPT,
+              "X-GitHub-Api-Version": API_VERSION,
+              "User-Agent": USER_AGENT,
+              ...(projection ? { "Accept-Encoding": "identity" } : {}),
+              ...(token ? { Authorization: `Bearer ${token}` } : {}),
+              ...(conditional ? { "If-None-Match": conditional.etag } : {}),
+              ...(!get ? { "Content-Type": "application/json" } : {}),
+            },
+            ...(!get ? { body: JSON.stringify(body) } : {}),
+          }), new Promise<never>((_, reject) => hop.addEventListener("abort", () => reject(hop.reason), { once: true }))]);
+        } catch (error) {
+          admitted.done();
+          throw error;
+        }
+        const authenticatedConditional = Boolean(token && conditional);
+        admitted.done(response, authenticatedConditional);
+        if (response.status === 304 && authenticatedConditional) authenticatedNotModified++;
+        signal.throwIfAborted();
+
+        if (response.status === 304 && get) {
+          if (conditional) {
+            if (active?.newest === stamp) {
+              if (stored) {
+                if (cacheable(response)) disk?.renew(key, stored.generation, Date.now());
+                else disk?.replace(key, stored.generation, null, Date.now());
+              } else if (memory) {
+                if (cacheable(response)) remember(key, { ...memory, validatedAt: Date.now() });
+                else forget(key);
+              }
+            }
+            return conditional.body;
+          }
+          if (recovered) throw new GithubError(502, "GitHub returned 304 without a cached response");
+          recovered = true;
+          continue;
+        }
+        if ([301, 302, 307, 308].includes(response.status)) {
+          const next = new URL(response.headers.get("location") ?? "", target);
+          if (++redirects >= 4 || next.origin !== GITHUB_ORIGIN || next.username || next.password)
+            throw new GithubError(502, "Unexpected GitHub redirect");
+          target = next;
+          conditional = undefined;
+          continue;
+        }
+        if (
+          response.status === 429 ||
+          (response.status === 403 &&
+            (response.headers.get("x-ratelimit-remaining") === "0" || response.headers.has("retry-after")))
+        ) {
+          retryAt = Math.max(
+            Date.now() + 60_000,
+            (Number(response.headers.get("x-ratelimit-reset")) || 0) * 1000,
+            Date.now() + (Number(response.headers.get("retry-after")) || 0) * 1000,
+          );
+          guard.block(quota, retryAt);
+          throw new GithubError(429, "GitHub rate limit: retry later");
+        }
+        if (!response.ok)
+          throw new GithubError(response.status, `GitHub request failed (HTTP ${response.status})`);
+        const result: unknown = await response.json();
+        signal.throwIfAborted();
+        if (active?.newest === stamp) {
+          const etag = response.headers.get("etag");
+          const usable = response.status === 200 && redirects === 0 && validEtag(etag) && cacheable(response);
+          if (disk && projection) {
+            let pair: { etag: string; body: string } | null = null;
+            if (usable && etag) {
+              try {
+                const projected = projection.parse(result);
+                assertNoSecretsInValue({ etag, body: projected }, "GitHub cache response");
+                const serialized = JSON.stringify(projected);
+                if (Buffer.byteLength(serialized) <= CACHE_BODY_BYTES) pair = { etag, body: serialized };
+              } catch { /* Leave the live response to its caller's normal parser. */ }
+            }
+            disk.replace(key, stored?.generation, pair, Date.now());
+          } else if (usable && etag) {
+            const bytes = Buffer.byteLength(JSON.stringify(result));
+            if (bytes <= CACHE_BODY_BYTES) remember(key, { etag, body: result, bytes, validatedAt: Date.now() });
+            else forget(key);
+          } else {
+            forget(key);
+          }
+        }
+        return result;
       }
-      admitted.done(response, Boolean(token && previous?.etag));
-      if (![301, 302, 307, 308].includes(response.status)) break;
-      const target = new URL(response.headers.get("location") ?? "", url);
-      if (
-        target.origin !== "https://api.github.com" ||
-        target.username ||
-        target.password
-      )
-        throw new GithubError(502, "Unexpected GitHub redirect");
-      url = target.href;
+    } finally {
+      if (active && --active.inFlight === 0) cacheRequests.delete(key);
     }
-    signal.throwIfAborted();
-    if (!response) throw new GithubError(502, "GitHub did not respond");
-    if (response.status === 304 && previous) return previous.body;
-    if (
-      response.status === 429 ||
-      (response.status === 403 &&
-        (response.headers.get("x-ratelimit-remaining") === "0" ||
-          response.headers.has("retry-after")))
-    ) {
-      retryAt = Math.max(
-        Date.now() + 60_000,
-        (Number(response.headers.get("x-ratelimit-reset")) || 0) * 1000,
-        Date.now() + (Number(response.headers.get("retry-after")) || 0) * 1000,
-      );
-      guard.block(quota, retryAt);
-      throw new GithubError(429, "GitHub rate limit: retry later");
-    }
-    if (!response.ok)
-      throw new GithubError(
-        response.status,
-        `GitHub request failed (HTTP ${response.status})`,
-      );
-    const result: unknown = await response.json();
-    signal.throwIfAborted();
-    if (body === undefined) {
-      cached.delete(key);
-      cached.set(key, {
-        body: result,
-        etag: response.headers.get("etag") ?? undefined,
-      });
-      while (cached.size > 256) cached.delete(cached.keys().next().value!);
-    }
-    return result;
   }
   async function optional(path: string, body?: unknown) {
     try {
@@ -435,7 +542,7 @@ export function createGithubClient(options: {
     const key = `${scope}:${path}`;
     let value = branchPages.get(key);
     if (!value) {
-      value = request(path, undefined, { value: token });
+      value = request(path, undefined, { token: { value: token } });
       if (branchPages.size >= 256) branchPages.delete(branchPages.keys().next().value!);
       branchPages.set(key, value);
       value.catch(() => { if (branchPages.get(key) === value) branchPages.delete(key); });
@@ -777,7 +884,7 @@ export function createGithubClient(options: {
       title: z.string(),
       body: z.string().nullable(),
       head: z.object({ ref: z.string() }),
-    }).parse(await request(`/repos/${repository}/pulls/${number}`));
+    }).parse(await request(`/repos/${repository}/pulls/${number}`, undefined, { referenceText: true }));
     return [pr.title, pr.head.ref, pr.body ?? ""].join("\n");
   }
   /** A GraphQL response; top-level errors throw, since a partial `data` would read as a known answer. */
@@ -843,7 +950,7 @@ export function createGithubClient(options: {
   async function compareStatus(repository: string, base: string, head: string) {
     return z.object({ status: z.string() }).parse(await request(`/repos/${repository}/compare/${base}...${head}`)).status;
   }
-  return { discover, requests: () => requestCount, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
+  return { discover, requests: () => requestCount, authenticated304s: () => authenticatedNotModified, snapshot, referenceText, ciState, queueTimeline, failedChecks, pushRuns, dispatchRuns, workflowRunById, compareStatus };
   }
   return { ...withSignal(options.signal), withSignal, quota: guard };
 }
@@ -857,4 +964,4 @@ export type QueueRemoval = { id: string; createdAt: string; reason: string | nul
 export type DeployRun = { id: number; workflowId: number; name: string | null; headSha: string; headBranch: string | null; event: string; status: string; conclusion: string | null; createdAt: string; updatedAt: string | null; attempt: number };
 type FullClient = ReturnType<typeof createGithubClient>;
 /** The PR-event lookups are optional so a client that lacks them (an older test double) reads as "unavailable". */
-export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "requests" | "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;
+export type GithubClient = Pick<FullClient, "discover" | "snapshot" | "referenceText"> & Partial<Pick<FullClient, "requests" | "authenticated304s" | "queueTimeline" | "failedChecks" | "pushRuns" | "dispatchRuns" | "workflowRunById" | "compareStatus">>;

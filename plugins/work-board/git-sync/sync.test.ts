@@ -1089,7 +1089,7 @@ it("aborts an in-flight thread batch and does not start another after the sync d
   } finally { vi.useRealTimers(); }
 });
 
-const deploy = (state: "passed" | "failed" | "pending") => [{ workflow: "Deploy", state, runId: null, sha: null, url: null, superseded: false, originalRunId: null }];
+const deploy = (state: "passed" | "failed" | "pending") => [{ workflow: "Deploy", state, runId: state === "passed" ? 1 : null, sha: state === "passed" ? b : null, url: null, superseded: false, originalRunId: null }];
 const merged = (number: number, mergedAt: string, coverage: ReturnType<typeof deploy> | [] = []) => ({ ...snapshot("example/service", number), state: "merged" as const, mergedAt, mergeSha: b, coverage });
 async function linkAll(f: ReturnType<typeof setup>, numbers: number[], taskId = f.task.id) {
   for (const number of numbers) await f.service.handlers.linkPr({ taskId, url: `https://github.com/example/service/pull/${number}`, role: "related", part: null });
@@ -1097,7 +1097,7 @@ async function linkAll(f: ReturnType<typeof setup>, numbers: number[], taskId = 
 const fetched = (f: ReturnType<typeof setup>) => f.client.snapshot.mock.calls.map(([, number]) => number);
 const spread = (number: number) => settledSpreadMs(prIdentity({ repository: "example/service", number }));
 
-it("re-reads a settled merged PR hourly and a pending one on every pass, while force reads both", async () => {
+it("backs off a successful merged PR to six hours and reads a pending one on every pass, while force reads both", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(new Date("2026-11-11T12:00:00.000Z"));
   const f = setup();
@@ -1109,8 +1109,8 @@ it("re-reads a settled merged PR hourly and a pending one on every pass, while f
   await f.service.syncProject(f.project.id);
   expect(fetched(f)).toEqual([43]);
   f.client.snapshot.mockClear();
-  // Due once it would go stale before the next pass (55 min), less its fixed per-PR spread.
-  const dueAt = Date.parse("2026-11-11T12:55:00.000Z") - spread(42);
+  // Due once it would go stale before the next pass, less its fixed per-PR spread.
+  const dueAt = Date.parse("2026-11-11T17:55:00.000Z") - spread(42);
   vi.setSystemTime(dueAt - 1);
   await f.service.syncProject(f.project.id);
   expect(fetched(f)).toEqual([43]);
@@ -1142,7 +1142,7 @@ it("skips a merged PR on an excluded base until the settled due time", async () 
   expect(fetched(f).sort()).toEqual([42, 43, 44]);
 
   f.client.snapshot.mockClear();
-  const dueAt = Date.parse("2026-11-11T12:55:00.000Z") - spread(42);
+  const dueAt = Date.parse("2026-11-11T17:55:00.000Z") - spread(42);
   vi.setSystemTime(dueAt - 1);
   await f.service.syncProject(f.project.id);
   expect(fetched(f).sort()).toEqual([43, 44]);
@@ -1151,6 +1151,54 @@ it("skips a merged PR on an excluded base until the settled due time", async () 
   vi.setSystemTime(dueAt);
   await f.service.syncProject(f.project.id);
   expect(fetched(f).sort()).toEqual([42, 43, 44]);
+});
+
+it("uses positive discovery to recheck a reopened old PR before its daily backstop", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = Date.parse("2026-11-11T12:00:00.000Z");
+  vi.setSystemTime(start);
+  const f = setup();
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: true, lookbackDays: 14 });
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config });
+  await linkAll(f, [42]);
+  f.client.snapshot.mockImplementation(async (repository, number) => ({
+    ...snapshot(repository, number), state: "closed" as const, updatedAt: "2026-09-01T00:00:00.000Z",
+  }));
+  f.client.discover.mockResolvedValue(Object.assign([], { complete: false }));
+  await f.service.syncProject(f.project.id);
+  f.client.snapshot.mockClear();
+  vi.setSystemTime(start + 5 * 60_000);
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f)).toEqual([]);
+  f.client.discover.mockResolvedValue(Object.assign([rawPull(42)], { complete: false }));
+  f.client.snapshot.mockImplementation(async (repository, number) => snapshot(repository, number));
+  vi.setSystemTime(start + 10 * 60_000);
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f)).toEqual([42]);
+  expect((await f.service.handlers.listPrLinks({ taskId: f.task.id })).links[0]?.snapshot?.state).toBe("open");
+});
+
+it("retains hourly refresh for a failed deployment and observes a later success", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = Date.parse("2026-11-11T12:00:00.000Z");
+  vi.setSystemTime(start);
+  const f = setup();
+  await f.service.handlers.setGitSyncConfig({ projectId: f.project.id, config: gitSyncConfigSchema.parse({
+    repositories: ["example/service"], titleDiscovery: false, postMergeWorkflows: ["Deploy"],
+  }) });
+  await linkAll(f, [42]);
+  f.client.snapshot.mockImplementation(async (_repository, number) => merged(number, "2026-11-10T12:00:00.000Z", deploy("failed")));
+  await f.service.syncProject(f.project.id);
+  f.client.snapshot.mockClear();
+  vi.setSystemTime(start + 60 * 60_000);
+  f.client.snapshot.mockImplementation(async (_repository, number) => merged(number, "2026-11-10T12:00:00.000Z", deploy("passed")));
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f)).toEqual([42]);
+  expect((await f.service.handlers.listPrLinks({ taskId: f.task.id })).links[0]?.snapshot?.coverage[0]?.state).toBe("passed");
+  f.client.snapshot.mockClear();
+  vi.setSystemTime(start + 2 * 60 * 60_000);
+  await f.service.syncProject(f.project.id);
+  expect(fetched(f)).toEqual([]);
 });
 
 it("gives a settled merged PR a final in-window read before polling stops at its cutoff", async () => {
@@ -1448,7 +1496,7 @@ it("does not re-remember evidence links a project already has", async () => {
   expect(f.harness.realtimeSignals.slice(before)).toEqual([]);
 });
 
-it("keeps open PRs ahead of hourly PRs that come due together", async () => {
+it("keeps open PRs ahead of terminal PRs that come due together", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
@@ -1461,7 +1509,7 @@ it("keeps open PRs ahead of hourly PRs that come due together", async () => {
     return number === 50 ? merged(number, "2026-11-10T12:00:00.000Z") : snapshot(repository, number);
   });
   await f.service.syncProject(f.project.id);
-  const duePass = Math.ceil((55 * 60_000 - spread(50)) / (5 * 60_000));
+  const duePass = Math.ceil((355 * 60_000 - spread(50)) / (5 * 60_000));
   for (let pass = 1; pass < duePass; pass++) {
     vi.setSystemTime(start + pass * 5 * 60_000);
     await f.service.syncProject(f.project.id);
@@ -1547,7 +1595,7 @@ it("promotes terminal history in bounded time under repeated saturated forced pa
   expect(passes[2]).toEqual([42, 43, 44]);
 });
 
-it("keeps an old closed PR on its plain hourly due time, without the settled spread", async () => {
+it("keeps an old closed PR on its daily backstop, without the settled spread", async () => {
   vi.useFakeTimers({ toFake: ["Date"] });
   const start = Date.parse("2026-11-11T12:00:00.000Z");
   vi.setSystemTime(start);
@@ -1557,10 +1605,10 @@ it("keeps an old closed PR on its plain hourly due time, without the settled spr
   f.client.snapshot.mockImplementation(async (repository, number) => ({ ...snapshot(repository, number), state: "closed" as const, updatedAt: "2026-09-01T00:00:00.000Z" }));
   await f.service.syncProject(f.project.id);
   f.client.snapshot.mockClear();
-  vi.setSystemTime(start + 55 * 60_000 - 1);
+  vi.setSystemTime(start + (24 * 60 - 5) * 60_000 - 1);
   await f.service.syncProject(f.project.id);
   expect(fetched(f)).toEqual([]);
-  vi.setSystemTime(start + 55 * 60_000);
+  vi.setSystemTime(start + (24 * 60 - 5) * 60_000);
   await f.service.syncProject(f.project.id);
   expect(fetched(f)).toEqual([42]);
 });
@@ -1767,14 +1815,17 @@ it("refreshes merged PRs with excluded bases on the settled interval", () => {
   const config = gitSyncConfigSchema.parse({ postMergeWorkflows: ["Publish"], postMergeBranches: ["main"] });
   const observation = {
     state: "merged" as const,
+    mergeSha: b,
     mergedAt: new Date(now - 60_000).toISOString(),
     updatedAt: new Date(now).toISOString(),
     observedAt: new Date(now).toISOString(),
     coverage: [],
   };
-  expect(observationTtl({ ...observation, baseBranch: "process" }, config, now)).toBe(3_600_000);
+  expect(observationTtl({ ...observation, baseBranch: "process" }, config, now)).toBe(21_600_000);
   expect(observationTtl({ ...observation, baseBranch: "main" }, config, now)).toBe(300_000);
   expect(observationTtl({ ...observation, baseBranch: "" }, config, now)).toBe(300_000);
+  expect(observationTtl({ ...observation, baseBranch: "process" }, config, now, true)).toBe(3_600_000);
+  expect(observationTtl({ ...observation, mergeSha: null, baseBranch: "process" }, config, now)).toBe(3_600_000);
 });
 
 it("refreshes only the card's existing links and lets Done see the newly merged PR", async () => {

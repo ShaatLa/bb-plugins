@@ -101,13 +101,13 @@ export function createGitSyncStore(db: Database) {
       const rows = db.prepare<string[], {
         taskId: string; projectId: string; repository: string; state: string | null;
         ci: string | null; observedAt: string | null; error: string | null;
-        mergedAt: string | null; updatedAt: string | null; coverage: string | null; baseBranch: string | null;
+        mergedAt: string | null; mergeSha: string | null; updatedAt: string | null; coverage: string | null; baseBranch: string | null;
       }>(`SELECT l.task_id AS taskId, t.project_id AS projectId,
         json_extract(l.payload, '$.repository') AS repository,
         json_extract(s.payload, '$.state') AS state,
         json_extract(s.payload, '$.ci') AS ci,
         json_extract(s.payload, '$.observedAt') AS observedAt, s.error,
-        json_extract(s.payload, '$.mergedAt') AS mergedAt, json_extract(s.payload, '$.updatedAt') AS updatedAt,
+        json_extract(s.payload, '$.mergedAt') AS mergedAt, json_extract(s.payload, '$.mergeSha') AS mergeSha, json_extract(s.payload, '$.updatedAt') AS updatedAt,
         json_extract(s.payload, '$.coverage') AS coverage, json_extract(s.payload, '$.baseBranch') AS baseBranch
         FROM task_pr_links l JOIN tasks t ON t.id=l.task_id
         LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
@@ -134,6 +134,14 @@ export function createGitSyncStore(db: Database) {
       return db.prepare<[string], { payload: string }>(
         "SELECT l.payload FROM task_pr_links l JOIN tasks t ON t.id=l.task_id WHERE t.project_id=? ORDER BY l.task_id, l.identity",
       ).all(projectId).map((row) => prLinkSchema.parse(JSON.parse(row.payload)));
+    },
+    waitingDeployments(projectId: string) {
+      const rows = db.prepare<[string], { identity: string; remoteId: string }>(
+        "SELECT identity, remote_id AS remoteId FROM pr_deploy_waits WHERE project_id=? AND state='waiting'",
+      ).all(projectId);
+      const identities = new Set(rows.map(row => row.identity));
+      const remoteIds = new Set(rows.map(row => row.remoteId));
+      return (identity: string, remoteId: string | null | undefined) => identities.has(identity) || (remoteId != null && remoteIds.has(remoteId));
     },
     /** Attempt bookkeeping plus the few observation fields a pass needs to skip or order a PR without parsing its payload. */
     attempts(projectId: string) {

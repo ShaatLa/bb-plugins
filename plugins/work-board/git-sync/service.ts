@@ -36,6 +36,7 @@ import {
   GithubError,
   type QueueRemoval,
 } from "./github";
+import { createGithubHttpCache } from "./http-cache";
 
 const SYNC_DEADLINE_MS = 4 * 60_000;
 // No new PR starts after this, so the pass ends on its own before the hard deadline cuts a fetch.
@@ -54,7 +55,7 @@ type Cohort = { fingerprint: string; startedAt: number; members: Set<string>; re
 // A cohort older than this is dropped, so a manual Sync long after an unfinished one reads fresh data.
 const COHORT_TTL_MS = 60 * 60_000;
 /** Where a pass spent its time and requests; counts and times only. */
-type PassReport = { phases: Record<string, number>; listingRequests: number; requests: number | undefined; eligible: number; pruned: number };
+type PassReport = { phases: Record<string, number>; listingRequests: number; requests: number | undefined; authenticated304s: number | undefined; eligible: number; pruned: number; backstop: number };
 
 /** `snapshotReads`: how many PR snapshot reads of one project may be in flight at once. */
 type ServiceOptions = { snapshotReads?: number };
@@ -90,6 +91,7 @@ export function createGitSyncService(
   let tokenAt = 0;
   let tokenPromise: Promise<string | undefined> | undefined;
   const github = createGithubClient({
+    persistentCache: createGithubHttpCache(db),
     signal: controller.signal,
     // Everything this service sends on a schedule is background traffic; only an explicit request opts out (see `syncProject`).
     priority: "background",
@@ -262,7 +264,7 @@ export function createGitSyncService(
     const client = clientOverride ?? github.withSignal(run.signal, force ? "foreground" : "background");
     const urgent = force ? client : clientOverride ?? github.withSignal(run.signal, "foreground");
     const startedAt = Date.now();
-    let phase = "start", phaseAt = startedAt, listingRequests = 0, eligible = 0, pruned = 0;
+    let phase = "start", phaseAt = startedAt, listingRequests = 0, eligible = 0, pruned = 0, backstop = 0;
     const timings: Record<string, number> = {};
     // Time is charged to the phase it was spent in, whichever way the pass ends.
     const enter = (next: string) => {
@@ -294,7 +296,8 @@ export function createGitSyncService(
     const current = () => live() && !run.signal.aborted;
     const finish = (extra: string[] = []): SyncResult => {
       enter(phase);
-      return { checked, errors: [...new Set([...extra, ...errors])], deferred, failures, tolerated, timedOut: false, report: { phases: { ...timings }, listingRequests, requests: client.requests?.(), eligible, pruned } };
+      return { checked, errors: [...new Set([...extra, ...errors])], deferred, failures, tolerated, timedOut: false, report: { phases: { ...timings }, listingRequests, requests: client.requests && (client.requests() + (urgent === client ? 0 : urgent.requests?.() ?? 0)),
+        authenticated304s: client.authenticated304s && (client.authenticated304s() + (urgent === client ? 0 : urgent.authenticated304s?.() ?? 0)), eligible, pruned, backstop } };
     };
     const flush = () => {
       if (published || !live()) return;
@@ -349,6 +352,7 @@ export function createGitSyncService(
       enter("title discovery");
       // Repositories whose scan reached the end of both listings: only these can show that a PR is outside the window.
       const inventory = new Map<string, Set<string>>();
+      const listed = new Map<string, { updatedAt: string; state: "open" | "closed" }>();
       if (config.titleDiscovery)
         for (const repository of config.repositories) {
           try {
@@ -367,9 +371,11 @@ export function createGitSyncService(
             }
             const pulls = await scan.promise;
             if (!current()) return finish(["Configuration changed; retry sync"]);
-            for (const pr of pulls)
+            for (const pr of pulls) {
+              listed.set(prIdentity({ repository, number: pr.number }), { updatedAt: pr.updated_at, state: pr.state });
               for (const taskId of referencedTaskIds(pr.title))
                 discovered(taskId, pr.html_url, "title");
+            }
             // Only a scan this pass started cost requests here; a shared one was paid for by the pass that began it.
             if (mine) listingRequests += pulls.requests ?? 0;
             if (pulls.complete === true) inventory.set(repository, new Set(pulls.map((pr) => prIdentity({ repository, number: pr.number }))));
@@ -472,6 +478,7 @@ export function createGitSyncService(
         "SELECT remote_id AS remoteId, merge_sha AS marker, merge_seen_at AS seenAt FROM pr_event_state WHERE project_id=? AND merge_sha IN ('?', '!') AND merge_seen_at IS NOT NULL",
       ).all(projectId).map((row) => [row.remoteId, row]) : []);
       const now = Date.now(), poll = config.pollMinutes * 60_000;
+      const waitingDeployment = eventsOn ? data.waitingDeployments(projectId) : undefined;
       // A PR found only by title, which a complete current scan shows is neither open nor updated inside the lookback, is no longer
       // refreshed: its links and last snapshot stay. A link made any other way, a requested read and a merge whose SHA is still awaited
       // keep it (an armed deployment wait is swept on its own, with its saved deadline, so it needs no snapshots), and a repository without a complete scan this pass supplies no evidence at all.
@@ -504,13 +511,13 @@ export function createGitSyncService(
       // A PR that left eligibility (excluded, unlinked, repository removed) starts a fresh wait if it comes back.
       for (const key of forcedWaiting.keys())
         if (key.startsWith(`${projectId} `) && !unique.has(key.slice(projectId.length + 1))) forcedWaiting.delete(key);
-      type Seen = { baseBranch: string | null; state: PrSnapshot["state"]; mergedAt: string | null; updatedAt: string; observedAt: string; coverage: { workflow: string; state: string }[] };
+      type Seen = Pick<PrSnapshot, "state" | "mergedAt" | "mergeSha" | "updatedAt" | "observedAt" | "coverage"> & { baseBranch: string | null };
       const due: { link: PrLink; tier: number; order: number; seen: Seen | null }[] = [];
       // Skips and order come from lightweight rows; full payloads are parsed only for PRs actually fetched.
       for (const link of unique.values()) {
         const attempt = attempts.get(prIdentity(link));
         const seen: Seen | null = attempt?.state && attempt.observedAt && !attempt.error
-          ? { baseBranch: attempt.baseBranch, state: attempt.state, mergedAt: attempt.mergedAt, updatedAt: attempt.updatedAt ?? "", observedAt: attempt.observedAt, coverage: JSON.parse(attempt.coverage ?? "[]") }
+          ? { baseBranch: attempt.baseBranch, state: attempt.state, mergedAt: attempt.mergedAt, mergeSha: attempt.mergeSha, updatedAt: attempt.updatedAt ?? "", observedAt: attempt.observedAt, coverage: JSON.parse(attempt.coverage ?? "[]") }
           : null;
         // A requested PR (a manual link of an unread or failed one) goes ahead of all ordinary work, past its TTL and failure backoff.
         if (expedited.has(prIdentity(link))) { due.push({ link, tier: -1, order: attempt?.lastAttemptAt ?? 0, seen }); continue; }
@@ -521,12 +528,24 @@ export function createGitSyncService(
         const cutoff = seen?.mergedAt ? Date.parse(seen.mergedAt) + config.postMergeDays * 86_400_000 : NaN;
         const outstanding = pendingSha?.marker === "!" || (pendingSha !== undefined && config.postMergeWorkflows.length > 0 && Date.parse(pendingSha.seenAt) <= cutoff);
         const awaitingSha = seen?.state === "merged" && !attempt?.mergeSha && outstanding && now <= cutoff + 86_400_000;
-        const ttl = seen ? observationTtl(seen, config, now) ?? (awaitingSha ? poll : null) : null;
+        const identity = prIdentity(link);
+        const discoveredPr = listed.get(identity);
+        const discoveredChange = Boolean(seen && discoveredPr && (
+          (seen.state === "closed" && discoveredPr.state === "open") ||
+          (seen.state === "closed" || seen.state === "merged") && Date.parse(discoveredPr.updatedAt) > Date.parse(seen.updatedAt)
+        ));
+        const ttl = seen
+          ? observationTtl(seen, config, now, waitingDeployment?.(identity, attempt?.remoteId)) ?? (awaitingSha ? poll : null)
+          : null;
+        const recheckDiscovered = discoveredChange && ttl !== null;
         // Only settled merges spread; old closed PRs keep their plain hourly due time.
         const advance = seen?.state === "merged" && ttl !== null && ttl > poll ? settledSpreadMs(prIdentity(link)) : 0;
-        if (!force && seen && !observationDue(seen.observedAt, ttl === null ? null : ttl - advance, config, now)) continue;
+        if (!force && seen && !recheckDiscovered && !observationDue(seen.observedAt, ttl === null ? null : ttl - advance, config, now)) {
+          if (ttl !== null && ttl > 3_600_000 && observationDue(seen.observedAt, 3_600_000 - advance, config, now)) backstop++;
+          continue;
+        }
         const cutoffIn = seen?.state === "merged" && seen.mergedAt ? Date.parse(seen.mergedAt) + config.postMergeDays * 86_400_000 - now : null;
-        const lead = !seen || seen.state === "open" || seen.state === "draft" || (cutoffIn !== null && cutoffIn >= 0 && cutoffIn <= poll);
+        const lead = recheckDiscovered || !seen || seen.state === "open" || seen.state === "draft" || (cutoffIn !== null && cutoffIn >= 0 && cutoffIn <= poll);
         const lastAttemptAt = attempt?.lastAttemptAt ?? 0;
         if (force) {
           if (cohort && !cohort.remaining.has(prIdentity(link))) continue;
@@ -709,9 +728,9 @@ export function createGitSyncService(
       const result = await guarded;
       const elapsed = Date.now() - startedAt;
       // Times and counts only. A quiet scheduled pass says nothing.
-      if (result.report && (force || result.deferred || elapsed >= 30_000)) {
-        const { phases, listingRequests: listing, requests, eligible: scope, pruned: skipped } = result.report;
-        bb.log.info(`Git sync for project ${projectId} (${force ? "manual" : "scheduled"}): ${result.checked} PRs read of ${scope} eligible, ${skipped} outside the window, ${result.deferred} left, ${result.failures} failed, in ${(elapsed / 1000).toFixed(1)} s; phases ${Object.entries(phases).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(", ")}; GitHub requests ${listing} listing of ${requests ?? "unknown"} total`);
+      if (result.report && (force || result.checked || result.deferred || result.report.backstop || elapsed >= 30_000)) {
+        const { phases, listingRequests: listing, requests, authenticated304s, eligible: scope, pruned: skipped, backstop } = result.report;
+        bb.log.info(`Git sync for project ${projectId} (${force ? "manual" : "scheduled"}): ${result.checked} PRs read of ${scope} eligible, ${skipped} outside the window, ${result.deferred} left, ${result.failures} failed, in ${(elapsed / 1000).toFixed(1)} s; phases ${Object.entries(phases).map(([name, ms]) => `${name} ${(ms / 1000).toFixed(1)} s`).join(", ")}; GitHub requests ${listing} listing of ${requests ?? "unknown"} total, ${authenticated304s ?? "unknown"} authenticated conditional 304s; ${backstop} held for the longer backstop`);
       }
       return result;
     } finally {

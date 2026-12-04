@@ -46,12 +46,12 @@ it("reports merged delivery evidence without changing workflow or dependencies, 
 
 const pendingDeploy = { workflow: "Deploy", state: "pending" as const, runId: null, sha: null, url: null, superseded: false, originalRunId: null };
 
-it("keeps merged evidence valid for its polling freshness: an hour when settled, one poll when pending or terminal", async () => {
+it("keeps merged evidence valid for its polling freshness: six hours when settled, one poll when pending or terminal", async () => {
   const f = fixture();
   const ago = (ms: number) => new Date(Date.now() - ms).toISOString();
   const settled = { ...f.snapshot, observedAt: ago(30 * 60_000) };
   f.git.saveSnapshot(f.project.id, f.link, settled);
-  expect(await f.read()).toMatchObject([{ kind: "merged-predecessor", validUntil: new Date(Date.parse(settled.observedAt) + 3_600_000).toISOString() }]);
+  expect(await f.read()).toMatchObject([{ kind: "merged-predecessor", validUntil: new Date(Date.parse(settled.observedAt) + 6 * 3_600_000).toISOString() }]);
   f.git.setConfig(f.project.id, { ...f.config, postMergeWorkflows: ["Deploy"] });
   f.git.saveSnapshot(f.project.id, f.link, { ...f.snapshot, observedAt: ago(6 * 60_000), coverage: [pendingDeploy] });
   expect(await f.read()).toEqual([]);
@@ -75,8 +75,8 @@ it("excludes unrelated/design/excluded/unconfirmed links and unknown or stale me
   for (const patch of [{ mergeSha: null }, { mergedAt: null }, { state: "closed" as const }, { observedAt: new Date(Date.now() + 60_000).toISOString() }]) {
     f.git.saveSnapshot(f.project.id, f.link, { ...f.snapshot, ...patch }); expect(await f.read()).toEqual([]);
   }
-  // Settled evidence (no post-merge workflow to wait for) lasts an hour; pending coverage only one poll interval.
-  f.git.saveSnapshot(f.project.id, f.link, { ...f.snapshot, observedAt: new Date(Date.now() - 3_601_000).toISOString() }); expect(await f.read()).toEqual([]);
+  // Settled evidence (no post-merge workflow to wait for) lasts six hours; pending coverage only one poll interval.
+  f.git.saveSnapshot(f.project.id, f.link, { ...f.snapshot, observedAt: new Date(Date.now() - (6 * 3_600_000 + 1000)).toISOString() }); expect(await f.read()).toEqual([]);
   f.git.setConfig(f.project.id, { ...f.config, postMergeWorkflows: ["Deploy"] });
   f.git.saveSnapshot(f.project.id, f.link, { ...f.snapshot, observedAt: new Date(Date.now() - 301_000).toISOString(), coverage: [pendingDeploy] }); expect(await f.read()).toEqual([]);
   f.git.setConfig(f.project.id, f.config);

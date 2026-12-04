@@ -1584,6 +1584,16 @@ export const MIGRATIONS = [
      task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
      started_at INTEGER NOT NULL
    );`,
+  `CREATE TABLE github_rest_cache (
+     key TEXT PRIMARY KEY,
+     generation TEXT NOT NULL,
+     etag TEXT NOT NULL,
+     body TEXT NOT NULL,
+     bytes INTEGER NOT NULL,
+     validated_at INTEGER NOT NULL,
+     accessed_at INTEGER NOT NULL
+   );
+   CREATE INDEX github_rest_cache_expiry ON github_rest_cache(validated_at);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

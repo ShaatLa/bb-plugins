@@ -1,0 +1,151 @@
+import { afterEach, expect, it, vi } from "vitest";
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { initializeTasksSchema } from "../db/schema";
+import { createGithubClient } from "./github";
+import { CACHE_BODY_BYTES, CACHE_MAX_AGE, createGithubHttpCache } from "./http-cache";
+import { gitSyncConfigSchema } from "../shared/git-sync";
+
+const hosts: ReturnType<typeof createFakePluginHost>[] = [];
+afterEach(async () => { await Promise.all(hosts.splice(0).map(host => host.harness.dispose())); });
+const SHA = "a".repeat(40);
+const repo = "example/service";
+const pull = (number = 1, title = "Change the sample") => ({
+  number, title, body: "Markdown stays out of SQLite", node_id: `PR_${number}`, html_url: `https://github.com/${repo}/pull/${number}`,
+  state: "closed", draft: false, merge_commit_sha: null, mergeable: true, mergeable_state: "clean", updated_at: "2026-10-25T12:00:00.000Z",
+  head: { sha: SHA, ref: "topic" }, base: { ref: "main", sha: SHA, repo: { id: 1, full_name: repo } },
+});
+const ok = (body: unknown, etag = '"v1"', extra: HeadersInit = {}) =>
+  Response.json(body, { headers: { etag, "x-ratelimit-remaining": "4999", "x-ratelimit-reset": String(Date.now() / 1000 + 300), ...Object.fromEntries(new Headers(extra)) } });
+function fixture() {
+  const host = createFakePluginHost({ pluginId: "work-board" });
+  hosts.push(host);
+  const db = host.bb.storage.database();
+  initializeTasksSchema(db);
+  const disk = createGithubHttpCache(db);
+  const client = (fetcher: typeof fetch, token = "test-token", persistent = true) => createGithubClient({
+    token: async () => token, fetcher, signal: new AbortController().signal, ...(persistent ? { persistentCache: disk } : {}),
+  });
+  return { db, disk, client };
+}
+const conditional = (init?: RequestInit) => new Headers(init?.headers).get("If-None-Match");
+
+it("replays pull, check-run, status and workflow pages after a client restart with fewer debits", async () => {
+  const { db, client } = fixture();
+  const config = gitSyncConfigSchema.parse({});
+  const counter = { free: 0 };
+  const fetcher: typeof fetch = async (target, init) => {
+    const url = new URL(String(target));
+    if (conditional(init)) {
+      counter.free++;
+      return new Response(null, { status: 304, headers: ok({}).headers });
+    }
+    const match = /\/pulls\/(\d+)$/.exec(url.pathname);
+    if (match) return ok(pull(Number(match[1])));
+    if (url.pathname.endsWith("/pulls")) return ok([pull()]);
+    if (url.pathname.endsWith("/check-runs")) {
+      const first = {
+        id: 42, name: "test", head_sha: SHA, status: "completed", conclusion: "success",
+        html_url: null, started_at: null, completed_at: null, app: null,
+      };
+      return ok({ check_runs: url.searchParams.get("page") === "1"
+        ? Array.from({ length: 100 }, (_, id) => ({ ...first, id }))
+        : [{ ...first, id: 101, name: "second page" }] });
+    }
+    if (url.pathname.endsWith("/statuses")) return ok([{ context: "build", state: "success", target_url: null }]);
+    if (url.pathname.endsWith("/actions/runs")) return ok({ total_count: 0, workflow_runs: [] });
+    return new Response("Not found", { status: 404 });
+  };
+  const run = async (persistent: boolean) => {
+    const github = client(fetcher, "test-token", persistent);
+    const listed = await github.discover(repo, 90);
+    const snapshot = await github.snapshot(repo, 1, config);
+    const workflow = await github.pushRuns(repo, "main", "2026-10-25..2026-10-26", 1);
+    return { listed: listed.map(item => item.number), checks: snapshot.checks.map(item => item.name), workflow, debits: github.quota.take().debits };
+  };
+  const baseline = await run(false);
+  const cold = await run(true);
+  const restarted = await run(true);
+  expect(cold).toEqual(baseline);
+  expect(restarted).toEqual({ ...baseline, debits: baseline.debits - counter.free });
+  expect(restarted.checks).toEqual(["test", "second page", "build"]);
+  expect(counter.free).toBe(7);
+  const rows = db.prepare<[], { body: string }>("SELECT body FROM github_rest_cache").all();
+  expect(rows).toHaveLength(7);
+  expect(rows.every(row => !row.body.includes("Markdown stays out"))).toBe(true);
+});
+
+it("separates credentials, resource URLs and the full reference-text representation", async () => {
+  const { db, client } = fixture();
+  const config = gitSyncConfigSchema.parse({});
+  const fetcher = vi.fn<typeof fetch>(async (target, init) => {
+    const path = new URL(String(target)).pathname;
+    if (conditional(init)) return new Response(null, { status: 304, headers: ok({}).headers });
+    const match = /\/pulls\/(\d+)$/.exec(path);
+    if (match) return ok(pull(Number(match[1])));
+    if (path.endsWith("check-runs")) return ok({ check_runs: [] });
+    if (path.endsWith("statuses")) return ok([]);
+    return new Response("Not found", { status: 404 });
+  });
+  await client(fetcher).snapshot(repo, 1, config);
+  await expect(client(fetcher).referenceText(repo, 1)).resolves.toContain("Markdown stays out");
+  expect(conditional(fetcher.mock.calls.at(-1)?.[1])).toBeNull();
+  fetcher.mockClear();
+  await client(fetcher, "rotated-token").snapshot(repo, 1, config);
+  expect(conditional(fetcher.mock.calls[0]?.[1])).toBeNull();
+  fetcher.mockClear();
+  await client(fetcher).snapshot(repo, 2, config);
+  expect(conditional(fetcher.mock.calls[0]?.[1])).toBeNull();
+  expect(db.prepare<[], { body: string }>("SELECT body FROM github_rest_cache").all().every(row => !row.body.includes("Markdown stays out"))).toBe(true);
+});
+
+it("retries an orphan 304 once without a validator and never forwards one over a redirect", async () => {
+  const { db, client } = fixture();
+  const run = { workflow_id: 1, id: 2, name: "Build", head_sha: SHA, head_branch: "main", event: "push",
+    status: "completed", conclusion: "success", html_url: "https://github.com/example/service/actions/runs/2",
+    created_at: "2026-10-25T12:00:00.000Z", head_repository: null };
+  await client(async () => ok(run)).workflowRunById(repo, 2);
+  const redirect = vi.fn<typeof fetch>()
+    .mockResolvedValueOnce(new Response(null, { status: 302, headers: { location: `/repos/${repo}/actions/runs/3` } }))
+    .mockResolvedValueOnce(new Response(null, { status: 304 }))
+    .mockResolvedValueOnce(ok({ ...run, id: 3 }));
+  const github = client(redirect);
+  await expect(github.workflowRunById(repo, 2)).resolves.toMatchObject({ id: 3 });
+  expect(redirect.mock.calls.map(([, init]) => conditional(init))).toEqual(['"v1"', null, null]);
+  expect(github.quota.take().debits).toBe(3);
+  expect(db.prepare("SELECT key FROM github_rest_cache").all()).toHaveLength(0);
+  const unavailable = vi.fn<typeof fetch>().mockImplementation(async () => new Response(null, { status: 304 }));
+  await expect(client(unavailable).workflowRunById(repo, 2)).rejects.toThrow("304 without a cached response");
+  expect(unavailable).toHaveBeenCalledTimes(2);
+});
+
+it("drops corrupt or expired pairs and persists neither oversized bodies nor unsupported variants", async () => {
+  const { db, disk, client } = fixture();
+  const config = gitSyncConfigSchema.parse({});
+  const responses: typeof fetch = async (target, init) => {
+    const path = new URL(String(target)).pathname;
+    expect(conditional(init)).toBeNull();
+    if (path.endsWith("/pulls/1")) return ok(pull());
+    if (path.endsWith("check-runs")) return ok({ check_runs: [] }, '"x"', { vary: "*" });
+    if (path.endsWith("statuses")) return ok([{ context: "x".repeat(CACHE_BODY_BYTES), state: "success", target_url: null }]);
+    return new Response("Not found", { status: 404 });
+  };
+  await client(responses).snapshot(repo, 1, config);
+  expect(db.prepare("SELECT key FROM github_rest_cache").all()).toHaveLength(1);
+  db.prepare("UPDATE github_rest_cache SET body = 'broken'").run();
+  await client(responses).snapshot(repo, 1, config);
+  db.prepare("UPDATE github_rest_cache SET validated_at = ?").run(Date.now() - CACHE_MAX_AGE - 1);
+  await client(responses).snapshot(repo, 1, config);
+  const now = Date.now();
+  db.exec(`
+    WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 4096)
+    INSERT INTO github_rest_cache SELECT 'seed-' || i, 'g', '"e"', '{}', 2, ${now - 50}, ${now - 50} FROM n
+  `);
+  disk.replace("latest", undefined, { etag: '"active"', body: "{}" }, now);
+  expect(db.prepare<[], { n: number }>("SELECT count(*) AS n FROM github_rest_cache").get()?.n).toBe(4096);
+  expect(disk.load("latest")?.etag).toBe('"active"');
+  const stale = disk.load("latest")!;
+  disk.replace("latest", stale.generation, { etag: '"new"', body: "{}" }, now + 1);
+  disk.renew("latest", stale.generation, now + 2);
+  disk.replace("latest", stale.generation, { etag: '"late"', body: "{}" }, now + 2);
+  expect(disk.load("latest")).toMatchObject({ etag: '"new"', validatedAt: now + 1 });
+});
