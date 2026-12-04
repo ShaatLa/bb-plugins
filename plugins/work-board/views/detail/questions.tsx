@@ -3,7 +3,7 @@ import { checkFlow, verdictLabels, type CheckChain } from "../../shared/check-fl
 import { DisclosureSummary } from "../../components/disclosure";
 import { ActorLabel } from "../../components/thread-chip";
 import { delegatedAnswerThread } from "../../shared/thread-ref";
-import { useEffect, useId, useMemo, useState, useRef, type ReactNode } from "react";
+import { createContext, useContext, useEffect, useId, useMemo, useState, useRef, type ReactNode } from "react";
 import { experimental_ImageLightbox as ImageLightbox } from "@get-bb/plugin-sdk/app";
 import { cn } from "@/lib/utils";
 import { Icon } from "@/components/ui/icon";
@@ -187,7 +187,19 @@ function answerOf(state: TaskQuestion["history"][number]) {
   ].join("; ");
 }
 
-function Replacement({ previous, question, targetId, now }: { previous: TaskQuestion; question: TaskQuestion; targetId: string; now: number }) {
+const QuestionNow = createContext(0);
+
+function QuestionClock({ children }: { children: ReactNode }) {
+  const now = useNowTick();
+  return <QuestionNow.Provider value={now}>{children}</QuestionNow.Provider>;
+}
+
+function QuestionTime({ date }: { date: string }) {
+  const now = useContext(QuestionNow);
+  return <time dateTime={date} title={new Date(date).toLocaleString()}>{formatRelativeTime(date, now)}</time>;
+}
+
+function Replacement({ previous, question, targetId }: { previous: TaskQuestion; question: TaskQuestion; targetId: string }) {
   const revisions = [...previous.history, previous];
   let latest = revisions.length - 1;
   while (latest >= 0 && !revisions[latest]!.selectedOptionIds.length && !revisions[latest]!.answerText) latest--;
@@ -212,7 +224,7 @@ function Replacement({ previous, question, targetId, now }: { previous: TaskQues
       }}>Replaces an earlier check</a></p>
     <p className="whitespace-pre-wrap">{answer && origin ? <>
       {answer === previous ? "Answer" : "No current answer · last answer"}
-      {origin.answeredBy && <> · <AnswerAuthor name={origin.answeredBy} /></>} · <time dateTime={origin.updatedAt} title={new Date(origin.updatedAt).toLocaleString()}>{formatRelativeTime(origin.updatedAt, now)}</time>: {answerOf(answer)}
+      {origin.answeredBy && <> · <AnswerAuthor name={origin.answeredBy} /></>} · <QuestionTime date={origin.updatedAt} />: {answerOf(answer)}
     </> : "Not answered"}</p>
     {changes.length > 0 && <p>Changed from the replaced check: {changes.map((change, index) =>
       <span key={index}>{index > 0 && <br />}{change}</span>)}</p>}
@@ -544,14 +556,13 @@ export function QuestionsSection({
     return chain;
   };
   const sectionId = useId();
-  const now = useNowTick();
   const targetId = (id: string) => `${sectionId}-check-${id}`;
   const replacement = (question: ListedQuestion) => {
     // The replaced check of another card is not in this list; the note names that card instead.
     if (question.supersedesTask) return <p className="text-xs text-muted-foreground"><CrossCardLink link={question.supersedesTask}>Replaces a rejected check on</CrossCardLink></p>;
     const previous = question.supersedes && byId.get(question.supersedes);
     return previous && previous.kind === "check" && previous.taskId === question.taskId
-      ? <Replacement previous={previous} question={question} targetId={targetId(previous.id)} now={now} /> : null;
+      ? <Replacement previous={previous} question={question} targetId={targetId(previous.id)} /> : null;
   };
   const renderSuperseded = (question: ListedQuestion) => (
     <SupersededQuestion key={question.id} question={question} successor={byId.get(question.supersededBy!)}
@@ -564,7 +575,7 @@ export function QuestionsSection({
         {question.withdrawnAt ? <div className="space-y-1 rounded-md border border-border p-3">
           {replacement(question)}
           <div className="font-medium break-words"><LinkedText text={question.prompt} /></div>
-          <p className="text-xs text-muted-foreground">Withdrawn by <ActorLabel name={question.withdrawnBy!} /> · <time dateTime={question.withdrawnAt} title={new Date(question.withdrawnAt).toLocaleString()}>{formatRelativeTime(question.withdrawnAt, now)}</time>: {question.withdrawReason}</p>
+          <p className="text-xs text-muted-foreground">Withdrawn by <ActorLabel name={question.withdrawnBy!} /> · <QuestionTime date={question.withdrawnAt} />: {question.withdrawReason}</p>
         </div> : <QuestionAnswer
           key={`${question.id}:${question.revision}`}
           question={question}
@@ -663,7 +674,7 @@ export function QuestionsSection({
     </div>;
   };
   if (!adding && !editing && !query.error && !query.data?.length) return null;
-  return (
+  const contents = (
     <section aria-label="Questions" className="mt-5 space-y-3 border-t border-border pt-4">
       <div className="flex items-center justify-between gap-2">
         <h2 className="text-sm font-semibold">Questions</h2>
@@ -946,4 +957,5 @@ export function QuestionsSection({
       ) : null}
     </section>
   );
+  return <QuestionClock>{contents}</QuestionClock>;
 }
