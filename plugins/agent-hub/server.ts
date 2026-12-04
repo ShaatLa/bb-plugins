@@ -7,7 +7,7 @@ import { z } from 'zod';
 import { deliveryError } from './delivery';
 import { registerRecovery } from './recovery';
 import { landsInChat, visibleQueueText } from './queue-message';
-import { NOTICE_THREAD, rpcContract, inputs, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
+import { NOTICE_THREAD, rpcContract, inputs, liteItemsInput, LITE_MODE_TAG, itemSchema, ITEMS_TAG, COUNTS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, POOLS_TAG, QUEUE_TAG, QUEUE_OUTCOME_MS, type QueueOutcome, CONTEXT_TAG, inlinePreviewSchema, tokenomosThreads, tokenomosSum, noticeCallbackOutput, noticeActionsSchema, type NoticeAction, type Item, type ListInput, type Counts, type Attachment, type SendOptions, type FormQuestion, YOUR_CALL, defaultAnswer } from './contract';
 import { migrations } from './schema';
 import { cap, ATTENTION_SQL, ACTIVE_THREAD_SQL, OWNER_ITEM_SQL, failRequest } from './ingest';
 // The text of the chat-question warning Agent Hub sent until it stopped warning agents ([answers] before the rename).
@@ -102,6 +102,12 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   const queueOutcomes = new Map<string,QueueOutcome[]>();
   // Per thread, bumped when bb reports its context window usage changed, so the open chat rereads its ring then, not on a timer.
   const contextStamps = new Map<string,{stamp:number;compactedAt:number|null}>();
+  const liteSettings = bb.settings.define({
+    liteMode: { type: 'boolean', label: 'Agent Hub Lite in native chat', default: false },
+  });
+  liteSettings.onChange((next, previous) => {
+    if (next.liteMode !== previous?.liteMode) bb.rpc.experimental_invalidate([LITE_MODE_TAG]);
+  });
   const notifier=createNotifier(bb,db);
   const config=createConfig(bb,notifier.settings);
   const onAttention = () => {void notifier.run();};
@@ -182,10 +188,10 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       if (n) invalidate();
     } catch (e) { bb.log.warn(`Agent Hub read sync: ${String(e)}`); }
   }
-  async function list(raw: ListInput) {
+  async function listItems(raw: ListInput, liteSection?: z.infer<typeof liteItemsInput>['section']) {
     const p = inputs.list.parse(raw);
     // The notice placeholder is never a real thread, so it is never ingested.
-    if (!migrationPending && p.threadId && p.threadId!==NOTICE_THREAD && !db.prepare('SELECT 1 FROM threads_state WHERE thread_id=? AND (last_seq>0 OR ingested_thread_updated_at IS NOT NULL)').get(p.threadId)) await driver.schedule(p.threadId);
+    if (!liteSection && !migrationPending && p.threadId && p.threadId!==NOTICE_THREAD && !db.prepare('SELECT 1 FROM threads_state WHERE thread_id=? AND (last_seq>0 OR ingested_thread_updated_at IS NOT NULL)').get(p.threadId)) await driver.schedule(p.threadId);
     const views = {
       // Same set as the Inbox: unread answers and open agent questions.
       unread:ATTENTION_SQL,
@@ -193,6 +199,12 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       for_me:"kind='for_me' AND status='open'", pinned:'pinned=1', saved:"((kind='saved' AND dismissed_at IS NULL) OR pinned=1)", all:'1=1',
     };
     const where = [views[p.view]], args: (string | number)[] = [];
+    if (liteSection) {
+      const open = "status='open' AND dismissed_at IS NULL AND declined_at IS NULL";
+      where.push('thread_deleted=0', liteSection === 'answers' ? "kind='mine'" : "kind='for_me'");
+      if (liteSection === 'open') where.push(open);
+      if (liteSection === 'closed') where.push(`NOT (${open})`);
+    }
     if (!p.threadId) where.push(OWNER_ITEM_SQL);
     if (p.notices) where.push('id IN (SELECT id FROM notices)');
     // Notices still waiting for the owner: Done or an action settles them; Remind later hides them until it fires.
@@ -244,6 +256,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     const first = rows[0], newer = first && (p.anchor !== undefined || p.after) && db.prepare(`SELECT 1 FROM items WHERE thread_id=? AND (${at}>? OR (${at}=? AND id>?)) LIMIT 1`).get(p.threadId,first.list_at,first.list_at,first.id);
     return {items,nextCursor:more && last ? `${last.list_at}|${last.id}` : null,...(p.anchor !== undefined || p.after ? {newerCursor:newer ? `${first!.list_at}|${first!.id}` : null} : {})};
   }
+  const list = (raw: ListInput) => listItems(raw);
   // Reading an archived chat's rows must stick (the chat shows them as unread), though they stay out of the counts.
   const READABLE_SQL = ATTENTION_SQL.replace(' AND thread_id NOT IN (SELECT thread_id FROM archived_threads)','');
   function markRead(raw: {all:true;threadId?:string}): {ok:true;batch:string|null;count:number};
@@ -407,6 +420,11 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       await bb.sdk.threads.retry({threadId:item.thread_id,turnRequestId:item.attempt_request_id}); invalidate(); return {ok:true as const};
     },
     // Contact-list preferences live in plugin settings, so they follow the user across devices.
+    async liteMode() { return { enabled: (await liteSettings.get()).liteMode }; },
+    liteItems(raw: z.infer<typeof liteItemsInput>) {
+      const { threadId, section, cursor } = liteItemsInput.parse(raw);
+      return listItems({ view: 'all', threadId, order: 'activity', limit: 12, cursor }, section);
+    },
     getPreferences() {return notifier.settings.get();},
     updatePreferences(raw:unknown) {return notifier.settings.experimental_set(raw);},
     async setPreferences(raw:z.infer<typeof inputs.setPreferences>) {await notifier.settings.experimental_set(inputs.setPreferences.parse(raw)); return {ok:true as const};},

@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-hub",
-  "version": "0.13.5",
+  "version": "0.14.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -65,6 +65,7 @@
     "cli.ts",
     "dist",
     "app.tsx",
+    "lite-robot.tsx",
     "components",
     "lib",
     "skills",

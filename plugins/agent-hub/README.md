@@ -26,6 +26,12 @@ The **Agent Hub** navigation panel shows a count of unread replies and open ques
 
 The **Agent Hub contacts** list replaces the thread list in the BB sidebar with the same contacts, projects, sub-sessions, and unread counts as the Agent Hub page. Clicking a contact opens its conversation in Agent Hub or switches it without reloading an already open page. Clicking the open contact again marks it read; the chevron beside its sub-session summary expands or collapses the tree without opening the contact. Dragging a contact or sub-session from the sidebar opens its Agent Hub conversation in a separate panel; each panel keeps its own selected conversation, and clicking the list switches the most recently used panel. The **Hide contacts / Show contacts** button beside the chat controls fully hides or restores the page’s left column; the choice persists between visits. While the Agent Hub list is open in the sidebar, the page hides its own contacts column and this button. The phone layout stays the same, and when the column is hidden you can choose a conversation from the sidebar. Restore the standard list in **Settings → Appearance → Sidebar**; the list slot is exclusive.
 
+## Lite mode in bb chat
+
+Enable **Agent Hub Lite in native chat** in Agent Hub's plugin settings to try it. The switch is off by default. In a native thread, the Agent Hub section appears in the context card or above the composer, depending on the pane. Answer questions in place and use **Go to answer** to jump to a recorded reply. Unread answers can be marked read individually. The Agent Hub page remains available.
+
+Lite shows the messages already tracked by Agent Hub. Some answered items have no native message to jump to. The robot uses the native timeline's experimental markup and leaves bb's indicator visible when the working row cannot be identified.
+
 ## Agent tools
 
 - `agent_hub_defer` — indicate that a response will be provided in a subsequent turn, for example after delegation. Without `id` it defers the thread’s newest waiting message.
