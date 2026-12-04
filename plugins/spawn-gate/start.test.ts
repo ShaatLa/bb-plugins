@@ -623,6 +623,8 @@ it("checks weekly pace before mint and uses the configured order for opted-in fa
   expect(preview.providerPace).toMatchObject({ overridden: false, providers: [ {}, {}, { pace: null } ] });
   expect(f.spawn).toHaveBeenCalledTimes(1);
 
+  expect(preview.providerPace?.notice?.reasonCode).toBe("no_alternative_with_room");
+
   const ordered = { eligible, orderedFallback: true };
   const machine = { ...f.request, machine: hostId };
   const commit = await f.write("Fallback launch.", undefined, ordered);
@@ -701,6 +703,34 @@ it("checks weekly pace before mint and uses the configured order for opted-in fa
   expect(finalReport.overrides).toMatchObject([{ ...override, sourceCommit: pinnedCommit }]);
   expect(finalReport.fallbacks).toEqual(report.fallbacks);
   expect(finalReport.events?.filter(event => event.reason === "over_pace")).toHaveLength(7);
+
+  expect(finalReport).not.toHaveProperty("paceNotices");
+  const solo = { eligible: eligible.slice(0, 1), orderedFallback: true };
+  await f.write("Single eligible provider.", undefined, solo);
+  windows.codex = [window("Weekly limit", 50, 0.4)];
+  const notice = { providerId: "codex", pace: 1.25, threshold: 1.25, reasonCode: "no_eligible_alternative" };
+  const cliArgs = ["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId];
+  const previewNotice = await f.harness.behavior.runCli([...cliArgs, "--dry-run"]);
+  expect(previewNotice.stderr).toBe("Would start codex at pace 1.25 (threshold 1.25). No alternative provider was eligible.");
+  expect(JSON.parse(previewNotice.stdout!)).toMatchObject({ providerPace: { notice } });
+  expect(await f.report({ events: true })).not.toHaveProperty("paceNotices");
+  const cliStart = await f.harness.behavior.runCli([...cliArgs, "--json"]);
+  expect(cliStart.stderr ?? "").toBe("");
+  expect(JSON.parse(cliStart.stdout!)).toMatchObject({ providerPace: { notice }, threadId: "thr_child" });
+  expect(await f.v2()).toMatchObject({ outcome: "success", result: { providerPace: { notice } } });
+  expect((await f.report({ projectId: f.request.projectId, events: true })).paceNotices).toMatchObject([
+    { ...notice, projectId: f.request.projectId, childThreadId: "thr_child" },
+    { ...notice, projectId: f.request.projectId, childThreadId: "thr_child" },
+  ]);
+  f.harness.sdk.stub("projects.list", async () => [
+    { id: f.request.projectId, name: "Example" }, { id: "proj_other", name: "Other" },
+  ]);
+  expect(await f.report({ projectId: "proj_other", events: true })).not.toHaveProperty("paceNotices");
+  windows.codex = [window("Weekly limit", 20, 0.5)];
+  expect((await f.start({ ...f.request, dryRun: true })).providerPace?.notice).toBeUndefined();
+  delete windows.codex;
+  expect((await f.start({ ...f.request, dryRun: true })).providerPace?.notice).toBeUndefined();
+  windows.codex = [window("Weekly limit", 52, 0.31)];
 
   const firstHour = 1 / 168;
   await f.write("Early alternative.", undefined, ordered);

@@ -117,6 +117,15 @@ Optional builder output field for role-aware provider admission:
   On a switch, that section names both providers and the pace threshold.
   `providerPace.fallback` carries the same decision as structured data.
   `report --events` exposes successful switches in the `fallbacks` list.
+- An ordinary unpinned start that proceeds at or above the measured pace
+  threshold without an alternative exposes
+  `providerPace.notice: {providerId,pace,threshold,reasonCode}` in its result
+  and in dry runs. The reason is `no_eligible_alternative` when the selected
+  provider is alone, or `no_alternative_with_room` when alternatives exist
+  but the policy permits proceeding without one. The CLI prints the notice
+  to stderr by default and includes it in JSON output, including with
+  `--json`. A project's `report --project <id> --events` includes actual
+  starts with these notices under `paceNotices`, with the child thread ID.
 - Builders omitting `providerPolicy` retain v1 behavior. The legacy mint
   payload has no provider choice or eligible set.
 

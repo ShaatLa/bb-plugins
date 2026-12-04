@@ -78,12 +78,17 @@ export const paceFallback = z.object({
 export const paceOverride = z.object({
   providerId, pace: z.number(), threshold: z.number(), reason: z.string().min(1).max(2000),
 });
+export const paceNotice = z.object({
+  providerId, pace: z.number(), threshold: z.number(),
+  reasonCode: z.enum(["no_eligible_alternative", "no_alternative_with_room"]),
+});
 export const paceSource = z.object({
   providerId, sourceKind: z.enum([tokenomosId, poolId, "provider"]),
 });
 export const paceReport = z.object({
   override: paceOverride.optional(),
   fallback: paceFallback.optional(),
+  notice: paceNotice.optional(),
   threshold: z.number(),
   overridden: z.boolean(),
   providers: z.array(z.object({
@@ -267,7 +272,12 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     const source = row.sourceKind === "provider" ? `provider · ${row.source}` : row.source;
     return `${row.providerId}: ${pace}${projection} (${source ?? "no usage source"}${row.window ? ` · ${row.window}` : ""})`;
   }).join("; ");
-  if (pace == null || pace < threshold || (!policy.pinned && !ordered && !withRoom.length)) return { report, summary, peaks };
+  if (pace == null || pace < threshold) return { report, summary, peaks };
+  if (!policy.pinned && !ordered && !withRoom.length) {
+    report.notice = { providerId: selected.providerId, pace, threshold,
+      reasonCode: alternatives.length ? "no_alternative_with_room" : "no_eligible_alternative" };
+    return { report, summary, peaks };
+  }
   const reason = policy.reason?.trim();
   if (reason) {
     report.overridden = true;

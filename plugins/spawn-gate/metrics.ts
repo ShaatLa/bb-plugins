@@ -1,7 +1,7 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
-import { paceFallback, paceOverride, paceSource } from "./pace";
+import { paceFallback, paceNotice, paceOverride, paceSource } from "./pace";
 
 const operation = z.enum(["start", "dry-run", "dispatch"]);
 type Operation = z.infer<typeof operation>;
@@ -38,6 +38,7 @@ const paceEventFields = {
   parentThreadId: z.string().nullable(), card: z.string().nullable(), sourceCommit: z.string().nullable(),
 };
 const fallbackEvent = paceFallback.extend(paceEventFields);
+const noticeEvent = paceNotice.extend({ ...paceEventFields, childThreadId: z.string() });
 const overrideEvent = paceOverride.extend(paceEventFields);
 const paceReadingEvent = z.object({ ...paceEventFields, providers: z.array(paceSource) });
 const experimentEvent = z.object({
@@ -52,13 +53,14 @@ const reportOutput = z.object({
   events: z.array(refusalEvent).optional(),
   experimentEvents: z.array(experimentEvent).optional(),
   fallbacks: z.array(fallbackEvent).optional(),
+  paceNotices: z.array(noticeEvent).optional(),
   overrides: z.array(overrideEvent).optional(),
   paceReadings: z.array(paceReadingEvent).optional(),
 });
 
 const reportTag = (projectId?: string) => projectId ? `report:${projectId}` : "report";
 export const reportContract = defineRpcContract({
-  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks and pinned overrides, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
+  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides and pace notices, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
 });
 
 type ProjectReport = z.infer<typeof projectReport>;
@@ -71,6 +73,7 @@ type MetricDetails = Partial<Pick<RefusalEvent, "parentThreadId" | "card" | "sou
   childThreadId?: string;
   paceReadings?: z.infer<typeof paceSource>[];
   fallback?: z.infer<typeof paceFallback>;
+  paceNotice?: z.infer<typeof paceNotice> & { childThreadId: string };
   override?: z.infer<typeof paceOverride>;
 };
 export type RecordMetric = (projectId: string, operation: Operation, reason: string, details?: MetricDetails) => void;
@@ -97,6 +100,11 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     CHECK ((toProviderId IS NULL) <> (overrideReason IS NULL))
   );
   CREATE INDEX IF NOT EXISTS gate_pace_decisions_timestamp ON gate_pace_decisions(timestamp);
+  CREATE TABLE IF NOT EXISTS gate_pace_notices (
+    timestamp TEXT NOT NULL, projectId TEXT NOT NULL, parentThreadId TEXT, card TEXT, sourceCommit TEXT,
+    providerId TEXT NOT NULL, pace REAL NOT NULL, threshold REAL NOT NULL, reasonCode TEXT NOT NULL, childThreadId TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS gate_pace_notices_timestamp ON gate_pace_notices(timestamp);
   CREATE TABLE IF NOT EXISTS gate_pace_readings (
     timestamp TEXT NOT NULL, projectId TEXT NOT NULL, parentThreadId TEXT, card TEXT, sourceCommit TEXT,
     providers TEXT NOT NULL
@@ -145,6 +153,13 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     SELECT timestamp, projectId, parentThreadId, card, sourceCommit, fromProviderId AS providerId, pace, threshold, overrideReason AS reason
     FROM gate_pace_decisions WHERE overrideReason IS NOT NULL AND timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
     ORDER BY timestamp DESC, rowid DESC`);
+  const insertNotice = db.prepare(`INSERT INTO gate_pace_notices
+    (timestamp, projectId, parentThreadId, card, sourceCommit, providerId, pace, threshold, reasonCode, childThreadId)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`);
+  const noticeEvents = db.prepare<[string, string, string | null, string | null], z.infer<typeof noticeEvent>>(`
+    SELECT timestamp, projectId, parentThreadId, card, sourceCommit, providerId, pace, threshold, reasonCode, childThreadId
+    FROM gate_pace_notices WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    ORDER BY timestamp DESC, rowid DESC`);
   const insertReadings = db.prepare(`INSERT INTO gate_pace_readings
     (timestamp, projectId, parentThreadId, card, sourceCommit, providers) VALUES (?, ?, ?, ?, ?, ?)`);
   const readingEvents = db.prepare<[string, string, string | null, string | null],
@@ -154,7 +169,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     ORDER BY timestamp DESC, rowid DESC`);
   const recordMetric = db.transaction((projectId: string, operation: Operation, reason: string, {
     parentThreadId = null, card = null, sourceCommit = null, stderr = null,
-    fallback, override, paceReadings, experiment, childThreadId,
+    fallback, override, paceNotice, paceReadings, experiment, childThreadId,
   }: MetricDetails) => {
     const timestamp = new Date().toISOString();
     increment.run(timestamp.slice(0, 10), projectId, operation, reason);
@@ -166,6 +181,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       if (paceReadings?.length) insertReadings.run(timestamp, projectId, parentThreadId, card, sourceCommit, JSON.stringify(paceReadings));
       if (fallback) insertDecision.run(timestamp, projectId, parentThreadId, card, sourceCommit,
         fallback.fromProviderId, fallback.toProviderId, fallback.pace, fallback.threshold, null);
+      if (paceNotice) insertNotice.run(timestamp, projectId, parentThreadId, card, sourceCommit,
+        paceNotice.providerId, paceNotice.pace, paceNotice.threshold, paceNotice.reasonCode, paceNotice.childThreadId);
       if (override) insertDecision.run(timestamp, projectId, parentThreadId, card, sourceCommit,
         override.providerId, null, override.pace, override.threshold, override.reason);
     }
@@ -211,6 +228,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     const armEvents = events ? experimentEvents.all(...eventRange).map(({ planPartRequested, ...event }) =>
       ({ ...event, planPartRequested: Boolean(planPartRequested) })) : [];
     const fallbacks = events ? fallbackEvents.all(...eventRange) : [];
+    const paceNotices = events ? noticeEvents.all(...eventRange) : [];
     const overrides = events ? overrideEvents.all(...eventRange) : [];
     const paceReadings = events ? readingEvents.all(...eventRange).map(({ providers, ...event }) =>
       paceReadingEvent.parse({ ...event, providers: JSON.parse(providers) })) : [];
@@ -219,6 +237,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       ...(events ? { events: refusalEvents.all(...eventRange) } : {}),
       ...(armEvents.length ? { experimentEvents: armEvents } : {}),
       ...(fallbacks.length ? { fallbacks } : {}),
+      ...(paceNotices.length ? { paceNotices } : {}),
       ...(overrides.length ? { overrides } : {}),
       ...(paceReadings.length ? { paceReadings } : {}),
     };

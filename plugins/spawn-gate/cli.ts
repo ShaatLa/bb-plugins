@@ -40,7 +40,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
     sessions: [sessionsUsage, "List Work Board sessions attached with the exact role. For lead, return the current assignment."].join("\n"),
     report: [
       reportUsage,
-      "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks and pinned overrides.",
+      "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks, pinned overrides and pace notices.",
       "Example: bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events",
     ].join("\n"),
     instructions: [instructionsUsage, "Read current launch instructions for an Instruction-mode project."].join("\n"),
@@ -150,7 +150,13 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
         }, ctx.signal);
-        return { exitCode: 0, stdout: JSON.stringify(result) };
+        const notice = values.json ? undefined : result.providerPace?.notice;
+        const stderr = notice && [
+          result.dryRun ? "Would start" : "Started",
+          `${notice.providerId} at pace ${notice.pace.toFixed(2)} (threshold ${notice.threshold.toFixed(2)}).`,
+          notice.reasonCode === "no_eligible_alternative" ? "No alternative provider was eligible." : "No eligible alternative provider had quota room.",
+        ].join(" ");
+        return { exitCode: 0, stdout: JSON.stringify(result), ...(stderr ? { stderr } : {}) };
       } catch (error) { return { exitCode: 1, stderr: error instanceof Error ? error.message : String(error) }; }
     },
   });

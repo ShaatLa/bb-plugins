@@ -458,6 +458,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           (report.providers.find(item => item.providerId === selected)?.pace ?? 0) >= threshold) {
           throw new StaffingRefusal("no_valid_equivalent", "No approved equivalent can run for this role at the same ceiling and effort.");
         }
+        if (staffed) delete report.notice;
         providerPace = report;
         peaks = measured.peaks;
         let overrideNote = "";
@@ -540,6 +541,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const pace = result.dryRun ? undefined : result.providerPace;
       record(request.projectId, mode, "success", pace || experiment ? {
         fallback: pace?.fallback, override: pace?.override,
+        ...(!result.dryRun && pace?.notice ? { paceNotice: { ...pace.notice, childThreadId: result.threadId } } : {}),
         paceReadings: pace?.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
         ...(experiment && !result.dryRun ? { experiment, childThreadId: result.threadId } : {}),
         parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
