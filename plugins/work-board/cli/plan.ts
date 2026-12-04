@@ -3,6 +3,7 @@ import type { createPlanReviewFlow, registerHandlers } from "../api";
 import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type PlanRecap, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection, recapAdvisory } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
+import { buildRecapNotesBlock, orderRecapNotes, parseRecapNoteNumber, recapNoteLabel, recapNotesHandoffLines } from "../shared/recap-notes";
 import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
 import { oneLine, table } from "./format";
 
@@ -167,6 +168,8 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan submit KEY --reviewer owner|thr_x [--dedicated-reviewer]   (owner only when the user asked to approve the plan; spawn a fresh reviewer thread for the review and pass the flag, and it is archived after it approves)",
         "  bb work-board plan notes KEY [--all]",
         "  bb work-board plan reply KEY N1 --body TEXT [--addressed]",
+        "  bb work-board plan recap-notes KEY [--all] [--json]   (the owner's notes on the Recap, in Recap order)",
+        "  bb work-board plan recap-reply KEY R1 --body TEXT [--addressed] [--json]",
         "  bb work-board plan reviews KEY",
         "Reviewer commands, from the reviewer thread only (every one takes --version N, the version you read):",
         '  bb work-board plan note KEY --version N --body TEXT [--quote TEXT [--section HEADING]] [--kind comment|remove|general]',
@@ -176,7 +179,7 @@ export function planCommands(deps: PlanCliDeps) {
         "  bb work-board plan reopen KEY N1 … --version N",
         "  bb work-board plan approve KEY --version N [--note TEXT]",
       ].join("\n"),
-      positionals: [{ name: "subcommand", description: "show, set, edit, restore, recap, log, diff, submit, notes, reply, reviews, note, feedback, dismiss, resolve, reopen or approve", variadic: true }],
+      positionals: [{ name: "subcommand", description: "show, set, edit, restore, recap, log, diff, submit, notes, reply, recap-notes, recap-reply, reviews, note, feedback, dismiss, resolve, reopen or approve", variadic: true }],
       options: common,
       run(input) {
         const [subcommand] = input.positionals.subcommand;
@@ -479,6 +482,50 @@ export function planCommands(deps: PlanCliDeps) {
           return input.options.json
             ? JSON.stringify({ note: result.note })
             : oneLine(`${task.key} ${noteLabel(number)} answered${result.note.state === "addressed" ? ` · addressed in v${result.note.addressedInVersion}` : " · not marked addressed"}`);
+        });
+      },
+    }),
+    "plan recap-notes": cliCommand({
+      summary: "The owner's notes on the Recap: the sent and answered ones by default (the ones to answer), in Recap order, with quote, kind and text",
+      positionals: [deps.keyPositional],
+      options: {
+        all: { type: "boolean", description: "Every note with its state and your reply: drafts and resolved ones too" },
+        ...common,
+      },
+      run(input) {
+        return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const { plan } = tasksRpcContract.getTaskPlan.output.parse(await domain.getTaskPlan({ taskId: task.id }));
+          const { notes, revision } = tasksRpcContract.listRecapNotes.output.parse(await domain.listRecapNotes({ taskId: task.id }));
+          // The default is what the session answers: sent notes, and answered ones it may still reply to. `--all` adds drafts and resolved ones.
+          const wanted = input.options.all ? notes : notes.filter((note) => note.state === "sent" || note.state === "addressed");
+          const ordered = orderRecapNotes(wanted, plan?.recap?.body ?? "");
+          if (input.options.json) return JSON.stringify({ taskKey: task.key, revision, notes: ordered.map(({ note, placement }) => ({ ...note, placement })) });
+          if (ordered.length === 0) return input.options.all ? `${task.key} Recap has no notes` : `${task.key} Recap has no open notes`;
+          const detail = input.options.all === true || ordered.some(({ note }) => note.state === "addressed");
+          return [buildRecapNotesBlock({ taskKey: task.key, revision, notes: ordered, detail, full: true }), "", ...recapNotesHandoffLines(task.key)].join("\n");
+        });
+      },
+    }),
+    "plan recap-reply": cliCommand({
+      summary: "Answer one of the owner's Recap notes sent to you; --addressed marks it done in the current Recap revision",
+      positionals: [deps.keyPositional, { name: "note", description: "Note number, for example R1", required: true }],
+      options: {
+        body: { type: "string", required: true, description: "What changed, or why not" },
+        addressed: { type: "boolean", description: "The current Recap revision answers this note" },
+        json: deps.jsonOption,
+      },
+      run(input, ctx) {
+        return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const number = parseRecapNoteNumber(input.positionals.note);
+          if (number === null) return fail(`"${input.positionals.note}" is not a Recap note number; use R1, R2 … as printed by \`bb work-board plan recap-notes ${task.key}\``, "invalid_value");
+          const result = unwrap(
+            tasksRpcContract.replyRecapNote.output.parse(await domain.replyRecapNote({ taskId: task.id, number, body: input.options.body, addressed: input.options.addressed === true, author: authorOf(ctx) })),
+          );
+          return input.options.json
+            ? JSON.stringify({ note: result.note })
+            : oneLine(`${task.key} ${recapNoteLabel(number)} answered${result.note.state === "addressed" ? ` · addressed in r${result.note.addressedInRevision}` : " · not marked addressed"}`);
         });
       },
     }),

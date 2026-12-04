@@ -9,6 +9,7 @@ import { attentionUiMethods } from "./attention";
 import { checksUiMethods } from "./checks";
 import { taskDateFiltersSchema } from "./task-dates.js";
 import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
+import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -1078,6 +1079,48 @@ const createPlanNoteInputSchema = z
     authorName: nonBlankStringSchema.default("You"),
   })
   .strict();
+export const recapNoteKindSchema = z.enum(RECAP_NOTE_KINDS);
+/** The owner's note on a quoted passage of one Recap revision. Numbered R1, R2 … per card; `madeOnRevision` never changes. */
+export const recapNoteSchema = z
+  .object({
+    id: idSchema,
+    taskId: idSchema,
+    number: z.number().int().min(1),
+    kind: recapNoteKindSchema,
+    exact: z.string().min(1).max(PLAN_NOTE_QUOTE_MAX),
+    prefix: z.string().max(PLAN_NOTE_CONTEXT_MAX),
+    suffix: z.string().max(PLAN_NOTE_CONTEXT_MAX),
+    madeOnRevision: z.number().int().min(1),
+    body: z.string().max(PLAN_NOTE_BODY_MAX),
+    state: planNoteStateSchema,
+    sentInRevision: z.number().int().min(1).nullable(),
+    sentAt: z.string().nullable(),
+    reply: z.string().max(PLAN_NOTE_BODY_MAX).nullable(),
+    replyBy: z.string().nullable(),
+    repliedAt: z.string().nullable(),
+    addressedInRevision: z.number().int().min(1).nullable(),
+    authorName: nonBlankStringSchema,
+    createdAt: z.string(),
+    updatedAt: z.string(),
+  })
+  .strict();
+const recapNoteResultSchema = z.discriminatedUnion("ok", [
+  z.object({ ok: z.literal(true), note: recapNoteSchema }).strict(),
+  z.object({ ok: z.literal(false), error: planNoteErrorSchema }).strict(),
+]);
+const createRecapNoteInputSchema = z
+  .object({
+    taskId: idSchema,
+    kind: recapNoteKindSchema,
+    exact: z.string().min(1).max(PLAN_NOTE_QUOTE_MAX),
+    prefix: z.string().max(PLAN_NOTE_CONTEXT_MAX).default(""),
+    suffix: z.string().max(PLAN_NOTE_CONTEXT_MAX).default(""),
+    /** The Recap revision on screen when the passage was selected; it must still be the current one. */
+    revision: z.number().int().min(1),
+    body: z.string().max(PLAN_NOTE_BODY_MAX).default(""),
+    authorName: nonBlankStringSchema.default("You"),
+  })
+  .strict();
 const planReviewResultSchema = z.discriminatedUnion("ok", [
   z
     .object({
@@ -1643,6 +1686,32 @@ export const tasksRpcContract = {
     input: z.object({ taskId: idSchema, number: z.number().int().min(1), body: z.string().max(PLAN_NOTE_BODY_MAX), addressed: z.boolean().default(false), author: planAuthorSchema }).strict(),
     output: planNoteResultSchema,
   },
+  // The owner's notes on the Recap. Only the owner writes them (the app); the session that updates the Recap lists and answers them.
+  // `token` stands for the exact set and content of the owner's drafts: sending them (with the Recap decision) must present it.
+  listRecapNotes: {
+    input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({ notes: z.array(recapNoteSchema), token: z.string(), revision: z.number().int().min(0) }).strict(),
+  },
+  createRecapNote: { input: createRecapNoteInputSchema, output: recapNoteResultSchema },
+  // Only a draft can be edited or deleted; once sent it is the record of what the session was told.
+  updateRecapNote: {
+    input: z.object({ noteId: idSchema, body: z.string().max(PLAN_NOTE_BODY_MAX) }).strict(),
+    output: recapNoteResultSchema,
+  },
+  deleteRecapNote: {
+    input: z.object({ noteId: idSchema }).strict(),
+    output: z.discriminatedUnion("ok", [z.object({ ok: z.literal(true) }).strict(), z.object({ ok: z.literal(false), error: planNoteErrorSchema }).strict()]),
+  },
+  // The owner resolves a sent or answered note, or reopens an answered or resolved one as a draft (same R-number, quote and revision).
+  setRecapNoteState: {
+    input: z.object({ noteId: idSchema, state: z.enum(["resolved", "draft"]) }).strict(),
+    output: recapNoteResultSchema,
+  },
+  // The session answers a sent or answered note; `addressed` marks it done in the current Recap revision. A person author is refused.
+  replyRecapNote: {
+    input: z.object({ taskId: idSchema, number: z.number().int().min(1), body: z.string().max(PLAN_NOTE_BODY_MAX), addressed: z.boolean().default(false), author: planAuthorSchema }).strict(),
+    output: recapNoteResultSchema,
+  },
   sendPlanFeedback: {
     input: z.object({ taskId: idSchema, author: planAuthorSchema }).strict(),
     output: planReviewResultSchema,
@@ -1673,11 +1742,29 @@ export const tasksRpcContract = {
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
   },
-  // The owner asks for changes to a revision of the Recap; the comment is required and lands on the card, and the lead is told.
+  // The owner asks for changes to a revision of the Recap; the comment lands on the card, and the lead is told. With `notes` his drafts of Recap
+  // notes go in the same decision (token and the ordered ids of exactly the drafts he saw): then the comment may be empty. `baselineRevision`
+  // is the revision the displayed diff was against; with the revision it is the displayed pair. An identical repeat returns the first outcome.
   requestPlanRecapChanges: {
-    input: z.object({ taskId: idSchema, revision: z.number().int().min(1), comment: z.string(), author: planAuthorSchema }).strict(),
+    input: z
+      .object({
+        taskId: idSchema,
+        revision: z.number().int().min(1),
+        baselineRevision: z.number().int().min(1).nullable().optional(),
+        comment: z.string(),
+        notes: z.object({ token: z.string().min(1).max(200), ids: z.array(idSchema).max(500) }).strict().optional(),
+        author: planAuthorSchema,
+      })
+      .strict(),
     output: z.discriminatedUnion("ok", [
-      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema }).strict(),
+      z
+        .object({
+          ok: z.literal(true),
+          plan: taskPlanHeadSchema,
+          // Set when notes were sent (or an identical send was repeated): their R-numbers in Recap order, whether this is a repeat, and the delivery of the first send.
+          sent: z.object({ numbers: z.array(z.number().int().min(1)), replayed: z.boolean(), delivery: z.enum(["pending", "sent", "failed", "no_thread"]) }).strict().nullable().default(null),
+        })
+        .strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
   },
@@ -2058,6 +2145,8 @@ export type PlanReview = z.infer<typeof planReviewSchema>;
 export type PlanNote = z.infer<typeof planNoteSchema>;
 export type PlanNoteCounts = z.infer<typeof planNoteCountsSchema>;
 export type CreatePlanNoteInput = z.input<typeof createPlanNoteInputSchema>;
+export type RecapNote = z.infer<typeof recapNoteSchema>;
+export type CreateRecapNoteInput = z.input<typeof createRecapNoteInputSchema>;
 export type SaveTaskPlanInput = z.infer<typeof savePlanInputSchema>;
 export type TaskThread = z.infer<typeof taskThreadSchema>;
 export type ThreadHealth = z.infer<typeof threadHealthSchema>;

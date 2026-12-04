@@ -35,6 +35,7 @@ import { createStructuredStore } from "../structured/store";
 import { checkFlow } from "../shared/check-flow";
 import { createPlanStore } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
+import { createRecapNoteStore, sendReceiptKey } from "../plans/recap-notes";
 import { createGitSyncStore } from "../git-sync/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { startManualPause } from "../pause/store";
@@ -3161,4 +3162,108 @@ it("omits the deployment branch selection from archives and keeps the local valu
   git.setConfig(f.project.id, { ...config, postMergeBranches: ["release/stable"] });
   await importProject(f.bb, f.store, out, true);
   expect(git.config(f.project.id)).toMatchObject({ postMergeBranches: ["release/stable"], postMergeWorkflows: ["Publish"] });
+});
+
+describe("Recap notes in an archive", () => {
+  const author = { kind: "agent" as const, threadId: "thr_plan", name: "agent (thr_plan)" };
+  async function withNotes() {
+    const source = await seed();
+    source.store.tasks.updateProject(source.project.id, { strictPlanning: "on" });
+    const db = source.bb.storage.database();
+    const plans = createPlanStore(db, source.store.tasks);
+    plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nSteps.", summary: "First", author } as Parameters<typeof plans.save>[0]);
+    plans.setRecap(source.task.id, "You get one table.\n\nOut of scope: the UI.", author);
+    const notes = createRecapNoteStore(db, source.store.tasks);
+    const first = notes.create({ taskId: source.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    notes.create({ taskId: source.task.id, kind: "remove", exact: "the UI", prefix: "scope: ", suffix: ".", revision: 1, body: "", authorName: "You" });
+    const ids = [first.id];
+    const key = sendReceiptKey({ pair: [1, null], token: notes.list(source.task.id).token, ids: [first.id, notes.capture(source.task.id)[1]!.id], comment: null });
+    db.transaction(() => {
+      notes.commitSend(source.task.id, { revision: 1, token: notes.list(source.task.id).token, ids: notes.capture(source.task.id).map((note) => note.id) });
+      notes.saveReceipt(source.task.id, key, "{}");
+    })();
+    void ids;
+    notes.reply({ taskId: source.task.id, number: 1, body: "Shortened.", addressed: true, author });
+    const out = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, out);
+    const recordPath = join(out, "tasks", `${source.task.id}.json`);
+    return { ...source, out, notes, db, manifestPath: join(out, "project.json"), recordPath, record: async () => JSON.parse(await readFile(recordPath, "utf8")), manifest: async () => JSON.parse(await readFile(join(out, "project.json"), "utf8")) };
+  }
+
+  it("writes v36 only where a card has notes, without receipts, and round-trips them", async () => {
+    const f = await withNotes();
+    expect(await f.manifest()).toMatchObject({ version: 36 });
+    const record = await f.record();
+    expect(record.recapNotes).toHaveLength(2);
+    expect(JSON.stringify(record)).not.toContain("receipt");
+    const target = setup();
+    await importProject(target.bb, target.store, f.out, false);
+    const imported = createRecapNoteStore(target.bb.storage.database(), target.store.tasks).capture(f.task.id);
+    expect(imported).toEqual(f.notes.capture(f.task.id));
+    expect(imported.map((note) => note.state)).toEqual(["addressed", "sent"]);
+    // An import never replays a send: no receipt arrives.
+    expect(target.bb.storage.database().prepare("SELECT COUNT(*) AS n FROM task_recap_send_receipts").get()).toEqual({ n: 0 });
+    // A project without notes keeps its older version and writes no field.
+    const plain = await seed();
+    const again = join(await directory(), "snapshot");
+    await exportProject(plain.bb, plain.store, plain.project.id, again);
+    expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+    expect(JSON.parse(await readFile(join(again, "tasks", `${plain.task.id}.json`), "utf8"))).not.toHaveProperty("recapNotes");
+  });
+
+  it("refuses the field in an older format and inconsistent records, importing nothing", async () => {
+    const f = await withNotes();
+    const record = await f.record();
+    const manifest = await f.manifest();
+    const note = record.recapNotes[0];
+    const attempts: Array<[string, () => Promise<void>, RegExp]> = [
+      ["v35", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 35 })); }, /require archive v36/],
+      ["revision beyond the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, madeOnRevision: 5 }, record.recapNotes[1]] })); }, /does not have/],
+      ["duplicate number", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [note, { ...record.recapNotes[1], number: 1 }] })); }, /appears twice/],
+      ["duplicate id", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [note, { ...record.recapNotes[1], id: note.id }] })); }, /appears twice/],
+      ["draft with a send record", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, state: "draft" }, record.recapNotes[1]] })); }, /draft/],
+      ["sent without a send record", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...record.recapNotes[1], sentInRevision: null, sentAt: null }, note] })); }, /sent/],
+      ["no plan", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: null })); }, /need a plan/],
+      ["a secret", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, body: `leak ghp_${"a".repeat(36)}` }, record.recapNotes[1]] })); }, /ghp|secret|GitHub/i],
+    ];
+    for (const [name, change, message] of attempts) {
+      await writeFile(f.manifestPath, jsonText(manifest));
+      await writeFile(f.recordPath, jsonText(record));
+      await change();
+      const target = setup();
+      await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+      expect(target.store.tasks.listProjects(), name).toEqual([]);
+    }
+  });
+
+  it("merges: a differing local set is a conflict without --overwrite and is replaced with it; an older snapshot leaves local notes alone", async () => {
+    const f = await withNotes();
+    const before = JSON.stringify(f.notes.capture(f.task.id));
+    f.db.prepare("UPDATE task_recap_notes SET body = 'Changed locally.' WHERE number = 1").run();
+    await expect(importProject(f.bb, f.store, f.out, false)).rejects.toThrow(/Recap notes .* --overwrite/);
+    expect(f.notes.capture(f.task.id)[0]!.body).toBe("Changed locally.");
+    await importProject(f.bb, f.store, f.out, true);
+    expect(JSON.stringify(f.notes.capture(f.task.id))).toBe(before);
+    // A v35 snapshot (no Recap notes) imported over the same project keeps them.
+    const manifest = await f.manifest();
+    const record = await f.record();
+    const { recapNotes: _dropped, ...rest } = record;
+    await writeFile(f.manifestPath, jsonText({ ...manifest, version: 35 }));
+    await writeFile(f.recordPath, jsonText(rest));
+    await importProject(f.bb, f.store, f.out, true);
+    expect(JSON.stringify(f.notes.capture(f.task.id))).toBe(before);
+  });
+
+  it("refuses a snapshot whose plan would replace the Recap the local notes were written on", async () => {
+    const f = await withNotes();
+    const manifest = await f.manifest();
+    const record = await f.record();
+    const { recapNotes: _dropped, ...rest } = record;
+    const plan = { ...rest.plan, recapBody: "Entirely new.", recapRevision: 1, recapAckRevision: null, recapAckAt: null, recapAckBy: null };
+    // The same revision count keeps the notes valid; a snapshot with no Recap at all does not.
+    await writeFile(f.manifestPath, jsonText({ ...manifest, version: 35 }));
+    await writeFile(f.recordPath, jsonText({ ...rest, plan: { ...plan, recapBody: null, recapRevision: 0, recapUpdatedAt: null, recapUpdatedBy: null } }));
+    await expect(importProject(f.bb, f.store, f.out, true)).rejects.toThrow(/would replace the Recap/);
+    expect(f.notes.capture(f.task.id)).toHaveLength(2);
+  });
 });

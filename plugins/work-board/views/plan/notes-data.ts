@@ -19,16 +19,16 @@ export function usePlanNotes(taskId: string | null) {
  * Where each anchored note is in the text on screen; null for a note whose quote is not there (unanchored).
  * The whole result is null while the body is not rendered, so nothing is called unanchored by mistake.
  */
-export function usePlacements(notes: readonly PlanNote[], bodyText: string, ready: boolean): ReadonlyMap<string, TextSpan | null> | null {
+export function usePlacements(notes: readonly PlanNote[], bodyText: string, ready: boolean, strict = false): ReadonlyMap<string, TextSpan | null> | null {
   return useMemo(() => {
     if (!ready || bodyText === "") return null;
     const text = fold(bodyText);
     return new Map(
       notes.flatMap((note): Array<[string, TextSpan | null]> =>
-        note.kind === "general" || note.exact === null ? [] : [[note.id, resolveAnchor(text, { exact: note.exact, prefix: note.prefix ?? "", suffix: note.suffix ?? "" })]],
+        note.kind === "general" || note.exact === null ? [] : [[note.id, resolveAnchor(text, { exact: note.exact, prefix: note.prefix ?? "", suffix: note.suffix ?? "" }, { strict })]],
       ),
     );
-  }, [notes, bodyText, ready]);
+  }, [notes, bodyText, ready, strict]);
 }
 
 export type Outcome<T = object> = ({ ok: true } & T) | { ok: false; message: string };

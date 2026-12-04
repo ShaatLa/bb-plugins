@@ -2,6 +2,7 @@ import { archivedGitSyncConfigSchema, prLinkSchema, prIdentity } from "../shared
 import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
+import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
 import {
   attachmentSchema,
   commentSchema,
@@ -20,6 +21,7 @@ import {
   planStateSchema,
   planVersionSchema,
   planNoteSchema,
+  recapNoteSchema,
   planReviewerSchema,
   planReviewSchema,
 } from "../shared/contract";
@@ -69,6 +71,7 @@ export const archiveProjectSchema = z
       z.literal(33),
       z.literal(34),
       z.literal(35),
+      z.literal(36),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -143,6 +146,8 @@ export const archivePlanSchema = z
 
 /** v19: a note on the plan (v20 adds who wrote it); the task record that holds it replaces `taskId`. */
 export const archivePlanNoteSchema = planNoteSchema.omit({ taskId: true });
+/** v34: an owner's note on the Recap; written only for a card that has some. */
+export const archiveRecapNoteSchema = recapNoteSchema.omit({ taskId: true });
 
 export const archiveTaskSchema = z
   .object({
@@ -161,6 +166,8 @@ export const archiveTaskSchema = z
     plan: archivePlanSchema.nullable().optional(),
     /** v19: the owner's notes on the plan, by number. */
     planNotes: z.array(archivePlanNoteSchema).optional(),
+    /** v34: the owner's notes on the Recap, by number; absent for a card with none. Send receipts are local and never exported. */
+    recapNotes: z.array(archiveRecapNoteSchema).optional(),
     /** v20: every review attempt of the plan, oldest first. */
     planReviews: z.array(planReviewSchema).optional(),
     attachments: z.array(
@@ -348,6 +355,12 @@ export function validateArchive(archive: ProjectArchive): void {
       unique(record.planNotes.map((note) => note.id), "plan note");
       if (record.planNotes.some((note) => note.madeOnVersion > record.plan!.version || (note.sentInVersion ?? 0) > record.plan!.version))
         throw new Error(`Plan notes of ${record.task.id} refer to a version the plan does not have`);
+    }
+    if (manifest.version < RECAP_NOTES_ARCHIVE_VERSION && record.recapNotes !== undefined) throw new Error(`Recap notes require archive v${RECAP_NOTES_ARCHIVE_VERSION}`);
+    if (record.recapNotes !== undefined) {
+      if (!record.plan) throw new Error(`Recap notes of ${record.task.id} need a plan`);
+      const problem = recapNoteRecordProblem(record.recapNotes, record.plan.recapRevision ?? 0);
+      if (problem) throw new Error(`Recap notes of ${record.task.id}: ${problem}`);
     }
     if (record.plan) {
       const { versions } = record.plan;

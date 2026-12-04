@@ -3,6 +3,8 @@ import { removeExemption } from "../plan-exemption/record";
 import type { TasksStore } from "../db";
 import { RECAP_MAX_BYTES, type PlanAuthor, type PlanRecap, type PlanReview, type PlanVersion, type SaveTaskPlanInput, type TaskPlanHead } from "../shared/contract";
 import { assertNoSecrets } from "../shared/secret-guard.js";
+import { recapNotesHistoryText } from "../shared/recap-notes";
+import type { RecapNoteStore } from "./recap-notes";
 import { isNotStarted } from "../shared/status-roles";
 import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
@@ -268,7 +270,7 @@ export function deriveApprovedVersions(
   return { approvedVersion: latest?.version ?? null, approvedAt: latest?.decidedAt ?? null, firstApprovedVersion: lowest };
 }
 
-export function createPlanStore(db: Database, tasks: TasksStore) {
+export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: RecapNoteStore) {
   function requireTask(taskId: string) {
     const task = tasks.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
@@ -601,6 +603,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       if (held !== baseline)
         throw new PlanError("stale_recap", `The Recap of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${baseline === null ? "none" : `r${baseline}`}. Read it again before acknowledging.`);
     }
+    // Drafts of Recap notes (any revision, Unanchored ones too) would never reach the session once approved: send or delete them first.
+    const drafts = db.prepare<[string], { count: number }>("SELECT COUNT(*) AS count FROM task_recap_notes WHERE task_id = ? AND state = 'draft'").get(taskId)!.count;
+    if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${drafts} Recap note draft${drafts === 1 ? "" : "s"} not sent yet; send ${drafts === 1 ? "it" : "them"} with the request for changes, or delete ${drafts === 1 ? "it" : "them"}, before approving`);
     const gateOn = gateOnFor(task.projectId);
     if (gateOn && row.state !== "approved")
       throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Recap after the critic approved the plan.`);
@@ -624,14 +629,40 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
    * The owner asks for changes to a revision of the Recap, with a comment that lands on the card in the same transaction. Same refusals as an
    * approval for an agent or a stale revision; the comment must not be blank or hold a secret. An objection to a revision he approved takes
    * that approval back: the revision blocks until a fresh Approve. The same comment twice changes nothing; another comment corrects the first.
+   *
+   * With `notes` the owner's drafts of Recap notes go with it, in the same transaction (a request with notes needs no comment). `baseline` is
+   * the baseline revision the displayed diff was against, checked like Approve's. The order is fixed: the revision and the displayed pair, then
+   * the receipt of an identical earlier send (answered before any live draft is looked at, so a retry after a success never fails on the drafts
+   * it already sent), then the comment, then the drafts: the token and exactly the live ids, in the order shown. Nothing changes on a refusal.
+   * `sent` is set when notes were involved: the notes as they were sent (in Recap order), the receipt key and whether this is a repeat.
    */
-  const requestRecapChanges = db.transaction((taskId: string, revision: number, text: string, by: PlanAuthor) => {
+  const requestRecapChanges = db.transaction((taskId: string, revision: number, text: string, by: PlanAuthor, options: { baseline?: number | null; notes?: { token: string; ids: readonly string[] } } = {}) => {
     const { task, row } = ownerRecapRow(taskId, revision, by, "comments on");
+    if (options.baseline !== undefined) {
+      const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
+      if (held !== options.baseline)
+        throw new PlanError("stale_recap", `The Recap of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${options.baseline === null ? "none" : `r${options.baseline}`}. Read it again before sending your comment.`);
+    }
     const body = text.trim();
-    if (!body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Recap`);
+    const live = options.notes && options.notes.ids.length > 0 ? options.notes : null;
+    if (live && !recapNotes) throw new Error("Recap notes are not available in this plan store");
+    if (!live && !body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Recap${options.notes ? ", or send at least one note" : ""}`);
     if (body.length > CHANGES_COMMENT_MAX) throw new PlanError("plan_invalid", `The comment is ${body.length} characters; at most ${CHANGES_COMMENT_MAX}`);
     assertNoSecrets(body, "recap comment");
-    if (row.recap_changes_revision === revision && row.recap_changes_comment === body) return { plan: headOf(row), changed: false, comment: body };
+    const key = live && recapNotes ? recapNotes.sendKey({ pair: [revision, options.baseline ?? null], token: live.token, ids: live.ids, comment: body || null }) : null;
+    if (live && recapNotes && key) {
+      const receipt = recapNotes.findReceipt(taskId, key);
+      if (receipt) {
+        const first = recapNotes.receiptNotes(taskId, receipt);
+        return { plan: headOf(row), changed: false, comment: row.recap_changes_revision === revision ? row.recap_changes_comment ?? body : body, sent: { notes: first, key, replayed: true as const, delivery: receipt.delivery } };
+      }
+    }
+    // A request that names notes states the drafts it saw, even none: they must be exactly the live ones.
+    const sentNotes = recapNotes && options.notes ? recapNotes.commitSend(taskId, { revision, token: options.notes.token, ids: options.notes.ids }) : null;
+    if (!live && row.recap_changes_revision === revision && row.recap_changes_comment === body) return { plan: headOf(row), changed: false, comment: body, sent: null };
+    const kept = sentNotes && sentNotes.length > 0 ? recapNotesHistoryText(revision, sentNotes) : null;
+    // A request with only notes still records an objection with a line: the archive and the owner's view need a non-blank comment.
+    const stored = body || kept || "";
     const now = new Date().toISOString();
     db.prepare(
       `UPDATE task_plans SET recap_changes_revision = ?, recap_changes_comment = ?, recap_changes_at = ?, recap_changes_by = ?,
@@ -639,9 +670,14 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
          recap_gate_approved_at = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_at END,
          recap_gate_approved_by = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_by END
        WHERE task_id = ?`,
-    ).run(revision, body, now, by.name, revision, revision, revision, taskId);
-    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Recap r${revision}: changes needed\n\n${body}` });
-    return { plan: headOf(planRow(taskId)!), changed: true, comment: body };
+    ).run(revision, stored, now, by.name, revision, revision, revision, taskId);
+    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Recap r${revision}: changes needed${body ? `\n\n${body}` : ""}${kept ? `\n\n${kept}` : ""}` });
+    let sent = null;
+    if (live && recapNotes && key && sentNotes) {
+      recapNotes.saveReceipt(taskId, key, JSON.stringify({ ids: sentNotes.map((note) => note.id), comment: body || null }));
+      sent = { notes: sentNotes, key, replayed: false as const, delivery: "pending" as const };
+    }
+    return { plan: headOf(planRow(taskId)!), changed: true, comment: stored, sent };
   });
 
   /** Review attempts without the planning check, for export and import. */

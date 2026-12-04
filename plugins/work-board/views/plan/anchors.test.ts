@@ -2,7 +2,7 @@
 import { describe, expect, it } from "vitest";
 import { parseHeadings } from "../../shared/plan";
 import { resolveAnchor } from "../../shared/plan-anchor";
-import { anchorOfRange, headingPathAt, rangeOfSpan, textOf, textOffsetOf } from "./anchors";
+import { anchorOfRange, headingPathAt, rangeOfFolded, rangeOfSpan, textOf, textOffsetOf } from "./anchors";
 
 function render(html: string) {
   const root = document.createElement("div");
@@ -62,5 +62,79 @@ describe("DOM anchoring", () => {
     expect(rangeOfSpan(root, span)!.toString()).toBe("first bold step");
     expect(rangeOfSpan(root, { start: 0, end: 4 })!.toString()).toBe("Plan");
     expect(rangeOfSpan(root, { start: 5, end: 9999 })).toBeNull();
+  });
+
+  it("leaves deleted text and controls out of the plain text and refuses a selection that reaches into them", () => {
+    const root = render('<p>Keep this <del data-wb-no-anchor="">removed words</del> and that.</p><button data-wb-no-anchor="">Expand</button><p>Last line.</p>');
+    expect(textOf(root)).toBe("Keep this  and that.Last line.");
+    const first = root.querySelector("p")!;
+    const inside = document.createRange();
+    inside.setStart(first.firstChild!, 0);
+    inside.setEnd(first.lastChild!, 5);
+    expect(anchorOfRange(root, inside, [], [])).toBeNull();
+    const clean = document.createRange();
+    clean.setStart(first.lastChild!, 1);
+    clean.setEnd(first.lastChild!, 5);
+    expect(anchorOfRange(root, clean, [], [])?.anchor.exact).toBe("and");
+    const last = root.querySelectorAll("p")[1]!.firstChild!;
+    const span = rangeOfSpan(root, { start: 20, end: 24 })!;
+    expect(span.startContainer).toBe(last);
+    const control = document.createRange();
+    control.selectNodeContents(root.querySelector("button")!);
+    expect(anchorOfRange(root, control, [], [])).toBeNull();
+  });
+
+  describe("mapping a placed passage onto a page that renders the text differently", () => {
+    const folded = (text: string) => text.replace(/[^\p{L}\p{N}\p{M}]/gu, "");
+    const quote = (text: string, word: string, nth = 0) => {
+      let at = -1;
+      for (let n = 0; n <= nth; n++) at = text.indexOf(word, at + 1);
+      const start = folded(text.slice(0, at)).length;
+      return { from: start, to: start + folded(word).length };
+    };
+
+    it("carries the position over when the page shows the same text", () => {
+      const text = "one two one three";
+      const { from, to } = quote(text, "one", 1);
+      const range = rangeOfFolded(render(`<p>one two <b>one</b> three</p>`), folded(text), from, to);
+      expect(range?.toString()).toBe("one");
+      expect(range?.startContainer.parentElement?.tagName).toBe("B");
+    });
+
+    it("finds a passage by its intact surroundings when the text differs elsewhere, from either one side or both", () => {
+      const projection = "Intro text here. Alpha beta gamma delta. Later: one needle here, then more words follow after it ends well enough.";
+      const needle = quote(projection, "needle");
+      // The start differs (an autolink rendered); the sentence around the needle is intact on both sides.
+      const both = rangeOfFolded(render("<p>Intro https://example.com/page text here. Alpha beta gamma delta. Later: one <i>needle</i> here, then more words follow after it ends well enough.</p>"), folded(projection), needle.from, needle.to);
+      expect(both?.toString()).toBe("needle");
+      // Only the text before the passage is intact: the end differs.
+      const beforeOnly = rangeOfFolded(render("<p>Intro text here. Alpha beta gamma delta. Later: one needle here, then something else entirely.</p>"), folded(projection), needle.from, needle.to);
+      expect(beforeOnly?.toString()).toBe("needle");
+      // Only the text after it is intact: the start differs.
+      const afterOnly = rangeOfFolded(render("<p>A different opening altogether, one needle here, then more words follow after it ends well enough.</p>"), folded(projection), needle.from, needle.to);
+      expect(afterOnly?.toString()).toBe("needle");
+    });
+
+    it("maps nothing for a repeated passage when the page has as many occurrences but none with the passage's own surroundings", () => {
+      // The projection has the quote twice; the page also twice, but one occurrence was dropped from the rendering and another added elsewhere.
+      const projection = "AAAA qq BBBB. CCCC qq DDDD.";
+      const second = quote(projection, "qq", 1);
+      const page = render("<p>AAAA qq XXXX. YYYY qq ZZZZ.</p>");
+      expect(folded(page.textContent!).match(/qq/g)).toHaveLength(2);
+      expect(rangeOfFolded(page, folded(projection), second.from, second.to)).toBeNull();
+      // The first occurrence keeps its intact start on the page, and that start picks out one occurrence in both texts: that is evidence.
+      const first = quote(projection, "qq", 0);
+      const range = rangeOfFolded(page, folded(projection), first.from, first.to);
+      expect(range?.toString()).toBe("qq");
+      expect(range?.startOffset).toBe("AAAA ".length);
+    });
+
+    it("maps nothing when two kinds of evidence point at different places", () => {
+      const projection = "AAAA qq BBBB. CCCC qq DDDD.";
+      const first = quote(projection, "qq", 0);
+      // The text before the first occurrence is intact on the page at the first one; the text after it is intact only at the second one.
+      const page = render("<p>AAAA qq XXXX. EEEE qq BBBB. CCCC qq DDDD.</p>");
+      expect(rangeOfFolded(page, folded(projection), first.from, first.to)).toBeNull();
+    });
   });
 });

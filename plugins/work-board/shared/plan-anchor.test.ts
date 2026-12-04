@@ -83,3 +83,20 @@ describe("markdownPlainText", () => {
     expect(text).not.toContain("```");
   });
 });
+
+describe("strict anchoring (Recap notes)", () => {
+  const text = "Alpha one. Shared line. Beta two. Shared line. Gamma three.";
+  const anchor = (prefix: string, suffix: string) => ({ exact: "Shared line.", prefix, suffix });
+  it("takes a single occurrence as it is, and a duplicate only by its exact context", () => {
+    expect(resolveAnchor("Only Shared line. here", anchor("", ""), { strict: true })).not.toBeNull();
+    const second = resolveAnchor(text, anchor("Beta two. ", " Gamma three."), { strict: true })!;
+    expect(text.slice(second.start, second.end)).toBe("Shared line.");
+    expect(second.start).toBe(text.lastIndexOf("Shared line."));
+    // The loose resolver would pick the better-matching one; strict refuses a context that matches neither exactly.
+    expect(resolveAnchor(text, anchor("Beta", " Gamma"), { strict: false })).not.toBeNull();
+    expect(resolveAnchor(text, anchor("Beta", " Gamma"), { strict: true })).toBeNull();
+    // Two identical surroundings are ambiguous.
+    expect(resolveAnchor("Same. Dup. Same. Dup. Same.", { exact: "Dup.", prefix: "Same. ", suffix: " Same." }, { strict: true })).toBeNull();
+    expect(resolveAnchor(text, anchor("", ""), { strict: true })).toBeNull();
+  });
+});

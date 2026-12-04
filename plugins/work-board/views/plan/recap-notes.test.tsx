@@ -1,0 +1,459 @@
+// @vitest-environment jsdom
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
+import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
+import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
+import type { RecapNote } from "../../shared/contract";
+import { createPlanStore } from "../../plans/store";
+import { createRecapNoteStore } from "../../plans/recap-notes";
+import { orderRecapNotes } from "../../shared/recap-notes";
+import { AGENT, setupPlanHost } from "./test-setup";
+
+window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
+const app = await loadPluginApp(() => import("../../app"));
+const harnesses: FakePluginHarness[] = [];
+afterEach(async () => {
+  cleanup();
+  vi.restoreAllMocks();
+  window.getSelection()?.removeAllRanges();
+  await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
+});
+
+const RECAP = "You get one table.\n\nOut of scope: the UI.\n\nAssumption: the data is small.";
+
+async function strictHost() {
+  const host = setupPlanHost(harnesses);
+  host.store.tasks.updateProject(host.project.id, { strictPlanning: "on" });
+  await host.save({ baseVersion: 0, body: "# Plan\n\n## Steps\n- one\n", summary: "Plan" });
+  const plans = createPlanStore(host.db, host.store.tasks);
+  plans.setRecap(host.task.id, RECAP, AGENT);
+  const notes = createRecapNoteStore(host.db, host.store.tasks);
+  return { ...host, plans, notes };
+}
+type Host = Awaited<ReturnType<typeof strictHost>>;
+const card = (host: Host) => renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1" }, { rpc: host.rpc, experimental_panel: { openTab: () => true } });
+const tab = (host: Host) => renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc: host.rpc });
+const refresh = (slot: ReturnType<typeof card>, host: Host) => slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
+const recapOf = async (slot: ReturnType<typeof card>) => within(await slot.findByTestId("recap-block"));
+
+/** Selects `text` inside the rendered Recap, as a pointer drag would. */
+function select(slot: { container: HTMLElement }, text: string, scope = '[data-testid="recap-block"]') {
+  const root = slot.container.querySelector(scope)!;
+  const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+  for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+    const at = node.data.indexOf(text);
+    if (at === -1) continue;
+    const range = document.createRange();
+    range.setStart(node, at);
+    range.setEnd(node, at + text.length);
+    const selection = window.getSelection()!;
+    selection.removeAllRanges();
+    selection.addRange(range);
+    act(() => void document.dispatchEvent(new Event("selectionchange")));
+    return;
+  }
+  throw new Error(`"${text}" is not in the Recap`);
+}
+/** A note whose passage is no longer on the Recap (the store refuses to create one): written as a note that was made earlier would be. */
+function seedLost(host: Host, note: { exact: string; prefix?: string; suffix?: string; revision: number; body: string }) {
+  const number = (host.db.prepare("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM task_recap_notes WHERE task_id = ?").get(host.task.id) as { next: number }).next;
+  const now = new Date().toISOString();
+  host.db
+    .prepare("INSERT INTO task_recap_notes (id, task_id, number, kind, exact, prefix, suffix, made_on_revision, body, state, author_name, created_at, updated_at) VALUES (?, ?, ?, 'comment', ?, ?, ?, ?, ?, 'draft', 'You', ?, ?)")
+    .run(`01HZZZZZZZZZZZZZZZZZZZZZ${String(number).padStart(2, "0")}`, host.task.id, number, note.exact, note.prefix ?? "", note.suffix ?? "", note.revision, note.body, now, now);
+}
+const stored = (host: Host) => host.notes.list(host.task.id).notes as RecapNote[];
+
+describe("notes on the Recap", () => {
+  for (const [name, open] of [["Plan card", card], ["Plan tab", tab]] as const) {
+    it(`leaves a comment on a selection in the ${name} and blocks Approve until the draft is gone`, async () => {
+      const host = await strictHost();
+      const slot = open(host);
+      const recap = await recapOf(slot);
+      await recap.findByText(/one table/);
+      expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+      select(slot, "one table");
+      const toolbar = await slot.findByRole("toolbar", { name: "Note on selection" });
+      fireEvent.click(within(toolbar).getByRole("button", { name: "Comment" }));
+      const dialog = await slot.findByRole("dialog", { name: "Add note" });
+      fireEvent.change(within(dialog).getByRole("textbox", { name: "Note" }), { target: { value: "Why only one?" } });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Add note" }));
+      const item = await waitFor(() => recap.getByText("Why only one?").closest("li")!);
+      expect(within(item).getByText("R1")).toBeTruthy();
+      expect(within(item).getByText("Draft")).toBeTruthy();
+      expect(within(item).getByText("“one table”")).toBeTruthy();
+      expect(within(item).queryByText("Unanchored")).toBeNull();
+      expect(stored(host)[0]).toMatchObject({ kind: "comment", exact: "one table", madeOnRevision: 1, state: "draft", body: "Why only one?" });
+      // Approving is refused while a draft is unsent, in the UI and (see the store tests) in the RPC.
+      await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
+      expect(recap.getByText(/1 draft note not sent yet/).textContent).toMatch(/send it with Changes needed or delete it before approving/);
+      fireEvent.click(within(item).getByRole("button", { name: "Delete R1" }));
+      await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));
+      expect(recap.queryByText(/draft note not sent yet/)).toBeNull();
+    });
+  }
+
+  it("makes a Remove note with an optional reason", async () => {
+    const host = await strictHost();
+    const slot = card(host);
+    await (await recapOf(slot)).findByText(/one table/);
+    select(slot, "the UI");
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
+    const reason = await slot.findByRole("textbox", { name: "Reason for R1 (optional)" });
+    expect(stored(host)[0]).toMatchObject({ kind: "remove", exact: "the UI", body: "" });
+    fireEvent.click(within(reason.closest("li")!).getByRole("button", { name: "Save" }));
+    await waitFor(() => expect(slot.queryByRole("textbox", { name: "Reason for R1 (optional)" })).toBeNull());
+  });
+
+  it("marks a note whose quote left the Recap, or is ambiguous, Unanchored and keeps its revision", async () => {
+    const host = await strictHost();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Present", authorName: "You" });
+    seedLost(host, { exact: "gone words", revision: 1, body: "Gone" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    const items = async () => (await waitFor(() => { const all = recap.getAllByRole("listitem"); expect(all).toHaveLength(2); return all; })).map((item) => within(item));
+    let [present, gone] = await items();
+    await waitFor(() => expect(gone!.getByText("Unanchored")).toBeTruthy());
+    expect(present!.queryByText("Unanchored")).toBeNull();
+    // A revised Recap with the quote twice and a different surrounding: still unplaced, never guessed.
+    host.plans.setRecap(host.task.id, "A one table here. Another one table there.", AGENT);
+    await refresh(slot, host);
+    await waitFor(() => expect(within(recap.getAllByRole("listitem")[0]!).getByText("Unanchored")).toBeTruthy());
+    [present, gone] = await items();
+    expect(present!.getByText("Unanchored")).toBeTruthy();
+    expect(stored(host)[0]).toMatchObject({ madeOnRevision: 1, exact: "one table" });
+  });
+
+  it("keeps the toolbar away from a folded, acknowledged Recap until it is opened, and from an archived card", async () => {
+    const host = await strictHost();
+    host.plans.acknowledgeRecap(host.task.id, 1, { kind: "person", threadId: null, name: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-badge");
+    select(slot, "one table");
+    expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+    fireEvent.click(recap.getByRole("button", { expanded: false }));
+    select(slot, "one table");
+    expect(await slot.findByRole("toolbar", { name: "Note on selection" })).toBeTruthy();
+    cleanup();
+    host.store.tasks.updateTask(host.task.id, { status: "done" });
+    host.store.tasks.setTaskArchived(host.task.id, true);
+    const archived = card(host);
+    const block = await recapOf(archived);
+    fireEvent.click(block.getByRole("button", { expanded: false }));
+    select(archived, "one table");
+    expect(archived.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+  });
+
+  it("shows sent and addressed notes with the session's reply and lets the owner reopen one as a draft", async () => {
+    const host = await strictHost();
+    const note = host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    host.db.transaction(() => host.notes.commitSend(host.task.id, { revision: 1, token: host.notes.list(host.task.id).token, ids: [note.id] }))();
+    host.notes.reply({ taskId: host.task.id, number: 1, body: "Shortened it.", addressed: true, author: AGENT });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    const item = await waitFor(() => recap.getByText("Shortened it.").closest("li")!);
+    expect(within(item).getByText("Addressed")).toBeTruthy();
+    expect(within(item).getByText(/addressed in r1/)).toBeTruthy();
+    fireEvent.click(within(item).getByRole("button", { name: "Reopen R1" }));
+    await waitFor(() => expect(within(recap.getByRole("listitem")).getByText("Draft")).toBeTruthy());
+    expect(stored(host)[0]).toMatchObject({ state: "draft", number: 1, madeOnRevision: 1, sentInRevision: null });
+    await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
+  });
+  it("sends the drafts with Changes needed in the order shown, with or without a comment, and a repeat sends nothing more", async () => {
+    const host = await strictHost();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "the data is small", prefix: "Assumption: ", suffix: ".", revision: 1, body: "Small how?", authorName: "You" });
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByText("Small how?");
+    fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+    // Notes alone are enough: no comment is needed, and the box says what goes with the request.
+    expect((await recap.findByTestId("recap-drafts-send")).textContent).toBe("2 draft notes will be sent with it");
+    const send = recap.getByRole("button", { name: "Send" }) as HTMLButtonElement;
+    await waitFor(() => expect(send.disabled).toBe(false));
+    fireEvent.click(send);
+    await waitFor(() => expect(stored(host).map((note) => note.state)).toEqual(["sent", "sent"]));
+    // R2 ("one table") comes first in the Recap, then R1: the receipt keeps the ids in the order sent.
+    const receipts = () => host.db.prepare("SELECT outcome FROM task_recap_send_receipts").all() as Array<{ outcome: string }>;
+    expect(receipts().map((receipt) => JSON.parse(receipt.outcome))).toEqual([{ ids: [stored(host)[1]!.id, stored(host)[0]!.id], comment: null }]);
+    expect(stored(host)[0]).toMatchObject({ sentInRevision: 1 });
+    await refresh(slot, host);
+    await waitFor(() => expect(recap.queryByText(/draft notes? not sent yet/)).toBeNull());
+    // No drafts left: the next Changes needed is a plain comment and needs one.
+    fireEvent.click(await recap.findByRole("button", { name: "Changes needed" }));
+    expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
+    expect((recap.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
+    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Recap" }), { target: { value: "And cut the UI." } });
+    fireEvent.click(recap.getByRole("button", { name: "Send" }));
+    await waitFor(() => expect((host.db.prepare("SELECT recap_changes_comment AS comment FROM task_plans").get() as { comment: string }).comment).toBe("And cut the UI."));
+    expect(receipts()).toHaveLength(1);
+  });
+
+  it("shows a refused send as a message and keeps the drafts", async () => {
+    const host = await strictHost();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByText("Why one?");
+    fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+    // Another window edits the draft after this page loaded it: the token no longer matches.
+    host.db.prepare("UPDATE task_recap_notes SET body = 'Edited elsewhere.', updated_at = '2030-01-01T00:00:00.000Z'").run();
+    fireEvent.click(recap.getByRole("button", { name: "Send" }));
+    expect((await recap.findByRole("alert")).textContent).toMatch(/changed since you loaded them/);
+    expect(stored(host)[0]).toMatchObject({ state: "draft", body: "Edited elsewhere." });
+  });
+  describe("a send that was saved but not delivered", () => {
+    /** One draft, Changes needed opened; `deliver` can change what the page is told about the queue after the real save. */
+    async function sendOne(deliver?: (result: { sent?: { delivery: string } | null }) => void) {
+      const host = await strictHost();
+      host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+      if (deliver) {
+        const rpc = host.rpc as unknown as Record<string, (input: unknown) => Promise<{ sent?: { delivery: string } | null }>>;
+        const original = rpc.requestPlanRecapChanges!;
+        rpc.requestPlanRecapChanges = async (input) => {
+          const result = await original(input);
+          deliver(result);
+          return result;
+        };
+      }
+      const slot = card(host);
+      const recap = await recapOf(slot);
+      await recap.findByText("Why one?");
+      fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+      fireEvent.click(recap.getByRole("button", { name: "Send" }));
+      await waitFor(() => expect(stored(host)[0]).toMatchObject({ state: "sent", sentInRevision: 1 }));
+      return { host, slot, recap };
+    }
+    const receipts = (host: Host) => host.db.prepare("SELECT delivery FROM task_recap_send_receipts").all() as Array<{ delivery: string }>;
+
+    it("says the changes are saved but no session was told, and keeps the notes sent without a retry", async () => {
+      const { host, recap } = await sendOne();
+      // The host has no lead, planner or manager session to tell.
+      const status = await waitFor(() => recap.getByText(/^Changes saved, but no lead, planner or manager session is available to tell\./));
+      expect(status.getAttribute("role")).toBe("status");
+      expect(status.textContent).toContain("bb work-board plan recap-notes");
+      expect(receipts(host)).toEqual([{ delivery: "no_thread" }]);
+      expect(stored(host)[0]).toMatchObject({ state: "sent" });
+      expect(recap.queryByRole("button", { name: /retry|resend|reopen/i })).toBeNull();
+      expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
+    });
+
+    for (const [delivery, expected] of [
+      ["failed", /^Changes saved, but telling the session failed or was not confirmed\./],
+      ["pending", /^Changes saved\. Delivery to the session is unconfirmed\.$/],
+    ] as const) {
+      it(`reports a ${delivery} delivery as saved but unconfirmed, never as sent`, async () => {
+        const { host, recap } = await sendOne((result) => { if (result.sent) result.sent.delivery = delivery; });
+        const status = await waitFor(() => recap.getByText(expected));
+        expect(status.textContent).not.toMatch(/\bwas sent\b|sent to/);
+        expect(stored(host)[0]).toMatchObject({ state: "sent" });
+        expect(recap.queryByRole("alert")).toBeNull();
+      });
+    }
+
+    it("says nothing extra when the session was told", async () => {
+      const { recap } = await sendOne((result) => { if (result.sent) result.sent.delivery = "sent"; });
+      await waitFor(() => expect(recap.queryByTestId("recap-drafts-send")).toBeNull());
+      expect(recap.queryByText(/Changes saved/)).toBeNull();
+      expect(recap.queryByText(/unconfirmed|not confirmed/)).toBeNull();
+    });
+  });
+});
+
+describe("notes on the Recap diff", () => {
+  const OWNER = { kind: "person" as const, threadId: null, name: "You" };
+  const FIRST = "You get one table.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known.";
+  const SECOND = FIRST.replace("one table", "two tables");
+
+  /** A Recap the owner read (r1) and the lead rewrote once (r2): the first paragraph changed, four blocks unchanged. */
+  async function changed() {
+    const host = await strictHost();
+    host.plans.setRecap(host.task.id, FIRST, AGENT);
+    host.plans.acknowledgeRecap(host.task.id, 2, OWNER);
+    host.plans.setRecap(host.task.id, SECOND, AGENT);
+    return host;
+  }
+  const rangeFrom = (slot: { container: HTMLElement }, from: string, to: string) => {
+    const root = slot.container.querySelector('[data-testid="recap-block"]')!;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    let start: Text | null = null, end: Text | null = null;
+    for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
+      if (!start && node.data.includes(from)) start = node;
+      if (node.data.includes(to)) end = node;
+    }
+    const range = document.createRange();
+    range.setStart(start!, start!.data.indexOf(from));
+    range.setEnd(end!, end!.data.indexOf(to) + to.length);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    act(() => void document.dispatchEvent(new Event("selectionchange")));
+  };
+
+  it("selects only the current text: added and unchanged text can carry a note, removed text and a range reaching into it cannot", async () => {
+    const host = await changed();
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-diff");
+    select(slot, "You get one table.");
+    expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+    rangeFrom(slot, "one table", "two tables");
+    expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+    select(slot, "two tables");
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Comment" }));
+    const dialog = await slot.findByRole("dialog", { name: "Add note" });
+    expect(within(dialog).getByText("“two tables”")).toBeTruthy();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Note" }), { target: { value: "Why two?" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add note" }));
+    await waitFor(() => expect(stored(host)).toHaveLength(1));
+    expect(stored(host)[0]).toMatchObject({ exact: "two tables", madeOnRevision: 3, state: "draft" });
+    // The controls and labels of the diff are not text either.
+    select(slot, "Added:");
+    expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+    // An unchanged passage is selectable once its part is open.
+    fireEvent.click(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }));
+    select(slot, "none known");
+    expect(await slot.findByRole("toolbar", { name: "Note on selection" })).toBeTruthy();
+  });
+
+  it("opens the unchanged part that holds a note's passage, and places the note there instead of calling it Unanchored", async () => {
+    const host = await changed();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "none known", prefix: "Risk: ", suffix: ".", revision: 3, body: "Really?", authorName: "You" });
+    seedLost(host, { exact: "one table", prefix: "You get ", suffix: ".", revision: 3, body: "Removed text" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-diff");
+    // Present only in the removed text, the second note is not on the current text.
+    await waitFor(() => expect(recap.queryByRole("button", { name: /Show \d+ unchanged blocks/ })).toBeNull());
+    await recap.findByText(/Risk: none known/);
+    const items = await waitFor(() => { const all = recap.getAllByRole("listitem"); expect(all).toHaveLength(2); return all.map((item) => within(item)); });
+    expect(items[0]!.queryByText("Unanchored")).toBeNull();
+    expect(items[0]!.getByText("Really?")).toBeTruthy();
+    expect(items[1]!.getByText("Unanchored")).toBeTruthy();
+    // The part stays open while the note is: it cannot be hidden.
+    expect((recap.getByRole("button", { name: "Hide unchanged text" }) as HTMLButtonElement).disabled).toBe(true);
+    // Resolving the note lets the part fold again.
+    const resolvedId = stored(host)[0]!.id;
+    host.db.prepare("UPDATE task_recap_notes SET state = 'resolved', sent_in_revision = 3, sent_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(resolvedId);
+    await refresh(slot, host);
+    await recap.findByRole("button", { name: /Show \d+ unchanged blocks/ });
+  });
+
+  it("judges placement on the whole Recap: a passage repeated in a collapsed unchanged part is Unanchored in the panel and for the server alike", async () => {
+    const host = await strictHost();
+    const first = "You get one table; see the glossary.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known; see the glossary.";
+    host.plans.setRecap(host.task.id, first, AGENT);
+    host.plans.acknowledgeRecap(host.task.id, 2, OWNER);
+    const second = first.replace("one table", "two tables");
+    host.plans.setRecap(host.task.id, second, AGENT);
+    // Neither note's context equals the surroundings of one of the two occurrences, except the second one's, which is the hidden one.
+    seedLost(host, { exact: "see the glossary", prefix: "elsewhere ", suffix: " today", revision: 3, body: "Which one?" });
+    seedLost(host, { exact: "see the glossary", prefix: "Risk: none known; ", suffix: ".", revision: 3, body: "The last one" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-diff");
+    const items = await waitFor(() => { const all = recap.getAllByRole("listitem"); expect(all).toHaveLength(2); return all.map((item) => within(item)); });
+    // The visible text holds the phrase once, the whole Recap twice: the page does not decide on what it shows.
+    const ordered = orderRecapNotes(stored(host), second);
+    expect(ordered.map(({ note, placement }) => `R${note.number}:${placement}`)).toEqual(["R2:anchored", "R1:unanchored"]);
+    expect(items[0]!.getByText("The last one")).toBeTruthy();
+    expect(items[0]!.queryByText("Unanchored")).toBeNull();
+    expect(items[1]!.getByText("Which one?")).toBeTruthy();
+    expect(items[1]!.getByText("Unanchored")).toBeTruthy();
+    // The anchored note's passage lives in the unchanged part, which is open for it; the ambiguous note paints nowhere.
+    await recap.findByText(/Risk: none known; see the glossary/);
+    expect((recap.getByRole("button", { name: "Hide unchanged text" }) as HTMLButtonElement).disabled).toBe(true);
+  });
+
+  it("refuses a selection that repeats a collapsed passage without its own context, before calling the store", async () => {
+    const host = await strictHost();
+    const first = "Alpha one.\n\nKeep a.\n\nKeep b.\n\nKeep c.";
+    host.plans.setRecap(host.task.id, first, AGENT);
+    host.plans.acknowledgeRecap(host.task.id, 2, OWNER);
+    host.plans.setRecap(host.task.id, `${first}\n\nAlpha one.`, AGENT);
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-diff");
+    // On screen the passage is alone and its context is empty; in the whole Recap it is there twice, and nothing tells which one is meant.
+    expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ })).toBeTruthy();
+    select(slot, "Alpha one", '[data-testid="recap-added"]');
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
+    expect((await slot.findByRole("alert")).textContent).toMatch(/more than once/);
+    expect(stored(host)).toHaveLength(0);
+  });
+
+  it("stores a new note with the quote and context of the whole Recap, not of the page", async () => {
+    const host = await strictHost();
+    const first = "You get one table; see the glossary.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known; see the glossary.";
+    host.plans.setRecap(host.task.id, first, AGENT);
+    host.plans.acknowledgeRecap(host.task.id, 2, OWNER);
+    host.plans.setRecap(host.task.id, first.replace("one table", "two tables"), AGENT);
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-diff");
+    // Twice in the Recap, once on screen: the context of its own sentence tells it apart, and that context is what is kept.
+    select(slot, "see the glossary", '[data-testid="recap-added"]');
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(stored(host)).toHaveLength(1));
+    expect(stored(host)[0]).toMatchObject({ exact: "see the glossary", prefix: "You get two tables; ", suffix: expect.stringMatching(/^\.\s*Out of scope: the UI/) });
+    expect(orderRecapNotes(stored(host), first.replace("one table", "two tables"))[0]!.placement).toBe("anchored");
+  });
+});
+
+describe("notes after Markdown that renders differently from its source", () => {
+  const MARKDOWN = "See <https://example.com/page> and AT&amp;T and the [docs][1] today.\n\nThe final sentence here.\n\n[1]: https://example.com/ref";
+  const painted = new Map<string, Range[]>();
+  const stubHighlights = () => {
+    painted.clear();
+    vi.stubGlobal("Highlight", class { ranges: Range[]; constructor(...ranges: Range[]) { this.ranges = ranges; } });
+    vi.stubGlobal("CSS", { highlights: { set: (name: string, value: { ranges: Range[] }) => painted.set(name, value.ranges), delete: (name: string) => painted.delete(name) } });
+  };
+  const normal = () => [...painted].find(([name]) => name.startsWith("wb-recap-note-") && !name.startsWith("wb-recap-note-active-"))?.[1];
+  const active = () => [...painted].find(([name]) => name.startsWith("wb-recap-note-active-"))?.[1];
+
+  async function withMarkdown() {
+    const host = await strictHost();
+    host.plans.setRecap(host.task.id, MARKDOWN, AGENT);
+    return host;
+  }
+
+  it("still highlights and jumps to a note that follows an autolink, an entity and a reference link", async () => {
+    stubHighlights();
+    const host = await withMarkdown();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "final sentence here", prefix: "The ", suffix: ".", revision: 2, body: "Which one?", authorName: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("bb-markdown");
+    await waitFor(() => expect(normal()?.map((range) => range.toString())).toEqual(["final sentence here"]));
+    expect(recap.queryByTestId("recap-unpainted")).toBeNull();
+    expect(recap.queryByText("Unanchored")).toBeNull();
+    fireEvent.click(await recap.findByRole("button", { name: "Show R1 in the Recap" }));
+    await waitFor(() => expect(active()?.map((range) => range.toString())).toEqual(["final sentence here"]));
+  });
+
+  it("explains a note it cannot show a highlight for, without hiding the other highlights, and keeps it placed", async () => {
+    stubHighlights();
+    const host = await withMarkdown();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "final sentence here", prefix: "The ", suffix: ".", revision: 2, body: "Fine.", authorName: "You" });
+    // The autolink is no text in the text notes are placed on, but it is on the page: a passage across it has no range there.
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "See  and AT&amp;T", prefix: "", suffix: "", revision: 2, body: "Across.", authorName: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("bb-markdown");
+    await waitFor(() => expect(normal()?.map((range) => range.toString())).toEqual(["final sentence here"]));
+    expect((await recap.findByTestId("recap-unpainted")).textContent).toMatch(/^R2 cannot be highlighted on this page/);
+    const entity = recap.getByText("Across.").closest("li")!;
+    expect(within(entity).queryByText("Unanchored")).toBeNull();
+  });
+
+  it("says a selection is not in the text notes are placed on, apart from the refusal for an ambiguous one", async () => {
+    const host = await withMarkdown();
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("bb-markdown");
+    select(slot, "https://example.com/page");
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
+    expect((await slot.findByRole("alert")).textContent).toMatch(/not in the text notes are placed on/);
+    expect(stored(host)).toHaveLength(0);
+  });
+});

@@ -1534,6 +1534,45 @@ export const MIGRATIONS = [
   // Only a plan whose current non-empty body is that revision can be backfilled; an older acknowledged text was not stored and stays unavailable.
   `ALTER TABLE task_plans ADD COLUMN recap_ack_body TEXT;
    UPDATE task_plans SET recap_ack_body = recap_body WHERE recap_ack_revision = recap_revision AND TRIM(COALESCE(recap_body, '')) <> '';`,
+  // The owner's notes on a Recap (a quoted passage of one revision, with a text), numbered R1, R2 … per card, apart from the plan notes.
+  // Only the owner writes them; the session that updates the Recap answers them. A send receipt makes a repeated «Нужны правки» with the
+  // same notes return the first outcome; receipts stay on this machine (they are not exported).
+  `CREATE TABLE task_recap_notes (
+     id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     number INTEGER NOT NULL CHECK (number >= 1),
+     kind TEXT NOT NULL CHECK (kind IN ('comment', 'remove')),
+     exact TEXT NOT NULL CHECK (TRIM(exact) <> ''),
+     prefix TEXT NOT NULL DEFAULT '',
+     suffix TEXT NOT NULL DEFAULT '',
+     made_on_revision INTEGER NOT NULL CHECK (made_on_revision >= 1),
+     body TEXT NOT NULL DEFAULT '',
+     state TEXT NOT NULL CHECK (state IN ('draft', 'sent', 'addressed', 'resolved')),
+     sent_in_revision INTEGER CHECK (sent_in_revision IS NULL OR sent_in_revision >= made_on_revision),
+     sent_at TEXT,
+     reply TEXT,
+     reply_by TEXT,
+     replied_at TEXT,
+     addressed_in_revision INTEGER CHECK (addressed_in_revision IS NULL OR addressed_in_revision >= 1),
+     author_name TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL,
+     UNIQUE (task_id, number),
+     CHECK ((sent_in_revision IS NULL) = (sent_at IS NULL)),
+     CHECK (state <> 'draft' OR (sent_in_revision IS NULL AND addressed_in_revision IS NULL)),
+     CHECK (state <> 'sent' OR (sent_in_revision IS NOT NULL AND addressed_in_revision IS NULL)),
+     CHECK (state <> 'addressed' OR (sent_in_revision IS NOT NULL AND addressed_in_revision IS NOT NULL)),
+     CHECK (state <> 'resolved' OR sent_in_revision IS NOT NULL)
+   );
+   CREATE TABLE task_recap_send_receipts (
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     key TEXT NOT NULL,
+     outcome TEXT NOT NULL,
+     delivery TEXT NOT NULL CHECK (delivery IN ('pending', 'sent', 'failed', 'no_thread')),
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL,
+     PRIMARY KEY (task_id, key)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

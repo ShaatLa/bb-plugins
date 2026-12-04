@@ -3,7 +3,7 @@ import { ActorLabel } from "../../components/thread-chip.js";
 import type { PlanNote } from "../../shared/contract.js";
 import type { TextSpan } from "../../shared/plan-anchor.js";
 import { noteKindLabel, noteLabel, type PlanNoteState } from "../../shared/plan-notes.js";
-import type { Outcome, usePlanReviewActions } from "./notes-data.js";
+import type { Outcome } from "./notes-data.js";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Textarea } from "@/components/ui/textarea";
@@ -32,9 +32,25 @@ export function sortNotes(notes: readonly PlanNote[], placements: ReadonlyMap<st
   });
 }
 
-type Actions = ReturnType<typeof usePlanReviewActions>;
+/** What the list needs of the owner's note actions; plan notes and Recap notes both provide it. */
+export interface NoteActions {
+  update: (noteId: string, body: string) => Promise<Outcome>;
+  remove: (noteId: string) => Promise<Outcome>;
+  setState: (noteId: string, state: "resolved" | "draft") => Promise<Outcome>;
+}
+type Actions = NoteActions;
 
-function NoteBodyEditor({ note, actions, onDone }: { note: PlanNote; actions: Actions; onDone: () => void }) {
+/** How the notes are named: plan notes are N1 on a plan version, Recap notes are R1 on a Recap revision. */
+export interface NoteVocabulary {
+  label: (number: number) => string;
+  /** The prefix of a version or revision number: `v` or `r`. */
+  unit: string;
+  /** The text the note is made on: `plan` or `Recap`. */
+  subject: string;
+}
+export const PLAN_VOCABULARY: NoteVocabulary = { label: noteLabel, unit: "v", subject: "plan" };
+
+function NoteBodyEditor({ note, actions, vocabulary, onDone }: { note: PlanNote; actions: Actions; vocabulary: NoteVocabulary; onDone: () => void }) {
   const [text, setText] = useState(note.body);
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
@@ -49,7 +65,7 @@ function NoteBodyEditor({ note, actions, onDone }: { note: PlanNote; actions: Ac
   return (
     <div className="mt-1.5 space-y-1.5">
       <Textarea
-        aria-label={optional ? `Reason for ${noteLabel(note.number)} (optional)` : `Text of ${noteLabel(note.number)}`}
+        aria-label={optional ? `Reason for ${vocabulary.label(note.number)} (optional)` : `Text of ${vocabulary.label(note.number)}`}
         autoFocus
         rows={3}
         value={text}
@@ -75,10 +91,12 @@ function NoteItem({
   editing,
   actions,
   onEdit,
+  vocabulary,
   onJump,
   onHover,
 }: {
   note: PlanNote;
+  vocabulary: NoteVocabulary;
   span: TextSpan | null | undefined;
   /** Whether the positions are known at all (the body is on screen). */
   known: boolean;
@@ -98,7 +116,7 @@ function NoteItem({
   };
   const head = (
     <>
-      <span className="shrink-0 font-semibold">{noteLabel(note.number)}</span>
+      <span className="shrink-0 font-semibold">{vocabulary.label(note.number)}</span>
       <Icon name={kindIcon} fallback={kindFallback} className="mt-px size-3 shrink-0 text-muted-foreground" aria-label={noteKindLabel(note.kind)} />
       {note.exact ? <span className="line-clamp-1 min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]" title={note.exact}>“{note.exact}”</span> : <span className="flex-1 text-muted-foreground">General note</span>}
     </>
@@ -111,7 +129,7 @@ function NoteItem({
       onMouseLeave={() => onHover(null)}
     >
       {note.kind !== "general" && !unanchored ? (
-        <button type="button" aria-label={`Show ${noteLabel(note.number)} in the plan`} className="flex w-full items-start gap-1.5 text-left" onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
+        <button type="button" aria-label={`Show ${vocabulary.label(note.number)} in the ${vocabulary.subject}`} className="flex w-full items-start gap-1.5 text-left" onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
           {head}
         </button>
       ) : (
@@ -119,12 +137,12 @@ function NoteItem({
       )}
       <div className="mt-1 flex flex-wrap items-center gap-1">
         <span className={cn(chip, STATE_TONES[note.state])}>{STATE_LABELS[note.state]}</span>
-        {unanchored ? <span className={cn(chip, "text-muted-foreground")} title={`The quoted text is not in this version (the note was made on v${note.madeOnVersion})`}>Unanchored</span> : null}
+        {unanchored ? <span className={cn(chip, "text-muted-foreground")} title={`The quoted text is not in this ${vocabulary.unit === "v" ? "version" : "revision"} (the note was made on ${vocabulary.unit}${note.madeOnVersion})`}>Unanchored</span> : null}
         {note.kind === "remove" ? <span className="text-2xs text-muted-foreground">Remove this</span> : null}
         <span className="text-2xs text-muted-foreground">by <ActorLabel name={note.authorKind === "thread" ? note.authorName : "You"} threadId={note.authorThread} /></span>
       </div>
       {editing ? (
-        <NoteBodyEditor note={note} actions={actions} onDone={() => onEdit(false)} />
+        <NoteBodyEditor note={note} actions={actions} vocabulary={vocabulary} onDone={() => onEdit(false)} />
       ) : note.body ? (
         <p className="mt-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{note.body}</p>
       ) : null}
@@ -132,7 +150,7 @@ function NoteItem({
         <div className="mt-1.5 border-l-2 border-border pl-2">
           <p className="text-2xs text-muted-foreground">
             <ActorLabel name={note.replyBy ?? "Agent"} />
-            {note.addressedInVersion ? ` · addressed in v${note.addressedInVersion}` : " · replied"}
+            {note.addressedInVersion ? ` · addressed in ${vocabulary.unit}${note.addressedInVersion}` : " · replied"}
           </p>
           <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{note.reply}</p>
         </div>
@@ -142,15 +160,15 @@ function NoteItem({
         <div className="mt-1.5 flex flex-wrap gap-1.5">
           {note.state === "draft" && note.authorKind === "person" ? (
             <>
-              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Edit ${noteLabel(note.number)}`} onClick={() => onEdit(true)}>Edit</Button>
-              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Delete ${noteLabel(note.number)}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
+              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Edit ${vocabulary.label(note.number)}`} onClick={() => onEdit(true)}>Edit</Button>
+              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Delete ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
             </>
           ) : null}
           {note.state === "addressed" ? (
-            <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${noteLabel(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
+            <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
           ) : null}
           {note.state === "addressed" || note.state === "resolved" ? (
-            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${noteLabel(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
+            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
           ) : null}
         </div>
       ) : null}
@@ -169,6 +187,7 @@ export function PlanNotesList({
   onJump,
   onHover,
   onAddGeneral,
+  vocabulary = PLAN_VOCABULARY,
 }: {
   notes: readonly PlanNote[];
   placements: ReadonlyMap<string, TextSpan | null> | null;
@@ -178,14 +197,16 @@ export function PlanNotesList({
   actions: Actions;
   onJump: (noteId: string) => void;
   onHover: (noteId: string | null) => void;
-  onAddGeneral: (body: string) => Promise<string | null>;
+  /** Without it the list has no general notes (a Recap note is always on a passage). */
+  onAddGeneral?: (body: string) => Promise<string | null>;
+  vocabulary?: NoteVocabulary;
 }) {
   if (notes.length === 0)
     return readOnly ? (
       <p className="text-xs text-muted-foreground">No notes.</p>
     ) : (
       <p className="text-xs text-muted-foreground">
-        Select text in the plan to comment on it, or <GeneralNoteButton inline onAdd={onAddGeneral} />
+        Select text in the {vocabulary.subject} to comment on it{onAddGeneral ? <>, or <GeneralNoteButton inline onAdd={onAddGeneral} /></> : "."}
       </p>
     );
   // The owner's own drafts wait to be sent; a reviewer thread's drafts are shown with the others and are not the owner's to send.
@@ -208,13 +229,14 @@ export function PlanNotesList({
               onEdit={(editing) => onEditingChange(editing ? note.id : null)}
               onJump={onJump}
               onHover={onHover}
+              vocabulary={vocabulary}
             />
           ))}
         </ul>
       </div>
     );
   return (
-    <div role="group" aria-label="Plan notes" className="space-y-3">
+    <div role="group" aria-label={`${vocabulary.subject === "plan" ? "Plan" : vocabulary.subject} notes`} className="space-y-3">
       {group(drafts, `Drafts to send (${drafts.length})`)}
       {group(others, drafts.length > 0 ? "Sent and answered" : null)}
     </div>

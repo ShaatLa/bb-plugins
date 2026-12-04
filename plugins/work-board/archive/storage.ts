@@ -19,12 +19,15 @@ import { archivePlanOf, createPlanStore, deriveApprovedVersions, hasGateFacts } 
 import { legacyRecap } from "../plans/recap";
 import { createPlanNoteStore } from "../plans/notes";
 import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } from "../plan-exemption/record";
+import { createRecapNoteStore } from "../plans/recap-notes";
+import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
   archiveProjectSchema,
   archivePlanSchema,
   archivePlanNoteSchema,
+  archiveRecapNoteSchema,
   archiveTaskSchema,
   validateArchive,
   type ArchiveTask,
@@ -88,10 +91,13 @@ export function captureProject(
     const gateFacts = [...plansByTask.values()].some(hasGateFacts);
     // A held acknowledged Recap text on any plan needs v35; every other snapshot keeps its older version and carries no baseline field.
     const baselines = [...plansByTask.values()].some((plan) => plan.recapBaselineBody !== null);
+    // Recap notes need v36 and are written only for a card that has some; every other snapshot keeps its older version.
+    const recapNotesByTask = createRecapNoteStore(bb.storage.database(), store.tasks).captureProject(projectId);
+    const recapNotes = recapNotesByTask.size > 0;
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -166,8 +172,9 @@ export function captureProject(
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes),
       planNotes: notesByTask.get(task.id) ?? [],
+      ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
       planReviews: reviewsByTask.get(task.id) ?? [],
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
       threads: [...(threadsByTask.get(task.id) ?? [])].sort(byId),
@@ -259,6 +266,9 @@ export function restoreProject(
       assertNoSecrets(version.summary, "plan summary");
       assertNoSecrets(version.target ?? undefined, "plan target");
     }
+    for (const note of record.recapNotes ?? []) {
+      for (const text of [note.body, note.reply ?? undefined, note.exact, note.prefix, note.suffix]) assertNoSecrets(text, "recap note");
+    }
     for (const note of record.planNotes ?? []) {
       assertNoSecrets(note.body, "plan note");
       assertNoSecrets(note.reply ?? undefined, "plan note reply");
@@ -326,6 +336,8 @@ export function restoreProject(
     };
     const planOf = (record: (typeof records)[number]) => (manifest.version >= 18 ? (record.plan ? carried(record.plan) : null) : undefined);
     // Archives before v20 carry no reviewer (the parser reads it as the owner), so they are compared without it.
+    // Keys are compared in sorted order: a field absent on one side is added after the others by the normalization below, and the order must not matter.
+    const sorted = (_key: string, value: unknown) => (value && typeof value === "object" && !Array.isArray(value) ? Object.fromEntries(Object.entries(value).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))) : value);
     const planKey = (plan: ReturnType<typeof archivePlanSchema.parse> | null) =>
       JSON.stringify(!plan ? plan : {
         ...plan,
@@ -342,7 +354,7 @@ export function restoreProject(
               recapChangesRevision: plan.recapChangesRevision ?? null, recapChangesComment: plan.recapChangesComment ?? null, recapChangesAt: plan.recapChangesAt ?? null, recapChangesBy: plan.recapChangesBy ?? null }
           : { recapGateApprovedRevision: undefined, recapGateApprovedAt: undefined, recapGateApprovedBy: undefined, recapRefreshRequired: undefined, recapChangesRevision: undefined, recapChangesComment: undefined, recapChangesAt: undefined, recapChangesBy: undefined }),
         ...(manifest.version >= 29 ? {} : { scopeChangedAt: undefined, recapBody: undefined, recapRevision: undefined, recapUpdatedAt: undefined, recapUpdatedBy: undefined, recapAckRevision: undefined, recapAckAt: undefined, recapAckBy: undefined, recapFirstAckAt: undefined }),
-      });
+      }, sorted);
     for (const record of records) if (planOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {
       const local = plans.capture(record.task.id);
       const imported = planOf(record)!;
@@ -377,6 +389,22 @@ export function restoreProject(
         const newest = Math.max(0, ...refs);
         if (newest > to) throw new Error(`Import conflict: plan ${record.task.key} would be rewound to v${to}, but its local notes refer to v${newest}; import a v19 or later snapshot, or delete those notes first`);
       }
+    }
+    // Recap notes exist from v34; older archives leave the local ones untouched, so the plan they replace must still hold their revisions.
+    const recapNotes = createRecapNoteStore(db, store.tasks);
+    const recapNotesOf = (record: (typeof records)[number]) => (manifest.version >= RECAP_NOTES_ARCHIVE_VERSION ? record.recapNotes ?? [] : undefined);
+    const localRecapNotes = (taskId: string) => archiveRecapNoteSchema.array().parse(recapNotes.capture(taskId));
+    for (const record of records) if (recapNotesOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {
+      if (JSON.stringify(localRecapNotes(record.task.id)) !== JSON.stringify(recapNotesOf(record)))
+        throw new Error(`Import conflict: Recap notes ${record.task.key}; use --overwrite`);
+    }
+    for (const record of records) {
+      const imported = planOf(record);
+      if (imported === undefined || !localTaskIds.has(record.task.id) || recapNotesOf(record) !== undefined) continue;
+      const kept = recapNotes.capture(record.task.id);
+      const revision = manifest.version >= 29 ? imported?.recapRevision ?? 0 : 0;
+      const problem = kept.length ? recapNoteRecordProblem(kept, revision) : null;
+      if (problem) throw new Error(`Import conflict: the plan of ${record.task.key} would replace the Recap its local notes were written on (${problem}); import a v34 snapshot, or delete those notes first`);
     }
     // Archives before v19 cannot carry plan notes either, so they leave local notes untouched.
     const planNotes = createPlanNoteStore(db, store.tasks, plans.head);
@@ -730,6 +758,12 @@ export function restoreProject(
     for (const record of records) {
       const imported = notesOf(record);
       if (imported !== undefined && JSON.stringify(localNotes(record.task.id)) !== JSON.stringify(imported)) planNotes.restore(record.task.id, imported);
+    }
+    for (const record of records) {
+      const imported = recapNotesOf(record);
+      if (imported === undefined || JSON.stringify(localRecapNotes(record.task.id)) === JSON.stringify(imported)) continue;
+      const revision = db.prepare<[string], { recap_revision: number }>("SELECT recap_revision FROM task_plans WHERE task_id = ?").get(record.task.id)?.recap_revision ?? 0;
+      recapNotes.restore(record.task.id, imported, revision);
     }
     for (const record of records) {
       const imported = reviewsOf(record);

@@ -21,6 +21,8 @@ import { createDependencyStore } from "../dependencies/store";
 import { createPlanStore, PlanError } from "../plans/store";
 import { createPlanValidation } from "../plans/validator";
 import { createPlanNoteStore } from "../plans/notes";
+import { createRecapNoteStore } from "../plans/recap-notes";
+import { buildRecapNotesBlock, orderRecapNotes, recapNotesHandoffLines } from "../shared/recap-notes";
 import { deliverPlanReview, reviewerProblem, wakeReviewer } from "../plans/delivery";
 import { cardInWork, noticeLeftApproved } from "../plans/notice";
 import { noticeScopeChange } from "../plans/scope-notice";
@@ -72,7 +74,7 @@ import { BADGE_CRITERIA, DEFAULT_BADGE_CRITERIA } from "../shared/badge";
 import { errorMessage } from "../shared/errors";
 import { SecretDetectedError } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
-import type { Evidence, PlanAuthor, PlanNote } from "../shared/contract";
+import type { Evidence, PlanAuthor, PlanNote, RecapNote } from "../shared/contract";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import {
   tasksRpcContract,
@@ -1074,7 +1076,8 @@ export function registerHandlers(
   structured = createStructuredStore(bb, store),
 ): PluginRpcHandlers<typeof tasksRpcContract> {
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
-  const plans = createPlanStore(bb.storage.database(), store.tasks);
+  const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
+  const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
   // Plan writes report refusals as results; every success logs a system comment, so both feeds refresh.
   function planWrite<T extends { plan: { taskId: string } }>(write: () => T) {
     try {
@@ -1098,6 +1101,11 @@ export function registerHandlers(
   const noteResult = (write: () => PlanNote) => {
     const outcome = noteWrite(write);
     return outcome.ok ? { ok: true as const, note: outcome.result } : outcome;
+  };
+  /** A Recap note write: refusals come back as results; a reopen and a reply also write a card comment. */
+  const recapNoteResult = (write: () => RecapNote) => {
+    const outcome = noteWrite(() => { const note = write(); return { taskId: note.taskId, note }; }, { comments: true });
+    return outcome.ok ? { ok: true as const, note: outcome.result.note } : outcome;
   };
   function changeDependency(input: { taskId: string; blockingTaskId: string; authorName: string }, add: boolean) {
     const changed = store.transaction(() => {
@@ -1186,6 +1194,15 @@ export function registerHandlers(
     setPlanNoteState: ({ noteId, state }) => noteResult(() => planNotes.setState(noteId, state)),
     replyPlanNote: (input) => noteResult(() => planNotes.reply(input)),
     // The owner's decisions: an `author` passed here names the actor in the log but never acts as a reviewer.
+    listRecapNotes: ({ taskId }) => recapNotes.list(taskId),
+    createRecapNote: (input) => recapNoteResult(() => recapNotes.create(input as Parameters<typeof recapNotes.create>[0])),
+    updateRecapNote: ({ noteId, body }) => recapNoteResult(() => recapNotes.update(noteId, body)),
+    deleteRecapNote: ({ noteId }) => {
+      const outcome = noteWrite(() => ({ taskId: recapNotes.remove(noteId) }));
+      return outcome.ok ? { ok: true as const } : outcome;
+    },
+    setRecapNoteState: ({ noteId, state }) => recapNoteResult(() => recapNotes.setState(noteId, state)),
+    replyRecapNote: (input) => recapNoteResult(() => recapNotes.reply(input)),
     sendPlanFeedback: ({ taskId, author }) => review.sendFeedback(taskId, author),
     approvePlan: ({ taskId, author, note }) => review.approve(taskId, author, note),
     listPlanReviews: ({ taskId }) => ({ reviews: plans.listReviews(taskId), paused: plans.paused(taskId) }),
@@ -1221,11 +1238,30 @@ export function registerHandlers(
       if (result.approved) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "approved", revision });
       return { ok: true as const, plan: result.plan };
     },
-    requestPlanRecapChanges: async ({ taskId, revision, comment, author }) => {
-      const result = planWrite(() => plans.requestRecapChanges(taskId, revision, comment, author));
+    requestPlanRecapChanges: async ({ taskId, revision, baselineRevision, comment, notes, author }) => {
+      const result = planWrite(() => plans.requestRecapChanges(taskId, revision, comment, author, { baseline: baselineRevision, notes }));
       if (!result.ok) return result;
-      if (result.changed) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "changes", revision, comment: result.comment });
-      return { ok: true as const, plan: result.plan };
+      const task = store.tasks.getTask(taskId)!;
+      // The notes that went with the request, in Recap order as the store and the CLI judge it; a repeat of a send says what was sent and sends nothing.
+      const ordered = result.sent ? orderRecapNotes(result.sent.notes, plans.head(taskId)?.recap?.body ?? "") : [];
+      let delivery = result.sent?.delivery ?? null;
+      if (result.changed) {
+        const body = comment.trim();
+        const outcome = await noticeRecapDecision(bb, store.tasks, {
+          taskId,
+          kind: "changes",
+          revision,
+          comment: result.comment,
+          ownerComment: body || null,
+          ...(result.sent ? { notes: { block: buildRecapNotesBlock({ taskKey: task.key, revision, notes: ordered }), handoff: recapNotesHandoffLines(task.key).slice(0, 2) } } : {}),
+        });
+        // A notice replaced before it left (a newer decision stands) is no failure of this send: its receipt stays pending.
+        if (result.sent) {
+          delivery = outcome === "dropped" ? "pending" : outcome;
+          recapNotes.setReceiptDelivery(taskId, result.sent.key, delivery);
+        }
+      }
+      return { ok: true as const, plan: result.plan, sent: result.sent ? { numbers: ordered.map(({ note }) => note.number), replayed: result.sent.replayed, delivery: delivery! } : null };
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);

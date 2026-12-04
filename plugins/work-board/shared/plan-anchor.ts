@@ -74,7 +74,7 @@ const commonPrefix = (a: string, b: string) => {
  * wins, else the one sharing the longest context; with no shared context at all the anchor is ambiguous and
  * stays unplaced, so a wrong passage is never marked.
  */
-export function resolveAnchor(text: string | FoldedText, anchor: TextAnchor): TextSpan | null {
+export function resolveAnchor(text: string | FoldedText, anchor: TextAnchor, options: { strict?: boolean } = {}): TextSpan | null {
   const { source, folded, offsets } = typeof text === "string" ? fold(text) : text;
   const exact = foldedOf(anchor.exact);
   if (!exact) return null;
@@ -86,6 +86,13 @@ export function resolveAnchor(text: string | FoldedText, anchor: TextAnchor): Te
     const prefix = foldedOf(anchor.prefix);
     const suffix = foldedOf(anchor.suffix);
     let bestScore = -1;
+    // Strict (Recap notes): among several occurrences only exactly one whose surroundings equal the stored context is taken; no guessing.
+    if (options.strict) {
+      const exactly = found.filter((at) => foldedOf(anchor.prefix) === folded.slice(Math.max(0, at - foldedOf(anchor.prefix).length), at) && foldedOf(anchor.suffix) === folded.slice(at + exact.length, at + exact.length + foldedOf(anchor.suffix).length));
+      if (exactly.length !== 1) return null;
+      found.splice(0, found.length, exactly[0]!);
+      best = exactly[0]!;
+    }
     for (const at of found) {
       const before = folded.slice(Math.max(0, at - prefix.length), at);
       const after = folded.slice(at + exact.length, at + exact.length + suffix.length);
@@ -95,7 +102,7 @@ export function resolveAnchor(text: string | FoldedText, anchor: TextAnchor): Te
         best = at;
       }
     }
-    if (bestScore <= 0) return null;
+    if (!options.strict && bestScore <= 0) return null;
   }
   let start = offsets[best]!;
   let end = offsets[best + exact.length - 1]! + 1;
