@@ -261,8 +261,9 @@ anything is written: only plain files and symlinks, relative paths, no duplicate
 a symlink, sizes as announced; otherwise nothing is applied, a warning is printed and the files
 stay on the other machine. A local path that changed during the run (edit, delete, type change, a
 new file) is kept and reported. A file the command deleted is moved to the macOS Trash here, only
-if it was not changed locally and its content was recorded before the run. Ignored files are
-outputs only (never uploaded, so a command creates its own ignored output directories). `SLOTS_RUN_RETURN_MAX` (default 1 GiB uncompressed) bounds one
+if it was not changed locally and its content was recorded before the run. Ignored
+inputs are only uploaded when selected with `--git --include`. The command creates
+its own ignored output directories. `SLOTS_RUN_RETURN_MAX` (default 1 GiB uncompressed) bounds one
 return; `SLOTS_RUN_BASELINE_MAX` (default 512 MiB of ignored files) bounds the local record
 before the run, above it existing ignored files are kept and reported instead of overwritten.
 A run on the other machine holds a kernel lock on its mirror, so two runs from one worktree
@@ -553,3 +554,31 @@ A second acquire for the same host joins its lease and gets another use ID.
 Explicit targets are incompatible with placement overrides and wrapper-only
 flags. The scheduler runs commands and handles files on each host itself.
 Ordinary acquire and `slots-run` retain their existing placement policy.
+
+### Include ignored input files in a Git snapshot
+
+Repeat `--include` to send selected files and directories:
+
+```sh
+sh -c "$(bb slots wrapper)" slots-run --git --include .bb/scripts/check.sh \
+  --include 'test fixtures/input' --est 5m --job "Fixture check" -- sh .bb/scripts/check.sh
+```
+
+Paths are relative to the worktree root, even when called from a subdirectory.
+Use the spelling and case of each entry on disk.
+Selecting a directory uploads its files recursively, including hidden files.
+Overlaps are deduplicated. Includes are limited to 1,000 files and 64 MiB total.
+Use a narrow path when you need only one script or fixture.
+
+The wrapper rejects an invalid selection before acquiring a lease. An absolute
+path, traversal segment, Git metadata, nested checkout, `node_modules`, symlink
+or special file anywhere in the selection rejects the whole selection.
+Names matching `.env`, `.env.*`, `credentials.json`, `*.pem`, `*.key` or
+a `secrets/` directory are refused case-insensitively, including within a
+selected directory. The diagnostic names the path before acquire. A local
+grant validates the paths and runs without copying. A remote setup falls back
+locally if selected inputs change after validation, including while queued.
+
+Included files keep their normal status in Git. Any remote modifications or
+deletions follow the usual result-return rules, including protection for local
+changes. A subsequent run that omits an include does not reuse that input.

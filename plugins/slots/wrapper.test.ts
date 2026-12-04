@@ -1,6 +1,6 @@
 import { afterEach, expect, it, vi } from "vitest";
 
-import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath } from "node:fs/promises";
+import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath, truncate } from "node:fs/promises";
 import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
@@ -251,6 +251,7 @@ printf '%s\\n' "$*" >> "$LOG"
 for a; do last=$a; done
 case "$1 $2" in
   "slots acquire")
+    if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
     case " $* " in
       *" --why outside-path "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30" ;;
       *" --local-reason unknown "*|*" --local-reason local-dependency "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 host host_example" ;;
@@ -272,6 +273,7 @@ case "$1 $2" in
     esac ;;
   "file write")
     cat > "$last" || exit
+    if [ -n "$CHANGE_AT_UPLOAD" ]; then echo mine > "$REPO/$CHANGE_AT_UPLOAD"; fi
     case "$last" in
       *.part.2)
         case "$FAKE_BAD_UPLOAD_PART" in
@@ -469,6 +471,171 @@ it("runs with a clean detached Git snapshot and its parent, returning files with
   expect(await exists(join(w.mirror + "-git", ".git"))).toBe(false);
   const plain = w.sh('test ! -e .git && ! git rev-parse HEAD >/dev/null 2>&1');
   expect(plain.status, plain.stderr).toBe(0);
+});
+
+it("includes ignored files relative to the worktree root from a subdirectory", async () => {
+  const script = "#!/bin/sh\nprintf 'included\\n'\n";
+  const w = await world({
+    ".bb/scripts/run me": script,
+    ".bb/scripts/[literal]": "literal",
+    ".bb/scripts/.hidden": "hidden",
+    ".bb/elsewhere.txt": "do not send",
+    "out/gone.txt": "delete remotely",
+  });
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: w.repo, encoding: "utf8" });
+  git("config", "core.excludesFile", "/dev/null");
+  await writeFile(join(w.repo, ".git/info/exclude"), ".bb/\n");
+  await chmod(join(w.repo, ".bb/scripts/run me"), 0o755);
+  const fromPkg = (code: string, extra: string[]) => spawnSync("sh", w.args(code, ["--git", ...extra]), {
+    cwd: join(w.repo, "pkg"), env: w.env(), encoding: "utf8",
+  });
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "tar"), `#!/bin/sh
+previous=
+for arg; do
+  [ "$previous" != -T ] || { [ "${"$"}{arg##*/}" != include-files0 ] || tr '\\000' '\\n' < "$arg" > "$LOG.includes"; }
+  previous=$arg
+done
+exec "${tar}" "$@"
+`, { mode: 0o755 });
+  const statusBefore = git("status", "--porcelain");
+  const result = fromPkg(
+    `test -z "$(git status --porcelain)" && '../.bb/scripts/run me' && test -f '../.bb/scripts/[literal]' &&
+     test -f ../.bb/scripts/.hidden && test ! -e ../.bb/elsewhere.txt && test ! -e ../out/report.txt &&
+     echo returned > '../.bb/scripts/[literal]' && rm ../out/gone.txt &&
+     echo remote > ../.bb/scripts/.hidden && echo mine > "$REPO/.bb/scripts/.hidden"`,
+    ["--include", "./.bb/scripts/", "--include", ".bb/scripts/run me", "--include", "out/gone.txt"],
+  );
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("included\n");
+  expect((await readFile(join(w.dir, "log.includes"), "utf8")).split("\n").filter(Boolean)).toEqual([
+    ".bb/scripts/.hidden", ".bb/scripts/[literal]", ".bb/scripts/run me", "out/gone.txt",
+  ]);
+  expect(result.stderr).toContain("running on host_example");
+  expect(result.stderr).toContain("kept your local version of: .bb/scripts/.hidden");
+  expect(result.stderr).toContain("moved to Trash: out/gone.txt");
+  expect(await w.read(".bb/scripts/[literal]")).toBe("returned\n");
+  expect(await w.read(".bb/scripts/.hidden")).toBe("mine\n");
+  expect(git("status", "--porcelain")).toBe(statusBefore);
+  const again = fromPkg("test ! -e '../.bb/scripts/run me' && test ! -e '../.bb/scripts/[literal]'", []);
+  expect(again.status, again.stderr).toBe(0);
+});
+
+it.each([
+  ["without git mode", ["--include", "out/report.txt"]],
+  ["an absolute path", ["--git", "--include", "/tmp/example"]],
+  ["a parent segment", ["--git", "--include", "out/../edit.txt"]],
+  ["a missing file", ["--git", "--include", "out/missing"]],
+  ["a link", ["--git", "--include", "out/link"]],
+  ["a linked descendant", ["--git", "--include", "out/nested"]],
+  ["a special descendant", ["--git", "--include", "out/nested"]],
+  ["a differently spelled path", ["--git", "--include", "OUT/report.txt"]],
+  ["too many files", ["--git", "--include", "out/many"]],
+  ["a linked parent", ["--git", "--include", "out/link-parent/a.txt"]],
+  ["a Git metadata descendant", ["--git", "--include", "out/checkout"]],
+  ["a node_modules descendant", ["--git", "--include", "out/deps"]],
+  ["a file beyond the byte cap", ["--git", "--include", "out/large"]],
+])("rejects --include with %s before acquiring", async (label, options) => {
+  const w = await world();
+  if (label === "a link") await symlink("../edit.txt", join(w.repo, "out/link"));
+  if (label === "a linked descendant" || label === "a special descendant") {
+    const nested = join(w.repo, "out/nested");
+    await mkdir(nested);
+    if (label === "a linked descendant") await symlink("../../edit.txt", join(nested, "link"));
+    else execFileSync("mkfifo", [join(nested, "fifo")]);
+  }
+  if (label === "too many files") {
+    const many = join(w.repo, "out/many");
+    await mkdir(many);
+    for (let i = 0; i < 1001; i++) await writeFile(join(many, String(i)), "");
+  }
+  if (label === "a linked parent") await symlink("../pkg", join(w.repo, "out/link-parent"));
+  if (label === "a Git metadata descendant") {
+    await mkdir(join(w.repo, "out/checkout/nested"), { recursive: true });
+    await writeFile(join(w.repo, "out/checkout/nested/.git"), "gitdir: elsewhere");
+  }
+  if (label === "a node_modules descendant") await mkdir(join(w.repo, "out/deps/node_modules"), { recursive: true });
+  if (label === "a file beyond the byte cap") {
+    const file = join(w.repo, "out/large");
+    await writeFile(file, "");
+    await truncate(file, 64 * 1024 * 1024 + 1);
+  }
+  const result = spawnSync("sh", w.args("exit 99", options), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(64);
+  expect(result.stderr).toContain("worktree root");
+  expect(await exists(join(w.dir, "log"))).toBe(false);
+});
+
+it.each([
+  "out/.env", "out/.env.example", "out/nested/credentials.json",
+  "out/cert.pem", "out/private.key", "out/SECRETS/nested/data.txt",
+])("rejects secret-like include %s directly and within a directory before acquire", async path => {
+  const w = await world({ [path]: "fixture only" });
+  for (const selector of [path, "out"]) {
+    const result = spawnSync("sh", w.args("exit 99", ["--git", "--include", selector]), {
+      cwd: w.repo, env: w.env(), encoding: "utf8",
+    });
+    expect(result.status, result.stderr).toBe(64);
+    expect(result.stderr).toContain("secret-like path");
+    expect(result.stderr).toContain(path.includes("/SECRETS/") ? "out/SECRETS" : path);
+    expect(await exists(join(w.dir, "log"))).toBe(false);
+  }
+});
+
+it("rejects an included symlink to a path outside the worktree before acquire", async () => {
+  const w = await world();
+  const outside = join(w.dir, "outside.txt");
+  await writeFile(outside, "fixture only");
+  await symlink(outside, join(w.repo, "out", "outside-link"));
+  const result = spawnSync("sh", w.args("exit 99", ["--git", "--include", "out"]), {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(64);
+  expect(result.stderr).toContain('symbolic link in "out/outside-link"');
+  expect(await exists(join(w.dir, "log"))).toBe(false);
+});
+
+it("validates an included file locally, then does not upload it for a local lease", async () => {
+  const w = await world();
+  const result = spawnSync("sh", w.args("cat out/report.txt", ["--git", "--local", "--include", "out/report.txt"]), {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("old-ignored");
+  expect(await w.log()).not.toContain("file write");
+});
+
+it("accepts an empty include directory without materializing it remotely", async () => {
+  const w = await world();
+  await mkdir(join(w.repo, "out/empty"));
+  const result = spawnSync("sh", w.args("test ! -e out/empty", ["--git", "--include", "out/empty"]), {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toContain("running on host_example");
+});
+
+it("preserves an edit made after staging and runs remotely with the staged included file", async () => {
+  const w = await world();
+  const result = spawnSync("sh", w.args("cat out/report.txt; echo remote > out/report.txt", ["--git", "--include", "out/report.txt"]), {
+    cwd: w.repo, env: w.env({ CHANGE_AT_UPLOAD: "out/report.txt" }), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("old-ignored\n");
+  expect(result.stderr).toContain("kept your local version of: out/report.txt");
+  expect(await w.read("out/report.txt")).toBe("mine\n");
+});
+
+it("falls back before upload if an included file changes after validation", async () => {
+  const w = await world();
+  const result = spawnSync("sh", w.args("cat out/report.txt", ["--git", "--include", "out/report.txt"]), {
+    cwd: w.repo, env: w.env({ CHANGE_INCLUDED: "out/report.txt" }), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("changed\n");
+  expect(result.stderr).toContain("selected files changed after validation");
+  expect(await w.log()).toContain("slots done use-1");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
 });
 
 it("preserves staged and unstaged changes from a linked worktree with a split index", async () => {

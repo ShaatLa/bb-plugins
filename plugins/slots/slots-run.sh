@@ -223,14 +223,107 @@ printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\n" "$nonce" "$
 [ "$dirty" = 0 ] && printf %s "$hash" >"$m.hash"
 exit "$rc"
 '
+# Validate user selections before acquire, then copy only the same regular files into a private staging tree.
+INCLUDE_JS='
+const fs = require("node:fs"), path = require("node:path");
+const [worktree, temp, phase] = process.argv.slice(1);
+const root = fs.realpathSync(worktree);
+const stage = path.join(temp, "include-stage");
+const previous = path.join(temp, "include-baseline.json");
+const choices = fs.readFileSync(path.join(temp, "include-args"), "utf8").split("\0").slice(0, -1);
+const selected = new Map(), visited = new Set(), directoryEntries = new Map();
+const maxBytes = 64 * 1024 * 1024;
+let bytes = 0;
+const reject = message => { throw new Error(message); };
+const label = rel => JSON.stringify(rel);
+const parts = rel => {
+  const values = rel.split("/");
+  if (!rel || /[\x00-\x1f\x7f]/.test(rel) ||
+      values.some(part => !part || part === "." || part === ".." ||
+        [".git", "node_modules"].includes(part.toLowerCase()))) {
+    reject("invalid path " + label(rel));
+  }
+  return values;
+};
+const identity = stat => [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
+function lookup(rel) {
+  let file = root;
+  const components = parts(rel);
+  for (const [index, part] of components.entries()) {
+    if (!directoryEntries.has(file)) directoryEntries.set(file, new Set(fs.readdirSync(file)));
+    if (!directoryEntries.get(file).has(part)) reject("path does not match an entry on disk: " + label(rel));
+    file = path.join(file, part);
+    const stat = fs.lstatSync(file, { bigint: true });
+    const name = part.toLowerCase();
+    if (name === ".env" || name.startsWith(".env.") || name === "credentials.json" ||
+        name.endsWith(".pem") || name.endsWith(".key") || (name === "secrets" && stat.isDirectory())) {
+      reject("secret-like path " + label(rel));
+    }
+    if (stat.isSymbolicLink() || fs.realpathSync(file) !== file) reject("symbolic link in " + label(rel));
+    if (stat.isDirectory() && fs.existsSync(path.join(file, ".git"))) reject("nested Git checkout in " + label(rel));
+    if (index === components.length - 1) return [file, stat];
+    if (!stat.isDirectory()) reject("parent is not a directory in " + label(rel));
+  }
+}
+function collect(rel) {
+  if (visited.has(rel)) return;
+  visited.add(rel);
+  const [file, stat] = lookup(rel);
+  if (stat.isDirectory()) {
+    for (const child of fs.readdirSync(file)) collect(rel + "/" + child);
+    return;
+  }
+  if (!stat.isFile()) reject("not a regular file: " + label(rel));
+  bytes += Number(stat.size);
+  if (selected.size >= 1000 || bytes > maxBytes) reject("limit is 1000 files and 64 MiB combined");
+  selected.set(rel, identity(stat));
+}
+function copy(rel, signature) {
+  const [file, stat] = lookup(rel);
+  if (identity(stat) !== signature) reject("path changed: " + label(rel));
+  const fd = fs.openSync(file, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+  try {
+    if (identity(fs.fstatSync(fd, { bigint: true })) !== signature) reject("path changed: " + label(rel));
+    const data = Buffer.alloc(Number(stat.size));
+    let offset = 0;
+    while (offset < data.length) {
+      const read = fs.readSync(fd, data, offset, data.length - offset, null);
+      if (!read) reject("file was truncated: " + label(rel));
+      offset += read;
+    }
+    if (identity(fs.fstatSync(fd, { bigint: true })) !== signature ||
+        identity(lookup(rel)[1]) !== signature) reject("file changed while reading: " + label(rel));
+    const destination = path.join(stage, rel);
+    fs.mkdirSync(path.dirname(destination), { recursive: true });
+    fs.writeFileSync(destination, data, { mode: Number(stat.mode & 0o777n) });
+    fs.chmodSync(destination, Number(stat.mode & 0o777n));
+  } finally { fs.closeSync(fd); }
+}
+try {
+  for (const choice of choices) collect(choice.replace(/^\.\//, "").replace(/\/$/, ""));
+  const entries = [...selected].sort(([left], [right]) => left < right ? -1 : left > right ? 1 : 0);
+  const snapshot = JSON.stringify(entries);
+  if (phase === "check") fs.writeFileSync(previous, snapshot);
+  else {
+    if (snapshot !== fs.readFileSync(previous, "utf8")) reject("selected files changed after validation");
+    for (const [rel, signature] of entries) copy(rel, signature);
+    fs.writeFileSync(path.join(temp, "include-files"), entries.map(([rel]) => rel + "\n").join(""));
+  }
+} catch (error) {
+  console.error("slots-run: --include uses paths relative to the worktree root: " + error.message);
+  process.exitCode = 1;
+}
+'
 # Local side: what every path that may come back looked like before the run (type, content hash or link target).
 BASE_JS='
 const fs=require("fs"),cr=require("crypto"),path=require("path");
-const [root,files,ign,out,cap]=process.argv.slice(1);
+const [root,files,ign,out,cap,includeDir,includeFiles]=process.argv.slice(1);
+const included=includeFiles&&fs.existsSync(includeFiles)?new Set(fs.readFileSync(includeFiles,"utf8").split("\n")):new Set();
+const source=rel=>path.join(included.has(rel)?includeDir:root,rel);
 const skip=p=>p.split("/").some(s=>s==="node_modules"||s===".git");
 const hashFile=p=>{const h=cr.createHash("sha256"),fd=fs.openSync(p,"r"),b=Buffer.alloc(1<<20);try{for(let n;(n=fs.readSync(fd,b,0,b.length,null))>0;)h.update(b.subarray(0,n))}finally{fs.closeSync(fd)}return h.digest("hex")};
-const stat=rel=>{try{return fs.lstatSync(path.join(root,rel))}catch{return null}};
-const mk=(rel,st,hash)=>{const p=path.join(root,rel);if(st.isSymbolicLink())return["l",fs.readlinkSync(p)];if(!st.isFile())return null;try{return["f",hash?hashFile(p):null]}catch{return["f",null]}};
+const stat=rel=>{try{return fs.lstatSync(source(rel))}catch{return null}};
+const mk=(rel,st,hash)=>{const p=source(rel);if(st.isSymbolicLink())return["l",fs.readlinkSync(p)];if(!st.isFile())return null;try{return["f",hash?hashFile(p):null]}catch{return["f",null]}};
 const res=Object.create(null);
 for(const rel of fs.readFileSync(files,"utf8").split("\n").filter(Boolean)){const st=stat(rel);const e=st&&mk(rel,st,true);if(e)res[rel]=e}
 const ig=fs.readFileSync(ign,"utf8").split("\0").filter(r=>r&&!skip(r)&&!(r in res));
@@ -444,7 +537,7 @@ bring_back() {
     bb file remove --yes --host "$host" "$f" >/dev/null 2>&1; i=$((i + 1))
   done
 }
-# Copy the worktree (tracked and untracked files, not ignored ones) to the leased machine and run the command there.
+# Copy the Git worktree to the leased machine and run the command there.
 git_snapshot() (
   cd "$root" || exit 1
   export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
@@ -833,15 +926,28 @@ remote_exec() {
   else
     (cd "$root" && git ls-files -z -co --exclude-standard | tr '\0' '\n' | while IFS= read -r f; do { [ -e "$f" ] || [ -h "$f" ]; } && printf '%s\n' "$f"; done) >"$dir/files" || return 69
   fi
+  if [ -f "$dir/include-args" ]; then
+    if ! node -e "$INCLUDE_JS" "$root" "$dir" stage; then retry=1; return 69; fi
+    if [ -s "$dir/include-files" ]; then
+      if ! awk 'FILENAME == ARGV[1] { included[$0] = 1; next } !($0 in included)' "$dir/include-files" "$dir/files" >"$dir/worktree-files" ||
+         ! cat "$dir/worktree-files" "$dir/include-files" >"$dir/files"; then retry=1; return 69; fi
+    fi
+  fi
   (cd "$root" && git ls-files -z -o -i --exclude-standard) >"$dir/ignored" 2>/dev/null || : >"$dir/ignored"
   # What each returnable path looks like now; a returned file overwrites only a local copy that still matches this.
-  node -e "$BASE_JS" "$root" "$dir/files" "$dir/ignored" "$dir/base.json" "${SLOTS_RUN_BASELINE_MAX:-536870912}" 2>/dev/null || rm -f "$dir/base.json"
+  node -e "$BASE_JS" "$root" "$dir/files" "$dir/ignored" "$dir/base.json" "${SLOTS_RUN_BASELINE_MAX:-536870912}" "$dir/include-stage" "$dir/include-files" 2>/dev/null || rm -f "$dir/base.json"
   upload=${SLOTS_RUN_UPLOAD_DIR:-/tmp}/bb-slots-$term.b64
   upload_parts=0
   if [ -n "$gitmode" ]; then
     hash=git
-    if ! { tr '\n' '\0' <"$dir/files" >"$dir/files0" &&
+    worktree_files=$dir/files
+    if [ -s "$dir/include-files" ]; then worktree_files=$dir/worktree-files; fi
+    if ! { tr '\n' '\0' <"$worktree_files" >"$dir/files0" &&
       COPYFILE_DISABLE=1 tar -cf "$dir/upload.tar" -C "$root" --null -T "$dir/files0" &&
+      { [ ! -s "$dir/include-files" ] || {
+        tr '\n' '\0' <"$dir/include-files" >"$dir/include-files0" &&
+        COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" --no-recursion -C "$dir/include-stage" --null -T "$dir/include-files0";
+      }; } &&
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
       echo "slots-run: could not archive the Git snapshot" >&2; retry=1; return 69
     fi
@@ -921,6 +1027,8 @@ while [ "$#" -gt 0 ]; do
     --local) place=local; explicit_local=1; shift ;;
     --local-reason) shift; [ "$#" -gt 0 ] || exit 64; local_reason=$1; shift ;;
     --git) gitmode=1; shift ;;
+    --include) shift; [ "$#" -gt 0 ] || { echo "slots-run: --include needs a path relative to the worktree root" >&2; exit 64; }
+      printf '%s\0' "$1" >>"$dir/include-args" || exit 70; shift ;;
     --check-docker-clock) check_clock=1; shift ;;
     --needs) shift; [ "$#" -gt 0 ] || exit 64; needs=$1; shift ;;
     --pool|--job|--est|--priority|--timeout)
@@ -934,6 +1042,13 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ "$#" -gt 0 ] && [ -n "$job" ] && [ -n "$est" ] || exit 64
+if [ -f "$dir/include-args" ]; then
+  if [ -z "$gitmode" ] || ! include_root=$(git rev-parse --show-toplevel 2>/dev/null); then
+    echo "slots-run: --include requires --git and a path relative to a Git worktree root" >&2
+    exit 64
+  fi
+  node -e "$INCLUDE_JS" "$include_root" "$dir" check || exit 64
+fi
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
 # Inspect the executable as well as arguments. A command without a path is resolved
 # through PATH on the selected machine, as before.

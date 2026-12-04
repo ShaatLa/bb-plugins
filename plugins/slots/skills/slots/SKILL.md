@@ -50,10 +50,16 @@ version of: ...`), and a file the command deleted goes to the Trash here only if
 you did not change it. Results over 1 GiB (`SLOTS_RUN_RETURN_MAX`) stay on the
 other machine and the run says where. The other machine keeps only the uploaded
 files plus `node_modules/` between runs, so build caches elsewhere are rebuilt.
-Keep jobs local when they depend on environment variables or on ignored files
-they read (ignored files and directories are outputs only, never uploaded, so the
-command must create its output directories), use ports, local services or git
-submodules. Arguments with absolute paths outside the worktree
+For ignored input files, pass repeatable `--git --include <path>` with paths
+relative to the worktree root. A directory sends its regular files recursively,
+including hidden files. Select only the files needed by the command. Includes
+are limited to 1,000 files and 64 MiB total and cannot contain symlinks,
+Git metadata, nested checkouts or `node_modules`. Secret-like paths are refused
+before acquire, including `.env`, `.env.*`, `credentials.json`, `*.pem`, `*.key`
+and files under `secrets/`. Ignored paths outside that
+selection are not uploaded. The command creates its own ignored output directories.
+Keep jobs local when they depend on environment variables, ports, local services
+or git submodules. Arguments with absolute paths outside the worktree
 also force local placement. Use raw `acquire` for interactive holds.
 
 `--est` must carry a unit (`45m`, `2h`); a bare number means minutes. Estimates
