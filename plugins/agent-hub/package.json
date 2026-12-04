@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-agent-hub",
-  "version": "0.19.0",
+  "version": "0.20.0",
   "type": "module",
   "license": "MIT",
   "engines": {
@@ -13,7 +13,8 @@
     "branding": {
       "icon": "./assets/icon.svg",
       "experimental_icons": {
-        "hub": "./assets/icon.svg"
+        "hub": "./assets/icon.svg",
+        "sweep": "./assets/sweep.svg"
       }
     },
     "server": "./server.ts",

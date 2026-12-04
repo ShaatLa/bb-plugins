@@ -966,6 +966,26 @@ it('labels no queued message the owner wrote through Agent Hub, while CLI and ot
   for (const id of ['q1', 'q2']) { expect(queued(id).textContent).toMatch(/^Typed/); expect(queued(id).textContent).not.toMatch(/From/); expect(within(queued(id) as HTMLElement).queryByRole('img', { name:/^From / })).toBeNull(); }
   expect(await within(queued('q4') as HTMLElement).findByRole('img', { name:'From Concurrency limit' })).toBeTruthy();
 });
+it('brands sweep script rows while preserving other tags and plugin and owner rows', async () => {
+  const script = { threadId: 'thr_one', origin: null, originPluginId: null, senderThreadId: null, initiator: 'user',
+    payload: { kind: 'inline' }, updatedAt: 1 };
+  const rows = [
+    { ...script, id: 'sweep', content: [{ type: 'text', text: '[sweep] Clean up the test queue', mentions: [] }] },
+    { ...script, id: 'refresh', content: [{ type: 'text', text: '[refresh] Poll the test queue', mentions: [] }] },
+    { ...script, id: 'owner', origin: 'app', content: [{ type: 'text', text: '[sweep] Typed by the owner', mentions: [] }] },
+    { ...script, id: 'plugin', origin: 'plugin', originPluginId: 'concurrency-limit',
+      content: [{ type: 'text', text: '[sweep] Plugin message', mentions: [] }] },
+  ];
+  const { slot, recipients } = setup({ queuedMessages: { list: async () => rows },
+    plugins: { list: async () => ({ plugins: [{ id: 'concurrency-limit', name: 'Concurrency limit', icon: 'Gauge' }] }) } });
+  fireEvent.click(await recipients.findByRole('option'));
+  const sweep = await slot.findByRole('img', { name: 'Sweep script' });
+  expect(sweep.closest('[data-queue-row]')?.getAttribute('data-queue-row')).toBe('sweep');
+  expect(sweep.closest('[data-queue-row]')?.textContent).toContain('[sweep] Clean up the test queue');
+  expect(slot.getAllByRole('img', { name: 'Sweep script' })).toHaveLength(1);
+  const plugin = await slot.findByRole('img', { name: 'From Concurrency limit' });
+  expect(plugin.closest('[data-queue-row]')?.getAttribute('data-queue-row')).toBe('plugin');
+});
 it('shows a plugin\'s queued message with the plugin icon instead of bb\'s header and the From line', async () => {
   const row = { id:'q1', threadId:'thr_one', originPluginId:'concurrency-limit', content:[{ type:'text', text:'[bb message from plugin:concurrency-limit]\n\n`Needs attention` · 2 to review', mentions:[] }], updatedAt:1 };
   const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve([row]) }, plugins: { list: async () => ({ plugins:[{ id:'concurrency-limit', name:'Concurrency limit', icon:'Gauge' }] }) } }); fireEvent.click(await recipients.findByRole('option'));
