@@ -1,4 +1,3 @@
-import { legacyRegistered, migrateId } from "./id-migration";
 import { sendOrAppend } from "./queued-notice";
 import { registerRecoveryWait } from "./recovery-wait";
 import { defaultDraftRules, draftRules, draftNameSchema, draftSettingLabels } from "./draft-deferrals";
@@ -107,27 +106,17 @@ export const settingDescriptors = {
 export default async function plugin(bb: BbPluginApi) {
   registerRecoveryWait(bb);
   const settings = bb.settings.define(settingDescriptors);
-  let migrationReason = "CI Dashboard migration is in progress; retry after startup.";
-  let available = false, migrated = false, verifying = false;
-  const verificationError = "CI Dashboard cut-over is being verified; this change is disabled until delivery-dashboard is removed.";
-  function requireChanges() { if (verifying) throw new Error(verificationError); }
-  function checkVerification() {
-    const next = migrated && legacyRegistered(bb.server.experimental_dataDir);
-    if (next !== verifying) {
-      verifying = next;
-      bb.log.info(next ? "CI Dashboard entering cut-over verification mode." : "CI Dashboard leaving cut-over verification mode.");
-    }
-  }
-  const ready = migrateId(bb, settingDescriptors, settings).then(async (reason) => {
-    if (reason) { migrationReason = reason; return; }
-    const marker = await bb.storage.kv.get<{ from?: string; state?: string }>("migration");
-    migrated = marker?.from === "delivery-dashboard" && marker.state === "done";
-    checkVerification();
-    if (!verifying) await bb.storage.kv.delete("prSubscriptions");
+  let startupError = "CI Dashboard is starting; retry shortly.";
+  let available = false;
+  const ready = Promise.resolve().then(async () => {
+    await bb.storage.kv.delete("prSubscriptions");
     initialize();
     available = true;
-  }).catch(() => { migrationReason = "CI Dashboard migration failed; reload ci-dashboard to retry."; bb.log.error(migrationReason); });
-  function requireReady() { if (!available) throw new Error(migrationReason); }
+  }).catch((error: unknown) => {
+    startupError = "CI Dashboard startup failed; reload ci-dashboard to retry.";
+    bb.log.error(`${startupError} ${describe(error)}`);
+  });
+  function requireReady() { if (!available) throw new Error(startupError); }
   type Values = Awaited<ReturnType<typeof settings.get>>;
   let deploying = false;
   const controller = new AbortController();
@@ -210,7 +199,7 @@ export default async function plugin(bb: BbPluginApi) {
     return createHash("sha256").update(JSON.stringify(["ci-exclude-cancelled-skipped-v1", "review:none", values.repository, values.importBbRepositories, values.token ?? "", ...custom])).digest("hex");
   }
   // Agent tools go only to sessions in projects whose GitHub repository the dashboard shows. configure is synchronous, so it reads these cached values;
-  // registration stays synchronous (services must exist before migration finishes), and until the first read no session gets the tools.
+  // registration stays synchronous (services must exist before startup finishes), and until the first read no session gets the tools.
   let agentScope: Values | undefined;
   settings.get().then((values) => { agentScope ??= values; }, (error) => bb.log.warn(`CI Dashboard: settings unavailable for agent tools: ${describe(error)}`));
   bb.agents.configure(({ project }) => {
@@ -528,7 +517,6 @@ export default async function plugin(bb: BbPluginApi) {
   /** Brings subscriptions and event-type start times in line with the settings; new subscribers get the one-line confirmation and no history. */
   function syncObservers(values: Values, repositories: string[]) {
     return serialObserver(async () => {
-      if (verifying) return observerGlobal ?? emptyGlobal();
       if (!observerGlobal) { const stored = globalStateSchema.safeParse(await bb.storage.kv.get("observers")); observerGlobal = stored.success ? stored.data as ObserverGlobal : emptyGlobal(); }
       const before = JSON.stringify(observerGlobal), enabled = enabledEvents(values);
       const added = syncGlobal(observerGlobal, parseObserverThreads(values.observerThreads), enabled, Date.now());
@@ -543,7 +531,6 @@ export default async function plugin(bb: BbPluginApi) {
     });
   }
   async function observe(repo: string, rt: Runtime, values: Values, token: string | undefined, opened: Signal[], now: number, signal: AbortSignal, problems: Problems, scopes: ReadonlyMap<string, string | null>) {
-    if (verifying) return;
     const global = observerGlobal ?? emptyGlobal();
     if (!Object.keys(global.threads).length) return;
     const enabled = enabledEvents(values), days = values.jobHistoryDays;
@@ -683,8 +670,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // 4. signals and push. Without a successful live poll the stall state is unknown, so incidents are left untouched instead of resolved.
     let opened: Signal[] = [];
-    // Keep the tracker untouched so GO can still open incidents and deliver their pending pushes.
-    if (!verifying && rt.analysis && rt.liveKnown) {
+    if (rt.analysis && rt.liveKnown) {
       try {
         ({ opened } = rt.tracker.update(capOpenSignals(buildSignals({ classified: rt.analysis.classified, reruns: rt.analysis.reruns, massCancels: rt.analysis.massCancels, stalls: rt.stalls, defaultBranch: rt.defaultBranch, repository: repo, now })), now));
         const names = actorNames(values);
@@ -703,19 +689,17 @@ export default async function plugin(bb: BbPluginApi) {
     catch (error) { signal.throwIfAborted(); logOnce(`CI observer for ${repo} failed: ${describe(error)}`); }
     // Handled entries of problems that closed are dropped, but only once the source of that kind of problem is known.
     try {
-      if (!verifying) {
-        const handled = await loadHandled(repo, rt), open = new Set(problems.map((problem) => problem.id)), jobKnown = !!rt.analysis && rt.liveKnown;
-        const stale = Object.keys(handled).filter((id) => !open.has(id) && (id.startsWith("run:") ? rt.alerts !== undefined : jobKnown));
-        if (stale.length) { for (const id of stale) delete handled[id]; await saveHandled(repo, rt); problems = await problemsOf(repo, rt); }
-        // A claim that outlives claimTimeoutHours with its problem still open is dropped (the claimant stalled or forgot to release).
-        const limit = values.claimTimeoutHours * 3_600_000, titles = new Map(problems.map((problem) => [problem.id, problem.title]));
-        const expired = limit > 0 ? Object.entries(handled).filter(([id, entry]) => entry.state !== "dismissed" && titles.has(id) && now - Date.parse(entry.at) > limit).map(([id]) => id) : [];
-        if (expired.length) {
-          for (const id of expired) delete handled[id];
-          await saveHandled(repo, rt);
-          problems = await problemsOf(repo, rt);
-          for (const id of expired) await echoClaimDropped(values, repo, titles.get(id)!, id, `no resolution within ${values.claimTimeoutHours} h`);
-        }
+      const handled = await loadHandled(repo, rt), open = new Set(problems.map((problem) => problem.id)), jobKnown = !!rt.analysis && rt.liveKnown;
+      const stale = Object.keys(handled).filter((id) => !open.has(id) && (id.startsWith("run:") ? rt.alerts !== undefined : jobKnown));
+      if (stale.length) { for (const id of stale) delete handled[id]; await saveHandled(repo, rt); problems = await problemsOf(repo, rt); }
+      // A claim that outlives claimTimeoutHours with its problem still open is dropped (the claimant stalled or forgot to release).
+      const limit = values.claimTimeoutHours * 3_600_000, titles = new Map(problems.map((problem) => [problem.id, problem.title]));
+      const expired = limit > 0 ? Object.entries(handled).filter(([id, entry]) => entry.state !== "dismissed" && titles.has(id) && now - Date.parse(entry.at) > limit).map(([id]) => id) : [];
+      if (expired.length) {
+        for (const id of expired) delete handled[id];
+        await saveHandled(repo, rt);
+        problems = await problemsOf(repo, rt);
+        for (const id of expired) await echoClaimDropped(values, repo, titles.get(id)!, id, `no resolution within ${values.claimTimeoutHours} h`);
       }
     } catch (error) { logOnce(`CI signals handled state for ${repo} not pruned: ${describe(error)}`); }
     // 5. view for the RPC (kept in memory and kv) and a realtime nudge when something visible changed.
@@ -744,7 +728,7 @@ export default async function plugin(bb: BbPluginApi) {
     const active = new Set(repositoryList.names.map((name) => name.toLowerCase()));
     try {
       jobStore.pruneRepositories([...active]);
-      if (!verifying) for (const prefix of ["result:", "incidents:", "handled:", "observer:"]) for (const key of await bb.storage.kv.list(prefix)) if (!active.has(key.slice(prefix.length).toLowerCase())) await bb.storage.kv.delete(key);
+      for (const prefix of ["result:", "incidents:", "handled:", "observer:"]) for (const key of await bb.storage.kv.list(prefix)) if (!active.has(key.slice(prefix.length).toLowerCase())) await bb.storage.kv.delete(key);
       for (const repo of runtimes.keys()) if (!active.has(repo.toLowerCase())) runtimes.delete(repo);
       const capped = jobStore.capBytes(jobMaxBytes);
       if (capped.removedDays) logOnce(`CI job data exceeded ${mb(jobMaxBytes)} MB; dropped its ${capped.removedDays} oldest day(s).`);
@@ -758,7 +742,6 @@ export default async function plugin(bb: BbPluginApi) {
     } catch { /* Statistics are informational. */ }
   }
   async function signalsPass(signal: AbortSignal) {
-    checkVerification();
     const values = await settings.get();
     const names = await repositoryNames(values);
     if (!names.length) return;
@@ -781,9 +764,16 @@ export default async function plugin(bb: BbPluginApi) {
     async start(signal) {
       await ready;
       if (!available || signal.aborted) return;
+      let firstPass = true;
       try {
         while (!signal.aborted) {
-          try { await signalsPass(signal); }
+          try {
+            await signalsPass(signal);
+            if (firstPass && !signal.aborted) {
+              bb.log.info("ci-signals completed its first pass.");
+              firstPass = false;
+            }
+          }
           catch (error) { if (signal.aborted) break; logOnce(`CI signals pass failed: ${describe(error)}`); }
           await delay(60_000, undefined, { signal });
         }
@@ -828,7 +818,6 @@ export default async function plugin(bb: BbPluginApi) {
     },
     async navigationBadge() { return badgeCounts(await settings.get()); },
     async problemAction({ repository, id, action }) {
-      requireChanges();
       const values = await settings.get();
       const repo = await configuredRepository(repository, values), rt = runtimeFor(repo), handled = await loadHandled(repo, rt);
       if (action === "dismiss") {
@@ -840,7 +829,6 @@ export default async function plugin(bb: BbPluginApi) {
       return { handled: rt.handled![id] ?? null };
     },
     async investigate({ repository, id, threadId }) {
-      requireChanges();
       const values = await settings.get();
       const repo = await configuredRepository(repository, values), rt = runtimeFor(repo);
       const problem = (await problemsOf(repo, rt)).find((item) => item.id === id);
@@ -873,7 +861,6 @@ export default async function plugin(bb: BbPluginApi) {
       return loadCardDetails(input, token, controller.signal, draftRules(values));
     },
     async deployProduction() {
-      requireChanges();
       if (deploying) throw new Error("A production deployment request is already in progress. Check the workflow on GitHub and wait for the current request before retrying.");
       deploying = true;
       try {
@@ -991,7 +978,7 @@ export default async function plugin(bb: BbPluginApi) {
     // Signals must never break the run-level summary.
     let signals: SignalsOutput = { repositories: [], actors: actorNames({} as Values) };
     try { signals = await handlers.signals(signalsInput); } catch (error) { logOnce(`CI signals unavailable for summary: ${describe(error)}`); }
-    return { ...ciReport(data, input, refreshSeconds, snapshot !== null, signals), ...(verifying ? { cutover: "verifying" as const } : {}) };
+    return ciReport(data, input, refreshSeconds, snapshot !== null, signals);
   }
   bb.rpc.register(ciRpcContract, { ci: readCi }, {
     experimental_discoverable: true,
@@ -1012,7 +999,7 @@ export default async function plugin(bb: BbPluginApi) {
   // Observer threads can be changed by the agents themselves: a new manager session subscribes (or takes over) and unsubscribes when it stops watching.
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, async ({ thread }) => {
     await ready;
-    if (!available || verifying) return;
+    if (!available) return;
     const why = event === "thread.archived" ? "thread archived" : "thread deleted";
     try { await removeObserver(thread.id, why); }
     catch (error) { logOnce(`CI observer: could not drop ${thread.id}: ${describe(error)}`); }
@@ -1063,13 +1050,11 @@ export default async function plugin(bb: BbPluginApi) {
   }
   async function manage(input: z.infer<typeof manageInput>, ctx: { threadId: string; signal: AbortSignal }) {
     validateManage(input);
-    if (input.action !== "list") requireChanges();
     return (PROBLEM_ACTIONS as readonly string[]).includes(input.action) ? manageProblem(input as never, ctx) : manageObservers(input as never, ctx);
   }
   bb.rpc.register(defineRpcContract({ manage: { input: manageInput, output: z.unknown() } }), { manage: async (input) => {
     requireReady();
     validateManage(input);
-    if (input.action !== "list") requireChanges();
     if (!input.threadId && ["take", "subscribe", "replace", "unsubscribe"].includes(input.action)) throw new Error("threadId is required when called over RPC; pass an active BB thread id, e.g. thr_example, or use ci_dashboard_manage from that thread.");
     return manage(input, { threadId: input.threadId ?? "", signal: controller.signal });
   } }, { experimental_discoverable: true, experimental_description: "Manage CI observers and problem claims. Only action-specific fields are accepted. RPC requires threadId for take and subscription changes. Claim results include previous; replace returns removed thread ids." });

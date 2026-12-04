@@ -1,8 +1,5 @@
-import { DatabaseSync } from "node:sqlite";
-import { mkdtempSync, readFileSync, readdirSync, rmSync } from "node:fs";
-import { tmpdir } from "node:os";
+import { readFileSync, readdirSync } from "node:fs";
 import { join } from "node:path";
-import { emptyGlobal, emptyRepoState, enabledEvents, syncGlobal } from "./ci-observer";
 import { gunzipSync } from "node:zlib";
 import { afterEach, beforeEach, expect, test, vi } from "vitest";
 import { createFakePluginHost, experimental_scanPublicSdkOnly, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -236,7 +233,7 @@ test("real SDK validates settings and RPC, re-reads settings, and aborts on disp
 });
 
 test("plugin only imports public SDK surfaces", async () => {
-  const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^(react|@radix-ui\/react-slot|@radix-ui\/react-tabs|class-variance-authority|clsx|tailwind-merge|vitest|@testing-library\/react)$/] });
+  const result = await experimental_scanPublicSdkOnly(process.cwd(), { allow: [/^(react|@radix-ui\/react-slot|@radix-ui\/react-tabs|class-variance-authority|clsx|tailwind-merge|vitest|typescript|@testing-library\/react)$/] });
   expect(result.violations).toEqual([]);
   expect(result.privateDependencies).toEqual([]);
 });
@@ -2427,113 +2424,6 @@ for (const mode of ["all", "failures", "off"]) for (const state of ["success", "
   });
 }
 
-function cutoverScenario() {
-  const scenario = ciScenario(), normal = fetchMock.getMockImplementation()!;
-  fetchMock.mockImplementation(async (input: string, options?: RequestInit) => {
-    const url = new URL(input);
-    if (url.pathname.endsWith("/actions/runs") && url.searchParams.get("status") === "queued") return Response.json({ workflow_runs: [{ ...runMeta(904), status: "queued" }] });
-    if (url.pathname.endsWith("/actions/runs/904/jobs")) return Response.json({ jobs: [{ ...liveRow(904), status: "queued", created_at: "2026-10-20T11:40:00Z", started_at: null }] });
-    return normal(input, options);
-  });
-  return scenario;
-}
-const cutoverError = "CI Dashboard cut-over is being verified; this change is disabled until delivery-dashboard is removed.";
-async function cutoverHost(legacy: boolean, enabled = 0) {
-  const root = mkdtempSync(join(tmpdir(), "ci-verification-"));
-  const hostDb = new DatabaseSync(join(root, "bb.db"));
-  hostDb.exec("CREATE TABLE plugins (id TEXT, enabled INTEGER, removed_at TEXT)");
-  if (legacy) hostDb.prepare("INSERT INTO plugins VALUES ('delivery-dashboard', ?, NULL)").run(enabled);
-  const send = vi.fn(async (_args: unknown) => ({})), push = vi.fn(async () => ({ ok: true }));
-  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard", dataDir: root,
-    settings: { repository: "acme/widgets", importBbRepositories: false, observerThreads: "thr_observer", observeDeployments: "off" },
-    sdk: { threads: { send, get: async ({ threadId }: { threadId: string }) => ({ id: threadId, projectId: "proj_widgets", archivedAt: null }) } as never, projects: projectsOf().projects as never, plugins: { callRpc: push as never } } });
-  const observers = emptyGlobal();
-  syncGlobal(observers, ["thr_observer"], enabledEvents({ observeDeployments: "off" }), Date.now() - 3_600_000);
-  const state = {
-    observers, prSubscriptions: [{ repository: "acme/widgets", number: 7, threadId: "thr_example", at: "2026-09-01T00:00:00.000Z" }],
-    "observer:acme/widgets": emptyRepoState(), "incidents:acme/widgets": { open: [], recent: [] },
-    "handled:acme/widgets": { "run:main:1": { state: "investigating", threadId: "thr_observer", by: "agent", at: "2026-09-01T00:00:00.000Z" } },
-    "observer:example/inactive": { preserved: true }, "handled:example/inactive": { preserved: true },
-    "incidents:example/inactive": { preserved: true }, "result:example/inactive": { preserved: true },
-  };
-  if (legacy) await bb.storage.kv.set("migration", { from: "delivery-dashboard", state: "done" });
-  for (const [key, value] of Object.entries(state)) await bb.storage.kv.set(key, value);
-  const dispose = async () => { await harness.lifecycle.dispose(); hostDb.close(); rmSync(root, { recursive: true, force: true }); };
-  return { bb, harness, send, push, state, hostDb, dispose };
-}
-
-test.each([0, 1])("cutover verification preserves migrated KV and refuses mutations with legacy enabled=%s", async enabled => {
-  const scenario = cutoverScenario(), f = await cutoverHost(true, enabled);
-  try {
-    await plugin(f.bb);
-    await signalsPass(f.harness, 0);
-    scenario.running = [];
-    await signalsPass(f.harness);
-    await signalsPass(f.harness);
-    expect(f.send).not.toHaveBeenCalled(); expect(f.push).not.toHaveBeenCalled();
-    expect((f.bb.storage.database().prepare("SELECT COUNT(*) AS n FROM ci_jobs").get() as { n: number }).n).toBeGreaterThan(0);
-    for (const action of ["take", "fix_pending", "release", "dismiss", "subscribe", "unsubscribe", "replace"]) {
-      await expect(f.harness.behavior.callAgentTool("ci_dashboard_manage", { action })).rejects.toThrow(cutoverError);
-      await expect(f.harness.behavior.callRpc("manage", { action })).rejects.toThrow(cutoverError);
-    }
-    for (const action of ["dismiss", "restore"]) await expect(f.harness.behavior.callRpc("problemAction", { repository: "acme/widgets", id: "run:main:1", action })).rejects.toThrow(cutoverError);
-    for (const threadId of [undefined, "thr_example"]) await expect(f.harness.behavior.callRpc("investigate", { repository: "acme/widgets", id: "run:main:1", ...(threadId ? { threadId } : {}) })).rejects.toThrow(cutoverError);
-    await expect(f.harness.behavior.callRpc("deployProduction", null)).rejects.toThrow(cutoverError);
-    await expect(f.harness.behavior.callRpc("manage", { action: "list" })).resolves.toMatchObject({ observerThreads: ["thr_observer"] });
-    await expect(f.harness.behavior.callAgentTool("ci_dashboard_manage", { action: "list" })).resolves.toBeTypeOf("string");
-    await expect(f.harness.behavior.callRpc("ci", {})).resolves.toMatchObject({ cutover: "verifying" });
-    expect(JSON.parse(await f.harness.behavior.callAgentTool("ci_dashboard_metrics", {}) as string)).toMatchObject({ cutover: "verifying" });
-    await expect(f.harness.behavior.callRpc("metrics", { days: 7 })).resolves.toMatchObject({ repositories: [{ repository: "acme/widgets" }] });
-    await expect(f.harness.behavior.callRpc("ci", { view: "failures" })).resolves.toMatchObject({ repositories: [{ failures: expect.any(Array) }] });
-    await expect(f.harness.behavior.callRpc("ci", { ref: "job:9011" })).resolves.toBeDefined();
-    for (const event of ["thread.archived", "thread.deleted"] as const) await f.harness.behavior.emitThreadEvent(event, { thread: makeThreadResponse({ id: "thr_observer" }) });
-    await f.harness.behavior.setSettings({ observerThreads: "thr_other" });
-    const refresh = f.harness.behavior.runService("snapshot-refresh");
-    await vi.waitFor(() => expect(f.harness.logEntries.some(row => row.message.startsWith("Storage:"))).toBe(true));
-    refresh.controller.abort(); await refresh.done;
-    for (const [key, value] of Object.entries(f.state)) expect(JSON.stringify(await f.bb.storage.kv.get(key)), key).toBe(JSON.stringify(value));
-    expect(f.harness.inspection.sdk.callsTo("threads.spawn")).toHaveLength(0);
-    expect(f.send).not.toHaveBeenCalled(); expect(f.push).not.toHaveBeenCalled();
-    expect(f.harness.logEntries.filter(row => row.message.includes("entering cut-over"))).toHaveLength(1);
-  } finally { await f.dispose(); }
-});
-
-test("cutover GO delivers the pending observer events and incident push once on the next tick", async () => {
-  const scenario = cutoverScenario(), f = await cutoverHost(true);
-  try {
-    await plugin(f.bb);
-    await signalsPass(f.harness, 0);
-    scenario.running = [];
-    await signalsPass(f.harness);
-    await signalsPass(f.harness);
-    expect(f.send).not.toHaveBeenCalled(); expect(f.push).not.toHaveBeenCalled();
-    f.hostDb.exec("DELETE FROM plugins WHERE id = 'delivery-dashboard'");
-    await signalsPass(f.harness);
-    expect(sentTo(f.send).filter(line => line.includes("queue:901:1"))).toHaveLength(1);
-    expect(sentTo(f.send).filter(line => line.includes("queue:902:1"))).toHaveLength(1);
-    expect(f.push).toHaveBeenCalled();
-    const sends = f.send.mock.calls.length, pushes = f.push.mock.calls.length;
-    await signalsPass(f.harness);
-    expect(f.send).toHaveBeenCalledTimes(sends); expect(f.push).toHaveBeenCalledTimes(pushes);
-    expect(await f.harness.behavior.callRpc("ci", {})).not.toHaveProperty("cutover");
-    expect(f.harness.logEntries.filter(row => row.message.includes("leaving cut-over"))).toHaveLength(1);
-  } finally { await f.dispose(); }
-});
-
-test("cutover fresh installation has no verification mode and delivers normally", async () => {
-  const scenario = cutoverScenario(), f = await cutoverHost(false);
-  try {
-    await plugin(f.bb);
-    await signalsPass(f.harness, 0);
-    scenario.running = [];
-    await signalsPass(f.harness);
-    expect(f.send).toHaveBeenCalled(); expect(f.push).toHaveBeenCalled();
-    expect(await f.harness.behavior.callRpc("ci", {})).not.toHaveProperty("cutover");
-    expect(f.harness.logEntries.filter(row => row.message.includes("cut-over verification mode"))).toHaveLength(0);
-  } finally { await f.dispose(); }
-});
-
-
 test("manage rejects unused action fields over both tool and RPC before side effects", async () => {
   const { bb, harness, send, get } = claimsHost();
   const accepted: Record<string, string[]> = {
@@ -2606,13 +2496,13 @@ test.each([["ci-dashboard", true], ["someone-else", false]])("observer: a notice
   } finally { await harness.lifecycle.dispose(); }
 });
 
-test.each([false, true])("startup deletes obsolete PR subscriptions unless verifying=%s", async verifying => {
-  const f = await cutoverHost(verifying);
+test("startup deletes obsolete PR subscriptions once", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "ci-dashboard" });
   try {
-    expect(await f.bb.storage.kv.get("prSubscriptions")).toBeDefined();
-    const deleted = vi.spyOn(f.bb.storage.kv, "delete");
-    await plugin(f.bb);
-    expect(await f.bb.storage.kv.get("prSubscriptions")).toEqual(verifying ? f.state.prSubscriptions : undefined);
-    expect(deleted.mock.calls.filter(([key]) => key === "prSubscriptions")).toHaveLength(verifying ? 0 : 1);
-  } finally { await f.dispose(); }
+    await bb.storage.kv.set("prSubscriptions", [{ repository: "owner/repo", number: 7 }]);
+    const deleted = vi.spyOn(bb.storage.kv, "delete");
+    await plugin(bb);
+    expect(await bb.storage.kv.get("prSubscriptions")).toBeUndefined();
+    expect(deleted.mock.calls.filter(([key]) => key === "prSubscriptions")).toHaveLength(1);
+  } finally { await harness.lifecycle.dispose(); }
 });

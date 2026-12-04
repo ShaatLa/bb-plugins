@@ -24,7 +24,6 @@ No custom CLI is needed: native ci_dashboard_metrics and the discoverable read-o
 - [references/dashboard.md](references/dashboard.md): Read when you explain or change the dashboard page, its cards, ranges, caching and storage, or draft deferrals.
 - [references/diagnostics.md](references/diagnostics.md): Read when you interpret CI health problems and alerts, the shared Workflow and Event choice, or timing diagnostics.
 - [references/observers.md](references/observers.md): Read when you handle observer event lines: event types, noise control, latency and deployment lines.
-- [references/migration.md](references/migration.md): Read when you migrate from delivery-dashboard, verify the cutover or roll it back.
 
 ## Agent access
 
