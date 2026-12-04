@@ -35,8 +35,9 @@ on by default); only the manager may clear a stuck machine with
 range or unknown runs the command under a local lease, with the reason and
 `slots-run: placement=local` on stderr. An accepted local override skips the check.
 Add `--git` for remote commands that read Git HEAD, status or diffs against
-HEAD. The mirror gets a detached checkout with the local commit and its
-immediate parents, the local index and working files. If the snapshot cannot
+HEAD. The mirror gets a detached checkout with the history reachable from HEAD,
+the source origin/main when present, the local index and working files. A
+shallow source keeps its shallow boundary and prints a warning. If the snapshot cannot
 be copied or validated, the wrapper retries locally before starting the command.
 For any `--git` command that runs locally, stderr includes
 `slots-run: placement=local`.

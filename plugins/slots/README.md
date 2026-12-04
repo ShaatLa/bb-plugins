@@ -239,9 +239,10 @@ per-run `avoidable-local` event is off by default and can be added to
 `observerEvents`.
 
 Add `--git` when a remote command reads Git HEAD, status or diffs against HEAD.
-The mirror receives a detached checkout with the local commit and any immediate
-parents available locally. The shallow snapshot supports `HEAD^` and excludes
-older history, branches, tags and remote refs. It carries the local index and
+The mirror receives a detached checkout with all history reachable from `HEAD`
+and the exact source `refs/remotes/origin/main`, when present. Other refs and
+remote configuration stay out of the snapshot. A shallow checkout keeps its
+reachable shallow boundary and reports the limitation. It carries the local index and
 working files, including staged changes, unstaged changes and nonignored
 untracked files. This works from a linked worktree and needs no credentials
 for origin. The compressed archive travels in parts sized to fit the file API.

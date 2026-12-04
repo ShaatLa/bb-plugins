@@ -446,7 +446,7 @@ it("closes the probe terminal and releases only the remote use when interrupted"
   expect(log).not.toMatch(/--place local|file write/);
 });
 
-it("runs with a clean detached Git snapshot and its parent, returning files without Git metadata", async () => {
+it("runs with a clean detached Git snapshot and its history, returning files without Git metadata", async () => {
   const w = await world();
   const git = (...args: string[]) => execFileSync("git", args, { cwd: w.repo, encoding: "utf8" });
   git("remote", "add", "origin", "https://example.test/owner/repo");
@@ -456,12 +456,12 @@ it("runs with a clean detached Git snapshot and its parent, returning files with
   git("rm", "edit.txt");
   git("-c", "user.email=test@example.test", "-c", "user.name=Example", "commit", "-qm", "third commit");
   const commits = git("rev-parse", "HEAD", "HEAD^");
-  const script = 'git rev-parse HEAD HEAD^ && git status --porcelain && git show HEAD^:edit.txt && git rev-list --count HEAD && test -z "$(git remote)" && : > .git/remote-only && mkdir -p out && echo report > out/new.txt';
+  const script = 'git rev-parse HEAD HEAD^ && git status --porcelain && git show HEAD^:edit.txt && git rev-list --count HEAD && ! git rev-parse --verify --quiet refs/remotes/origin/main && test -z "$(git remote)" && : > .git/remote-only && mkdir -p out && echo report > out/new.txt';
   const result = spawnSync("sh", w.args(script, ["--git"]), {
     cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "512" }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
-  expect(result.stdout).toBe(commits + "parent version\n2\n");
+  expect(result.stdout).toBe(commits + "parent version\n3\n");
   expect(result.stderr).toContain("running on host_example");
   expect(result.stderr).not.toContain("placement=local");
   expect(await w.log()).toMatch(/file write [^\n]*\.part\.2\n/);
@@ -471,6 +471,114 @@ it("runs with a clean detached Git snapshot and its parent, returning files with
   expect(await exists(join(w.mirror + "-git", ".git"))).toBe(false);
   const plain = w.sh('test ! -e .git && ! git rev-parse HEAD >/dev/null 2>&1');
   expect(plain.status, plain.stderr).toBe(0);
+});
+
+it("carries full merge history and the exact divergent origin/main without other refs or logs", async () => {
+  const w = await world();
+  const git = (...args: string[]) => execFileSync("git", [
+    "-c", "user.email=test@example.test", "-c", "user.name=Example", ...args,
+  ], { cwd: w.repo, encoding: "utf8" });
+  const first = git("rev-parse", "HEAD").trim();
+  const headBranch = git("branch", "--show-current").trim();
+  git("checkout", "-qb", "remote-side");
+  git("commit", "--allow-empty", "-qm", "Remote main commit");
+  const main = git("rev-parse", "HEAD").trim();
+  git("update-ref", "refs/remotes/origin/main", main);
+  git("update-ref", "refs/remotes/origin/other", main);
+  git("checkout", "-q", headBranch);
+  for (const n of [1, 2, 3]) git("commit", "--allow-empty", "-qm", `Local commit ${n}`);
+  git("checkout", "-qb", "merged-side", first);
+  git("commit", "--allow-empty", "-qm", "Merged second parent");
+  const side = git("rev-parse", "HEAD").trim();
+  git("checkout", "-q", headBranch);
+  git("merge", "--no-ff", "-qm", "Merge side", "merged-side");
+  const expected = git("rev-parse", "HEAD", "HEAD~3", "HEAD^2", "refs/remotes/origin/main");
+  expect(expected).toContain(side);
+  const result = spawnSync("sh", w.args(
+    'git rev-parse HEAD HEAD~3 HEAD^2 refs/remotes/origin/main && git rev-parse --is-shallow-repository && ' +
+    'test ! -e .git/shallow && test ! -e .git/logs && test -z "$(git remote)" && ' +
+    'test "$(git for-each-ref --format=\'%(refname)\')" = refs/remotes/origin/main && git status --porcelain',
+    ["--git"],
+  ), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe(expected + "false\n");
+  expect(result.stderr).toContain("running on host_example");
+  expect(git("status", "--porcelain")).toBe("");
+});
+
+it("preserves the advertised boundary of a shallow source checkout", async () => {
+  const w = await world();
+  for (const n of [1, 2, 3, 4]) execFileSync("git", [
+    "-C", w.repo, "-c", "user.email=test@example.test", "-c", "user.name=Example",
+    "commit", "--allow-empty", "-qm", `Local commit ${n}`,
+  ]);
+  const shallow = join(w.dir, "shallow");
+  execFileSync("git", ["clone", "-q", "--depth=3", `file://${w.repo}`, shallow]);
+  const boundary = join(shallow, ".git/shallow");
+  const expected = await readFile(boundary, "utf8");
+  const unrelated = execFileSync("git", [
+    "-C", shallow, "-c", "user.email=test@example.test", "-c", "user.name=Example",
+    "commit-tree", "HEAD^{tree}", "-m", "Unrelated shallow tip",
+  ], { encoding: "utf8" });
+  await writeFile(boundary, expected + unrelated);
+  const main = execFileSync("git", ["-C", shallow, "rev-parse", "HEAD^"], { encoding: "utf8" }).trim();
+  execFileSync("git", ["-C", shallow, "update-ref", "refs/remotes/origin/main", main]);
+  const result = spawnSync("sh", w.args(
+    "git rev-parse --is-shallow-repository && git rev-list --count HEAD && git rev-parse refs/remotes/origin/main && cat .git/shallow",
+    ["--git"],
+  ), { cwd: shallow, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe(`true\n3\n${main}\n${expected}`);
+  expect(result.stderr).toContain("source Git checkout is shallow");
+  expect(result.stderr).toContain("running on host_example");
+});
+
+it("falls back before upload when history is missing within the declared shallow range", async () => {
+  const w = await world();
+  const git = (...args: string[]) => execFileSync("git", [
+    "-c", "user.email=test@example.test", "-c", "user.name=Example", ...args,
+  ], { cwd: w.repo, encoding: "utf8" });
+  git("commit", "--allow-empty", "-qm", "Intermediate");
+  git("commit", "--allow-empty", "-qm", "Tip");
+  await writeFile(join(w.repo, ".git/shallow"), git("rev-parse", "HEAD~2"));
+  const absent = git("rev-parse", "HEAD^").trim();
+  await rm(join(w.repo, ".git", "objects", absent.slice(0, 2), absent.slice(2)));
+  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("local\n");
+  expect(result.stderr).toContain("could not capture a standalone Git snapshot");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
+});
+
+it("falls back before upload if origin/main is not a commit", async () => {
+  const w = await world();
+  const blob = execFileSync("git", ["-C", w.repo, "rev-parse", "HEAD:edit.txt"], { encoding: "utf8" });
+  const dir = join(w.repo, ".git", "refs/remotes/origin");
+  await mkdir(dir, { recursive: true });
+  await writeFile(join(dir, "main"), blob);
+  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("local\n");
+  expect(result.stderr).toContain("origin/main does not identify a commit");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
+});
+
+it("does not execute remotely when the mirror fails origin/main verification", async () => {
+  const w = await world();
+  execFileSync("git", ["-C", w.repo, "update-ref", "refs/remotes/origin/main", "HEAD"]);
+  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "git"), `#!/bin/sh
+if [ "$HOME" = "$FAKE_HOME" ]; then
+  case " $* " in *" rev-parse --verify --quiet refs/remotes/origin/main "*) exit 1 ;; esac
+fi
+exec "${git}" "$@"
+`, { mode: 0o755 });
+  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toContain("Git origin/main differs");
+  expect(result.stdout.endsWith("local\n")).toBe(true);
+  expect(result.stdout).not.toContain("remote\n");
+  expect(await w.log()).toContain("--why setup-failed");
 });
 
 it("includes ignored files relative to the worktree root from a subdirectory", async () => {

@@ -182,10 +182,23 @@ find "$(dirname "$upload")" -maxdepth 1 \( -name "bb-slots-*.ret.*" -o -name "bb
 "$perl" -e "$pl" clean "$m" "$m.manifest" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
 if [ -n "$gitmode" ]; then
   actual=$(git -C "$m" rev-list --parents -n 1 HEAD) &&
-    [ "$actual" = "$(cat "$m/.git/slots-head")" ] &&
-    git -C "$m" --no-optional-locks status --porcelain -z >"$m/.git/slots-actual" &&
+    [ "$actual" = "$(cat "$m/.git/slots-head")" ] || fail "Git HEAD, parents or status differ from the local snapshot"
+  expected_main=$(cat "$m/.git/slots-main")
+  actual_main=$(git -C "$m" rev-parse --verify --quiet refs/remotes/origin/main) || actual_main=
+  [ "$actual_main" = "$expected_main" ] || fail "Git origin/main differs from the local snapshot"
+  if [ -s "$m/.git/slots-shallow" ]; then
+    cmp -s "$m/.git/shallow" "$m/.git/slots-shallow" || fail "Git shallow boundary differs from the local snapshot"
+  else
+    [ ! -e "$m/.git/shallow" ] || fail "Git snapshot is unexpectedly shallow"
+  fi
+  if [ -n "$expected_main" ]; then
+    git -C "$m" rev-list --quiet --objects --missing=error HEAD "$expected_main" || fail "Git snapshot history is incomplete"
+  else
+    git -C "$m" rev-list --quiet --objects --missing=error HEAD || fail "Git snapshot history is incomplete"
+  fi
+  git -C "$m" --no-optional-locks status --porcelain -z >"$m/.git/slots-actual" &&
     cmp -s "$m/.git/slots-actual" "$m/.git/slots-status" || fail "Git HEAD, parents or status differ from the local snapshot"
-  rm -f "$m/.git/slots-head" "$m/.git/slots-actual" "$m/.git/slots-status"
+  rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status"
 fi
 mkdir -p "$m/$rel" && cd "$m/$rel" || { echo "slots-run setup-failed $nonce"; exit 69; }
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
@@ -543,35 +556,54 @@ git_snapshot() (
   export GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1
   format=$(git rev-parse --show-object-format) && index=$(git rev-parse --git-path index) || exit 1
   snapshot=$dir/.git
+  head=$(git rev-parse --verify HEAD) || exit 1
+  main=$(git rev-parse --verify --quiet refs/remotes/origin/main) || main=
+  if [ -n "$main" ] && [ "$(git cat-file -t "$main")" != commit ]; then
+    echo "slots-run: origin/main does not identify a commit" >&2
+    exit 1
+  fi
+  set -- "$head"
+  [ -z "$main" ] || set -- "$@" "$main"
+  printf '%s\n' "$@" >"$dir/revisions"
   git -c init.defaultRefFormat=files init -q --bare --template= --object-format="$format" "$snapshot" &&
     git --git-dir="$snapshot" config core.bare false &&
-    git rev-list --parents -n 1 HEAD >"$snapshot/slots-head" &&
+    git rev-list --parents -n 1 "$head" >"$snapshot/slots-head" &&
     read -r head parents <"$snapshot/slots-head" &&
     printf '%s\n' "$head" >"$snapshot/HEAD" &&
+    printf '%s\n' "$main" >"$snapshot/slots-main" &&
     git --no-optional-locks status --porcelain -z >"$snapshot/slots-status" &&
     cp "$index" "$snapshot/index" &&
     GIT_INDEX_FILE="$snapshot/index" git -c core.fsmonitor=false update-index --no-fsmonitor --no-untracked-cache --no-split-index || exit 1
-  # The parent list is space-delimited hex object IDs. Preserve the source boundary when HEAD is already shallow.
-  : >"$dir/objects"
+
+  # Preserve only shallow boundaries reachable from the exported tips, if any.
+  shallow=$(git rev-parse --git-path shallow) || exit 1
+  : >"$snapshot/slots-shallow"
+  if [ -s "$shallow" ]; then
+    git rev-list "$@" >"$dir/reachable" || exit 1
+    awk 'FILENAME == ARGV[1] { reachable[$0] = 1; next } $0 in reachable' "$dir/reachable" "$shallow" >"$snapshot/slots-shallow" || exit 1
+    if [ -s "$snapshot/slots-shallow" ]; then
+      cp "$snapshot/slots-shallow" "$snapshot/shallow" || exit 1
+      echo "slots-run: source Git checkout is shallow; snapshot preserves its available history" >&2
+    fi
+  fi
+
   : >"$dir/tree-objects"
   for commit in "$head" $parents; do
-    tree=$(git rev-parse "$commit^{tree}") &&
-      printf '%s\n' "$commit" "$tree" >>"$dir/objects" &&
-      git ls-tree -rt --format="%(objectmode) %(objectname)" "$commit" >>"$dir/tree-objects" || exit 1
-    if [ "$commit" != "$head" ] || [ -z "$parents" ]; then
-      git cat-file commit "$commit" >"$dir/commit" || exit 1
-      if sed -n '/^$/q; /^parent /p' "$dir/commit" | grep -q .; then
-        printf '%s\n' "$commit" >>"$snapshot/shallow" || exit 1
-      fi
-    fi
+    git ls-tree -rt --format="%(objectmode) %(objectname)" "$commit" >>"$dir/tree-objects" || exit 1
   done
   GIT_INDEX_FILE="$snapshot/index" git ls-files --stage --sparse >"$dir/index-objects" || exit 1
-  if ! awk '$1 == "160000" || ($1 == "040000" && NF > 2) { exit 1 } { print $2 }' \
-    "$dir/tree-objects" "$dir/index-objects" >>"$dir/objects"; then
+  if ! awk '$1 == "160000" || ($1 == "040000" && NF > 2) { exit 1 } FILENAME == ARGV[2] { print $2 }' \
+    "$dir/tree-objects" "$dir/index-objects" >>"$dir/revisions"; then
     echo "slots-run: Git snapshots require a full index and a checkout without submodules" >&2
     exit 1
   fi
-  git pack-objects "$snapshot/objects/pack/pack" <"$dir/objects" >/dev/null || exit 1
+  if ! git pack-objects --revs --missing=error "$snapshot/objects/pack/pack" <"$dir/revisions" >/dev/null; then
+    echo "slots-run: could not pack Git history and index objects" >&2
+    exit 1
+  fi
+  if [ -n "$main" ]; then
+    git -c core.logAllRefUpdates=false --git-dir="$snapshot" update-ref refs/remotes/origin/main "$main" || exit 1
+  fi
 
   for option in core.fileMode core.symlinks core.ignoreCase core.precomposeUnicode core.autocrlf core.eol status.renames status.showUntrackedFiles; do
     if value=$(git config --get "$option"); then git --git-dir="$snapshot" config "$option" "$value" || exit 1; fi
