@@ -75,7 +75,13 @@ export function conversation(groups: Item[][], more: boolean, carried: Item[][] 
   // One the agent answered in that turn follows the owner's answer instead, without splitting the owner's message from it.
   const after = (group: Item[]) => { const item = group[0]; return item.kind === 'update' && !!item.answer && !!item.turnId && asked.has(item.turnId); };
   const rank = (group: Item[]) => joined(group) !== null || after(group) ? 1 : 0;
-  const floor = groups.length ? activityAt(groups[0][0]) : Infinity, marks = groups.filter(group => rank(group) === 0).flatMap(group => [group[0].createdAt, activityAt(group[0])]);
+  const floor = groups.length ? activityAt(groups[0][0]) : Infinity;
+  // Only an owner's message can occupy both its creation and answer positions.
+  // An answered agent question displays at its activity time, so its earlier
+  // creation timestamp must not split an otherwise adjacent exchange.
+  const marks = groups.filter(group => rank(group) === 0).flatMap(([item]) =>
+    item.kind === 'mine' ? [item.createdAt, activityAt(item)] : [activityAt(item)],
+  );
   const placed: [number, Entry][] = [], orphans: Item[][] = [];
   const ask = (group: Item[]) => { if (more && group[0].createdAt < floor) orphans.push(group); else placed.push([group[0].createdAt, { group, part: 'question' }]); };
   carried.forEach(ask);

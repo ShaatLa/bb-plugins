@@ -568,6 +568,21 @@ it('keeps an immediately answered question paired', async () => {
   expect(document.querySelector('[data-history-ids="ans_q"]')!.textContent).toContain('Final answer');
   expect(document.querySelector('[data-history-ids="ans_q:answer"]')).toBeNull(); expect(slot.queryByText('Answered below')).toBeNull();
 });
+it('keeps a quoted message and its answer together when an agent question is displayed later', async () => {
+  const quoted = { ...late, question:'> Earlier context\n\nCan you summarize the result?', interim:null };
+  const question = { ...between, id:'ans_agent_question', kind:'for_me' as const, status:'replied' as const,
+    question:'Should I write a follow-up?', answer:'Yes', answerSource:'user' as const, answeredAt:asked + 30 * minute };
+  const { slot, recipients } = setup({ list: () => ({ items:[question, quoted], nextCursor:null }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('Final answer');
+  const exchange = slot.container.querySelector('[data-history-ids="ans_q"]')!;
+  const laterQuestion = slot.container.querySelector('[data-history-ids="ans_agent_question"]')!;
+  expect(exchange.textContent).toContain('Can you summarize the result?');
+  expect(exchange.textContent).toContain('Final answer');
+  expect(before(exchange, laterQuestion)).toBe(true);
+  expect(slot.queryByText('Answered below')).toBeNull();
+  expect(slot.container.querySelector('[data-history-ids="ans_q:answer"]')).toBeNull();
+});
 it('shows only the quoted answer while its question is beyond the loaded window, and the question once loaded', async () => {
   const { slot, recipients } = setup({ list: input => input.cursor ? { items:[], nextCursor:null } : { items:[late, between], nextCursor:`${between.createdAt}|ans_upd` } }); fireEvent.click(await recipients.findByRole('option'));
   await slot.findByText('Final answer');
