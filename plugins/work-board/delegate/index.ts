@@ -2,6 +2,7 @@ import { notifyThread, withPluginHeader } from "../steer";
 import { buildPlanAdvisoryNotice } from "../shared/plan-notes";
 import { dispatchMarker } from "../activity/dispatch.js";
 import { createPlanStore } from "../plans/store";
+import { assertRecapGateOpen } from "../plans/recap-gate";
 import { createDependencyStore } from "../dependencies/store";
 import type { DependencyTask } from "../shared/contract";
 import { activityService } from "../activity/index.js";
@@ -404,6 +405,8 @@ export async function dispatchToTarget(
   const task = requireTask(store.tasks, input.taskId);
   if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
   const project = requireProject(store.tasks, task.projectId);
+  // A new session is executor work: the owner's Approve on the Recap comes first (checked again below, right before the spawn).
+  assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
   const linkedBbProjectId = requireLinkedBbProject(project);
   const comments = store.tasks.listComments(task.id);
   const recentComments = comments.slice(-5);
@@ -437,6 +440,8 @@ export async function dispatchToTarget(
       ? { parentNotifications: input.parentNotifications }
       : {}),
   };
+  // The environment read took time: the last point before a session exists at which the gate can still refuse.
+  assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
   const thread = await bb.sdk.threads
     .spawn({
       projectId: linkedBbProjectId,
@@ -544,6 +549,7 @@ export async function delegateToExistingThread(
   const task = requireTask(store.tasks, input.taskId);
   if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
   const project = requireProject(store.tasks, task.projectId);
+  assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
   const thread = await bb.sdk.threads.get({ threadId: input.threadId });
   if (
     thread.deletedAt != null ||
@@ -572,6 +578,8 @@ export async function delegateToExistingThread(
     presetInstructions: "",
     extraInstructions: input.extraInstructions,
   });
+  // The reads above took time: the gate is read again right before the send, the last point a start can still be refused.
+  assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
   hooks.beforeSend?.();
   const delivery = await bb.sdk.threads.send({
     threadId: thread.id,

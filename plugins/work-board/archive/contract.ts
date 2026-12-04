@@ -66,9 +66,10 @@ export const archiveProjectSchema = z
       z.literal(31),
       z.literal(32),
       z.literal(33),
+      z.literal(34),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true }).extend({ specLabels: z.array(z.string()).optional() }),
+    project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true }).extend({ specLabels: z.array(z.string()).optional() }),
     gitSync: gitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),
@@ -120,6 +121,18 @@ export const archivePlanSchema = z
     recapAckAt: z.string().nullable().optional(),
     recapAckBy: z.string().nullable().optional(),
     recapFirstAckAt: z.string().nullable().optional(),
+    /**
+     * v34, written only for a plan that has any of them: the revision the owner explicitly approved while the Recap gate was on (never filled from an
+     * acknowledgement), the refresh a scope change owes the Recap, and the owner's request for changes to one revision. Absent means none, never an approval.
+     */
+    recapGateApprovedRevision: z.number().int().min(1).nullable().optional(),
+    recapGateApprovedAt: z.string().nullable().optional(),
+    recapGateApprovedBy: z.string().nullable().optional(),
+    recapRefreshRequired: z.boolean().optional(),
+    recapChangesRevision: z.number().int().min(1).nullable().optional(),
+    recapChangesComment: z.string().nullable().optional(),
+    recapChangesAt: z.string().nullable().optional(),
+    recapChangesBy: z.string().nullable().optional(),
     versions: z.array(planVersionSchema.extend({ body: z.string() }).strict()).min(1),
   })
   .strict();
@@ -353,6 +366,13 @@ export function validateArchive(archive: ProjectArchive): void {
         throw new Error("Archive v30 requires scopeChangedAt and the Recap fields (recapBody … recapFirstAckAt) on a plan, no scopeQuestionId and no v29 recap field");
       if (manifest.version >= 30 && ((rest.recapBody != null && (rest.recapRevision ?? 0) < 1) || (rest.recapAckRevision ?? 0) > (rest.recapRevision ?? 0)))
         throw new Error(`Plan recap revisions of ${record.task.id} do not fit`);
+      const v34Fields = [rest.recapGateApprovedRevision, rest.recapGateApprovedAt, rest.recapGateApprovedBy, rest.recapRefreshRequired, rest.recapChangesRevision, rest.recapChangesComment, rest.recapChangesAt, rest.recapChangesBy];
+      if (manifest.version < 34 && v34Fields.some((field) => field !== undefined)) throw new Error("The Recap gate facts of a plan require archive v34");
+      if (rest.recapGateApprovedRevision != null && ((rest.recapAckRevision ?? 0) < rest.recapGateApprovedRevision || rest.recapGateApprovedRevision > (rest.recapRevision ?? 0)))
+        throw new Error(`Plan of ${record.task.id} has an approved Recap revision that is not an acknowledged one or is newer than the Recap`);
+      if (rest.recapChangesRevision != null && (rest.recapChangesRevision > (rest.recapRevision ?? 0) || !rest.recapChangesComment?.trim()))
+        throw new Error(`Plan of ${record.task.id} has a request for Recap changes that does not fit its Recap or has no comment`);
+      if (rest.recapRefreshRequired === true && approvedVersion == null) throw new Error(`Plan of ${record.task.id} owes its Recap a refresh but was never approved`);
       if (rest.scopeChangedAt != null && approvedVersion == null) throw new Error(`Plan of ${record.task.id} has a scope change but was never approved`);
       if ((rest.recapConfirmedVersion ?? 0) > record.plan.version || (rest.recapRequestedVersion ?? 0) > record.plan.version)
         throw new Error(`Plan recap versions of ${record.task.id} do not fit its versions`);

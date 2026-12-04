@@ -1205,7 +1205,7 @@ it("exports plans (v18+) with every version, refuses a differing local plan with
   manifest.version = 18;
   await writeFile(manifestPath, jsonText(manifest));
   await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/Archive v18 requires plan/);
-  const { approvedVersion: _a, approvedAt: _t, scopeChangedAt: _c, recapBody: _h, recapRevision: _v, recapUpdatedAt: _u, recapUpdatedBy: _b, recapAckRevision: _ff, recapAckAt: _r, recapAckBy: _q, recapFirstAckAt: _g, firstApprovedVersion: _f, ...legacyPlan } = sourcePlans.capture(source.task.id)!;
+  const { approvedVersion: _a, approvedAt: _t, scopeChangedAt: _c, recapBody: _h, recapRevision: _v, recapUpdatedAt: _u, recapUpdatedBy: _b, recapAckRevision: _ff, recapAckAt: _r, recapAckBy: _q, recapFirstAckAt: _g, firstApprovedVersion: _f, recapGateApprovedRevision: _g1, recapGateApprovedAt: _g2, recapGateApprovedBy: _g3, recapRefreshRequired: _g4, recapChangesRevision: _g5, recapChangesComment: _g6, recapChangesAt: _g7, recapChangesBy: _g8, ...legacyPlan } = sourcePlans.capture(source.task.id)!;
   const inconsistent = { ...legacyPlan, version: 5 };
   await writeFile(recordPath, jsonText({ ...record, plan: inconsistent }));
   await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/does not match its latest version/);
@@ -2995,5 +2995,84 @@ describe("archive v30: the Recap field of the plan", () => {
       await importProject(holder.bb, holder.store, planOut, true);
       expect(recordsOf(holder.bb)).toEqual([]);
     });
+  });
+});
+
+describe("archive v34: the Recap gate facts", () => {
+  const agentAuthor = { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" } as const;
+  const ownerAuthor = { kind: "person", threadId: null, name: "Owner" } as const;
+  /** A project with a plan approved by the critic, Recap r1, and the owner's Approve of it recorded with the gate on. */
+  async function gateSnapshot(facts: boolean) {
+    const source = await seed();
+    source.store.tasks.updateProject(source.project.id, { planning: "required", strictPlanning: "on", requireRecapApproval: "on" });
+    const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
+    plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agentAuthor });
+    plans.setState(source.task.id, "approved", ownerAuthor);
+    plans.setRecap(source.task.id, "You get one table.", agentAuthor);
+    if (facts) plans.acknowledgeRecap(source.task.id, 1, ownerAuthor);
+    const out = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, out);
+    const manifestPath = join(out, "project.json");
+    const recordPath = join(out, "tasks", `${source.task.id}.json`);
+    return { ...source, plans, out, manifestPath, recordPath, manifest: async () => JSON.parse(await readFile(manifestPath, "utf8")), record: async () => JSON.parse(await readFile(recordPath, "utf8")) };
+  }
+  const row = (bb: { storage: { database(): any } }, taskId: string) => bb.storage.database().prepare("SELECT * FROM task_plans WHERE task_id=?").get(taskId);
+
+  it("writes v34 only for a plan with gate facts, keeps the project switch local and round-trips the facts", async () => {
+    const f = await gateSnapshot(true);
+    const manifest = await f.manifest();
+    expect(manifest.version).toBe(34);
+    expect(JSON.stringify(manifest)).not.toMatch(/requireRecapApproval|require_recap_approval/);
+    expect((await f.record()).plan).toMatchObject({ recapGateApprovedRevision: 1, recapRefreshRequired: false, recapChangesRevision: null });
+    const target = setup();
+    await importProject(target.bb, target.store, f.out, false);
+    expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: 1, recap_refresh_required: 0 });
+    // The switch is not imported: the restored project starts with it off.
+    expect(target.store.tasks.getProject(f.project.id)?.requireRecapApproval).toBe("off");
+    // An import over the same snapshot finds no conflict.
+    await importProject(target.bb, target.store, f.out, true);
+    // Without any fact the snapshot keeps its older version and writes no field.
+    const plain = await gateSnapshot(false);
+    expect((await plain.manifest()).version).toBe(30);
+    expect((await plain.record()).plan).not.toHaveProperty("recapGateApprovedRevision");
+  });
+
+  it("round-trips an owed refresh and a request for changes", async () => {
+    const f = await gateSnapshot(false);
+    f.bb.storage.database().prepare("UPDATE task_plans SET recap_refresh_required=1, recap_changes_revision=1, recap_changes_comment='Cut it.', recap_changes_at='2026-12-03T10:00:00.000Z', recap_changes_by='Owner' WHERE task_id=?").run(f.task.id);
+    const out = join(await directory(), "snapshot");
+    await exportProject(f.bb, f.store, f.project.id, out);
+    expect(JSON.parse(await readFile(join(out, "project.json"), "utf8")).version).toBe(34);
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    expect(row(target.bb, f.task.id)).toMatchObject({ recap_refresh_required: 1, recap_changes_revision: 1, recap_changes_comment: "Cut it.", recap_changes_by: "Owner" });
+  });
+
+  it("refuses the facts in an older manifest, an approval that is not an acknowledged revision or is newer than the Recap, and a request without a comment", async () => {
+    const f = await gateSnapshot(true);
+    const manifest = await f.manifest();
+    const record = await f.record();
+    const attempts: Array<[string, () => Promise<void>, RegExp]> = [
+      ["v33", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 33 })); }, /require archive v34/],
+      ["not acknowledged", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapAckRevision: null, recapAckAt: null, recapAckBy: null } })); }, /not an acknowledged one/],
+      ["newer than the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapGateApprovedRevision: 2, recapAckRevision: 2 } })); }, /newer than the Recap|do not fit/],
+      ["no comment", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapChangesRevision: 1, recapChangesComment: " " } })); }, /no comment/],
+      ["changes beyond the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapChangesRevision: 3, recapChangesComment: "x" } })); }, /does not fit its Recap/],
+    ];
+    for (const [name, change, message] of attempts) {
+      await writeFile(f.manifestPath, jsonText(manifest));
+      await writeFile(f.recordPath, jsonText(record));
+      await change();
+      const target = setup();
+      await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+      expect(target.store.tasks.listProjects(), name).toEqual([]);
+    }
+  });
+
+  it("imports an older snapshot with no approval: absent facts never approve", async () => {
+    const f = await gateSnapshot(false);
+    const target = setup();
+    await importProject(target.bb, target.store, f.out, false);
+    expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: null, recap_refresh_required: 0, recap_changes_revision: null });
   });
 });

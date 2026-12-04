@@ -1,6 +1,6 @@
 import { PluginCliError, cliCommand, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import type { createPlanReviewFlow, registerHandlers } from "../api";
-import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type SaveTaskPlanInput, type Task } from "../shared/contract";
+import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type PlanRecap, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection, recapAdvisory } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
 import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
@@ -32,9 +32,15 @@ export interface PlanCliDeps {
 
 const MAX_VERSION = 1_000_000;
 const lines = (added: number, removed: number) => `+${added} −${removed} lines`;
-/** Where the owner is with the Recap: read, changed since he read it, or not read yet. */
-const recapStateText = (recap: { body: string | null; acknowledged: boolean; acknowledgedAt: string | null; acknowledgedBy: string | null }) =>
-  !recap.body ? "none" : recap.acknowledged ? `read by ${recap.acknowledgedBy} · ${recap.acknowledgedAt}` : recap.acknowledgedAt ? "changed since the owner read it" : "not read by the owner yet";
+/** Where the owner is with the Recap: approved (read, in a project without the gate), asked for changes, changed since he decided, or not decided yet. */
+const recapStateText = (recap: PlanRecap) => {
+  if (!recap.body) return "none";
+  if (recap.changesRequested?.revision === recap.revision) return `the owner asked for changes: ${recap.changesRequested.comment}`;
+  if (recap.refreshRequired) return "owed a refresh after a scope change: save a new Recap";
+  const verb = recap.approvalRequired ? "approved" : "read";
+  if (recap.approved) return `${verb} by ${recap.acknowledgedBy} · ${recap.acknowledgedAt}`;
+  return recap.acknowledgedAt ? `changed since the owner ${verb} it` : `not ${verb} by the owner yet`;
+};
 
 export function planCommands(deps: PlanCliDeps) {
   const { bb, domain, review, guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor } = deps;

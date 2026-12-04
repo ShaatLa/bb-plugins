@@ -1,4 +1,4 @@
-import { createPlanStore } from "../plans/store";
+import { archivePlanOf, createPlanStore } from "../plans/store";
 import { createPlanNoteStore } from "../plans/notes";
 import { createFakePluginHost, type FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it } from "vitest";
@@ -104,7 +104,7 @@ function legacyRecords(h: Host, projectId: string) {
         task: { ...task, labelIds: store.tasks.listTaskLabels(task.id).map((link) => link.labelId).sort() },
         comments,
         questions: structured.listQuestions(task.id),
-        plan: createPlanStore(db, store.tasks).capture(task.id),
+        plan: archivePlanOf(createPlanStore(db, store.tasks).capture(task.id) ?? undefined, false),
         planNotes: createPlanNoteStore(db, store.tasks, createPlanStore(db, store.tasks).head).capture(task.id),
         planReviews: createPlanStore(db, store.tasks).captureReviews(task.id),
         attachments: [

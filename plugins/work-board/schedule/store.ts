@@ -197,10 +197,19 @@ export function cancelStart(db: Database, id: string, actor: string, reason?: st
   })();
 }
 
-/** The oldest due start becomes `launching`, or undefined; `skip` holds starts already handled in this pass. A cancel or change that committed first leaves nothing to claim. */
-export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = new Set()): ScheduledStart | undefined {
+/**
+ * The oldest due start becomes `launching`, or undefined; `skip` holds starts already handled in this pass. A cancel or change that committed first leaves nothing to claim.
+ * `holds` names a reason a due start must keep waiting (the Recap gate): such a start is not claimed, costs no attempt and logs no event; its reason is only shown on it.
+ */
+export function claimDue(db: Database, now: string, skip: ReadonlySet<string> = new Set(), holds?: (start: ScheduledStart) => string | null): ScheduledStart | undefined {
   return db.transaction(() => {
-    const due = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? AND NOT EXISTS (SELECT 1 FROM queue_starts q WHERE q.task_id=scheduled_starts.task_id AND q.state IN ('sending','unknown')) ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid LIMIT 1`).get(now, ...skip);
+    const dueRows = db.prepare<string[], Row>(`SELECT * FROM scheduled_starts WHERE state='scheduled' AND start_at<=? AND NOT EXISTS (SELECT 1 FROM queue_starts q WHERE q.task_id=scheduled_starts.task_id AND q.state IN ('sending','unknown')) ${skip.size ? `AND id NOT IN (${[...skip].map(() => "?").join(",")})` : ""} ORDER BY start_at, created_at, rowid`).all(now, ...skip);
+    let due: Row | undefined;
+    for (const row of dueRows) {
+      const hold = holds?.(toStart(row)) ?? null;
+      if (hold === null) { due = row; break; }
+      if (row.policy_error !== hold) db.prepare<[string, string]>("UPDATE scheduled_starts SET policy_error=? WHERE id=?").run(hold, row.id);
+    }
     if (!due) return undefined;
     const claimed = db.prepare<[string, string, string, string]>("UPDATE scheduled_starts SET state='launching', attempted_at=?, launch_id=?, updated_at=? WHERE id=? AND state='scheduled'").run(now, randomUUID(), now, due.id);
     if (!claimed.changes) return undefined;

@@ -1517,6 +1517,18 @@ export const MIGRATIONS = [
      by_thread_id TEXT NOT NULL CHECK (by_thread_id GLOB 'thr_*'),
      at TEXT NOT NULL
    );`,
+  // Owner's project switch: executor, designer and QA starts wait for the owner's Approve on the current Recap (strict planning only; off keeps every project as it was).
+  `ALTER TABLE projects ADD COLUMN require_recap_approval TEXT NOT NULL DEFAULT 'off' CHECK (require_recap_approval IN ('on', 'off'));`,
+  // The gate's own facts on the plan row, never inferred from the display acknowledgement: the revision the owner explicitly approved while the gate was on,
+  // the refresh a scope edit owes the Recap, and the owner's request for changes to one revision (its comment is also a card comment).
+  `ALTER TABLE task_plans ADD COLUMN recap_gate_approved_revision INTEGER;
+   ALTER TABLE task_plans ADD COLUMN recap_gate_approved_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_gate_approved_by TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_refresh_required INTEGER NOT NULL DEFAULT 0 CHECK (recap_refresh_required IN (0, 1));
+   ALTER TABLE task_plans ADD COLUMN recap_changes_revision INTEGER;
+   ALTER TABLE task_plans ADD COLUMN recap_changes_comment TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_changes_at TEXT;
+   ALTER TABLE task_plans ADD COLUMN recap_changes_by TEXT;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

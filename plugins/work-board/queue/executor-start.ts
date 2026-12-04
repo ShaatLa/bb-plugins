@@ -3,6 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { delegateToExistingThread, recordExistingDispatch } from "../delegate";
+import { assertRecapGateOpen } from "../plans/recap-gate";
 import { cardComment, SURFACE_AFTER_MS } from "../notices/once";
 import { activeStart, cardFacts, unfinishedPredecessors } from "../schedule/store";
 import type { QueueStartInfo } from "../shared/contract";
@@ -21,11 +22,13 @@ const getRow = (db: Database, id: string) => db.prepare<[string], QueueStartRow>
 const resolveHint = (key: string) => `check that session, then run bb work-board start ${key} --resolve sent|not-sent`;
 
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, input: { taskId: string; actor: string }): QueueStartRow {
+function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string }): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
     if (card.archived || card.closed) throw new Error(`${card.key} is closed or archived; a closed card cannot be started`);
+    // Nothing is claimed for a card the owner's Recap approval still holds back: no row, no attempt.
+    assertRecapGateOpen(db, tasks, card.id);
     const place = rowOf(db, card.id);
     if (!place || place.thread_id === START_QUEUE) throw new Error(`${card.key} is not first in an executor queue`);
     if (place.position !== 1) throw new Error(`${card.key} is queued #${place.position} for ${place.thread_id}; bring it to the front first (bb work-board queue move ${card.key} --position 1)`);
@@ -63,7 +66,7 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
     const thread = await bb.sdk.threads.get({ threadId: place.thread_id }).catch((error: unknown) => { throw new Error(`The executor ${place.thread_id} cannot be read (${errorMessage(error)}); nothing was sent`); });
     if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") throw new Error(`The executor ${place.thread_id} is archived, deleted or stopping; nothing was sent. Queue the card for a live session first`);
   }
-  const row = claim(db, input);
+  const row = claim(db, store.tasks, input);
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {

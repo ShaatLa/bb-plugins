@@ -2131,6 +2131,7 @@ export function registerTasksCli(
                 ["Done only from", project.doneFromStatuses?.length ? project.doneFromStatuses.map((id) => statusLabel(id, project.statuses)).join(", ") : "any status"],
                 ["Planning", project.planning ?? "off"],
                 ["Strict planning", project.strictPlanning ?? "off"],
+                ["Require Recap approval", project.requireRecapApproval ?? "off"],
                 ["Plan-gated statuses", planGatedStatuses(project).join(", ") || "-"],
                 ["Planning changed", project.planningChangedAt ? `${project.planningChangedAt}, was ${project.planningPrevious ?? "off"}` : "-"],
                 ["Next task", `${project.prefix}-${project.nextTaskNumber}`],

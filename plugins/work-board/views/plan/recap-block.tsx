@@ -1,69 +1,103 @@
-import { useState } from "react";
+import { useId, useState } from "react";
 import type { PlanRecap } from "../../shared/contract.js";
+import type { PlanState } from "../../shared/plan.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useTasksRpc } from "../../shell/data.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { PERSON_AUTHOR } from "./data.js";
 import { Button } from "@/components/ui/button";
+import { Textarea } from "@/components/ui/textarea";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { WorkBoardMarkdown } from "../../components/markdown-links";
 
-/** The three states of the owner's acknowledgement; `Changed since you read it` covers a Recap that was set again after he read an earlier one. */
+/** The states of the owner's decision on the current Recap revision; `Changed since you approved it` covers a Recap that was set again after he approved an earlier one. */
 export function recapStateLabel(recap: PlanRecap): string {
-  if (recap.acknowledged) return `Read by ${recap.acknowledgedBy} · ${recap.acknowledgedAt ? formatRelativeTime(recap.acknowledgedAt, Date.now()) : ""}`;
-  return recap.acknowledgedAt ? "Changed since you read it" : "Not read yet";
+  const current = recap.changesRequested?.revision === recap.revision;
+  if (current) return `Changes needed${recap.changesRequested?.at ? ` · ${formatRelativeTime(recap.changesRequested.at, Date.now())}` : ""}`;
+  if (recap.refreshRequired) return "Being refreshed after a scope change";
+  if (recap.approved) return `Approved by ${recap.acknowledgedBy} · ${recap.acknowledgedAt ? formatRelativeTime(recap.acknowledgedAt, Date.now()) : ""}`;
+  return recap.acknowledgedAt ? "Changed since you approved it" : "Not approved yet";
 }
 
 /**
- * The Recap of the plan in a highlighted block, with the owner's Acknowledge button. The Plan card and the Plan tab render the same block
+ * The Recap of the plan in a highlighted block, with the owner's Approve and Changes needed buttons. The Plan card and the Plan tab render the same block
  * from the same head, so they always agree. Shown only for a plan that has a Recap, in a project with strict planning. The text comes with
- * the head, so the button is never offered before the owner can read what he acknowledges.
+ * the head, so the buttons are never offered before the owner can read what he decides on. Changes needed asks for a comment first: it goes to the card and to the lead.
  */
-export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskId: string; recap: PlanRecap | null | undefined; /** Reloads the plan head: the Recap changed after it was loaded. */ onStale: () => void; readOnly?: boolean }) {
+export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false }: { taskId: string; recap: PlanRecap | null | undefined; planState: PlanState; /** Reloads the plan head: the Recap changed after it was loaded. */ onStale: () => void; readOnly?: boolean }) {
   const rpc = useTasksRpc();
+  const approvalHintId = useId();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  // An acknowledged Recap folds to one line; a click opens it to read again. View state only, nothing is stored.
+  // An approved Recap folds to one line; a click opens it to read again. View state only, nothing is stored.
   const [open, setOpen] = useState(false);
-  // The revision the owner tried to acknowledge when it turned out to be stale; the note shows once the reloaded head carries a newer one.
+  // The comment box of Changes needed: closed until the button is pressed, and the text is kept while it is open.
+  const [asking, setAsking] = useState(false);
+  const [comment, setComment] = useState("");
+  // The revision the owner tried to decide on when it turned out to be stale; the note shows once the reloaded head carries a newer one.
   const [staleFrom, setStaleFrom] = useState<number | null>(null);
   if (!recap || !recap.body) return null;
-  const acknowledge = async () => {
+  const decide = async (call: () => Promise<{ ok: true } | { ok: false; error: { code: string; message: string } }>, done?: () => void) => {
     setBusy(true);
     setMessage(null);
     setStaleFrom(null);
     try {
-      const result = await rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, author: PERSON_AUTHOR });
+      const result = await call();
       if (!result.ok && result.error.code === "stale_recap") {
         setStaleFrom(recap.revision);
         onStale();
       } else if (!result.ok) setMessage({ tone: "error", text: result.error.message });
+      else done?.();
     } catch (error) {
       setMessage({ tone: "error", text: errorMessage(error) });
     } finally {
       setBusy(false);
     }
   };
+  const approvalHold = !recap.approvalRequired ? null : planState !== "approved"
+    ? { reason: "plan_not_approved", message: "Approve is available after the critic approves the current plan." }
+    : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Recap for the scope change." } : null;
+  const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, author: PERSON_AUTHOR }), () => setAsking(false));
+  const sendChanges = () => decide(() => rpc.call("requestPlanRecapChanges", { taskId, revision: recap.revision, comment, author: PERSON_AUTHOR }), () => { setAsking(false); setComment(""); });
   const stale = staleFrom !== null && recap.revision !== staleFrom ? <p role="status" className="text-xs text-muted-foreground">{`The Recap changed; showing revision r${recap.revision}`}</p> : null;
   const body = <WorkBoardMarkdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
-  if (recap.acknowledged)
+  const objection = recap.changesRequested?.revision === recap.revision ? recap.changesRequested : null;
+  const notes = (
+    <>
+      {objection ? <p data-testid="recap-changes" className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]"><span className="font-medium">Your comment: </span>{objection.comment}</p> : null}
+      {asking ? (
+        <div className="space-y-1.5">
+          <Textarea aria-label="What has to change in the Recap" rows={3} value={comment} disabled={busy} placeholder="What has to change in the Recap" className="min-h-16 text-xs" onChange={(event) => setComment(event.target.value)} />
+          <div className="flex gap-2">
+            <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || !comment.trim()} onClick={() => void sendChanges()}>Send</Button>
+            <Button type="button" size="sm" variant="ghost" className="h-7 px-2.5 text-xs" disabled={busy} onClick={() => { setAsking(false); setComment(""); }}>Cancel</Button>
+          </div>
+        </div>
+      ) : null}
+      {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{message.text}</p> : null}
+      {stale}
+    </>
+  );
+  const changesButton = asking ? null : (
+    <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={() => { setAsking(true); setMessage(null); }}>Changes needed</Button>
+  );
+  if (recap.approved)
     return (
       <section aria-label="Recap" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">
         <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpen((value) => !value)}>
           <Icon name="ChevronRight" aria-hidden className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none", open && "rotate-90")} />
           <h3 className="text-sm font-medium">Recap</h3>
           <span role="status" data-testid="recap-state" className="min-w-0 truncate text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
-          <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">Acknowledged</span>
+          <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">Approved</span>
         </button>
         {/* Rows from 0fr to 1fr animate the height; reduced motion switches at once. */}
         <div data-testid="recap-body" aria-hidden={!open} inert={!open} className="grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
           <div className="min-h-0 overflow-hidden">
-            <div className="px-3 pb-3">{body}</div>
+            <div className="space-y-2 px-3 pb-3">{body}{changesButton}</div>
           </div>
         </div>
-        {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "px-3 pb-2 text-xs text-destructive" : "px-3 pb-2 text-xs text-muted-foreground"}>{message.text}</p> : null}
-        {stale}
+        <div className="space-y-2 px-3 pb-2 empty:hidden">{notes}</div>
       </section>
     );
   return (
@@ -71,11 +105,14 @@ export function RecapBlock({ taskId, recap, onStale, readOnly = false }: { taskI
       <div className="flex flex-wrap items-center gap-2">
         <h3 className="text-sm font-medium">Recap</h3>
         <span role="status" data-testid="recap-state" className="text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
-        <Button type="button" size="sm" className="ml-auto h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={() => void acknowledge()}>Acknowledge</Button>
+        <span className="ml-auto flex gap-2">
+          {changesButton}
+          <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button>
+        </span>
       </div>
+      {approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
       {body}
-      {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{message.text}</p> : null}
-      {stale}
+      {notes}
     </section>
   );
 }

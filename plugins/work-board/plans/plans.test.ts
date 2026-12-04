@@ -354,7 +354,7 @@ describe("task plan RPC", () => {
     const { host, task, store } = setup();
     const { harness } = host;
     const save = (input: Record<string, unknown>) => harness.callRpc("saveTaskPlan", { taskId: task.id, summary: "Edit", author: agent, ...input } as never);
-    expect(await harness.callRpc("getTaskPlan", { taskId: task.id })).toEqual({ plan: null });
+    expect(await harness.callRpc("getTaskPlan", { taskId: task.id })).toEqual({ plan: null, recapGate: { enabled: false, blocked: false, reason: "off", recapRevision: null, approvedRecapRevision: null } });
     const created = await save({ op: "replace", baseVersion: 0, body: BODY });
     expect(created).toMatchObject({ ok: true, plan: { version: 1, state: "draft" }, version: { op: "create" } });
     expect(harness.realtimeSignals).toEqual(

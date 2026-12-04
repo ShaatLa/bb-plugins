@@ -370,6 +370,8 @@ export const projectSchema = z
     steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
     planExemptionPolicy: planExemptionPolicySchema.optional(),
+    /** Whether starts of executor, designer and QA sessions wait for the owner's Approve on the Recap (absent means off); local to this machine, never in a snapshot. */
+    requireRecapApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -702,6 +704,8 @@ const updateProjectInputSchema = z
     steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
     planExemptionPolicy: planExemptionPolicySchema.optional(),
+    /** Whether starts of executor, designer and QA sessions wait for the owner's Approve on the Recap (absent means off); local to this machine, never in a snapshot. */
+    requireRecapApproval: archiveSettingSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -725,6 +729,7 @@ const updateProjectInputSchema = z
       input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||
       input.planExemptionPolicy !== undefined ||
+      input.requireRecapApproval !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||
@@ -849,9 +854,34 @@ export const planRecapSchema = z
     /** When the Recap was first acknowledged; set once and never cleared, whatever happens to the Recap later. */
     firstAcknowledgedAt: z.string().nullable(),
     waiting: z.boolean(),
+    /** The project requires the owner's Approve on the Recap before executor, designer and QA starts. */
+    approvalRequired: z.boolean().default(false),
+    /** The owner approved this revision (his explicit Approve when the gate is on, the acknowledgement otherwise), has no standing objection to it and no refresh is owed. */
+    approved: z.boolean().default(false),
+    /** The revision the owner explicitly approved while the gate was on; null before the first such Approve and after an objection to it. */
+    gateApprovedRevision: z.number().int().min(1).nullable().default(null),
+    /** A scope change of the approved plan is waiting for the lead to save a new Recap. */
+    refreshRequired: z.boolean().default(false),
+    /** The owner's request for changes to one revision; it blocks only while that revision is the current one. */
+    changesRequested: z.object({ revision: z.number().int().min(1), comment: z.string(), at: z.string().nullable(), by: z.string().nullable() }).strict().nullable().default(null),
   })
   .strict();
 export type PlanRecap = z.infer<typeof planRecapSchema>;
+/**
+ * Whether the start of an executor, designer or QA session on the card is held back by the owner's Approve on the Recap, and why (the contract Spawn Gate reads).
+ * Always the card's current state, whatever plan version a read asked for. `blocked` is only true while `enabled`; `reason` says what is missing, `approved`
+ * and `fast_path` (a recorded plan exemption and no plan) and `planning_not_required` open the gate.
+ */
+export const recapGateSchema = z
+  .object({
+    enabled: z.boolean(),
+    blocked: z.boolean(),
+    reason: z.enum(["off", "planning_not_required", "fast_path", "plan_not_approved", "recap_refresh_required", "recap_missing", "recap_changes_requested", "recap_not_approved", "approved"]),
+    recapRevision: z.number().int().min(1).nullable(),
+    approvedRecapRevision: z.number().int().min(1).nullable(),
+  })
+  .strict();
+export type RecapGateState = z.infer<typeof recapGateSchema>;
 export const taskPlanHeadSchema = z
   .object({
     taskId: idSchema,
@@ -1059,7 +1089,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
 
 /** Why a card of the project's start queue is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
 export const queueWaitingSchema = z.object({
-  reason: z.enum(["blocked", "scheduled", "behind_head", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
+  reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
   detail: z.string(), readAt: z.string().optional(),
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
@@ -1577,7 +1607,7 @@ export const tasksRpcContract = {
   },
   getTaskPlan: {
     input: z.object({ taskId: idSchema, version: z.number().int().min(1).optional() }).strict(),
-    output: z.object({ plan: taskPlanHeadSchema.extend({ requested: planVersionSchema.extend({ body: z.string() }).strict(), noteCounts: planNoteCountsSchema, /** Derived: in review while the card has an open owner decision. */ paused: z.boolean().default(false) }).strict().nullable() }).strict(),
+    output: z.object({ plan: taskPlanHeadSchema.extend({ requested: planVersionSchema.extend({ body: z.string() }).strict(), noteCounts: planNoteCountsSchema, /** Derived: in review while the card has an open owner decision. */ paused: z.boolean().default(false) }).strict().nullable(), recapGate: recapGateSchema }).strict(),
   },
   listTaskPlanVersions: {
     input: z.object({ taskId: idSchema }).strict(),
@@ -1631,6 +1661,14 @@ export const tasksRpcContract = {
   // The owner marks a revision of the Recap as read; an agent author and a stale revision are refused.
   acknowledgePlanRecap: {
     input: z.object({ taskId: idSchema, revision: z.number().int().min(1), author: planAuthorSchema }).strict(),
+    output: z.discriminatedUnion("ok", [
+      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema }).strict(),
+      z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
+    ]),
+  },
+  // The owner asks for changes to a revision of the Recap; the comment is required and lands on the card, and the lead is told.
+  requestPlanRecapChanges: {
+    input: z.object({ taskId: idSchema, revision: z.number().int().min(1), comment: z.string(), author: planAuthorSchema }).strict(),
     output: z.discriminatedUnion("ok", [
       z.object({ ok: z.literal(true), plan: taskPlanHeadSchema }).strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),

@@ -19,6 +19,8 @@ export const READINESS_OWNER_ONLY = "check readiness is changed by the owner in 
 export const doneFromStatusesSchema = z.array(z.string().trim().min(1)).max(50).refine((ids) => new Set(ids).size === ids.length, { message: "status ids must be unique" });
 export const DONE_REVIEW_OWNER_ONLY = "done after review is changed by the owner in the project settings";
 export const READINESS_HINT = "This project checks readiness before owner checks: smoke-test what you send";
+/** Whether an executor, designer or QA start waits for the owner's Approve on the current Recap (strict planning only); only the owner turns it on or off. */
+export const RECAP_APPROVAL_OWNER_ONLY = "requiring the owner's Approve on the Recap is changed by the owner in the project settings";
 export const STRICT_PLANNING_OWNER_ONLY = "strict planning is turned off by the owner in the project settings";
 export const PLANNING_OWNER_ONLY = "planning is changed by the owner in the project settings";
 /** Automation switches of the closed-card thread handling; both default to on. */

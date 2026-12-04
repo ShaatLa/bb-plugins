@@ -43,7 +43,7 @@ function candidates(db: Database, projectId: string, nowIso: string): { executor
     const head = executorHead(db, projectId, threadId);
     if (head && !isHeld(db, head.taskId, nowIso)) executors.push({ queue: threadId, taskId: head.taskId, stay: head.stayId, key: head.key, title: head.title, command: `bb work-board start ${head.key}` });
   }
-  const start = startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !isHeld(db, card.taskId, nowIso));
+  const start = startQueueCards(db, projectId).find((card) => !card.blockedBy.length && !card.scheduledAt && !card.recapHold && !isHeld(db, card.taskId, nowIso));
   return { executors, ...(start ? { start } : {}) };
 }
 

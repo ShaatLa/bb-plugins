@@ -112,6 +112,7 @@ interface ProjectRow {
   notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
   plan_exemption_policy: string;
+  require_recap_approval: string;
   planning: string | null;
   plan_flags_initialized: number;
   planning_changed_at: string | null;
@@ -434,6 +435,7 @@ function projectFromRow(row: ProjectRow): Project {
     notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
     planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
+    requireRecapApproval: archiveSettingSchema.parse(row.require_recap_approval ?? "off"),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
     planningChangedAt: row.planning_changed_at,
@@ -1001,6 +1003,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         id,
       );
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
+      if (input.requireRecapApproval !== undefined) db.prepare<[string, string]>("UPDATE projects SET require_recap_approval = ? WHERE id = ?").run(archiveSettingSchema.parse(input.requireRecapApproval), id);
 
       const ids = new Set(statuses.map((status) => status.id));
       // Archived cards count too: the query takes every card of the project.

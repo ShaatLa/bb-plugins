@@ -65,6 +65,14 @@ interface PlanRow extends AuthorColumns {
   recap_ack_at: string | null;
   recap_ack_by: string | null;
   recap_first_ack_at: string | null;
+  recap_gate_approved_revision: number | null;
+  recap_gate_approved_at: string | null;
+  recap_gate_approved_by: string | null;
+  recap_refresh_required: number;
+  recap_changes_revision: number | null;
+  recap_changes_comment: string | null;
+  recap_changes_at: string | null;
+  recap_changes_by: string | null;
   first_approved_version: number | null;
 }
 interface ReviewRow {
@@ -102,8 +110,28 @@ export interface CapturedPlan extends Omit<TaskPlanHead, "taskId" | "recap"> {
   recapAckAt: string | null;
   recapAckBy: string | null;
   recapFirstAckAt: string | null;
+  /** v34: the revision the owner explicitly approved while the Recap gate was on, the refresh a scope edit owes the Recap, and a request for changes to one revision. */
+  recapGateApprovedRevision: number | null;
+  recapGateApprovedAt: string | null;
+  recapGateApprovedBy: string | null;
+  recapRefreshRequired: boolean;
+  recapChangesRevision: number | null;
+  recapChangesComment: string | null;
+  recapChangesAt: string | null;
+  recapChangesBy: string | null;
   versions: Array<PlanVersion & { body: string }>;
 }
+
+/** Whether a captured plan carries any Recap gate fact: an explicit Approve, a refresh owed, or a request for changes. Only such a plan needs archive v34. */
+export const hasGateFacts = (plan: CapturedPlan | undefined | null): boolean =>
+  Boolean(plan && (plan.recapGateApprovedRevision !== null || plan.recapRefreshRequired || plan.recapChangesRevision !== null));
+/** The plan as an archive record: the v34 fields only when the archive is v34 and this plan has some, so every older snapshot stays byte-identical. */
+export function archivePlanOf(plan: CapturedPlan | undefined, v34: boolean): CapturedPlanRecord | null {
+  if (!plan) return null;
+  const { recapGateApprovedRevision, recapGateApprovedAt, recapGateApprovedBy, recapRefreshRequired, recapChangesRevision, recapChangesComment, recapChangesAt, recapChangesBy, ...rest } = plan;
+  return v34 && hasGateFacts(plan) ? plan : rest;
+}
+export type CapturedPlanRecord = Omit<CapturedPlan, "recapGateApprovedRevision" | "recapGateApprovedAt" | "recapGateApprovedBy" | "recapRefreshRequired" | "recapChangesRevision" | "recapChangesComment" | "recapChangesAt" | "recapChangesBy"> & Partial<CapturedPlan>;
 
 /** Ends the open review attempt of a task, if there is one. Callers run it inside the transaction that changes the plan. */
 export function closePendingReview(db: Database, taskId: string, outcome: Exclude<PlanReview["outcome"], "pending">, decidedBy: string): void {
@@ -118,9 +146,12 @@ export function assertPlanning(tasks: TasksStore, task: { projectId: string }): 
 
 const author = (row: AuthorColumns): PlanAuthor => ({ kind: row.author_kind, threadId: row.author_thread, name: row.author_name });
 /** The Recap of a plan as the owner and the agents see it, in a project with strict planning. A cleared Recap has no body and nothing to read. */
-function recapOf(row: PlanRow): PlanRecap {
+function recapOf(row: PlanRow, gateOn: boolean): PlanRecap {
   const body = row.recap_body?.trim() ? row.recap_body : null;
   const acknowledged = body !== null && row.recap_ack_revision === row.recap_revision;
+  const objected = body !== null && row.recap_changes_revision === row.recap_revision;
+  // With the gate on only an explicit Approve counts (an acknowledgement from before the switch does not), and not while the Recap is owed a refresh. The plan's own review state is not part of it: a defect fix keeps the owner's decision.
+  const approved = body !== null && !objected && (gateOn ? row.recap_gate_approved_revision === row.recap_revision && row.recap_refresh_required === 0 : acknowledged);
   return {
     body,
     revision: row.recap_revision,
@@ -130,7 +161,13 @@ function recapOf(row: PlanRow): PlanRecap {
     acknowledgedAt: row.recap_ack_at,
     acknowledgedBy: row.recap_ack_by,
     firstAcknowledgedAt: row.recap_first_ack_at,
-    waiting: row.approved_version !== null && body !== null && !acknowledged,
+    // The owner is waited on while the current revision has neither his Approve nor an objection (the same rule as the board's SQL, db/waiting-on-owner.ts).
+    waiting: row.approved_version !== null && body !== null && !objected && (gateOn ? row.recap_gate_approved_revision !== row.recap_revision && row.state === "approved" && row.recap_refresh_required === 0 : !acknowledged),
+    approvalRequired: gateOn,
+    approved,
+    gateApprovedRevision: row.recap_gate_approved_revision,
+    refreshRequired: row.recap_refresh_required === 1,
+    changesRequested: row.recap_changes_revision === null ? null : { revision: row.recap_changes_revision, comment: row.recap_changes_comment ?? "", at: row.recap_changes_at, by: row.recap_changes_by },
   };
 }
 const baseHead = (row: PlanRow, recap: PlanRecap | null): TaskPlanHead => ({
@@ -190,6 +227,14 @@ const capturedOf = (row: PlanRow, versions: VersionRow[]): CapturedPlan => ({
   recapAckAt: row.recap_ack_at,
   recapAckBy: row.recap_ack_by,
   recapFirstAckAt: row.recap_first_ack_at,
+  recapGateApprovedRevision: row.recap_gate_approved_revision,
+  recapGateApprovedAt: row.recap_gate_approved_at,
+  recapGateApprovedBy: row.recap_gate_approved_by,
+  recapRefreshRequired: row.recap_refresh_required === 1,
+  recapChangesRevision: row.recap_changes_revision,
+  recapChangesComment: row.recap_changes_comment,
+  recapChangesAt: row.recap_changes_at,
+  recapChangesBy: row.recap_changes_by,
   versions: versions.map((version) => ({ ...versionOf(version), body: version.body })),
 });
 
@@ -225,7 +270,8 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   /** The Recap state of a plan in a project with strict planning; null when strict planning is off. */
   function recapState(row: PlanRow): PlanRecap | null {
     const task = tasks.getTask(row.task_id);
-    return task && tasks.getProject(task.projectId)?.strictPlanning === "on" ? recapOf(row) : null;
+    const project = task && tasks.getProject(task.projectId);
+    return project?.strictPlanning === "on" ? recapOf(row, project.requireRecapApproval === "on") : null;
   }
   const headOf = (row: PlanRow): TaskPlanHead => baseHead(row, recapState(row));
   const versionRow = (taskId: string, version: number) =>
@@ -339,7 +385,8 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const exemption = current ? null : removeExemption(db, input.taskId);
     if (exemption) comment(input.taskId, by, `Plan exemption cleared: the first plan (v1) was saved (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})`);
     // Every scope change moves scope_changed_at to the latest one.
-    if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ? WHERE task_id = ?").run(createdAt, input.taskId);
+    // It also owes the Recap a refresh, whatever the Recap gate's switch says: the existing text cannot approve the changed scope after the critic approves it.
+    if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
     syncPlanDebt(db, input.taskId);
 
     closePendingReview(db, input.taskId, "superseded", by.name);
@@ -501,27 +548,78 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
       assertNoSecrets(text, "recap");
     }
     const revision = row.recap_revision + 1;
-    db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = ?, recap_updated_at = ?, recap_updated_by = ? WHERE task_id = ?").run(text, revision, new Date().toISOString(), by.name, taskId);
+    // A new Recap pays the refresh a scope edit owed; clearing it pays nothing (and blocks, as a missing Recap does).
+    db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = ?, recap_updated_at = ?, recap_updated_by = ?, recap_refresh_required = CASE WHEN ? IS NULL THEN recap_refresh_required ELSE 0 END WHERE task_id = ?").run(text, revision, new Date().toISOString(), by.name, text, taskId);
     comment(taskId, by, text === null ? `Recap r${revision} cleared by ${by.name}` : `Recap r${revision} by ${by.name}`);
     return { plan: headOf(planRow(taskId)!), revision };
   });
 
-  /**
-   * The owner marks a revision of the Recap as read. Refused for an agent, and for any revision but the current non-empty one
-   * (`stale_recap`: it was changed, cleared or re-set since the owner loaded it). A repeat for the acknowledged revision changes nothing.
-   */
-  const acknowledgeRecap = db.transaction((taskId: string, revision: number, by: PlanAuthor) => {
+  /** The Recap gate's switch for a task's project, with the strict-planning requirement the Recap itself has. */
+  const gateOnFor = (projectId: string) => {
+    const project = tasks.getProject(projectId);
+    return project?.strictPlanning === "on" && project.requireRecapApproval === "on";
+  };
+  /** The checks both owner actions on a Recap make: a person, an existing plan, and exactly the current non-empty revision (`stale_recap` otherwise). */
+  function ownerRecapRow(taskId: string, revision: number, by: PlanAuthor, verb: string) {
     const task = requireEditable(taskId);
-    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner acknowledges the Recap, in the Plan card`);
+    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner ${verb} the Recap, in the Plan card`);
     const row = planRow(taskId);
     if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan`);
     if (!row.recap_body?.trim() || row.recap_revision !== revision)
-      throw new PlanError("stale_recap", `The Recap of ${task.key} changed: ${row.recap_body?.trim() ? `it is r${row.recap_revision} now, not r${revision}` : "it has none now"}. Read it again before acknowledging.`);
-    if (row.recap_ack_revision === revision) return { plan: headOf(row), changed: false };
+      throw new PlanError("stale_recap", `The Recap of ${task.key} changed: ${row.recap_body?.trim() ? `it is r${row.recap_revision} now, not r${revision}` : "it has none now"}. Read it again before ${verb === "acknowledges" ? "acknowledging" : "sending your comment"}.`);
+    return { task, row };
+  }
+
+  /**
+   * The owner approves a revision of the Recap (the button was "Acknowledge"). Refused for an agent, and for any revision but the current non-empty one
+   * (`stale_recap`: it was changed, cleared or re-set since the owner loaded it). It keeps writing the display acknowledgement. With the gate on it
+   * also records the explicit approval the gate reads, and then needs the critic's approval of the current plan and no refresh owed to the Recap.
+   * A repeat of a recorded approval changes nothing; an Approve after an objection to the same revision clears the objection.
+   * `approved` is true only when this call recorded the gate's approval: the caller owes the lead a notice exactly then.
+   */
+  const acknowledgeRecap = db.transaction((taskId: string, revision: number, by: PlanAuthor) => {
+    const { task, row } = ownerRecapRow(taskId, revision, by, "acknowledges");
+    const gateOn = gateOnFor(task.projectId);
+    if (gateOn && row.state !== "approved")
+      throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Recap after the critic approved the plan.`);
+    if (gateOn && row.recap_refresh_required === 1)
+      throw new PlanError("plan_state", `The plan of ${task.key} had a scope change, so its Recap is being refreshed. Approve the new Recap revision once the lead has saved it.`);
+    const acknowledge = row.recap_ack_revision !== revision;
+    const approve = gateOn && row.recap_gate_approved_revision !== revision;
+    const objection = row.recap_changes_revision === revision;
+    if (!acknowledge && !approve && !objection) return { plan: headOf(row), changed: false, approved: false };
     const now = new Date().toISOString();
-    db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
-    comment(taskId, by, `Recap r${revision} read by ${by.name}`);
-    return { plan: headOf(planRow(taskId)!), changed: true };
+    if (acknowledge) db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
+    if (approve) db.prepare("UPDATE task_plans SET recap_gate_approved_revision = ?, recap_gate_approved_at = ?, recap_gate_approved_by = ? WHERE task_id = ?").run(revision, now, by.name, taskId);
+    if (objection) db.prepare("UPDATE task_plans SET recap_changes_revision = NULL, recap_changes_comment = NULL, recap_changes_at = NULL, recap_changes_by = NULL WHERE task_id = ?").run(taskId);
+    comment(taskId, by, `Recap r${revision} ${gateOn ? "approved" : "read"} by ${by.name}${objection ? " (the requested changes are withdrawn)" : ""}`);
+    return { plan: headOf(planRow(taskId)!), changed: true, approved: approve };
+  });
+
+  /** The most a changes-needed comment holds, in characters. */
+  const CHANGES_COMMENT_MAX = 2000;
+  /**
+   * The owner asks for changes to a revision of the Recap, with a comment that lands on the card in the same transaction. Same refusals as an
+   * approval for an agent or a stale revision; the comment must not be blank or hold a secret. An objection to a revision he approved takes
+   * that approval back: the revision blocks until a fresh Approve. The same comment twice changes nothing; another comment corrects the first.
+   */
+  const requestRecapChanges = db.transaction((taskId: string, revision: number, text: string, by: PlanAuthor) => {
+    const { task, row } = ownerRecapRow(taskId, revision, by, "comments on");
+    const body = text.trim();
+    if (!body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Recap`);
+    if (body.length > CHANGES_COMMENT_MAX) throw new PlanError("plan_invalid", `The comment is ${body.length} characters; at most ${CHANGES_COMMENT_MAX}`);
+    assertNoSecrets(body, "recap comment");
+    if (row.recap_changes_revision === revision && row.recap_changes_comment === body) return { plan: headOf(row), changed: false, comment: body };
+    const now = new Date().toISOString();
+    db.prepare(
+      `UPDATE task_plans SET recap_changes_revision = ?, recap_changes_comment = ?, recap_changes_at = ?, recap_changes_by = ?,
+         recap_gate_approved_revision = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_revision END,
+         recap_gate_approved_at = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_at END,
+         recap_gate_approved_by = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_by END
+       WHERE task_id = ?`,
+    ).run(revision, body, now, by.name, revision, revision, revision, taskId);
+    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Recap r${revision}: changes needed\n\n${body}` });
+    return { plan: headOf(planRow(taskId)!), changed: true, comment: body };
   });
 
   /** Review attempts without the planning check, for export and import. */
@@ -616,7 +714,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   }
 
   /** Replaces a task's plan and history with an imported one (or removes it). */
-  function restore(taskId: string, plan: CapturedPlan | null): void {
+  function restore(taskId: string, plan: CapturedPlanRecord | null): void {
     db.prepare("DELETE FROM task_plan_versions WHERE task_id = ?").run(taskId);
     db.prepare("DELETE FROM task_plans WHERE task_id = ?").run(taskId);
     if (!plan) { syncPlanDebt(db, taskId); return; }
@@ -627,9 +725,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     for (const v of plan.versions)
       insertVersion.run(taskId, v.version, v.body, v.baseVersion, v.op, v.target, v.summary, v.author.kind, v.author.threadId, v.author.name, v.added, v.removed, v.createdAt);
     db.prepare(
-      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_at, recap_ack_by, recap_first_ack_at)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapBody, plan.recapRevision, plan.recapUpdatedAt, plan.recapUpdatedBy, plan.recapAckRevision, plan.recapAckAt, plan.recapAckBy, plan.recapFirstAckAt);
+      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_at, recap_ack_by, recap_first_ack_at, recap_gate_approved_revision, recap_gate_approved_at, recap_gate_approved_by, recap_refresh_required, recap_changes_revision, recap_changes_comment, recap_changes_at, recap_changes_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapBody, plan.recapRevision, plan.recapUpdatedAt, plan.recapUpdatedBy, plan.recapAckRevision, plan.recapAckAt, plan.recapAckBy, plan.recapFirstAckAt, plan.recapGateApprovedRevision ?? null, plan.recapGateApprovedAt ?? null, plan.recapGateApprovedBy ?? null, plan.recapRefreshRequired ? 1 : 0, plan.recapChangesRevision ?? null, plan.recapChangesComment ?? null, plan.recapChangesAt ?? null, plan.recapChangesBy ?? null);
     syncPlanDebt(db, taskId);
   }
 
@@ -658,7 +756,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
   /** Whether the plan's review is paused on an open owner decision; derived from the live decisions. */
   const paused = (taskId: string): boolean => isPaused(db, taskId);
 
-  return { head, get, paused, listVersions, save, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
+  return { head, get, paused, listVersions, save, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, requestRecapChanges, gateOnFor, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
 }
 
 export type PlanStore = ReturnType<typeof createPlanStore>;

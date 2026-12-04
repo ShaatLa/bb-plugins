@@ -53,3 +53,7 @@ bb work-board plan exemption EXA-12 --clear --reason "plan written" --authorizat
 ```
 
 The reason is one line of at most 512 bytes, with no secrets. With an active exemption the card can enter In Progress and In Review without an approved plan; other plan-gated statuses and Done keep their rules (Done still needs an approving review or passing QA). `show` prints the record and the card history logs every change. The first plan saved on the card, or a move to another tracker, clears it.
+
+## Recap approval gate
+
+When the owner turned on `requireRecapApproval` for the project (`bb work-board config get requireRecapApproval --project EXA`; owner only, off by default), executor, designer and QA starts on a strict-planning card wait for his Approve on the Recap of the current approved plan; planner, critic and scout starts are never held. Read the state with `getTaskPlan` (`recapGate: {enabled, blocked, reason, recapRevision, approvedRecapRevision}`). After a `--kind scope` edit the gate stays `recap_refresh_required` even after the critic approves the plan, until you save a new Recap (`plan recap`), which then needs a new Approve. A `--kind defect` edit keeps the Recap and his Approve. When he presses Changes needed, you get one queued message with the Recap revision and his comment, which is also on the card; update the Recap and tell him. An Approve sends you the revision too.

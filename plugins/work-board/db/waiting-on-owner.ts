@@ -3,8 +3,13 @@
 export { WAITING_ON_OWNER_SQL as UNANSWERED_QUESTION } from "../shared/questions";
 import { WAITING_ON_OWNER_SQL as UNANSWERED_QUESTION } from "../shared/questions";
 import { isClosedIn } from "./status-sql";
-/** The plan is approved, has a Recap, and its current revision is not acknowledged, in a project with strict planning: the owner is waited on to read it. */
-export const RECAP_WAITING = `EXISTS (SELECT 1 FROM task_plans rp WHERE rp.task_id = t.id AND rp.approved_version IS NOT NULL AND TRIM(COALESCE(rp.recap_body, '')) <> '' AND rp.recap_ack_revision IS NOT rp.recap_revision AND (SELECT strict_planning FROM projects rpr WHERE rpr.id = t.project_id) = 'on')`;
+/**
+ * The plan is approved, has a Recap, and the owner has not decided on its current revision, in a project with strict planning: the owner is waited on.
+ * Without the Recap gate a decision is the acknowledgement; with it only an explicit Approve counts (an older acknowledgement does not), and the owner is
+ * not waited on while the plan is back in review or the Recap is owed a refresh. A standing request for changes to the current revision is the lead's turn, not his.
+ * The same rule as `recapOf` in plans/store.ts.
+ */
+export const RECAP_WAITING = `EXISTS (SELECT 1 FROM task_plans rp JOIN projects rpr ON rpr.id = t.project_id WHERE rp.task_id = t.id AND rp.approved_version IS NOT NULL AND TRIM(COALESCE(rp.recap_body, '')) <> '' AND rpr.strict_planning = 'on' AND rp.recap_changes_revision IS NOT rp.recap_revision AND (CASE WHEN rpr.require_recap_approval = 'on' THEN rp.recap_gate_approved_revision IS NOT rp.recap_revision AND rp.state = 'approved' AND rp.recap_refresh_required = 0 ELSE rp.recap_ack_revision IS NOT rp.recap_revision END))`;
 export const NEWEST_UNANSWERED = `(SELECT MAX(at) FROM (
   SELECT json_extract(q.payload, '$.createdAt') AS at FROM task_questions q WHERE q.task_id = t.id AND ${UNANSWERED_QUESTION}
   UNION ALL SELECT COALESCE(rp.recap_updated_at, rp.updated_at) AS at FROM task_plans rp WHERE rp.task_id = t.id AND ${RECAP_WAITING}))`;

@@ -544,6 +544,29 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
   } finally { cleanup(); await harness.dispose(); }
 });
 
+it("lets the owner require his Approve on the Recap, off by default and only offered with plan freeze and Recap on", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    const alpha = store.tasks.createProject({ name: "Alpha", prefix: "A", color: "blue" });
+    store.tasks.updateProject(alpha.id, { planning: "optional" });
+    registerTasksApi(bb, store);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const region = () => within(settings.getByRole("region", { name: "Planning" }));
+    await settings.findByRole("combobox", { name: "Mode" });
+    expect(region().queryByRole("switch", { name: "Work waits for my Approve on the Recap" })).toBeNull();
+    fireEvent.click(region().getByRole("switch", { name: "Plan freeze and Recap" }));
+    const gate = async () => region().findByRole("switch", { name: "Work waits for my Approve on the Recap" });
+    expect((await gate()).getAttribute("aria-checked")).toBe("false");
+    expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off");
+    fireEvent.click(await gate());
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("on"));
+    fireEvent.click(await gate());
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off"));
+  } finally { cleanup(); await harness.dispose(); }
+});
+
 it("lets the owner choose who may record a plan exemption, only while planning is required", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {

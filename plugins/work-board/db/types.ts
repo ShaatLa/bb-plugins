@@ -47,6 +47,7 @@ export interface Project {
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
+  requireRecapApproval?: ProjectContract["requireRecapApproval"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
   planningChangedAt?: ProjectContract["planningChangedAt"];
@@ -207,6 +208,7 @@ export interface UpdateProjectInput {
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
+  requireRecapApproval?: ProjectContract["requireRecapApproval"];
   planning?: ProjectContract["planning"];
   name?: string;
   prefix?: string;

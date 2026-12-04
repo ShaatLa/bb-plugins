@@ -15,7 +15,7 @@ import {
   assertNoSecretsInValue,
 } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
-import { createPlanStore, deriveApprovedVersions } from "../plans/store";
+import { archivePlanOf, createPlanStore, deriveApprovedVersions, hasGateFacts } from "../plans/store";
 import { legacyRecap } from "../plans/recap";
 import { createPlanNoteStore } from "../plans/notes";
 import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } from "../plan-exemption/record";
@@ -63,7 +63,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
-    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, ...archiveProject } = project;
+    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, ...archiveProject } = project;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId);
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
@@ -82,9 +82,13 @@ export function captureProject(
     const roles = catalog !== null || projectThreads.some((thread) => thread.role !== null) || retiredLeads.length > 0;
     // A recorded plan exemption needs v33; the policy and the grants are local and never exported.
     const exemptions = exemptionRecordsForProject(bb.storage.database(), projectId);
+    // The Recap gate's facts on any plan need v34; the project switch is local and never exported.
+    const planStore = createPlanStore(bb.storage.database(), store.tasks);
+    const plansByTask = planStore.captureProject(projectId);
+    const gateFacts = [...plansByTask.values()].some(hasGateFacts);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync: createGitSyncStore(bb.storage.database()).config(projectId),
       project: archiveProject,
@@ -119,8 +123,6 @@ export function captureProject(
     const labelsByTask = group(store.tasks.listTaskLabelsForProject(projectId), (l) => l.taskId);
     const threadsByTask = group(projectThreads.map(({ role, historicalLead, ...thread }) => (roles ? { ...thread, role, historicalLead } : thread)), (t) => t.taskId);
     const retiredByTask = group(retiredLeads, (lead) => lead.taskId);
-    const planStore = createPlanStore(bb.storage.database(), store.tasks);
-    const plansByTask = planStore.captureProject(projectId);
     const notesByTask = createPlanNoteStore(bb.storage.database(), store.tasks, planStore.head).captureProject(projectId);
     const reviewsByTask = planStore.captureReviewsProject(projectId);
     const linksByTask = group(createGitSyncStore(db).linksForProject(projectId), (l) => l.taskId);
@@ -161,7 +163,7 @@ export function captureProject(
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: plansByTask.get(task.id) ?? null,
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts),
       planNotes: notesByTask.get(task.id) ?? [],
       planReviews: reviewsByTask.get(task.id) ?? [],
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
@@ -324,6 +326,11 @@ export function restoreProject(
         // The v28 field and the v29 confirmation columns are gone from a local capture; a v29 plan was mapped to the Recap field above, and older snapshots have none.
         scopeQuestionId: undefined,
         recapConfirmedHash: undefined, recapConfirmedVersion: undefined, recapConfirmedAt: undefined, recapConfirmedBy: undefined, recapFirstConfirmedAt: undefined, recapRequestedVersion: undefined, recapRequestedBy: undefined,
+        // The v34 gate facts: absent means none, so a plan without them and one with the empty facts are the same; before v34 they are not compared at all.
+        ...(manifest.version >= 34
+          ? { recapGateApprovedRevision: plan.recapGateApprovedRevision ?? null, recapGateApprovedAt: plan.recapGateApprovedAt ?? null, recapGateApprovedBy: plan.recapGateApprovedBy ?? null, recapRefreshRequired: plan.recapRefreshRequired ?? false,
+              recapChangesRevision: plan.recapChangesRevision ?? null, recapChangesComment: plan.recapChangesComment ?? null, recapChangesAt: plan.recapChangesAt ?? null, recapChangesBy: plan.recapChangesBy ?? null }
+          : { recapGateApprovedRevision: undefined, recapGateApprovedAt: undefined, recapGateApprovedBy: undefined, recapRefreshRequired: undefined, recapChangesRevision: undefined, recapChangesComment: undefined, recapChangesAt: undefined, recapChangesBy: undefined }),
         ...(manifest.version >= 29 ? {} : { scopeChangedAt: undefined, recapBody: undefined, recapRevision: undefined, recapUpdatedAt: undefined, recapUpdatedBy: undefined, recapAckRevision: undefined, recapAckAt: undefined, recapAckBy: undefined, recapFirstAckAt: undefined }),
       });
     for (const record of records) if (planOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {

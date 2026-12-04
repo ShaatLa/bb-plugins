@@ -1,5 +1,7 @@
 import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
+import { evaluateRecapGate } from "../plans/recap-gate";
+import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
 import { assertNoSecrets } from "../shared/secret-guard";
@@ -12,7 +14,7 @@ import { resolveRoles } from "../shared/status-roles";
 import { isClosedIn } from "../db/status-sql";
 import { observeStatusNotifications } from "../status-notifications";
 import { taskAdvisories } from "../advisories";
-import { idleThreshold } from "../shared/project-settings";
+import { idleThreshold, planningOn } from "../shared/project-settings";
 import { getBadgeCriteria, getBoardPreferences, getGlobalSettings, setBadgeCriteria, setBoardPreferences, setGlobalSettings } from "../global-settings";
 import { activityService } from "../activity/index.js";
 import { createDependencyStore } from "../dependencies/store";
@@ -1137,8 +1139,12 @@ export function registerHandlers(
       return { entries: page, nextCursor: rows.length > limit ? page.at(-1)!.id as number : null };
     },
     getTaskPlan: ({ taskId, version }) => {
+      // Planning off refuses plan reads, as it always did, unless the Recap gate is on: Spawn Gate needs its answer (planning_not_required) and nothing else.
+      const task = store.tasks.getTask(taskId);
+      const project = task && store.tasks.getProject(task.projectId);
+      if (project && !planningOn(project) && project.requireRecapApproval === "on") return { plan: null, recapGate: evaluateRecapGate(bb.storage.database(), store.tasks, taskId) };
       const plan = plans.get(taskId, version);
-      return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) } };
+      return { plan: plan && { ...plan, noteCounts: planNotes.counts(taskId) }, recapGate: evaluateRecapGate(bb.storage.database(), store.tasks, taskId) };
     },
     listTaskPlanVersions: ({ taskId }) => ({ ...plans.listVersions(taskId), noteCounts: planNotes.counts(taskId), paused: plans.paused(taskId) }),
     listPlanNotes: ({ taskId }) => ({ notes: planNotes.list(taskId) }),
@@ -1179,9 +1185,18 @@ export function registerHandlers(
       publishCommentsChanged(bb, task.id);
       return { task: apiTask(store, store.tasks.getTask(task.id)!) };
     },
-    acknowledgePlanRecap: ({ taskId, revision, author }) => {
+    acknowledgePlanRecap: async ({ taskId, revision, author }) => {
       const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author));
-      return result.ok ? { ok: true as const, plan: result.plan } : result;
+      if (!result.ok) return result;
+      // The state and the card comment are committed: the lead hears about an Approve the gate recorded, once (a repeat changes nothing and sends nothing).
+      if (result.approved) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "approved", revision });
+      return { ok: true as const, plan: result.plan };
+    },
+    requestPlanRecapChanges: async ({ taskId, revision, comment, author }) => {
+      const result = planWrite(() => plans.requestRecapChanges(taskId, revision, comment, author));
+      if (!result.ok) return result;
+      if (result.changed) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "changes", revision, comment: result.comment });
+      return { ok: true as const, plan: result.plan };
     },
     submitTaskPlan: async ({ taskId, author, reviewer, dedicatedReviewer }) => {
       const task = store.tasks.getTask(taskId);
@@ -1359,6 +1374,7 @@ export function registerHandlers(
       if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
       if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
       if ((project.planExemptionPolicy ?? "off") !== (before?.planExemptionPolicy ?? "off")) bb.log.info(`plan exemption policy for ${project.prefix}: ${before?.planExemptionPolicy ?? "off"} → ${project.planExemptionPolicy}`);
+      if ((project.requireRecapApproval ?? "off") !== (before?.requireRecapApproval ?? "off")) bb.log.info(`require Recap approval for ${project.prefix}: ${before?.requireRecapApproval ?? "off"} → ${project.requireRecapApproval}`);
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);

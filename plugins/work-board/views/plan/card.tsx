@@ -106,7 +106,7 @@ export function PlanCard({ task }: { task: Task }) {
           {/* Above the stretched button, so its Acknowledge button and text stay usable. */}
           {plan.recap?.body ? (
             <div className="relative z-10 mt-3">
-              <RecapBlock taskId={task.id} recap={plan.recap} onStale={overview.refresh} readOnly={Boolean(task.archivedAt)} />
+              <RecapBlock taskId={task.id} recap={plan.recap} planState={plan.state} onStale={overview.refresh} readOnly={Boolean(task.archivedAt)} />
             </div>
           ) : null}
         </div>

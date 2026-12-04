@@ -530,7 +530,7 @@ function PlanViewBody({ taskKey, surface, task }: { taskKey: string; surface: "p
                 onCompare={(version) => { setCompare({ from: version - 1, to: version }); setMode("compare"); }}
               />
             ) : null}
-            {head && mode === "read" && viewedVersion === null ? <RecapBlock taskId={taskId!} recap={head.recap} onStale={overview.refresh} readOnly={archived} /> : null}
+            {head && mode === "read" && viewedVersion === null ? <RecapBlock taskId={taskId!} recap={head.recap} planState={head.state} onStale={overview.refresh} readOnly={archived} /> : null}
             {body}
           </div>
           {head ? (

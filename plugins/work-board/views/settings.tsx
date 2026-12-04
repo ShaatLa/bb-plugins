@@ -428,6 +428,7 @@ type ProjectChanges = {
   strictPlanning?: z.infer<typeof archiveSettingSchema>;
   planning?: z.infer<typeof planningSchema>;
   planExemptionPolicy?: z.infer<typeof planExemptionPolicySchema>;
+  requireRecapApproval?: z.infer<typeof archiveSettingSchema>;
 };
 
 /** Saves one project setting at a time; the card's save status shows the write and offers Retry when it fails. */
@@ -683,6 +684,15 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         <SwitchRow label="Plan freeze and Recap" checked={project.strictPlanning === "on"} disabled={busy}
           onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
           hint="The lead writes a Recap for you after approval; approved plans freeze." details="With this on, once a plan is approved the lead writes its Recap (what you get and see, what is out of scope, the assumptions) as a field of the plan, and the card waits on you to read it; work does not wait. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved; a full review, and an updated Recap)." />
+      ) : null}
+      {planning !== "off" && (project.strictPlanning === "on" || project.requireRecapApproval === "on") ? (
+        <SwitchRow label="Work waits for my Approve on the Recap" checked={project.requireRecapApproval === "on"} disabled={busy}
+          onChange={(on) => void update({ requireRecapApproval: on ? "on" : "off" })}
+          hint="Executor, designer and QA starts wait until you press Approve on the current Recap."
+          details={<>
+            <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Recap. Planning, review and scout sessions are not held, so they can prepare the Recap.</p>
+            <p>A scope change needs a new Recap and a new Approve; a defect fix keeps your Approve. Changes needed sends your comment to the card's lead. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
+          </>} />
       ) : null}
       {planning === "required" ? (
         <SelectRow label="Plan exemption" value={project.planExemptionPolicy ?? "off"} disabled={busy} onChange={(value) => void update({ planExemptionPolicy: value })}
