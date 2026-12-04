@@ -609,4 +609,7 @@ A target cannot be combined with `--anywhere`, `--spill`, `--local` or
 `--check-docker-clock` stops a targeted run before its command starts, including
 when clock recovery is unavailable, disabled, or blocked. A local grant skips
 the remote clock probe. Interrupting one wrapper ends only its own use.
+During acquire, the supervisor also cancels a queued request when it detects
+that the wrapper was killed. If the supervisor is killed too, or a grant
+races with that exit, any abandoned use expires when its heartbeat stops.
 The JSON acquire CLI includes `data.renewSeconds` for script callers.

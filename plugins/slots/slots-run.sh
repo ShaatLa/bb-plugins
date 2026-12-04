@@ -2,7 +2,7 @@
 # Run a foreground command under a renewable Machine Slots use.
 interval=${SLOTS_RUN_TEST_STEP:-1}
 dir=$(mktemp -d "${TMPDIR:-/tmp}/slots-run.XXXXXX") || exit 70
-use= loop= cleaned=
+use= loop= cleaned= acquire_pid= acquire_signalled=
 cleanup() {
   [ -n "$cleaned" ] && return
   cleaned=1
@@ -515,12 +515,20 @@ if(trashed.length)out.push("moved to Trash: "+list(trashed));
 if(saved.length)out.push("your changed copy was left beside the original of: "+list(saved));
 if(out.length)console.error("slots-run: "+out.join("; "));
 '
+return_interrupted() {
+  if [ -n "$target_host" ] && [ -n "$interrupted" ]; then
+    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2
+    return 0
+  fi
+  return 1
+}
 # After a remote run: read the result files the runner left, check them, and apply them here.
 bring_back() {
   ret=${upload%.b64}.ret
   if ! bb file read --host "$host" "$ret.meta" >"$dir/meta" 2>/dev/null || [ "$(sed -n 's/^nonce=//p' "$dir/meta")" != "$nonce" ]; then
     echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2; return
   fi
+  if return_interrupted; then return; fi
   rstatus=$(sed -n 's/^status=//p' "$dir/meta"); rcount=$(sed -n 's/^count=//p' "$dir/meta")
   rbytes=$(sed -n 's/^bytes=//p' "$dir/meta"); rparts=$(sed -n 's/^parts=//p' "$dir/meta"); rdel=$(sed -n 's/^del=//p' "$dir/meta")
   : >"$dir/del"
@@ -535,9 +543,11 @@ bring_back() {
         if [ "$rdel" = 1 ] && ! bb file read --host "$host" "$ret.del" >"$dir/del" 2>/dev/null; then keep=1; fi
         set --; i=1
         while [ -z "$keep" ] && [ "$i" -le "$rparts" ]; do
+          if return_interrupted; then return; fi
           bb file read --host "$host" "$ret.$i" >"$dir/p$i" 2>/dev/null || { keep=1; break; }
           set -- "$@" "$dir/p$i"; i=$((i + 1))
         done
+        if return_interrupted; then return; fi
         if [ -n "$keep" ]; then echo "slots-run: could not read the files written on ${name:-$host}; they stay in $ret.* there" >&2
         else node -e "$APPLY_JS" "$root" "$dir/base.json" "$dir/files" "$dir/del" "$rcount" "$rbytes" "${name:-$host}" "~/.bb-slots/work/$key" "$@" || { keep=1; echo "slots-run: files from ${name:-$host} stay in $ret.* there" >&2; }; fi
       fi ;;
@@ -1049,7 +1059,14 @@ remote_run() {
   return "$rcode"
 }
 trap 'cleanup' EXIT
-trap 'interrupted=1' INT TERM HUP
+interrupt() {
+  interrupted=1
+  if [ -n "$acquire_pid" ] && [ -z "$acquire_signalled" ]; then
+    acquire_signalled=1
+    kill -TERM "$acquire_pid" 2>/dev/null || :
+  fi
+}
+trap interrupt INT TERM HUP
 pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
 while [ "$#" -gt 0 ]; do
   case $1 in
@@ -1140,8 +1157,7 @@ for arg in "$@"; do
   place=local; why=${why:-outside-path}
   echo "slots-run: keeping local because command or argument names a path outside the worktree: $arg" >&2
 done
-acquire() {
-line=$(
+acquire_cli() {
   set -- --pool "$pool" --job "$job" --est "$est"
   [ -z "$priority" ] || set -- "$@" --priority "$priority"
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
@@ -1149,7 +1165,43 @@ line=$(
     set -- "$@" --target-host "$target_host" --json
     [ -z "$check_clock" ] || set -- "$@" --clock-check
     [ -z "$needs" ] || set -- "$@" --needs "$needs"
-    exec bb slots acquire "$@"
+    # bb can launch a separate daemon client. Put only this acquire in its own
+    # process group so cancellation reaches the client as well as the launcher.
+    exec node -e '
+      const { spawn } = require("node:child_process");
+      const parent = Number(process.argv[1]);
+      if (process.ppid !== parent) process.exit(130);
+      const child = spawn("bb", ["slots", "acquire", ...process.argv.slice(2)], {
+        detached: true, stdio: ["ignore", "inherit", "inherit"],
+      });
+      let cancelled = false;
+      function signalGroup(signal) {
+        if (!child.pid) return false;
+        try { process.kill(-child.pid, signal); return true; }
+        catch { return false; }
+      }
+      function cancel() {
+        if (cancelled) return;
+        cancelled = true;
+        signalGroup("SIGTERM");
+        const deadline = Date.now() + 5000;
+        const timer = setInterval(() => {
+          if (signalGroup(0) && Date.now() < deadline) return;
+          signalGroup("SIGKILL");
+          clearInterval(timer);
+          process.exitCode = 130;
+        }, 25);
+      }
+      for (const signal of ["SIGINT", "SIGTERM", "SIGHUP"]) process.on(signal, cancel);
+      // A killed wrapper cannot forward a signal, but this supervisor can
+      // detect reparenting and cancel the outstanding acquire.
+      const ownerCheck = setInterval(() => { if (process.ppid !== parent) cancel(); }, 100);
+      ownerCheck.unref();
+      child.on("error", error => { console.error(error.message); process.exitCode = 70; });
+      child.on("exit", (code, signal) => {
+        if (!cancelled) process.exitCode = code ?? (128 + (require("node:os").constants.signals[signal] ?? 0));
+      });
+    ' -- "$$" "$@"
   fi
   # The command runs here, so a local-model use pins this Mac rather than taking another device.
   [ "$pool" != local-model ] || set -- "$@" --device local
@@ -1164,9 +1216,28 @@ line=$(
   [ -z "$check_clock" ] || [ "$pool" != heavy ] || { [ "$place" = local ] && { [ -z "$explicit_local" ] || [ -n "$why" ]; }; } || set -- "$@" --clock-check
   [ -z "$needs" ] || set -- "$@" --needs "$needs"
   bb slots acquire "$@"
-)
-status=$?
-if [ "$status" -ne 0 ]; then
+}
+acquire() {
+if [ -n "$target_host" ]; then
+  [ -z "$interrupted" ] || return 130
+  # The foreground shell can handle a signal while waiting for this child.
+  acquire_signalled=
+  acquire_cli >"$dir/acquire" &
+  acquire_pid=$!
+  if [ -n "$interrupted" ]; then interrupt; fi
+  pending_acquire=$acquire_pid
+  wait "$pending_acquire"; status=$?
+  acquire_pid=
+  if [ -n "$interrupted" ] && [ "$status" -gt 128 ]; then
+    # The supervisor keeps its process group bounded while the CLI cancels.
+    while kill -0 "$pending_acquire" 2>/dev/null; do wait "$pending_acquire" 2>/dev/null; done
+  fi
+  line=$(cat "$dir/acquire")
+else
+  line=$(acquire_cli)
+  status=$?
+fi
+if [ "$status" -ne 0 ] && { [ -z "$target_host" ] || [ -z "$interrupted" ]; }; then
   [ -z "$line" ] || printf '%s\n' "$line" >&2
   exit "$status"
 fi
@@ -1190,6 +1261,7 @@ if [ -n "$target_host" ]; then
   read -r use lease renew execution <<EOF_TARGET
 $fields
 EOF_TARGET
+  if [ -n "$interrupted" ]; then return 130; fi
   if [ -z "$use" ] || [ "$lease" = invalid ]; then
     echo "slots-run: acquire did not return a valid grant for target $target_host; refresh the wrapper and Slots" >&2
     return 70
@@ -1268,6 +1340,7 @@ if [ -n "$clock_fallback" ]; then status=69
 elif [ -n "$host" ]; then remote_run "$@"; status=$?
 else run_local "$@"; status=$?
 fi
+if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   if [ -n "$target_host" ]; then
     echo "slots-run: remote setup failed; stopping on target $target_host" >&2

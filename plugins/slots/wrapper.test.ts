@@ -251,6 +251,20 @@ printf '%s\\n' "$*" >> "$LOG"
 for a; do last=$a; done
 case "$1 $2" in
   "slots acquire")
+    if [ -n "$ACQUIRE_READY" ]; then
+      if [ -z "$ACQUIRE_LEAF" ]; then
+        ACQUIRE_LEAF=1 sh "$0" "$@"; exit $?
+      fi
+      cancel_acquire() {
+        rm -f "$ACQUIRE_READY"
+        : > "$ACQUIRE_CANCELLED"
+        if [ -n "$ACQUIRE_RACE_GRANT" ]; then printf '%s\\n' "$ACQUIRE_RACE_GRANT"; exit 0; fi
+        exit 143
+      }
+      trap cancel_acquire TERM
+      : > "$ACQUIRE_READY"
+      while :; do sleep 0.02; done
+    fi
     if [ -n "$TARGET_GRANT" ]; then
       if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
       printf '%s\\n' "$TARGET_GRANT"; exit 0
@@ -295,7 +309,11 @@ case "$1 $2" in
           missing) rm -f "$last" ;;
         esac ;;
     esac ;;
-  "file read") [ -z "$READ_FAIL" ] || case $last in *.ret.[0-9]*) exit 1 ;; esac; cat "$last" ;;
+  "file read")
+    if [ -n "$RETURN_READY" ]; then
+      case $last in *.ret.meta) : > "$RETURN_READY"; while [ ! -e "$RETURN_RESUME" ]; do sleep 0.02; done ;; esac
+    fi
+    [ -z "$READ_FAIL" ] || case $last in *.ret.[0-9]*) exit 1 ;; esac; cat "$last" ;;
   "file remove") rm -f "$last" ;;
   "terminal show") if [ -n "$TARGET_SCROLL" ]; then printf '{"exitCode":69}'; fi ;;
   "terminal output") if [ -n "$TARGET_SCROLL" ]; then cat "$LOG.target-scroll"; fi ;;
@@ -362,6 +380,78 @@ const targetArgs = (w: Awaited<ReturnType<typeof world>>, command: string, host 
   const [script, , ...args] = w.args(command, ["--target-host", host, ...extra]);
   return [script, ...args];
 };
+
+it.each([false, true])("cancels a targeted queued acquire on wrapper-only SIGTERM (racing grant=%s)", async racingGrant => {
+  const w = await world();
+  const ready = join(w.dir, "acquire-queued"), cancelled = join(w.dir, "acquire-cancelled");
+  const child = spawn("sh", targetArgs(w, "exit 99"), {
+    cwd: w.repo, detached: true, stdio: "ignore",
+    env: w.env({ ACQUIRE_READY: ready, ACQUIRE_CANCELLED: cancelled, ACQUIRE_RACE_GRANT: racingGrant ? targetGrant() : "" }),
+  });
+  const result = exited(child);
+  let deadline: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await waitFor(ready);
+    expect(child.kill("SIGTERM")).toBe(true);
+    const timedOut = new Promise<never>((_, reject) => {
+      deadline = setTimeout(() => reject(new Error("acquire did not cancel promptly")), 3000);
+    });
+    expect(await Promise.race([result, timedOut])).toBe(130);
+    expect(await exists(ready)).toBe(false);
+    expect(await exists(cancelled)).toBe(true);
+    const log = await w.log();
+    expect(log).not.toContain("terminal run");
+    expect(log.match(/slots done use-11/g) ?? []).toHaveLength(racingGrant ? 1 : 0);
+  } finally {
+    if (deadline !== undefined) clearTimeout(deadline);
+    if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, "SIGKILL");
+  }
+});
+
+it("cancels the queued acquire when SIGKILL orphans the targeted wrapper supervisor", async () => {
+  const w = await world();
+  const ready = join(w.dir, "acquire-queued"), cancelled = join(w.dir, "acquire-cancelled");
+  const child = spawn("sh", targetArgs(w, "exit 99"), {
+    cwd: w.repo, detached: true, stdio: "ignore",
+    env: w.env({ ACQUIRE_READY: ready, ACQUIRE_CANCELLED: cancelled }),
+  });
+  const result = new Promise<string | null>(resolve => child.once("exit", (_code, signal) => resolve(signal)));
+  try {
+    await waitFor(ready);
+    expect(child.kill("SIGKILL")).toBe(true);
+    expect(await result).toBe("SIGKILL");
+    await waitFor(cancelled, 300);
+    expect(await exists(ready)).toBe(false);
+    expect(await w.log()).not.toContain("terminal run");
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, "SIGKILL");
+  }
+});
+
+it("exits 130 on SIGINT during targeted file return after the remote command succeeds", async () => {
+  const w = await world();
+  const ready = join(w.dir, "return-started"), resume = join(w.dir, "return-resume");
+  const args = targetArgs(w, "mkdir -p out; echo remote > out/interrupt.txt; echo command-finished", "host_example", ["--git"]);
+  const child = spawn("sh", args, {
+    cwd: w.repo, detached: true, env: w.env({ TARGET_GRANT: targetGrant(), RETURN_READY: ready, RETURN_RESUME: resume }),
+  });
+  let stdout = "", stderr = "";
+  child.stdout.on("data", data => { stdout += String(data); });
+  child.stderr.on("data", data => { stderr += String(data); });
+  const result = exited(child);
+  try {
+    await waitFor(ready);
+    expect(child.kill("SIGINT")).toBe(true);
+    await writeFile(resume, "");
+    expect(await result).toBe(130);
+    expect(stdout).toBe("command-finished\n");
+    expect(stderr).toContain("files written on host_example may not have come back");
+    expect(await exists(join(w.repo, "out/interrupt.txt"))).toBe(false);
+    expect((await w.log()).match(/slots done use-11/g)).toHaveLength(1);
+  } finally {
+    if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, "SIGKILL");
+  }
+});
 
 it("targets the local host with an explicit clock flag without opening a remote clock check", async () => {
   const w = await world();
@@ -438,7 +528,12 @@ it.each(["neither", "local", "remote"])("tracks two targeted receipts and isolat
     } else {
       expect(await exists(join(w.repo, "out/remote.txt"))).toBe(false);
     }
-    expect(remote.stdout()).toBe(cancel === "remote" ? "" : "remote-result\n");
+    if (cancel === "remote") {
+      // The fixture's terminal shell can report a killed child as "Terminated".
+      expect(remote.stdout().replace(/^Terminated\r?\n/gm, "")).toBe("");
+    } else {
+      expect(remote.stdout()).toBe("remote-result\n");
+    }
     expect(remote.stderr()).toContain("slots-run: grant use use-11 lease lease-12 host host_example");
     const log = await w.log();
     expect(log.match(/slots done use-11/g)).toHaveLength(1);

@@ -504,6 +504,25 @@ it("exposes acquire, use heartbeat and done through CLI and RPC", async () => {
   expect((await h.view()).pools[0].queue).toHaveLength(0);
 });
 
+it("withdraws a queued targeted use when its CLI client disconnects", async () => {
+  const h = await setup();
+  const controller = new AbortController();
+  const waiting = h.harness.behavior.runCli(
+    ["acquire", "--target-host", "local", "--pool", "heavy", "--job", "target cancellation", "--est", "1m"],
+    { threadId: "a", signal: controller.signal },
+  );
+  try {
+    await vi.waitFor(async () => expect((await h.view()).pools[0].queue).toHaveLength(1));
+    controller.abort("Client connection prematurely closed.");
+    expect(await waiting).toMatchObject({ exitCode: 1, stdout: expect.stringContaining("canceled") });
+    expect((await h.view()).pools[0].queue).toHaveLength(0);
+    expect((await h.view()).pools[0].leases).toHaveLength(0);
+  } finally {
+    controller.abort("Client connection prematurely closed.");
+    await waiting;
+  }
+});
+
 it("keeps a prioritized request on disk across a CLI interruption and restart", async () => {
   const h = await setup();
   const controller = new AbortController();
