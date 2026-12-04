@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { afterEach, expect, it } from 'vitest';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { INSTRUCTIONS } from './server';
@@ -91,5 +92,14 @@ it('keeps the tool descriptions short, with the must-rules and the report and re
  for (const m of ['ask', 'report', 'defer', 'list', 'resolve', 'withdraw']) { expect(text(m).length).toBeLessThan(600); expect(text(m)).not.toMatch(/\bshould\b/); }
  expect(text('ask')).toContain('You must use this instead of asking in your reply; then end the turn');
  expect(text('ask')).toContain('quoting the question');
+ const skill = readFileSync(new URL('./skills/agent-hub/SKILL.md', import.meta.url), 'utf8');
+ expect(skill).toContain('{question: "May I run one paid render on the staging environment?", options: ["Allow", "Deny"]}');
+ expect(skill).toContain('bb work-board question add --kind check');
+ for (const guidance of [skill, text('ask')]) {
+  expect(guidance).toContain('Pass options for known choices or outcomes');
+  expect(guidance).toContain('Could not complete');
+  expect(guidance).toMatch(/omit options for a free-text answer/i);
+ }
+
  expect(text('report')).toContain('as a report, not a background update');
 });

@@ -25,7 +25,8 @@ async function questionsSetup(overrides: Record<string, (...args: any[]) => any>
   const ask = { ...item, id: 'ans_ask', kind: 'for_me' as const, status: 'open' as const, question: 'Choose?', answer: null, ...extra };
   const slot = renderSlot(app.navPanels[0]!, { subPath: '' }, { rpc: { recipients: () => ({ recipients: [] }), list: (input: unknown) => ({ items: (input as { view: string }).view === 'for_me' ? [ask] : [], nextCursor: null }), counts: () => ({ unread: 0, waiting: 0, forMe: 1, inbox: 0 }), ...overrides } });
   // A question of several parts shows its prompts only in the form, so wait for the card itself.
-  await waitFor(() => expect(slot.container.querySelector('[data-pending-title="Choose?"]')).toBeTruthy());
+  await waitFor(() => expect(Array.from(slot.container.querySelectorAll('[data-pending-title]'))
+    .some(card => card.getAttribute('data-pending-title') === ask.question)).toBe(true));
   return slot;
 }
 async function setup(overrides: Record<string, (...args: any[]) => any> = {}) {
@@ -68,6 +69,64 @@ describe('Answers app', () => {
     const en = renderSlot({ component: () => <ul><ItemCard item={ask('Ship it?')} chat compact /></ul> }, {}, { rpc: { reply } } as any);
     fireEvent.click(en.getByRole('button', { name: 'Yes' }));
     await waitFor(() => expect(reply).toHaveBeenCalledWith(expect.objectContaining({ id: 'ans_ask', text: 'Yes' })));
+  });
+
+  it.each([
+    ['Проверьте вход и сообщите результат.', 'Готово', 'Не получилось'],
+    ['Check sign-in and report the result.', 'Done', "Couldn't do it"],
+  ])('sends the completion button for %s', async (question, done, failed) => {
+    const slot = await questionsSetup({ reply: () => ({ delivery: 'sent' }) }, { question });
+    expect(slot.getByRole('button', { name: failed })).toBeTruthy();
+    fireEvent.click(slot.getByRole('button', { name: done }));
+    await slot.findByText('Sent');
+  });
+
+  it('offers the two alternatives and keeps explicit options ahead of suggestions', async () => {
+    const reply = vi.fn(() => ({ delivery: 'sent' }));
+    const inferred = await questionsSetup({ reply }, { question: 'Blue or green?' });
+    expect(inferred.getByRole('button', { name: 'Blue' })).toBeTruthy();
+    fireEvent.click(inferred.getByRole('button', { name: 'green' }));
+    await waitFor(() => expect(reply).toHaveBeenCalledWith({ id: 'ans_ask', text: 'green' }));
+    inferred.unmount();
+
+    const explicit = await questionsSetup({ reply }, { question: 'Blue or green?', options: ['Red', 'Black'] });
+    expect(explicit.getByRole('button', { name: 'Red' })).toBeTruthy();
+    expect(explicit.getByRole('button', { name: 'Black' })).toBeTruthy();
+    expect(explicit.queryByRole('button', { name: 'Blue' })).toBeNull();
+    expect(explicit.queryByRole('textbox', { name: 'Reply text' })).toBeNull();
+  });
+
+  it('keeps the reply draft and requires a separate Send after choosing failure', async () => {
+    const reply = vi.fn(() => ({ delivery: 'sent' }));
+    const slot = await questionsSetup({ reply }, { question: 'Проверьте вход и сообщите результат.' });
+    fireEvent.click(slot.getByRole('button', { name: 'Reply' }));
+    change(await slot.findByRole('textbox', { name: 'Reply text' }), { target: { value: 'Сайт недоступен.' } });
+    const failure = slot.getByRole('button', { name: 'Не получилось' });
+    fireEvent.click(failure);
+    fireEvent.click(failure);
+    expect(reply).not.toHaveBeenCalled();
+    const box = slot.getByRole('textbox', { name: 'Reply text' });
+    expect(box.textContent).toContain('Не получилось.');
+    expect(box.textContent).toContain('Сайт недоступен.');
+    expect(box.textContent?.match(/Не получилось\./g)).toHaveLength(1);
+    fireEvent.click(slot.getByRole('button', { name: 'Send reply' }));
+    await waitFor(() => expect(reply).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+      text: 'Не получилось.\nСайт недоступен.',
+    })));
+  });
+
+  it('opens multiple value reply fields without stealing focus and lets Reply collapse a field', async () => {
+    const { ItemCard } = await import('./app');
+    const ask = { ...item, kind: 'for_me' as const, status: 'open' as const, answer: null };
+    const slot = renderSlot({ component: () => <><input aria-label="Outside input" autoFocus /><ul>
+      <ItemCard item={{ ...ask, id: 'ans_code', question: 'Сообщите код.' }} chat compact />
+      <ItemCard item={{ ...ask, id: 'ans_link', question: 'Send me the link.' }} chat compact />
+    </ul></> }, {}, {} as any);
+    expect(document.activeElement).toBe(slot.getByRole('textbox', { name: 'Outside input' }));
+    expect(slot.getAllByRole('textbox', { name: 'Reply text' })).toHaveLength(2);
+    expect(slot.queryByRole('button', { name: /^(yes|no|да|нет)$/i })).toBeNull();
+    fireEvent.click(slot.getAllByRole('button', { name: 'Reply' })[0]!);
+    expect(slot.getAllByRole('textbox', { name: 'Reply text' })).toHaveLength(1);
   });
 
   it('names the dismiss action per item and hides it where it does nothing', async () => {
@@ -176,7 +235,7 @@ describe('Answers app', () => {
   it('disables replies while sending and reports queued delivery', async () => {
     let resolve!: (value: { delivery: string }) => void;
     const reply = vi.fn(() => new Promise(done => { resolve = done; }));
-    const slot = await questionsSetup({ reply });
+    const slot = await questionsSetup({ reply }, { question: 'Continue?' });
     fireEvent.click(slot.getByRole('button', { name: 'Reply' }));
     change(slot.getByRole('textbox', { name: 'Reply text' }), { target: { value: 'More details please' } });
     fireEvent.click(slot.getByRole('button', { name: 'Send reply' }));
@@ -189,7 +248,7 @@ describe('Answers app', () => {
   });
   it('preserves a failed reply and never automatically retries', async () => {
     const reply = vi.fn(() => { throw new Error('Connection lost'); });
-    const slot = await questionsSetup({ reply });
+    const slot = await questionsSetup({ reply }, { question: 'Continue?' });
     fireEvent.click(slot.getByRole('button', { name: 'Reply' }));
     const text = slot.getByRole('textbox', { name: 'Reply text' }) as HTMLTextAreaElement;
     change(text, { target: { value: 'My reply' } });

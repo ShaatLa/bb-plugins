@@ -17,6 +17,7 @@ import { createPortal } from 'react-dom';
 import { definePluginApp, experimental_saveFile, experimental_resolveThreadStatus, experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon, experimental_ThreadTitleText as ThreadTitleText, experimental_ImageLightbox as ImageLightbox, experimental_ThreadStatusGlyph as ThreadStatusGlyph, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useSidebarThreads, experimental_useProviders, experimental_useAppPanel, experimental_usePanelTabs, experimental_useRpcRefresh, useComposer } from '@get-bb/plugin-sdk/app';
 import { rpcContract, NOTICE_THREAD, type AgentHubRpcContract, type Item, type ItemAttachment, type View, type Attachment, type SendOptions } from './contract';
 import { Inbox, Pools, Avatar, ago, activityAt, conversation, type Entry } from './inbox';
+import { defaultChoices } from './answer-choices';
 import { answerText, PendingInteractions, QuestionForm, usePendingInteractionRows } from './interactions';
 import { ChatComment, COMMENT_EVENT } from './chat-comment';
 import { Composer } from './composer';
@@ -293,8 +294,6 @@ function ClosedQuestion({ item, time }: { item: Item; time: ReactNode }) {
   </li>;
 }
 // part: a late answer split from its question (see conversation in inbox.tsx); onJump scrolls to the other part's history id.
-// A question asked without choices still gets a one-tap yes and no, in the language it was asked in.
-export const defaultChoices = (question: string) => /[А-Яа-яЁё]/.test(question) ? ['Да', 'Нет'] : ['Yes', 'No'];
 export function ItemCard({ item, members, late, live = true, chat = false, markable = !chat, autoRead = false, seenOnly = false, replyToOwn = true, part, onJump, compact = false, open }: { item: Item; members?: Item[]; late?: Item[]; live?: boolean; chat?: boolean; markable?: boolean; autoRead?: boolean; seenOnly?: boolean; replyToOwn?: boolean; part?: 'question' | 'answer'; onJump?: (id: string) => void; compact?: boolean; open?: { href: string; label: string; onClick?: () => void } }) {
   const rpc = useRpc<AgentHubRpcContract>();
   // Agent Hub's own writes refresh through the server's realtime invalidation; a reply goes to bb's thread, so it refreshes here.
@@ -333,14 +332,19 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     observer?.observe(node);
     return () => observer?.disconnect();
   }, [item.question]);
-  const [replying, setReplying] = useState(false);
+  const askable = answerable(item);
+  const suggested = part !== 'question' && askable && !item.threadDeleted && !item.questions && item.options === null
+    ? defaultChoices(item.question) : undefined;
+  const [replyMode, setReplyMode] = useState<'manual' | 'closed'>();
+  const manualReply = replyMode === 'manual';
+  const replying = manualReply || (replyMode === undefined && suggested?.options.length === 0);
   const replyBox = useRef<HTMLDivElement>(null);
   // Focus alone leaves the reply box under the conversation's sticky bottom composer; scroll it clear.
   useEffect(() => {
-    const node = replyBox.current; if (!replying || !node) return;
+    const node = replyBox.current; if (!manualReply || !node) return;
     const sticky = node.closest('.overflow-auto')?.querySelector<HTMLElement>('.sticky.bottom-0')?.offsetHeight ?? 0;
     node.style.scrollMarginBottom = `${sticky + 8}px`; node.scrollIntoView?.({ block: 'nearest' });
-  }, [replying]);
+  }, [manualReply]);
   const [text, setText] = useState(''), [files, setFiles] = useState<Attachment[]>([]);
   const [pending, setPending] = useState(false);
   const sending = useRef(false);
@@ -358,7 +362,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     early?.answer(last.id, quick ?? text);
     try {
       const result = await rpc.call('reply', { id: last.id, text: quick ?? text, ...(files.length ? { attachments: files } : {}), ...(options ? { send: options } : {}) });
-      refresh(); setFeedback(options?.mode === 'draft' ? 'Draft saved' : options?.sendAt ? 'Scheduled' : result.delivery === 'sent' ? 'Sent' : 'Queued'); setText(''); setFiles([]); setReplying(false);
+      refresh(); setFeedback(options?.mode === 'draft' ? 'Draft saved' : options?.sendAt ? 'Scheduled' : result.delivery === 'sent' ? 'Sent' : 'Queued'); setText(''); setFiles([]); setReplyMode('closed');
     } catch (cause) {
       setError(deliveryError(cause)); early?.fail(last.id, deliveryError(cause));
     } finally { sending.current = false; setPending(false); }
@@ -393,7 +397,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     : item.kind === 'for_me' && item.status === 'open' ? [item.chatAsked ? 'Not a question' : 'Won’t reply', 'X']
     : item.kind === 'saved' ? ['Remove from Saved', 'Trash2'] : null;
   // Closing an open question without an answer sits with its choices, quiet, so it is not mistaken for one of them.
-  const declinedOpen = item.status === 'open' && item.dismissedAt === null && item.declinedAt !== null, askable = answerable(item);
+  const declinedOpen = item.status === 'open' && item.dismissedAt === null && item.declinedAt !== null;
   const decline = askable && dismiss && <Button size="sm" variant="ghost" className="h-auto min-h-8 py-1 text-muted-foreground" disabled={pending} onClick={() => void act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); })}>{dismiss[0]}</Button>;
   // In the chat the robot stands for a pending answer (waiting, or deferred with an interim) and carries Stop waiting.
   // Only the chat's last card carries a robot (live = false further up); a pending card above keeps Stop waiting in More.
@@ -401,7 +405,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   const robot = chat && live && item.kind === 'mine' && item.dismissedAt === null && ((item.status === 'waiting' && item.failedAt === null) || (item.status === 'deferred' && !!item.interim));
   const robotProps = { ref: robotButton, type: 'button' as const, 'aria-haspopup': 'menu' as const, 'aria-expanded': menu === 'robot', className: 'cursor-pointer rounded-md', onClick: () => setMenu(menu === 'robot' ? null : 'robot') };
   // bb's own working spinner while the answer is pending; a failed turn shows its own notice instead.
-  const replyButton = item.kind !== 'saved' && item.kind !== 'update' && !item.threadDeleted && (item.kind !== 'mine' || replyToOwn) && <Button size="sm" {...iconProps('Reply')} disabled={pending || (item.kind === 'for_me' && item.status === 'replied')} aria-expanded={replying} onClick={() => setReplying(!replying)}><Icon name="ArrowTurnBackward" aria-hidden /></Button>;
+  const replyButton = item.kind !== 'saved' && item.kind !== 'update' && !item.threadDeleted && (item.kind !== 'mine' || replyToOwn) && <Button size="sm" {...iconProps('Reply')} disabled={pending || (item.kind === 'for_me' && item.status === 'replied')} aria-expanded={replying} onClick={() => setReplyMode(replying ? 'closed' : 'manual')}><Icon name="ArrowTurnBackward" aria-hidden /></Button>;
   const status = item.status === 'waiting' && item.failedAt === null && item.dismissedAt === null ? <span title="Waiting for the answer" className="inline-flex items-center text-muted-foreground"><RobotLoader label="Waiting for the answer" /></span> : item.status;
   const time = <time className="text-xs text-muted-foreground" dateTime={new Date(item.createdAt).toISOString()}>{age}</time>;
   const agentBody = (content: string, seq: number | null) => <div className={agentText} data-agent-body data-item={item.id} data-seq={seq ?? undefined}><AgentMarkdown content={content} threadId={item.threadId} />{/* Bodies with an action row below copy from there; interim replies and lone question parts have none. */}{(!!item.interim && content === item.interim || part === 'question') && <span className="flex items-center gap-0.5 text-muted-foreground opacity-60"><MessageCopy small text={content} />{seq !== null && <MessageCopy small link text={messageLink(item.projectId, item.threadId, seq)} />}</span>}</div>;
@@ -466,7 +470,12 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {/* While the answer is owed, the robot walks where it will appear, above the actions (raw statuses told the owner nothing). */}
     {/* While the message is still on its way (see sendingItem in inbox.tsx) the robot's place is kept but left empty. */}{robot && part !== 'question' && item.status === 'waiting' && <div className={`${item.id.startsWith('ans_sending') ? 'invisible ' : ''}px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100`}><WorkLog threadId={item.threadId} turnId={item.turnId} sourceSeqStart={item.questionSeq} startedAt={item.createdAt} live><button {...robotProps} title="Waiting for the answer"><RobotLoader className="h-8" label="Waiting for the answer" /></button></WorkLog></div>}
     {/* An open question's choices come before its action row, which closes the card. */}
-    {part !== 'question' && askable && !item.questions && <div className="flex flex-wrap gap-1 px-2">{(item.options ?? defaultChoices(item.question)).map(option => <Button key={option} size="sm" variant={option === item.recommended ? 'default' : 'outline'} className="h-auto min-h-8 whitespace-normal py-1 text-left [overflow-wrap:anywhere]" disabled={pending} onClick={() => void reply(undefined, option)}>{option}{option === item.recommended && <>{' '}<span className="sr-only">(recommended)</span></>}</Button>)}{decline}
+    {part !== 'question' && askable && !item.questions && <div className="flex flex-wrap gap-1 px-2">{(item.options ?? suggested?.options ?? []).map(option => <Button key={option} size="sm" variant={option === item.recommended ? 'default' : 'outline'} className="h-auto min-h-8 whitespace-normal py-1 text-left [overflow-wrap:anywhere]" disabled={pending} onClick={() => {
+      if (option !== suggested?.failure) { void reply(undefined, option); return; }
+      const prefix = `${option}.`;
+      setText(current => current.startsWith(prefix) ? current : current ? `${prefix}\n${current}` : prefix);
+      setReplyMode('manual');
+    }}>{option}{option === item.recommended && <>{' '}<span className="sr-only">(recommended)</span></>}</Button>)}{decline}
       {item.recommendReason && <p className="w-full pt-1 text-xs text-muted-foreground">{item.recommendReason}</p>}</div>}
     {part !== 'question' && askable && item.questions && <div className="px-2"><QuestionForm threadId={item.threadId} requireAny questions={item.questions} hidePrompt={item.questions.length === 1} onSubmit={answers => reply(undefined, answerText(item.questions!, answers))} {...(decline && dismiss ? { onCancel: () => act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); }), cancelLabel: dismiss[0] } : {})} />
       {item.recommendReason && <p className="pt-1 text-xs text-muted-foreground">{item.recommendReason}</p>}</div>}
@@ -492,7 +501,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       </div>
       {item.kind !== 'for_me' && replyButton}
     </div>{readMark && !(item.kind === 'for_me' && item.status === 'open') && <span className="ml-auto flex items-center px-2 text-muted-foreground">{readMark}</span>}</div>}
-    {replying && <ComposerThread.Provider value={item.threadId}><div ref={replyBox}><Composer label="Reply text" sendLabel="Send reply" autoFocus value={text} onChange={setText} attachments={files} onAttachments={update => setFiles(update)} projectId={item.projectId} pending={pending} sendDisabled={!text.trim() && !files.length} onSend={options => void reply(options)} /></div></ComposerThread.Provider>}
+    {replying && <ComposerThread.Provider value={item.threadId}><div ref={replyBox}><Composer label="Reply text" sendLabel="Send reply" autoFocus={manualReply} value={text} onChange={setText} attachments={files} onAttachments={update => setFiles(update)} projectId={item.projectId} pending={pending} sendDisabled={!text.trim() && !files.length} onSend={options => void reply(options)} /></div></ComposerThread.Provider>}
     {feedback && <p role="status">{feedback}</p>}</>}{(error || answering?.failed.get(item.id)) && <p role="alert" className="text-sm text-destructive">{error || answering?.failed.get(item.id)}</p>}
   </li>;
 }
