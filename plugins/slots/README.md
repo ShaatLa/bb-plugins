@@ -487,3 +487,49 @@ While away, heavy capacity rises to `heavyCapacityAway` on this Mac and `remoteH
 Other machines are checked on their probe readings (memory free, load below `remoteLoadMax`, default their core count); without a reading from the last minute (no host entry there, offline, or a failed probe) the machine works as before presence probing: no check and no extra slots, so placement never stops. The panel and `bb slots status` show each machine's mode, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`.
 
 Remote runs return the command’s exit code; exit 69 indicates bb cannot determine the outcome.
+
+## Docker health on the BB server Mac
+
+Docker health is off by default. Configure native fields one at a time through
+`bb plugin config slots set <key> <value>`. Start with `dockerHealthMode observe`
+and an available Slots observer. In observe mode, `bb slots log --json` records
+one `docker-health` sample per minute and reports when a hold would have applied.
+Collect at least 24 hours including the usual load peak. Check for missing
+samples, check thresholds against normal peak load, and confirm the detector
+with a known macOS pressure sample or fixture before the operator selects `hold`.
+A mode change starts fresh confirmation. Switching to `observe` or `off`
+clears Docker health holds at the next check.
+
+- `dockerHealthEnterPct` and `dockerHealthRecoverPct` default to 70 and 60.
+  Two consecutive samples at or above the entry threshold open a file-table
+  incident. Two consecutive samples below recovery clear it. If the recovery
+  threshold is not below the entry threshold, status and audit show a warning
+  and sampling continues with the last valid pair (defaults after reload).
+- `dockerHealthSocket` picks the Unix socket for inventory. Use the actual
+  Docker Desktop socket at `~/.docker/run/docker.sock` or the explicit Colima
+  profile socket at `~/.colima/<profile>/docker.sock`, with the home path expanded.
+- `dockerHealthTestPrefix` limits inventory checks to test container names
+  starting with this prefix. An empty prefix disables container checks. An old
+  container has existed for at least 24 hours. Containers marked with a live
+  `bb.slots.lease` or `bb.slots.use` are excluded. For an unlabelled container,
+  two consecutive observations without active heavy or service leases or any
+  grants between samples are required. Continuous activity can delay detection.
+- `dockerHealthManagers` is a comma-separated mapping such as
+  `proj_example=thr_example`. An incident goes to the managers of the affected
+  projects. The configured Slots observer handles incidents without a project
+  recipient. `bb slots status --json` exposes the current state in
+  `dockerHealth[hostId]`. `bb slots log --json` carries the sample, reasons and
+  delivery outcome.
+
+In hold mode, new heavy work avoids the affected host or waits. Existing
+leases and heartbeats continue. Managers coordinate any restart once both
+Slots work and any Docker work outside Slots have drained. Slots never restarts
+Docker or removes containers. Unknown readings neither trigger holds nor clear
+existing ones. File-table pressure and stale containers recover independently.
+
+This feature measures the macOS system table (`kern.num_files` against
+`kern.maxfiles`). A bounded, one-off descriptor count may help attribute a
+Docker Desktop incident. Linux file-table exhaustion inside the VM and the VM
+process's effective descriptor limit are outside this measurement. The kernel
+that emitted the original ENFILE is unconfirmed, so the feature does not
+guarantee detection of a recurrence.

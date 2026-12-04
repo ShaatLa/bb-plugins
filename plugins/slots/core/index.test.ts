@@ -1,3 +1,4 @@
+import { evaluateDocker } from "../docker-health.js";
 import { formatNotification } from "../server.js";
 import type { Effect } from "../contract.js";
 const rendered = (effect: Effect | undefined) => effect?.type === "notify" ? formatNotification(effect) : "";
@@ -24,6 +25,38 @@ function harness(overrides: Partial<Settings> = {}) {
 }
 
 describe("Slots deterministic engine", () => {
+  it("observes without changing grants, holds new work across reload, and preserves existing uses", () => {
+    const h = harness();
+    const applySample = (mode: "observe" | "hold", used: number) => {
+      const current = h.state.hosts.h?.dockerHealth;
+      const health = evaluateDocker(current, mode, { files: { used, limit: 100 }, containers: [] }, 70, 60, new Set(), 0, true);
+      h.send({ type: "dockerHealth", hostId: "h", health });
+    };
+    applySample("observe", 75);
+    applySample("observe", 75);
+    const acquire = { type: "acquire", threadId: "current", hostId: "h", pool: "heavy", job: "Existing use", estMs: minute } as const;
+    h.send(acquire);
+    h.open();
+    const existing = h.state.leases[0];
+    const useId = existing.uses![0].id;
+    applySample("hold", 75);
+    expect(h.state.hosts.h.dockerHealth?.fileTable.active).toBe(false);
+    applySample("hold", 75);
+    expect(h.send(acquire).result).toMatchObject({ ok: true, data: { kind: "busy" } });
+    expect(h.send({ type: "heartbeatUse", threadId: acquire.threadId, useId }).result).toMatchObject({ ok: true });
+    h.now += 1000;
+    expect(h.request(acquire.threadId).result).toMatchObject({ ok: true, data: { kind: "leased", lease: { lastHeartbeatAt: h.now } } });
+    h.request("new");
+    const reload = apply(stateSchema.parse(h.state), { type: "restored" }, { now: h.now, settings: h.settings });
+    expect(reload.state.hosts.h.dockerHealth?.fileTable.active).toBe(true);
+    h.open();
+    expect(h.state.requests).toHaveLength(1);
+    expect(h.state.leases.map(lease => lease.id)).toEqual([existing.id]);
+    applySample("hold", 30);
+    applySample("hold", 30);
+    expect(h.state.leases.map(lease => lease.holderThreadId)).toEqual(["current", "new"]);
+  });
+
   it("orders urgent/high/normal then FIFO, preserving idempotent requests and leases", () => {
     const h = harness();
     h.request("n"); h.request("high", "high"); h.request("first", "urgent"); h.request("second", "urgent");

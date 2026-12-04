@@ -1,3 +1,4 @@
+import type { DockerHealth } from "./docker-health.js";
 export const SLOTS_CHANGED = "slots.changed";
 
 /** Wire and persistence contract. All times and durations are milliseconds. */
@@ -120,7 +121,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health";
 export interface AuditEvent {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -128,6 +129,7 @@ export interface AuditEvent {
   /** `place` (one per heavy run: a use, or a lease granted without one) and `grant` (descriptive only). */
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string; avoidable?: true; useId?: string; retryOf?: string;
   clock?: ClockRecord;
+  dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[] };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
@@ -151,6 +153,8 @@ export interface HostState {
   /** Inference devices local-models registered, in its order (grant preference). This Mac is not listed. */
   devices?: { name: string; capacity: number }[];
   clockHold?: ClockHold;
+  dockerHealth?: DockerHealth;
+  lastDockerLeaseGrant?: number;
 }
 export interface State {
   version: 1; nextId: number; nextAuditSeq: number;
@@ -177,6 +181,7 @@ export const presenceText = (p: PresenceView) => p.away ? `Away ${p.idleMinutes 
 export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
 export interface StatusSnapshot {
   at: number; pools: PoolSnapshot[];
+  dockerHealth?: Record<string, DockerHealth>;
   gates: Record<string, GateState>; ports: PortLease[]; audit: AuditEvent[];
 }
 /** What the `status` RPC returns: the engine snapshot plus server-resolved display data. */
@@ -278,6 +283,7 @@ export interface ClockEndParams { threadId: string; useId: string; result: Exclu
 export type RpcRequest<K extends keyof RpcMethods> = RpcMethods[K]["input"];
 export type RpcResponse<K extends keyof RpcMethods> = RpcMethods[K]["output"];
 export type Input =
+  | { type: "dockerHealth"; hostId: string; health?: DockerHealth; event?: NonNullable<AuditEvent["dockerHealth"]>; reason?: string }
   | { type: "usage"; hostId: string; startAt: number; endAt: number; valid: boolean; unknownCores: number; subjects: UsageSubject[]; resetKeys?: string[] }
   | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }

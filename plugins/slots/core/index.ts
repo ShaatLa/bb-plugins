@@ -1,9 +1,10 @@
+import { dockerHealthReasons } from "../docker-health.js";
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
   DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText, voidedRuns,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
-  type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
+  type HostState, type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
   type StatusSnapshot, type Transition,
 } from "../contract.js";
@@ -174,11 +175,16 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
       leases: state.leases.filter(l => same(l, host, pool, device)),
       queue: queue.filter(r => same(r, host, pool, device)),
     })))),
+    ...(hosts.some(host => state.hosts[host]?.dockerHealth) ? { dockerHealth: Object.fromEntries(hosts.flatMap(host => state.hosts[host]?.dockerHealth ? [[host, state.hosts[host].dockerHealth]] : [])) } : {}),
     gates: Object.fromEntries(hosts.map(host => [host, Object.hasOwn(state.hosts, host) ? state.hosts[host].gate : emptyGate()])),
     ports: state.ports.filter(p => hosts.includes(p.hostId)),
     // Every retained event (at most 50): the page keeps its 15 lines after dropping bookkeeping.
     audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").sort((a, b) => b.at - a.at || b.seq - a.seq),
   });
+}
+
+function dockerHeld(host?: HostState) {
+  return host?.dockerHealth?.mode === "hold" && dockerHealthReasons(host.dockerHealth).length > 0;
 }
 
 /** Pure transaction: failed operations return the original state and no effects. */
@@ -203,7 +209,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
     // Keep the new diagnostic out of the state ring so older releases can still load it.
-    if (type !== "gate" && type !== "local-override-ignored") state.audit.push(event);
+    if (type !== "gate" && type !== "local-override-ignored" && type !== "docker-health") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -266,7 +272,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const room = (needs: string[] = []) => {
     if (preferBlock(needs) !== null) return 0;
     const h = prefer!;
-    if (state.hosts[h]?.clockHold || blockedDevice(state, h, ctx.settings) || !poolGateOpen(state.hosts[h]?.gate ?? emptyGate(), settingsFor(ctx.settings, h), "heavy", false, ctx.now, freshAway(h))) return 0;
+    if (state.hosts[h]?.clockHold || dockerHeld(state.hosts[h]) || blockedDevice(state, h, ctx.settings) || !poolGateOpen(state.hosts[h]?.gate ?? emptyGate(), settingsFor(ctx.settings, h), "heavy", false, ctx.now, freshAway(h))) return 0;
     return Math.max(0, capacityFor(state, h, "heavy", ctx.settings, undefined, ctx.now) - state.leases.filter(l => same(l, h, "heavy", undefined)).length);
   };
   /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
@@ -315,6 +321,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
       if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { failure = { code: "capacity", message: "Local model queued on this machine" }; continue; }
       if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { failure = { code: "capacity", message: "Waiting for heavy jobs to finish" }; continue; }
+      if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { failure = { code: "capacity", message: "Docker health hold" }; continue; }
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
       if (hold && !(hold.state === "unconfirmed" && request.clockCheck)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
       const gate = host(hostId).gate;
@@ -348,6 +355,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       for (const use of lease.uses ?? []) use.placeReason = reasonOf(use);
     }
     state.leases.push(lease);
+    if (pool === "heavy" || pool === "service") host(hostId).lastDockerLeaseGrant = state.nextId;
     state.requests = state.requests.filter(r => r.id !== requestId);
     if (device === undefined && pool !== "service" && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
     audit("grant", { ...fields(lease), manual, ...(lease.placement ? { placement: lease.placement, placeReason: lease.placeReason, ...(prefer ? { preferHost: prefer } : {}) } : {}) });
@@ -390,6 +398,15 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     return result;
   };
   switch (input.type) {
+    case "dockerHealth": {
+      const current = host(input.hostId);
+      const wasHeld = dockerHeld(current);
+      if (input.health) current.dockerHealth = input.health;
+      else delete current.dockerHealth;
+      if (input.event) audit("docker-health", { hostId: input.hostId, reason: input.reason, dockerHealth: input.event });
+      if (wasHeld && !dockerHeld(current)) schedule();
+      break;
+    }
     case "usage": {
       if (![input.startAt, input.endAt].every(n => Number.isSafeInteger(n) && n >= 0) || !Number.isFinite(input.unknownCores) || input.unknownCores < 0 || input.subjects.some(s => !text(s.key) || !s.threadIds.length || s.threadIds.some(t => !text(t)) || !Number.isFinite(s.cores) || s.cores < 0)) return fail("invalid-input", "Invalid usage");
       for (const alert of updateWatch(host(input.hostId), state.leases, input, ctx)) {
@@ -439,7 +456,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const lease = state.leases.find(l => serves(l, input.hostId, input.pool, input.device) && (l.holderThreadId === input.threadId || l.ownerThreadId === input.threadId));
       if (lease && lease.holderThreadId !== input.threadId) return fail("transferred", "Lease is held by another thread");
       const place = input.place === "auto" || input.spill ? "auto" : "local";
-      if (lease && input.pool === "heavy" && state.hosts[lease.hostId]?.clockHold) { data = { kind: "busy" }; break; }
+      if (lease && input.pool === "heavy" && (state.hosts[lease.hostId]?.clockHold || dockerHeld(state.hosts[lease.hostId]))) { data = { kind: "busy" }; break; }
       if (lease && lease.hostId !== input.hostId && (place === "local" || !(input.needs ?? []).every(tool => (ctx.settings.hosts[lease.hostId]?.tools ?? ctx.settings.machineTools?.[lease.hostId] ?? []).includes(tool)))) { data = { kind: "busy" }; break; }
       let request = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId);
       if (request && input.pool === "heavy") {

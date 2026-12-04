@@ -1,3 +1,4 @@
+import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
@@ -6,6 +7,12 @@ import type { PlacementSummary, Result, SettingsFormView, SettingView, ObserverV
 import { presenceText, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
+function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
+  const reasons = dockerHealthReasons(health);
+  const files = health.files ? `${health.files.used}/${health.files.limit} open files` : "file count unknown";
+  return `  Docker health · ${health.mode} · ${files}${reasons.length ? ` · ${health.mode === "hold" ? "holding" : "would hold"}: ${reasons.join(", ")}` : ""}${health.mode === "hold" && reasons.length ? ` · ${health.delivery}` : ""}${health.thresholdWarning ? ` · ${health.thresholdWarning}` : ""}`;
+}
+
 
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
 const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
@@ -37,6 +44,7 @@ function humanOutput(method: string, data: unknown): string {
         `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(p.capacity, "slot")} held · ${p.queue.length} queued`,
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
         ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
+        ...(p.pool === "heavy" && view.dockerHealth?.[p.hostId] ? [dockerHealthLine(view.dockerHealth[p.hostId])] : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
       ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : [])].join("\n");
@@ -45,6 +53,7 @@ function humanOutput(method: string, data: unknown): string {
       const { events } = data as { events: AuditEvent[] };
       return events.length ? events.map(e => [new Date(e.at).toISOString(), e.type, e.pool, e.requestId, e.leaseId,
         e.threadId, e.useId, e.port, e.clock ? `clock ${e.clock.result}${e.clock.stepState && e.clock.stepState !== "none" ? ` step ${e.clock.stepState}` : ""}${e.clock.beforeUs ? ` ${e.clock.beforeUs.join("..")}` : ""}${e.clock.afterUs ? ` → ${e.clock.afterUs.join("..")} µs` : e.clock.beforeUs ? " µs" : ""}` : undefined, e.placement ? `${e.placement} ${e.placeReason}${e.avoidable ? " avoidable" : ""}${e.retryOf ? ` retry of ${e.retryOf}` : ""}` : undefined, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
+        e.dockerHealth?.files ? `files ${e.dockerHealth.files.used}/${e.dockerHealth.files.limit}` : e.dockerHealth?.files === null ? "files unknown" : undefined,
         e.reason ? line(e.reason) : undefined].filter(v => v !== undefined).join(" · ")).join("\n") : "No events.";
     }
     case "release": case "revoke": {
