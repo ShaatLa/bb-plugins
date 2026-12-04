@@ -10,7 +10,7 @@ import { JUMP_EVENT, takeJump, useContactSelection } from './open-chat';
 import { mentionsForText, noticeChildren } from './mentions';
 import { watchJumps } from './jump-log';
 import { PendingInteractions, usePendingInteractionRows } from './interactions';
-import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type CSSProperties, type ReactNode } from 'react';
+import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, useSyncExternalStore, type CSSProperties, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_ProviderIcon as ProviderIcon, experimental_resolveThreadStatus as resolveThreadStatus, experimental_useSidebarThreads, ThreadChat, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useRpcRefresh, experimental_useAppPanel, type ExperimentalProviderModelPickerValue, type ExperimentalPermissionModePickerProps } from '@get-bb/plugin-sdk/app';
 import { landsInChat, visibleQueueText } from './queue-message';
@@ -45,6 +45,16 @@ function readScrolls(): Record<string, Scroll> { try { const value = JSON.parse(
 type HistoryInput = Awaited<ReturnType<ReturnType<typeof useSdk>['threads']['promptHistory']>>[number]['input'];
 type ComposeDraft = { text: string; files: Attachment[]; historyInput?: HistoryInput; execution?: ExperimentalProviderModelPickerValue; permissionMode?: ExperimentalPermissionModePickerProps['value'] };
 function composeDrafts(): Record<string, ComposeDraft> { try { return JSON.parse(localStorage.getItem(COMPOSE_KEY) ?? '{}'); } catch { return {}; } }
+const EMPTY_COMPOSE: ComposeDraft = { text: '', files: [] };
+
+function DraftComposer({ subscribe, read, children }: {
+  subscribe: (listener: () => void) => () => void;
+  read: () => ComposeDraft;
+  children: (draft: ComposeDraft) => ReactNode;
+}) {
+  return children(useSyncExternalStore(subscribe, read));
+}
+
 // One turn's messages from the owner (a question and its steers) share one card: still waiting, or answered by one reply.
 export function groupItems(items: Item[]) { const groups: Item[][] = []; for (const item of items) { const last = groups.at(-1)?.at(-1); if (item.kind === 'mine' && item.turnId && ((item.answerSeq ?? item.interimSeq) !== null || item.status === 'waiting') && last?.kind === 'mine' && last.turnId === item.turnId && last.status === item.status && (last.answerSeq ?? last.interimSeq) === (item.answerSeq ?? item.interimSeq)) groups.at(-1)!.push(item); else groups.push([item]); } return groups; }
 export const activityAt = (item: Item) => item.answeredAt ?? item.createdAt;
@@ -609,10 +619,18 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       default: return null;
     }
   };
-  const [compose, setCompose] = useState<ComposeDraft>(() => selected ? composeDrafts()[selected] ?? { text: '', files: [] } : { text: '', files: [] }), [composeError, setComposeError] = useState(''), [composePending, setComposePending] = useState(false), [ownSearch, setOwnSearch] = useState(false), [query, setQuery] = useState(''), [matches, setMatches] = useState<Item[]>([]), [searchError, setSearchError] = useState(''), [jump, setJump] = useState<string | null>(null), [older, setOlder] = useState(false), [flash, setFlash] = useState<string | null>(null);
+  const [composeError, setComposeError] = useState(''), [composePending, setComposePending] = useState(false), [ownSearch, setOwnSearch] = useState(false), [query, setQuery] = useState(''), [matches, setMatches] = useState<Item[]>([]), [searchError, setSearchError] = useState(''), [jump, setJump] = useState<string | null>(null), [older, setOlder] = useState(false), [flash, setFlash] = useState<string | null>(null);
   const search = searchProp ?? ownSearch, setSearch = onSearch ?? setOwnSearch;
 
   const [drafts] = useState(composeDrafts), draftTimer = useRef<ReturnType<typeof setTimeout>>(undefined), scrollTimer = useRef<ReturnType<typeof setTimeout>>(undefined), scrollPending = useRef<({ threadId: string } & Scroll) | null>(null);
+  const [draftListeners] = useState(() => new Set<() => void>());
+  const subscribeDraft = useCallback((listener: () => void) => {
+    draftListeners.add(listener);
+    return () => { draftListeners.delete(listener); };
+  }, [draftListeners]);
+  const readCompose = useCallback(() => (selected ? drafts[selected] : undefined) ?? EMPTY_COMPOSE, [drafts, selected]);
+  const publishDraft = () => { for (const listener of draftListeners) listener(); };
+
   // Empty drafts are dropped and only the 50 most recently edited threads kept (key order is edit order, see updateCompose).
   const saveDrafts = () => { clearTimeout(draftTimer.current); const current = composeDrafts(); if (selected) { if (drafts[selected]) current[selected] = drafts[selected]; else delete current[selected]; } const ids = Object.keys(current), kept = ids.filter(id => current[id]?.text.trim() || current[id]?.files.length || current[id]?.execution).slice(-50); for (const id of ids) if (!kept.includes(id)) delete current[id]; try { localStorage.setItem(COMPOSE_KEY, JSON.stringify(current)); window.dispatchEvent(new Event(DRAFTS_EVENT)); } catch { /* storage unavailable */ } };
   const saveScroll = () => { clearTimeout(scrollTimer.current); scrollTimer.current = undefined; if (scrollPending.current) { const { threadId, ...at } = scrollPending.current, all = readScrolls(); delete all[threadId]; all[threadId] = at; try { localStorage.setItem(SCROLL_KEY, JSON.stringify(Object.fromEntries(Object.entries(all).slice(-50)))); } catch { /* storage unavailable */ } scrollPending.current = null; } };
@@ -691,12 +709,28 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   }
   // Re-inserting moves an edited thread to the end, so key order is edit order for saveDrafts.
   // A draft that starts or empties saves at once so the contact row's pencil follows; typing within a draft stays debounced.
-  function updateCompose(threadId: string, value: ComposeDraft) { const unsent = (draft?: ComposeDraft) => !!(draft?.text.trim() || draft?.files.length), flipped = unsent(drafts[threadId]) !== unsent(value); delete drafts[threadId]; drafts[threadId] = value; clearTimeout(draftTimer.current); if (flipped) saveDrafts(); else draftTimer.current = setTimeout(saveDrafts, 300); if (threadId === selectedRef.current) setCompose(value); }
+  function updateCompose(threadId: string, value: ComposeDraft) {
+    const unsent = (draft?: ComposeDraft) => !!(draft?.text.trim() || draft?.files.length);
+    const flipped = unsent(drafts[threadId]) !== unsent(value);
+    delete drafts[threadId];
+    drafts[threadId] = value;
+    clearTimeout(draftTimer.current);
+    if (flipped) saveDrafts();
+    else draftTimer.current = setTimeout(saveDrafts, 300);
+    publishDraft();
+  }
+  function replaceSentDraft(threadId: string, before: ComposeDraft, after: ComposeDraft) {
+    if (JSON.stringify(drafts[threadId]) !== JSON.stringify(before)) return;
+    drafts[threadId] = after;
+    saveDrafts();
+    publishDraft();
+  }
   const recall = useRef<{threadId:string; index:number; draft:ComposeDraft; entries:HistoryInput[]; loading:boolean} | null>(null);
   function recallPrompt(direction: 'up' | 'down') {
     if (!selected) return false;
     let state=recall.current;
     if (!state || state.threadId!==selected) {
+      const compose = readCompose();
       if (direction!=='up' || compose.text) return false;
       state={threadId:selected,index:-1,draft:compose,entries:[],loading:true}; recall.current=state;
       const pending=state;
@@ -771,24 +805,26 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     return () => clearTimeout(timer);
   }, [savedEdits]);
   async function poolCompose() {
-    if (!selected || composePending || (!compose.text.trim() && !compose.files.length)) return;
-    const threadId = selected, sent = compose;
+    const sent = readCompose();
+    if (!selected || composePending || (!sent.text.trim() && !sent.files.length)) return;
+    const threadId = selected;
     setComposePending(true); setComposeError('');
     try {
       await rpc.call('poolAdd', { threadId, quote: '', note: sent.text, attachments: sent.files });
       const cleared = { ...sent, text: '', files: [], historyInput: undefined };
-      if (JSON.stringify(drafts[threadId]) === JSON.stringify(sent)) { drafts[threadId] = cleared; saveDrafts(); }
-      if (selectedRef.current === threadId) setCompose(current => JSON.stringify(current) === JSON.stringify(sent) ? cleared : current);
+      replaceSentDraft(threadId, sent, cleared);
       panel.openTab({ tab: poolsTab });
     } catch (e) { if (selectedRef.current === threadId) setComposeError(errorText(e)); }
     finally { setComposePending(false); }
   }
   async function sendCompose(options?: SendOptions) {
-    if (!selected || composePending || (!compose.text.trim() && !compose.files.length)) return;
-    const threadId = selected, sent = compose;
+    const sent = readCompose();
+    if (!selected || composePending || (!sent.text.trim() && !sent.files.length)) return;
+    const threadId = selected;
     setComposePending(true); setComposeError('');
     const optimisticId = Date.now() + Math.random();
     const text = sent.text.trim(), seenIds = pages.flatMap(page => page.items.map(item => item.id));
+    const { composeExecution, composePermission, handoff } = resolveComposeOptions(sent);
     const showPreview = !handoff && options?.mode !== 'draft' && !!text;
     const waitForReceipt = showPreview && openThread?.status === 'error' && !options?.sendAt;
     const showBubble = showPreview && !waitForReceipt && !options?.sendAt && !willQueue(threadId, options);
@@ -800,8 +836,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     if (queuing) setPendingQueue(old => [...old, queuedPreview]);
     // The composer empties on Send, like bb's chat; a failed send puts the message back if nothing new was typed.
     const cleared:ComposeDraft={text:'',files:[],...(handoff ? {} : sent.execution ? {execution:sent.execution} : {}),...(sent.permissionMode ? {permissionMode:sent.permissionMode} : {})};
-    if (JSON.stringify(drafts[threadId]) === JSON.stringify(sent)) { drafts[threadId] = cleared; saveDrafts(); }
-    if (selectedRef.current === threadId) setCompose(current => JSON.stringify(current) === JSON.stringify(sent) ? cleared : current);
+    replaceSentDraft(threadId, sent, cleared);
     try {
       const input = toInput(sent);
       let result: {ok: true; delivery: 'sent' | 'queued'} | undefined;
@@ -833,8 +868,8 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       if(newThreadId) setSelected(newThreadId);
     } catch (e) {
       setOptimistic(old => old.filter(b => b.id !== optimisticId)); setPendingQueue(old => old.filter(row => row.id !== optimisticId));
-      if (JSON.stringify(drafts[threadId]) === JSON.stringify(cleared)) { drafts[threadId] = sent; saveDrafts(); }
-      if (selectedRef.current === threadId) { setCompose(current => JSON.stringify(current) === JSON.stringify(cleared) ? sent : current); setComposeError(deliveryError(e)); }
+      replaceSentDraft(threadId, cleared, sent);
+      if (selectedRef.current === threadId) setComposeError(deliveryError(e));
     }
     finally { setComposePending(false); }
   }
@@ -881,7 +916,9 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
         }
         return next;
       });
-      setQueue(current);
+      // The fallback poll can return new objects for the same queue. Keep the existing snapshot
+      // unless any displayed data (including wait reasons and editability) changed.
+      setQueue(old => old.length === current.length && JSON.stringify(old) === JSON.stringify(current) ? old : current);
       setQueueOf(selected);
       setPendingQueue(old => reconcilePending(old, current, reconciled.current));
       setQueueReadError('');
@@ -906,15 +943,18 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // The model of the open chat, as bb's composer shows it: the thread keeps none, each turn request carries its execution.
   const [execution, setExecution] = useState<{ threadId: string; value: ExperimentalProviderModelPickerValue } | null>(null);
   const [permission, setPermission] = useState<{ threadId: string; value: ExperimentalPermissionModePickerProps['value'] } | null>(null);
-  const composePermission = compose.permissionMode ?? (permission?.threadId === selected ? permission?.value : undefined);
   const routing = openThread?.environment?.id ? { kind: 'environment' as const, environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host' as const, hostId: openThread.host.id } : undefined;
   useEffect(() => {
     if (!selected) return; let live = true;
     void Promise.resolve().then(() => sdk.threads.defaultExecutionOptions({ threadId: selected })).then(value => { if (live) setPermission(value ? { threadId: selected, value: value.permissionMode } : null); }).catch(() => { if (live) setPermission(null); });
     return () => { live = false; };
   }, [sdk, selected, working]);
-  const composeExecution = compose.execution ?? (execution?.threadId === selected ? execution?.value : undefined);
-  const handoff = !!composeExecution && !!openThread && composeExecution.providerId !== openThread.providerId;
+  function resolveComposeOptions(compose: ComposeDraft) {
+    const composeExecution = compose.execution ?? (execution?.threadId === selected ? execution?.value : undefined);
+    const composePermission = compose.permissionMode ?? (permission?.threadId === selected ? permission?.value : undefined);
+    const handoff = !!composeExecution && !!openThread && composeExecution.providerId !== openThread.providerId;
+    return { composeExecution, composePermission, handoff };
+  }
   useEffect(() => {
     const providerId = openThread?.providerId; if (!selected || !providerId) return; let live = true;
     void Promise.resolve().then(() => sdk.threads.events.list({ threadId: selected, order: 'desc', limit: '1', types: ['client/turn/requested'] })).then(async rows => {
@@ -1296,7 +1336,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     setSelectionBar(null);
     try {
       if (action === 'Add to chat') {
-        const old = drafts[value.threadId] ?? compose;
+        const old = drafts[value.threadId] ?? readCompose();
         updateCompose(value.threadId, { ...old, text: `${old.text}${old.text ? '\n\n' : ''}${value.quote.split('\n').map(line => `> ${line}`).join('\n')}\n\n` });
         stack.current?.querySelector<HTMLElement>('[role="textbox"][aria-label="Send message"]')?.focus();
       } else if (action === 'Add to reply pool') { await rpc.call('poolAdd', { threadId: value.threadId, itemId: value.itemId, quote: value.quote, note: '', ...(value.quoteSeq === undefined ? {} : { quoteSeq: value.quoteSeq }) }); panel.openTab({ tab: poolsTab }); }
@@ -1394,7 +1434,9 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const searchControls = <div className="relative flex min-w-0 items-center gap-1"><Button size="sm" variant="ghost" className="text-xs" aria-label="Full transcript" {...{ title: "Full transcript" }} onClick={openTranscript}><Icon name="FileText" aria-hidden /></Button>{search && <input aria-label="Search conversation" autoFocus className="w-32 min-w-0 rounded border border-border-seam bg-background px-2 text-sm max-[639px]:min-w-0 max-[639px]:w-20" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setSearch(false); setQuery(''); setOlder(false); } }} />}{search && query.trim() && <div role="listbox" aria-label="Search results" className="absolute right-3 top-full z-10 max-h-64 w-72 overflow-auto rounded border border-border-seam bg-background shadow-lg">{searchError && <p role="alert">{searchError}</p>}{matches.map(match => <button key={match.id} role="option" aria-selected={false} className="answers-hit block w-full border-b border-border-seam p-2 text-left text-xs hover:bg-state-hover" onClick={() => { jumpTo(match.id); setSearch(false); }}>{(match.answer || match.question).slice(0, 160)} <time className="block text-muted-foreground">{new Date(match.updatedAt).toLocaleDateString()}</time></button>)}</div>}{selected && <ConversationOutline key={selected} threadId={selected} onJump={seq => jumpTo(`seq:${seq}`)} />}<Button size="sm" variant="ghost" aria-label="Search conversation" {...{ title: `Search conversation (${chatShortcut('f')})` }} aria-pressed={search} onClick={() => { setSearch(!search); setOlder(false); }}><Icon name="Search" aria-hidden /></Button></div>;
   const headerTitle = selected && <><ThreadHeader thread={openThread} parent={sidebarThreads.find(thread => thread.id === openThread?.parentThreadId)} title={current?.threadTitle ?? 'Untitled thread'} onSelect={setSelected} actionsTarget={mergedHeader ? toolbarTargets!.actions : null} trailing={mergedHeader ? undefined : searchControls} /></>;
   const mobileHeader = selected && (mergedHeader ? <>{createPortal(headerTitle, toolbarTargets!.title!)}{createPortal(searchControls, toolbarTargets!.search!)}</> : <div ref={headerRef} className="sticky top-0 z-[2] flex items-center gap-2.5 border-b border-border-seam bg-background px-4 py-2"><Button size="sm" variant="ghost" className="min-[640px]:hidden" aria-label="Back" onClick={() => setSelected(undefined)}><Icon name="ArrowLeft" aria-hidden /></Button>{headerTitle}</div>);
-  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
+  // The poll tick still refreshes scheduled labels even when the queue snapshot is identical.
+  const scheduledLabelTick = scheduledQueue ? queueVersion : 0;
+  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [scheduledLabelTick, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
   // Activity uses display:none, so restore the offset before the first visible paint.
   const keptTop = useRef<number | null>(null);
   useLayoutEffect(() => {
@@ -1426,7 +1468,10 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
         {error && <p role="alert" className="mt-1 rounded-md bg-background px-2 text-xs text-destructive">{error}</p>}
       </div>}
       {!draft && error && <p role="alert">{error}</p>}
-    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) { setHistoryWindow(null); position.current.bottom = true; } scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' }); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} retainOnHide={false} show={waitingHandoffs.length > 0 || pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{(queueError || queueReadError) && <p role="alert" className="text-xs text-destructive">{queueError || queueReadError}</p>}<div className="relative z-20">{<Composer key={selected} header={handoff ? <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="MessageSquarePlus" aria-hidden className="size-3.5 shrink-0" /><span>Handoff to new thread</span><Button type="button" size="sm" variant="ghost" className="ml-auto size-6 shrink-0" aria-label="Exit handoff" onClick={() => updateCompose(selected, { ...compose, execution: execution?.threadId === selected ? execution.value : undefined, permissionMode: undefined })}><Icon name="X" aria-hidden className="size-3" /></Button></div> : undefined} onHistory={recallPrompt} permissionPicker={composePermission && openThread?.providerId ? { providerId: composeExecution?.providerId ?? openThread.providerId, value: composePermission, onChange: permissionMode => updateCompose(selected, { ...compose, permissionMode }), routing, className: 'h-8 text-xs' } : undefined} modelPicker={composeExecution ? { value: composeExecution, onChange: execution => updateCompose(selected, { ...compose, execution }), allowProviderChange: true, routing: openThread?.environment?.id ? { kind: 'environment', environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host', hostId: openThread.host!.id } : undefined, className: 'min-w-0 max-w-48 h-8 text-xs' } : undefined} editableWhilePending label="Send message" sendLabel="Send message" placeholder={!handoff && openThread?.status === 'error' ? 'Send a follow-up…' : 'Message…'} value={compose.text} onChange={text => { recall.current=null; updateCompose(selected, { ...drafts[selected], historyInput:undefined, text, files: drafts[selected]?.files ?? [] }); }} attachments={compose.files} onAttachments={update => { const current = drafts[selected] ?? { text: '', files: [] }; recall.current=null; updateCompose(selected, { ...current, historyInput:undefined, files: update(current.files) }); }} projectId={current?.projectId} pending={composePending} onPool={!composePending && (compose.text.trim() || compose.files.length) ? () => void poolCompose() : undefined} onSend={options => void sendCompose(options)} onStop={turnRunning ? () => { setComposeError(''); void sdk.threads.stop({ threadId: selected }).catch(e => setComposeError(errorText(e))); } : undefined} />}</div>{composeError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{composeError}</p>}<div className="mt-1 flex min-h-6 max-h-6 items-center justify-between gap-2 overflow-hidden pl-[15px]"><div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">{openThread && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground"><Icon name="Folder" aria-hidden className="size-4 shrink-0" /><span className="truncate">{projects.find(p => p.id === openThread.projectId)?.name ?? 'No project'}</span></span>}{(openThread?.environment?.branchName || openThread?.environment?.name) && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground" title={openThread!.environment!.isWorktree ? 'Worktree' : 'Branch'}><Icon name="GitBranch" aria-hidden className="size-4 shrink-0" /><span className="truncate">{openThread!.environment!.branchName ?? openThread!.environment!.name}</span></span>}</div><div className="flex shrink-0 items-center gap-1">{/* The chat's cost (opens Tokenomos), Idle Compact's Compact, then the context ring. */}<ThreadCostLabel cost={cost} />{openThread && <CompactButton threadId={openThread.id} status={openThread.status} onError={setQueueError} />}{context?.threadId === selected && <ContextRing usage={context.usage} />}</div></div></div>}{transcript && selected && <FullTranscript threadId={selected} onBack={closeTranscript} />}</div>}
+    </div>{/* The reader opened at the newest: the unread rows above stay unread until seen, and this jumps to the first of them (set at once, so no row in between is passed over and counted as read). */}{selected && !transcript && !activeWindow && <div data-keeps-keyboard className="pointer-events-none absolute inset-x-0 z-20 flex justify-center" style={{ top: headerHeight + 8, right: scrollbar }}><button type="button" aria-label="Jump to unread" aria-hidden={!(unreadAbove && unreadCount > 0 || unreadOlder > 0)} tabIndex={unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 0 : -1} className={`answers-hit pointer-events-auto flex h-8 cursor-pointer items-center gap-1.5 rounded-full border border-border bg-background px-3 text-xs font-medium transition-all duration-200 hover:bg-accent ${unreadAbove && unreadCount > 0 || unreadOlder > 0 ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible -translate-y-2 opacity-0'}`} onClick={() => { if (unreadOlder) { void rpc.call('list', { view: 'unread', threadId: selected, order: 'activity', limit: 50 }).then(page => { const oldest = page.items.filter(item => item.kind !== 'for_me').at(-1); if (oldest) jumpTo(oldest.id); }).catch(e => setSearchError(errorText(e))); return; } const node = scroll.current, divider = node?.querySelector<HTMLElement>('[aria-label=History] [data-new]'); if (!node || !divider) return; release(); node.scrollTop = divider.offsetTop - (node.querySelector<HTMLElement>('.sticky')?.offsetHeight ?? 0); }}><Icon name="ArrowUp" aria-hidden className="size-4" />{unreadCount + unreadOlder} unread</button></div>}{selected && <div ref={stack} inert={transcript || undefined} aria-hidden={transcript || undefined} data-composer-stack className="absolute bottom-0 left-0 z-[1] bg-background pb-2 pl-4" style={{ visibility: transcript ? 'hidden' : undefined, right: scrollbar, paddingRight: Math.max(0, 16 - scrollbar) }}>{/* bb's own "Scroll to latest" button, over the composer, once the last message is out of sight below; centred on the whole column, scroll bar included. The stack itself keeps the history's 1rem on both sides. */}<div className="pointer-events-none absolute left-0 -top-11 flex justify-center" style={{ right: -scrollbar }}><button type="button" aria-label="Scroll to latest" aria-hidden={!farFromEnd} tabIndex={farFromEnd ? 0 : -1} className={`answers-hit pointer-events-auto z-20 flex size-8 cursor-pointer items-center justify-center rounded-full border border-border bg-background transition-all duration-200 hover:bg-accent ${farFromEnd ? 'translate-y-0 opacity-100' : 'pointer-events-none invisible translate-y-2 opacity-0'}`} onClick={() => { release(); if (activeWindow) { setHistoryWindow(null); position.current.bottom = true; } scroll.current?.scrollTo({ top: scroll.current.scrollHeight, behavior: 'smooth' }); }}><Icon name="ArrowDown" aria-hidden className={`size-4 ${working && farFromEnd ? 'animate-shine-icon' : ''}`} /></button></div><QuestionStack key={selected} threadId={selected}><Reveal key={`pending:${selected}`} id={`pending:${selected}`} show={!!openThread?.hasPendingInteraction}><div data-promptbox-shell className={stackShell}><PendingInteractions key={selected} threadId={selected} projectId={openThread?.projectId} pending={!!openThread?.hasPendingInteraction} status={openThread?.status} stacked /></div></Reveal><ThreadQuestions key={selected} threadId={selected} shell={stackShell} /></QuestionStack><OwedCard key={`owed:${selected}`} threadId={selected} newest={historyGroups.at(-1)} working={working} onJump={jumpTo} /><Reveal key={`queue:${selected}`}  id={`queue:${selected}`} retainOnHide={false} show={waitingHandoffs.length > 0 || pendingQueue.some(row => row.threadId === selected) || (queueOf === selected ? shownQueue.some(row => row.threadId === selected) : null)}>{queueCard}</Reveal>{(queueError || queueReadError) && <p role="alert" className="text-xs text-destructive">{queueError || queueReadError}</p>}<div className="relative z-20"><DraftComposer subscribe={subscribeDraft} read={readCompose}>{compose => {
+        const { composeExecution, composePermission, handoff } = resolveComposeOptions(compose);
+        return <Composer key={selected} header={handoff ? <div className="flex min-h-7 items-center gap-1.5 px-3 pt-1.5 text-xs text-subtle-foreground"><Icon name="MessageSquarePlus" aria-hidden className="size-3.5 shrink-0" /><span>Handoff to new thread</span><Button type="button" size="sm" variant="ghost" className="ml-auto size-6 shrink-0" aria-label="Exit handoff" onClick={() => updateCompose(selected, { ...compose, execution: execution?.threadId === selected ? execution.value : undefined, permissionMode: undefined })}><Icon name="X" aria-hidden className="size-3" /></Button></div> : undefined} onHistory={recallPrompt} permissionPicker={composePermission && openThread?.providerId ? { providerId: composeExecution?.providerId ?? openThread.providerId, value: composePermission, onChange: permissionMode => updateCompose(selected, { ...compose, permissionMode }), routing, className: 'h-8 text-xs' } : undefined} modelPicker={composeExecution ? { value: composeExecution, onChange: execution => updateCompose(selected, { ...compose, execution }), allowProviderChange: true, routing: openThread?.environment?.id ? { kind: 'environment', environmentId: openThread.environment.id } : openThread?.host?.id ? { kind: 'host', hostId: openThread.host!.id } : undefined, className: 'min-w-0 max-w-48 h-8 text-xs' } : undefined} editableWhilePending label="Send message" sendLabel="Send message" placeholder={!handoff && openThread?.status === 'error' ? 'Send a follow-up…' : 'Message…'} value={compose.text} onChange={text => { recall.current=null; updateCompose(selected, { ...drafts[selected], historyInput:undefined, text, files: drafts[selected]?.files ?? [] }); }} attachments={compose.files} onAttachments={update => { const current = drafts[selected] ?? { text: '', files: [] }; recall.current=null; updateCompose(selected, { ...current, historyInput:undefined, files: update(current.files) }); }} projectId={current?.projectId} pending={composePending} onPool={!composePending && (compose.text.trim() || compose.files.length) ? () => void poolCompose() : undefined} onSend={options => void sendCompose(options)} onStop={turnRunning ? () => { setComposeError(''); void sdk.threads.stop({ threadId: selected }).catch(e => setComposeError(errorText(e))); } : undefined} />;
+      }}</DraftComposer></div>{composeError && <p role="alert" className="px-1 pt-1 text-xs text-destructive">{composeError}</p>}<div className="mt-1 flex min-h-6 max-h-6 items-center justify-between gap-2 overflow-hidden pl-[15px]"><div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">{openThread && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground"><Icon name="Folder" aria-hidden className="size-4 shrink-0" /><span className="truncate">{projects.find(p => p.id === openThread.projectId)?.name ?? 'No project'}</span></span>}{(openThread?.environment?.branchName || openThread?.environment?.name) && <span className="inline-flex h-6 min-w-0 items-center gap-1.5 px-1 text-xs leading-tight text-muted-foreground" title={openThread!.environment!.isWorktree ? 'Worktree' : 'Branch'}><Icon name="GitBranch" aria-hidden className="size-4 shrink-0" /><span className="truncate">{openThread!.environment!.branchName ?? openThread!.environment!.name}</span></span>}</div><div className="flex shrink-0 items-center gap-1">{/* The chat's cost (opens Tokenomos), Idle Compact's Compact, then the context ring. */}<ThreadCostLabel cost={cost} />{openThread && <CompactButton threadId={openThread.id} status={openThread.status} onError={setQueueError} />}{context?.threadId === selected && <ContextRing usage={context.usage} />}</div></div></div>}{transcript && selected && <FullTranscript threadId={selected} onBack={closeTranscript} />}</div>}
   </div></ComposerThread.Provider></WorkBoardContext.Provider></AnsweringContext.Provider></RefreshContext.Provider></SentEditorContext.Provider></EditSentContext.Provider></FullTranscriptContext.Provider>;
 }
 
