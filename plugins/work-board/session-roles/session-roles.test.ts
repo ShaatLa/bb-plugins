@@ -615,6 +615,52 @@ describe("session roles", () => {
 
 describe("native self and lead role writes", () => {
   const tool = "work_board_set_card_session_role";
+  it("guides the lead and self-attach paths without granting CLI role authority", async () => {
+    const f = await setup();
+    try {
+      const key = "EXA-1", lead = "thr_example", target = "thr_other";
+      const callTool = (caller: string, role: string, threadId?: string) =>
+        f.harness.callAgentTool(tool, { key, role, ...(threadId ? { threadId } : {}) }, { threadId: caller } as never);
+      const attach = (caller: string, ...args: string[]) =>
+        f.harness.runCli(["attach", key, ...args], { threadId: caller });
+      const refusedLead = await attach(lead, "--role", "lead");
+      expect(refusedLead.exitCode).not.toBe(0);
+      expect(refusedLead.stderr).toContain("This card has no current lead");
+      expect(refusedLead.stderr).toContain("work_board_authorize_session_role_change");
+      expect(f.roles(key)).toEqual([]);
+      expect((await attach(lead)).exitCode).toBe(0);
+      expect(await callTool(lead, "lead")).not.toSatisfy(refused);
+
+      const direct = await attach(lead, "--thread", target, "--role", "qa");
+      expect(direct.exitCode).not.toBe(0);
+      expect(direct.stderr).toContain("Nothing was attached");
+      expect(direct.stderr).toContain(`\`bb work-board attach ${key} --thread ${target}\``);
+      expect(direct.stderr).toContain("If work_board_set_card_session_role is available");
+      expect(direct.stderr).toContain("without threadId to fill your own empty role");
+      expect(direct.stderr).toContain("role picker");
+      expect(direct.stderr).not.toContain("work_board_authorize_session_role_change");
+      expect(f.roles(key)).toEqual([{ thread_id: lead, role: "lead" }]);
+      expect((await attach(lead, "--thread", target)).exitCode).toBe(0);
+      expect(await callTool(lead, "qa", target)).not.toSatisfy(refused);
+      expect((await attach("thr_self")).exitCode).toBe(0);
+      expect(await callTool("thr_self", "reader")).not.toSatisfy(refused);
+      expect(f.roles(key)).toEqual([
+        { thread_id: lead, role: "lead" }, { thread_id: target, role: "qa" }, { thread_id: "thr_self", role: "reader" },
+      ]);
+
+      const differentRole = await attach(lead, "--thread", target, "--role", "reader");
+      expect(differentRole.stderr).toContain("already holds the role qa");
+      expect(differentRole.stderr).toContain("current lead assigns the role");
+      expect(differentRole.stderr).not.toContain("fill your own empty role");
+      expect(f.roles(key).find(row => row.thread_id === target)?.role).toBe("qa");
+
+      // A saved former lead is not the current lead, even when its thread is available.
+      f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE task_id=? AND thread_id=?").run(f.taskId(key), lead);
+      expect((await attach(lead, "--thread", "thr_new", "--role", "qa")).stderr).toContain("This card has no current lead");
+      expect(f.roles(key)).toHaveLength(3);
+    } finally { await f.harness.dispose(); }
+  });
+
   it("uses the host caller, fills an empty attachment and makes retries read-only", async () => {
     const f = await setup();
     try {

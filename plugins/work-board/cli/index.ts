@@ -4712,7 +4712,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               description:
                 "Thread to attach; defaults to BB_THREAD_ID or the invoking thread",
             },
-            role: ROLE_OPTION,
+            role: { ...ROLE_OPTION, description: "Role for an authorized attach. Without a grant, attach first and assign the role on the card." },
             authorization: AUTHORIZATION_OPTION,
             json: JSON_OPTION,
           },

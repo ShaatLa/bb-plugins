@@ -52,6 +52,27 @@ export function writeAgentRole(db: Database, task: Pick<Task, "id" | "key">, thr
   return transfer;
 }
 
+function attachRoleHint(db: Database, task: Pick<Task, "id" | "key">, threadId: string, alreadyAssigned: boolean): string {
+  const hasLead = db.prepare<[string, string], { found: number }>(
+    "SELECT 1 AS found FROM task_threads WHERE task_id=? AND role=? AND historical_lead=0",
+  ).get(task.id, LEAD_ROLE);
+  // Only print an actual ID in a copyable command when it is safe as a shell argument.
+  const target = /^thr_[a-z0-9_]+$/i.test(threadId) ? threadId : "THREAD";
+  const attach = alreadyAssigned ? [] : [
+    `Attach without a role using \`bb work-board attach ${task.key} --thread ${target}\`. To attach yourself, omit --thread.`,
+  ];
+  return [
+    ...attach,
+    "If work_board_set_card_session_role is available, the current lead assigns the role with the target threadId.",
+    ...(alreadyAssigned ? [] : ["Use that tool without threadId to fill your own empty role. Self-assignment to lead requires an empty lead slot."]),
+    "If the tool is unavailable in your session, the owner can assign the role in the card's role picker.",
+    ...(hasLead ? [] : [
+      "This card has no current lead. The configured manager can also prepare a one-use manager authorization with work_board_authorize_session_role_change.",
+      alreadyAssigned ? "Use the grant as --authorization with threads set-role." : "Use the grant as --authorization with attach --role.",
+    ]),
+  ].join("\n");
+}
+
 /**
  * The checks of an attach that asks for a role, run inside the attach transaction before the link is written, so a refusal changes nothing.
  * Returns the manager that authorized it (null for Spawn Gate) when the role must be written after the link is; `false` for a repeat of the
@@ -63,9 +84,9 @@ export function checkRoleOnAttach(db: Database, input: { task: Pick<Task, "id" |
     throw new Error(`Role ${role} is not one of the project's session roles; read them with config get sessionRoles. Nothing was attached.`);
   const current = rowOf(db, task.id, threadId)?.role ?? null;
   if (current === role) return false;
-  if (current !== null) throw new Error(`${threadId} already holds the role ${current} on ${task.key}; correct it with threads set-role (a manager authorization is needed)`);
+  if (current !== null) throw new Error(`${threadId} already holds the role ${current} on ${task.key}. Nothing was changed.\n${attachRoleHint(db, task, threadId, true)}`);
   if (isSpawnGate(input.caller)) return { actor: SPAWN_GATE_PLUGIN_ID };
-  if (!input.authorization) throw new Error("Setting a role needs a manager authorization (--authorization): prepare one with the work_board_authorize_session_role_change tool. Nothing was attached.");
+  if (!input.authorization) throw new Error(`The attach did not assign a role. Nothing was attached.\n${attachRoleHint(db, task, threadId, false)}`);
   return { actor: consumeGrant(db, input.authorization, task.projectId, { kind: "attach", taskId: task.id, threadId, role }) };
 }
 
