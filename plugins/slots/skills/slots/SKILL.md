@@ -46,6 +46,11 @@ the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.
 
 Slots records where each heavy run went and why (`bb slots status`, `bb slots placement`). A run kept on this Mac for an avoidable reason (`--local`, a plain lease, an output path outside the worktree, a held lease) while the preferred host had room is counted in the manager's daily digest, so drop `--local` and keep outputs inside the worktree for portable work.
+For an accepted override reason and executable basename, read `place` events
+with `bb slots log --json`. A missing field means unknown. An accepted reason
+can still count as avoidable. For this Mac's share, use
+`avoidableByHost[localHostId] / hosts[localHostId]` from `bb slots placement --json`
+with `localHostId` from status, a present `avoidableByHost` map and a nonzero denominator.
 A file you edited here during the run is kept and reported (`kept your local
 version of: ...`), and a file the command deleted goes to the Trash here only if
 you did not change it. Results over 1 GiB (`SLOTS_RUN_RETURN_MAX`) stay on the

@@ -1095,7 +1095,7 @@ it("requires a reason to override heavy placement and audits refusals separately
 
   for (const localReason of ["canvas-replay", "same-machine-timing"]) {
     expect(await acquire({ place: "local", localReason })).toMatchObject({
-      ok: true, data: { kind: "queued", request: { place: "local", uses: [{ why: "flag" }] } },
+      ok: true, data: { kind: "queued", request: { place: "local", uses: [{ why: "flag", localReason }] } },
     });
     await release();
   }
@@ -1103,6 +1103,15 @@ it("requires a reason to override heavy placement and audits refusals separately
     ok: true, warning: expect.stringContaining("Ignored --local"),
     data: { kind: "queued", request: { place: "local", uses: [{ why: "outside-path" }] } },
   });
+  const queued = (await h.view()).pools.flatMap(pool => pool.queue);
+  expect(queued[0].uses?.[0]).not.toHaveProperty("localReason");
+  await h.invoke("gate", { hostId: "local", threadId: "a" });
+  h.advance(15_000);
+  await h.invoke("gate", { hostId: "local", threadId: "a" });
+  const auditJson = (await h.harness.behavior.runCli(["log", "--json"])).stdout!;
+  const fallback = JSON.parse(auditJson).data.events.find((event: { placeReason?: string }) => event.placeReason === "outside-path");
+  expect(fallback).toBeDefined();
+  expect(fallback).not.toHaveProperty("localReason");
   await release();
   for (const raw of [{}, { place: "local" }]) {
     const outcome = await acquire(raw);
@@ -1115,6 +1124,49 @@ it("requires a reason to override heavy placement and audits refusals separately
   const audit = await h.harness.behavior.runCli(["log", "--limit", "100"]);
   expect(audit.stdout?.match(/local-override-ignored/g)).toHaveLength(6);
   expect(audit.stdout).not.toContain("place local · flag");
+});
+
+it("persists accepted placement metadata across reload and leaves unsafe CLI names out", async () => {
+  const h = await setup();
+  const acquire = { hostId: "local", pool: "heavy", threadId: "a", job: "suite", estMs: 60_000 };
+  const request = await h.invoke("acquire", {
+    ...acquire, place: "local", why: "outside-path", localReason: "canvas-replay",
+  }, true, { wrapperVersion: slotsVersion, commandName: "check" });
+  expect(request).toMatchObject({ ok: true, data: { kind: "queued" } });
+  await expect(h.harness.behavior.callRpc("acquire", { ...acquire, commandName: "check" })).rejects.toThrow();
+  const next = await setup(h.path);
+  await next.invoke("gate", { hostId: "local", threadId: "a" });
+  next.advance(15_000);
+  await next.invoke("gate", { hostId: "local", threadId: "a" });
+  const result = await next.harness.behavior.runCli([
+    "acquire", "--pool", "heavy", "--est", "1m", "--job", "next", "--target-host", "local",
+    "--wrapper-version", slotsVersion, "--command-name", "/private/env=secret",
+  ], { threadId: "a" });
+  expect(result.exitCode).toBe(0);
+  const stdout = (await next.harness.behavior.runCli(["log", "--json"])).stdout!;
+  const places = JSON.parse(stdout).data.events.filter((event: { type: string }) => event.type === "place");
+  expect(places).toHaveLength(2);
+  expect(places[0]).toMatchObject({ placeReason: "outside-path", localReason: "canvas-replay", commandName: "check" });
+  expect(places[1]).not.toHaveProperty("commandName");
+  expect(places[1]).not.toHaveProperty("localReason");
+  expect(stdout).not.toContain("env=secret");
+});
+
+it.each([
+  ["a".repeat(64), true],
+  ["a".repeat(65), false],
+  [".hidden", false],
+  ["-option", false],
+  ["_ok-1.sh", true],
+])("accepts only safe CLI placement names (%s)", async (commandName, accepted) => {
+  const h = await setup();
+  const outcome = await h.invoke("acquire", {
+    hostId: "local", pool: "heavy", threadId: "a", job: "suite", estMs: 60_000,
+  }, true, { wrapperVersion: slotsVersion, commandName });
+  expect(outcome).toMatchObject({ ok: true, data: { kind: "queued" } });
+  const [request] = (await h.view()).pools.flatMap(pool => pool.queue);
+  if (accepted) expect(request.uses?.[0]?.commandName).toBe(commandName);
+  else expect(request.uses?.[0]).not.toHaveProperty("commandName");
 });
 
 it("reads and writes one project placement field and persists queued constraints", async () => {

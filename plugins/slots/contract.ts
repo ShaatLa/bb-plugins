@@ -77,6 +77,7 @@ export function placeReasonText(reason: PlaceReason, prefer = "the preferred mac
   return text[reason];
 }
 export interface Use { id: string; job?: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
+  localReason?: string; commandName?: string;
   /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
   clock?: "pending" | "done" }
 export const CLOCK_RESULTS = ["in-range", "synced", "still-skewed", "failed", "skipped", "unconfirmed", "confirmed", "released"] as const;
@@ -131,6 +132,8 @@ export interface AuditEvent {
   readings?: GateReadings; reason?: string; manual?: boolean;
   /** `place` (one per heavy run: a use, or a lease granted without one) and `grant` (descriptive only). */
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string; avoidable?: true; useId?: string; retryOf?: string;
+  /** Optional per-use metadata on a place event. */
+  localReason?: string; commandName?: string;
   clock?: ClockRecord;
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[] };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
@@ -139,7 +142,7 @@ export interface AuditEvent {
 /** Heavy runs counted from `place` events in [since, until); a run named by any retained `retryOf` is left out. */
 export interface PlacementSummary {
   since: number; until: number; total: number; avoidable: number;
-  hosts: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
+  hosts: Record<string, number>; avoidableByHost: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
   /** The preferred host in force at every counted run; absent when none was set or it changed within the window. */
   preferHost?: string;
 }
@@ -292,7 +295,7 @@ export type Input =
   | { type: "usage"; hostId: string; startAt: number; endAt: number; valid: boolean; unknownCores: number; subjects: UsageSubject[]; resetKeys?: string[] }
   | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }
-  | ({ type: "acquire" } & Omit<RequestParams, "wait" | "timeoutMs">)
+  | ({ type: "acquire"; commandName?: string } & Omit<RequestParams, "wait" | "timeoutMs">)
   | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string }
   | ({ type: "release" } & ReleaseParams)
   | ({ type: "heartbeat" } & HeartbeatParams)

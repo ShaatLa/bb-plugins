@@ -197,6 +197,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       json, thread, pool, job: { type: "string", required: true, description: "Job description" },
       est: { type: "duration", defaultUnit: "m", required: true, description: "Estimated duration" }, priority, device,
       direct: { type: "boolean", description: "Acquire directly without slots-run (required for direct heavy acquires; optional in other pools)" },
+      "command-name": { type: "string", description: "Internal: executable name sent by slots-run" },
       "wrapper-version": { type: "string", description: "Version supplied by a printed slots-run wrapper" },
       "target-host": { type: "string", description: "Heavy only: book this configured host ID, without fallback" },
       place: { type: "enum", values: ["project", "auto", "local"], description: "Placement policy" },
@@ -220,7 +221,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
       const localReason = o["local-reason"] ?? (o.local ? "" : undefined);
       const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(targetHostId === undefined ? {} : { targetHostId }), ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
-      const client = { direct: o.direct, wrapperVersion: o["wrapper-version"] };
+      const client = { direct: o.direct, wrapperVersion: o["wrapper-version"], commandName: o["command-name"] };
       const deadline = Date.now() + timeout;
       let result = await call("acquire", params, c, true, client);
       const warning = result.ok ? result.warning : undefined;

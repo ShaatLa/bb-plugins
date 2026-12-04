@@ -397,6 +397,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         if (p.targetHostId !== localHostId && !Object.hasOwn(settings.hosts, p.targetHostId))
           return invalid("targetHostId must be the BB server host or a host configured in Slots");
       }
+      let acceptedLocalReason: string | undefined;
       if (method === "acquire" && p.pool === "heavy" && p.place === "local") {
         if (p.why === "flag" && p.localReason === undefined) {
           return invalid("Refresh your saved slots-run wrapper with bb slots wrapper before using --local.");
@@ -405,6 +406,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const forcedLocal = p.why !== undefined && p.why !== "flag";
         if (p.localReason !== undefined) {
           if (LOCAL_OVERRIDE_REASONS.includes(p.localReason)) {
+            acceptedLocalReason = p.localReason;
             p.why ??= "flag";
             p.spill = false;
             delete p.clockCheck;
@@ -416,6 +418,14 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
               delete p.why;
             }
           }
+        }
+      }
+      if (method === "acquire") {
+        p.localReason = acceptedLocalReason;
+        // The CLI context stays separate from the strict public acquire schema.
+        const name = client?.commandName;
+        if (p.pool === "heavy" && name && name.length <= 64 && /^[A-Za-z0-9_]/.test(name) && !/[^A-Za-z0-9_.-]/.test(name)) {
+          p.commandName = name;
         }
       }
       if (method === "acquire" && p.place === "project") { p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto"; if (p.place === "local") p.why ??= "project"; }

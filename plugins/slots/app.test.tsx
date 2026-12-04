@@ -687,7 +687,7 @@ test("shows why each heavy job runs here, the last 24 h share per machine and no
       { seq: 4, at, type: "grant", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-2" },
       { seq: 5, at, type: "place", hostId: "laptop", threadId: "holder", pool: "heavy", leaseId: "lease-2", placement: "local", placeReason: "flag", preferHost: "host_example", avoidable: true, useId: "use-3" },
       { seq: 6, at: at - 1000, type: "grant", hostId: "laptop", threadId: "urgent", pool: "local-model", leaseId: "lease-m" }],
-    placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, preferHost: "host_example", hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
+    placementDay: { since: at - 86_400_000, until: at + 1, total: 4, avoidable: 2, avoidableByHost: { laptop: 2 }, preferHost: "host_example", hosts: { laptop: 3, host_example: 1 }, reasons: { flag: 2, "docker-clock": 1, preferred: 1 },
       byHost: { laptop: { flag: 2, "docker-clock": 1 }, host_example: { preferred: 1 } } } };
   const slot = render(() => ({ ok: true, data: view }));
   expect((await slot.findByLabelText("Why Run end-to-end suite runs here")).textContent).toBe("2h: it asked to stay hereManager · 3m: it joined work already running here");
@@ -711,7 +711,7 @@ test("shows why each heavy job runs here, the last 24 h share per machine and no
   const words = slot.container.textContent!.replace(/\bin use\b/g, "");
   expect(words).not.toMatch(/\b(lease|leases|slots-run|worktree|held|placement|use|uses|docker)\b|--local|--spill/i);
   cleanup();
-  const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0 } } }));
+  const none = render(() => ({ ok: true, data: { ...view, placementDay: { ...view.placementDay!, total: 0, hosts: {}, reasons: {}, byHost: {}, avoidable: 0, avoidableByHost: {} } } }));
   expect(await none.findByText("No heavy runs in the last 24 hours.")).toBeTruthy();
 });
 

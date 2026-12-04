@@ -36,6 +36,7 @@ function compareVersion(left: NonNullable<ReturnType<typeof parseVersion>>, righ
 export interface AcquireClient {
   direct?: boolean;
   wrapperVersion?: string;
+  commandName?: string;
 }
 
 export function wrapperRefusal(client: AcquireClient, requiresVersion: boolean) {

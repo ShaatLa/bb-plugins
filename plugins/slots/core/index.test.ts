@@ -922,8 +922,8 @@ describe("heavy run placement", () => {
     expect(places(remoteRun)).toMatchObject([{ hostId: "r", placement: "remote", placeReason: "preferred", preferHost: "r", useId: expect.stringMatching(/^use-/) }]);
     expect(h.state.leases[0]).toMatchObject({ placement: "remote", placeReason: "preferred", preferHost: "r" });
     expect(remoteRun.effects.filter(e => e.type === "audit" && e.event.type === "grant")).toMatchObject([{ event: { placement: "remote" } }]);
-    const flag = queued(h, "b", { why: "flag" });
-    expect(places(flag)).toMatchObject([{ hostId: "h", placement: "local", placeReason: "flag", avoidable: true, job: "b suite", preferFree: 1 }]);
+    const flag = queued(h, "b", { why: "flag", localReason: "canvas-replay", commandName: "check" });
+    expect(places(flag)).toMatchObject([{ localReason: "canvas-replay", commandName: "check", hostId: "h", placement: "local", placeReason: "flag", avoidable: true, job: "b suite", preferFree: 1 }]);
     expect(alerts(flag)).toHaveLength(1);
     expect(rendered(alerts(flag)[0])).toContain("had 1 free heavy slot");
     const plain = queued(h, "p", {}, () => h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute }));
@@ -933,12 +933,36 @@ describe("heavy run placement", () => {
     expect(places(held)).toMatchObject([{ placeReason: "held-lease", avoidable: true }]);
     expect(places(acquire(h, "p", { place: "local", why: "outside-path" }))).toMatchObject([{ placeReason: "outside-path" }]);
     // A second run of a wrapper lease joins it: held-lease, but its root cause was already reported.
-    const joined = acquire(h, "b", { place: "auto" });
-    expect(places(joined)).toMatchObject([{ placeReason: "held-lease" }]);
+    const joined = acquire(h, "b", { place: "auto", commandName: "second" });
+    expect(places(joined)).toMatchObject([{ placeReason: "held-lease", commandName: "second", leaseId: places(flag)[0].leaseId }]);
+    expect(places(joined)[0].useId).not.toBe(places(flag)[0].useId);
     expect(places(joined)[0].avoidable).toBeUndefined();
+    expect(places(joined)[0]).not.toHaveProperty("localReason");
     expect(alerts(joined)).toHaveLength(0);
     // Every place counts once; grants are descriptive only.
-    expect(placementSummary(h.state.audit, 0, h.now + 1, voidedRuns(h.state.audit))).toMatchObject({ total: 6, hosts: { r: 1, h: 5 }, avoidable: 4, byHost: { h: { flag: 1, direct: 1, "held-lease": 2, "outside-path": 1 } } });
+    const summary = placementSummary(h.state.audit, 0, h.now + 1, voidedRuns(h.state.audit));
+    expect(summary).toMatchObject({ total: 6, hosts: { r: 1, h: 5 }, avoidable: 4, avoidableByHost: { h: 4 }, byHost: { h: { flag: 1, direct: 1, "held-lease": 2, "outside-path": 1 } } });
+  });
+
+  it("keeps an allowed override reason when the preferred host cannot take the run", () => {
+    const h = setup({}, { connected: false });
+    const flag = queued(h, "b", { why: "flag", localReason: "same-machine-timing" });
+    expect(places(flag)[0]).toMatchObject({ placeReason: "flag", localReason: "same-machine-timing" });
+    expect(places(flag)[0]).not.toHaveProperty("avoidable");
+  });
+
+  it("counts avoidable runs by host using exactly the events included in the summary", () => {
+    const event = (seq: number, hostId: string, extra: Partial<AuditEvent> = {}): AuditEvent =>
+      ({ seq, at: seq, hostId, type: "place", placeReason: "direct", avoidable: true, ...extra });
+    const events = [
+      event(1, "h"), event(2, "h", { avoidable: undefined }), event(3, "r"),
+      event(4, "excluded", { useId: "use-4" }), event(5, "h", { retryOf: "use-4" }),
+      event(6, "grant", { type: "grant" }), event(7, "outside-window"),
+    ];
+    const summary = placementSummary(events, 1, 7, voidedRuns(events));
+    expect(summary.hosts).toEqual({ h: 3, r: 1 });
+    expect(summary.avoidableByHost).toEqual({ h: 2, r: 1 });
+    expect(Object.values(summary.avoidableByHost).reduce((sum, count) => sum + count, 0)).toBe(summary.avoidable);
   });
 
   it("sends no message per avoidable run unless the observer opts in to avoidable-local", () => {

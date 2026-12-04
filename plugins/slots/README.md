@@ -228,8 +228,28 @@ The wrapper passes its own reasons to `acquire` as `--why`; a local retry also
 passes `--retry-of <use>`, and that remote use is left out of every count. Leases
 show `placement`, `placeReason` and `preferHost`; uses keep their own reason.
 `status` adds `placementDay` for the last 24 hours (`total`, `hosts`, `reasons`,
-`byHost`, `avoidable`), and `bb slots placement` counts any window from the audit
-files. Avoidable runs also record their `job` and the preferred host's free slots
+`byHost`, `avoidable`, `avoidableByHost`), and `bb slots placement` counts any
+window from the audit files. To compute this Mac's share of avoidable heavy
+runs, first check that `bb slots placement --json` includes the
+`avoidableByHost` map. If it is absent, the measurement is unavailable.
+With the map present, take `localHostId` from `bb slots status --json` and
+divide `avoidableByHost[localHostId] ?? 0` by `hosts[localHostId] ?? 0`.
+A zero denominator means there were no runs to measure.
+
+For a breakdown by accepted override reason or executable, read `bb slots log
+--json` and select events with `type: "place"`. They can carry `localReason`
+and `commandName`. The latter is the basename of the first command token from
+a current wrapper. Its maximum length is 64 characters. The first character
+must be an ASCII letter, digit or underscore. Later characters may also be
+dots or hyphens. When a command starts with `env` or `sh`, that is the name
+reported. Arguments, paths and environment are omitted. Missing metadata in old events or calls without
+metadata means unknown. The wrapper uses the installed package version as
+before, and the command field is internal to the CLI wrapper transport.
+An allowed local override can still count as avoidable when the preferred
+host had room. The summary uses the original `avoidable` flag even for older
+events.
+
+Avoidable runs also record their `job` and the preferred host's free slots
 (`preferFree`). The observer gets one `placement-digest` a day (on by default),
 covering everything since the previous one, also after a pause longer than a day
 (read from the audit files, kept 14 days): shares per machine, avoidable runs by reason, the five jobs with most of them, the
@@ -605,10 +625,18 @@ jobs distinct result paths. The line confirms the grant. Command output and
 returned files retain their usual interfaces.
 
 A target cannot be combined with `--anywhere`, `--spill`, `--local` or
-`--local-reason`. A remote setup failure or unsuccessful
-`--check-docker-clock` stops a targeted run before its command starts, including
-when clock recovery is unavailable, disabled, or blocked. A local grant skips
-the remote clock probe. Interrupting one wrapper ends only its own use.
+`--local-reason`. For a remote target, keep the command and its path arguments
+inside the worktree or use a command name resolved through PATH. A command or
+argument that names an outside path, such as `/dev/urandom`, is refused before
+the command runs. A remote setup failure or unsuccessful `--check-docker-clock`
+also stops the run before the command starts, including when clock recovery is
+unavailable, disabled, or blocked. A local grant skips the remote clock probe.
+
+A targeted wrapper interrupted by SIGINT or SIGTERM while waiting in acquire
+or returning remote files exits 130. The wrapper cancels only its own request
+or use. Queue cleanup can finish after the wrapper exits. Unreturned output
+stays in the remote work directory for recovery. A later run can refresh that
+directory, so copy any needed output before reusing it.
 During acquire, the supervisor also cancels a queued request when it detects
 that the wrapper was killed. If the supervisor is killed too, or a grant
 races with that exit, any abandoned use expires when its heartbeat stops.

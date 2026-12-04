@@ -131,13 +131,16 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
 }
 export { voidedRuns };
 export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
-  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, reasons: {}, byHost: {} };
+  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, reasons: {}, byHost: {} };
   const prefers = new Set<string>();
   for (const e of events) {
     if (e.type !== "place" || !e.hostId || !e.placeReason || e.at < since || e.at >= until || (e.useId && voided.has(e.useId))) continue;
     summary.total++;
     prefers.add(e.preferHost ?? "");
-    if (e.avoidable) summary.avoidable++;
+    if (e.avoidable) {
+      summary.avoidable++;
+      summary.avoidableByHost[e.hostId] = (summary.avoidableByHost[e.hostId] ?? 0) + 1;
+    }
     summary.hosts[e.hostId] = (summary.hosts[e.hostId] ?? 0) + 1;
     summary.reasons[e.placeReason] = (summary.reasons[e.placeReason] ?? 0) + 1;
     const byHost = summary.byHost[e.hostId] ??= {};
@@ -287,7 +290,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     const spare = !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
     const threadId = use?.threadId ?? lease.holderThreadId;
     const event = audit("place", { ...fields(lease), threadId, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
-      ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}) });
+      ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}),
+      ...(use?.localReason ? { localReason: use.localReason } : {}),
+      ...(use?.commandName ? { commandName: use.commandName } : {}) });
     (state.placeOutbox ??= []).push(structuredClone(event));
     if (spare) observer(lease.hostId, "avoidable-local", { title: "Heavy work ran off the preferred host", lines: [{ value: lease.job }, { label: "Thread", value: `\`${threadId}\`` },
       { label: "Reason", value: `\`${reason}\` · ${placeReasonText(reason, prefer)}` }, { label: "Lease", value: `\`${lease.id}\`${use ? ` · use \`${use.id}\`` : ""} on \`${lease.hostId}\`` },
@@ -512,7 +517,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const booking = lease ?? request!;
       const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
-        expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}) };
+        expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}),
+        ...(input.localReason ? { localReason: input.localReason } : {}),
+        ...(input.commandName ? { commandName: input.commandName } : {}) };
       (booking.uses ??= []).push(use); booking.graceUntil = null;
       if (!lease && (booking.pool !== "heavy" || request!.place === "auto" || request!.spill || gateless(booking.hostId))) {
         schedule();

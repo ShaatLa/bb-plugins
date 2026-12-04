@@ -1106,6 +1106,11 @@ if [ -f "$dir/include-args" ]; then
   fi
   node -e "$INCLUDE_JS" "$include_root" "$dir" check || exit 64
 fi
+command_name=${1##*/}
+case $command_name in
+  [!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) command_name= ;;
+esac
+[ "${#command_name}" -le 64 ] || command_name=
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
 # Inspect the executable as well as arguments. A command without a path is resolved
 # through PATH on the selected machine, as before.
@@ -1160,6 +1165,7 @@ for arg in "$@"; do
 done
 acquire_cli() {
   set -- --pool "$pool" --job "$job" --est "$est" --wrapper-version "$wrapper_version"
+  if [ "$pool" = heavy ] && [ -n "$command_name" ]; then set -- "$@" --command-name "$command_name"; fi
   [ -z "$priority" ] || set -- "$@" --priority "$priority"
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   if [ -n "$target_host" ]; then

@@ -472,7 +472,7 @@ it("targets the local host with an explicit clock flag without opening a remote 
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe("local-result\n");
   expect(result.stderr).toBe("slots-run: grant use use-21 lease lease-22 host host_local\n");
-  expect(await w.log()).toContain("--wrapper-version @SLOTS_WRAPPER_VERSION@ --timeout 8m --target-host host_local --json --clock-check");
+  expect(await w.log()).toContain("--wrapper-version @SLOTS_WRAPPER_VERSION@ --command-name sh --timeout 8m --target-host host_local --json --clock-check");
   expect(await w.log()).not.toMatch(/slots clock|terminal run/);
   expect(await w.log()).toContain("slots done use-21");
 });
@@ -1433,6 +1433,7 @@ it.each(["./pkg/run.sh", "./run-link.sh"])("keeps the worktree executable %s eli
   });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe("inside\n");
+  expect(await w.log()).toContain(`--command-name ${command.split("/").at(-1)} `);
   expect(result.stderr).toContain("running on host_example");
   expect(await w.log()).not.toContain("--why outside-path");
 });
@@ -1446,6 +1447,7 @@ it("names the abandoned remote use when it retries locally", async () => {
   expect(await w.log()).toContain("--place local --why docker-clock --retry-of use-1");
   const acquisitions = (await w.log()).split("\n").filter(line => line.startsWith("slots acquire"));
   expect(acquisitions).toHaveLength(2);
+  expect(acquisitions.every(line => line.includes("--command-name sh"))).toBe(true);
   expect(acquisitions.every(line => line.includes("--wrapper-version @SLOTS_WRAPPER_VERSION@"))).toBe(true);
   const unborn = join(w.dir, "unborn");
   execFileSync("git", ["init", "-q", unborn]);
