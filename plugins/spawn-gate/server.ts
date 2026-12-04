@@ -6,7 +6,6 @@ import { roleName } from "./card";
 import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
-import { migrateLegacyGate } from "./migration";
 import { defaultPaceThreshold } from "./pace";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
@@ -54,7 +53,6 @@ export const rpcContract = defineRpcContract({
 });
 
 export default async function plugin(bb: BbPluginApi) {
-  await migrateLegacyGate(bb);
   registerWorkBoardOwnerTool(bb);
   const settings = bb.settings.define({
     paceThreshold: {

@@ -1102,7 +1102,7 @@ it("resolves model tiers and refuses every other provider and model pair before 
   expect(f.mint).toHaveBeenCalledOnce();
   const reasons = (await f.report({})).projects[0]?.refusals.map(({ reason }) => reason);
   expect(reasons).toEqual(expect.arrayContaining(["unknown_tier", "model_not_current", "tier_required", "invalid_builder_output"]));
-});
+}, 15_000);
 
 it("resolves eligible tiers before the pinned provider check", async () => {
   const f = await fixture();

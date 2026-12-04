@@ -6,12 +6,12 @@ Install entry, package directory and plugin ID: **spawn-gate**. The CLI remains 
 
 ## Upgrade from agent-spawn-gate
 
-Pause new launches and disable `agent-spawn-gate` before installing
-`spawn-gate`. On first load it copies the legacy database and project settings.
-Check the enabled projects, the activity report and a builder dry run before
-resuming launches. Keep the legacy installation disabled until the checks pass.
-If a check fails, disable `spawn-gate` and re-enable `agent-spawn-gate` before
-resuming launches. The migration leaves the legacy files and settings in place.
+Existing `spawn-gate` installations keep their project settings and activity
+history. Automatic import from the old `agent-spawn-gate` plugin ID has ended.
+If you still use only that ID, pause launches, record the old project settings,
+and retain the old installation and its data for offline recovery. Disable the
+old plugin before enabling `spawn-gate`, then recreate the project settings
+and validate them with a dry run before resuming launches.
 
 ## Settings
 
