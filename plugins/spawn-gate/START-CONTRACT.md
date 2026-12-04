@@ -472,8 +472,9 @@ configured scope. Set the host manager thread in Spawn Gate plugin settings.
 For project overrides, set that project's catalog manager thread in Spawn Gate
 settings. The tool takes the effective `expectedRevision` and returns
 `stale_catalog_revision` when a newer edit changed it. Re-read the catalog
-before explicitly retrying. Every committed change creates an audit record and an
-owner notice. A validated tuple matches the provider's live model ID and effort.
+before explicitly retrying. Profile changes and effective changes to either
+catalog manager setting create an audit record and an owner notice. Manager
+notices include the scope and the previous and new thread IDs. A validated tuple matches the provider's live model ID and effort.
 An explicitly configured `familyPrefix` enables newer-version notices when the
 IDs share that prefix and have numeric version suffixes.
 

@@ -167,7 +167,7 @@ export function createProfiles(bb: BbPluginApi, db: Database,
         pluginId: "agent-hub", method: "notice", outputSchema: notification,
         input: {
           source: "spawn-gate", tickId: row.id, projectId: row.scope || "spawn-gate-host",
-          title: `Spawn Gate profile changed · ${row.key}`,
+          title: row.key === "catalogManagerThreadId" ? "Spawn Gate catalog manager changed" : `Spawn Gate profile changed · ${row.key}`,
           markdown: `Scope: ${row.scope || "host"}\nActor: ${row.actor}\n\nBefore\n\n${row.old_value ?? "Absent"}\n\nAfter\n\n${row.new_value ?? "Absent"}`,
         },
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
@@ -231,6 +231,10 @@ export function createProfiles(bb: BbPluginApi, db: Database,
   bb.onDispose(() => { stop.abort(); clearInterval(timer); });
   return {
     snapshot,
+    recordManagerChange(scope: string, previous: string, next: string) {
+      if (previous === next) return;
+      audit.run(randomUUID(), Date.now(), scope, "catalogManagerThreadId", "settings (identity unverified)", previous || null, next || null);
+    },
     managerTools(project: string, actor: string) {
       return authorizeManager(undefined, actor, project) || authorizeManager(project, actor, project)
         ? ["spawn_gate_profile_write"] : [];

@@ -187,9 +187,19 @@ Use the configured workflow. Changing gate settings to get a child started chang
     if (!catalog.models.length) throw unverified("empty list");
     if (!catalog.models.some(entry => entry.id === model)) throw new Error(`${model} is not in ${providerId}'s model list. Run bb provider models ${providerId} and use a listed ID.`);
   };
+  let catalogManager = (await settings.get()).catalogManagerThreadId;
+  const profiles = createProfiles(bb, db, {
+    host: () => catalogManager,
+    project: projectId => policy(projectId).catalogManagerThreadId ?? "",
+  });
+  settings.onChange(next => {
+    profiles.recordManagerChange("", catalogManager, next.catalogManagerThreadId);
+    catalogManager = next.catalogManagerThreadId;
+  });
   const writeProject = async (projectId: string, update: Partial<ProjectValues> | ((current: ProjectValues) => Partial<ProjectValues>)) => {
     await requireProject(projectId);
     const write = writes.then(async () => {
+      const currentManager = policy(projectId).catalogManagerThreadId ?? "";
       const values = typeof update === "function" ? update(view(projectId)) : update;
       if (values.modelTiers) {
         const current = policy(projectId).modelTiers;
@@ -203,6 +213,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       }
       await bb.storage.kv.set("project-settings-v1", next);
       config = next;
+      profiles.recordManagerChange(projectId, currentManager, policy(projectId).catalogManagerThreadId ?? "");
       return view(projectId);
     });
     writes = write.then(() => {}, () => {});
@@ -226,12 +237,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
     return { [key]: values[key] };
   };
   const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold);
-  let catalogManager = (await settings.get()).catalogManagerThreadId;
-  settings.onChange(next => { catalogManager = next.catalogManagerThreadId; });
-  const profiles = createProfiles(bb, db, {
-    host: () => catalogManager,
-    project: projectId => policy(projectId).catalogManagerThreadId ?? "",
-  });
   registerWorkBoardOwnerTool(bb, profiles.managerTools);
   const staffing = createStaffing(bb, db, async (binding, hooks, signal) => {
     if (!policy(binding.projectId).enabled) throw new StaffingRefusal("unsupported", "Spawn Gate is not enabled for the staffing project.");

@@ -504,3 +504,37 @@ it("consumes tokens from the existing schema and transfers new arm data atomical
   expect(db.prepare("SELECT thread, arm FROM gate_admission_arms").all()).toEqual([{ thread: "thr_new", arm: "B" }]);
   expect(db.prepare("SELECT * FROM gate_token_arms").all()).toEqual([]);
 });
+
+it("queues the same owner notice for effective host and project catalog manager changes", async () => {
+  vi.useFakeTimers();
+  const { harness } = await setup(false);
+  const notices = vi.fn(async () => ({ id: "ans_example", created: true }));
+  harness.sdk.stub("plugins.callRpc", notices);
+
+  await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
+  await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
+  const project = { projectId: PROJECT, key: "catalogManagerThreadId" };
+  await harness.behavior.callRpc("config.set", { ...project, value: "thr_projectmanager" });
+  await harness.behavior.callRpc("config.set", { ...project, value: "thr_projectmanager" });
+  await expect(harness.behavior.callRpc("config.set", { ...project, value: "invalid" })).rejects.toThrow();
+  await harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { catalogManagerThreadId: "" } });
+
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toHaveBeenCalledTimes(3);
+  const bodies = ["Scope: host", `Scope: ${PROJECT}`];
+  for (const [scope, from, to] of [
+    [bodies[0], "Absent", "thr_hostmanager"],
+    [bodies[1], "Absent", "thr_projectmanager"],
+    [bodies[1], "thr_projectmanager", "Absent"],
+  ]) {
+    expect(notices).toHaveBeenCalledWith(expect.objectContaining({
+      pluginId: "agent-hub", method: "notice",
+      input: expect.objectContaining({
+        title: "Spawn Gate catalog manager changed",
+        markdown: `${scope}\nActor: settings (identity unverified)\n\nBefore\n\n${from}\n\nAfter\n\n${to}`,
+      }),
+    }));
+  }
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toHaveBeenCalledTimes(3);
+});
