@@ -211,7 +211,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const o = i.options, caller = o.thread ?? c.threadId, timeout = o.timeout ?? 1800000;
       if (timeout <= 0 || timeout > 3600000) return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "timeout must be positive and at most 60m" } }, !!o.json);
       const targetHostId = o["target-host"];
-      if (targetHostId !== undefined && (o.anywhere || o.spill || o.local || o["clock-check"] || [o.place, o["local-reason"], o.why, o["retry-of"]].some(value => value !== undefined))) {
+      if (targetHostId !== undefined && (o.anywhere || o.spill || o.local || [o.place, o["local-reason"], o.why, o["retry-of"]].some(value => value !== undefined))) {
         return renderResult("acquire", { ok: false, error: { code: "invalid-input", message: "--target-host cannot be combined with placement or wrapper flags" } }, !!o.json);
       }
       const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
@@ -231,8 +231,11 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const initial = result.data as Exclude<UseOutcome, { kind: "busy" }>, useId = initial.useId;
       const use = { threadId: caller, useId };
       let ttl: number | undefined;
-      const success = (outcome: AcquireGrant, interval: number) => withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: outcome, warning })
-        : `use ${useId} lease ${outcome.lease.id} renew ${Math.max(30, Math.floor(interval / 3000))}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
+      const success = (outcome: AcquireGrant, interval: number) => {
+        const renewSeconds = Math.max(30, Math.floor(interval / 3000));
+        return withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: { ...outcome, renewSeconds }, warning })
+          : `use ${useId} lease ${outcome.lease.id} renew ${renewSeconds}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
+      };
       const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
         await invoke("done", use);
         return withWarning(renderResult("acquire", failure, !!o.json));

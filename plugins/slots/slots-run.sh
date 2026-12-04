@@ -1050,14 +1050,17 @@ remote_run() {
 }
 trap 'cleanup' EXIT
 trap 'interrupted=1' INT TERM HUP
-pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason=
+pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --) shift; break ;;
-    --spill) place=auto; explicit_local=; shift; if [ "${1:-}" = auto ]; then shift; fi ;;
-    --anywhere) place=auto; explicit_local=; shift ;;
-    --local) place=local; explicit_local=1; shift ;;
-    --local-reason) shift; [ "$#" -gt 0 ] || exit 64; local_reason=$1; shift ;;
+    --spill) placement_flag=1; place=auto; explicit_local=; shift; if [ "${1:-}" = auto ]; then shift; fi ;;
+    --anywhere) placement_flag=1; place=auto; explicit_local=; shift ;;
+    --local) placement_flag=1; place=local; explicit_local=1; shift ;;
+    --local-reason) placement_flag=1; shift; [ "$#" -gt 0 ] || exit 64; local_reason=$1; shift ;;
+    --target-host) shift; [ "$#" -gt 0 ] || exit 64
+      case $1 in ""|*[!A-Za-z0-9._-]*) echo "slots-run: --target-host requires a configured host ID" >&2; exit 64 ;; esac
+      target_host=$1; shift ;;
     --git) gitmode=1; shift ;;
     --include) shift; [ "$#" -gt 0 ] || { echo "slots-run: --include needs a path relative to the worktree root" >&2; exit 64; }
       printf '%s\0' "$1" >>"$dir/include-args" || exit 70; shift ;;
@@ -1074,6 +1077,10 @@ while [ "$#" -gt 0 ]; do
   esac
 done
 [ "$#" -gt 0 ] && [ -n "$job" ] && [ -n "$est" ] || exit 64
+if [ -n "$target_host" ] && { [ "$pool" != heavy ] || [ -n "$placement_flag" ]; }; then
+  echo "slots-run: --target-host requires the heavy pool without other placement flags" >&2
+  exit 64
+fi
 if [ -f "$dir/include-args" ]; then
   if [ -z "$gitmode" ] || ! include_root=$(git rev-parse --show-toplevel 2>/dev/null); then
     echo "slots-run: --include requires --git and a path relative to a Git worktree root" >&2
@@ -1137,9 +1144,15 @@ acquire() {
 line=$(
   set -- --pool "$pool" --job "$job" --est "$est"
   [ -z "$priority" ] || set -- "$@" --priority "$priority"
+  [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
+  if [ -n "$target_host" ]; then
+    set -- "$@" --target-host "$target_host" --json
+    [ -z "$check_clock" ] || set -- "$@" --clock-check
+    [ -z "$needs" ] || set -- "$@" --needs "$needs"
+    exec bb slots acquire "$@"
+  fi
   # The command runs here, so a local-model use pins this Mac rather than taking another device.
   [ "$pool" != local-model ] || set -- "$@" --device local
-  [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   [ "$pool" != heavy ] || set -- "$@" --place "$place"
   if [ "$pool" = heavy ] && [ -n "$explicit_local" ]; then
     set -- "$@" --local
@@ -1156,6 +1169,35 @@ status=$?
 if [ "$status" -ne 0 ]; then
   [ -z "$line" ] || printf '%s\n' "$line" >&2
   exit "$status"
+fi
+if [ -n "$target_host" ]; then
+  # Return a validated use ID even on a malformed grant, so EXIT can clean it up.
+  fields=$(printf "%s" "$line" | node -e '
+    try {
+      const result = JSON.parse(require("node:fs").readFileSync(0, "utf8"));
+      const data = result.ok === true ? result.data : null;
+      if (typeof data?.useId !== "string" || !/^use-\d+$/.test(data.useId)) process.exit(1);
+      const lease = data.lease;
+      if (data.kind !== "leased" || typeof lease?.id !== "string" || !/^lease-\d+$/.test(lease.id) ||
+        lease.hostId !== process.argv[1] || !["local", "remote"].includes(lease.placement) ||
+        !Number.isSafeInteger(data.renewSeconds) || data.renewSeconds <= 0) {
+        console.log(data.useId, "invalid");
+      } else {
+        console.log(data.useId, lease.id, data.renewSeconds, lease.placement);
+      }
+    } catch { process.exit(1); }
+  ' "$target_host") || fields=
+  read -r use lease renew execution <<EOF_TARGET
+$fields
+EOF_TARGET
+  if [ -z "$use" ] || [ "$lease" = invalid ]; then
+    echo "slots-run: acquire did not return a valid grant for target $target_host; refresh the wrapper and Slots" >&2
+    return 70
+  fi
+  host=
+  [ "$execution" = local ] || host=$target_host
+  echo "slots-run: grant use $use lease $lease host $target_host" >&2
+  return 0
 fi
 case $line in *'
 '*) exit 70 ;; esac
@@ -1204,10 +1246,19 @@ run_local() {
   if [ -n "$gitmode" ] || [ -n "$clock_fallback" ]; then echo "slots-run: placement=local" >&2; fi
   "$@"
 }
+if [ -n "$target_host" ] && [ -n "$interrupted" ]; then exit 130; fi
+if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$why" ]; then
+  echo "slots-run: cannot run on target $target_host because $why requires local execution" >&2
+  exit 69
+fi
 start_heartbeat
 if [ -n "$host" ] && [ -n "$check_clock" ]; then
   if ! clock_gate; then
     [ -z "$interrupted" ] || exit 130
+    if [ -n "$target_host" ]; then
+      echo "slots-run: Docker clock skew $clock_reason; stopping on target $target_host" >&2
+      exit 69
+    fi
     echo "slots-run: Docker clock skew $clock_reason; retrying locally" >&2
     retry=1; clock_fallback=1
   fi
@@ -1218,6 +1269,10 @@ elif [ -n "$host" ]; then remote_run "$@"; status=$?
 else run_local "$@"; status=$?
 fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
+  if [ -n "$target_host" ]; then
+    echo "slots-run: remote setup failed; stopping on target $target_host" >&2
+    exit 69
+  fi
   if [ -z "$clock_fallback" ]; then echo "slots-run: remote setup failed before the command started; retrying locally" >&2; fi
   : > "$dir/stop"; kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null; loop=
   retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi

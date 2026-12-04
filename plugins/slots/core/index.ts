@@ -339,7 +339,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { failure = { code: "capacity", message: "Waiting for heavy jobs to finish" }; continue; }
       if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { failure = { code: "capacity", message: "Docker health hold" }; continue; }
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
-      if (hold && !(hold.state === "unconfirmed" && request.clockCheck)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
+      // A caller targeting its own host skips the remote probe and cannot clear an unconfirmed hold.
+      const checksRemoteClock = request.clockCheck && request.targetOriginHostId !== hostId;
+      if (hold && !(hold.state === "unconfirmed" && checksRemoteClock)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
       const gate = host(hostId).gate;
       if (request.targetOriginHostId && hostId !== ctx.settings.primaryHostId &&
         (!gate.latest || ctx.now - gate.latest.at > REMOTE_READING_MS)) {
@@ -473,7 +475,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const requestedHost = target ?? input.hostId;
       if (target !== undefined && (!text(target) || input.pool !== "heavy" ||
         target !== ctx.settings.primaryHostId && !Object.hasOwn(ctx.settings.hosts, target) ||
-        [input.place, input.spill, input.localReason, input.why, input.retryOf, input.clockCheck].some(value => value !== undefined))) {
+        [input.place, input.spill, input.localReason, input.why, input.retryOf].some(value => value !== undefined))) {
         return fail("invalid-input", "Explicit targets require a configured heavy host without placement overrides");
       }
       const estCap = settingsFor(ctx.settings, requestedHost).maxEstimateMs;

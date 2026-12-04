@@ -157,3 +157,10 @@ host. Use a separate job and heartbeat/completion by use ID for each group.
 Do not pass placement or wrapper flags with `--target-host`. This form only
 books the resource. Use `slots-run` for routine command execution and file
 transfer.
+
+When a scheduler needs the wrapper to deliver and run the command on an exact
+host, use `slots-run --target-host <host-id> --git`. It owns the use, logs its
+use ID, lease ID and host ID in a grant line on stderr, and keeps the normal
+result-return format. An explicit target has no placement fallback. An
+unsuccessful `--check-docker-clock` stops the targeted job before execution;
+a local target skips the remote clock probe.

@@ -1143,6 +1143,22 @@ describe("explicit host acquires", () => {
     expect(changed.state.requests).toHaveLength(1);
   });
 
+  it("does not bypass an unconfirmed clock hold when targeting the caller's own host", () => {
+    const h = setup();
+    h.open();
+    const state = structuredClone(h.state);
+    state.hosts.h.clockHold = { useId: "use-99", leaseId: "lease-99", threadId: "clock",
+      token: "a".repeat(24), state: "unconfirmed", since: h.now };
+    const ctx = { now: h.now, settings: h.settings };
+    const waiting = apply(state, {
+      type: "acquire", threadId: "scheduler", hostId: "h", targetHostId: "h", pool: "heavy",
+      job: "local", estMs: minute, clockCheck: true,
+    }, ctx);
+    expect(waiting.result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    const tick = apply(waiting.state, { type: "tick" }, ctx);
+    expect(tick.state.leases).toEqual([]);
+  });
+
   it("rejects a transfer that would give the child another heavy lease on the physical host", () => {
     const h = setup();
     h.settings.hosts.r.capacities.heavy = 2;

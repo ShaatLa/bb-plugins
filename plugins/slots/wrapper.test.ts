@@ -251,6 +251,10 @@ printf '%s\\n' "$*" >> "$LOG"
 for a; do last=$a; done
 case "$1 $2" in
   "slots acquire")
+    if [ -n "$TARGET_GRANT" ]; then
+      if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
+      printf '%s\\n' "$TARGET_GRANT"; exit 0
+    fi
     if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
     case " $* " in
       *" --why outside-path "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30" ;;
@@ -260,6 +264,15 @@ case "$1 $2" in
         else echo "use use-1 lease lease-2 renew 30"; fi ;;
       *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
     esac ;;
+  "slots heartbeat")
+    if [ -n "$GRANT_TRACE" ]; then
+      if grep -q '^slots-run: grant use use-11 lease lease-12 host host_example$' "$GRANT_TRACE"; then
+        echo "target-order heartbeat-after-grant" >> "$LOG"
+        : > "$GRANT_TRACE.heartbeat"
+      else
+        echo "target-order heartbeat-before-grant" >> "$LOG"; exit 99
+      fi
+    fi ;;
   "slots config") case "$*" in *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
   "slots clock")
     case $3 in
@@ -272,6 +285,7 @@ case "$1 $2" in
       *) echo '{"ok":true,"data":null}' ;;
     esac ;;
   "file write")
+    if [ -n "$GRANT_TRACE" ]; then grep -q '^slots-run: grant use use-11 lease lease-12 host host_example$' "$GRANT_TRACE" || exit 99; fi
     cat > "$last" || exit
     if [ -n "$CHANGE_AT_UPLOAD" ]; then echo mine > "$REPO/$CHANGE_AT_UPLOAD"; fi
     case "$last" in
@@ -283,6 +297,8 @@ case "$1 $2" in
     esac ;;
   "file read") [ -z "$READ_FAIL" ] || case $last in *.ret.[0-9]*) exit 1 ;; esac; cat "$last" ;;
   "file remove") rm -f "$last" ;;
+  "terminal show") if [ -n "$TARGET_SCROLL" ]; then printf '{"exitCode":69}'; fi ;;
+  "terminal output") if [ -n "$TARGET_SCROLL" ]; then cat "$LOG.target-scroll"; fi ;;
   "terminal run") shift 2; while [ "$1" != -- ]; do
       if [ "$1" = --json ]; then
         case "$*" in
@@ -299,6 +315,7 @@ case "$1 $2" in
       fi
       [ "$1" = --id ] && id=$2; shift
     done; shift
+    if [ -n "$TARGET_SCROLL" ]; then printf 'slots-run setup-failed %s\\n' "$9" > "$LOG.target-scroll"; exit 69; fi
     if [ -n "$FORGE" ]; then
       r=\${8%.b64}.ret; n=$9; [ "$FORGE_META" != nonce ] || n=wrong
       if [ "$FORGE_META" != none ]; then
@@ -338,6 +355,176 @@ async function world(setup: Record<string, string> = {}) {
 const exists = (p: string) => stat(p).then(() => true, () => false);
 const waitFor = async (p: string, tries = 1000) => { for (let i = 0; i < tries; i++) { if (await exists(p)) return; await sleep(10); } throw new Error("timeout waiting for " + p); };
 const exited = (c: ReturnType<typeof spawn>) => new Promise<number | null>(resolve => { if (c.exitCode !== null) resolve(c.exitCode); else c.once("exit", resolve); });
+
+const targetGrant = (hostId = "host_example", useId = "use-11", leaseId = "lease-12", placement = "remote") =>
+  JSON.stringify({ ok: true, data: { kind: "leased", useId, lease: { id: leaseId, hostId, placement }, renewSeconds: 30 } });
+const targetArgs = (w: Awaited<ReturnType<typeof world>>, command: string, host = "host_example", extra: string[] = []) => {
+  const [script, , ...args] = w.args(command, ["--target-host", host, ...extra]);
+  return [script, ...args];
+};
+
+it("targets the local host with an explicit clock flag without opening a remote clock check", async () => {
+  const w = await world();
+  const result = spawnSync("sh", targetArgs(w, "echo local-result", "host_local", ["--check-docker-clock", "--timeout", "8m"]), {
+    cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant("host_local", "use-21", "lease-22", "local") }), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("local-result\n");
+  expect(result.stderr).toBe("slots-run: grant use use-21 lease lease-22 host host_local\n");
+  expect(await w.log()).toContain("--timeout 8m --target-host host_local --json --clock-check");
+  expect(await w.log()).not.toMatch(/slots clock|terminal run/);
+  expect(await w.log()).toContain("slots done use-21");
+});
+
+it("reports its targeted grant before copying and returns the job result under that use", async () => {
+  const w = await world();
+  const trace = join(w.dir, "remote.stderr");
+  const result = spawnSync("sh", ["-c", 'exec sh "$@" 2>"$GRANT_TRACE"', "sh", ...targetArgs(w, 'i=0; until [ -e "$GRANT_TRACE.heartbeat" ] || [ "$i" -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; mkdir -p out; echo remote-result; echo result > out/remote.txt', "host_example", ["--git"])], {
+    cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), GRANT_TRACE: trace }), encoding: "utf8",
+  });
+  expect(result.status, await readFile(trace, "utf8")).toBe(0);
+  expect(result.stdout).toBe("remote-result\n");
+  expect((await readFile(trace, "utf8")).split("\n")[0]).toBe("slots-run: grant use use-11 lease lease-12 host host_example");
+  expect(await w.read("out/remote.txt")).toBe("result\n");
+  expect(await w.log()).toContain("slots done use-11");
+  expect(await w.log()).toContain("target-order heartbeat-after-grant");
+  expect(await w.log()).not.toMatch(/--clock-check|heartbeat-before-grant/);
+});
+
+it.each(["neither", "local", "remote"])("tracks two targeted receipts and isolates cancellation of %s", async cancel => {
+  const w = await world();
+  const localReady = join(w.dir, "local-ready"), localStop = join(w.dir, "local-stop");
+  const remoteReady = join(w.dir, "remote-ready"), remoteStop = join(w.dir, "remote-stop");
+  const start = (command: string, hostId: string, grant: string, ready: string, stop: string, flags: string[] = []) => {
+    const child = spawn("sh", targetArgs(w, command, hostId, flags), {
+      cwd: w.repo, env: w.env({ TARGET_GRANT: grant, READY: ready, STOP: stop }), detached: true,
+    });
+    let stdout = "", stderr = "";
+    child.stdout.on("data", data => { stdout += String(data); });
+    child.stderr.on("data", data => { stderr += String(data); });
+    return { child, stdout: () => stdout, stderr: () => stderr };
+  };
+  const wait = ': > "$READY"; while [ ! -e "$STOP" ]; do sleep 0.02; done; ';
+  const local = start(
+    "trap 'exit 130' TERM; " + wait + "echo local-result > out/local.txt; echo local-result",
+    "host_local", targetGrant("host_local", "use-21", "lease-22", "local"), localReady, localStop,
+  );
+  const remote = start(
+    wait + "mkdir -p out; echo remote-result > out/remote.txt; echo remote-result",
+    "host_example", targetGrant(), remoteReady, remoteStop, ["--git"],
+  );
+  const kill = (child: ReturnType<typeof spawn>) => {
+    if (child.exitCode === null && child.signalCode === null) process.kill(-child.pid!, "SIGTERM");
+  };
+  try {
+    await Promise.all([waitFor(localReady), waitFor(remoteReady)]);
+    if (cancel === "remote") {
+      kill(remote.child);
+      expect(await exited(remote.child)).toBe(130);
+      expect(await w.log()).toContain("terminal close");
+      expect(await w.log()).not.toContain("slots done use-21");
+    }
+    if (cancel === "local") kill(local.child);
+    else await writeFile(localStop, "");
+    expect(await exited(local.child)).toBe(cancel === "local" ? 130 : 0);
+    expect(await exists(join(w.repo, "out/local.txt"))).toBe(cancel !== "local");
+    expect(local.stdout()).toBe(cancel === "local" ? "" : "local-result\n");
+    expect(local.stderr()).toContain("slots-run: grant use use-21 lease lease-22 host host_local");
+    if (cancel !== "remote") {
+      expect(await w.log()).not.toContain("slots done use-11");
+      await writeFile(remoteStop, "");
+      expect(await exited(remote.child)).toBe(0);
+      expect(await w.read("out/remote.txt")).toBe("remote-result\n");
+    } else {
+      expect(await exists(join(w.repo, "out/remote.txt"))).toBe(false);
+    }
+    expect(remote.stdout()).toBe(cancel === "remote" ? "" : "remote-result\n");
+    expect(remote.stderr()).toContain("slots-run: grant use use-11 lease lease-12 host host_example");
+    const log = await w.log();
+    expect(log.match(/slots done use-11/g)).toHaveLength(1);
+    expect(log.match(/slots done use-21/g)).toHaveLength(1);
+  } finally { kill(local.child); kill(remote.child); }
+});
+
+it.each([
+  "snapshot", "include", "manifest", "archive", "compression", "encoding", "upload",
+  "setup marker", "scrollback", "clock", "outside path",
+])("does not re-acquire after a targeted %s failure", async failure => {
+  const w = await world();
+  const env = w.env({ TARGET_GRANT: targetGrant() });
+  const flags = ["--git"];
+  let command = "echo command-should-not-run";
+  if (failure === "snapshot") {
+    await rm(join(w.repo, ".git", "refs", "heads"), { recursive: true });
+    await mkdir(join(w.repo, ".git", "refs", "heads"));
+  }
+  if (failure === "include") {
+    flags.push("--include", "out/report.txt");
+    Object.assign(env, { CHANGE_INCLUDED: "out/report.txt" });
+  }
+  const failTool = ["manifest", "archive", "compression", "encoding"].includes(failure);
+  if (failTool) {
+    const tool = { manifest: "awk", archive: "tar", compression: "gzip", encoding: "base64" }[failure]!;
+    if (failure === "manifest") flags.push("--include", "out/report.txt");
+    const actual = execFileSync("which", [tool], { encoding: "utf8" }).trim();
+    const matches = { manifest: "include-files", archive: "upload.tar", compression: "upload.tar", encoding: "" }[failure];
+    const stop = matches ? `case "$*" in *"${matches}"*) exit 12 ;; esac` : "exit 12";
+    await writeFile(join(w.bin, tool), `#!/bin/sh\n${stop}\nexec "${actual}" "$@"\n`, { mode: 0o755 });
+  }
+  if (failure === "upload") Object.assign(env, { FAKE_BAD_UPLOAD_PART: "failed", SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "512" });
+  if (failure === "setup marker") Object.assign(env, { FAKE_HIDE_UNTRACKED: "1" });
+  if (failure === "setup marker") await writeFile(join(w.repo, "untracked.txt"), "fixture");
+  if (failure === "scrollback") Object.assign(env, { TARGET_SCROLL: "1" });
+  if (failure === "clock") {
+    flags.push("--check-docker-clock");
+    Object.assign(env, { CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-unknown probe image unavailable") });
+  }
+  if (failure === "outside path") command = ""; // supply a literal path argument below
+  const args = targetArgs(w, command, "host_example", flags);
+  if (failure === "outside path") args.splice(args.indexOf("--") + 1, 3, "cat", "/etc/hosts");
+  const result = spawnSync("sh", args, { cwd: w.repo, env, encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(69);
+  expect(result.stdout).not.toContain("command-should-not-run");
+  const log = await w.log();
+  expect(log.match(/slots acquire/g)).toHaveLength(1);
+  expect(log).not.toContain("--retry-of");
+  expect(log.match(/slots done use-11/g)).toHaveLength(1);
+});
+
+it("runs the targeted remote Docker clock guard under the same use as the command", async () => {
+  const w = await world();
+  const result = spawnSync("sh", targetArgs(w, "echo checked", "host_example", ["--git", "--check-docker-clock"]), {
+    cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range 0 1000") }), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("checked\n");
+  expect(result.stderr.split("\n")[0]).toBe("slots-run: grant use use-11 lease lease-12 host host_example");
+  const log = await w.log();
+  expect(log).toContain("--target-host host_example --json --clock-check");
+  expect(log).toMatch(/slots clock begin --use use-11/);
+  expect(log).toMatch(/slots clock end --use use-11/);
+  expect(log).toContain("slots done use-11");
+});
+
+it("cleans up the parsed use when a targeted grant names another host", async () => {
+  const w = await world();
+  const result = spawnSync("sh", targetArgs(w, "exit 99"), {
+    cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant("host_other") }), encoding: "utf8",
+  });
+  expect(result.status).toBe(70);
+  expect(result.stderr).toContain("did not return a valid grant");
+  expect(await w.log()).toContain("slots done use-11");
+  expect(await w.log()).not.toContain("terminal run");
+});
+
+it("rejects conflicting wrapper placement before acquiring a targeted use", async () => {
+  const w = await world();
+  const result = spawnSync("sh", targetArgs(w, "exit 99", "host_example", ["--local"]), {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status).toBe(64);
+  expect(await exists(join(w.dir, "log"))).toBe(false);
+});
 
 const clockConfig = (value: number | string = 20) => JSON.stringify({ ok: true, data: { key: "dockerClockSkewLimitMs", value } });
 const clockResult = (output: string) => JSON.stringify({ observation: "exited", exitCode: 0, output: "\n" + output + "\n" });

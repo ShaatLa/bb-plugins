@@ -376,7 +376,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       const threadHost = thread?.slotsHostId ?? null;
       if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
       if (method === "acquire" && p.targetHostId !== undefined) {
-        if (p.pool !== "heavy" || [p.place, p.spill, p.localReason, p.why, p.retryOf, p.clockCheck].some(value => value !== undefined))
+        if (p.pool !== "heavy" || [p.place, p.spill, p.localReason, p.why, p.retryOf].some(value => value !== undefined))
           return invalid("targetHostId is for a heavy acquire without placement or wrapper fields");
         if (p.targetHostId !== localHostId && !Object.hasOwn(settings.hosts, p.targetHostId))
           return invalid("targetHostId must be the BB server host or a host configured in Slots");

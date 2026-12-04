@@ -583,3 +583,30 @@ locally if selected inputs change after validation, including while queued.
 Included files keep their normal status in Git. Any remote modifications or
 deletions follow the usual result-return rules, including protection for local
 changes. A subsequent run that omits an include does not reuse that input.
+
+### Run a job on an exact host
+
+```sh
+sh -c "$(bb slots wrapper)" slots-run --target-host host_example --git \
+  --check-docker-clock --est 20m --job "Remote lanes" -- sh run-tests.sh
+```
+
+Use one invocation per job. Slots acquires, renews and ends that job’s own
+heavy use. The wrapper writes a grant line to stderr before it starts the
+heartbeat or transport:
+
+```text
+slots-run: grant use use-123 lease lease-456 host host_example
+```
+
+A scheduler can capture that line in each process's stderr and associate the
+use ID with that process's exit status and expected result files. Give parallel
+jobs distinct result paths. The line confirms the grant. Command output and
+returned files retain their usual interfaces.
+
+A target cannot be combined with `--anywhere`, `--spill`, `--local` or
+`--local-reason`. A remote setup failure or unsuccessful
+`--check-docker-clock` stops a targeted run before its command starts, including
+when clock recovery is unavailable, disabled, or blocked. A local grant skips
+the remote clock probe. Interrupting one wrapper ends only its own use.
+The JSON acquire CLI includes `data.renewSeconds` for script callers.

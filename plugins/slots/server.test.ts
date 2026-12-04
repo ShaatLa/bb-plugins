@@ -935,9 +935,9 @@ it("acquires two explicit heavy targets from one thread and reports the target o
   expect(await rpc({ targetHostId: "host_unknown" })).toMatchObject({ ok: false, error: { code: "invalid-input", message: expect.stringContaining("configured") } });
   expect(await rpc({ targetHostId: "host_example", place: "project" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
   expect(await rpc({ targetHostId: "local", pool: "service" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
-  const remote = JSON.parse((await cli("host_example", "remote", ["--json"])).stdout!);
+  const remote = JSON.parse((await cli("host_example", "remote", ["--json", "--clock-check"])).stdout!);
   expect(remote.error).toBeUndefined();
-  expect(remote).toMatchObject({ ok: true, data: { useId: expect.any(String), lease: { hostId: "host_example", job: "remote", uses: [{ job: "remote" }] } } });
+  expect(remote).toMatchObject({ ok: true, data: { useId: expect.any(String), renewSeconds: expect.any(Number), lease: { hostId: "host_example", job: "remote", uses: [{ job: "remote" }] } } });
   expect(await rpc({ targetHostId: "local" })).toMatchObject({ ok: true, data: { kind: "queued" } });
   await h.invoke("gate", { hostId: "local", threadId: "a" });
   expect((await h.view()).pools.find(pool => pool.hostId === "local" && pool.pool === "heavy")?.leases).toHaveLength(1);
