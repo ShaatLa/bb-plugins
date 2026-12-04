@@ -16,3 +16,16 @@ export function spawnGateMessageBody(text: string): string {
   }
   return prefix + firstLine + (rest ? '\n' + rest : '');
 }
+
+/** A live first brief needs a launch envelope, rather than just the plugin's source ID. */
+export function spawnGateBrief(text: string): string | null {
+  const prompt = text.trim();
+  if (!admission.test(prompt.replace(envelope, ''))) return null;
+  return spawnGateMessageBody(prompt).replace(envelope, '');
+}
+
+export function sameSpawnGateBrief(stored: string, brief: string): boolean {
+  const body = spawnGateBrief(stored);
+  const clipped = '… (truncated, open in chat)';
+  return body === brief || (!!body?.endsWith(clipped) && brief.startsWith(body.slice(0, -clipped.length)));
+}

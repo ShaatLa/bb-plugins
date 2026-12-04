@@ -2709,3 +2709,169 @@ describe('merging queued messages', () => {
     expect(remove).not.toHaveBeenCalled();
   });
 });
+
+describe('the first Spawn Gate brief', () => {
+  const brief = 'Review the neutral launch fixture.';
+  const prompt = `demo-spawn v2 card=demo mode=fixture\nagent-admission v1 token=${'0'.repeat(64)}\n\n${brief}`;
+  const content = [{ type: 'text', text: prompt, mentions: [] }];
+  const thread = { id: 'thr_one', title: 'One', projectId: 'pr_one', parentThreadId: null, archivedAt: null,
+    status: 'active', runtimeStatus: 'active', queuedWork: 'none',
+    activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: false } };
+  const request = { seq: 1, type: 'client/turn/requested', createdAt: 10,
+    data: { requestId: 'request_one', originPluginId: 'spawn-gate', input: content } };
+  const started = { seq: 22, type: 'turn/started', createdAt: 20, scope: { turnId: 'turn_one' }, data: {} };
+  const accepted = { seq: 23, type: 'turn/input/accepted', createdAt: 20, scope: { turnId: 'turn_one' },
+    data: { clientRequestId: 'request_one' } };
+  const waiting = { ...base, id: 'ans_spawn_update', kind: 'update' as const, status: 'waiting' as const,
+    question: prompt, questionSeq: null, requestId: null, turnId: 'turn_one', answer: null, answerSeq: null, answerSource: null,
+    trigger: { kind: 'plugin' as const, sourceId: 'spawn-gate', sourceTitle: null }, createdAt: 20, updatedAt: 20 };
+
+  it('shows the brief when the native input is accepted but the history RPC is still delayed', async () => {
+    let history: Item[] = [];
+    const { slot, recipients } = setup({
+      list: () => ({ items: history, nextCursor: null }),
+      events: { list: async ({ types }: { types?: string[] }) => types?.includes('client/turn/requested') ? [request] : [accepted, started, request] },
+      queuedMessages: { list: async () => [] },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByRole('button', { name: /^Thinking · / });
+    expect(await slot.findByText(brief)).toBeTruthy();
+    expect(slot.container.textContent).not.toContain('agent-admission');
+    expect(slot.container.textContent).not.toContain('demo-spawn');
+    history = [waiting];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    await waitFor(() => expect(slot.container.querySelector('[data-history-ids="ans_spawn_update"]')).toBeTruthy());
+    expect(slot.getAllByText(brief)).toHaveLength(1);
+  });
+
+  it('keeps one clean brief as the queue dispatches the first request before acceptance', async () => {
+    const row = { id: 'queued_spawn', threadId: 'thr_one', originPluginId: 'spawn-gate', initiator: 'user',
+      content, createdAt: 5, updatedAt: 5, payload: { kind: 'inline' } };
+    let rows = [row], requests: (typeof request)[] = [], history: Item[] = [];
+    let outcomes: { id: string; kind: 'dispatched'; at: number }[] = [];
+    const { slot, recipients } = setup({
+      list: () => ({ items: history, nextCursor: null }),
+      events: { list: async ({ types }: { types?: string[] }) => types?.includes('client/turn/requested') ? requests : [] },
+      queuedMessages: { list: async () => rows },
+      rpc: { queueStamp: () => ({ stamp: outcomes.length, outcomes }) },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('Launch brief');
+    expect(within(slot.getByRole('list', { name: 'History' })).getByText(brief)).toBeTruthy();
+    expect(slot.getAllByText(brief)).toHaveLength(1);
+    expect(slot.getByRole('button', { name: 'Send queued message 1 now' })).toBeTruthy();
+    expect(slot.container.textContent).not.toContain('agent-admission');
+
+    // The dispatch notification can beat both the request event and Agent Hub ingestion.
+    rows = [];
+    outcomes = [{ id: row.id, kind: 'dispatched', at: Date.now() }];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+    await waitFor(() => expect(slot.queryByText('Launch brief')).toBeNull());
+    expect(slot.getAllByText(brief)).toHaveLength(1);
+    requests = [request];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+    expect(slot.getAllByText(brief)).toHaveLength(1);
+    history = [waiting];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    await waitFor(() => expect(slot.container.querySelector('[data-history-ids="ans_spawn_update"]')).toBeTruthy());
+    expect(slot.getAllByText(brief)).toHaveLength(1);
+    expect(slot.container.querySelector('[data-spawn-brief]')).toBeNull();
+  });
+
+  it('shows a steered first request before acceptance, then stops observing the native event', async () => {
+    let requests: (typeof request)[] = [];
+    let complete!: (value: typeof request) => void;
+    const wait = vi.fn((_options: { signal: AbortSignal }) => new Promise<typeof request>(resolve => { complete = resolve; }));
+    const { slot, recipients } = setup({
+      list: () => ({ items: [], nextCursor: null }),
+      events: { list: async ({ types }: { types?: string[] }) => types?.includes('client/turn/requested') ? requests : [], wait },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await waitFor(() => expect(wait).toHaveBeenCalledOnce());
+    expect(slot.queryByText(brief)).toBeNull();
+    requests = [request];
+    await act(async () => { complete(request); });
+    expect(await slot.findByText(brief)).toBeTruthy();
+    expect(wait.mock.calls[0]![0].signal.aborted).toBe(true);
+    expect(slot.container.textContent).not.toContain('agent-admission');
+  });
+
+  it('keeps waiting after a native timeout while the chat is still visible', async () => {
+    let now = Date.now();
+    vi.spyOn(Date, 'now').mockImplementation(() => now);
+    let requests: (typeof request)[] = [];
+    let complete!: (value: typeof request) => void;
+    const wait = vi.fn<(_options: { signal: AbortSignal }) => Promise<typeof request | null>>()
+      .mockImplementationOnce(async () => { now += 30000; return null; })
+      .mockImplementation(() => new Promise(resolve => { complete = resolve; }));
+    const { slot, recipients } = setup({
+      list: () => ({ items: [], nextCursor: null }),
+      events: { list: async ({ types }: { types?: string[] }) => types?.includes('client/turn/requested') ? requests : [], wait },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await waitFor(() => expect(wait).toHaveBeenCalledTimes(2));
+    requests = [request];
+    await act(async () => { complete(request); });
+    expect(await slot.findByText(brief)).toBeTruthy();
+    expect(wait.mock.calls[1]![0].signal.aborted).toBe(true);
+  });
+
+  it('aborts the first-request wait on thread switch and ignores a late result', async () => {
+    const two = { ...one, threadId: 'thr_two', threadTitle: 'Two' };
+    let complete!: (value: typeof request) => void;
+    const wait = vi.fn((_options: { signal: AbortSignal }) => new Promise<typeof request>(resolve => { complete = resolve; }));
+    const { slot, recipients } = setup({
+      recipients: [one, two],
+      list: ({ threadId }: { threadId?: string }) => ({ items: threadId === 'thr_two' ? [{ ...base, threadId: 'thr_two', question: 'Other conversation' }] : [], nextCursor: null }),
+      events: { list: async () => [], wait },
+      sidebarThreads: { threads: [thread, { ...thread, id: 'thr_two', title: 'Two', status: 'idle', runtimeStatus: 'idle' }], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option', { name: /One/ }));
+    await waitFor(() => expect(wait).toHaveBeenCalledOnce());
+    fireEvent.click(recipients.getByRole('option', { name: /Two/ }));
+    await slot.findByText('Other conversation');
+    expect(wait.mock.calls[0]![0].signal.aborted).toBe(true);
+    await act(async () => { complete(request); });
+    expect(slot.queryByText(brief)).toBeNull();
+  });
+
+  it('removes the provisional brief when its queued launch is cancelled', async () => {
+    const row = { id: 'queued_cancel', threadId: 'thr_one', originPluginId: 'spawn-gate', initiator: 'user',
+      content, createdAt: 5, updatedAt: 5, payload: { kind: 'inline' } };
+    let rows = [row], outcomes: { id: string; kind: 'cancelled'; at: number }[] = [];
+    const { slot, recipients } = setup({
+      list: () => ({ items: [], nextCursor: null }),
+      events: { list: async () => [] },
+      queuedMessages: { list: async () => rows },
+      rpc: { queueStamp: () => ({ stamp: outcomes.length, outcomes }) },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('Launch brief');
+    rows = [];
+    outcomes = [{ id: row.id, kind: 'cancelled', at: Date.now() }];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+    await waitFor(() => expect(slot.queryByText(brief)).toBeNull());
+  });
+
+  it('does not insert a later launch message into an existing chat or expose its headers in the queue', async () => {
+    const row = { id: 'queued_later', threadId: 'thr_one', originPluginId: 'spawn-gate', initiator: 'user',
+      content, createdAt: 25, updatedAt: 25, payload: { kind: 'inline' } };
+    const { slot, recipients } = setup({
+      events: { list: async () => [request] },
+      queuedMessages: { list: async () => [row] },
+      sidebarThreads: { threads: [thread], projects: [] },
+    });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('Question one');
+    await slot.findByText(brief);
+    expect(within(slot.getByRole('list', { name: 'History' })).queryByText(brief)).toBeNull();
+    expect(slot.container.textContent).not.toContain('agent-admission');
+    expect(slot.container.textContent).not.toContain('demo-spawn');
+  });
+
+});
