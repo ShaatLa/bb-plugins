@@ -1796,22 +1796,33 @@ export function registerTasksCli(
           },
         }),
         "question withdraw": cliCommand({
-          summary: "Close an open question and record why",
+          summary: "Close an open question or retire an answered check with an owner decision",
           positionals: [KEY_POSITIONAL],
           options: {
             question: { type: "string", required: true, description: "Question ID" },
             revision: { type: "integer", min: 1, max: Number.MAX_SAFE_INTEGER, required: true, description: "Current question revision" },
             reason: { type: "string", required: true, description: "Why the question is no longer needed" },
+            "owner-decision": { type: "string", description: "Later answered owner decision ID on this card" },
+            "owner-decision-revision": { type: "integer", min: 1, max: Number.MAX_SAFE_INTEGER, description: "Current revision of that owner decision" },
             json: JSON_OPTION,
           },
           run(input, ctx) {
             return guard(async () => {
               const task = await resolveTask(domain, input.positionals["key-or-id"]);
+              const id = input.options["owner-decision"];
+              const revision = input.options["owner-decision-revision"];
+              if ((id === undefined) !== (revision === undefined))
+                throw new CliError("--owner-decision and --owner-decision-revision must be passed together");
               const result = await domain.withdrawQuestion({
                 taskId: task.id, questionId: input.options.question, revision: input.options.revision,
                 reason: input.options.reason, authorName: taskAuthor(ctx),
+                ...(id !== undefined && revision !== undefined ? { ownerDecision: { id, revision } } : {}),
               });
-              return input.options.json ? JSON.stringify(result) : ["Withdrew question", ...planWakeLine(result.planWake)].join("\n");
+              const decision = result.question.withdrawnByDecision;
+              const message = decision
+                ? `Withdrew check ${result.question.id} by owner decision ${decision.id} (revision ${decision.revision}). Kept the check answer.`
+                : "Withdrew question";
+              return input.options.json ? JSON.stringify(result) : [message, ...planWakeLine(result.planWake)].join("\n");
             });
           },
         }),

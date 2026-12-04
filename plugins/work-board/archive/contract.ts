@@ -32,6 +32,8 @@ import { assertSupersessionLinks } from "../shared/questions";
 import { MAX_ATTACHMENT_SIZE_BYTES } from "../shared/attachments";
 import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shared/scheduled";
 
+export const ANSWERED_WITHDRAWAL_ARCHIVE_VERSION = 37;
+
 export const archiveProjectSchema = z
   .object({
     format: z.enum(["bb-work-board", "bb-agent-board", "bb-tasks-plus"]),
@@ -72,6 +74,7 @@ export const archiveProjectSchema = z
       z.literal(34),
       z.literal(35),
       z.literal(36),
+      z.literal(ANSWERED_WITHDRAWAL_ARCHIVE_VERSION),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -342,6 +345,8 @@ export function validateArchive(archive: ProjectArchive): void {
     if (manifest.version < 20 && record.planReviews?.length) throw new Error("Plan reviews require archive v20");
     if (manifest.version < 23 && record.questions.some((question) => question.withdrawnAt !== undefined))
       throw new Error("Withdrawn questions require archive v23");
+    if (manifest.version < ANSWERED_WITHDRAWAL_ARCHIVE_VERSION && record.questions.some((question) => question.withdrawnByDecision))
+      throw new Error(`Withdrawn answered checks require archive v${ANSWERED_WITHDRAWAL_ARCHIVE_VERSION}`);
     if (manifest.version < 22 && record.questions.some((question) => question.supersedes !== undefined || question.supersededBy !== undefined || question.supersededAt !== undefined))
       throw new Error("Question supersede links require archive v22");
     if (record.planReviews?.length) {

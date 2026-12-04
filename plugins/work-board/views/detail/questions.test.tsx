@@ -636,6 +636,33 @@ it("closes the edit form and keeps a withdrawn chain head and its predecessor in
   expect(promptLink?.getAttribute("href")).toBe("https://example.com/list");
 });
 
+it("shows a retired check with its original answer and decision link in Earlier", async () => {
+  const { task, rpc, structured } = setup();
+  const h = structured.handlers;
+  const { question: check } = await h.createQuestion({
+    taskId: task.id, kind: "check", askedByThread: null, prompt: "Does the preview open?", mode: "single", options: [],
+  });
+  const { question: answered } = await h.answerQuestion({
+    questionId: check.id, revision: check.revision, selectedOptionIds: [check.options[0]!.id], answerText: "The preview opens", authorName: "You",
+  });
+  const { question: prompt } = await h.createQuestion({
+    taskId: task.id, kind: "decision", askedByThread: null, prompt: "Retire the preview check?", mode: "single", options: ["Retire", "Keep"],
+  });
+  const { question: decision } = await h.answerQuestion({
+    questionId: prompt.id, revision: prompt.revision, selectedOptionIds: [prompt.options[0]!.id], authorName: "You",
+  });
+  await h.withdrawQuestion({
+    taskId: task.id, questionId: answered.id, revision: answered.revision, reason: "The preview is no longer needed",
+    ownerDecision: { id: decision.id, revision: decision.revision }, authorName: "Agent",
+  });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  const earlier = (await slot.findByText("Earlier (2)")).closest("details")!;
+  earlier.open = true;
+  expect(earlier.textContent).toContain("Withdrawn by Agent");
+  expect(earlier.textContent).toContain("Approve; The preview opens");
+  expect(within(earlier).getByRole("link", { name: decision.id }).getAttribute("href")).toBe(`#wb-question-${decision.id}`);
+});
+
 it("closes an open edit form when the check is superseded and shows it dimmed under its successor without controls", async () => {
   const { task, rpc, structured } = setup();
   const { question: old } = await structured.handlers.createQuestion({ kind: "check", askedByThread: null, taskId: task.id, prompt: "Does the old list render?", mode: "single", options: [] });

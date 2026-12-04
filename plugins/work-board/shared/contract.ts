@@ -274,6 +274,8 @@ export const planWakeSchema = z
   .object({ event: z.enum(["paused", "resumed"]), delivered: z.enum(["sent", "failed"]), failed: z.array(z.string()), hint: z.string().nullable() })
   .strict();
 export type PlanWake = z.infer<typeof planWakeSchema>;
+const withdrawalDecisionSchema = z.object({ id: idSchema, revision: z.number().int().positive() }).strict();
+
 export const questionSchema = questionStateSchema
   .safeExtend({
     id: idSchema,
@@ -287,6 +289,7 @@ export const questionSchema = questionStateSchema
     withdrawnAt: z.iso.datetime().optional(),
     withdrawnBy: nonBlankStringSchema.optional(),
     withdrawReason: nonBlankStringSchema.max(500).optional(),
+    withdrawnByDecision: withdrawalDecisionSchema.optional(),
   })
   .superRefine((value, ctx) => {
     if ((value.supersededBy === undefined) !== (value.supersededAt === undefined))
@@ -294,8 +297,12 @@ export const questionSchema = questionStateSchema
     const withdrawn = value.withdrawnAt !== undefined;
     if (withdrawn !== (value.withdrawnBy !== undefined) || withdrawn !== (value.withdrawReason !== undefined))
       ctx.addIssue({ code: "custom", message: "withdrawnAt, withdrawnBy and withdrawReason go together" });
-    if (withdrawn && (value.answeredBy || value.supersededBy))
-      ctx.addIssue({ code: "custom", message: "An answered or superseded question cannot be withdrawn" });
+    if (withdrawn && value.supersededBy)
+      ctx.addIssue({ code: "custom", message: "A superseded question cannot be withdrawn" });
+    if (withdrawn && value.answeredBy && !value.withdrawnByDecision)
+      ctx.addIssue({ code: "custom", message: "An answered check withdrawal requires an owner decision" });
+    if (value.withdrawnByDecision && (!withdrawn || value.kind !== "check" || !value.answeredBy || value.withdrawnByDecision.id === value.id))
+      ctx.addIssue({ code: "custom", message: "Withdrawal evidence belongs to a withdrawn answered check and must reference a different question" });
     let previous = 0;
     for (const entry of value.history) {
       if (entry.revision <= previous || entry.revision >= value.revision)
@@ -1582,6 +1589,7 @@ export const tasksRpcContract = {
     input: z.object({
       taskId: idSchema, questionId: idSchema, revision: z.number().int().positive(),
       reason: nonBlankStringSchema.max(500), authorName: nonBlankStringSchema.default("You"),
+      ownerDecision: withdrawalDecisionSchema.optional(),
     }).strict(),
     output: z.object({ question: questionSchema, planWake: planWakeSchema.optional() }).strict(),
   },

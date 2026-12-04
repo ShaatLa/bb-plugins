@@ -550,6 +550,29 @@ describe("project archives", () => {
     await expect(importProject(target.bb, target.store, out, true)).rejects.toThrow("Withdrawn questions require archive v23");
   });
 
+  it("exports withdrawn answered checks conditionally and keeps their decision reference without a live decision", async () => {
+    const source = await seed();
+    const taskId = source.task.id;
+    const { handlers: h } = createStructuredStore(source.bb, source.store);
+    const { question: check } = await h.createQuestion({ taskId, kind: "check", askedByThread: null, prompt: "Does the test page load?", options: [], mode: "single" });
+    const { question: answered } = await h.answerQuestion({ questionId: check.id, revision: check.revision, selectedOptionIds: [check.options[0]!.id], authorName: "You" });
+    const { question: pending } = await h.createQuestion({ taskId, kind: "decision", askedByThread: null, prompt: "Retire the requirement to check the test page?", options: ["Retire", "Keep"], mode: "single" });
+    const { question: decision } = await h.answerQuestion({ questionId: pending.id, revision: pending.revision, selectedOptionIds: [pending.options[0]!.id], authorName: "You" });
+    const ownerDecision = { id: decision.id, revision: decision.revision };
+    const { question: withdrawn } = await h.withdrawQuestion({ taskId, questionId: check.id, revision: answered.revision, reason: "No longer needed", ownerDecision, authorName: "Agent" });
+    await h.deleteQuestion({ questionId: decision.id, revision: decision.revision });
+    const out = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, out);
+    const path = join(out, "project.json");
+    const manifest = JSON.parse(await readFile(path, "utf8"));
+    expect(manifest.version).toBe(37);
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    expect(createStructuredStore(target.bb, target.store).listQuestions(taskId)).toEqual([withdrawn]);
+    await writeFile(path, jsonText({ ...manifest, version: 36 }));
+    await expect(importProject(target.bb, target.store, out, true)).rejects.toThrow("Withdrawn answered checks require archive v37");
+  });
+
   it("round-trips supersede links and refuses an import that would strand one", async () => {
     const source = await seed();
     const structured = createStructuredStore(source.bb, source.store);

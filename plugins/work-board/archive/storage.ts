@@ -24,6 +24,7 @@ import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/r
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
+  ANSWERED_WITHDRAWAL_ARCHIVE_VERSION,
   archiveProjectSchema,
   archivePlanSchema,
   archivePlanNoteSchema,
@@ -94,10 +95,11 @@ export function captureProject(
     // Recap notes need v36 and are written only for a card that has some; every other snapshot keeps its older version.
     const recapNotesByTask = createRecapNoteStore(bb.storage.database(), store.tasks).captureProject(projectId);
     const recapNotes = recapNotesByTask.size > 0;
+    const answeredWithdrawals = [...questionsByTask.values()].some(list => list.some(question => question.withdrawnByDecision));
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -172,7 +174,7 @@ export function captureProject(
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals),
       planNotes: notesByTask.get(task.id) ?? [],
       ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
       planReviews: reviewsByTask.get(task.id) ?? [],

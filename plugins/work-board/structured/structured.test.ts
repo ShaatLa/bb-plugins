@@ -16,6 +16,7 @@ import {
   type Comment,
 } from "../shared/contract";
 import { createStructuredStore } from "./store";
+import { checkFlow, verdictField } from "../shared/check-flow";
 import { assertStepsSingleAction, isQuestionOpen } from "../shared/questions";
 import { evidenceFlags, evidenceIndex } from "./evidence";
 import { createPlanStore } from "../plans/store";
@@ -1402,6 +1403,72 @@ describe("superseding an owner check", () => {
     for (const fields of [{ answeredBy: "Owner", answerText: "Yes" }, { supersededBy: old.id, supersededAt: question.withdrawnAt },
       { withdrawnBy: undefined }, { withdrawReason: undefined }, { withdrawnAt: undefined }])
       expect(questionSchema.safeParse({ ...question, ...fields }).success).toBe(false);
+  });
+
+  it.each(["You", "Owner"])("retires an answered check using a later decision by %s", async (authorName) => {
+    const { bb, structured, task, store, project, harness } = setup();
+    const h = structured.handlers;
+    const ask = (taskId: string, prompt: string) => h.createQuestion({
+      taskId, prompt, kind: "decision", askedByThread: null, options: ["Retire", "Keep"], mode: "single",
+    });
+    const answer = (question: Awaited<ReturnType<typeof ask>>["question"], authorName: string) =>
+      h.answerQuestion({ questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], authorName });
+    const earlier = await answer((await ask(task.id, "Retire the old form?")).question, authorName);
+    const { question: open } = await h.createQuestion(checkInput(task.id, "Does the temporary panel open?"));
+    const attachment = store.tasks.createAttachment({ taskId: task.id, fileName: "result.txt", mime: "text/plain", sizeBytes: 12, blobPath: "blobs/result.txt", isImage: false });
+    const confirmed = await h.answerQuestion({
+      questionId: open.id, revision: open.revision, selectedOptionIds: [open.options[0]!.id], answerText: "Panel opened",
+      authorName, attachmentIds: [attachment.id],
+    });
+    const other = store.tasks.createTask({ projectId: project.id, title: "Other" });
+    const foreign = await answer((await ask(other.id, "Remove the preview?")).question, authorName);
+    const { question: pending } = await ask(task.id, "Retire the temporary panel check?");
+    const agent = await answer((await ask(task.id, "Remove the old widget?")).question, "agent (thr_example)");
+    const { question: agentPrompt } = await ask(task.id, "Remove the adjacent widget?");
+    const markedAgent = await h.answerQuestion({
+      questionId: agentPrompt.id, revision: agentPrompt.revision, selectedOptionIds: [agentPrompt.options[0]!.id],
+      authorName, agentAnswer: true,
+    });
+    const { question: managerPrompt } = await ask(task.id, "Remove the temporary widget?");
+    bb.storage.database().prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?)")
+      .run(project.id, "thr_manager", new Date().toISOString());
+    const delegatedResult = await harness.runCli([
+      "question", "answer", task.key, "--question", managerPrompt.id, "--revision", String(managerPrompt.revision),
+      "--answer", managerPrompt.options[0]!.id, "--owner-request", "Choose Retire for the widget.", "--json",
+    ], { threadId: "thr_manager" });
+    expect(delegatedResult.exitCode, delegatedResult.stderr).toBe(0);
+    const delegated = JSON.parse(delegatedResult.stdout);
+    const request = { taskId: task.id, questionId: open.id, revision: confirmed.question.revision, reason: "The panel was replaced", authorName: "Agent" };
+    const previous = structured.listQuestions(task.id);
+    const comments = store.tasks.listComments(task.id);
+    for (const [question, revision, message] of [
+      [foreign.question, foreign.question.revision, "same card"],
+      [pending, pending.revision, "still open"],
+      [confirmed.question, confirmed.question.revision, "decision on the same card"],
+      [earlier.question, earlier.question.revision, "after the check"],
+      [agent.question, agent.question.revision, "recorded owner answer"],
+      [markedAgent.question, markedAgent.question.revision, "recorded owner answer"],
+      [delegated.question, delegated.question.revision, "recorded owner answer"],
+    ] as const) {
+      await expect(h.withdrawQuestion({ ...request, ownerDecision: { id: question.id, revision } })).rejects.toThrow(message);
+    }
+    const { question: decision } = await answer(pending, authorName);
+    await expect(h.withdrawQuestion({ ...request, ownerDecision: { id: decision.id, revision: pending.revision } })).rejects.toThrow("decision changed");
+    expect(structured.listQuestions(task.id).find((q) => q.id === open.id)).toEqual(previous.find((q) => q.id === open.id));
+    expect(store.tasks.listComments(task.id).filter((c) => c.body.startsWith("Question withdrawn"))).toEqual(comments.filter((c) => c.body.startsWith("Question withdrawn")));
+    const command = ["question", "withdraw", task.key, "--question", open.id, "--revision", String(request.revision), "--reason", request.reason, "--owner-decision", decision.id];
+    expect((await harness.runCli(command)).stderr).toContain("must be passed together");
+    const result = await harness.runCli([...command, "--owner-decision-revision", String(decision.revision), "--json"]);
+    expect(result.exitCode).toBe(0);
+    const saved = JSON.parse(result.stdout).question;
+    const ownerDecision = { id: decision.id, revision: decision.revision };
+    expect(saved).toEqual({ ...confirmed.question, withdrawnAt: expect.any(String), withdrawnBy: "cli", withdrawReason: request.reason, withdrawnByDecision: ownerDecision });
+    expect(verdictField(saved)).toBe("approve");
+    expect(checkFlow(structured.listQuestions(task.id)).chains.find((chain) => chain.headId === saved.id)?.state).toBe("withdrawn");
+    expect((await h.listQuestions({ taskId: task.id })).questions.find((question) => question.id === open.id)?.answerCommentId).toBe(confirmed.commentId);
+    expect(store.tasks.getAttachment(attachment.id)?.commentId).toBe(confirmed.commentId);
+    expect(store.tasks.listComments(task.id).some((c) => c.body.includes(`Owner decision: ${decision.id} (revision ${decision.revision})`))).toBe(true);
+    await expect(h.withdrawQuestion({ ...request, ownerDecision })).rejects.toThrow("was withdrawn");
   });
 
   it("lets only one of two replacements win and refuses a replacement of a revision the owner already answered", async () => {

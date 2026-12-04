@@ -571,11 +571,25 @@ export function QuestionsSection({
   /** `compact` shows a check as a read-only card; `form` is the usual answer form it opens on "Change answer". */
   const renderQuestion = (question: ListedQuestion, compact?: (form: ReactNode) => ReactNode) => {
     const chain = predecessors(question);
+    const decision = question.withdrawnByDecision;
     const body = question.supersededBy ? renderSuperseded(question) : <>
         {question.withdrawnAt ? <div className="space-y-1 rounded-md border border-border p-3">
           {replacement(question)}
           <div className="font-medium break-words"><LinkedText text={question.prompt} /></div>
           <p className="text-xs text-muted-foreground">Withdrawn by <ActorLabel name={question.withdrawnBy!} /> · <QuestionTime date={question.withdrawnAt} />: {question.withdrawReason}</p>
+          {decision ? <>
+            <p className="text-xs text-muted-foreground">Owner decision {byId.has(decision.id) ? (
+              <a href={`#${questionAnchor(decision.id)}`} className="text-primary underline" onClick={event => {
+                const target = event.currentTarget.ownerDocument.getElementById(questionAnchor(decision.id));
+                if (!target) return;
+                event.preventDefault();
+                for (let details = target.closest("details"); details; details = details.parentElement?.closest("details") ?? null) details.open = true;
+                target.scrollIntoView?.({ block: "nearest" });
+              }}>{decision.id}</a>
+            ) : decision.id} (revision {decision.revision})</p>
+            <p className="whitespace-pre-wrap text-xs">Answer: <LinkedText text={answerOf(question)} /></p>
+            {question.answerCommentId ? <AnswerAttachments commentId={question.answerCommentId} /> : null}
+          </> : null}
         </div> : <QuestionAnswer
           key={`${question.id}:${question.revision}`}
           question={question}

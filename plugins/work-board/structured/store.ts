@@ -250,6 +250,11 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const answerCommentId = (question: TaskQuestion) => question.answeredBy ? db.prepare<[string, string], { id: string }>(
     "SELECT id FROM comments WHERE task_id = ? AND kind = 'system' AND body LIKE ? ORDER BY id DESC LIMIT 1",
   ).get(question.taskId, `%\nQuestion ID: ${question.id}; revision: %`)?.id ?? null : null;
+  const agentAnswerAuditLine = "Answer source: agent";
+  const answerRevisionLine = (question: TaskQuestion) => `Question ID: ${question.id}; revision: ${question.revision}`;
+  const answerAudit = (question: TaskQuestion) => db.prepare<[string, string, string], { id: string; body: string }>(
+    "SELECT id, body FROM comments WHERE task_id = ? AND kind = 'system' AND author_name = ? AND body LIKE ? ORDER BY id DESC LIMIT 1",
+  ).get(question.taskId, question.answeredBy ?? "", `%\n${answerRevisionLine(question)}`);
   // Called by every question write, inside its transaction, after the question state is saved.
   const syncDecisionLabel = (taskId: string) => {
     // The held checks come first: the attention ledger and the label below read them.
@@ -419,7 +424,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           answer ? `Answer: ${answer}` : withdrawn ? `Answer withdrawn (was: ${previous})` : "Answer: (cleared)",
           // Keep the request's lines distinct from the metadata read by answerCommentId and the outbox.
           ...(delegation ? [attribution, "Owner request:", ...delegation.request.split(/\r\n|\r|\n/).map(line => `> ${line}`)] : []),
-          `Question ID: ${next.id}; revision: ${next.revision}`,
+          ...(input.agentAnswer ? [agentAnswerAuditLine] : []),
+          answerRevisionLine(next),
         ].join("\n"),
       });
       // Delivered as Markdown, so each part is its own paragraph instead of one run-on line.
@@ -724,9 +730,30 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         if (current.taskId !== input.taskId) throw new Error("Question does not belong to this task");
         assertQuestionCurrent(current);
         if (current.revision !== input.revision) throw new Error("Question changed; reload it before withdrawing");
-        if (!isQuestionOpen(current)) throw new Error("An answered question cannot be withdrawn");
+        const ownerDecision = input.ownerDecision;
+        if (ownerDecision) {
+          if (current.kind !== "check" || isQuestionOpen(current))
+            throw new Error("An owner decision can only withdraw an answered check");
+          const decision = getQuestion(ownerDecision.id);
+          if (decision.taskId !== current.taskId || decision.kind !== "decision")
+            throw new Error("Choose an owner decision on the same card");
+          assertQuestionCurrent(decision);
+          if (decision.revision !== ownerDecision.revision)
+            throw new Error("The owner decision changed; reload it before withdrawing");
+          if (isQuestionOpen(decision)) throw new Error("The owner decision is still open");
+          // Legacy app answers use these names. An agent's own or delegated answer has a different author.
+          const evidence = (decision.answeredBy === "You" || decision.answeredBy === "Owner") && answerAudit(decision);
+          if (!evidence || evidence.body.endsWith(`\n${agentAnswerAuditLine}\n${answerRevisionLine(decision)}`))
+            throw new Error("The decision needs a recorded owner answer");
+          const elapsed = Date.parse(decision.updatedAt) - Date.parse(current.updatedAt);
+          if (!(elapsed > 0 || (elapsed === 0 && evidence.id > (answerAudit(current)?.id ?? evidence.id))))
+            throw new Error("The owner decision must have been answered after the check");
+        } else if (!isQuestionOpen(current)) {
+          throw new Error("An answered question cannot be withdrawn without a later owner decision");
+        }
         const next = questionSchema.parse({
           ...current, withdrawnAt: new Date().toISOString(), withdrawnBy: input.authorName, withdrawReason: input.reason,
+          ...(ownerDecision ? { withdrawnByDecision: ownerDecision } : {}),
         });
         assertNoSecretsInValue(next, "question");
         const before = openDecisionIds(db, current.taskId).length;
@@ -735,7 +762,8 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
         wake = decisionTransition(next.taskId, before);
         store.tasks.createComment({
           taskId: next.taskId, kind: "system", authorName: input.authorName,
-          body: `Question withdrawn by ${next.withdrawnBy}: ${next.prompt} — Reason: ${next.withdrawReason}`,
+          body: `Question withdrawn by ${next.withdrawnBy}: ${next.prompt} — Reason: ${next.withdrawReason}` +
+            (ownerDecision ? `\nOwner decision: ${ownerDecision.id} (revision ${ownerDecision.revision}). The check answer was retained.` : ""),
         });
         return next;
       });
