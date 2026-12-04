@@ -336,7 +336,7 @@ describe("question commands", () => {
     const added = await cli("question", "add", "EXA-1", "--prompt", "Which one?", "--option", "A", "--option", "B");
     expect(added, added.stderr).toMatchObject({ exitCode: 0 });
     expect(added.stdout).toContain('"prompt": "Which one?"');
-    expect(added.stderr).toMatch(/The question is saved, but thr_reviewer_a could not be told that the plan review is paused on this decision; tell them yourself\./);
+    expect(added.stdout).toMatch(/Warning: The question is saved, but thr_reviewer_a could not be told that the plan review is paused on this decision; tell them yourself\./);
     expect((await cli("plan", "reviews", "EXA-1")).stdout).toContain("Waiting for the owner's decision");
     expect((await cli("plan", "show", "EXA-1")).stdout).toMatch(/^Plan v1 · in_review · waiting for the owner's decision · updated/);
     const shown = JSON.parse((await cli("show", "EXA-1", "--json")).stdout);

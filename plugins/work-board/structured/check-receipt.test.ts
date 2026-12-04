@@ -190,11 +190,11 @@ it("reads a client file on add and update and reports exactly one unused-receipt
   const flags = ["add","EXA-1","--kind","check","--prompt","Check [product](/product)","--receipt"];
   const off = await cli([...flags,"packet"]);
   expect(off.exitCode,off.stderr).toBe(0);
-  expect(off.stderr.match(/receipt not checked/g)).toHaveLength(1);
+  expect(off.stdout.match(/Warning: receipt not checked/g)).toHaveLength(1);
   await f.set(scoped);
-  expect((await cli([...flags,"packet"])).stderr).toContain("receipt not checked: link outside receipt scope");
+  expect((await cli([...flags,"packet"])).stdout).toContain("Warning: receipt not checked: link outside receipt scope");
   expect(f.records()).toEqual([]);
-  const q = JSON.parse(off.stdout);
+  const q = { id: off.stdout.split("\n", 1)[0]!.replace(/^Added question /, "") };
   const update = await cli(["update","EXA-1","--question",q.id,"--revision","1","--prompt","Inspect [preview](/canvas/example)","--receipt","packet"]);
   expect(update.exitCode,update.stderr).toBe(0);
   expect(f.envelope().receipt).toBe("  é\n");

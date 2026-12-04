@@ -1473,7 +1473,7 @@ describe("superseding an owner check", () => {
     // Same prompt after trimming, case-folding and collapsing whitespace, with a different step link: saved and warned.
     const text = await add("--kind", "check", "--prompt", "  does the   LIST render? ", "--step", "Open [state B](https://example.com/b)");
     expect(text.exitCode).toBe(0);
-    expect(text.stderr).toContain(`Check ${open.id} (revision 1, open) on ${task.key} has the same prompt; both are saved. It is still open: edit it with \`bb work-board question update ${task.key} --question ${open.id} --revision 1\`.`);
+    expect(text.stdout).toContain(`Warning: Check ${open.id} (revision 1, open) on ${task.key} has the same prompt; both are saved. It is still open: edit it with \`bb work-board question update ${task.key} --question ${open.id} --revision 1\`.`);
     expect(structured.listQuestions(task.id)).toHaveLength(2);
     await confirm(structured, open, "Problem found");
     const json = JSON.parse((await add("--kind", "check", "--prompt", "Does the list render?", "--step", "Open [state A](https://example.com/a)", "--json")).stdout);
@@ -1483,13 +1483,13 @@ describe("superseding an owner check", () => {
     for (const args of [["--kind", "check", "--prompt", "Does the grid render?"], ["--kind", "decision", "--prompt", "Does the list render?", "--option", "Yes"]]) {
       const result = await add(...args);
       expect(result.exitCode).toBe(0);
-      expect(result.stderr).not.toContain("has the same prompt");
+      expect(result.stdout).not.toContain("has the same prompt");
     }
     // With --supersedes the add is the fix, so it is not warned about.
     const latest = structured.listQuestions(task.id).filter((question) => question.kind === "check" && question.prompt === "Does the list render?").at(-1)!;
     const replaced = await add("--kind", "check", "--prompt", "Does the list render?", "--supersedes", latest.id, "--supersedes-revision", "1");
     expect(replaced).toMatchObject({ exitCode: 0 });
-    expect(replaced.stderr).not.toContain("has the same prompt");
+    expect(replaced.stdout).not.toContain("has the same prompt");
     expect((await add("--kind", "check", "--prompt", "X?", "--supersedes", latest.id)).stderr).toContain("--supersedes and --supersedes-revision go together");
     expect((await harness.runCli(["question", "list", task.key])).stderr).toContain(`Question ${latest.id} is superseded by`);
   });

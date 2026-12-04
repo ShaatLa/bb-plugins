@@ -75,7 +75,7 @@ it.each(["text", "json"])("warns on question add in %s without preventing creati
     if (progressNote) f.store.tasks.updateTask(task.id, { progressNote, authorName: "Owner" });
     const result = await f.harness.runCli(["question", "add", task.key, "--prompt", "Proceed?", "--option", "Yes", "--option", "No", ...(mode === "json" ? ["--json"] : [])]);
     expect(result.exitCode).toBe(0);
-    const warnings = mode === "json" ? JSON.parse(result.stdout).warnings.join("\n") : result.stderr;
+    const warnings = mode === "json" ? JSON.parse(result.stdout).warnings.join("\n") : result.stdout;
     expect(warnings.includes("with no Current state")).toBe(warn);
     expect((await f.harness.callRpc("listQuestions", { taskId: task.id }) as any).questions).toHaveLength(1);
   }

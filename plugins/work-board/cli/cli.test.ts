@@ -187,6 +187,35 @@ describe("bb work-board CLI", () => {
     await harness.dispose();
   });
 
+  it("prints the new question ID before warnings and distinguishes a refusal", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    try {
+      await plugin(bb);
+      await harness.runCli(["project", "create", "--name", "Example", "--prefix", "EXA"]);
+      await harness.runCli(["create", "--project", "EXA", "--title", "Example task"]);
+      const add = ["question", "add", "EXA-1", "--kind", "check", "--prompt"];
+      const list = async () => JSON.parse(stdout(await harness.runCli(["question", "list", "EXA-1", "--json"]))).questions;
+      const prompt = "Does the example show the expected result? " + "The example includes details. ".repeat(10);
+      const added = stdout(await harness.runCli([...add, prompt]));
+      const [saved] = await list();
+      expect(added.split("\n")[0]).toBe(`Added question ${saved.id}`);
+      expect(added).toContain("\nWarning: The question is long.");
+      const duplicate = stdout(await harness.runCli([...add, prompt]));
+      expect(duplicate).toContain(`\nWarning: Check ${saved.id}`);
+      const invalid = "Check https://example.com/first and https://example.com/second";
+      const refusal = await harness.runCli([...add, invalid]);
+      expect(refusal.exitCode).toBe(1);
+      expect(refusal.stdout).not.toContain("Added question");
+      expect(refusal.stderr).toContain("Question not added: A question may carry at most one link");
+      expect(await list()).toHaveLength(2);
+      const json = JSON.parse(stdout(await harness.runCli([...add, prompt, "--json"])));
+      expect(json.question.id).toBeTruthy();
+      expect(json.warnings.some((warning: string) => warning.startsWith("The question is long."))).toBe(true);
+    } finally {
+      await harness.dispose();
+    }
+  });
+
   it("keeps a check's steps with the question and replaces them on update", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);

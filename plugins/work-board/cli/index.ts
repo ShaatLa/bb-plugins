@@ -200,6 +200,7 @@ function commentsTable(comments: readonly { id: string; createdAt: string; kind:
 
 async function guard(
   action: () => Promise<string | PluginCliResult>,
+  failurePrefix?: string,
 ): Promise<PluginCliResult> {
   try {
     const result = await action();
@@ -207,8 +208,12 @@ async function guard(
       ? { exitCode: 0, stdout: result }
       : result;
   } catch (error) {
-    if (error instanceof PluginCliError) throw error;
-    throw new CliError(friendlyError(error));
+    const message = friendlyError(error);
+    if (error instanceof PluginCliError) {
+      if (!failurePrefix) throw error;
+      throw new CliError(`${failurePrefix}: ${message}`, { code: error.code, hint: error.hint, exitCode: error.exitCode });
+    }
+    throw new CliError(failurePrefix ? `${failurePrefix}: ${message}` : message);
   }
 }
 
@@ -1467,6 +1472,7 @@ export function registerTasksCli(
                 throw new CliError("--supersedes-task goes with --supersedes and --supersedes-revision: name the check, its revision and the card that holds it");
               // The source is resolved once; the store reads every fact about it again in the write.
               const supersedesTask = input.options["supersedes-task"] !== undefined ? (await resolveTask(domain, input.options["supersedes-task"])).id : undefined;
+              const project = task.progressNote ? undefined : (await listProjects(domain).catch(() => [])).find(project => project.id === task.projectId);
               const result = await domain.createQuestion(
                 tasksRpcContract.createQuestion.input.parse({
                   taskId: task.id,
@@ -1494,7 +1500,7 @@ export function registerTasksCli(
               );
               const warnings = [
                 ...(result.warnings ?? []),
-                ...(!task.progressNote && isNotStarted((await listProjects(domain)).find(project => project.id === task.projectId) ?? {}, task.status)
+                ...(!task.progressNote && isNotStarted(project ?? {}, task.status)
                   ? [`Task is in ${task.status} with no Current state; set it with ` + `\`bb work-board update ${task.key} --progress ...\`` + " and move the status if the work stage changed, so the owner sees why it waits on them."] : []),
                 // More than one link is refused by the store; length stays a warning.
                 ...(input.options.prompt.length > 300
@@ -1503,8 +1509,15 @@ export function registerTasksCli(
               ];
               return input.options.json
                 ? JSON.stringify({ ...result, warnings })
-                : { exitCode: 0, stdout: JSON.stringify(result.question, null, 2), stderr: warnings.join("\n") };
-            });
+                : {
+                    exitCode: 0,
+                    stdout: [
+                      `Added question ${result.question.id}`,
+                      ...warnings.flatMap(warning => warning.split(/\r?\n/).map(line => `Warning: ${line}`)),
+                      JSON.stringify(result.question, null, 2),
+                    ].join("\n"),
+                  };
+            }, "Question not added");
           },
         }),
         "question list": cliCommand({
