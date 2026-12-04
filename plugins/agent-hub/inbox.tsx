@@ -77,7 +77,7 @@ const quietUpdate = ({ part, group }: Entry) => {
 // showLast: the chat is the newest page and has gone quiet (it and its sub-sessions idle), so its last message is final.
 // keep: an update already shown in full that way stays so while it is the last (a turn starting must not fold it back).
 // from: the first unread; it starts its own run of updates, so older read updates joining later never move the New divider's row.
-export function conversation(groups: Item[][], more: boolean, carried: Item[][] = [], showLast = true, keep: string | null = null, groupUpdates = true, from: string | null = null) {
+export function conversation(groups: Item[][], more: boolean, carried: Item[][] = [], showLast = true, keep: string | null = null, groupUpdates = true, from: string | null = null, inlineUpdates?: ReadonlySet<string>) {
   // A message that joined the turn answering the owner (a child's completion, another thread's or a plugin's message) follows
   // the owner's message and its answer, so the two stay together.
   const asked = new Map(groups.filter(group => group[0].kind === 'mine' && group[0].turnId).map(group => [group[0].turnId!, [group[0].createdAt, activityAt(group.at(-1)!)]] as const));
@@ -113,7 +113,8 @@ export function conversation(groups: Item[][], more: boolean, carried: Item[][] 
     if (home) { home[1].late = [...(home[1].late ?? []), ...entry.group]; placed.splice(i, 1); }
   }
   const entries: Entry[] = [];
-  for (const [, entry] of placed.sort((a, b) => a[0] - b[0] || rank(a[1].group) - rank(b[1].group))) { const prev = entries.at(-1); if (groupUpdates && prev && quietUpdate(entry) && (prev.updates || quietUpdate(prev)) && !entry.group.some(item => item.id === from)) entries[entries.length - 1] = { group: [...prev.group, ...entry.group], updates: true }; else entries.push(entry); }
+  const canGroup = (entry: Entry) => quietUpdate(entry) && !inlineUpdates?.has(entry.group[0]!.id);
+  for (const [, entry] of placed.sort((a, b) => a[0] - b[0] || rank(a[1].group) - rank(b[1].group))) { const prev = entries.at(-1); if (groupUpdates && prev && canGroup(entry) && (prev.updates || canGroup(prev)) && !entry.group.some(item => item.id === from)) entries[entries.length - 1] = { group: [...prev.group, ...entry.group], updates: true }; else entries.push(entry); }
   // Once the chat has gone quiet its latest message does not hide in a collapsed group: a final report after a run of updates
   // stays in full view. While work goes on, the updates still flying in stay collapsed.
   const tail = entries.at(-1);
@@ -539,12 +540,45 @@ export function Inbox(props: InboxProps) {
       {warm && !next.includes(warm.threadId) && <WarmChat key={warm.threadId} {...warm} />}
       {!selected && <InboxChat {...props} contactsHidden threadId={undefined} />}
       {/* A fixed DOM order: React moves a keyed child that changes place, and a moved scroller reads scrollTop 0 until its offset is put back. */}
-      {[...next].sort().map(id => <Activity key={id} mode={id === selected || voiceBusy.includes(id) ? 'visible' : 'hidden'}><div inert={id !== selected} className={`h-full ${id === selected ? '' : 'hidden'}`}><KeptChat {...props} threadId={id} contactsHidden /></div></Activity>)}
+      {[...next].sort().map(id => <Activity key={id} mode={id === selected || voiceBusy.includes(id) ? 'visible' : 'hidden'}><div inert={id !== selected} className={`h-full ${id === selected ? '' : 'hidden'}`}><KeptChat {...props} threadId={id} watching={id === selected} contactsHidden /></div></Activity>)}
     </div>
   </div>;
 }
+// Compare the turn's own timestamp with the periods the owner was watching. A
+// delayed query can deliver turns from both sides of a focus or thread change.
+function useChatViewingPeriods(watching: boolean) {
+  const periods = useRef<{ from: number; until?: number }[]>([]);
+  useLayoutEffect(() => {
+    if (!watching) return;
+    let active: { from: number; until?: number } | undefined;
+    const stop = () => {
+      if (!active) return;
+      active.until = Date.now();
+      active = undefined;
+    };
+    const sync = () => {
+      if (document.visibilityState !== 'visible' || !document.hasFocus()) { stop(); return; }
+      if (!active) {
+        active = { from: Date.now() };
+        periods.current.push(active);
+      }
+    };
+    window.addEventListener('focus', sync);
+    window.addEventListener('blur', stop);
+    document.addEventListener('visibilitychange', sync);
+    sync();
+    return () => {
+      stop();
+      window.removeEventListener('focus', sync);
+      window.removeEventListener('blur', stop);
+      document.removeEventListener('visibilitychange', sync);
+    };
+  }, [watching]);
+  return periods;
+}
+
 const KeptChat = memo(InboxChat);
-function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, toolbarTargets, threadId }: InboxProps & { threadId?: string }) {
+function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, toolbarTargets, threadId, watching = false }: InboxProps & { threadId?: string; watching?: boolean }) {
   const rpc = useRpc<AgentHubRpcContract>(), sdk = useSdk(), { refresh } = experimental_useRpcRefresh(), panel = experimental_useAppPanel();
   const refreshNow = useRef(refresh); refreshNow.current = refresh;
   const sharedRefresh = useCallback(() => refreshNow.current(), []);
@@ -1447,7 +1481,11 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const unreadCount = items.filter(isUnread).length;
   // The contact's badge also counts unread messages older than the loaded pages; without this the button would never lead to them.
   const unreadOlder = shown.at(-1)?.nextCursor ? Math.max(0, current.unread - ('questions' in current ? current.questions ?? 0 : 0) - items.filter(item => isUnread(item) && item.kind !== 'for_me').length) : 0;
-  const historyGroups = useMemo(() => { const entries = conversation(groupItems(chatItems), !!shown.at(-1)?.nextCursor, [], !working, fullTail.current, preferences?.groupBackgroundUpdates !== false, mark.current).entries, last = entries.at(-1); fullTail.current = last && !last.updates && !last.part && last.group.length === 1 && last.group[0]!.kind === 'update' ? last.group[0]!.id : null; return entries; }, [chatItems, pages, loadedPages, depth, working, preferences?.groupBackgroundUpdates, mark.current]);
+  const viewingPeriods = useChatViewingPeriods(watching && !bbChat && !transcript);
+  const inlineUpdates = useMemo(() => new Set(chatItems.filter(item => item.kind === 'update' &&
+    viewingPeriods.current.some(period => item.createdAt >= period.from && item.createdAt < (period.until ?? Infinity)),
+  ).map(item => item.id)), [chatItems, viewingPeriods]);
+  const historyGroups = useMemo(() => { const entries = conversation(groupItems(chatItems), !!shown.at(-1)?.nextCursor, [], !working, fullTail.current, preferences?.groupBackgroundUpdates !== false, mark.current, inlineUpdates).entries, last = entries.at(-1); fullTail.current = last && !last.updates && !last.part && last.group.length === 1 && last.group[0]!.kind === 'update' ? last.group[0]!.id : null; return entries; }, [chatItems, inlineUpdates, pages, loadedPages, depth, working, preferences?.groupBackgroundUpdates, mark.current]);
   // The robot walks at the end of the chat unless the last card is itself a pending owner message (its robot is the one);
   // cards further up carry none (ItemCard's live).
   const lastPending = (() => { const entry = historyGroups.at(-1); return !!entry && entry.part !== 'answer' && entry.group.some(item => item.dismissedAt === null && ((item.kind === 'mine' && (item.status === 'waiting' || item.status === 'deferred')) || (item.kind === 'update' && item.status === 'waiting'))); })();

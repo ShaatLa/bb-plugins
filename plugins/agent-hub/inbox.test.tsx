@@ -2875,3 +2875,67 @@ describe('the first Spawn Gate brief', () => {
   });
 
 });
+
+it('keeps new background turns inline only if the owner was watching when they started', async () => {
+  const started = Date.now();
+  let now = started, focused = true;
+  vi.spyOn(Date, 'now').mockImplementation(() => now);
+  vi.spyOn(document, 'hasFocus').mockImplementation(() => focused);
+  const two = { ...one, threadId: 'thr_two', threadTitle: 'Two' };
+  const update = (id: string, offset: number): Item => ({
+    ...base, id: `ans_${id}`, kind: 'update', question: '', answer: id, asks: false,
+    createdAt: started + offset, updatedAt: started + offset, answeredAt: started + offset,
+    answerSeq: null, questionSeq: null, turnId: null,
+  });
+  const first = update('older_first', -2000), second = update('older_second', -1000);
+  let rows = [second, first];
+  const { slot, recipients } = setup({
+    recipients: [one, two],
+    list: ({ threadId }: { threadId?: string }) => ({
+      items: threadId === two.threadId ? [{ ...base, threadId: two.threadId, question: 'Other chat' }] : rows,
+      nextCursor: null,
+    }),
+  });
+  const load = async () => { await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); }); };
+  const row = (id: string) => slot.getByRole('list', { name: 'History' }).querySelector(`[data-history-ids~="ans_${id}"]`);
+  const grouped = (id: string) => !!row(id)?.querySelector('[data-update-group]');
+  fireEvent.click(await recipients.findByRole('option', { name: /One/ }));
+  await waitFor(() => expect(row('older_first')).toBeTruthy());
+
+  now = started + 100;
+  rows = [update('seen_first', 100), ...rows];
+  await load();
+  await waitFor(() => expect(row('seen_first')).toBeTruthy());
+  expect(grouped('older_first')).toBe(true);
+  expect(grouped('seen_first')).toBe(false);
+
+  now = started + 200;
+  focused = false;
+  fireEvent(window, new Event('blur'));
+  rows = [update('while_blurred_second', 400), update('while_blurred_first', 300), ...rows];
+  now = started + 500;
+  focused = true;
+  fireEvent(window, new Event('focus'));
+  now = started + 600;
+  rows = [update('seen_after_focus', 600), ...rows];
+  await load();
+  await waitFor(() => expect(row('seen_after_focus')).toBeTruthy());
+  expect(grouped('while_blurred_first')).toBe(true);
+  expect(grouped('while_blurred_second')).toBe(true);
+  expect(grouped('seen_after_focus')).toBe(false);
+
+  now = started + 700;
+  fireEvent.click(recipients.getByRole('option', { name: /Two/ }));
+  await slot.findByText('Other chat');
+  rows = [update('other_chat_second', 900), update('other_chat_first', 800), ...rows];
+  now = started + 1000;
+  fireEvent.click(recipients.getByRole('option', { name: /One/ }));
+  now = started + 1100;
+  rows = [update('seen_after_return', 1100), ...rows];
+  await load();
+  await waitFor(() => expect(row('seen_after_return')).toBeTruthy());
+  expect(grouped('other_chat_first')).toBe(true);
+  expect(grouped('other_chat_second')).toBe(true);
+  expect(grouped('seen_first')).toBe(false);
+  expect(grouped('seen_after_return')).toBe(false);
+});
