@@ -12,7 +12,7 @@ export const SPAWN_GATE_PLUGIN_ID = "spawn-gate";
 const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin" && caller.pluginId === SPAWN_GATE_PLUGIN_ID;
 
 /** The path of a role write, as the card history names it. */
-export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC";
+export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool";
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string };
@@ -29,7 +29,7 @@ function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: s
  * Write a role. A lead takes the card's one current-lead slot: the incumbent, whatever its session is doing, is marked a former lead
  * (it keeps the role) and the transfer is logged on the card, all in the caller's transaction. The partial unique index backs the invariant.
  */
-function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext): LeadTransfer | null {
+function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext, previous?: string | null): LeadTransfer | null {
   if (role !== LEAD_ROLE) { setRole(db, task, threadId, role); return null; }
   const incumbent = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId);
   if (incumbent) db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
@@ -37,9 +37,19 @@ function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: strin
   if (!incumbent) return null;
   context.store.createComment({
     taskId: task.id, threadId, kind: "system", authorName: "Work Board",
-    body: `Lead replaced on ${task.key}: @thread:${incumbent.thread_id} is now a former lead, @thread:${threadId} is the active lead (by ${context.actor}, ${context.path})`,
+    body: `Lead replaced on ${task.key}: @thread:${incumbent.thread_id} is now a former lead, @thread:${threadId} is the active lead${previous === undefined ? "" : ` (was ${previous ?? "unassigned"})`} (by ${context.actor}, ${context.path})`,
   });
   return { taskId: task.id, taskKey: task.key, previousThreadId: incumbent.thread_id, successorThreadId: threadId };
+}
+
+/** Apply a validated native-tool write and record it in the same transaction. */
+export function writeAgentRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, previous: string | null, role: string | null, context: RoleWriteContext): LeadTransfer | null {
+  const transfer = writeRole(db, task, threadId, role, context, previous);
+  if (!transfer) context.store.createComment({
+    taskId: task.id, threadId, kind: "system", authorName: "Work Board",
+    body: `Session role on ${task.key}: @thread:${threadId} changed from ${previous ?? "none"} to ${role ?? "none"} (by ${context.actor}, ${context.path})`,
+  });
+  return transfer;
 }
 
 /**

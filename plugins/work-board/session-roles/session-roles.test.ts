@@ -577,3 +577,81 @@ describe("session roles", () => {
     });
   });
 });
+
+describe("native self and lead role writes", () => {
+  const tool = "work_board_set_card_session_role";
+  it("uses the host caller, fills an empty attachment and makes retries read-only", async () => {
+    const f = await setup();
+    try {
+      const key = "EXA-1";
+      const caller = "thr_example";
+      const invoke = (role: string | null, threadId?: string) =>
+        f.harness.callAgentTool(tool, { key, role, ...(threadId ? { threadId } : {}) }, { threadId: caller } as never);
+      await f.ok("attach", key, "--thread", caller);
+      await f.ok("attach", key, "--thread", "thr_other");
+      expect(await f.harness.callAgentTool(tool, { key, role: "qa" })).toSatisfy(refused);
+      expect(await invoke("qa", "thr_other")).toSatisfy(refused);
+      expect(text(await invoke("qa", caller))).toContain("Omit threadId");
+      expect(text(await invoke("qa"))).toContain("now has role qa");
+      expect(text(await invoke("qa"))).toContain("already has role qa");
+      expect(await invoke("reader")).toSatisfy(refused);
+      expect(await invoke(null)).toSatisfy(refused);
+      expect(f.roles(key)).toEqual([{ thread_id: caller, role: "qa" }, { thread_id: "thr_other", role: null }]);
+      const rows = f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Session role on%'").all(f.taskId(key));
+      expect(rows).toEqual([{ body: expect.stringContaining("changed from none to qa (by thr_example, self role tool)") }]);
+      expect(f.notified()).toEqual([]);
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it("preserves the occupied slot and lets the current lead correct, transfer and clear it", async () => {
+    const f = await setup();
+    try {
+      const key = "EXA-1";
+      const lead = "thr_example";
+      const successor = "thr_successor";
+      const reader = "thr_reader";
+      for (const id of [lead, successor, reader]) await f.ok("attach", key, "--thread", id);
+      const invoke = (caller: string, role: string | null, target?: string) =>
+        f.harness.callAgentTool(tool, { key, role, ...(target ? { threadId: target } : {}) }, { threadId: caller } as never);
+      expect(await invoke(lead, "lead")).not.toSatisfy(refused);
+      f.hosts.set(lead, "missing");
+      expect(await invoke(successor, "lead")).toSatisfy(refused);
+      f.hosts.delete(lead);
+      expect(await invoke(lead, "critic", successor)).not.toSatisfy(refused);
+      expect(await invoke(lead, "reader", successor)).not.toSatisfy(refused);
+      expect(await invoke(lead, "lead", successor)).not.toSatisfy(refused);
+      expect(f.leads(key)).toEqual([{ thread_id: lead, historical_lead: 1 }, { thread_id: successor, historical_lead: 0 }]);
+      expect(f.history(key)).toEqual([expect.stringContaining("(was reader) (by thr_example, lead role tool)")]);
+      expect(f.notified()).toEqual([{ threadId: lead, text: expect.stringContaining("thr_successor") }]);
+      expect(await invoke(lead, "lead")).toSatisfy(refused);
+      expect(await invoke(lead, "qa", reader)).toSatisfy(refused);
+      f.hosts.set(lead, { archivedAt: "2026-01-01T00:00:00Z" });
+      expect(await invoke(successor, "lead", lead)).toSatisfy(refused);
+      expect(await invoke(successor, null, successor)).not.toSatisfy(refused);
+      expect(await invoke(reader, "lead")).not.toSatisfy(refused);
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+
+  it("refuses a concurrent target correction while the host read was pending", async () => {
+    const f = await setup();
+    try {
+      const key = "EXA-1";
+      const target = "thr_example";
+      const taskId = f.taskId(key);
+      await f.ok("attach", key, "--thread", target);
+      let resolveHost!: (value: ReturnType<typeof makeThreadResponse>) => void;
+      f.harness.sdk.stub("threads.get", () => new Promise<ReturnType<typeof makeThreadResponse>>((resolve) => { resolveHost = resolve; }));
+      const pending = f.harness.callAgentTool(tool, { key, role: "qa" }, { threadId: target } as never);
+      await owner(f, taskId, target, "planner");
+      resolveHost(makeThreadResponse({ id: target }));
+      expect(await pending).toSatisfy(refused);
+      expect(f.roles(key)).toEqual([{ thread_id: target, role: "planner" }]);
+    } finally {
+      await f.harness.dispose();
+    }
+  });
+});
