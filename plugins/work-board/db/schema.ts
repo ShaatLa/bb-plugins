@@ -1573,6 +1573,17 @@ export const MIGRATIONS = [
      updated_at TEXT NOT NULL,
      PRIMARY KEY (task_id, key)
    );`,
+  `CREATE TABLE git_manual_syncs (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     started_at INTEGER NOT NULL,
+     caller_kind TEXT NOT NULL,
+     thread_id TEXT,
+     PRIMARY KEY (project_id, started_at)
+   );
+   CREATE TABLE git_card_refreshes (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     started_at INTEGER NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

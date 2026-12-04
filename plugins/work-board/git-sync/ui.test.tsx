@@ -111,7 +111,7 @@ it.each(["main", "side"])("orders PRs newest first by merge date in the %s task 
     f.project.id, gitSyncConfigSchema.parse({ repositories: ["example/service"] }),
   );
   await f.rpc.linkPr!({ taskId: f.task.id, url: "https://github.com/example/service/pull/42" });
-  await f.rpc.syncGit!({ projectId: f.project.id });
+  await gitSyncService(f.bb, f.store).syncProject(f.project.id, true);
   const { links: [base] } = tasksRpcContract.listPrLinks.output.parse(
     await f.rpc.listPrLinks!({ taskId: f.task.id }),
   );
@@ -1051,6 +1051,8 @@ it.each(["main", "side"])(
       await pendingSync;
       return originalSync(input);
     };
+    const config = createGitSyncStore(f.bb.storage.database());
+    config.setConfig(f.project.id, { ...config.config(f.project.id), enabled: true });
     const syncButton = section.getByRole("button", { name: "Sync PRs" });
     fireEvent.click(syncButton);
     expect(syncButton.getAttribute("aria-busy")).toBe("true");

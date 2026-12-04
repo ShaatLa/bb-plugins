@@ -157,7 +157,7 @@ describe("Done gate: card that delivers PRs (path A)", () => {
     const f = fixture();
     f.addLink(12);
     f.approve(12, H1, "thr_reviewer");
-    expect(f.gate().refusal).toContain("PR state for owner/repo#12 is unknown or stale; run bb work-board sync --project EXA and retry");
+    expect(f.gate().refusal).toContain("PR state for owner/repo#12 is unknown or stale; run bb work-board pr refresh EXA-1 and retry");
     const old = new Date(Date.now() - 3_600_000).toISOString();
     f.addSnapshot(12, { state: "open", observedAt: old });
     expect(f.gate().refusal).toContain("unknown or stale");
@@ -507,7 +507,7 @@ describe("Done gate: authors are positive evidence, not shared checkouts", () =>
   /** The database as the previous release left it: checkout-only author marks, and none of the new evidence. */
   const legacy = (f: ReturnType<typeof fixture>, identity: string, threads: string[]) => {
     f.db.exec("DELETE FROM pr_author_evidence");
-    f.db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 12);
+    f.db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 13);
     for (const thread of threads) f.db.prepare("INSERT INTO pr_author_threads(project_id, identity, thread_id, first_seen_at) VALUES (?, ?, ?, '2026-12-01T00:00:00.000Z')").run(f.project.id, identity, thread);
     f.db.prepare("INSERT INTO review_gate_decisions(at, task_id, mover, path, result, detail) VALUES ('2026-12-01T00:00:00.000Z', ?, ?, 'A', 'refused', '{\"old\":true}')").run(f.task.id, MOVER);
   };

@@ -1159,7 +1159,11 @@ export function registerTasksCli(
           const result = await domain.releaseClaim(tasksRpcContract.releaseClaim.input.parse({ projectId: project.id, name: input.positionals.name, value: Number(input.positionals.value), reason: input.options.reason }));
           return input.options.json ? JSON.stringify(result) : `Released ${result.claim.rendered}`;
         }); } }),
-        sync: cliCommand({ summary: "Refresh read-only GitHub PR, CI and merge state", options: { project: REQUIRED_PROJECT_OPTION, json: JSON_OPTION }, run(input, ctx) { return guard(async () => { const project = await requiredProject(domain, ctx, input.options.project); const result = await domain.syncGit({ projectId: project.id }); return input.options.json ? JSON.stringify(result) : `Checked ${result.checked} PRs${result.errors.length ? `\n${result.errors.join("\n")}` : ""}`; }); } }),
+        sync: cliCommand({
+          summary: "Show how to refresh a card or sync a project as its manager",
+          options: { project: { ...REQUIRED_PROJECT_OPTION, required: false }, json: JSON_OPTION },
+          run() { return guard(async () => { throw new CliError("Use bb work-board pr refresh KEY for a card. Managers use the work_board_sync_project tool for a whole tracker."); }); },
+        }),
         config: groupCommand("config", "Read or change one project setting at a time", [
           ["get", "Show one project setting, or all of them"],
           ["set", "Change one project setting"],
@@ -1214,7 +1218,19 @@ export function registerTasksCli(
           },
         }),
         "git-config": cliCommand({ summary: "Show or replace project Git/PR configuration from JSON", options: { project: REQUIRED_PROJECT_OPTION, file: { type: "string", description: "JSON configuration file on the invoking machine" }, machine: MACHINE_OPTION, json: JSON_OPTION }, run(input, ctx) { return guard(async () => { const project = await requiredProject(domain, ctx, input.options.project); if (input.options.file) { const hostId = await resolveClientHostId(bb, domain, input.options.machine, ctx); const text = await readTextOption(bb, ctx, hostId, undefined, input.options.file); return JSON.stringify(await domain.setGitSyncConfig(tasksRpcContract.setGitSyncConfig.input.parse({ projectId: project.id, config: JSON.parse(text ?? "") }))); } return JSON.stringify(await domain.getGitSyncConfig({ projectId: project.id })); }); } }),
-        pr: groupCommand("pr", "Manage persistent task-to-PR links and wait for PR CI", [["link", "Link/confirm a PR"], ["list", "Show PR, CI and merge state"], ["unlink", "Exclude a PR from rediscovery"], ["events", "Show a card's PR lifecycle messages and their delivery"], ["wait --url URL", "Block until the PR head's required checks settle (exit 0 green, 1 red, 2 cancelled/superseded, 3 no verdict)"]]),
+        pr: groupCommand("pr", "Manage persistent task-to-PR links and wait for PR CI", [["link", "Link/confirm a PR"], ["list", "Show PR, CI and merge state"], ["refresh", "Refresh linked PR snapshots on a card"], ["unlink", "Exclude a PR from rediscovery"], ["events", "Show a card's PR lifecycle messages and their delivery"], ["wait --url URL", "Block until the PR head's required checks settle (exit 0 green, 1 red, 2 cancelled/superseded, 3 no verdict)"]]),
+        "pr refresh": cliCommand({
+          summary: "Refresh each eligible PR already linked to a card",
+          positionals: [{ name: "key", description: "Task key or ID", required: true }],
+          options: { json: JSON_OPTION },
+          run(input) { return guard(async () => {
+            const task = await resolveTask(domain, input.positionals.key);
+            const result = await domain.refreshCardPrs({ taskId: task.id });
+            return input.options.json ? JSON.stringify(result) : result.links.map((link) =>
+              link.status === "refreshed" ? `${link.url}  ${link.state}  ${link.observedAt}` : `${link.url}  ${link.status}  ${link.reason}`,
+            ).join("\n") || "No linked PRs.";
+          }); },
+        }),
         "pr wait": cliCommand({
           summary: "Block until every required check of a PR head settles; exit 0 green, 1 red, 2 cancelled or superseded, 3 no verdict",
           options: {

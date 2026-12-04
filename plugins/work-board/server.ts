@@ -73,6 +73,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerSessionRoleAuthorizeTool(bb, store);
   registerCardSessionRoleTool(bb, store);
   registerPlanExemptionAuthorizeTool(bb, store);
+  gitSyncService(bb, store).registerManagerTool();
   // Read when a provider session starts, so only threads started or resumed after install see it.
   bb.agents.contributeInstructions(({ projectId }) =>
     store.tasks.listProjects().some((project) => project.linkedBbProjectId === projectId)

@@ -157,7 +157,6 @@ export function evaluateReviewGate(db: Database, input: GateInput): GateResult {
     if (entry.link && unexcluded.filter((link) => link.number === entry.number).length > 1)
       problems.push(`two linked PRs share #${entry.number}; unlink one, or the owner can move the card`);
 
-  const prefix = task.key.slice(0, task.key.lastIndexOf("-"));
   const lines: string[] = [];
   const clauses: string[] = [];
   const prDetails: unknown[] = [];
@@ -197,7 +196,7 @@ export function evaluateReviewGate(db: Database, input: GateInput): GateResult {
       qualifying: qualifying.map((row) => row.id),
     });
     if (head === null) {
-      lines.push(`- PR state for ${name} is unknown or stale; run bb work-board sync --project ${prefix} and retry, or ${OWNER_MOVE}`);
+      lines.push(`- PR state for ${name} is unknown or stale; run bb work-board pr refresh ${task.key} and retry, or ${OWNER_MOVE}`);
     } else if (!qualifying.length) {
       const { reasons, reader } = proxyReasons(approvals.map((row) => row.evidence), ineligible);
       const own = [...new Set(approvals.filter((row) => selfRecorded(row.evidence)).map((row) => row.evidence.thread!))];

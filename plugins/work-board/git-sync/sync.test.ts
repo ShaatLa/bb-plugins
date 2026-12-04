@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
-import { gitSyncService } from "./service";
+import { createGitSyncService, gitSyncService } from "./service";
 import { createGithubClient, GithubError } from "./github";
 import { gitSyncConfigSchema, observationTtl, prIdentity, prSnapshotSchema, settledSpreadMs } from "../shared/git-sync";
 import {
@@ -708,6 +708,10 @@ it("retains terminal merge history without polling old merged PRs, while explici
   await f.service.syncProject(f.project.id);
   await f.service.syncProject(f.project.id);
   expect(f.client.snapshot).toHaveBeenCalledTimes(1);
+  await f.service.handlers.setGitSyncConfig({
+    projectId: f.project.id,
+    config: gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true }),
+  });
   await f.service.handlers.syncGit({ projectId: f.project.id });
   expect(f.client.snapshot).toHaveBeenCalledTimes(2);
 });
@@ -870,7 +874,7 @@ it("abandons a sync run that hangs so later syncs are not blocked", async () => 
     await vi.advanceTimersByTimeAsync(4 * 60_000);
     await expect(first).resolves.toMatchObject({ checked: 0, errors: [expect.stringContaining("timed out during title discovery")] });
     expect(f.harness.logEntries).toContainEqual(expect.objectContaining({ level: "warn", message: expect.stringContaining("during title discovery") }));
-    vi.useRealTimers();
+    await vi.advanceTimersByTimeAsync(6 * 60_000);
     await expect(f.service.handlers.syncGit({ projectId: f.project.id })).resolves.toMatchObject({ errors: [] });
   } finally {
     vi.useRealTimers();
@@ -1771,4 +1775,182 @@ it("refreshes merged PRs with excluded bases on the settled interval", () => {
   expect(observationTtl({ ...observation, baseBranch: "process" }, config, now)).toBe(3_600_000);
   expect(observationTtl({ ...observation, baseBranch: "main" }, config, now)).toBe(300_000);
   expect(observationTtl({ ...observation, baseBranch: "" }, config, now)).toBe(300_000);
+});
+
+it("refreshes only the card's existing links and lets Done see the newly merged PR", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-11-11T12:00:00Z"));
+  const f = setup(2);
+  const db = f.bb.storage.database();
+  const data = createGitSyncStore(db);
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service", "example/other"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42, 43, 44, 45, 46]);
+  await linkAll(f, [77], f.tasks[1]!.id);
+  await f.service.handlers.linkPr({ taskId: f.task.id, url: snapshot("example/other", 47).url, role: "related", part: null });
+  await f.service.handlers.unlinkPr({ taskId: f.task.id, url: snapshot("example/service", 45).url });
+  data.setConfig(f.project.id, { ...config, repositories: ["example/service"], enabled: true });
+  for (const link of data.links(f.task.id)) data.saveSnapshot(f.project.id, link,
+    link.number === 43 ? merged(43, "2026-10-25T12:00:00Z") : snapshot(link.repository, link.number));
+  f.store.tasks.updateProject(f.project.id, { doneRequiresReview: "on" });
+  f.store.tasks.createComment({ taskId: f.task.id, kind: "agent", authorName: "Reviewer", body: "Approved",
+    evidence: { kind: "review", pr: 42, head: a, verdict: "approve", thread: "thr_reviewer", recordedByThread: "thr_reviewer" } });
+  // Only 42 delivers. The other links exercise refresh outcomes without adding delivery gates.
+  const delivery = data.links(f.task.id).find((link) => link.number === 42)!;
+  data.saveLink({ ...delivery, role: "delivers" });
+  vi.setSystemTime(new Date("2026-11-11T12:20:00Z"));
+  const attemptDone = () => f.harness.runCli(["update", f.task.key, "--status", "done"], { threadId: "thr_worker" });
+  const refusal = await attemptDone();
+  expect(refusal.exitCode).not.toBe(0);
+  expect(refusal.stderr).toContain("unknown or stale");
+  f.client.snapshot.mockImplementation(async (repository, number) => {
+    if (number === 46) throw new GithubError(503, "GitHub request failed (HTTP 503)");
+    if (number === 44) return { ...snapshot(repository, number), state: "closed" };
+    return merged(number, "2026-11-11T12:01:00Z");
+  });
+  const result = await f.harness.runCli(["pr", "refresh", f.task.key, "--json"], { threadId: "thr_worker" });
+  expect(result.exitCode, result.stderr).toBe(0);
+  expect(JSON.parse(result.stdout).links).toEqual(expect.arrayContaining([
+    expect.objectContaining({ url: snapshot().url, status: "refreshed", state: "merged" }),
+    expect.objectContaining({ url: snapshot("example/service", 44).url, status: "refreshed", state: "closed" }),
+    expect.objectContaining({ url: snapshot("example/service", 45).url, status: "skipped" }),
+    expect.objectContaining({ url: snapshot("example/service", 46).url, status: "failed" }),
+    expect.objectContaining({ url: snapshot("example/other", 47).url, status: "skipped" }),
+  ]));
+  expect(fetched(f).sort()).toEqual([42, 43, 44, 46]);
+  expect(f.client.discover).not.toHaveBeenCalled();
+  expect(data.snapshot(f.project.id, snapshot("example/service", 46)).snapshot?.state).toBe("open");
+  expect((await attemptDone()).exitCode).toBe(0);
+  expect(() => createGitSyncService(f.bb, f.store, f.client).handlers.refreshCardPrs({ taskId: f.task.id }))
+    .toThrow("2026-11-11T12:21:00.000Z");
+});
+
+it("waits for the scheduled observation before a card obtains a fresh snapshot of the same PR", async () => {
+  const f = setup(2);
+  const data = createGitSyncStore(f.bb.storage.database());
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42]);
+  data.setConfig(f.project.id, { ...config, enabled: true });
+  let finish!: (value: ReturnType<typeof snapshot>) => void;
+  let entered!: () => void;
+  const reading = new Promise<void>((resolve) => { entered = resolve; });
+  f.client.snapshot.mockImplementationOnce(() => {
+    entered();
+    return new Promise((resolve) => { finish = resolve; });
+  }).mockResolvedValueOnce(merged(42, new Date().toISOString()));
+  const scheduled = f.service.syncProject(f.project.id);
+  await reading;
+  const first = f.service.handlers.refreshCardPrs({ taskId: f.task.id });
+  const second = f.service.handlers.refreshCardPrs({ taskId: f.task.id });
+  expect(first).toBe(second);
+  expect(f.client.snapshot).toHaveBeenCalledTimes(1);
+  finish(snapshot());
+  await scheduled;
+  await expect(first).resolves.toMatchObject({ links: [{ status: "refreshed", state: "merged" }] });
+  expect(f.client.snapshot).toHaveBeenCalledTimes(2);
+  expect(data.snapshot(f.project.id, snapshot()).snapshot?.state).toBe("merged");
+});
+
+it("shares manual sync admission across the verified manager tool and client RPC", async () => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  const start = new Date("2026-11-11T12:00:00Z");
+  vi.setSystemTime(start);
+  const f = setup();
+  const db = f.bb.storage.database();
+  const data = createGitSyncStore(db);
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false, enabled: true });
+  data.setConfig(f.project.id, config);
+  const second = f.store.tasks.createProject({ prefix: "OTH", name: "Other", color: "blue" });
+  data.setConfig(second.id, config);
+  db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?)")
+    .run(f.project.id, "thr_manager", start.toISOString());
+  f.service.registerManagerTool();
+  const tool = (threadId?: string) => f.harness.callAgentTool("work_board_sync_project", { project: "ABC" }, { threadId } as never);
+  const rpc = (projectId = f.project.id) => f.harness.callRpc("syncGit", { projectId }, { experimental_caller: { kind: "client" } });
+  const cli = await f.harness.runCli(["sync", "--project", "ABC", "--json"], { threadId: "thr_manager" });
+  expect(cli.exitCode).not.toBe(0);
+  expect(cli.stderr).toContain("bb work-board pr refresh KEY");
+  expect(cli.stderr).toContain("work_board_sync_project");
+  await expect(tool()).resolves.toMatchObject({ isError: true });
+  await expect(tool("thr_worker")).resolves.toMatchObject({ isError: true });
+  const manager = tool("thr_manager");
+  await expect(manager).resolves.toContain('"checked":0');
+  await expect(rpc()).rejects.toThrow("2026-11-11T12:10:00.000Z");
+  await expect(rpc(second.id)).resolves.toMatchObject({ checked: 0 });
+  vi.setSystemTime(new Date("2026-11-11T12:10:00Z"));
+  const client = rpc();
+  await expect(rpc()).rejects.toThrow("2026-11-11T12:20:00.000Z");
+  await expect(client).resolves.toMatchObject({ checked: 0 });
+  expect(JSON.stringify(await tool("thr_manager"))).toContain("2026-11-11T12:20:00.000Z");
+  await expect(createGitSyncService(f.bb, f.store, f.client).handlers.syncGit({ projectId: f.project.id }))
+    .rejects.toThrow("2026-11-11T12:20:00.000Z");
+  expect(db.prepare("SELECT caller_kind, thread_id FROM git_manual_syncs WHERE project_id=? ORDER BY started_at").all(f.project.id)).toEqual([
+    { caller_kind: "manager_tool", thread_id: "thr_manager" },
+    { caller_kind: "client", thread_id: null },
+  ]);
+});
+
+it("stops a card refresh on a rate limit and keeps earlier successful observations", async () => {
+  const f = setup();
+  const data = createGitSyncStore(f.bb.storage.database());
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42, 43, 44]);
+  data.setConfig(f.project.id, { ...config, enabled: true });
+  f.client.snapshot.mockImplementation(async (repository, number) => {
+    if (number === 43) throw new GithubError(429, "GitHub rate limit: retry later");
+    return snapshot(repository, number);
+  });
+  const result = await f.service.handlers.refreshCardPrs({ taskId: f.task.id });
+  expect(result.links).toMatchObject([
+    { status: "refreshed", url: snapshot().url },
+    { status: "deferred", reason: "GitHub rate limit: retry later" },
+    { status: "deferred", reason: "GitHub rate limit: retry later" },
+  ]);
+  expect(fetched(f)).toEqual([42, 43]);
+  expect(data.snapshot(f.project.id, snapshot()).snapshot?.state).toBe("open");
+});
+
+it("reads other due PRs while a targeted identity is in flight, then retries it if expedited", async () => {
+  const f = setup(2);
+  const data = createGitSyncStore(f.bb.storage.database());
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42]);
+  f.service.remember(f.tasks[1]!.id, snapshot("example/service", 43).url, "environment");
+  data.setConfig(f.project.id, { ...config, enabled: true });
+  let fail!: (error: Error) => void;
+  let entered!: () => void;
+  const otherRead = new Promise<void>((resolve) => { entered = resolve; });
+  f.client.snapshot.mockImplementationOnce(() => new Promise((_, reject) => { fail = reject; }))
+    .mockImplementation(async (repository, number) => {
+      if (number === 43) entered();
+      return snapshot(repository, number);
+    });
+  const card = f.service.handlers.refreshCardPrs({ taskId: f.task.id });
+  // An enabled tracker expedites a newly linked PR with no snapshot.
+  await linkAll(f, [42], f.tasks[2]!.id);
+  const scheduled = f.service.syncProject(f.project.id);
+  await otherRead;
+  expect(fetched(f)).toEqual([42, 43]);
+  fail(new GithubError(503, "GitHub request failed (HTTP 503)"));
+  await expect(card).resolves.toMatchObject({ links: [{ status: "failed" }] });
+  await expect(scheduled).resolves.toMatchObject({ checked: 2 });
+  expect(fetched(f)).toEqual([42, 43, 42]);
+});
+
+it("reports ineligible links without spending a card's cooldown", async () => {
+  const f = setup();
+  const data = createGitSyncStore(f.bb.storage.database());
+  const config = gitSyncConfigSchema.parse({ repositories: ["example/service"], titleDiscovery: false });
+  data.setConfig(f.project.id, config);
+  await linkAll(f, [42]);
+  const link = data.links(f.task.id)[0]!;
+  data.saveLink({ ...link, excluded: true });
+  data.setConfig(f.project.id, { ...config, enabled: true });
+  await expect(f.service.handlers.refreshCardPrs({ taskId: f.task.id })).resolves.toMatchObject({ links: [{ status: "skipped" }] });
+  expect(f.client.snapshot).not.toHaveBeenCalled();
+  data.saveLink(link);
+  await expect(f.service.handlers.refreshCardPrs({ taskId: f.task.id })).resolves.toMatchObject({ links: [{ status: "refreshed" }] });
 });

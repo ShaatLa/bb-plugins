@@ -1,4 +1,6 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import { managerOf } from "../queue/store";
+import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import { environmentPullRequests } from "./environment-prs";
 import { moveCardsToReview } from "./review-moves";
 import type { TasksApiStore } from "../api";
@@ -176,6 +178,77 @@ export function createGitSyncService(
     publishProjectPrs(task.projectId);
     return link;
   };
+  type Config = ReturnType<typeof data.config>;
+  async function queueRemoval(projectId: string, config: Config, snapshot: PrSnapshot, reader: GithubClient, current: () => boolean) {
+    // The timeline is read only when a known queue entry is gone, so ordinary polls cost no extra request.
+    const departure = config.enabled && prEventSettings(db, projectId).events === "on" ? queueDeparture(db, projectId, snapshot) : null;
+    // Undefined: no departure to report, which includes a paired merge-generated removal; null: the reason is unknown.
+    let removal: QueueRemoval | null | undefined;
+    if (departure) {
+      try {
+        const paired = reader.queueTimeline ? pairRemoval(await reader.queueTimeline(snapshot.repository, snapshot.number), departure.enqueuedAt, snapshot.observedAt) : null;
+        const merge = paired?.reason?.toLowerCase() === "merged";
+        removal = merge ? undefined : paired && { id: paired.id, createdAt: paired.createdAt, reason: paired.reason };
+        if (current() && removal && paired?.beforeCommit && reader.failedChecks && /^failed[ _]checks$/i.test(removal.reason ?? "")) {
+          // The rollup only adds detail: without it the message still carries the reason and the time.
+          try {
+            const failed = await reader.failedChecks(snapshot.repository, paired.beforeCommit);
+            if (failed) removal.failed = failed;
+            else bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: commit ${paired.beforeCommit} has no check rollup`);
+          } catch (error) {
+            if (error instanceof GithubDeferred) throw error;
+            bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: failed checks unreadable: ${errorMessage(error)}`);
+          }
+        }
+      } catch (error) {
+        // A deferred lookup is not an unknown reason: the whole PR read waits, so the departure is seen again next pass.
+        if (error instanceof GithubDeferred) throw error;
+        bb.log.warn(`Merge queue removal lookup for ${prIdentity(snapshot)} failed: ${errorMessage(error)}`);
+        removal = null;
+      }
+    }
+    return removal;
+  }
+
+  function saveObservation(projectId: string, config: Config, link: PrLink, snapshot: PrSnapshot,
+    previous: PrSnapshot | null, removal: QueueRemoval | null | undefined, renamed: (config: Config) => void) {
+    if (watchesDeploymentBase(config, snapshot.baseBranch) && !snapshot.coverage.length &&
+        snapshot.mergeSha && snapshot.mergeSha === previous?.mergeSha)
+      snapshot.coverage = previous.coverage.filter(({ workflow }) => config.postMergeWorkflows.includes(workflow));
+    const delivers = store.transaction(() => {
+      data.saveSnapshot(projectId, link, snapshot);
+      if (snapshot.repository !== link.repository) {
+        config = data.setConfig(projectId, {
+          ...config,
+          repositories: [...new Set(config.repositories.map((repo) => repo === link.repository ? snapshot.repository : repo))],
+        });
+        renamed(config);
+        publishProjectsChanged(bb, projectId);
+      }
+      return recordPrEvents(db, store.tasks, { projectId, config, snapshot, ...(removal !== undefined ? { removal } : {}) });
+    });
+    if (delivers) void events.drain();
+  }
+
+  // A read owns its project slot and PR identity until its result is committed or abandoned.
+  const activeReads = new Map<string, Map<string, Promise<void>>>();
+  const waitingTargets = new Map<string, number>();
+  const targetKey = (projectId: string, identity: string) => `${projectId} ${identity}`;
+  function claimRead(projectId: string, identity: string) {
+    const active = activeReads.get(projectId) ?? new Map<string, Promise<void>>();
+    if (active.has(identity) || active.size >= snapshotReads) return null;
+    let done!: () => void;
+    const completion = new Promise<void>((resolve) => { done = resolve; });
+    active.set(identity, completion);
+    activeReads.set(projectId, active);
+    return () => {
+      if (active.get(identity) !== completion) return;
+      active.delete(identity);
+      if (!active.size) activeReads.delete(projectId);
+      done();
+    };
+  }
+
   async function syncProject(
     projectId: string,
     force = false,
@@ -474,29 +547,53 @@ export function createGitSyncService(
         due.push({ link, tier: active ? (overdue ? 0 : 1) : overdue ? 2 : lead ? 3 : 4, order: dueAt, seen });
       }
       due.sort((left, right) => left.tier - right.tier || left.order - right.order);
-      type Read = { link: PrLink; seen: Seen | null; tier: number; previous: ReturnType<typeof data.snapshot>; lastAttemptAt: number | null; settled: boolean; outcome: Promise<{ snapshot: PrSnapshot } | { error: unknown }> };
+      type Read = { link: PrLink; seen: Seen | null; tier: number; previous: ReturnType<typeof data.snapshot>; lastAttemptAt: number | null; settled: boolean; release: () => void; outcome: Promise<{ snapshot: PrSnapshot } | { error: unknown }> };
       // Reads start up to SNAPSHOT_READS entries ahead of the one being committed; null is a requested PR that is no longer eligible.
       const reads = new Map<number, Read | null>(), finished = new Set<number>();
+      const delayedExpedited = new Set<string>();
       let started = 0;
       // At the hard deadline a read still waiting for GitHub keeps its attempt, as a timed-out read always has, so a hung PR does not lead
       // the next pass; a read that already has its result, or never got one, goes back uncharged.
       releaseReads = (abandoned) => {
         if (released) return;
         released = true;
-        for (const [index, read] of reads) if (read && !finished.has(index) && !(abandoned && !read.settled)) data.restoreAttempt(projectId, read.link, read.lastAttemptAt);
+        for (const [index, read] of reads) {
+          if (!read) continue;
+          if (!finished.has(index) && !(abandoned && !read.settled)) data.restoreAttempt(projectId, read.link, read.lastAttemptAt);
+          read.release();
+        }
       };
       const startReads = (from: number) => {
         while (started < due.length && started - from < snapshotReads && current() && Date.now() - startedAt < SYNC_BUDGET_MS) {
           const { link, seen, tier } = due[started]!;
           // The request was taken before the pass: read it only while it is still an eligible link of this configuration.
           if (tier === -1 && !data.linksForProject(projectId).some((item) => prIdentity(item) === prIdentity(link) && !item.excluded && config.repositories.includes(item.repository))) { reads.set(started++, null); continue; }
+          const identity = prIdentity(link);
           const previous = data.snapshot(projectId, link);
-          const lastAttemptAt = attempts.get(prIdentity(link))?.lastAttemptAt ?? null;
+          if (!force && previous.snapshot && previous.snapshot.observedAt !== seen?.observedAt && !previous.error) {
+            reads.set(started++, null);
+            continue;
+          }
+          // Let unrelated work use free slots. An expedited link goes to the tail once
+          // so its read is still tried if the ongoing card refresh never obtains an observation.
+          if (activeReads.get(projectId)?.has(identity) || waitingTargets.has(targetKey(projectId, identity))) {
+            if (tier !== -1) {
+              reads.set(started++, null);
+              continue;
+            }
+            if (delayedExpedited.has(identity)) break;
+            delayedExpedited.add(identity);
+            due.push(due.splice(started, 1)[0]!);
+            continue;
+          }
+          const release = claimRead(projectId, identity);
+          if (!release) break;
+          const lastAttemptAt = attempts.get(identity)?.lastAttemptAt ?? null;
           data.markAttempt(projectId, link);
           forcedWaiting.delete(`${projectId} ${prIdentity(link)}`);
           // An explicitly requested read is foreground from its first request to the last enrichment.
           const reader = tier === -1 ? urgent : client;
-          const entry = { link, seen, tier, previous, lastAttemptAt, settled: false } as Read;
+          const entry = { link, seen, tier, previous, lastAttemptAt, settled: false, release } as Read;
           entry.outcome = Promise.resolve().then(() => reader.snapshot(link.repository, link.number, config, previous.snapshot))
             .then((snapshot) => ({ snapshot }), (error: unknown) => ({ error }))
             .finally(() => { entry.settled = true; });
@@ -512,6 +609,12 @@ export function createGitSyncService(
       for (let index = 0; index < due.length; index++) {
         if (!current()) break;
         startReads(index);
+        while (!reads.has(index) && current() && Date.now() - startedAt < SYNC_BUDGET_MS) {
+          const active = activeReads.get(projectId);
+          if (!active?.size) break;
+          await Promise.race(active.values());
+          startReads(index);
+        }
         if (!reads.has(index)) {
           if (!cohort) deferred = due.length - index;
           break;
@@ -525,68 +628,14 @@ export function createGitSyncService(
           if ("error" in outcome) throw outcome.error;
           const snapshot = outcome.snapshot;
           if (!current()) break;
-          // The timeline is read only when a known queue entry is gone, so ordinary polls cost no extra request.
-          const departure = config.enabled && prEventSettings(db, projectId).events === "on" ? queueDeparture(db, projectId, snapshot) : null;
-          // Undefined: no departure to report, which includes a paired merge-generated removal; null: the reason is unknown.
-          let removal: QueueRemoval | null | undefined;
-          if (departure) {
-            try {
-              const paired = reader.queueTimeline ? pairRemoval(await reader.queueTimeline(snapshot.repository, snapshot.number), departure.enqueuedAt, snapshot.observedAt) : null;
-              const merge = paired?.reason?.toLowerCase() === "merged";
-              removal = merge ? undefined : paired && { id: paired.id, createdAt: paired.createdAt, reason: paired.reason };
-              if (removal && paired?.beforeCommit && reader.failedChecks && /^failed[ _]checks$/i.test(removal.reason ?? "")) {
-                // The rollup only adds detail: without it the message still carries the reason and the time.
-                try {
-                  const failed = await reader.failedChecks(snapshot.repository, paired.beforeCommit);
-                  if (failed) removal.failed = failed;
-                  else bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: commit ${paired.beforeCommit} has no check rollup`);
-                } catch (error) {
-                  if (error instanceof GithubDeferred) throw error;
-                  bb.log.warn(`Merge queue removal of ${prIdentity(snapshot)}: failed checks unreadable: ${errorMessage(error)}`);
-                }
-              }
-            } catch (error) {
-              // A deferred lookup is not an unknown reason: the whole PR read waits, so the departure is seen again next pass.
-              if (error instanceof GithubDeferred) throw error;
-              bb.log.warn(`Merge queue removal lookup for ${prIdentity(snapshot)} failed: ${errorMessage(error)}`);
-              removal = null;
-            }
-            if (!current()) break;
-          }
-          if (
-            watchesDeploymentBase(config, snapshot.baseBranch) &&
-            !snapshot.coverage.length &&
-            snapshot.mergeSha &&
-            snapshot.mergeSha === previous.snapshot?.mergeSha
-          )
-            snapshot.coverage = previous.snapshot.coverage.filter((value) =>
-              config.postMergeWorkflows.includes(value.workflow),
-            );
-          let delivers = false;
-          store.transaction(() => {
-            data.saveSnapshot(projectId, link, snapshot);
-            if (snapshot.repository !== link.repository) {
-              config = data.setConfig(projectId, {
-                ...config,
-                repositories: [
-                  ...new Set(
-                    config.repositories.map((repository) =>
-                      repository === link.repository
-                        ? snapshot.repository
-                        : repository,
-                    ),
-                  ),
-                ],
-              });
-              fingerprint = JSON.stringify(config);
-              if (cohort) cohort.fingerprint = fingerprint;
-              data.attempted(projectId);
-              publishProjectsChanged(bb, projectId);
-            }
-            delivers = recordPrEvents(db, store.tasks, { projectId, config, snapshot, ...(removal !== undefined ? { removal } : {}) });
+          const removal = await queueRemoval(projectId, config, snapshot, reader, current);
+          if (!current()) break;
+          saveObservation(projectId, config, link, snapshot, previous.snapshot, removal, (saved) => {
+            config = saved;
+            fingerprint = JSON.stringify(saved);
+            if (cohort) cohort.fingerprint = fingerprint;
+            data.attempted(projectId);
           });
-          // Messages go out while the pass reads the next PRs; the drain chain runs one drain at a time.
-          if (delivers) void events.drain();
           if (current())
             for (const id of moveCardsToReview(db, store, projectId, snapshot, linksByPr.get(prIdentity(link)) ?? [])) publishTasksChanged(bb, id, projectId);
           const { observedAt: _previousObservedAt, ...oldVisible } = previous.snapshot ?? { observedAt: undefined };
@@ -622,6 +671,8 @@ export function createGitSyncService(
           if (!(error instanceof GithubError) && !previous.error) bb.log.warn(`PR read of ${link.repository}#${link.number} failed: ${errorMessage(error)}${error instanceof Error && error.cause ? `: ${errorMessage(error.cause)}` : ""}`);
           data.fail(projectId, link, message);
           errors.push(message);
+        } finally {
+          if (finished.has(index)) read.release();
         }
       }
       // Reads started ahead of a stop were never committed: they keep their place, uncharged.
@@ -668,6 +719,146 @@ export function createGitSyncService(
       followUp(projectId);
     }
   }
+  type RefreshResult = z.output<typeof tasksRpcContract.refreshCardPrs.output>;
+  const cardRefreshes = new Map<string, Promise<RefreshResult>>();
+  function refreshCardPrs(taskId: string): Promise<RefreshResult> {
+    const existing = cardRefreshes.get(taskId);
+    if (existing) return existing;
+    const { projectId } = requireTask(taskId);
+    let config = data.config(projectId);
+    if (!config.enabled) throw new Error("Git/PR sync is disabled for this project");
+    const links = [...new Map(data.links(taskId).map((link) => [prIdentity(link), link])).values()];
+    const skipped = (link: PrLink) => link.excluded ? "Link is excluded" :
+      !config.repositories.includes(link.repository) ? "Repository is not configured" : null;
+    if (links.every(skipped))
+      return Promise.resolve({ links: links.map((link) => ({ url: link.url, status: "skipped", reason: skipped(link)! })) });
+    db.transaction(() => {
+      const now = Date.now();
+      const last = db.prepare<[string], { started_at: number }>("SELECT started_at FROM git_card_refreshes WHERE task_id=?").get(taskId);
+      const next = last && last.started_at + 60_000;
+      if (next && now < next) throw new Error(`Next card refresh allowed at ${new Date(next).toISOString()}`);
+      db.prepare<[string, number]>("INSERT INTO git_card_refreshes VALUES (?, ?) ON CONFLICT(task_id) DO UPDATE SET started_at=excluded.started_at").run(taskId, now);
+    })();
+
+    const run = new AbortController();
+    const timer = setTimeout(() => run.abort(), 45_000);
+    const signal = AbortSignal.any([controller.signal, run.signal]);
+    const reader = clientOverride ?? github.withSignal(signal, "foreground");
+    const current = () => !signal.aborted && store.tasks.getTask(taskId)?.projectId === projectId &&
+      JSON.stringify(data.config(projectId)) === JSON.stringify(config);
+    let stop!: () => void;
+    const aborted = new Promise<undefined>((resolve) => { stop = () => resolve(undefined); });
+    if (signal.aborted) stop();
+    else signal.addEventListener("abort", stop, { once: true });
+    let pause: string | undefined;
+    const ordered: RefreshResult["links"] = [];
+    let cursor = 0;
+    const refresh = async (link: PrLink): Promise<RefreshResult["links"][number]> => {
+      const { url } = link;
+      const identity = prIdentity(link);
+      const eligible = () => config.repositories.includes(link.repository) &&
+        data.links(taskId).some((item) => prIdentity(item) === identity && !item.excluded);
+      const skipReason = skipped(link);
+      if (skipReason) return { url, status: "skipped", reason: skipReason };
+      const key = targetKey(projectId, identity);
+      waitingTargets.set(key, (waitingTargets.get(key) ?? 0) + 1);
+      let release: (() => void) | null = null;
+      try {
+        while (!pause && current() && !(release = claimRead(projectId, identity))) {
+          const active = activeReads.get(projectId)!;
+          await Promise.race([aborted, active.get(identity) ?? Promise.race(active.values())]);
+        }
+      } finally {
+        const waiting = waitingTargets.get(key)! - 1;
+        if (waiting) waitingTargets.set(key, waiting);
+        else waitingTargets.delete(key);
+      }
+      const deferred = (reason: string) => ({ url, status: "deferred" as const, reason });
+      try {
+        if (pause) return deferred(pause);
+        if (!release || !current()) return deferred("Refresh timed out or the card or Git settings changed");
+        if (!eligible()) return { url, status: "skipped", reason: "Link is no longer eligible" };
+        const previous = data.snapshot(projectId, link).snapshot;
+        const snapshot = await Promise.race([aborted, reader.snapshot(link.repository, link.number, config, previous)]);
+        if (!snapshot || !current()) return deferred("Refresh timed out or the card or Git settings changed");
+        const removal = await Promise.race([aborted, queueRemoval(projectId, config, snapshot, reader, current)]);
+        if (!current()) return deferred("Refresh timed out or the card or Git settings changed");
+        if (!eligible()) return { url, status: "skipped", reason: "Link is no longer eligible" };
+        saveObservation(projectId, config, link, snapshot, previous, removal, (saved) => { config = saved; });
+        const linked = data.linksForProject(projectId);
+        const affected = linked.filter((item) => prIdentity(item) === prIdentity(snapshot) && !item.excluded);
+        for (const id of moveCardsToReview(db, store, projectId, snapshot, affected)) publishTasksChanged(bb, id, projectId);
+        if (snapshot.headSha !== previous?.headSha || snapshot.baseSha !== previous?.baseSha) publishPrs(projectId, linked.map((item) => item.taskId));
+        else publishPrs(projectId, affected.map((item) => item.taskId));
+        return { url, status: "refreshed", state: snapshot.state, observedAt: snapshot.observedAt };
+      } catch (error) {
+        if (error instanceof GithubDeferred) {
+          pause ??= `GitHub deferred requests until ${new Date(error.until).toISOString()} (${error.reason})`;
+          return deferred(pause);
+        }
+        if (error instanceof GithubError && error.status === 429) {
+          pause ??= error.message;
+          return deferred(pause);
+        }
+        if (!current()) return deferred("Refresh timed out or the card or Git settings changed");
+        return { url, status: "failed", reason: error instanceof GithubError ? error.message : "GitHub synchronization unavailable; retry later" };
+      } finally {
+        release?.();
+      }
+    };
+    const worker = async () => {
+      while (cursor < links.length) {
+        const index = cursor++;
+        ordered[index] = await refresh(links[index]!);
+      }
+    };
+    const result = Promise.all(Array.from({ length: Math.min(links.length, snapshotReads) }, worker))
+      .then(() => ({ links: ordered }))
+      .finally(() => {
+        clearTimeout(timer);
+        signal.removeEventListener("abort", stop);
+        cardRefreshes.delete(taskId);
+      });
+    cardRefreshes.set(taskId, result);
+    return result;
+  }
+
+  async function manualSync(projectId: string, callerKind: string, threadId: string | null = null) {
+    requireProject(projectId);
+    if (!data.config(projectId).enabled) throw new Error("Git/PR sync is disabled for this project");
+    db.transaction(() => {
+      const now = Date.now();
+      const last = db.prepare<[string], { started_at: number }>(
+        "SELECT started_at FROM git_manual_syncs WHERE project_id=? ORDER BY started_at DESC LIMIT 1",
+      ).get(projectId);
+      const next = last && last.started_at + 10 * 60_000;
+      if (next && now < next) throw new Error(`Next project sync allowed at ${new Date(next).toISOString()}`);
+      if (pending.has(projectId)) throw new Error("A project sync is already running; retry after it finishes");
+      db.prepare<[string, number, string, string | null]>(
+        "INSERT INTO git_manual_syncs(project_id, started_at, caller_kind, thread_id) VALUES (?, ?, ?, ?)",
+      ).run(projectId, now, callerKind, threadId);
+    })();
+    const { checked, errors, deferred } = await syncProject(projectId, true);
+    return { checked, errors: deferred ? [...errors, `${deferred} PRs deferred to the next pass`] : errors };
+  }
+
+  const registerManagerTool = () => bb.agents.registerTool({
+    name: "work_board_sync_project",
+    description: "Force Git/PR synchronization for a Work Board tracker as its configured manager. For a single card use bb work-board pr refresh KEY.",
+    parameters: z.strictObject({ project: z.string().trim().min(1) }),
+    async execute({ project }, ctx) {
+      try {
+        const tracker = store.tasks.listProjects().find((candidate) => candidate.prefix.toUpperCase() === project.toUpperCase());
+        if (!tracker) throw new Error("Work Board tracker not found");
+        const caller = ctx?.threadId;
+        if (!caller?.startsWith("thr_") || managerOf(db, tracker.id) !== caller)
+          throw new Error("Only the configured manager session can sync a project. Use bb work-board pr refresh KEY for a card.");
+        return JSON.stringify(await manualSync(tracker.id, "manager_tool", caller));
+      } catch (error) {
+        return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
+      }
+    },
+  });
   const handlers: Pick<
     PluginRpcHandlers<typeof tasksRpcContract>,
     | "prSummaries"
@@ -678,6 +869,7 @@ export function createGitSyncService(
     | "unlinkPr"
     | "listPrEvents"
     | "syncGit"
+    | "refreshCardPrs"
   > = {
     prSummaries({ taskIds }) {
       const summaries = data.summaries(taskIds);
@@ -800,9 +992,9 @@ export function createGitSyncService(
       requireTask(taskId);
       return { events: events.list(taskId, limit) };
     },
-    async syncGit({ projectId }) {
-      const { checked, errors, deferred } = await syncProject(projectId, true);
-      return { checked, errors: deferred ? [...errors, `${deferred} PRs deferred to the next pass`] : errors };
+    refreshCardPrs: ({ taskId }) => refreshCardPrs(taskId),
+    syncGit({ projectId }, ctx?: ExperimentalPluginRpcHandlerContext) {
+      return manualSync(projectId, ctx?.experimental_caller?.kind ?? "unknown");
     },
   };
   const sweeping = new Map<string, Promise<void>>();
@@ -831,6 +1023,7 @@ export function createGitSyncService(
   const enabledProjects = () => store.tasks.listProjects().map((project) => project.id).filter((projectId) => data.config(projectId).enabled);
   return {
     handlers,
+    registerManagerTool,
     remember,
     syncProject,
     sweep,

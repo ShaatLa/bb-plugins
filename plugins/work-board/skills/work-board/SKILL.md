@@ -236,7 +236,7 @@ Open the reference when the task involves its topic; each file starts with what 
 
 - `references/questions.md`: question types and recommendations, evidence and templates, answer attachments; replace or reopen a failed check, the check flow (numbers, rounds, held checks), a withdrawn answer, `question update`, examples.
 - `references/plans.md`: `plan show|set|edit|submit|reply`, plan debt, and the review loop (as the author or as the reviewer).
-- `references/pr-ci.md`: `pr link`, `pr wait`, `sync`, linked-PR messages, review, QA and merge evidence, the Done-after-review rule, Check receipt, pausing an unfinished card.
+- `references/pr-ci.md`: `pr link`, `pr wait`, `pr refresh`, linked-PR messages, review, QA and merge evidence, the Done-after-review rule, Check receipt, pausing an unfinished card.
 - `references/threads.md`: attached sessions and worker recovery, `dispatch` to an existing thread, thread health, sharing task context, UI screens.
 - `references/hierarchy.md`: epics, sub-agent hierarchy and provider limits, dependencies, sequence claims, locks, activity, recurring cards.
 - `references/project.md`: project workflows and statuses, status push notifications, manager attention, repository checks, secret guard.

@@ -307,6 +307,13 @@ export const gitSyncMethods = {
       error: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(), pr: z.string(), text: z.string(),
     }).strict()) }).strict(),
   },
+  refreshCardPrs: {
+    input: z.object({ taskId: z.string() }).strict(),
+    output: z.object({ links: z.array(z.discriminatedUnion("status", [
+      z.object({ url: prUrlSchema, status: z.literal("refreshed"), state: prSnapshotSchema.shape.state, observedAt: z.string() }),
+      z.object({ url: prUrlSchema, status: z.enum(["skipped", "failed", "deferred"]), reason: z.string() }),
+    ])) }).strict(),
+  },
   syncGit: {
     input: z.object({ projectId: z.string() }).strict(),
     output: z
