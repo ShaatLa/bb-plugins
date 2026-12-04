@@ -424,3 +424,13 @@ bb plugin reload spawn-gate
 Tests cover provider rejection, human exemptions, token binding/expiry/replay,
 reload persistence, per-project workflows and settings, and autosave ordering
 without replacing focused controls. See UPSTREAM.md for vendored UI provenance.
+
+### Staffing profiles
+
+Spawn Gate owns the host catalog and optional project overrides used by Work
+Board staffing. The catalog starts empty. Use the Spawn Gate settings to edit
+one entry or `bb agent-spawn-gate profiles list --project <id>` to inspect the
+effective entries. A configured manager can write with the current catalog
+revision through the verified manager tool. See
+[the staffing contract](START-CONTRACT.md#work-board-staffing-v1) for the
+settings attribution limitation, launch policy and durable receipts.

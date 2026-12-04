@@ -134,13 +134,13 @@ export function armForCard(id: string): ExperimentAssignment["arm"] {
   return createHash("sha256").update(id).digest()[0] % 2 === 0 ? "A" : "B";
 }
 
-function approvedVersion(raw: unknown) {
+export function approvedVersion(raw: unknown) {
   const { data: plan } = planHead.safeParse(raw);
   return plan?.state === "approved" && plan.version === plan.approvedVersion ? plan.version : undefined;
 }
 
 const planSection = z.object({ requested: z.object({ version: z.number().int() }), section: z.string(), body: z.string() });
-async function referenceForPart(context: CardContext, card: string, version: number | undefined, part: string) {
+export async function referenceForPart(context: Pick<CardContext, "showPlanPart">, card: string, version: number | undefined, part: string) {
   if (version === undefined) throw new StartRefusal("plan_not_approved", card + " needs a current approved plan before you can select a plan part.");
   const unavailable = new StartRefusal("plan_unavailable", "Work Board could not verify the selected plan version and section. Check the plan and retry.");
   if (!context.showPlanPart) throw unavailable;
@@ -169,6 +169,7 @@ export type CardContext = {
   checkCard?: (card: ReturnType<typeof readCard>, role: string) => Promise<void>;
   showPlanPart?: (key: string, version: number, part: string) => Promise<string>;
   planPartExperimentRole?: string;
+  staffed?: { brief?: string; planVersion?: number };
   onAssignment?: (assignment: ExperimentAssignment) => void;
 };
 
@@ -209,14 +210,18 @@ export async function buildFromCard(context: CardContext) {
   if ((args.environment && args.newEnvironment) || (args.baseBranch && !worktree)) {
     throw new StartRefusal("invalid_environment", "Pass either --environment or --new-environment worktree; --base-branch needs --new-environment worktree.");
   }
-  const task = args.briefFile && !treatment ? await readBriefFile(args.briefFile) : args.task;
+  const task = context.staffed?.brief ?? (args.briefFile && !treatment ? await readBriefFile(args.briefFile) : args.task);
   const required = rules.taskRoles?.find(rule => rule.role !== args.role && new RegExp(rule.pattern, "i").test(`${args.task}\n${task}`));
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
   await context.checkCard?.(card, args.role);
+  const version = approvedVersion(card.plan);
+  if (context.staffed?.planVersion !== undefined && context.staffed.planVersion !== version) {
+    throw new StartRefusal("plan_not_approved", "The settled plan section no longer refers to the current approved plan version.");
+  }
   const reference = args.planPart === undefined ? undefined
-    : await referenceForPart(context, card.task.key, approvedVersion(card.plan), args.planPart);
+    : await referenceForPart(context, card.task.key, version, args.planPart);
   const planTask = treatment && reference ? reference + "\n\n## Routing\n" + args.task.trim() : undefined;
   const missing = missingSections(card.task.description ?? "", roleRules.requiredSections ?? []);
   if (missing.length) throw new StartRefusal("missing_sections", `${args.card} lacks sections a ${args.role} needs: ${missing.join(", ")}. Add them to the card description, then start again.`);
@@ -239,6 +244,8 @@ export async function buildFromCard(context: CardContext) {
     : rendered;
   const permission = args.permissionMode ?? provider?.permissionMode;
   return {
+    aboveDefault: above,
+    tierExplicitlyAllowed: !!roleRules.tiers,
     quotaLimit: own(rules.quotaLimits, providerId),
     build: {
       version: 1 as const,

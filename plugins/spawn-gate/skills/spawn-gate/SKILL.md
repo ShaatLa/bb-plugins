@@ -140,3 +140,12 @@ The `script` path is relative to that repository. Set `branch` to a short Git
 branch name such as `tools/builders`. An empty `branch` uses the remote default.
 The start result reports `sourceBranch` and `sourceCommit`.
 Use `bb plugin rpc inspect spawn-gate` for RPC shapes and descriptions.
+
+## Work Board staffing profiles
+
+Read the effective catalog with `bb agent-spawn-gate profiles list --project <id>`.
+The owner changes profiles in settings. The configured manager can use the
+profile write tool with the effective revision returned by the read. A stale
+revision requires a fresh read and explicit retry. Staffed starts are mediated
+by Work Board and use its durable attempt ID. Reconcile unknown outcomes before
+requesting a replacement.

@@ -451,3 +451,49 @@ regardless of the hint value.
 | Valid leaseHosts map has no heavy pool for selected host | heavy_slots_unsupported | false |
 | SDK input validation before entry | untagged definite SDK refusal | false |
 | Transient or opaque threads.get failure; other unclassified SDK/dependency, Git/bootstrap or process error; caller cancellation; SDK output failure; all failures after entering mint or sending spawn | untagged unknown | no automatic retry |
+
+## Work Board staffing v1
+
+Work Board reads `profiles.list.v1 {projectId?}` to obtain the opaque effective
+catalog revision and profile summaries. The host catalog starts empty. Project
+entries replace a host entry by key; removing an override reveals the host entry.
+Ordinary admissions do not read this catalog. Read a catalog and its concrete
+tuples with `bb agent-spawn-gate profiles list [--project ID] [--json]`.
+
+The settings UI changes one entry at a time by owner-only convention. BB cannot
+prove who made a settings change, and a client can call the settings endpoint
+through the plugin RPC CLI. If a settings path is exposed through
+`bb agent-spawn-gate config set`, agents can reach it just as they can reach
+`modelTiers`. The owner notice is the only signal the owner receives to detect
+such a write. There is no separate catalog CLI write command.
+
+The verified `spawn_gate_profile_write` tool can write only the caller's
+configured scope. Set the host manager thread in Spawn Gate plugin settings.
+For project overrides, set that project's catalog manager thread in Spawn Gate
+settings. The tool takes the effective `expectedRevision` and returns
+`stale_catalog_revision` when a newer edit changed it. Re-read the catalog
+before explicitly retrying. Every committed change creates an audit record and an
+owner notice. A validated tuple matches the provider's live model ID and effort.
+An explicitly configured `familyPrefix` enables newer-version notices when the
+IDs share that prefix and have numeric version suffixes.
+
+Only authenticated Work Board can call `staffing.start.v1`,
+`staffing.emergency.start.v1`, or `staffing.outcome.v1`. Each takes only
+`{attemptId}`. Spawn Gate reads the authoritative claim from
+`staffing.claim.get.v1`, verifies the card and launch policy, and checks the
+unchanged claim immediately before mint. Card-mode builder inputs, including
+brief text and its path citations, come from the claim. Script builders see the
+bound inputs as their matching arguments and must support those options. A
+supplied brief is materialized in a private temporary file during the Script
+builder invocation. Direct paths from the claim are never opened as brief files.
+
+Spawn Gate validates tuples on the resolved execution machine. The ordinary
+pace selector may choose an explicitly equivalent Card-mode candidate when the
+role policy establishes equal tier ceiling and effort. A Script builder must
+authorize the exact primary tuple and cannot substitute another tier without
+such a policy. `held` with `above_default_reason_required` means no admission
+or spawn was attempted. Supplying the reason creates a new revision and attempt;
+the original attempt continues to read as held. A `refused` result confirms a
+pre-admission refusal. `unknown` requires reconciliation and is not replayed.
+A `started` receipt records the confirmed child and actual tuple before the
+attachment is attempted. Attachment repair targets that child.

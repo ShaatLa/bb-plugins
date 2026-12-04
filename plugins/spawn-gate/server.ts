@@ -12,6 +12,9 @@ import { invalidRemote, isBuilderRemote } from "./remote";
 import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Output } from "./start";
 import { modelRefusal, modelTiers, splitTarget, tierTarget, type ModelTiers } from "./tiers";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
+import { createProfiles, profileListInput, profileListOutput, profileSettingsOutput, profileWriteInput, profileWriteOutput } from "./profiles";
+import { attemptInput, createStaffing, staffingOutcomeOutput, staffingStartOutput, StaffingRefusal } from "./staffing";
+import { staffingSelection } from "./staffed-launch";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const admission = /^agent-admission v1 token=([a-f0-9]{64})$/;
@@ -24,6 +27,7 @@ const projectValues = z.object({
   machine: machineSetting,
   planPartExperimentRole: z.union([roleName, z.literal("")]),
   ttlMinutes: z.number().int().min(1).max(60), modelTiers,
+  catalogManagerThreadId: z.string().regex(/^(?:thr_[a-z0-9]+)?$/).optional(),
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
 const configGetInput = z.object({ projectId: z.string(), key: projectValues.keyof().optional() }).strict();
@@ -33,6 +37,7 @@ const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("enabled"), fieldInput("method"), fieldInput("instruction"), fieldInput("script"),
   fieldInput("instructionFile"), fieldInput("templateFile"), fieldInput("planPartExperimentRole"),
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
+  z.object({ projectId: z.string(), key: z.literal("catalogManagerThreadId"), value: z.string().regex(/^(?:thr_[a-z0-9]+)?$/) }).strict(),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
   value: z.union([tierTarget, z.literal("")]),
@@ -44,6 +49,12 @@ export const rpcContract = defineRpcContract({
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}. Set or remove one model tier with {"projectId":"proj_example","key":"modelTiers.example","value":"codex/model-example"} or value "".', input: configSetInput, output: projectValues.partial() },
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
   "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startInput, output: startV2Output },
+  "profiles.list.v1": { input: profileListInput, output: profileListOutput },
+  "profiles.settings.read": { input: profileListInput, output: profileSettingsOutput },
+  "profiles.settings.write": { input: profileWriteInput, output: profileWriteOutput },
+  "staffing.start.v1": { input: attemptInput, output: staffingStartOutput },
+  "staffing.emergency.start.v1": { input: attemptInput, output: staffingStartOutput },
+  "staffing.outcome.v1": { input: attemptInput, output: staffingOutcomeOutput },
   ...reportContract,
   mint: {
     experimental_description: 'After following the configured workflow, mint one admission for the same project, parent and exact brief, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","brief":"Review the proposed change."}. Submit the returned prompt verbatim once. In Script and Card mode, start handles minting.',
@@ -53,8 +64,9 @@ export const rpcContract = defineRpcContract({
 });
 
 export default async function plugin(bb: BbPluginApi) {
-  registerWorkBoardOwnerTool(bb);
   const settings = bb.settings.define({
+    catalogManagerThreadId: { type: "string", label: "Host catalog manager thread ID", default: "",
+      experimental_schema: z.string().regex(/^(?:thr_[a-z0-9]+)?$/) },
     paceThreshold: {
       type: "number", label: "Weekly provider pace threshold", default: defaultPaceThreshold,
       description: "At this ratio or higher, apply the role's provider pace fallback or refusal policy.",
@@ -79,6 +91,8 @@ export default async function plugin(bb: BbPluginApi) {
     ttl: Number(config[`ttl_${projectId}`] ?? 10) * 60_000,
     planPartExperimentRole: String(config[`planPartExperimentRole_${projectId}`] ?? ""),
     modelTiers: storedTiers(config[`modelTiers_${projectId}`]),
+    ...(typeof config[`catalogManagerThreadId_${projectId}`] === "string"
+      ? { catalogManagerThreadId: config[`catalogManagerThreadId_${projectId}`] as string } : {}),
   });
   const view = (projectId: string) => { const { ttl, ...values } = policy(projectId); return { ...values, ttlMinutes: ttl / 60_000 }; };
   let writes = Promise.resolve();
@@ -212,7 +226,20 @@ Use the configured workflow. Changing gate settings to get a child started chang
     return { [key]: values[key] };
   };
   const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold);
-  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions });
+  let catalogManager = (await settings.get()).catalogManagerThreadId;
+  settings.onChange(next => { catalogManager = next.catalogManagerThreadId; });
+  const profiles = createProfiles(bb, db, {
+    host: () => catalogManager,
+    project: projectId => policy(projectId).catalogManagerThreadId ?? "",
+  });
+  registerWorkBoardOwnerTool(bb, profiles.managerTools);
+  const staffing = createStaffing(bb, db, async (binding, hooks, signal) => {
+    if (!policy(binding.projectId).enabled) throw new StaffingRefusal("unsupported", "Spawn Gate is not enabled for the staffing project.");
+    await start({ projectId: binding.projectId, parentThreadId: binding.parentThreadId, args: [] }, signal, true, {
+      binding, hooks, selected: staffingSelection(binding, profiles),
+    });
+  });
+  registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, profileSettings: profiles.settings });
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
       return { projects: (await bb.sdk.projects.list()).map(project => ({ id: project.id, name: project.name, values: view(project.id) })) };
@@ -227,6 +254,15 @@ Use the configured workflow. Changing gate settings to get a child started chang
     }),
     start: (input, context) => start(input, context.experimental_signal),
     "start.v2": (input, context) => startV2(start, input, context.experimental_signal),
+    "profiles.list.v1": (input, context) => profiles.list(input, context.experimental_signal),
+    "profiles.settings.read": profiles.settings,
+    "profiles.settings.write": (input, context) => {
+      if (context.experimental_caller.kind !== "client") throw Object.assign(new Error("Use Spawn Gate settings."), { code: "forbidden" });
+      return profiles.writeFromSettings(input, context.experimental_signal);
+    },
+    "staffing.start.v1": (input, context) => staffing.start("automatic", input, context),
+    "staffing.emergency.start.v1": (input, context) => staffing.start("emergency", input, context),
+    "staffing.outcome.v1": staffing.outcome,
     report: metrics.report,
   }, { experimental_discoverable: true });
   bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {

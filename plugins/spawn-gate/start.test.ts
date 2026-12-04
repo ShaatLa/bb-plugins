@@ -10,6 +10,7 @@ import { assessPace } from "./pace";
 import { type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
+import type { StaffedLaunch } from "./staffed-launch";
 
 const oldRoleCatalog = () => Object.assign(
   new Error("HTTP 500: Unknown setting sessionRoles; known: autoArchiveAfterDays, strictPlanning, planning"),
@@ -1203,7 +1204,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
 });
 
-async function recapFixture(mode: "script" | "card") {
+async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}) {
   let source: ProcessSource | null = null;
   const f = await fixture(async () => source);
   const card = {
@@ -1228,7 +1229,7 @@ printf '%s' '${JSON.stringify(result)}'
 
   if (mode === "card") {
     f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, archivedAt: Date.now() }));
-    await writeFile(join(f.repo, "brief.md"), '---\n{"version":1,"title":"{role} {card}"}\n---\n{task}\n');
+    await writeFile(join(f.repo, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{role} {card}", ...templateRules })}\n---\n{task}\n`);
     f.git("add", "brief.md");
     f.git("commit", "-m", "Add launch template");
     source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
@@ -1241,6 +1242,96 @@ printf '%s' '${JSON.stringify(result)}'
   ];
   return { ...f, card, setCard, argsFor };
 }
+
+it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
+  const f = await recapFixture("card");
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
+  const discovery = vi.fn(async () => ({
+    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+  }));
+  f.harness.sdk.stub("providers.models", discovery);
+  const events: string[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") {
+      events.push("attach");
+      return { threadId: "thr_child" };
+    }
+    throw new Error("Plugin unavailable");
+  });
+  const hooks = {
+    beforeAdmission: vi.fn(async (_launch: Parameters<StaffedLaunch["hooks"]["beforeAdmission"]>[0]) => { events.push("gate"); }),
+    child: vi.fn(() => { events.push("child"); }),
+    attached: vi.fn(),
+  };
+  const staffed: StaffedLaunch = {
+    binding: {
+      attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
+      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
+      kind: "automatic", profileKey: "standard",
+      builderInputs: { task: "Build the change", brief: "Read /tmp/example/evidence.md" },
+    },
+    selected: { revision: "catalog-example", primary, equivalents: [] },
+    hooks,
+  };
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child" });
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md") }));
+  expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", hostId: "host_example", preferCached: false }));
+  expect(hooks.beforeAdmission).toHaveBeenCalledWith({ catalogRevision: "catalog-example", actual: { ...primary, tier: "standard" } });
+  expect(hooks.child).toHaveBeenCalledWith("thr_child");
+  expect(hooks.attached).toHaveBeenCalledWith(true);
+  expect(events).toEqual(["gate", "child", "attach"]);
+});
+
+it("uses the pace engine only for verified same-ceiling and same-effort profile equivalents", async () => {
+  const f = await recapFixture("card", { roles: { executor: { tiers: ["standard", "alternate"] } } });
+  f.policy.modelTiers.alternate = "claude-code/model-alternate";
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
+  const equivalent = { providerId: "claude-code", modelId: "model-alternate", effort: "medium" };
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
+    models: [{ id: providerId === primary.providerId ? primary.modelId : equivalent.modelId, reasoningDiscovery: "known",
+      supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+  }));
+  f.harness.sdk.stub("providers.list", async () => [primary, equivalent].map(tuple => ({
+    id: tuple.providerId, pluginId: `provider-${tuple.providerId}`,
+  })));
+  const observedAt = Date.now() - 1000;
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
+    if (!pluginId.startsWith("provider-")) throw new Error("Usage plugin unavailable");
+    const providerId = pluginId.slice("provider-".length);
+    if (method.endsWith("listResources")) {
+      return { resources: [{ id: providerId, providerId, scope: { kind: "host", hostId: "host_example" } }] };
+    }
+    return { observedAt, usage: { status: "ok", windows: [{
+      kind: "weekly", label: "Weekly limit", usedPercent: providerId === "codex" ? 85 : 12,
+      resetsAt: new Date(observedAt + 302_400_000).toISOString(), model: null,
+    }] } };
+  });
+  const hook = vi.fn();
+  const staffed: StaffedLaunch = {
+    binding: {
+      attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
+      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
+      kind: "automatic", profileKey: "standard", builderInputs: { task: "Build the change" },
+    },
+    selected: { revision: "catalog-example", primary, equivalents: [{ ...equivalent, effort: "high" }] },
+    hooks: { beforeAdmission: hook, child: () => {}, attached: () => {} },
+  };
+  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ code: "no_valid_equivalent" });
+  expect(f.mint).not.toHaveBeenCalled();
+  staffed.selected.equivalents = [equivalent];
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({
+    providerPace: { fallback: { fromProviderId: "codex", toProviderId: "claude-code" } },
+  });
+  expect(hook).toHaveBeenCalledWith(expect.objectContaining({ actual: { ...equivalent, tier: "alternate" } }));
+});
 
 const pendingRecap = {
   enabled: true, blocked: true, reason: "recap_not_approved", recapRevision: 3, approvedRecapRevision: 2,

@@ -47,7 +47,7 @@ function replaceConfig(path: string, config: z.infer<typeof localConfig>) {
   }
 }
 
-export function registerWorkBoardOwnerTool(bb: BbPluginApi) {
+export function registerWorkBoardOwnerTool(bb: BbPluginApi, otherTools: (projectId: string, threadId: string) => string[] = () => []) {
   bb.agents.registerTool({
     name: toolName,
     description: 'Manage one Work Board builder owner from the configured manager thread. Set or replace with {"operation":"set","plugin":"example-plugin","ownerThreadId":"thr_example"}. Remove with {"operation":"remove","plugin":"example-plugin"}.',
@@ -97,7 +97,7 @@ export function registerWorkBoardOwnerTool(bb: BbPluginApi) {
     },
   });
   bb.agents.configure(({ project, thread }) => {
-    const tools: string[] = [];
+    const tools = otherTools(project.id, thread.id);
     const selection = { skills: ["spawn-gate"], tools };
     const id = projectId.safeParse(project.id);
     if (!id.success) return selection;

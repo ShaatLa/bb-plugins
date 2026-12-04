@@ -12,14 +12,14 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from ".
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
 import { invalidRemote, isBuilderRemote } from "./remote";
 
-type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string>; planPartExperimentRole?: string };
+type Values = { enabled: boolean; method: "script" | "instruction" | "card"; instruction: string; instructionFile: string; templateFile: string; script: string; remote: string; branch: string; machine: string; ttlMinutes: number; modelTiers?: Record<string, string>; planPartExperimentRole?: string; catalogManagerThreadId?: string };
 type Project = { id: string; name: string; values: Values };
 
 type LaunchValues = Omit<Values, "enabled">;
 
 function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId: string, value: LaunchValues) => void }) {
   // Autosave sends the whole form, so leave out tiers that agents change one at a time.
-  const { enabled, modelTiers, planPartExperimentRole, ...settings } = project.values;
+  const { enabled, modelTiers, planPartExperimentRole, catalogManagerThreadId, ...settings } = project.values;
   const [value, setValue] = useState(settings);
   const form = useRef<HTMLFormElement>(null);
   const lastChange = useRef(value);
@@ -151,6 +151,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       {showActivity && <SettingsWithControl label="Enable Spawn Gate">{gateSwitch}</SettingsWithControl>}
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
+    {!showActivity && <ProfileSettings key={selected} projectId={selected} />}
     {showActivity ? <>
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       <details className="group">
@@ -169,6 +170,77 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       <ProjectForm key={selected} project={project} onSave={save} />
     </SettingsSection>}
   </div>;
+}
+
+function ProfileSettings({ projectId }: { projectId: string }) {
+  const rpc = useRpc<typeof rpcContract>();
+  const [scope, setScope] = useState<"host" | "project">("host");
+  const [key, setKey] = useState("");
+  const [value, setValue] = useState("");
+  const [manager, setManager] = useState("");
+  const [notice, setNotice] = useState("");
+  const [saved, setSaved] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const target = scope === "project" ? projectId : undefined;
+  const read = useCallback(async () => {
+    const result = await rpc.call("profiles.settings.read", { projectId: target });
+    const row = result.profiles.find(row => row.key === key);
+    setValue(row ? JSON.stringify(row.value, null, 2) : "");
+    setNotice(row ? (row.scope ? "Project override loaded." : "Host entry loaded.") : "No entry with this key.");
+    setSaved(false);
+  }, [rpc, target, key]);
+
+  useEffect(() => {
+    let current = true;
+    rpc.call("config.get", { projectId, key: "catalogManagerThreadId" }).then(
+      result => { if (current) setManager(result.catalogManagerThreadId ?? ""); },
+      () => {},
+    );
+    return () => { current = false; };
+  }, [rpc, projectId]);
+
+  function run(action: () => Promise<void>) {
+    setBusy(true);
+    setNotice("");
+    void action().catch(error => {
+      setSaved(false);
+      setNotice(error instanceof Error ? error.message : String(error));
+    }).finally(() => setBusy(false));
+  }
+  async function write(remove: boolean) {
+    await rpc.call("profiles.settings.write", { projectId: target, key, value: remove ? null : JSON.parse(value) });
+    if (remove) setValue("");
+    setSaved(true);
+    setNotice(remove ? "Entry removed." : "Entry saved.");
+  }
+  return <SettingsSection title="Staffing profiles" bodyClassName="space-y-4">
+    <p className="text-sm text-muted-foreground">Only the owner should change these settings. BB cannot verify the settings caller. Each catalog change is recorded and sent to the owner.</p>
+    <SettingsWithControl label="Project catalog manager">
+      <Input aria-label="Project catalog manager thread ID" value={manager} onChange={event => setManager(event.target.value)} />
+      <Button disabled={busy} onClick={() => run(async () => {
+        await rpc.call("config.set", { projectId, key: "catalogManagerThreadId", value: manager });
+        setSaved(true);
+        setNotice("Project catalog manager saved.");
+      })}>Save manager</Button>
+    </SettingsWithControl>
+    <SettingsWithControl label="Catalog scope">
+      <Select value={scope} onValueChange={next => { setScope(next === "project" ? "project" : "host"); setValue(""); setNotice(""); }}>
+        <SelectTrigger aria-label="Catalog scope"><SelectValue /></SelectTrigger>
+        <SelectContent><SelectItem value="host">Host catalog</SelectItem><SelectItem value="project">Project override</SelectItem></SelectContent>
+      </Select>
+    </SettingsWithControl>
+    <SettingsWithControl label="Profile key">
+      <Input aria-label="Profile key" value={key} onChange={event => { setKey(event.target.value); setValue(""); }} />
+      <Button variant="outline" disabled={busy || !key} onClick={() => run(read)}>Load</Button>
+    </SettingsWithControl>
+    <Textarea aria-label="Profile JSON" rows={8} value={value} onChange={event => setValue(event.target.value)}
+      placeholder='{"label":"Standard","heavy":false,"primary":{"providerId":"example","modelId":"model-example","effort":"medium"},"equivalents":[]}' />
+    <div className="flex gap-2">
+      <Button disabled={busy || !key || !value} onClick={() => run(() => write(false))}>Save profile</Button>
+      <Button variant="outline" disabled={busy || !key} onClick={() => run(() => write(true))}>Remove entry</Button>
+    </div>
+    {notice && <p role={saved ? "status" : "alert"} className="text-sm">{notice}</p>}
+  </SettingsSection>;
 }
 
 export function GateSettings() {

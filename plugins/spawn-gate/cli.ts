@@ -1,5 +1,6 @@
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { Profiles } from "./profiles";
 import type { createMetrics } from "./metrics";
 import { roleName } from "./card";
 import { findSessionsByRole } from "./session-roles";
@@ -11,8 +12,9 @@ function oneSelection(flag: string, values?: string[]) {
   return values?.[0];
 }
 
-export function registerGateCli(bb: BbPluginApi, { start, report, configGet, configSet, readInstructions }: {
+export function registerGateCli(bb: BbPluginApi, { start, report, configGet, configSet, readInstructions, profileSettings }: {
   start: ReturnType<typeof createStart>;
+  profileSettings?: Profiles["settings"];
   report: Awaited<ReturnType<typeof createMetrics>>["report"];
   configGet: (input: unknown) => Promise<unknown>;
   configSet: (input: unknown) => Promise<unknown>;
@@ -22,6 +24,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   const sessionsUsage = "bb agent-spawn-gate sessions [--project <id>] --card <key> --role <role>";
   const reportUsage = "bb agent-spawn-gate report [--project <id>] [--from YYYY-MM-DD] [--to YYYY-MM-DD] [--events] [--json]";
   const instructionsUsage = "bb agent-spawn-gate instructions [--project <id>] [--json]";
+  const profilesUsage = "bb agent-spawn-gate profiles list [--project <id>] [--json]";
   const configUsage = [
     "bb agent-spawn-gate config get [<key>] [--project <id>]",
     "bb agent-spawn-gate config set <key> <value> [--project <id>]",
@@ -52,6 +55,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
   bb.cli.register({ name: "agent-spawn-gate", summary: "Start children with admission, configure projects, and report gate activity", rendersHelp: true,
     commands: [
       { name: "start", summary: "Refresh the builder, validate its JSON, mint and start", usage },
+      { name: "profiles", summary: "Read the effective staffing profile catalog", usage: profilesUsage },
       { name: "sessions", summary: "Find Work Board card sessions by attachment role", usage: sessionsUsage },
       { name: "report", summary: "Report gate activity over an inclusive UTC date window", usage: reportUsage },
       { name: "instructions", summary: "Read the current launch instructions", usage: instructionsUsage },
@@ -63,9 +67,19 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         const options = argv.slice(1, separator < 0 ? undefined : separator);
         if (!argv.length || argv[0] === "--help" || options.includes("--help")) {
           const command = argv[0];
+          if (command === "profiles") return { exitCode: 0, stdout: profilesUsage };
           const stdout = command === "start" || command === "sessions" || command === "report" || command === "config" || command === "instructions"
             ? help[command] : [usage, sessionsUsage, reportUsage, instructionsUsage, configUsage].join("\n");
           return { exitCode: 0, stdout };
+        }
+        if (argv[0] === "profiles" && profileSettings) {
+          if (argv[1] !== "list") throw new Error(profilesUsage);
+          const { values } = parseArgs({ args: argv.slice(2), options: {
+            project: { type: "string", multiple: true }, json: { type: "boolean" },
+          } });
+          const result = profileSettings({ projectId: oneSelection("--project", values.project) });
+          const rows = result.profiles.map(row => `${row.key} · ${row.scope || "host"} · ${JSON.stringify(row.value)}`);
+          return { exitCode: 0, stdout: values.json ? JSON.stringify(result) : [`Revision ${result.revision}`, ...rows].join("\n") };
         }
         if (argv[0] === "instructions") {
           const { values } = parseArgs({ args: argv.slice(1), options: {
