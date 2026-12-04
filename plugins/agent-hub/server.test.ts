@@ -1215,24 +1215,3 @@ it('lists valid keys for unknown keys in either scope',async()=>{
  await expect(harness.behavior.callRpc('config.get',{key:'unknown'})).rejects.toThrow(/notify/);
  await expect(harness.behavior.callRpc('config.get',{projectId:'proj_example',key:'unknown'})).rejects.toThrow(/channelCommands/);
 });
-
-it('serves Lite pages from existing thread data with open questions independent of history', async () => {
- const { harness, db } = setup();
- seed(db, 'ans_open');
- seed(db, 'ans_closed');
- seed(db, 'ans_other', 'for_me', 'other');
- seed(db, 'ans_saved', 'saved');
- db.prepare("UPDATE items SET dismissed_at=2 WHERE id='ans_closed'").run();
- for (let i=0; i<13; i++) seed(db, `ans_mine_${i}`, 'mine');
- expect(await harness.behavior.callRpc('liteMode', {})).toEqual({ enabled: false });
- const read = (section: string, cursor?: string) => harness.behavior.callRpc('liteItems', { threadId: 't', section, cursor }) as Promise<{items: {id: string}[];nextCursor: string | null}>;
- expect((await read('open')).items.map(item => item.id)).toEqual(['ans_open']);
- expect((await read('closed')).items.map(item => item.id)).toEqual(['ans_closed']);
- const first = await read('answers');
- expect(first.items).toHaveLength(12);
- const second = await read('answers', first.nextCursor!);
- expect(second.items).toHaveLength(1);
- expect(first.items.some(item => item.id === second.items[0]?.id)).toBe(false);
- expect(second.nextCursor).toBeNull();
- expect(db.prepare('SELECT count(*) AS count FROM threads_state').get()).toEqual({count:0});
-});

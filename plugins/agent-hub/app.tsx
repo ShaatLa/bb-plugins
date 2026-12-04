@@ -2,8 +2,6 @@ import { spawnGateMessageBody } from './spawn-gate-message';
 import { DesktopNotifier } from './desktop-notifier';
 import { useQuestionStack } from './question-stack';
 import { AgentHubSettings } from './settings-section';
-import { LitePaneMarker, LiteRobotOverlay, useLiteMode } from './lite-robot';
-import type { ExperimentalThreadContextSegmentProps } from '@get-bb/plugin-sdk/app';
 import { usePreferences } from './use-preferences';
 import { registerChatCommands } from './chat-commands';
 import './touch.css';
@@ -16,7 +14,7 @@ import { InfoTab, DiffTab, WorkBoardTab, requestWorkBoardTask, workBoardTask } f
 import { taskKeyRegex, useWorkBoard } from './task-links';
 import { Component, Fragment, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
-import { definePluginApp, experimental_useThreadContextKind, useBbNavigate, experimental_saveFile, experimental_resolveThreadStatus, experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon, experimental_ThreadTitleText as ThreadTitleText, experimental_ImageLightbox as ImageLightbox, experimental_ThreadStatusGlyph as ThreadStatusGlyph, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useSidebarThreads, experimental_useProviders, experimental_useAppPanel, experimental_usePanelTabs, experimental_useRpcRefresh, useComposer } from '@get-bb/plugin-sdk/app';
+import { definePluginApp, experimental_saveFile, experimental_resolveThreadStatus, experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon, experimental_ThreadTitleText as ThreadTitleText, experimental_ImageLightbox as ImageLightbox, experimental_ThreadStatusGlyph as ThreadStatusGlyph, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useSidebarThreads, experimental_useProviders, experimental_useAppPanel, experimental_usePanelTabs, experimental_useRpcRefresh, useComposer } from '@get-bb/plugin-sdk/app';
 import { rpcContract, NOTICE_THREAD, type AgentHubRpcContract, type Item, type ItemAttachment, type View, type Attachment, type SendOptions } from './contract';
 import { Inbox, Pools, Avatar, ago, activityAt, conversation, type Entry } from './inbox';
 import { answerText, PendingInteractions, QuestionForm, usePendingInteractionRows } from './interactions';
@@ -778,111 +776,9 @@ export function ThreadQuestions({ threadId, shell }: { threadId: string; shell?:
   return shell ? <div data-promptbox-shell className={shell}>{card}</div> : card;
 }
 // bb shows its own blocking question forms in its chat; this banner adds only the agents' open questions.
-export function ComposerQuestions({ supportsLite = true }: { supportsLite?: boolean }) {
+export function ComposerQuestions() {
   const { scope } = useComposer();
-  const lite = useLiteMode();
-  return scope.kind === 'thread' && !(supportsLite && lite) ? <ThreadQuestions threadId={scope.threadId} /> : null;
-}
-
-type LiteSection = 'open' | 'closed' | 'answers';
-
-function LiteAnswerRow({ item }: { item: Item }) {
-  const navigate = useBbNavigate();
-  const rpc = useRpc<AgentHubRpcContract>();
-  const [readError, setReadError] = useState(false);
-  const unread = isUnread(item);
-  const status = item.status === 'answered' ? 'Answered' : item.status === 'deferred' ? 'Deferred' : 'Waiting';
-  const answerHref = item.answerSeq === null ? null : new URL(messageLink(item.projectId, item.threadId, item.answerSeq));
-  if (answerHref) {
-    answerHref.hash = `msg=${item.answerSeq}`;
-    answerHref.search = '';
-  }
-  const jump = () => {
-    if (item.answerSeq === null) return;
-    // The host supports this option before the published SDK types expose it.
-    const options: { split?: boolean; messageSeq: number } = { messageSeq: item.answerSeq };
-    navigate.toThread(item.threadId, options);
-  };
-  return <li className="space-y-1 py-2">
-    <div className="break-words whitespace-pre-wrap text-xs"><UserText threadId={item.threadId} text={item.question} /></div>
-    <div className="flex flex-wrap items-center gap-x-2 gap-y-1 text-xs text-muted-foreground">
-      <span>{status}</span>
-      {unread && <span className="font-medium text-foreground">Unread</span>}
-      {item.status === 'answered' && answerHref && <a className="underline" href={answerHref.pathname + answerHref.hash} onClick={event => {
-        if (event.ctrlKey || event.metaKey || event.shiftKey || event.altKey || event.button !== 0) return;
-        event.preventDefault();
-        jump();
-      }}>Go to answer</a>}
-      {unread && <button type="button" className="underline" onClick={() => {
-        setReadError(false);
-        void rpc.call('markRead', { ids: [item.id] }).catch(() => setReadError(true));
-      }}>Mark read</button>}
-      {readError && <span role="alert">Could not mark the answer read.</span>}
-    </div>
-  </li>;
-}
-
-function LiteItems({ threadId, section }: { threadId: string; section: LiteSection }) {
-  const [pages, setPages] = useState<string[]>([]);
-  const cursor = pages.at(-1);
-  const { data, error } = useQuery({ contract: rpcContract, method: 'liteItems', input: { threadId, section, ...(cursor ? { cursor } : {}) } });
-  if (error) return <p role="alert" className="text-xs">Could not load Agent Hub items.</p>;
-  if (!data) return <p className="text-xs text-muted-foreground">Loading…</p>;
-  const next = data.nextCursor;
-  return <>
-    {data.items.length > 0
-      ? <ul className="max-h-64 divide-y divide-border-seam overflow-y-auto overscroll-contain px-1">
-        {data.items.map(item => section === 'answers' ? <LiteAnswerRow key={item.id} item={item} />
-          : <ItemCard key={item.id} item={item} chat compact />)}
-      </ul>
-      : <p className="py-1 text-xs text-muted-foreground">{section === 'answers' ? 'No tracked messages.' : section === 'closed' ? 'No previous questions.' : 'No open questions.'}</p>}
-    {(cursor || next) && <div className="flex gap-3 px-1 py-1 text-xs">
-      {cursor && <button type="button" className="underline" onClick={() => setPages(pages.slice(0, -1))}>Previous</button>}
-      {next && <button type="button" className="underline" onClick={() => setPages([...pages, next])}>More</button>}
-    </div>}
-  </>;
-}
-
-function LitePanel({ threadId }: { threadId: string }) {
-  return <div className="space-y-2 px-2 py-1">
-    <details open>
-      <summary className="cursor-pointer text-xs font-medium">Questions to you</summary>
-      <LiteItems threadId={threadId} section="open" />
-      <LiteQuestionHistory threadId={threadId} />
-    </details>
-    <details open>
-      <summary className="cursor-pointer text-xs font-medium">Answers to your messages</summary>
-      <LiteItems threadId={threadId} section="answers" />
-    </details>
-  </div>;
-}
-
-function LiteQuestionHistory({ threadId }: { threadId: string }) {
-  const [expanded, setExpanded] = useState(false);
-  return <details onToggle={event => setExpanded(event.currentTarget.open)}>
-    <summary className="cursor-pointer text-xs text-muted-foreground">Previous questions</summary>
-    {expanded && <LiteItems threadId={threadId} section="closed" />}
-  </details>;
-}
-
-function LiteCard({ threadId }: { threadId: string }) {
-  const enabled = useLiteMode();
-  const kind = experimental_useThreadContextKind();
-  return enabled && kind === 'card' ? <><LitePaneMarker threadId={threadId} /><LitePanel key={threadId} threadId={threadId} /></> : null;
-}
-
-function LiteSummary({ threadId, isExpanded, onToggle }: ExperimentalThreadContextSegmentProps) {
-  const enabled = useLiteMode();
-  const kind = experimental_useThreadContextKind();
-  return enabled && kind === 'banner'
-    ? <button type="button" aria-expanded={isExpanded} onClick={onToggle} className="px-2 py-1 text-xs font-medium"><LitePaneMarker threadId={threadId} />Agent Hub</button>
-    : null;
-}
-
-function LiteDetails({ threadId, isExpanded }: ExperimentalThreadContextSegmentProps) {
-  const enabled = useLiteMode();
-  const kind = experimental_useThreadContextKind();
-  return enabled && kind === 'banner' && isExpanded ? <LitePanel key={threadId} threadId={threadId} /> : null;
+  return scope.kind === 'thread' ? <ThreadQuestions threadId={scope.threadId} /> : null;
 }
 
 const PANEL_KEY = 'bb-plugin-answers:page-panel-tab';
@@ -968,14 +864,7 @@ export default definePluginApp(app => {
     experimental_panel.openTab({ tab: { id: 'my-questions', context: { kind: 'thread' }, availability: 'fixed' } });
   } });
   app.slots.experimental_appOverlay({ id: 'chat-comment', component: guarded('comment', ChatComment) });
-  const supportsLite = typeof app.slots.experimental_threadContextCardSection === 'function' &&
-    typeof app.slots.experimental_threadContextSegment === 'function';
-  if (supportsLite) {
-    app.slots.experimental_threadContextCardSection({ id: 'lite', title: 'Agent Hub', group: 'agent-hub', component: guarded('Lite card', LiteCard) });
-    app.slots.experimental_threadContextSegment({ id: 'lite', title: 'Agent Hub', group: 'agent-hub', useVisible: useLiteMode, summary: guarded('Lite summary', LiteSummary), details: guarded('Lite details', LiteDetails) });
-    app.slots.experimental_appOverlay({ id: 'lite-robot', component: guarded('Lite robot', LiteRobotOverlay) });
-  }
-  app.composer.customize({ id: 'questions', scopes: ['thread'], banners: [{ id: 'questions', chrome: 'card', component: guarded('composer banner', () => <ComposerQuestions supportsLite={supportsLite} />) }] });
+  app.composer.customize({ id: 'questions', scopes: ['thread'], banners: [{ id: 'questions', chrome: 'card', component: guarded('composer banner', ComposerQuestions) }] });
   app.slots.messageAction({ id: 'comment', title: 'Comment', icon: 'MessageSquare', run({ selectedText, message, composer }) {
     if (!composer) throw new Error('The thread composer is unavailable on this surface');
     const selection = window.getSelection();

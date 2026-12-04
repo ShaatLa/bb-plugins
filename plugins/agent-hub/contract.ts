@@ -95,13 +95,6 @@ export const inputs = {
  reply: z.object({id:idSchema,text:z.string().trim().max(8000),attachments:attachments.optional(),send:sendOptionsSchema.optional()}).strict().refine(p=>p.text || p.attachments?.length,{message:'Write a reply or attach a file',path:['text']}), save: z.object({threadId,seq:time,role:z.string().min(1).max(100),text:z.string().trim().min(1).max(20000)}).strict(),
 };
 const ok=z.object({ok:z.literal(true)});
-export const LITE_MODE_TAG = 'agent-hub:lite-mode';
-export const liteItemsInput = z.object({
- threadId,
- section: z.enum(['open', 'closed', 'answers']),
- cursor: inputs.list.shape.cursor,
-}).strict();
-
 export const rpcContract=defineRpcContract({
  'pushLanding':{input:z.object({threadId:z.string().min(1).max(200),redirected:z.boolean(),reason:z.enum(['cold-start','regained-attention','no-input-navigation','user-input','new-thread','message-link','chat-mode-bb'])}).strict(),output:z.object({ok:z.literal(true)})},
  'notifier.beat':{input:z.object({clientId:z.string().min(1).max(200),canNotify:z.boolean()}).strict(),output:z.object({ok:z.literal(true)})},
@@ -125,8 +118,6 @@ export const rpcContract=defineRpcContract({
  poolAdd:{input:inputs.poolAdd,output:z.object({id:poolIdSchema})}, poolUpdate:{input:inputs.poolUpdate,output:z.object({revision:time})}, poolRemove:{input:inputs.poolRemove,output:ok},
  sendChat:{input:inputs.sendChat,output:z.object({ok:z.literal(true),delivery:z.enum(['sent','queued'])})},
  poolSend:{input:inputs.poolSend,output:z.object({delivery:z.enum(['sent','queued']),sent:time,keptEdited:time})}, quoteReply:{input:inputs.quoteReply,output:z.object({delivery:z.enum(['sent','queued'])})},
- liteMode:{tags:()=>[LITE_MODE_TAG],input:z.object({}).strict(),output:z.object({enabled:z.boolean()})},
- liteItems:{tags:()=>[ITEMS_TAG],input:liteItemsInput,output:z.object({items:z.array(itemSchema),nextCursor:z.string().nullable()})},
  list:{tags:()=>[ITEMS_TAG],input:inputs.list,output:z.object({items:z.array(itemSchema),nextCursor:z.string().nullable(),newerCursor:z.string().nullable().optional()})}, counts:{tags:()=>[COUNTS_TAG],input:inputs.counts,output:z.object({unread:time,waiting:time,forMe:time,inbox:time})},
  markRead:{input:inputs.markRead,output:z.union([bulkRead,ok])},setPinned:{input:inputs.setPinned,output:ok},setDismissed:{input:inputs.setDismissed,output:ok}, reply:{input:inputs.reply,output:z.object({delivery:z.enum(['sent','queued'])})},save:{input:inputs.save,output:z.object({id:idSchema,created:z.boolean()})},
  notice:{input:inputs.notice,output:z.object({id:idSchema,created:z.boolean()})},noticeBody:{tags:()=>[ITEMS_TAG],input:inputs.noticeBody,output:z.object({markdown:z.string()})},
