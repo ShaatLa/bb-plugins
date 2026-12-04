@@ -18,9 +18,8 @@ run on another configured machine. `--anywhere` permits placement there.
 `--spill` and `--spill auto` are aliases of `--anywhere`.
 Set the native `preferHost` setting to a configured host ID to try it first for portable heavy runs.
 For heavy jobs, `--local --local-reason <reason>` keeps the run here with
-`canvas-replay` (unchanged replay requiring a local lease),
-`same-machine-timing` (same-machine timing comparison), or `local-dependency`
-(required local service or state). With a missing or unknown reason, the project
+`canvas-replay` (unchanged replay requiring a local lease) or
+`same-machine-timing` (same-machine timing comparison). With a missing or unknown reason, the project
 policy applies and Slots logs a diagnostic. Run portable suites, type checks,
 and builds with the default policy.
 Use `--needs go,docker,chrome,playwright,node,bun` to require installed tools.

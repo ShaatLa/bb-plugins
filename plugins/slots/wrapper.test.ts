@@ -252,7 +252,8 @@ for a; do last=$a; done
 case "$1 $2" in
   "slots acquire")
     case " $* " in
-      *" --local-reason unknown "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 host host_example" ;;
+      *" --why outside-path "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30" ;;
+      *" --local-reason unknown "*|*" --local-reason local-dependency "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 host host_example" ;;
       *" --place local "*)
         if [ -n "$CLOCK_CONFIG" ]; then echo "use use-3 lease lease-4 renew 30"
         else echo "use use-1 lease lease-2 renew 30"; fi ;;
@@ -395,7 +396,7 @@ it.each([
 
 it.each([
   ["unrequested", []],
-  ["explicitly local", ["--check-docker-clock", "--local", "--local-reason", "local-dependency"]],
+  ["explicitly local", ["--check-docker-clock", "--local", "--local-reason", "canvas-replay"]],
 ] as const)("skips the Docker check when %s", async (_case, args) => {
   const w = await world();
   const result = spawnSync("sh", w.args(clockCommand, [...args]), { cwd: w.repo, encoding: "utf8", env: w.env() });
@@ -405,9 +406,9 @@ it.each([
   expect(await w.log()).not.toMatch(/slots config|--timeout 30s/);
 });
 
-it("runs remotely when acquire ignores the local override", async () => {
+it.each(["unknown", "local-dependency"])("runs remotely when acquire ignores the %s local override", async reason => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--local", "--local-reason", "unknown"]), {
+  const result = spawnSync("sh", w.args(clockCommand, ["--local", "--local-reason", reason]), {
     cwd: w.repo, encoding: "utf8", env: w.env(),
   });
   expect(result.status, result.stderr).toBe(0);
@@ -812,6 +813,60 @@ it("tells acquire why a heavy run stays local", async () => {
   const log = await w.log();
   expect(log).toContain("--place local --why outside-path");
   expect(log).toContain("--place local --local --why not-git");
+});
+
+it.each([
+  ["command in thread storage", "storage", "command"],
+  ["argument in thread storage", "storage", "argument"],
+  ["command in another checkout", "clone", "command"],
+  ["named argument in another checkout", "clone", "named"],
+  ["command under /tmp", "tmp", "command"],
+  ["argument under /tmp", "tmp", "argument"],
+  ["relative command outside the worktree", "storage", "relative"],
+  ["argument through a symlink outside the worktree", "storage", "link"],
+  ["parent directory argument with trailing slash", "storage", "parent-slash"],
+  ["symlink directory argument with trailing slash", "storage", "link-slash"],
+] as const)("forces local for an outside-worktree %s without --git", async (_label, location, form) => {
+  const w = await world();
+  const outside = location === "tmp" ? await mkdtemp("/tmp/slots-fallback-") : join(w.dir, location);
+  if (location === "tmp") dirs.push(outside);
+  else await mkdir(outside);
+  if (location === "clone") execFileSync("git", ["init", "-q", outside]);
+  const script = "#!/bin/sh\nprintf 'outside ran\\n'\n";
+  const file = join(outside, "execute=me.sh");
+  await writeFile(file, script, { mode: 0o755 });
+  if (form === "link" || form === "link-slash") await symlink(outside, join(w.repo, "link"));
+  const command = form === "command" ? [file]
+    : form === "relative" ? ["../storage/execute=me.sh"]
+    : form === "named" ? ["sh", "-c", 'cat "${1#--input=}"', "sh", `--input=${file}`]
+    : form === "parent-slash" ? ["sh", "-c", 'cat "$1/storage/execute=me.sh"', "sh", "../"]
+    : form === "link-slash" ? ["sh", "-c", 'cat "$1/execute=me.sh"', "sh", "link/"]
+    : ["cat", form === "link" ? "./link/execute=me.sh" : file];
+  const wrapper = join(import.meta.dirname, "slots-run.sh");
+  const result = spawnSync("sh", [wrapper, "--local", "--local-reason", "free text", "--job", "test", "--est", "1m", "--", ...command], {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe(form === "command" || form === "relative" ? "outside ran\n" : script);
+  expect(result.stderr).toContain("Ignored --local");
+  expect(result.stderr).toContain("outside the worktree");
+  const log = await w.log();
+  expect(log).toContain("--why outside-path");
+  expect(log).not.toMatch(/terminal run|file write/);
+});
+
+it.each(["./pkg/run.sh", "./run-link.sh"])("keeps the worktree executable %s eligible for remote placement", async command => {
+  const w = await world({ "pkg/run.sh": "#!/bin/sh\nprintf 'inside\\n'\n" });
+  await chmod(join(w.repo, "pkg/run.sh"), 0o755);
+  await symlink("pkg/run.sh", join(w.repo, "run-link.sh"));
+  const wrapper = join(import.meta.dirname, "slots-run.sh");
+  const result = spawnSync("sh", [wrapper, "--anywhere", "--job", "test", "--est", "1m", "--", command, "pkg/.."], {
+    cwd: w.repo, env: w.env(), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("inside\n");
+  expect(result.stderr).toContain("running on host_example");
+  expect(await w.log()).not.toContain("--why outside-path");
 });
 
 it("names the abandoned remote use when it retries locally", async () => {

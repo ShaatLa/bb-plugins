@@ -971,7 +971,7 @@ it("requires a reason to override heavy placement and audits refusals separately
     exitCode: 1, stdout: expect.stringContaining("Refresh your saved slots-run wrapper"),
   });
   expect((await h.view()).pools.every(pool => pool.leases.length === 0 && pool.queue.length === 0)).toBe(true);
-  for (const reason of ["", "unknown"]) {
+  for (const reason of ["", "unknown", "local-dependency"]) {
     const outcome = await acquire({ place: "local", why: "flag", localReason: reason });
     expect(outcome).toMatchObject({
       ok: true, warning: expect.stringContaining("Ignored --local"),
@@ -979,19 +979,24 @@ it("requires a reason to override heavy placement and audits refusals separately
     });
     await release();
   }
-  expect(await cli(["--local"])).toMatchObject({
-    exitCode: 0, stdout: expect.stringMatching(/^use use-\d+ lease lease-\d+ renew \d+ host host_example$/),
-    stderr: expect.stringContaining("Ignored --local"),
-  });
-  await release();
+  for (const args of [["--local"], ["--local", "--local-reason", "local-dependency"]]) {
+    expect(await cli(args)).toMatchObject({
+      exitCode: 0, stdout: expect.stringMatching(/^use use-\d+ lease lease-\d+ renew \d+ host host_example$/),
+      stderr: expect.stringContaining("Ignored --local"),
+    });
+    await release();
+  }
+  const help = await h.harness.behavior.runCli(["acquire", "--help"]);
+  expect(help.stdout).toContain("canvas-replay, same-machine-timing");
+  expect(help.stdout).not.toContain("local-dependency");
 
-  for (const localReason of ["canvas-replay", "same-machine-timing", "local-dependency"]) {
+  for (const localReason of ["canvas-replay", "same-machine-timing"]) {
     expect(await acquire({ place: "local", localReason })).toMatchObject({
       ok: true, data: { kind: "queued", request: { place: "local", uses: [{ why: "flag" }] } },
     });
     await release();
   }
-  expect(await acquire({ place: "local", why: "outside-path", localReason: "" })).toMatchObject({
+  expect(await acquire({ place: "local", why: "outside-path", localReason: "free text" })).toMatchObject({
     ok: true, warning: expect.stringContaining("Ignored --local"),
     data: { kind: "queued", request: { place: "local", uses: [{ why: "outside-path" }] } },
   });
@@ -1005,7 +1010,7 @@ it("requires a reason to override heavy placement and audits refusals separately
     await release();
   }
   const audit = await h.harness.behavior.runCli(["log", "--limit", "100"]);
-  expect(audit.stdout?.match(/local-override-ignored/g)).toHaveLength(4);
+  expect(audit.stdout?.match(/local-override-ignored/g)).toHaveLength(6);
   expect(audit.stdout).not.toContain("place local · flag");
 });
 
@@ -1017,6 +1022,11 @@ it("reads and writes one project placement field and persists queued constraints
   expect(await h.harness.behavior.callRpc("config.set", { projectId: "proj_example", key: "placement", value: "local" })).toEqual({ placement: "local" });
   const result = await h.invoke("acquire", { threadId: "a", pool: "heavy", job: "suite", estMs: 60000, place: "project", needs: ["go"] }, true);
   expect(result).toMatchObject({ ok: true, data: { kind: "queued", request: { place: "local", needs: ["go"] } } });
+  const stale = await h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "old caller", estMs: 60000, place: "local", localReason: "local-dependency" });
+  expect(stale).toMatchObject({
+    ok: true, warning: expect.stringContaining("Ignored --local"),
+    data: { kind: "queued", request: { place: "local", uses: [{ why: "project" }, { why: "project" }] } },
+  });
   const state = stateSchema.parse(JSON.parse(await readFile(join(h.path, "state.json"), "utf8")));
   expect(state.requests[0]).toMatchObject({ place: "local", needs: ["go"] });
   await h.configure({ remoteHosts: "host_example=1", machineTools: "host_example=go,docker" });

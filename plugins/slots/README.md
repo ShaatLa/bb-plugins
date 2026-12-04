@@ -136,13 +136,13 @@ For a heavy run, pass `--local --local-reason <reason>` with one of these values
 
 - `canvas-replay` for an unchanged replay that requires a local lease.
 - `same-machine-timing` for timings that must be measured on the same machine.
-- `local-dependency` for a required service or state available on this machine.
 
 With a missing or unknown reason, the run uses the project's placement policy. Slots
 writes a diagnostic to stderr and records `local-override-ignored` in `bb slots log`.
 Use `--anywhere` (or its alias `--spill`) to allow other machines regardless of the
-project policy, and `--needs go,docker` to require installed tools. Commands with
-absolute path arguments outside the worktree stay local.
+project policy, and `--needs go,docker` to require installed tools. An executable
+path or argument that points outside the worktree keeps the run local, even
+when a local override reason is rejected.
 
 The acquire CLI accepts `--local-reason` as well. The acquire RPC and agent tool
 accept `place: "local"` with `localReason` and return an optional `warning` when they

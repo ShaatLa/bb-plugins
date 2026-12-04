@@ -935,18 +935,56 @@ while [ "$#" -gt 0 ]; do
 done
 [ "$#" -gt 0 ] && [ -n "$job" ] && [ -n "$est" ] || exit 64
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
+# Inspect the executable as well as arguments. A command without a path is resolved
+# through PATH on the selected machine, as before.
 first=1
 for arg in "$@"; do
-  if [ "$first" = 1 ]; then first=0; continue; fi
-  path=${arg#*=}; case $path in '~/'*) path=$HOME/${path#\~/} ;; esac
-  case $path in /*)
-    parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || parent=
-    case $path in *"/../"*|*/..|*/./*) parent= ;; esac
-    if [ -n "$root" ] && [ -n "$parent" ] && [ ! -L "$path" ]; then
-      case $parent in "$root"|"$root"/*) continue ;; esac
-    fi
-    place=local; why=${why:-outside-path}; echo "slots-run: keeping local because argument names a path outside the worktree: $arg" >&2 ;;
+  path=$arg
+  if [ "$first" != 1 ]; then
+    case $path in /*|./*|../*|'~/'*) ;; *=*) path=${path#*=} ;; esac
+  fi
+  # A trailing slash can hide a symlink from test -L or mask a final ..
+  while [ "$path" != / ] && [ "${path%/}" != "$path" ]; do path=${path%/}; done
+  if [ "$first" != 1 ] && [ -L "$path" ]; then
+    case $path in /*) ;; *) path=./$path ;; esac
+  fi
+  first=0
+  case $path in
+    '~/'*) path=$HOME/${path#\~/} ;;
+    /*) ;;
+    -*) continue ;;
+    .|..|*/*)
+      resolved=
+      if [ -L "$path" ]; then
+        resolved=$(realpath "$path" 2>/dev/null) || resolved=
+      else
+        case $path in .|..|*/.|*/..) resolved=$(cd "$path" 2>/dev/null && pwd -P) || resolved= ;; esac
+      fi
+      if [ -n "$root" ] && [ -n "$resolved" ]; then
+        case $resolved in "$root"|"$root"/*) continue ;; esac
+      fi
+      # Relative arguments may name outputs whose parent does not exist yet.
+      # Check the nearest existing parent for a path through an outside symlink.
+      relative_parent=$(dirname "$path")
+      while [ ! -d "$relative_parent" ] && [ ! -L "$relative_parent" ]; do
+        relative_parent=$(dirname "$relative_parent")
+      done
+      parent=$(cd "$relative_parent" 2>/dev/null && pwd -P) || parent=
+      if [ -n "$root" ] && [ -n "$parent" ] && [ ! -L "$path" ]; then
+        case $parent in "$root"|"$root"/*)
+          case $path in ..|*/..) ;; *) continue ;; esac ;;
+        esac
+      fi
+      path=$PWD/$path ;;
+    *) continue ;;
   esac
+  parent=$(cd "$(dirname "$path")" 2>/dev/null && pwd -P) || parent=
+  case $path in *"/../"*|*/..|*/./*) parent= ;; esac
+  if [ -n "$root" ] && [ -n "$parent" ] && [ ! -L "$path" ]; then
+    case $parent in "$root"|"$root"/*) continue ;; esac
+  fi
+  place=local; why=${why:-outside-path}
+  echo "slots-run: keeping local because command or argument names a path outside the worktree: $arg" >&2
 done
 acquire() {
 line=$(

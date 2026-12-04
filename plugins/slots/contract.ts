@@ -59,7 +59,7 @@ export const DEFAULT_SETTINGS: Settings = {
 export const PLACE_REASONS = ["preferred", "direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease", "needs", "project", "prefer-busy", "prefer-offline", "no-prefer"] as const;
 export type PlaceReason = (typeof PLACE_REASONS)[number];
 /** Justifications callers can give for a heavy placement override. */
-export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing", "local-dependency"];
+export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing"];
 /** Placement reasons slots-run passes to acquire as `why`. */
 export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];

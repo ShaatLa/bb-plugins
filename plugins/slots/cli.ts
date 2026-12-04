@@ -4,7 +4,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { presenceText, WRAPPER_REASONS } from "./contract.js";
+import { LOCAL_OVERRIDE_REASONS, presenceText, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
@@ -199,7 +199,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       place: { type: "enum", values: ["project", "auto", "local"], description: "Placement policy" },
       anywhere: { type: "boolean", description: "Allow another machine" },
       local: { type: "boolean", description: "Stay on this machine with an allowed --local-reason" },
-      "local-reason": { type: "string", description: "canvas-replay, same-machine-timing or local-dependency" },
+      "local-reason": { type: "string", description: LOCAL_OVERRIDE_REASONS.join(", ") },
       needs: { type: "string", description: "Comma-separated required tools" },
       spill: { type: "boolean", description: "heavy only: when this machine is full, allow a lease on another configured machine (slots-run then runs the command there)" },
       why: { type: "enum", values: [...WRAPPER_REASONS], description: "slots-run only: why this heavy run stays local" },
