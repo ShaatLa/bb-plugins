@@ -206,7 +206,26 @@ describe('server',()=>{
   expect(send).toHaveBeenCalledTimes(1);
   expect(send.mock.calls[0][0]).toMatchObject({threadId:'t',mode:'queue-if-active',input:[{type:'text',text:'> Question\n\nresponse',mentions:[]}]});
  });
- it('stamps owner replies and keeps confirmed and unconfirmed delivery distinct', async()=>{
+ it('suggests reading the current queue for an open question after one minute, including in ask', async({onTestFinished})=>{
+  const {harness,db} = setup();
+  const now = 1_800_000_000_000;
+  const time = vi.spyOn(Date,'now').mockReturnValue(now);
+  onTestFinished(() => { time.mockRestore(); });
+  seed(db,'ans_earlier');
+  const setTime = db.prepare("UPDATE items SET created_at=? WHERE id='ans_earlier'");
+  setTime.run(now-59_999);
+  const tool = (name:string, input:object = {}) => harness.behavior.callAgentTool(name,input,{threadId:'t'});
+  expect(String(await tool('agent_hub_list'))).not.toContain('bb thread queue list');
+  setTime.run(now-60_000);
+  const open = String(await tool('agent_hub_list'));
+  expect(open).toContain('`bb thread queue list t --json`');
+  expect(open).toContain('Otherwise keep waiting and check again later. Leave the queue unchanged.');
+  expect(open).not.toContain('[queue ID:');
+  const ask = String(await tool('agent_hub_ask',{question:'One more question?'}));
+  expect(ask.split('\n')[0]).toMatch(/^ans_[\w-]+$/);
+  expect(ask).toContain('`bb thread queue list t --json`');
+ });
+ it('stamps owner replies and keeps confirmed and unconfirmed delivery distinct', async({onTestFinished})=>{
   const send = vi.fn(async()=>({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_direct'}}));
   const {harness,db} = setup(send as any);
   seed(db,'ans_direct');
@@ -214,18 +233,34 @@ describe('server',()=>{
   db.prepare('UPDATE items SET created_at=100 WHERE id=?').run('ans_open');
   const call = (name:string, input:object) => harness.behavior.callRpc(name,input) as Promise<any>;
   const list = () => harness.behavior.callAgentTool('agent_hub_list',{}, {threadId:'t'});
+  const acceptedAt = 1_800_000_000_000;
+  const time = vi.spyOn(Date,'now').mockReturnValue(acceptedAt);
+  onTestFinished(() => { time.mockRestore(); });
   await call('reply',{id:'ans_direct',text:'Yes'});
   const data = await call('list',{threadId:'t',view:'all',order:'activity'});
   expect(data.items.map((row:any)=>row.id)).toEqual(['ans_direct','ans_open']);
   expect(data.items[0].answeredAt).toBeGreaterThan(100);
   expect(data.items[0].answeredAt).toBe(data.items[0].updatedAt);
   expect(JSON.parse((await harness.behavior.runCli(['digest','--json'])).stdout).newAnswers.total).toBe(0);
-  harness.sdk.stub('threads.queuedMessages.list',async()=>[{id:'qmsg_direct'}] as any);
-  expect(String(await list())).toContain('Owner answered; delivery pending:\nans_direct');
+  const row = {id:'qmsg_direct',threadId:'t',originPluginId:null,updatedAt:acceptedAt,state:'waiting',waitingOn:{kind:'thread-busy'}};
+  db.prepare("UPDATE items SET created_at=? WHERE id='ans_open'").run(acceptedAt+59_999);
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[row] as any);
+  time.mockReturnValue(acceptedAt+59_999);
+  const fresh = String(await list());
+  expect(fresh).toContain('Owner answered; delivery pending:\nans_direct [queue ID: qmsg_direct]');
+  expect(fresh).not.toContain('bb thread queue list');
+  time.mockReturnValue(acceptedAt+60_000);
+  expect(String(await list())).toContain('`bb thread queue list t --json`');
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[{...row,id:'qmsg_other',originPluginId:'work-board'},{...row,threadId:'other'}] as any);
+  const unrelated = String(await list());
+  expect(unrelated).not.toContain('[queue ID:');
+  expect(unrelated).not.toContain('bb thread queue list');
   harness.sdk.stub('threads.queuedMessages.list',async()=>{throw new Error('offline');});
   const unavailable = String(await list());
   expect(unavailable).toContain('Owner answered; delivery unconfirmed:\nans_direct');
   expect(unavailable).toContain('Your open questions to the user:\nans_open');
+  expect(unavailable).toContain('`bb thread queue list t --json`');
+  expect(unavailable).not.toContain('[queue ID:');
   harness.sdk.stub('threads.queuedMessages.list',async()=>[]);
   expect(String(await list())).not.toContain('ans_direct');
   await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_direct',threadId:'t'}} as any);
@@ -259,7 +294,7 @@ describe('server',()=>{
   expect(rows).toHaveLength(2);
   expect(rows[0]).toEqual(rows[1]);
   expect(rows[0]).toMatchObject({owner_answer_queue_id:'qmsg_pool',answered_at:expect.any(Number),updated_at:rows[0].answered_at});
-  harness.sdk.stub('threads.queuedMessages.list',async()=>[{id:'qmsg_pool'}] as any);
+  harness.sdk.stub('threads.queuedMessages.list',async()=>[{id:'qmsg_pool',threadId:'t',originPluginId:'agent-hub',updatedAt:Date.now(),state:'waiting',waitingOn:{kind:'thread-busy'}}] as any);
   const output = String(await harness.behavior.callAgentTool('agent_hub_list',{}, {threadId:'t'}));
   expect(output).toContain('delivery pending');
   expect(output).toContain('ans_first');
@@ -1185,11 +1220,11 @@ it('replaces the question caught in the reply when a chat-question warning queue
  db.prepare("INSERT INTO items(id,kind,thread_id,status,question,question_seq,chat_asked,notify_state,created_at,updated_at) VALUES ('ans_caught','for_me','t','open','Shall I continue?',5,1,1,1,1)").run();
  db.prepare("UPDATE threads_state SET active_turn_id='other' WHERE thread_id='t'").run();
  db.prepare("INSERT INTO turn_updates(thread_id,turn_id,kind,source_id,question) VALUES ('t','other','plugin','example','[example] Continue')").run();
- const unrelated=await ask({question:'Another topic?'});expect(unrelated).not.toBe('ans_caught');db.prepare('DELETE FROM items WHERE id=?').run(unrelated);
+ const unrelated=String(await ask({question:'Another topic?'})).split('\n')[0];expect(unrelated).not.toBe('ans_caught');db.prepare('DELETE FROM items WHERE id=?').run(unrelated);
  // Another Agent Hub message with the same tag is no warning: an ask in its turn leaves the caught question alone.
  db.prepare("UPDATE threads_state SET active_turn_id='notice' WHERE thread_id='t'").run();
  db.prepare("INSERT INTO turn_updates(thread_id,turn_id,kind,source_id,question) VALUES ('t','notice','plugin','agent-hub','[agent-hub] Some other notice.')").run();
- const tagged=await ask({question:'Tagged topic?'});expect(tagged).not.toBe('ans_caught');db.prepare('DELETE FROM items WHERE id=?').run(tagged);
+ const tagged=String(await ask({question:'Tagged topic?'})).split('\n')[0];expect(tagged).not.toBe('ans_caught');db.prepare('DELETE FROM items WHERE id=?').run(tagged);
  db.prepare("UPDATE threads_state SET active_turn_id='warned' WHERE thread_id='t'").run();
  db.prepare("INSERT INTO turn_updates(thread_id,turn_id,kind,source_id,question) VALUES ('t','warned','plugin','agent-hub',?)").run('[agent-hub] Your last reply asks the owner a question in chat. Call `agent_hub_ask` now with that question, then end the turn without waiting; the answer arrives as a new message.');
  expect(String(await ask({question:'Continue?',options:['Yes','No']})).split('\n')[0]).toBe('ans_caught');
@@ -1217,7 +1252,7 @@ it('reminds blocking questions at the configured interval, at most three times',
  const id=await ask('Waiting?');const normal=await ask('Normal?','normal');
  await vi.advanceTimersByTimeAsync(3600000);expect(db.prepare('SELECT reminders,reminded_at FROM items WHERE id=?').get(id)).toEqual({reminders:1,reminded_at:Date.now()});
  await vi.advanceTimersByTimeAsync(3*3600000);expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(id)).toEqual({reminders:3});expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(normal)).toEqual({reminders:0});
- const off=await ask('Off?');await harness.behavior.callRpc('updatePreferences',{remindHours:0});await vi.advanceTimersByTimeAsync(4*3600000);expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(off)).toEqual({reminders:0});
+ const off=String(await ask('Off?')).split('\n')[0];await harness.behavior.callRpc('updatePreferences',{remindHours:0});await vi.advanceTimersByTimeAsync(4*3600000);expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(off)).toEqual({reminders:0});
  await harness.behavior.callRpc('setDismissed',{id:off,dismissed:true});await harness.behavior.callRpc('updatePreferences',{remindHours:1});await vi.advanceTimersByTimeAsync(3600000);expect(db.prepare('SELECT reminders FROM items WHERE id=?').get(off)).toEqual({reminders:0});
 });
 

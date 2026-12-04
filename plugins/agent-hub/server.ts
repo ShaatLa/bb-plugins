@@ -25,6 +25,7 @@ const NOTICE_PREVIEW = 20000;
 export const NOTICE_ANSWER_MS = 20000, NOTICE_ABORT_MS = 120000;
 type Pending = {action:string;value?:string;attemptId:string;at:number};
 type NoticeRow = {id:string;source:string;manager_thread_id:string|null;bytes:number;chars:number;actions:string|null;pending:string|null;settled_at:number|null;settled_by:string|null};
+const OWNER_QUEUE_HINT_DELAY_MS = 60_000;
 export const INSTRUCTIONS = [
   "Call agent_hub_defer for later answers. On arrival, call agent_hub_list, then agent_hub_resolve with the id. You must ask the owner a decision with agent_hub_ask, then end the turn. Keep the question out of chat. With no pending question, you must call agent_hub_report for awaited results or handoffs.",
   "For messages to other threads, open with one short sentence with the request or result. Use short paragraphs or bullets, one point each. Use inline code for commands, IDs and fields. Put JSON objects in fenced json blocks. Leave blank lines between paragraphs and around code blocks.",
@@ -730,20 +731,39 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     const line=(r:Row)=>`${r.id} ${Math.max(0,Math.floor((now-r.created_at)/1000))}s ${r.question.slice(0,160)}${r.note ? ' — '+r.note : ''}`;
     return [rows.length ? rows.map(line).join('\n') : 'No pending questions.',asked.length ? 'Your open questions to the user:\n'+asked.map(line).join('\n') : ''].filter(Boolean).join('\n');
   }
-  async function pendingOwnerAnswers(threadId: string) {
+  function hasLateOpenQuestion(threadId: string, now: number) {
+    return !!db.prepare(`SELECT 1 FROM items
+      WHERE thread_id=? AND kind='for_me' AND status='open' AND created_at<=?
+        AND dismissed_at IS NULL AND declined_at IS NULL AND thread_deleted=0 LIMIT 1`).get(threadId,now-OWNER_QUEUE_HINT_DELAY_MS);
+  }
+  function queueReadHint(threadId: string) {
+    return `Check your queue: \`bb thread queue list ${threadId} --json\`. If Agent Hub shows a matching queue ID, read that reply. Otherwise keep waiting and check again later. Leave the queue unchanged.`;
+  }
+  async function pendingOwnerAnswers(threadId: string, now: number) {
     const where = "thread_id=? AND kind='for_me' AND status='replied' AND answer_source='user' AND owner_answer_queue_id IS NOT NULL AND dismissed_at IS NULL";
-    if (!db.prepare(`SELECT 1 FROM items WHERE ${where} LIMIT 1`).get(threadId)) return '';
+    if (!db.prepare(`SELECT 1 FROM items WHERE ${where} LIMIT 1`).get(threadId)) return {text:'',late:false};
     const signal = AbortSignal.timeout(1000);
     const queue = await Promise.race([
       Promise.resolve().then(() => bb.sdk.threads.queuedMessages.list({threadId,signal})).catch(() => null),
       new Promise<null>(resolve => signal.addEventListener('abort', () => resolve(null), {once:true})),
     ]);
     const active = queue === null ? '' : ' AND owner_answer_queue_id IN (SELECT value FROM json_each(?))';
-    const args = queue === null ? [threadId] : [threadId,JSON.stringify(queue.map(row => row.id))];
-    const rows = db.prepare(`SELECT id,question FROM items WHERE ${where}${active} ORDER BY answered_at DESC,id DESC LIMIT 20`).all(...args) as {id:string;question:string}[];
-    if (!rows.length) return '';
+    const args = queue === null ? [threadId] : [
+      threadId, JSON.stringify(queue.filter(row => row.threadId===threadId).map(row => row.id)),
+    ];
+    const rows = db.prepare(`SELECT id,question,answered_at,owner_answer_queue_id FROM items WHERE ${where}${active} ORDER BY answered_at DESC,id DESC LIMIT 20`).all(...args) as {
+      id:string; question:string; answered_at:number|null; owner_answer_queue_id:string;
+    }[];
+    if (!rows.length) return {text:'',late:false};
     const label = queue === null ? 'Owner answered; delivery unconfirmed:' : 'Owner answered; delivery pending:';
-    return label+'\n'+rows.map(row => `${row.id} ${row.question.slice(0,160)}`).join('\n');
+    const lines = rows.map(row => {
+      const match = queue === null ? '' : ` [queue ID: ${row.owner_answer_queue_id}]`;
+      return `${row.id}${match} ${row.question.slice(0,160)}`;
+    });
+    return {
+      text: [label,...lines].join('\n'),
+      late: rows.some(row => row.answered_at!==null && row.answered_at<=now-OWNER_QUEUE_HINT_DELAY_MS),
+    };
   }
   bb.rpc.register(rpcContract,handlers);
   for (const method of Object.keys(toolInputs) as (keyof typeof toolInputs)[]) {
@@ -754,14 +774,18 @@ function start(bb: BbPluginApi, migrationError: string | null) {
         const p=toolInputs[method].parse(raw);
         if (method==='list') {
           const text = await driver.withThread(ctx.threadId, () => listOpenQuestions(ctx.threadId));
-          const delivery = await pendingOwnerAnswers(ctx.threadId);
-          if (!delivery) return cap(text,2000);
-          const questions = cap(text,1500);
-          return `${questions}\n\n${cap(delivery,1998-questions.length)}`;
+          const now = Date.now();
+          const delivery = await pendingOwnerAnswers(ctx.threadId,now);
+          const hint = delivery.late || hasLateOpenQuestion(ctx.threadId,now) ? `\n\n${queueReadHint(ctx.threadId)}` : '';
+          const budget = 2000-hint.length;
+          if (!delivery.text) return cap(text,budget)+hint;
+          const questions = cap(text,Math.min(1500,budget-498));
+          return `${questions}\n\n${cap(delivery.text,budget-questions.length-2)}${hint}`;
         }
         return driver.withThread(ctx.threadId,() => {
           const now=Date.now();
           if (method==='ask') {
+            const hint = hasLateOpenQuestion(ctx.threadId,now) ? `\n\n${queueReadHint(ctx.threadId)}` : '';
             const id='ans_'+randomUUID();
             const ask=p as z.infer<typeof toolInputs.ask>;
             // Several questions or checkboxes go to bb's question form; the text keeps every part for the quote, push and search.
@@ -777,7 +801,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
               commit("UPDATE items SET question=?,options=?,questions=?,recommended=?,recommend_reason=?,deadline_at=?,urgency=?,chat_asked=0,turn_id=?,notify_state=CASE WHEN ? THEN 1 ELSE notify_state END,updated_at=? WHERE id=?",text,JSON.stringify(form ? null : ask.options ?? null),form && JSON.stringify(form),ask.recommended ?? null,ask.reason ?? null,deadline,ask.urgency ?? null,turn,Number(ask.urgency==='blocking'),now,caught.id);
               commit('UPDATE turn_updates SET asked=1 WHERE thread_id=? AND turn_id=?',ctx.threadId,turn);
               onAttention(); wakeDue();
-              return `${caught.id}\nReplaced the question Agent Hub caught in your reply; the user sees it once.`;
+              return `${caught.id}\nReplaced the question Agent Hub caught in your reply; the user sees it once.${hint}`;
             }
             for(const old of candidates) {
               if(sending.has(ctx.threadId)) break;
@@ -790,13 +814,13 @@ function start(bb: BbPluginApi, migrationError: string | null) {
               const due=old.deadline_at===null ? deadline : deadline===null ? old.deadline_at : Math.min(old.deadline_at,deadline);
               commit("UPDATE items SET question=?,questions=?,options=NULL,recommended=NULL,recommend_reason=NULL,urgency=?,deadline_at=?,declined_at=NULL,notify_state=CASE WHEN ? OR declined_at IS NOT NULL THEN 1 ELSE notify_state END,updated_at=? WHERE id=? AND status='open'",(intro ? intro+'\n\n' : '')+partsText(merged),JSON.stringify(merged),urgency,due,Number(raised),now,old.id);
               if(raised || old.declined_at!==null) onAttention(); wakeDue();
-              return `${old.id}\nMerged into your earlier question from this turn; the user answers all parts in one form.`;
+              return `${old.id}\nMerged into your earlier question from this turn; the user answers all parts in one form.${hint}`;
             }
             commit("INSERT INTO items(id,kind,thread_id,project_id,status,question,options,questions,recommended,recommend_reason,deadline_at,urgency,notify_state,turn_id,created_at,updated_at) VALUES (?,'for_me',?,?,'open',?,?,?,?,?,?,?,?,?,?,?)",id,ctx.threadId,ctx.projectId ?? null,text,JSON.stringify(form ? null : ask.options ?? null),form && JSON.stringify(form),ask.recommended ?? null,ask.reason ?? null,deadline,ask.urgency ?? null,ask.urgency==='low' ? 0 : 1,turn,now,now);
             // Like agent_hub_report: the turn is marked here, so a reply that also ends on '?' gets no in-chat question warning even if the tool call's event is missed.
             if (turn) commit('INSERT INTO turn_updates(thread_id,turn_id,started_at,asked) VALUES (?,?,?,1) ON CONFLICT(thread_id,turn_id) DO UPDATE SET asked=1',ctx.threadId,turn,now);
             onAttention(); wakeDue();
-            return id;
+            return id+hint;
           }
           if (method==='report') {
             if (db.prepare('SELECT 1 FROM sub_threads WHERE thread_id=?').get(ctx.threadId)) return 'This sub-thread’s final message stays in its read chat history.';
