@@ -1,3 +1,5 @@
+import type { GitHubQuota, GitHubTraffic } from "./github-quota";
+import { QuotaDeferred } from "./github-usage";
 import { classifyDraft, draftCandidate, type DraftRules } from "./draft-deferrals";
 import { z } from "zod";
 import { ciInsightsSchema, ciRunSchema, summarizeCi, summarizeTrends } from "./ci-insights";
@@ -118,18 +120,18 @@ const retryAfter = (value: string | null) => {
   const seconds = Number(value);
   return Math.max(0, Number.isFinite(seconds) ? seconds * 1000 : (Date.parse(value) || 0) - Date.now());
 };
-export async function githubRequest(path: string, token: string | undefined, signal: AbortSignal, init?: Pick<RequestInit, "method" | "body">, previous?: GitHubResponse, options?: { interactive?: boolean; check?: () => void }): Promise<GitHubResponse> {
+export async function githubRequest(path: string, token: string | undefined, signal: AbortSignal, init?: Pick<RequestInit, "method" | "body">, previous?: GitHubResponse, options?: { interactive?: boolean; check?: () => void; quota?: GitHubQuota; traffic?: GitHubTraffic }): Promise<GitHubResponse> {
   const idempotent = !init?.method || init.method.toUpperCase() === "GET" || (init.method.toUpperCase() === "POST" && path === "/graphql");
   for (let attempt = 0; ; attempt++) {
     signal.throwIfAborted();
-    if (Date.now() < blockedUntil) throw new Error(`GitHub rate limit reached; requests resume at ${new Date(blockedUntil).toISOString().slice(11, 16)} UTC.`);
+    if (!options?.quota && Date.now() < blockedUntil) throw new Error(`GitHub rate limit reached; requests resume at ${new Date(blockedUntil).toISOString().slice(11, 16)} UTC.`);
     let delay = 0;
     try {
       return await limitedRequest(async () => {
         signal.throwIfAborted();
         options?.check?.();
-        if (Date.now() < blockedUntil) throw new Error(`GitHub rate limit reached; requests resume at ${new Date(blockedUntil).toISOString().slice(11, 16)} UTC.`);
-        const response = await fetch(`https://api.github.com${path}`, {
+        if (!options?.quota && Date.now() < blockedUntil) throw new Error(`GitHub rate limit reached; requests resume at ${new Date(blockedUntil).toISOString().slice(11, 16)} UTC.`);
+        const send = () => fetch(`https://api.github.com${path}`, {
           ...init,
           headers: {
             Accept: "application/vnd.github+json", "Content-Type": "application/json", "X-GitHub-Api-Version": "2026-03-10",
@@ -138,6 +140,7 @@ export async function githubRequest(path: string, token: string | undefined, sig
           },
           signal: AbortSignal.any([signal, AbortSignal.timeout(20_000)]), redirect: "error",
         });
+        const response = options?.quota ? await options.quota.request(path, token, options.traffic ?? "background", signal, send) : await send();
         if (response.status === 304 && previous?.etag) return { ...previous, ...(response.headers.has("link") ? { hasNext: /rel="next"/.test(response.headers.get("link")!) } : {}) };
         if (!response.ok) {
           const retry = response.headers.get("retry-after");
@@ -145,9 +148,10 @@ export async function githubRequest(path: string, token: string | undefined, sig
           // GitHub sends x-ratelimit-reset on every response: only an exhausted quota, a 429 or a Retry-After (secondary limit) blocks, never a permission 403.
           const exhausted = response.headers.get("x-ratelimit-remaining") === "0";
           if ((response.status === 403 || response.status === 429) && (exhausted || retry || response.status === 429)) {
-            blockedUntil = Math.max(blockedUntil, Date.now() + 60_000, Date.now() + retryAfter(retry), exhausted ? (Number(reset) || 0) * 1000 : 0);
+            const until = Math.max(Date.now() + 60_000, Date.now() + retryAfter(retry), exhausted ? (Number(reset) || 0) * 1000 : 0);
+            if (!options?.quota) blockedUntil = Math.max(blockedUntil, until);
             await response.body?.cancel();
-            throw new Error(`GitHub rate limit reached; requests resume at ${new Date(blockedUntil).toISOString().slice(11, 16)} UTC.`);
+            throw new Error(`GitHub rate limit reached; requests resume at ${new Date(until).toISOString().slice(11, 16)} UTC.`);
           }
           delay = Math.min(10_000, retryAfter(retry));
           const hint = response.status === 401 ? "Check the access token."
@@ -206,12 +210,17 @@ export async function loadMetrics(repository: string, token: string | undefined,
     return time < cutoff || time > end ? -1 : Math.min(bucketCount - 1, Math.floor((time - anchor) / range.bucketMs));
   };
   let failure: unknown;
+  let deferred: QuotaDeferred | undefined;
   const check = () => { if (failure) throw failure; };
   const baseRequest: GitHubRequest = options.request ?? ((path, init) => githubRequest(path, token, signal, init, undefined, { check }));
   const request: GitHubRequest = async (path, init, options) => {
     check();
     try { return await baseRequest(path, init, { ...options, check }); }
-    catch (error) { if (hardFailure(error)) failure ??= error; throw error; }
+    catch (error) {
+      if (error instanceof QuotaDeferred) deferred ??= error;
+      if (hardFailure(error) || deferred) failure ??= error;
+      throw error;
+    }
   };
   const deploymentPages = new Map<number, ReturnType<typeof request>>();
   const deploymentFingerprints = new Set<string>();
@@ -444,7 +453,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
   }
   function failedMetric(field: string, reason: unknown) {
     // The card only shows a summary; the log keeps the actual cause.
-    if (!signal.aborted) options.onWarning?.(`${field}: ${reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason)}`);
+    if (!signal.aborted && !(reason instanceof QuotaDeferred)) options.onWarning?.(`${field}: ${reason instanceof Error ? `${reason.name}: ${reason.message}` : String(reason)}`);
     return { value: null, detail: "Unavailable", series: null, seriesError: null, error: errorMessage(reason) };
   }
   const empty = { value: null, detail: "Loading…", error: null, series: null, seriesError: null };
@@ -469,7 +478,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
       const trends = summarizeTrends(ready ? runs.filter((row) => bucket(row.created_at) >= 0) : null, rows ?? null, bucket, emptySeries);
       if (Object.keys(trends).length) result.trends = trends;
     }
-    options.onProgress?.({ ...result });
+    if (!deferred) options.onProgress?.({ ...result });
   }
   let commitsComplete = false;
   const commits = cached ? Promise.resolve(summarizeCommitActivity(cached.records.commits.filter((row) => {
@@ -489,6 +498,7 @@ export async function loadMetrics(repository: string, token: string | undefined,
     settle("pullRequestsCreated", pullRequests(true).then((pullRequestsCreated) => ({ pullRequestsCreated })), (reason) => ({ pullRequestsCreated: failedMetric("pullRequestsCreated", reason) })),
     settle("commitActivity", commits.then((commitActivity) => { commitsComplete = true; return { commitActivity }; }), (reason) => ({ commitActivity: { commits: null, additions: null, deletions: null, branch: null, error: errorMessage(reason) } })),
   ]);
+  if (deferred) throw deferred;
   if (options.localOnly && cached?.records.runs.some((run) => draftCandidate(run, options.draftRules) && run.draftDeferred === undefined)) result.pending = [...(result.pending ?? []), "ci"];
   if (options.localOnly && result.pullRequestsCreated.value === null && !result.pullRequestsCreated.error) result.pending = [...(result.pending ?? []), "pullRequestsCreated"];
   // Only a complete load is stored: a stored coverage claims deployments and commits for its whole span.

@@ -1,3 +1,4 @@
+import type { GitHubQuota } from "./github-quota";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { githubRequest, secureUrlSchema, type GitHubRequest, type GitHubResponse } from "./metrics";
@@ -15,11 +16,12 @@ function pullRequestNumbers(row: unknown) {
   return { pull_requests: list.flatMap((pr) => typeof pr === "number" ? [pr] : pr && typeof pr.number === "number" ? [pr.number] : []) };
 }
 
-export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["database"]>) {
+export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["database"]>, quota?: GitHubQuota) {
   const pending = new Map<string, Promise<GitHubResponse>>();
   let inserts = 0;
   return (configuration: string, token: string | undefined, signal: AbortSignal, ttl: number, force: boolean, canWrite: () => boolean): GitHubRequest => async (path, init, options) => {
-    if (init?.method && init.method !== "GET") return githubRequest(path, token, signal, init, undefined, options);
+    const requestOptions = { ...options, quota, traffic: force ? "foreground" as const : "background" as const };
+    if (init?.method && init.method !== "GET") return githubRequest(path, token, signal, init, undefined, requestOptions);
     const key = JSON.stringify([path.includes("/actions/runs?") ? `${configuration}:ci-metadata-v3` : configuration, path]);
     const row = options?.volatile ? undefined : database.prepare("SELECT data, checked_at, last_used_at FROM github_responses WHERE cache_key = ?").get(key) as { data: string; checked_at: number; last_used_at: number } | undefined;
     // LRU order needs only coarse timestamps; a write per read is not worth it.
@@ -30,7 +32,8 @@ export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["d
     }
     const metadata = path.startsWith("/search/issues?") || path.includes("/statuses?");
     if (!force && metadata && previous && row && Date.now() - row.checked_at >= 0 && Date.now() - row.checked_at < ttl * 2) return previous;
-    if (pending.has(key)) return pending.get(key)!;
+    const pendingKey = JSON.stringify([key, force]);
+    if (pending.has(pendingKey)) return pending.get(pendingKey)!;
     const slim = (result: GitHubResponse): GitHubResponse => {
       // Workflow responses contain large unused nested objects; retain only metric inputs.
       if (path.includes("/actions/runs?") && result.body && typeof result.body === "object" && "workflow_runs" in result.body && Array.isArray(result.body.workflow_runs)) {
@@ -56,7 +59,7 @@ export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["d
       }
       return result;
     };
-    const operation = githubRequest(path, token, signal, init, previous, options).then((result) => {
+    const operation = githubRequest(path, token, signal, init, previous, requestOptions).then((result) => {
       // A 304 returns the stored body: it is already slim, so only the check time needs to be written.
       const unchanged = previous !== undefined && result.body === previous.body && result.hasNext === previous.hasNext;
       if (!unchanged) result = slim(result);
@@ -72,8 +75,8 @@ export function createGitHubCache(database: ReturnType<BbPluginApi["storage"]["d
       }
       return result;
     });
-    pending.set(key, operation);
+    pending.set(pendingKey, operation);
     try { return await operation; }
-    finally { pending.delete(key); }
+    finally { pending.delete(pendingKey); }
   };
 }

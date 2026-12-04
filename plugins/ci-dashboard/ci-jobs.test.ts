@@ -1,3 +1,4 @@
+import { QuotaDeferred } from "./github-usage";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { expect, test, vi } from "vitest";
 import { capOpenSignals } from "./cache-cleanup";
@@ -68,6 +69,20 @@ test("one step spends at most its per-step share of the hourly budget", async ()
   const backfill = createBackfill({ store, request, maxPerStep: 3 }); backfill.enqueue("o/r", [run]);
   const first = await backfill.step(signal());
   expect(calls.length).toBeLessThanOrEqual(3); expect(first.remaining).toBeGreaterThan(0);
+});
+
+test("a quota deferral retains the queued attempt and resumes at reset", async () => {
+  const { data, request, store } = setup();
+  let now = 0;
+  const until = 60_000;
+  const backfill = createBackfill({ store, now: () => now, request: async (path, init) => {
+    if (now < until) throw new QuotaDeferred({ reason: "reserve", until });
+    return request(path, init);
+  } });
+  backfill.enqueue("o/r", [{ ...data.run, status: "completed", run_attempt: 1 }]);
+  expect(await backfill.step(signal())).toMatchObject({ remaining: 1, failed: 0, pausedUntil: until });
+  now = until;
+  expect(await backfill.step(signal())).toMatchObject({ remaining: 0, failed: 0, processed: 1 });
 });
 
 test("retries failures after 30 minutes and two hours before giving up", async () => {

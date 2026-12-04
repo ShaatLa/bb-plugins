@@ -1,3 +1,5 @@
+import { createGitHubQuota, quotaMigrations } from "./github-quota";
+import { githubUsageSchema, QuotaDeferred } from "./github-usage";
 import { sendOrAppend } from "./queued-notice";
 import { registerRecoveryWait } from "./recovery-wait";
 import { defaultDraftRules, draftRules, draftNameSchema, draftSettingLabels } from "./draft-deferrals";
@@ -34,6 +36,7 @@ const dashboardSchema = z.object({
 export type DashboardData = z.infer<typeof dashboardSchema>;
 export const rpcContract = defineRpcContract({
   metrics: { input: z.union([rangeInputSchema, z.object({ selection: rangeInputSchema, force: z.literal(true) }).strict()]), output: dashboardSchema },
+  githubUsage: { input: z.null(), output: githubUsageSchema },
   snapshot: { input: rangeInputSchema, output: dashboardSchema.nullable() },
   cardDetails: { input: cardDetailsInput, output: cardDetailsOutput },
   deployProduction: { input: z.null(), output: z.object({ url: z.url() }) },
@@ -78,7 +81,7 @@ export const settingDescriptors = {
       experimental_schema: z.number().int().min(30).max(3600),
     },
     stallMinutes: { type: "number", label: "Runner pool stall threshold in minutes (3–120)", default: 10, experimental_schema: z.number().int().min(3).max(120) },
-    jobBudgetPerHour: { type: "number", label: "GitHub requests per hour for job-history backfill (100–4000)", default: 1500, experimental_schema: z.number().int().min(100).max(4000) },
+    jobBudgetPerHour: { type: "number", label: "Job-history backfill requests per hour (100–4000, within the shared GitHub budget)", default: 1500, experimental_schema: z.number().int().min(100).max(4000) },
     jobHistoryDays: { type: "number", label: "Days of job history kept for signals (1–30)", default: 14, experimental_schema: z.number().int().min(1).max(30) },
     aggregatorJobs: { type: "string", label: "Aggregator job names that only fail because another job did (comma-separated)", default: "", experimental_schema: z.string().max(2000) },
     refusalSteps: { type: "string", label: "By-design refusal steps: a failure on these steps is an intentional gate refusal (comma-separated)", default: "", experimental_schema: z.string().max(2000) },
@@ -122,6 +125,7 @@ export default async function plugin(bb: BbPluginApi) {
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   let database: ReturnType<typeof bb.storage.database>;
+  let quota: ReturnType<typeof createGitHubQuota>;
   let cachedRequest: ReturnType<typeof createGitHubCache>;
   let jobStore: ReturnType<typeof createJobStore>;
   function initialize() {
@@ -134,6 +138,7 @@ export default async function plugin(bb: BbPluginApi) {
       "ALTER TABLE github_responses ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
       "ALTER TABLE repository_history ADD COLUMN last_used_at INTEGER NOT NULL DEFAULT 0",
       ...jobMigrations,
+      ...quotaMigrations,
     ]);
     database.prepare("UPDATE github_responses SET last_used_at = checked_at WHERE last_used_at = 0").run();
     database.prepare("UPDATE repository_history SET last_used_at = ? WHERE last_used_at = 0").run(Date.now());
@@ -141,7 +146,8 @@ export default async function plugin(bb: BbPluginApi) {
       // Routine maintenance stays out of the log; only failures are worth a line.
       purgeDeadResponses(database);
     } catch { bb.log.warn("Cache purge failed; a later cleanup will retry without interrupting metrics."); }
-    cachedRequest = createGitHubCache(database);
+    quota = createGitHubQuota(database);
+    cachedRequest = createGitHubCache(database, quota);
     jobStore = createJobStore(database);
     clean(true);
   }
@@ -229,10 +235,11 @@ export default async function plugin(bb: BbPluginApi) {
     const config = configuration(values);
     const selection = selectionKey(input);
     const key = `${version}:${config}:${selection}`;
-    const existing = pending.get(key);
+    const pendingKey = JSON.stringify([key, force]);
+    const existing = pending.get(pendingKey);
     if (existing) return existing;
     const recent = force ? recentFull.get(key) : undefined;
-    if (recent && Date.now() - recent.at < 60_000) return recent.result;
+    if (recent && Date.now() - recent.at < 60_000 && !quota.usage().backgroundPause) return recent.result;
     const histories: Record<string, HistoricalRecords> = {};
     const request = collect(input, values, histories, force, version).then((result) => {
       if (!controller.signal.aborted && version === generation) {
@@ -248,9 +255,14 @@ export default async function plugin(bb: BbPluginApi) {
       }
       return result;
     });
-    pending.set(key, request);
+    pending.set(pendingKey, request);
     try { return await request; }
-    finally { pending.delete(key); }
+    catch (error) {
+      if (!(error instanceof QuotaDeferred)) throw error;
+      const snapshot = await handlers.snapshot(input);
+      if (!snapshot) throw error;
+      return snapshot;
+    } finally { pending.delete(pendingKey); }
   }
   // Lower-cased repository -> id of the BB project linked to it; refreshed by every successful discovery.
   let projectIds = new Map<string, string>();
@@ -321,7 +333,7 @@ export default async function plugin(bb: BbPluginApi) {
     const config = configuration(values);
     const key = JSON.stringify([version, config, repository]);
     const running = repositoryPending.get(key);
-    if (running) await running;
+    if (running) await running.catch((error) => { if (!(error instanceof QuotaDeferred)) throw error; });
     const source = readHistory(repository, config);
     const ttl = values.refreshSeconds * 1000;
     const canWrite = () => version === generation && !controller.signal.aborted;
@@ -384,7 +396,7 @@ export default async function plugin(bb: BbPluginApi) {
           if (Date.now() >= nextCleanup && pending.size === 0 && repositoryPending.size === 0) clean(true);
           if (Date.now() >= nextRetain) await retain().catch(() => {});
           try { await metrics(null); }
-          catch { if (!signal.aborted) bb.log.warn("Dashboard background refresh failed."); }
+          catch (error) { if (!signal.aborted && !(error instanceof QuotaDeferred)) bb.log.warn("Dashboard background refresh failed."); }
           const { refreshSeconds } = await settings.get();
           await delay(refreshSeconds * 1000, undefined, { signal });
         }
@@ -559,7 +571,7 @@ export default async function plugin(bb: BbPluginApi) {
     const confirmed = await confirmRemovals(events, state, async (number) => {
       if (!token || !rt.backfill) throw new Error("No token for the merge queue timeline. Configure the secret token in plugin settings or sign in with gh on the BB server.");
       const [owner, name] = repo.split("/");
-      const { body } = await rt.backfill.run.spend(signal, () => githubRequest("/graphql", token, signal, { method: "POST", body: JSON.stringify({ query: REMOVED_FROM_QUEUE, variables: { owner, name, number } }) }));
+      const { body } = await rt.backfill.run.spend(signal, () => githubRequest("/graphql", token, signal, { method: "POST", body: JSON.stringify({ query: REMOVED_FROM_QUEUE, variables: { owner, name, number } }) }, undefined, { quota }));
       const parsed = removedFromQueueSchema.parse(body);
       // GitHub also records a RemovedFromMergeQueueEvent when the PR merges: that is not a removal.
       // Without the removed commit only the time window could match, and a merged PR's last removal may be the merge itself.
@@ -592,10 +604,11 @@ export default async function plugin(bb: BbPluginApi) {
     rt.signal = signal;
     const now = Date.now(), nowIso = new Date(now).toISOString(), days = values.jobHistoryDays;
     const errors: string[] = [];
+    let liveDeferred = false;
     const fail = (stage: string, error: unknown) => {
       signal.throwIfAborted();
       errors.push(`${stage}: ${describe(error)}`);
-      logOnce(`CI signals for ${repo}: ${stage}: ${describe(error)}`);
+      if (!(error instanceof QuotaDeferred)) logOnce(`CI signals for ${repo}: ${stage}: ${describe(error)}`);
     };
     await loadIncidents(repo, rt);
     const names = (list: string) => list.split(",").map((name) => name.trim()).filter(Boolean);
@@ -608,7 +621,7 @@ export default async function plugin(bb: BbPluginApi) {
     else {
       try { // 1. live pool state; the ETag map keeps unchanged pages free and is pruned to the paths seen in this poll.
         const used = new Map<string, GitHubResponse>();
-        const request: GitHubRequest = async (path, init) => { const response = await githubRequest(path, token, rt.signal, init, rt.etags.get(path), { interactive: true }); used.set(path, response); return response; };
+        const request: GitHubRequest = async (path, init) => { const response = await githubRequest(path, token, rt.signal, init, rt.etags.get(path), { interactive: true, quota, traffic: "live" }); used.set(path, response); return response; };
         const live = await fetchLiveJobs(request, repo, (raw, { run, attempt }) => normalizeJob(raw, {
           repository: repo, runId: run.id, attempt, workflowName: run.name ?? "", event: run.event ?? "", headBranch: run.head_branch ?? null, headSha: run.head_sha ?? "",
           pullRequests: (run.pull_requests ?? []).map((pr: number | { number: number }) => typeof pr === "number" ? pr : pr.number),
@@ -621,11 +634,11 @@ export default async function plugin(bb: BbPluginApi) {
         rt.liveRunIds = new Set(live.runIds);
         rt.stalls = detectStalls(rt.pools, { stallMinutes: values.stallMinutes }, now);
         Object.assign(rt, { etags: used, truncated: live.truncated, polledAt: nowIso, liveKnown: true });
-      } catch (error) { fail("live poll", error); }
+      } catch (error) { liveDeferred = error instanceof QuotaDeferred; fail("live poll", error); }
       try { // 2. backfill with plain requests: the 512-entry response cache would be evicted by job pages.
         const key = `${createHash("sha256").update(token).digest("hex")}:${values.jobBudgetPerHour}`;
         if (rt.backfill?.key !== key) rt.backfill = { key, enqueued: "", status: { processed: 0, remaining: 0, pausedUntil: null, failed: 0 }, run: createBackfill({
-          store: jobStore, budgetPerHour: values.jobBudgetPerHour, request: (path, init) => githubRequest(path, token, rt.signal, init), fetchText: createLogFetcher(token, controller.signal), fetchArtifact: createArtifactFetcher(token, controller.signal) }) };
+          store: jobStore, budgetPerHour: values.jobBudgetPerHour, request: (path, init) => githubRequest(path, token, rt.signal, init, undefined, { quota }), fetchText: createLogFetcher(token, controller.signal, quota), fetchArtifact: createArtifactFetcher(token, controller.signal, quota) }) };
         const history = !rt.backfill.enqueued || now - rt.historyReadAt >= 300_000 ? readHistory(repo, configuration(values)) : undefined;
         if (history) {
           rt.historyReadAt = now;
@@ -670,7 +683,7 @@ export default async function plugin(bb: BbPluginApi) {
     }
     // 4. signals and push. Without a successful live poll the stall state is unknown, so incidents are left untouched instead of resolved.
     let opened: Signal[] = [];
-    if (rt.analysis && rt.liveKnown) {
+    if (rt.analysis && rt.liveKnown && !liveDeferred) {
       try {
         ({ opened } = rt.tracker.update(capOpenSignals(buildSignals({ classified: rt.analysis.classified, reruns: rt.analysis.reruns, massCancels: rt.analysis.massCancels, stalls: rt.stalls, defaultBranch: rt.defaultBranch, repository: repo, now })), now));
         const names = actorNames(values);
@@ -858,7 +871,7 @@ export default async function plugin(bb: BbPluginApi) {
     async cardDetails(input) {
       const values = await settings.get();
       const { token } = await resolveGithubToken(values.token, controller.signal);
-      return loadCardDetails(input, token, controller.signal, draftRules(values));
+      return loadCardDetails(input, token, controller.signal, draftRules(values), quota);
     },
     async deployProduction() {
       if (deploying) throw new Error("A production deployment request is already in progress. Check the workflow on GitHub and wait for the current request before retrying.");
@@ -877,7 +890,7 @@ export default async function plugin(bb: BbPluginApi) {
         }
         if (!allowed) throw new Error("The production repository must be included in the configured dashboard repositories before deploying.");
         const { token } = await resolveGithubToken(override, controller.signal);
-        return await dispatchProduction(target, token, controller.signal);
+        return await dispatchProduction(target, token, controller.signal, quota);
       } finally { deploying = false; }
     },
     async interval({ repository, since, until }) {
@@ -889,9 +902,10 @@ export default async function plugin(bb: BbPluginApi) {
       // Inside the stored coverage everything but the created-PR count is already local: one search instead of dozens of requests.
       const stored = readHistory(repository, configuration(values));
       const local = stored && Date.parse(stored.coverage.since) <= start && end <= Date.parse(stored.coverage.until) ? { metrics: stored.metrics, records: stored.records } : undefined;
-      return loadMetrics(repository, token, controller.signal, range, local, undefined, { draftRules: draftRules(values), request: (path, init, options) => githubRequest(path, token, controller.signal, init, undefined, { ...options, interactive: true }) });
+      return loadMetrics(repository, token, controller.signal, range, local, undefined, { draftRules: draftRules(values), request: (path, init, options) => githubRequest(path, token, controller.signal, init, undefined, { ...options, interactive: true, quota, traffic: "foreground" }) });
     },
     metrics: (input) => input && "selection" in input ? metrics(input.selection, input.force) : metrics(input),
+    githubUsage: () => quota.usage(),
     async snapshot(input) {
       resolveRange(input);
       const version = generation;
@@ -973,12 +987,19 @@ export default async function plugin(bb: BbPluginApi) {
     if (input.view !== "summary") return ciSliceReport(await handlers.signals(signalsInput), input.view, input.event);
     resolveRange(input.selection);
     const snapshot = input.refresh ? null : await handlers.snapshot(input.selection);
-    const data = snapshot ?? await metrics(input.selection, input.refresh);
+    let data: DashboardData;
+    try { data = snapshot ?? await metrics(input.selection, input.refresh); }
+    catch (error) {
+      if (!(error instanceof QuotaDeferred)) throw error;
+      const values = await settings.get();
+      if (input.repository) await configuredRepository(input.repository, values);
+      return { source: "collection" as const, discoveryError: error.message, repositories: [], githubUsage: await handlers.githubUsage(null) };
+    }
     const { refreshSeconds } = await settings.get();
     // Signals must never break the run-level summary.
     let signals: SignalsOutput = { repositories: [], actors: actorNames({} as Values) };
     try { signals = await handlers.signals(signalsInput); } catch (error) { logOnce(`CI signals unavailable for summary: ${describe(error)}`); }
-    return ciReport(data, input, refreshSeconds, snapshot !== null, signals);
+    return ciReport(data, input, refreshSeconds, snapshot !== null, signals, await handlers.githubUsage(null));
   }
   bb.rpc.register(ciRpcContract, { ci: readCi }, {
     experimental_discoverable: true,

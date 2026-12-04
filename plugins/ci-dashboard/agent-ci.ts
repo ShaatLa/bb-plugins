@@ -1,3 +1,4 @@
+import { githubUsageSchema } from "./github-usage";
 import { z } from "zod";
 import { rangeInputSchema } from "./date-range";
 import { metricsSchema, repositorySchema } from "./metrics";
@@ -56,6 +57,7 @@ const sliceRow = repositorySignalsSchema.pick({ repository: true, updatedAt: tru
 export const ciReportSchema = z.object({
   source: z.enum(["cache", "collection"]), discoveryError: z.string().nullable(),
   repositories: z.array(z.union([summaryRow, sliceRow])),
+  githubUsage: githubUsageSchema.optional(),
 });
 /** The `ci` RPC and ci_dashboard_metrics return a report, or one inspection when `ref` is given. */
 export const ciOutputSchema = z.union([ciReportSchema, inspectionSchema]);
@@ -84,11 +86,11 @@ export function ciSliceReport(signals: SignalsOutput, view: Exclude<CiQuery["vie
   })) });
 }
 
-export function ciReport(data: DashboardData, query: CiQuery, refreshSeconds: number, fromCache: boolean, signals: SignalsOutput) {
+export function ciReport(data: DashboardData, query: CiQuery, refreshSeconds: number, fromCache: boolean, signals: SignalsOutput, githubUsage?: z.infer<typeof githubUsageSchema>) {
   const repositories = data.repositories.filter((row) => !query.repository || row.repository.toLowerCase() === query.repository.toLowerCase());
   if (query.repository && repositories.length === 0) throw new Error("Repository is not configured in CI Dashboard or could not be discovered. Pass a configured owner/repo such as acme/app, or add it in plugin settings and retry.");
   return ciReportSchema.parse({
-    source: fromCache ? "cache" : "collection", discoveryError: data.discoveryError,
+    source: fromCache ? "cache" : "collection", discoveryError: data.discoveryError, githubUsage,
     repositories: repositories.map((row) => {
       const age = (Date.now() - Date.parse(row.updatedAt)) / 1000;
       return { repository: row.repository, projectName: row.projectName, updatedAt: row.updatedAt, range: row.range,

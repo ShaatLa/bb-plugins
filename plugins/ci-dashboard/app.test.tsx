@@ -1,7 +1,7 @@
 import { mountDraftSettingsDisclosure } from "./settings-disclosure";
 import { draftSettingLabels } from "./draft-deferrals";
 // @vitest-environment jsdom
-import { act, fireEvent, within } from "@testing-library/react";
+import { act, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import type { Metrics } from "./metrics";
 import { summarizeCi } from "./ci-insights";
@@ -881,6 +881,26 @@ test("switching back to a loaded range renders immediately without a snapshot RP
     expect(slot.getByText("75.0%")).toBeTruthy();
     await act(async () => {});
     expect(snapshot).toHaveBeenCalledTimes(2);
+  } finally { slot.lifecycle.unmount(); }
+});
+
+test("the quota summary displays the reserve without making settings reloads foreground requests", async () => {
+  vi.resetModules();
+  const isolated = await loadPluginApp(() => import("./app"));
+  const metrics = vi.fn(async (_input: unknown) => data);
+  const githubUsage = () => ({
+    requestsLastHour: 123, lowestCoreRemaining: 987, backgroundPause: { reason: "reserve", until: "2026-10-20T13:00:00.000Z" },
+    reserveUntil: "2026-10-20T13:00:00.000Z",
+  });
+  const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { metrics, githubUsage, snapshot: () => null }, settings: {} });
+  try {
+    expect(await slot.findByText(/GitHub requests in the last hour 123.*Lowest REST core remaining 987.*reserve paused/)).toBeTruthy();
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(1));
+    await slot.behavior.emitRealtime("configuration-changed", {});
+    await waitFor(() => expect(metrics).toHaveBeenCalledTimes(2));
+    expect(metrics.mock.lastCall?.[0]).toEqual({ days: 7 });
+    fireEvent.click(slot.getByRole("button", { name: "Refresh" }));
+    await waitFor(() => expect(metrics.mock.lastCall?.[0]).toEqual({ selection: { days: 7 }, force: true }));
   } finally { slot.lifecycle.unmount(); }
 });
 

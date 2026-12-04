@@ -1,3 +1,4 @@
+import type { GitHubQuota } from "./github-quota";
 import { classifyDraft, type DraftRules } from "./draft-deferrals";
 import { z } from "zod";
 import { githubRequest, repositorySchema, secureUrlSchema } from "./metrics";
@@ -18,10 +19,10 @@ export type CardDetailsInput = z.infer<typeof cardDetailsInput>;
 export type CardDetails = z.infer<typeof cardDetailsOutput>;
 const timestamp = z.iso.datetime({ offset: true });
 
-export async function loadCardDetails(input: CardDetailsInput, token: string | undefined, signal: AbortSignal, rules?: DraftRules): Promise<CardDetails> {
+export async function loadCardDetails(input: CardDetailsInput, token: string | undefined, signal: AbortSignal, rules?: DraftRules, quota?: GitHubQuota): Promise<CardDetails> {
   cardDetailsInput.parse(input);
   const checkedAt = new Date().toISOString();
-  const request = (path: string) => githubRequest(path, token, signal, undefined, undefined, { interactive: true });
+  const request = (path: string) => githubRequest(path, token, signal, undefined, undefined, { interactive: true, quota, traffic: "foreground" });
   const base = `https://github.com/${input.repository}`;
   if (input.kind === "ci") {
     if (Date.parse(input.since) < Date.parse(minimumDate()) || Date.parse(input.since) > Date.parse(input.until) || Date.parse(input.until) > Date.now()) throw new Error("Invalid statistics interval.");

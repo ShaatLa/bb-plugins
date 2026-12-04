@@ -1,3 +1,5 @@
+import type { GitHubQuota } from "./github-quota";
+import { QuotaDeferred } from "./github-usage";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { GitHubRequest } from "./metrics";
@@ -174,7 +176,7 @@ export async function fetchAttemptJobs(request: GitHubRequest, repository: strin
           j.logExcerpt = logExcerpt(await fetchText(`/repos/${repository}/actions/jobs/${j.jobId}/logs`, scan)) ?? j.logExcerpt;
           // Held back: a recognized test report of the attempt overrides what the log says.
           if (scan) logs.set(j, scan);
-        } catch { /* Logs are optional. */ }
+        } catch (error) { if (error instanceof QuotaDeferred) throw error; /* Logs are optional. */ }
       }
       jobs.push(j);
     }
@@ -185,7 +187,7 @@ export async function fetchAttemptJobs(request: GitHubRequest, repository: strin
     const { config } = flake;
     const decide = candidates(classifyJobs(jobs, { ...config.classify, flakeRules: config.rules, flakeHash: config.hash }));
     let artifacts: ZipEvidence | null = null;
-    if (decide.length) try { artifacts = await artifactEvidence(request, repository, run, jobs, flake); } catch (error) { if (rateLimited(error)) throw error; }
+    if (decide.length) try { artifacts = await artifactEvidence(request, repository, run, jobs, flake); } catch (error) { if (error instanceof QuotaDeferred || rateLimited(error)) throw error; }
     for (const j of decide) { const found = scanResult(config.hash, decide.length === 1, artifacts, logs.get(j) ?? null); if (found) Object.assign(j, found); }
   }
   return jobs;
@@ -200,9 +202,27 @@ export function logExcerpt(text: string): string | null {
   while (end - index < 5 && lines[end + 1]?.includes("##[error]")) end++;
   return lines.slice(Math.max(0, index - 29), end + 1).join("\n");
 }
-export function createLogFetcher(token: string, signal: AbortSignal): FetchText {
+async function fetchDownload(path: string, token: string, signal: AbortSignal, quota?: GitHubQuota) {
+  let url = new URL(`https://api.github.com${path}`);
+  const options = { redirect: "manual" as const, signal };
+  for (let hop = 0; ; hop++) {
+    const api = url.origin === "https://api.github.com";
+    const headers = api ? { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" } : undefined;
+    const send = () => fetch(url.href, { ...options, headers });
+    const response = api && quota ? await quota.request(url.pathname, token, "background", signal, send) : await send();
+    if (hop >= 3 || !(response.status >= 300 && response.status < 400)) return { response, url };
+    const location = response.headers.get("location");
+    if (!location) return { response, url };
+    await response.body?.cancel();
+    url = new URL(location, url);
+    if (url.protocol !== "https:" || url.username || url.password) throw new Error("GitHub download redirect refused");
+  }
+}
+
+export function createLogFetcher(token: string, signal: AbortSignal, quota?: GitHubQuota): FetchText {
   return async (path, scan) => {
-    const response = await fetch(`https://api.github.com${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }, redirect: "follow", signal: AbortSignal.any([signal, AbortSignal.timeout(scan ? 60_000 : 20_000)]) });
+    const timeout = AbortSignal.any([signal, AbortSignal.timeout(scan ? 60_000 : 20_000)]);
+    const { response } = await fetchDownload(path, token, timeout, quota);
     if (!response.ok) { await response.body?.cancel(); throw new Error(`Log fetch ${response.status}`); }
     if (!response.body) return "";
     const reader = response.body.getReader(), decoder = new TextDecoder();
@@ -240,16 +260,10 @@ export function createLogFetcher(token: string, signal: AbortSignal): FetchText 
   };
 }
 /** Downloads an artifact zip: the API answers with a redirect to blob storage, which must not receive the token. */
-export function createArtifactFetcher(token: string, signal: AbortSignal): FetchBinary {
+export function createArtifactFetcher(token: string, signal: AbortSignal, quota?: GitHubQuota): FetchBinary {
   return async (path, maxBytes) => {
     const timeout = AbortSignal.any([signal, AbortSignal.timeout(60_000)]);
-    let response = await fetch(`https://api.github.com${path}`, { headers: { Authorization: `Bearer ${token}`, Accept: "application/vnd.github+json" }, redirect: "manual", signal: timeout });
-    let url = new URL(`https://api.github.com${path}`);
-    for (let hop = 0; hop < 3 && response.status >= 300 && response.status < 400 && response.headers.get("location"); hop++) {
-      url = new URL(response.headers.get("location")!, url);
-      if (url.protocol !== "https:") throw new Error("Artifact redirect refused");
-      response = await fetch(url, { redirect: "manual", signal: timeout });
-    }
+    const { response, url } = await fetchDownload(path, token, timeout, quota);
     // No status digits for the blob hop: a storage 403 (expired link) is not a GitHub rate limit.
     if (!response.ok) { await response.body?.cancel(); throw new Error(url.hostname === "api.github.com" ? `Artifact fetch ${response.status}` : "Artifact download failed"); }
     if (!response.body) return Buffer.alloc(0);
@@ -323,7 +337,7 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
           }
         } catch (error) {
           if (signal.aborted) throw error;
-          if (/Budget exhausted|403|429/.test(String(error))) break;
+          if (error instanceof QuotaDeferred || /Budget exhausted|403|429/.test(String(error))) break;
           // Missing, malformed or failing run: the periodic history refresh still covers it.
           ids.delete(id);
         }
@@ -380,7 +394,7 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
         let parent: string | null = null;
         try { parent = commitRow.parse((await spend(signal, () => request(`/repos/${repository}/git/commits/${sha}`))).body).parents[0]?.sha ?? null; }
         catch (error) {
-          if (signal.aborted || /Budget exhausted|403|429/.test(String(error))) throw error;
+          if (signal.aborted || error instanceof QuotaDeferred || /Budget exhausted|403|429/.test(String(error))) throw error;
           // Fails open: an unreadable commit just means no inherited tag, never a held or wrong line.
         }
         if (parentCache.size >= 500) parentCache.clear();
@@ -420,7 +434,7 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
         }
         catch (error) {
           if (signal.aborted) throw error;
-          if (/Budget exhausted|403|429/.test(String(error))) break;
+          if (error instanceof QuotaDeferred || /Budget exhausted|403|429/.test(String(error))) break;
         }
       }
       return decided;
@@ -449,7 +463,8 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
           if (jobs.some(j => BAD.has(j.conclusion ?? ""))) storedFailures++;
           // A failed job left unscanned (unreadable log) is picked up by the re-scan.
           if (flake && jobs.some(j => j.conclusion === "failure" && j.failedSteps.length && !j.signature)) rescanned.delete(item.repository);
-        } catch (error) { if (exhausted || signal.aborted) break; if (/403|429/.test(String(error))) { pausedUntil = now() + 900_000; break; }
+        } catch (error) { if (error instanceof QuotaDeferred) { pausedUntil = error.pause.until; break; }
+          if (exhausted || signal.aborted) break; if (/403|429/.test(String(error))) { pausedUntil = now() + 900_000; break; }
           const count = (retries.get(key)?.count ?? 0) + 1;
           if (/\b404\b/.test(String(error)) || count >= 3) { failed.set(key, String(error instanceof Error ? error.message : error)); done(); }
           else { retries.set(key, { count, at: now() + (count === 1 ? 1_800_000 : 7_200_000) }); queue.push(queue.shift()!); } }
@@ -464,6 +479,7 @@ export function createBackfill({ store, request, fetchText, fetchArtifact, budge
         let finished = true;
         const fail = (j: JobRecord, error: unknown) => {
           finished = false;
+          if (error instanceof QuotaDeferred) { pausedUntil = error.pause.until; return true; }
           if (exhausted || signal.aborted) return true;
           if (/403|429/.test(String(error))) { pausedUntil = now() + 900_000; return true; }
           unscannable.add(`${j.jobId}#${config.hash}`);

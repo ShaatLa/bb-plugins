@@ -1,0 +1,113 @@
+import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { expect, test, vi } from "vitest";
+import { createArtifactFetcher, createLogFetcher } from "./ci-jobs";
+import { githubRequest } from "./metrics";
+import { createGitHubQuota, quotaMigrations, type GitHubTraffic } from "./github-quota";
+
+const start = Date.parse("2026-10-20T12:00:00Z");
+const hour = 3_600_000;
+
+function fixture() {
+  const { bb, harness } = createFakePluginHost();
+  const db = bb.storage.database();
+  bb.storage.migrate(db, quotaMigrations);
+  let now = start;
+  const quota = () => createGitHubQuota(db, () => now);
+  const headers = (remaining: number, limit = 5000, reset = start + 60_000) => new Response(null, { status: 304, headers: {
+    "x-ratelimit-limit": String(limit), "x-ratelimit-remaining": String(remaining), "x-ratelimit-reset": String(reset / 1000),
+  } });
+  return { harness, quota, headers, advance: (ms: number) => { now += ms; } };
+}
+
+test("shares the rolling ceiling across repositories and credentials, retaining live headroom and history on reload", async () => {
+  const f = fixture();
+  try {
+    let quota = f.quota();
+    const send = (traffic: GitHubTraffic, token = "token-a", path = "/repos/acme/widgets") =>
+      quota.request(path, token, traffic, new AbortController().signal, async () => f.headers(19, 20, start + hour));
+    await send("background");
+    await send("background", "token-b", "/search/issues");
+    quota = f.quota();
+    await expect(send("background")).rejects.toMatchObject({ pause: { reason: "live-headroom" } });
+    await send("live");
+    await send("live", "token-b", "/repos/acme/gadgets");
+    await expect(send("live")).rejects.toMatchObject({ pause: { reason: "hourly-cap", until: start + hour } });
+    await send("foreground");
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 5, lowestCoreRemaining: 19 });
+    f.advance(hour);
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 0, lowestCoreRemaining: null, backgroundPause: null });
+    await send("background");
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("serializes the first core read and releases the reserve at reset without mixing search headers", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    let respond!: (response: Response) => void;
+    const first = quota.request("/repos/acme/widgets", "token", "background", signal, () => new Promise((resolve) => { respond = resolve; }));
+    const fetchNext = vi.fn(async () => f.headers(4500));
+    const next = quota.request("/repos/acme/gadgets", "token", "live", signal, fetchNext);
+    expect(fetchNext).not.toHaveBeenCalled();
+    const refused = expect(next).rejects.toMatchObject({ pause: { reason: "reserve", until: start + 60_000 } });
+    respond(f.headers(1000));
+    await first;
+    await refused;
+    await quota.request("/search/issues", "token", "foreground", signal, async () => f.headers(25, 30));
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 2, lowestCoreRemaining: 1000, backgroundPause: { reason: "reserve" } });
+    f.advance(60_000);
+    await quota.request("/repos/acme/gadgets", "token", "live", signal, fetchNext);
+    expect(fetchNext).toHaveBeenCalledTimes(1);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("throttling blocks foreground sends until GitHub's retry time", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    const fetch = vi.fn(async () => new Response(null, { status: 429, headers: { "retry-after": "120" } }));
+    await quota.request("/repos/acme/widgets", "token", "background", signal, fetch);
+    await expect(quota.request("/repos/acme/widgets", "token", "foreground", signal, fetch)).rejects.toThrow("GitHub rate limit reached");
+    expect(quota.usage()).toMatchObject({ requestsLastHour: 1, backgroundPause: { reason: "github" } });
+    f.advance(120_000);
+    await quota.request("/repos/acme/widgets", "token", "foreground", signal, fetch);
+    expect(fetch).toHaveBeenCalledTimes(2);
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("aborting a request queued behind the first core probe does not send it", async () => {
+  const f = fixture();
+  try {
+    const quota = f.quota(), probe = new AbortController(), waiter = new AbortController();
+    let respond!: (response: Response) => void;
+    const first = quota.request("/repos/acme/widgets", "token", "background", probe.signal, () => new Promise((resolve) => { respond = resolve; }));
+    const fetch = vi.fn(async () => f.headers(4000));
+    const waiting = quota.request("/repos/acme/gadgets", "token", "live", waiter.signal, fetch);
+    waiter.abort();
+    await expect(waiting).rejects.toMatchObject({ name: "AbortError" });
+    respond(f.headers(4000));
+    await first;
+    expect(fetch).not.toHaveBeenCalled();
+  } finally { await f.harness.lifecycle.dispose(); }
+});
+
+test("counts retries and download entry points but excludes signed storage hops", async () => {
+  const f = fixture();
+  vi.useFakeTimers();
+  try {
+    const quota = f.quota(), signal = new AbortController().signal;
+    const fetch = vi.fn(async (url: string) => {
+      if (url.includes("storage.example")) return new Response("result");
+      if (url.endsWith("/logs") || url.endsWith("/zip")) return Response.redirect("https://storage.example/download");
+      return Response.json({}, { status: fetch.mock.calls.length === 1 ? 503 : 200 });
+    });
+    vi.stubGlobal("fetch", fetch);
+    const request = githubRequest("/repos/acme/widgets", "token", signal, undefined, undefined, { quota });
+    await vi.runAllTimersAsync();
+    await request;
+    await expect(createLogFetcher("token", signal, quota)("/logs")).resolves.toBe("result");
+    await expect(createArtifactFetcher("token", signal, quota)("/zip", 100)).resolves.toEqual(Buffer.from("result"));
+    expect(fetch).toHaveBeenCalledTimes(6);
+    expect(quota.usage().requestsLastHour).toBe(4);
+  } finally { vi.unstubAllGlobals(); vi.useRealTimers(); await f.harness.lifecycle.dispose(); }
+});

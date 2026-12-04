@@ -1,3 +1,5 @@
+import type { githubUsageSchema } from "./github-usage";
+import type { z } from "zod";
 import { mountDraftSettingsDisclosure } from "./settings-disclosure";
 import { useEffect, useRef, useState } from "react";
 import { minimumDate, presets, resolveRange, type RangeInput } from "./date-range";
@@ -66,6 +68,7 @@ export function Dashboard() {
   const earliest = minimumDate();
   const [start, setStart] = useState(() => range && "start" in range ? range.start : today);
   const [end, setEnd] = useState(() => range && "end" in range ? range.end : today);
+  const [githubUsage, setGitHubUsage] = useState<z.infer<typeof githubUsageSchema>>();
   const [rangeError, setRangeError] = useState<string | null>(null);
   function applyRange(next: RangeInput) {
     try { resolveRange(next); }
@@ -85,6 +88,7 @@ export function Dashboard() {
   const [error, setError] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const [refresh, setRefresh] = useState(0);
+  const [configurationRevision, setConfigurationRevision] = useState(0);
   const previousRefresh = useRef(refresh);
   const progressStarted = useRef(new Map<string, number>());
   useRealtime("metrics-progress", (payload) => {
@@ -132,7 +136,7 @@ export function Dashboard() {
     progressStarted.current.clear();
     lastSnapshot = null;
     setData(null);
-    setRefresh((n) => n + 1);
+    setConfigurationRevision((n) => n + 1);
   });
 
   useEffect(() => {
@@ -144,6 +148,15 @@ export function Dashboard() {
     const force = refresh !== previousRefresh.current;
     previousRefresh.current = refresh;
     let timer: ReturnType<typeof setTimeout>;
+    let usageRead = 0;
+    async function readUsage() {
+      const read = ++usageRead;
+      try {
+        const usage = await rpc.call("githubUsage", null);
+        if (!disposed && read === usageRead) setGitHubUsage(usage);
+      } catch { /* The metrics view is still usable if usage is unavailable. */ }
+    }
+    void readUsage();
     async function load(force = false) {
       setBusy(true);
       let nextRefresh = seconds * 1000;
@@ -195,13 +208,14 @@ export function Dashboard() {
       } finally {
         if (!disposed) {
           setBusy(false);
+          void readUsage();
           timer = setTimeout(load, nextRefresh);
         }
       }
     }
     void load(force);
     return () => { disposed = true; clearTimeout(timer); };
-  }, [rpc, isLoading, configuration, selection, seconds, refresh]);
+  }, [rpc, isLoading, configuration, configurationRevision, selection, seconds, refresh]);
 
   // Another range's numbers must not sit under this range's label; show the skeleton until its own data arrives.
   const current = data && (isLoading || (data.configuration === configuration && data.selection === selection)) ? data.result : null;
@@ -238,6 +252,14 @@ export function Dashboard() {
         <label className="space-y-1 text-xs text-muted-foreground"><span className="block">Through (UTC)</span><input aria-label="Through date" type="date" min={start > earliest ? start : earliest} max={today} value={end} onChange={(event) => setEnd(event.target.value)} className="h-9 rounded-md border border-input bg-background px-2 text-sm text-foreground" /></label>
         <Button variant="outline" size="sm" onClick={() => applyRange({ start, end })}>Apply dates</Button>
       </div>}
+      {githubUsage && <p className="text-sm text-muted-foreground">
+        GitHub requests in the last hour {githubUsage.requestsLastHour}
+        {githubUsage.lowestCoreRemaining !== null && ` · Lowest REST core remaining ${githubUsage.lowestCoreRemaining}`}
+        {githubUsage.reserveUntil && ` · REST reserve paused background requests until ${new Date(githubUsage.reserveUntil).toLocaleTimeString()}`}
+        {githubUsage.backgroundPause && githubUsage.backgroundPause.reason !== "reserve" && ` · ${{
+          "hourly-cap": "Hourly cap reached", "live-headroom": "Capacity held for live polling", github: "GitHub throttling",
+        }[githubUsage.backgroundPause.reason]} until ${new Date(githubUsage.backgroundPause.until).toLocaleTimeString()}`}
+      </p>}
       {rangeError && <p role="alert" className="text-sm text-destructive-text">{rangeError}</p>}
       {!current && !error && <DashboardSkeleton />}
       {error && <p role="alert" className="text-sm text-destructive-text">{error}</p>}

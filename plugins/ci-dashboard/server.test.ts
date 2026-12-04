@@ -2506,3 +2506,32 @@ test("startup deletes obsolete PR subscriptions once", async () => {
     expect(deleted.mock.calls.filter(([key]) => key === "prSubscriptions")).toHaveLength(1);
   } finally { await harness.lifecycle.dispose(); }
 });
+
+test("the summary reports the shared reserve and an explicit refresh still sends requests", async () => {
+  const { bb, harness } = createFakePluginHost({ settings: { repository: "acme/widgets", importBbRepositories: false } });
+  const normal = fetchMock.getMockImplementation()!;
+  const reset = Date.parse("2026-10-20T12:20:00Z");
+  fetchMock.mockImplementation(async (input, options) => {
+    const response = await normal(input, options);
+    if (new URL(input).pathname.startsWith("/repos/")) {
+      response.headers.set("x-ratelimit-limit", "5000");
+      response.headers.set("x-ratelimit-remaining", "1000");
+      response.headers.set("x-ratelimit-reset", String(reset / 1000));
+    }
+    return response;
+  });
+  try {
+    await plugin(bb);
+    const read = async (refresh: boolean) => JSON.parse(await harness.behavior.callAgentTool("ci_dashboard_metrics", { refresh }) as string);
+    expect(await read(false)).toMatchObject({ githubUsage: {
+      requestsLastHour: fetchMock.mock.calls.length, lowestCoreRemaining: 1000,
+      backgroundPause: { reason: "reserve", until: new Date(reset).toISOString() },
+    } });
+    const before = fetchMock.mock.calls.length;
+    expect(await read(false)).toMatchObject({ githubUsage: { requestsLastHour: before } });
+    expect(fetchMock).toHaveBeenCalledTimes(before);
+    expect(await read(true)).toMatchObject({ repositories: [{ passRate: { value: 80 } }], githubUsage: { lowestCoreRemaining: 1000 } });
+    expect(fetchMock.mock.calls.length).toBeGreaterThan(before);
+    expect(await harness.behavior.callRpc("githubUsage", null)).toMatchObject({ requestsLastHour: fetchMock.mock.calls.length });
+  } finally { await harness.lifecycle.dispose(); }
+});
