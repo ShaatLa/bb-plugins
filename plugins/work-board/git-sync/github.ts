@@ -180,7 +180,7 @@ export function createGithubClient(options: {
         admitted.done();
         throw error;
       }
-      admitted.done(response);
+      admitted.done(response, Boolean(token && previous?.etag));
       if (![301, 302, 307, 308].includes(response.status)) break;
       const target = new URL(response.headers.get("location") ?? "", url);
       if (

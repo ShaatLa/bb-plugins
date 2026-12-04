@@ -42,20 +42,66 @@ describe("quota guard", () => {
     // The window is over, so the quota is unknown again and one probe goes first.
     expect((await guard.acquire("k", "background")).ok).toBe(true);
   });
-  it("caps background sends per rolling hour", async () => {
+  it("allows more free conditional responses than the rolling cap and then admits a paid request", async () => {
     const time = clock(), guard = createQuotaGuard(time.now);
-    const probe = await guard.acquire("k", "background");
-    if (probe.ok) probe.done({ status: 200, headers: headers(5000, time.now() + 7_200_000) });
-    let sent = 1;
-    for (; sent < 5000; sent++) {
+    const quota = headers(5000, time.now() + 7_200_000);
+    for (let sent = 0; sent < 1_003; sent++) {
       const next = await guard.acquire("k", "background");
-      if (!next.ok) { expect(next.reason).toContain("hourly"); break; }
-      next.done({ status: 304, headers: headers(5000, time.now() + 7_200_000) });
+      expect(next.ok).toBe(true);
+      if (next.ok) next.done({ status: 304, headers: quota }, true);
     }
-    expect(sent).toBe(1000);
-    time.state.now += 3_600_001;
-    expect((await guard.acquire("k", "background")).ok).toBe(true);
+    const next = await guard.acquire("k", "background");
+    expect(next.ok).toBe(true);
+    if (next.ok) next.done({ status: 200, headers: quota });
+    expect(guard.take()).toMatchObject({ requests: { background: 1_004 }, debits: 1, deferred: 0 });
   });
+
+  it("counts failed and unverified attempts exactly once and expires debits by dispatch time", async () => {
+    const time = clock(), guard = createQuotaGuard(time.now);
+    const quota = headers(10, time.now() + 7_200_000, 10);
+    const probe = await guard.acquire("k", "background");
+    if (probe.ok) probe.done({ status: 304, headers: quota }, true);
+    const firstAt = time.now();
+    const first = await guard.acquire("k", "background");
+    time.state.now += 1_000;
+    const second = await guard.acquire("k", "background");
+    if (second.ok) second.done({ status: 304, headers: quota });
+    if (first.ok) {
+      first.done();
+      first.done();
+    }
+    expect(await guard.acquire("k", "background")).toMatchObject({ ok: false, until: firstAt + 3_600_000, reason: "hourly background budget used" });
+    const urgent = await guard.acquire("k", "foreground");
+    expect(urgent.ok).toBe(true);
+    if (urgent.ok) urgent.done({ status: 200, headers: quota });
+    time.state.now = firstAt + 3_600_000;
+    expect((await guard.acquire("k", "background")).ok).toBe(true);
+    expect(guard.take()).toMatchObject({ debits: 3, deferred: 1 });
+  });
+
+  it("waits at a full reservation cap and releases capacity after a free 304", async () => {
+    const time = clock(), guard = createQuotaGuard(time.now);
+    const quota = headers(5, time.now() + 600_000, 5);
+    const first = await guard.acquire("k", "background");
+    if (first.ok) first.done({ status: 304, headers: quota }, true);
+    const held = await guard.acquire("k", "background");
+    const abort = new AbortController();
+    const canceled = guard.acquire("k", "background", abort.signal);
+    let admitted = false;
+    const waiting = guard.acquire("k", "background").then((next) => { admitted = next.ok; return next; });
+    await Promise.resolve();
+    expect(admitted).toBe(false);
+    abort.abort(new Error("stop waiting"));
+    await expect(canceled).rejects.toThrow("stop waiting");
+    if (held.ok) held.done({ status: 304, headers: quota }, true);
+    const next = await waiting;
+    expect(next.ok).toBe(true);
+    const recheck = guard.acquire("k", "background");
+    if (next.ok) next.done({ status: 304, headers: headers(1, time.now() + 600_000, 5) }, true);
+    expect(await recheck).toMatchObject({ ok: false, reason: "quota reserve reached" });
+    expect(guard.take()).toMatchObject({ requests: { background: 3 }, debits: 0, deferred: 1 });
+  });
+
   it("probes cautiously again after a response without quota headers, and honors a block", async () => {
     const time = clock(), guard = createQuotaGuard(time.now);
     const probe = await guard.acquire("k", "background");
@@ -71,7 +117,7 @@ describe("quota guard", () => {
   it("counts attempts apart from debits and keeps credentials and resources apart", async () => {
     const time = clock(), guard = createQuotaGuard(time.now);
     const probe = await guard.acquire("one:core", "background");
-    if (probe.ok) probe.done({ status: 304, headers: headers(5000, time.now() + 600_000) });
+    if (probe.ok) probe.done({ status: 304, headers: headers(5000, time.now() + 600_000) }, true);
     (await guard.acquire("one:core", "foreground") as { done: () => void }).done();
     expect((await guard.acquire("two:core", "background")).ok).toBe(true);
     expect(guard.take()).toMatchObject({ requests: { foreground: 1, background: 2 }, debits: 1 });

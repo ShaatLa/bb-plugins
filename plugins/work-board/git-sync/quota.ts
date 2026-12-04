@@ -4,11 +4,11 @@
  * reserve, exceed the rolling hourly budget, or run before the quota is known. Only a hash of the credential ever reaches this module.
  */
 export type Priority = "foreground" | "background";
-export type Admission = { ok: true; done: (response?: { status: number; headers: Headers }) => void } | { ok: false; until: number; reason: string };
+export type Admission = { ok: true; done: (response?: { status: number; headers: Headers }, authenticatedConditional?: boolean) => void } | { ok: false; until: number; reason: string };
 export type QuotaStats = {
   /** HTTP attempts dispatched, redirect hops included. */
   requests: { foreground: number; background: number };
-  /** Responses that were not a conditional 304 (GitHub does not debit those), plus attempts that never got a response. */
+  /** Responses that were not an authenticated conditional 304, plus attempts that never got a response. */
   debits: number;
   /** Background requests refused by the guard. */
   deferred: number;
@@ -16,8 +16,8 @@ export type QuotaStats = {
   lowWater: number | null;
 };
 type Bucket = {
-  limit: number | null; remaining: number | null; reset: number; inflight: number; sends: number[];
-  probe: Promise<void> | null; endProbe: (() => void) | null; blindUntil: number; blockedUntil: number;
+  limit: number | null; remaining: number | null; reset: number; inflight: number; backgroundInFlight: number; debits: number[];
+  probing: boolean; waiters: Set<() => void>; blindUntil: number; blockedUntil: number;
 };
 
 const HOUR = 3_600_000;
@@ -31,7 +31,7 @@ export function createQuotaGuard(clock: () => number = Date.now) {
   const stats: QuotaStats = { requests: { foreground: 0, background: 0 }, debits: 0, deferred: 0, lowWater: null };
   const bucket = (key: string) => {
     let value = buckets.get(key);
-    if (!value) buckets.set(key, value = { limit: null, remaining: null, reset: 0, inflight: 0, sends: [], probe: null, endProbe: null, blindUntil: 0, blockedUntil: 0 });
+    if (!value) buckets.set(key, value = { limit: null, remaining: null, reset: 0, inflight: 0, backgroundInFlight: 0, debits: [], probing: false, waiters: new Set(), blindUntil: 0, blockedUntil: 0 });
     return value;
   };
   const budget = (value: Bucket) => Math.min(RESERVE, Math.floor((value.limit ?? 5000) / 5));
@@ -56,27 +56,52 @@ export function createQuotaGuard(clock: () => number = Date.now) {
     return true;
   }
 
+  function waitForChange(value: Bucket, signal?: AbortSignal): Promise<void> {
+    return new Promise((resolve, reject) => {
+      const wake = () => {
+        signal?.removeEventListener("abort", abort);
+        resolve();
+      };
+      const abort = () => {
+        value.waiters.delete(wake);
+        reject(signal?.reason);
+      };
+      value.waiters.add(wake);
+      signal?.addEventListener("abort", abort, { once: true });
+    });
+  }
+
+  function wakeWaiters(value: Bucket) {
+    for (const wake of value.waiters) wake();
+    value.waiters.clear();
+  }
+
   function dispatch(value: Bucket, priority: Priority, probing: boolean): Admission {
+    const sentAt = clock(), background = priority === "background";
     value.inflight++;
+    if (background) value.backgroundInFlight++;
     stats.requests[priority]++;
-    if (priority === "background") value.sends.push(clock());
     let finished = false;
     return {
       ok: true,
-      done(response) {
+      done(response, authenticatedConditional = false) {
         if (finished) return;
         finished = true;
         value.inflight--;
-        if (!response || response.status !== 304) stats.debits++;
+        const charged = response?.status !== 304 || !authenticatedConditional;
+        if (charged) stats.debits++;
+        if (background) {
+          value.backgroundInFlight--;
+          if (charged && sentAt > clock() - HOUR) value.debits.push(sentAt);
+        }
         const known = response ? observe(value, response.headers) : false;
         // A debit we cannot read from headers is assumed, so a blind run never looks cheaper than it was.
-        if (!known && value.remaining !== null && (!response || response.status !== 304)) value.remaining = Math.max(0, value.remaining - 1);
+        if (!known && value.remaining !== null && charged) value.remaining = Math.max(0, value.remaining - 1);
         if (probing) {
           if (!known) value.blindUntil = clock() + BLIND_MS;
-          value.probe = null;
-          value.endProbe?.();
-          value.endProbe = null;
+          value.probing = false;
         }
+        if (background) wakeWaiters(value);
       },
     };
   }
@@ -91,26 +116,34 @@ export function createQuotaGuard(clock: () => number = Date.now) {
         signal?.throwIfAborted();
         const now = clock();
         if (value.blockedUntil > now) return refuse(value.blockedUntil, "GitHub asked clients to wait");
-        value.sends = value.sends.filter((at) => at > now - HOUR);
-        if (value.sends.length >= budget(value)) return refuse(value.sends[0]! + HOUR, "hourly background budget used");
+        value.debits = value.debits.filter((at) => at > now - HOUR);
+        const cap = budget(value);
+        if (value.debits.length >= cap) {
+          const until = value.debits.length ? Math.min(...value.debits) + HOUR : Math.max(value.reset, now + BLIND_MS);
+          return refuse(until, "hourly background budget used");
+        }
+        if (value.debits.length + value.backgroundInFlight >= cap) {
+          await waitForChange(value, signal);
+          continue;
+        }
         if (value.remaining !== null && value.reset > now) {
-          if (value.remaining - value.inflight <= budget(value)) return refuse(value.reset, "quota reserve reached");
+          if (value.remaining - value.inflight <= cap) return refuse(value.reset, "quota reserve reached");
           return dispatch(value, priority, false);
         }
         // No reading of the current window yet: one request goes first and the others wait for its headers.
         if (value.blindUntil > now) return refuse(value.blindUntil, "no rate-limit headers seen yet");
-        if (!value.probe) {
-          value.probe = new Promise<void>((resolve) => { value.endProbe = resolve; });
+        if (!value.probing) {
+          value.probing = true;
           return dispatch(value, priority, true);
         }
-        const abort = signal && new Promise<never>((_, reject) => signal.addEventListener("abort", () => reject(signal.reason), { once: true }));
-        await (abort ? Promise.race([value.probe, abort]) : value.probe);
+        await waitForChange(value, signal);
       }
     },
     /** The server said to wait: background requests of this credential stop until then. */
     block(key: string, until: number) {
       const value = bucket(key);
       value.blockedUntil = Math.max(value.blockedUntil, until);
+      wakeWaiters(value);
     },
     /** Counters since the last call (or the start); `lowWater` restarts from the quota seen next. */
     take(): QuotaStats {
