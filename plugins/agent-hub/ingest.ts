@@ -1,4 +1,5 @@
 import { projectSchema } from './project-config';
+import { SCRIPT_TAG } from './script-tag';
 import { createHash } from 'node:crypto';
 import type Database from 'better-sqlite3';
 
@@ -50,7 +51,6 @@ export function failRequest(db: Database.Database, threadId:string, requestId:st
  return db.prepare(`UPDATE items SET failed_at=?,failure_reason=NULL,failure_title=NULL,attempt_request_id=?,read_at=NULL,notify_state=?,updated_at=? WHERE thread_id=? AND status='waiting' AND (${onlyNew ? 'failed_at IS NULL' : '1=1'}) AND NOT (failed_at IS NOT NULL AND attempt_request_id IS ?) AND (request_id=? OR id IN (SELECT item_id FROM request_aliases WHERE thread_id=? AND alias_request_id=?))`).run(at,requestId,Number(live),at,threadId,requestId,requestId,threadId,requestId).changes;
 }
 // A leading [tag] (a letter, 3–60 chars, then whitespace) marks a script's message; '[EXA-12](link)' and '[x]' do not match.
-export const SCRIPT_TAG = /^\[([A-Za-z][^\]\n]{2,59})\]\s/;
 export const RELEVANT = ['client/turn/rejected','client/turn/requested','turn/started','turn/input/accepted','item/completed','provider/error','turn/completed','system/operation'] as const;
 // Read only while catching up (not on first sight, whose 1,500-event window it would crowd): it tells the open chat to
 // reread its context ring, and ingest ignores it.

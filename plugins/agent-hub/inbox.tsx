@@ -14,6 +14,7 @@ import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { createPortal } from 'react-dom';
 import { experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_ProviderIcon as ProviderIcon, experimental_resolveThreadStatus as resolveThreadStatus, experimental_useSidebarThreads, ThreadChat, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useRpcRefresh, experimental_useAppPanel, type ExperimentalProviderModelPickerValue, type ExperimentalPermissionModePickerProps } from '@get-bb/plugin-sdk/app';
 import { landsInChat, visibleQueueText } from './queue-message';
+import { SCRIPT_TAG } from './script-tag';
 import { QUEUE_HANDOFF_MS, QUEUE_OUTCOME_MS, rpcContract, type AgentHubRpcContract, type Item, type Pool, type PoolEntry, type ListResult, type Attachment, type SendOptions } from './contract';
 import { Button } from './components/ui/button';
 import { useStoredState } from './lib/stored-state';
@@ -405,10 +406,11 @@ const QueueCard = memo(function QueueCard({ rows, mergeable, onMerge, merging, p
     const relative = distance >= 1440 ? `${Math.ceil(distance / 1440)}d` : distance >= 60 ? `${Math.ceil(distance / 60)}h` : `${distance}m`;
     const queueText = visibleQueueText(row);
     // A plugin's row shows its icon in place of bb's [bb message from plugin:…] header and the From line, to stay short.
-    const brand = sourceBrand(row), shown = landsInChat(row) ? queueText : unlabel(queueText), source = brand ? null : sourceName(row), files = row.content.filter(part => part.type !== 'text').length;
+    const brand = sourceBrand(row), shown = landsInChat(row) ? queueText : unlabel(queueText), files = row.content.filter(part => part.type !== 'text').length;
     // Self-script tells are attributed to the user but carry neither origin nor sender.
     const sweep = row.origin === null && !row.originPluginId && !row.senderThreadId && !row.systemNotice &&
-      row.initiator === 'user' && row.payload?.kind === 'inline' && /^\[sweep\]\s/u.test(queueText.trimStart());
+      row.initiator === 'user' && row.payload?.kind === 'inline' && SCRIPT_TAG.exec(queueText.trimStart())?.[1] === 'sweep';
+    const source = brand || sweep ? null : sourceName(row);
     const iconLabel = brand ? `From ${brand.name}` : sweep ? 'Sweep script' : null;
     const glyph = 'size-3.5 shrink-0 text-muted-foreground';
     if (!overlay && edit?.id === row.id) return <li key={row.id} data-queued-message-inline-editor className="relative z-10 border-b border-border/35 px-2.5 py-1"><div className="mb-1.5 flex min-h-7 items-center gap-1.5 pl-1 text-xs text-subtle-foreground"><Icon name="Edit" aria-hidden className="size-3.5 shrink-0" /><span>Editing queued message {index + 1}</span><button type="button" aria-label="Stop editing queued message" className={`answers-hit ${action} ml-auto size-6`} onClick={() => onFinish(row, false)}><Icon name="X" aria-hidden className="size-3" /></button></div><Composer editMode label="Edit queued message" sendLabel="Confirm queued message edit" placeholder="Ask for a follow-up…" autoFocus value={editBody(edit.text).body} onChange={text => { const { quote } = editBody(edit.text); onEdit(row, { text: quote ? `${quote}\n\n${text}` : text }); }} header={editBody(edit.text).quote && <div className="px-4 pt-3"><div className="max-h-32 overflow-auto border-l-2 border-border-seam pl-2 text-sm text-muted-foreground [&_*]:text-muted-foreground [&_p]:m-0"><Markdown content={editBody(edit.text).quote.replace(/^>[ \t]?/gm, '')} /></div></div>} attachments={edit.files} onAttachments={update => onEdit(row, { files: update(edit.files) })} projectId={projectId} onSend={() => onFinish(row, true)} onCancel={() => onFinish(row, false)} /></li>;
