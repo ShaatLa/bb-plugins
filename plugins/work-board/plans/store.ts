@@ -330,7 +330,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     const approvedFrom = current?.approved_version ?? null;
     const frozen = approvedFrom !== null && by.kind === "agent" && tasks.getProject(task.projectId)?.strictPlanning === "on";
     if (frozen && !input.editKind)
-      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review and an updated Recap).`);
+      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review and an updated Overview).`);
     // A scope change is saved: the next review is a full one, and the lead updates the Recap after the approval.
     const scopeChange = frozen && input.editKind === "scope";
     const defectOf = frozen && !scopeChange ? approvedFrom : null;
@@ -556,17 +556,17 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan yet; create it first with \`bb work-board plan set ${task.key} --base-version 0\``);
     const text = body === null ? null : body.trim();
     if (text === null) {
-      if (!row.recap_body) throw new PlanError("plan_no_change", `${task.key} has no Recap to clear`);
+      if (!row.recap_body) throw new PlanError("plan_no_change", `${task.key} has no Overview to clear`);
     } else {
-      if (!text) throw new PlanError("plan_invalid", `${task.key}: the Recap is empty; clear it with --clear`);
+      if (!text) throw new PlanError("plan_invalid", `${task.key}: the Overview is empty; clear it with --clear`);
       const bytes = new TextEncoder().encode(text).length;
-      if (bytes > RECAP_MAX_BYTES) throw new PlanError("plan_invalid", `The Recap is ${bytes} bytes; at most ${RECAP_MAX_BYTES / 1024} KB. Shorten it: what the owner gets and sees, what is out of scope, the assumptions`);
+      if (bytes > RECAP_MAX_BYTES) throw new PlanError("plan_invalid", `The Overview is ${bytes} bytes; at most ${RECAP_MAX_BYTES / 1024} KB. Shorten it: what the owner gets and sees, what is out of scope, the assumptions`);
       assertNoSecrets(text, "recap");
     }
     const revision = row.recap_revision + 1;
     // A new Recap pays the refresh a scope edit owed; clearing it pays nothing (and blocks, as a missing Recap does).
     db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = ?, recap_updated_at = ?, recap_updated_by = ?, recap_refresh_required = CASE WHEN ? IS NULL THEN recap_refresh_required ELSE 0 END WHERE task_id = ?").run(text, revision, new Date().toISOString(), by.name, text, taskId);
-    comment(taskId, by, text === null ? `Recap r${revision} cleared by ${by.name}` : `Recap r${revision} by ${by.name}`);
+    comment(taskId, by, text === null ? `Overview r${revision} cleared by ${by.name}` : `Overview r${revision} by ${by.name}`);
     return { plan: headOf(planRow(taskId)!), revision };
   });
 
@@ -578,11 +578,11 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   /** The checks both owner actions on a Recap make: a person, an existing plan, and exactly the current non-empty revision (`stale_recap` otherwise). */
   function ownerRecapRow(taskId: string, revision: number, by: PlanAuthor, verb: string) {
     const task = requireEditable(taskId);
-    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner ${verb} the Recap, in the Plan card`);
+    if (by.kind !== "person") throw new PlanError("plan_invalid", `${task.key}: only the owner ${verb} the Overview, in the Plan card`);
     const row = planRow(taskId);
     if (!row) throw new PlanError("plan_invalid", `${task.key} has no plan`);
     if (!row.recap_body?.trim() || row.recap_revision !== revision)
-      throw new PlanError("stale_recap", `The Recap of ${task.key} changed: ${row.recap_body?.trim() ? `it is r${row.recap_revision} now, not r${revision}` : "it has none now"}. Read it again before ${verb === "acknowledges" ? "acknowledging" : "sending your comment"}.`);
+      throw new PlanError("stale_recap", `The Overview of ${task.key} changed: ${row.recap_body?.trim() ? `it is r${row.recap_revision} now, not r${revision}` : "it has none now"}. Read it again before ${verb === "acknowledges" ? "acknowledging" : "sending your comment"}.`);
     return { task, row };
   }
 
@@ -601,16 +601,16 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (baseline !== undefined) {
       const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
       if (held !== baseline)
-        throw new PlanError("stale_recap", `The Recap of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${baseline === null ? "none" : `r${baseline}`}. Read it again before acknowledging.`);
+        throw new PlanError("stale_recap", `The Overview of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${baseline === null ? "none" : `r${baseline}`}. Read it again before acknowledging.`);
     }
     // Drafts of Recap notes (any revision, Unanchored ones too) would never reach the session once approved: send or delete them first.
     const drafts = db.prepare<[string], { count: number }>("SELECT COUNT(*) AS count FROM task_recap_notes WHERE task_id = ? AND state = 'draft'").get(taskId)!.count;
-    if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${drafts} Recap note draft${drafts === 1 ? "" : "s"} not sent yet; send ${drafts === 1 ? "it" : "them"} with the request for changes, or delete ${drafts === 1 ? "it" : "them"}, before approving`);
+    if (drafts > 0) throw new PlanError("plan_state", `${task.key} has ${drafts} Overview note draft${drafts === 1 ? "" : "s"} not sent yet; send ${drafts === 1 ? "it" : "them"} with the request for changes, or delete ${drafts === 1 ? "it" : "them"}, before approving`);
     const gateOn = gateOnFor(task.projectId);
     if (gateOn && row.state !== "approved")
-      throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Recap after the critic approved the plan.`);
+      throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Overview after the critic approved the plan.`);
     if (gateOn && row.recap_refresh_required === 1)
-      throw new PlanError("plan_state", `The plan of ${task.key} had a scope change, so its Recap is being refreshed. Approve the new Recap revision once the lead has saved it.`);
+      throw new PlanError("plan_state", `The plan of ${task.key} had a scope change, so its Overview is being refreshed. Approve the new Overview revision once the lead has saved it.`);
     const acknowledge = row.recap_ack_revision !== revision;
     const approve = gateOn && row.recap_gate_approved_revision !== revision;
     const objection = row.recap_changes_revision === revision;
@@ -619,7 +619,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (acknowledge) db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_body = recap_body, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
     if (approve) db.prepare("UPDATE task_plans SET recap_gate_approved_revision = ?, recap_gate_approved_at = ?, recap_gate_approved_by = ? WHERE task_id = ?").run(revision, now, by.name, taskId);
     if (objection) db.prepare("UPDATE task_plans SET recap_changes_revision = NULL, recap_changes_comment = NULL, recap_changes_at = NULL, recap_changes_by = NULL WHERE task_id = ?").run(taskId);
-    comment(taskId, by, `Recap r${revision} ${gateOn ? "approved" : "read"} by ${by.name}${objection ? " (the requested changes are withdrawn)" : ""}`);
+    comment(taskId, by, `Overview r${revision} ${gateOn ? "approved" : "read"} by ${by.name}${objection ? " (the requested changes are withdrawn)" : ""}`);
     return { plan: headOf(planRow(taskId)!), changed: true, approved: approve };
   });
 
@@ -641,12 +641,12 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (options.baseline !== undefined) {
       const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
       if (held !== options.baseline)
-        throw new PlanError("stale_recap", `The Recap of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${options.baseline === null ? "none" : `r${options.baseline}`}. Read it again before sending your comment.`);
+        throw new PlanError("stale_recap", `The Overview of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${options.baseline === null ? "none" : `r${options.baseline}`}. Read it again before sending your comment.`);
     }
     const body = text.trim();
     const live = options.notes && options.notes.ids.length > 0 ? options.notes : null;
-    if (live && !recapNotes) throw new Error("Recap notes are not available in this plan store");
-    if (!live && !body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Recap${options.notes ? ", or send at least one note" : ""}`);
+    if (live && !recapNotes) throw new Error("Overview notes are not available in this plan store");
+    if (!live && !body) throw new PlanError("plan_invalid", `${task.key}: say what has to change in the Overview${options.notes ? ", or send at least one note" : ""}`);
     if (body.length > CHANGES_COMMENT_MAX) throw new PlanError("plan_invalid", `The comment is ${body.length} characters; at most ${CHANGES_COMMENT_MAX}`);
     assertNoSecrets(body, "recap comment");
     const key = live && recapNotes ? recapNotes.sendKey({ pair: [revision, options.baseline ?? null], token: live.token, ids: live.ids, comment: body || null }) : null;
@@ -671,7 +671,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
          recap_gate_approved_by = CASE WHEN recap_gate_approved_revision = ? THEN NULL ELSE recap_gate_approved_by END
        WHERE task_id = ?`,
     ).run(revision, stored, now, by.name, revision, revision, revision, taskId);
-    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Recap r${revision}: changes needed${body ? `\n\n${body}` : ""}${kept ? `\n\n${kept}` : ""}` });
+    tasks.createComment({ taskId, kind: "user", authorName: by.name, body: `Overview r${revision}: changes needed${body ? `\n\n${body}` : ""}${kept ? `\n\n${kept}` : ""}` });
     let sent = null;
     if (live && recapNotes && key && sentNotes) {
       recapNotes.saveReceipt(taskId, key, JSON.stringify({ ids: sentNotes.map((note) => note.id), comment: body || null }));

@@ -130,7 +130,7 @@ describe("tasks storage", () => {
     } finally { await harness.dispose(); }
   });
 
-  it("carries the 0.127.0 Recap section over into the Recap field, with its acknowledgement and the first confirmation time", async () => {
+  it("carries the 0.127.0 Recap section over into the Overview field, with its acknowledgement and the first confirmation time", async () => {
     const { db, store, harness } = setup();
     try {
       const project = createProject(store, "EXA");

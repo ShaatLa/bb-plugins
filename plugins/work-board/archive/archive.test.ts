@@ -2518,7 +2518,7 @@ it("an overwrite import drops a kept Done-from status that the archive deletes o
 });
 
 
-describe("archive v30: the Recap field of the plan", () => {
+describe("archive v30: the Overview field of the plan", () => {
   const agent = { kind: "agent" as const, threadId: "thr_example", name: "agent (thr_example)" };
   const reviewer = { kind: "agent" as const, threadId: "thr_reviewer_a", name: "agent (thr_reviewer_a)" };
   const owner = { kind: "person" as const, threadId: null, name: "Owner" };
@@ -2578,7 +2578,7 @@ describe("archive v30: the Recap field of the plan", () => {
     return createPlanStore(target.bb.storage.database(), target.store.tasks);
   };
 
-  it("round-trips the Recap field, its acknowledgement and the scope change exactly, with no v29 column", async () => {
+  it("round-trips the Overview field, its acknowledgement and the scope change exactly, with no v29 column", async () => {
     const source = await withRecap();
     const out = await exportOf(source, "v30");
     const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
@@ -2650,7 +2650,7 @@ describe("archive v30: the Recap field of the plan", () => {
     expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 3, acknowledged: false, baselineRevision: null, baselineBody: null });
   });
 
-  it("maps a v29 plan the way the migration does: the Recap section becomes revision 1, a matching confirmation its acknowledgement", async () => {
+  it("maps a v29 plan the way the migration does: the Overview section becomes revision 1, a matching confirmation its acknowledgement", async () => {
     const source = await scoped(LEGACY_BODY);
     const out = await exportOf(source, "v29-match");
     await asV29(out, { recapConfirmedHash: sha(SECTION), recapConfirmedVersion: 1, recapConfirmedAt: "2026-01-02T00:00:00.000Z", recapConfirmedBy: "Owner", recapFirstConfirmedAt: "2026-01-02T00:00:00.000Z" });
@@ -2681,7 +2681,7 @@ describe("archive v30: the Recap field of the plan", () => {
     }
   });
 
-  it("accepts a v28 snapshot: specLabels is ignored, a pending scopeQuestionId becomes scopeChangedAt and there is no Recap", async () => {
+  it("accepts a v28 snapshot: specLabels is ignored, a pending scopeQuestionId becomes scopeChangedAt and there is no Overview", async () => {
     const source = await withRecap();
     const out = await exportOf(source, "v28-in");
     const approvedAt = source.plans.head(source.task.id)!.approvedAt;
@@ -2705,28 +2705,28 @@ describe("archive v30: the Recap field of the plan", () => {
     const source = await withRecap();
     const old = await exportOf(source, "v29-with-v30");
     await edit(old, (manifest) => { manifest.version = 29; });
-    await expect(importProject(setup().bb, setup().store, old, false)).rejects.toThrow(/Archive v29 requires scopeChangedAt and the recap fields on a plan, no scopeQuestionId and no v30 recap field/);
+    await expect(importProject(setup().bb, setup().store, old, false)).rejects.toThrow(/Archive v29 requires scopeChangedAt.*no scopeQuestionId and no v30 recap field/);
     const carrying = await exportOf(source, "v28-carrying");
     await edit(carrying, (manifest, records) => { manifest.version = 28; for (const record of records) if (record.plan) record.plan.scopeQuestionId = null; });
-    await expect(importProject(setup().bb, setup().store, carrying, false)).rejects.toThrow(/Recap confirmation of a plan requires archive v29/);
+    await expect(importProject(setup().bb, setup().store, carrying, false)).rejects.toThrow(/Overview confirmation of a plan requires archive v29/);
     const missing = await exportOf(source, "v30-missing");
     await edit(missing, (_manifest, records) => { for (const record of records) if (record.plan) delete record.plan.recapFirstAckAt; });
-    await expect(importProject(setup().bb, setup().store, missing, false)).rejects.toThrow(/Archive v30 requires scopeChangedAt and the Recap fields/);
+    await expect(importProject(setup().bb, setup().store, missing, false)).rejects.toThrow(/Archive v30 requires scopeChangedAt and the Overview fields/);
     const legacy = await exportOf(source, "v30-legacy");
     await edit(legacy, (_manifest, records) => { for (const record of records) if (record.plan) record.plan.recapRequestedBy = null; });
-    await expect(importProject(setup().bb, setup().store, legacy, false)).rejects.toThrow(/no v29 recap field/);
+    await expect(importProject(setup().bb, setup().store, legacy, false)).rejects.toThrow(/no v29 `recap` field/);
     const question = await exportOf(source, "v30-question");
     await edit(question, (_manifest, records) => { for (const record of records) if (record.plan) record.plan.scopeQuestionId = null; });
     await expect(importProject(setup().bb, setup().store, question, false)).rejects.toThrow(/no scopeQuestionId/);
     const unmatched = await exportOf(source, "v30-ack");
     await edit(unmatched, (_manifest, records) => { for (const record of records) if (record.plan) record.plan.recapAckRevision = 9; });
-    await expect(importProject(setup().bb, setup().store, unmatched, false)).rejects.toThrow(/recap revisions of .* do not fit/);
+    await expect(importProject(setup().bb, setup().store, unmatched, false)).rejects.toThrow(/Overview revisions of .* do not fit/);
     const mismatch = await exportOf(source, "v30-mismatch");
     await edit(mismatch, (_manifest, records) => { for (const record of records) if (record.plan) { record.plan.approvedVersion = null; record.plan.firstApprovedVersion = null; } });
     await expect(importProject(setup().bb, setup().store, mismatch, false)).rejects.toThrow(/has a scope change but was never approved/);
   });
 
-  it("imports a v27 snapshot with strict planning off, derived approved versions and no Recap state", async () => {
+  it("imports a v27 snapshot with strict planning off, derived approved versions and no Overview state", async () => {
     const source = await withRecap();
     const out = await exportOf(source, "v27-in");
     await edit(out, (manifest, records) => {
@@ -3055,7 +3055,7 @@ describe("archive v30: the Recap field of the plan", () => {
   });
 });
 
-describe("archive v34: the Recap gate facts", () => {
+describe("archive v34: the Overview gate facts", () => {
   const agentAuthor = { kind: "agent", threadId: "thr_author", name: "agent (thr_author)" } as const;
   const ownerAuthor = { kind: "person", threadId: null, name: "Owner" } as const;
   /** A project with a plan approved by the critic, Recap r1, and the owner's Approve of it recorded with the gate on. */
@@ -3106,16 +3106,16 @@ describe("archive v34: the Recap gate facts", () => {
     expect(row(target.bb, f.task.id)).toMatchObject({ recap_refresh_required: 1, recap_changes_revision: 1, recap_changes_comment: "Cut it.", recap_changes_by: "Owner" });
   });
 
-  it("refuses the facts in an older manifest, an approval that is not an acknowledged revision or is newer than the Recap, and a request without a comment", async () => {
+  it("refuses the facts in an older manifest, an approval that is not an acknowledged revision or is newer than the Overview, and a request without a comment", async () => {
     const f = await gateSnapshot(true);
     const manifest = await f.manifest();
     const record = await f.record();
     const attempts: Array<[string, () => Promise<void>, RegExp]> = [
       ["v33", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 33 })); }, /require archive v34/],
       ["not acknowledged", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapAckRevision: null, recapAckAt: null, recapAckBy: null } })); }, /not an acknowledged one/],
-      ["newer than the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapGateApprovedRevision: 2, recapAckRevision: 2 } })); }, /newer than the Recap|do not fit/],
+      ["newer than the Overview", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapGateApprovedRevision: 2, recapAckRevision: 2 } })); }, /newer than the Overview|do not fit/],
       ["no comment", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapChangesRevision: 1, recapChangesComment: " " } })); }, /no comment/],
-      ["changes beyond the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapChangesRevision: 3, recapChangesComment: "x" } })); }, /does not fit its Recap/],
+      ["changes beyond the Overview", async () => { await writeFile(f.recordPath, jsonText({ ...record, plan: { ...record.plan, recapChangesRevision: 3, recapChangesComment: "x" } })); }, /does not fit its Overview/],
     ];
     for (const [name, change, message] of attempts) {
       await writeFile(f.manifestPath, jsonText(manifest));
@@ -3164,7 +3164,7 @@ it("omits the deployment branch selection from archives and keeps the local valu
   expect(git.config(f.project.id)).toMatchObject({ postMergeBranches: ["release/stable"], postMergeWorkflows: ["Publish"] });
 });
 
-describe("Recap notes in an archive", () => {
+describe("Overview notes in an archive", () => {
   const author = { kind: "agent" as const, threadId: "thr_plan", name: "agent (thr_plan)" };
   async function withNotes() {
     const source = await seed();
@@ -3218,7 +3218,7 @@ describe("Recap notes in an archive", () => {
     const note = record.recapNotes[0];
     const attempts: Array<[string, () => Promise<void>, RegExp]> = [
       ["v35", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 35 })); }, /require archive v36/],
-      ["revision beyond the Recap", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, madeOnRevision: 5 }, record.recapNotes[1]] })); }, /does not have/],
+      ["revision beyond the Overview", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, madeOnRevision: 5 }, record.recapNotes[1]] })); }, /does not have/],
       ["duplicate number", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [note, { ...record.recapNotes[1], number: 1 }] })); }, /appears twice/],
       ["duplicate id", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [note, { ...record.recapNotes[1], id: note.id }] })); }, /appears twice/],
       ["draft with a send record", async () => { await writeFile(f.recordPath, jsonText({ ...record, recapNotes: [{ ...note, state: "draft" }, record.recapNotes[1]] })); }, /draft/],
@@ -3240,7 +3240,7 @@ describe("Recap notes in an archive", () => {
     const f = await withNotes();
     const before = JSON.stringify(f.notes.capture(f.task.id));
     f.db.prepare("UPDATE task_recap_notes SET body = 'Changed locally.' WHERE number = 1").run();
-    await expect(importProject(f.bb, f.store, f.out, false)).rejects.toThrow(/Recap notes .* --overwrite/);
+    await expect(importProject(f.bb, f.store, f.out, false)).rejects.toThrow(/Overview notes .* --overwrite/);
     expect(f.notes.capture(f.task.id)[0]!.body).toBe("Changed locally.");
     await importProject(f.bb, f.store, f.out, true);
     expect(JSON.stringify(f.notes.capture(f.task.id))).toBe(before);
@@ -3254,7 +3254,7 @@ describe("Recap notes in an archive", () => {
     expect(JSON.stringify(f.notes.capture(f.task.id))).toBe(before);
   });
 
-  it("refuses a snapshot whose plan would replace the Recap the local notes were written on", async () => {
+  it("refuses a snapshot whose plan would replace the Overview the local notes were written on", async () => {
     const f = await withNotes();
     const manifest = await f.manifest();
     const record = await f.record();
@@ -3263,7 +3263,7 @@ describe("Recap notes in an archive", () => {
     // The same revision count keeps the notes valid; a snapshot with no Recap at all does not.
     await writeFile(f.manifestPath, jsonText({ ...manifest, version: 35 }));
     await writeFile(f.recordPath, jsonText({ ...rest, plan: { ...plan, recapBody: null, recapRevision: 0, recapUpdatedAt: null, recapUpdatedBy: null } }));
-    await expect(importProject(f.bb, f.store, f.out, true)).rejects.toThrow(/would replace the Recap/);
+    await expect(importProject(f.bb, f.store, f.out, true)).rejects.toThrow(/would replace the Overview/);
     expect(f.notes.capture(f.task.id)).toHaveLength(2);
   });
 });

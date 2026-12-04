@@ -46,13 +46,13 @@ async function setup(options: { withChild?: boolean } = {}) {
   return { project, task, quiet, parent, child, rpc, sdk, harness };
 }
 
-it.each(["kanban", "list"])("shows the reason and a link to the Plan card for an unread Recap on the %s, and the card is in Waiting on me", async (surface) => {
+it.each(["kanban", "list"])("shows the reason and a link to the Plan card for an unread Overview on the %s, and the card is in Waiting on me", async (surface) => {
   const { project, task, quiet, rpc, sdk } = await setup({ withChild: false });
   const slot = surface === "kanban"
     ? renderSlot({ component: navTab(app, "kanban").component }, { subPath: project.id }, { rpc, sdk })
     : renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc, sdk });
   const link = await slot.findByTestId("recap-request");
-  expect(link.textContent).toBe("Read the recap");
+  expect(link.textContent).toBe("Read the Overview");
   expect(link.getAttribute("href")).toBe(`/plugins/work-board/work-board/task/${task.key}/plan`);
   // The Recap is not a question: no "1 unanswered question" badge next to it.
   expect(slot.queryByRole("img", { name: /unanswered question/ })).toBeNull();

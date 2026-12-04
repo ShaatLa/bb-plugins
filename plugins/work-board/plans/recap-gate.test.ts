@@ -71,7 +71,7 @@ function setup(options: Options = {}) {
   return { ...host, store, db, project, plans, call, task, gate, save, approvePlan, recap, approve, changes, ready, comments, plan, sends, spawns, gone, state, setProject };
 }
 
-describe("Recap gate state (getTaskPlan.recapGate)", () => {
+describe("Overview gate state (getTaskPlan.recapGate)", () => {
   it("is off by default: nothing changes for a project that never turned it on", async () => {
     const f = setup({ on: false });
     expect(f.store.tasks.getProject(f.project.id)!.requireRecapApproval).toBe("off");
@@ -111,7 +111,7 @@ describe("Recap gate state (getTaskPlan.recapGate)", () => {
     expect(f.gate()).toMatchObject({ blocked: true, reason: "plan_not_approved" });
   });
 
-  it("walks a strict card from plan approval through the Recap to the owner's Approve", async () => {
+  it("walks a strict card from plan approval through the Overview to the owner's Approve", async () => {
     const f = setup();
     await f.save();
     expect(f.gate()).toMatchObject({ blocked: true, reason: "plan_not_approved" });
@@ -124,7 +124,7 @@ describe("Recap gate state (getTaskPlan.recapGate)", () => {
     // Clearing the Recap blocks; a new one needs its own Approve.
     await f.call("setPlanRecap", { taskId: f.task.id, body: null, author: agent });
     expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_missing", recapRevision: null, approvedRecapRevision: 1 });
-    await f.recap("A new Recap.");
+    await f.recap("A new Overview.");
     expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_not_approved", recapRevision: 3 });
   });
 
@@ -166,7 +166,7 @@ describe("Recap gate state (getTaskPlan.recapGate)", () => {
 });
 
 describe("scope and defect amendments", () => {
-  it("scope: even after the critic approves the changed plan the gate waits for a refreshed Recap and a new Approve", async () => {
+  it("scope: even after the critic approves the changed plan the gate waits for a refreshed Overview and a new Approve", async () => {
     const f = setup();
     await f.ready();
     await f.approve(1);
@@ -178,14 +178,14 @@ describe("scope and defect amendments", () => {
     expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_refresh_required", recapRevision: 1, approvedRecapRevision: 1 });
     // The old Recap cannot be approved again while a refresh is owed.
     expect(await f.approve(1)).toMatchObject({ ok: false, error: { code: "plan_state", message: expect.stringMatching(/scope change/) } });
-    await f.recap("The refreshed Recap.");
+    await f.recap("The refreshed Overview.");
     expect(f.plan().recap_refresh_required).toBe(0);
     expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_not_approved", recapRevision: 2, approvedRecapRevision: 1 });
     await f.approve(2);
     expect(f.gate()).toEqual({ enabled: true, blocked: false, reason: "approved", recapRevision: 2, approvedRecapRevision: 2 });
   });
 
-  it("defect: the Recap revision and the owner's Approve stay, only the critic is awaited again", async () => {
+  it("defect: the Overview revision and the owner's Approve stay, only the critic is awaited again", async () => {
     const f = setup();
     await f.ready();
     await f.approve(1);
@@ -197,7 +197,7 @@ describe("scope and defect amendments", () => {
     expect(f.gate()).toEqual({ enabled: true, blocked: false, reason: "approved", recapRevision: 1, approvedRecapRevision: 1 });
   });
 
-  it("a scope edit made while the setting is off still owes the Recap a refresh when the owner opts in", async () => {
+  it("a scope edit made while the setting is off still owes the Overview a refresh when the owner opts in", async () => {
     const f = setup({ on: false });
     await f.ready();
     await f.approve(1);
@@ -232,7 +232,7 @@ describe("Approve and Changes needed", () => {
     expect(f.comments().some((comment) => /changes needed/.test(comment.body))).toBe(false);
     await f.approve(1);
     expect(await f.changes(1, "Say what is out of scope.")).toMatchObject({ ok: true });
-    expect(f.comments().filter((comment) => comment.kind === "user" && /^Recap r1: changes needed\n\nSay what is out of scope\.$/.test(comment.body))).toHaveLength(1);
+    expect(f.comments().filter((comment) => comment.kind === "user" && /^Overview r1: changes needed\n\nSay what is out of scope\.$/.test(comment.body))).toHaveLength(1);
     // The objection took the approval back, and it blocks.
     expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_changes_requested", approvedRecapRevision: null });
     expect((await f.call("getTaskPlan", { taskId: f.task.id })).plan.recap).toMatchObject({ approved: false, waiting: false, changesRequested: { revision: 1, comment: "Say what is out of scope." } });
@@ -270,7 +270,7 @@ describe("Approve and Changes needed", () => {
     expect(await f.approve(4, f.task.id, 1)).toMatchObject({ ok: true });
     expect(f.plan()).toMatchObject({ recap_gate_approved_revision: 4, recap_ack_revision: 4, recap_ack_body: "Four." });
     const approved = f.comments();
-    expect(approved.filter((entry) => /^Recap r4 approved by /.test(entry.body))).toHaveLength(1);
+    expect(approved.filter((entry) => /^Overview r4 approved by /.test(entry.body))).toHaveLength(1);
     // A retry from the same view is now the old pair; the new view's pair is a no-op that writes nothing more.
     expect(await f.approve(4, f.task.id, 1)).toMatchObject({ ok: false, error: { code: "stale_recap" } });
     expect(await f.approve(4, f.task.id, 4)).toMatchObject({ ok: true });
@@ -298,14 +298,16 @@ describe("notices of the owner's decision", () => {
     await f.approve(1);
     expect(f.sends).toHaveLength(1);
     expect(f.sends[0]).toMatchObject({ threadId: ID(1) });
-    expect(f.sends[0]!.text).toMatch(/approved Recap r1/);
+    expect(f.sends[0]!.text).toMatch(/approved Overview r1/);
+    expect(f.sends[0]!.text).toContain("Ready for work: the plan is approved and the owner approved Overview r1.");
+    expect(f.sends[0]!.text).toContain("Next, start the executor when the remaining start conditions allow it.");
     // A duplicate sends nothing more.
     await f.approve(1);
     expect(f.sends).toHaveLength(1);
     await f.changes(1, "Cut the UI part.");
     expect(f.sends).toHaveLength(2);
     expect(f.sends[1]).toMatchObject({ threadId: ID(1) });
-    expect(f.sends[1]!.text).toMatch(/asked for changes to Recap r1/);
+    expect(f.sends[1]!.text).toMatch(/asked for changes to Overview r1/);
     expect(f.sends[1]!.text).toContain("Cut the UI part.");
     await f.changes(1, "Cut the UI part.");
     expect(f.sends).toHaveLength(2);
@@ -351,7 +353,7 @@ describe("notices of the owner's decision", () => {
 });
 
 describe("Work Board launches", () => {
-  const blockedText = /cannot start executor, designer or QA work yet.*Recap approval is required/;
+  const blockedText = /cannot start executor, designer or QA work yet.*Overview approval is required/;
 
   it("refuses a new session, a dispatch to an existing thread and an executor queue start while held, and allows them once approved", async () => {
     const f = setup();
@@ -361,13 +363,13 @@ describe("Work Board launches", () => {
     expect(f.spawns).toHaveLength(0);
     expect(f.sends).toHaveLength(0);
     await f.ready();
-    await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(1) })).rejects.toThrow(/presses Approve on Recap r1/);
+    await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(1) })).rejects.toThrow(/presses Approve on Overview r1/);
     await f.approve(1);
     await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(1) })).resolves.toEqual({ threadId: ID(1) });
     expect(f.sends.some((send) => send.threadId === ID(1))).toBe(true);
     // The approval is taken back: the next start is held again.
     await f.changes(1, "Wait.");
-    await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(2) })).rejects.toThrow(/asked for changes to Recap r1/);
+    await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(2) })).rejects.toThrow(/asked for changes to Overview r1/);
   });
 
   it("does not hold the same card when the project turns the gate off", async () => {

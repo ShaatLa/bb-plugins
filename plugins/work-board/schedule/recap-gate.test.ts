@@ -27,7 +27,7 @@ function gated(f: F, card = f.task) {
 }
 const launches = (f: F) => f.world.starts.filter((call) => !call.dryRun);
 
-describe("scheduled and immediate starts under the Recap gate", () => {
+describe("scheduled and immediate starts under the Overview gate", () => {
   it("keeps a due scheduled start waiting, without an attempt or a launch, and launches it once the owner approves", async () => {
     const f = fixture();
     vi.useFakeTimers({ toFake: ["Date"] });
@@ -40,7 +40,7 @@ describe("scheduled and immediate starts under the Recap gate", () => {
     await f.sweep();
     expect(launches(f)).toHaveLength(0);
     expect(f.row()).toMatchObject({ state: "scheduled", attempted_at: null });
-    expect(f.row().policy_error).toMatch(/presses Approve on Recap r1/);
+    expect(f.row().policy_error).toMatch(/presses Approve on Overview r1/);
     expect(f.events()).toEqual(["scheduled"]);
     g.approve();
     await f.sweep();
@@ -75,7 +75,7 @@ describe("scheduled and immediate starts under the Recap gate", () => {
     await f.schedule("+10m");
     f.world.start = async (input) => {
       if (input.dryRun) return { dryRun: true };
-      throw rpcError("handler_error", 'Builder refused: {"reasonCode":"recap_approval_required"} Recap r1 must be approved');
+      throw rpcError("handler_error", 'Builder refused: {"reasonCode":"recap_approval_required"} Overview r1 must be approved');
     };
     vi.setSystemTime(base + 11 * 60_000);
     await f.sweep();
@@ -87,7 +87,7 @@ describe("scheduled and immediate starts under the Recap gate", () => {
     const f = fixture();
     const g = gated(f);
     g.prepare();
-    await expect(f.call("startNow", { taskId: f.task.id, launch: executorGate, actor: "thr_setter" })).rejects.toThrow(/presses Approve on Recap r1/);
+    await expect(f.call("startNow", { taskId: f.task.id, launch: executorGate, actor: "thr_setter" })).rejects.toThrow(/presses Approve on Overview r1/);
     expect(f.rows()).toHaveLength(0);
     expect(launches(f)).toHaveLength(0);
     g.approve();
@@ -96,7 +96,7 @@ describe("scheduled and immediate starts under the Recap gate", () => {
   });
 });
 
-describe("queues under the Recap gate", () => {
+describe("queues under the Overview gate", () => {
   it("does not start the first card of an executor queue while held, writes no row and makes it no head", async () => {
     const f = fixture();
     const card = f.card("Held", "todo");
@@ -105,7 +105,7 @@ describe("queues under the Recap gate", () => {
     await f.call("queueAdd", { taskId: card.id, threadId: EXEC, actor: "owner" });
     expect(executorHead(f.db, f.tracker.id, EXEC)).toBeUndefined();
     expect((await queueWaitingFor(f.bb, [card.id])).get(card.id)).toMatchObject({ reason: "recap_approval" });
-    await expect(f.call("startNow", { taskId: card.id, launch: { kind: "thread" }, actor: MANAGER })).rejects.toThrow(/presses Approve on Recap r1/);
+    await expect(f.call("startNow", { taskId: card.id, launch: { kind: "thread" }, actor: MANAGER })).rejects.toThrow(/presses Approve on Overview r1/);
     expect(f.db.prepare("SELECT COUNT(*) AS n FROM queue_starts").get()).toEqual({ n: 0 });
     expect(f.threads.requests.filter((request) => request.threadId === EXEC)).toHaveLength(0);
     g.approve();
@@ -125,11 +125,11 @@ describe("queues under the Recap gate", () => {
     plans.save({ taskId: free.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agent });
     f.store.tasks.updateTask(free.id, { status: "todo" });
     plans.setState(free.id, "approved", owner);
-    plans.setRecap(free.id, "A Recap.", agent);
+    plans.setRecap(free.id, "A Overview.", agent);
     plans.acknowledgeRecap(free.id, 1, owner);
     for (const card of [held, free]) await f.call("queueAdd", { taskId: card.id, start: true, actor: MANAGER });
     const cards = startQueueCards(f.db, f.tracker.id);
-    expect(cards.find((card) => card.taskId === held.id)?.recapHold).toMatch(/Recap/);
+    expect(cards.find((card) => card.taskId === held.id)?.recapHold).toMatch(/Overview/);
     expect(startQueueHead(cards)?.taskId).toBe(free.id);
   });
 });

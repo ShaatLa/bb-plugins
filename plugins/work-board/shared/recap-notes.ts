@@ -150,7 +150,7 @@ export function buildRecapNotesBlock(input: { taskKey: string; revision: number;
   }
   const rest = notes.slice(index).map(({ note }) => recapNoteLabel(note.number));
   return [
-    `Recap notes on r${revision} (${notes.length}), in Recap order:`,
+    `Overview notes on r${revision} (${notes.length}), in Overview order:`,
     "",
     shown.join("\n\n"),
     ...(rest.length ? ["", `${rest.length} more not shown here (${rest.join(", ")}): read all of them with \`${recapNotesCommand(taskKey)}\``] : []),
@@ -161,14 +161,14 @@ export function buildRecapNotesBlock(input: { taskKey: string; revision: number;
 export function recapNotesHandoffLines(taskKey: string): string[] {
   return [
     `Read the notes: ${recapNotesCommand(taskKey)}`,
-    `Answer each one after you update the Recap: ${recapReplyCommand(taskKey)}`,
-    `Recap: ${taskPlanMarkdownLink(taskKey)}`,
+    `Answer each one after you update the Overview: ${recapReplyCommand(taskKey)}`,
+    `Overview: ${taskPlanMarkdownLink(taskKey)}`,
   ];
 }
 
 /** The card-history line for a batch of sent notes. */
 export const recapNotesHistoryText = (revision: number, notes: ReadonlyArray<{ number: number }>) =>
-  `${notes.length} Recap note${notes.length === 1 ? "" : "s"} sent on r${revision}: ${notes.map((note) => recapNoteLabel(note.number)).join(", ")}`;
+  `${notes.length} Overview note${notes.length === 1 ? "" : "s"} sent on r${revision}: ${notes.map((note) => recapNoteLabel(note.number)).join(", ")}`;
 
 /**
  * The consistency rules of stored notes, shared by the store's restore and the archive contract. `revision` is the Recap revision of the
@@ -182,8 +182,8 @@ export function recapNoteRecordProblem(
   const ids = new Set<string>();
   for (const note of notes) {
     const label = recapNoteLabel(note.number);
-    if (numbers.has(note.number)) return `Recap note number ${label} appears twice`;
-    if (ids.has(note.id)) return `Recap note ${note.id} appears twice`;
+    if (numbers.has(note.number)) return `Overview note number ${label} appears twice`;
+    if (ids.has(note.id)) return `Overview note ${note.id} appears twice`;
     numbers.add(note.number);
     ids.add(note.id);
     if (!(RECAP_NOTE_KINDS as readonly string[]).includes(note.kind)) return `${label} has an unknown kind`;
@@ -192,7 +192,7 @@ export function recapNoteRecordProblem(
     if (note.body.length > PLAN_NOTE_BODY_MAX || (note.reply?.length ?? 0) > PLAN_NOTE_BODY_MAX) return `${label} has too long a text`;
     if (note.kind === "comment" && note.body.trim() === "") return `${label} is a comment and needs text`;
     if (note.authorName.trim() === "") return `${label} has no author`;
-    if (note.madeOnRevision < 1 || note.madeOnRevision > revision) return `${label} was made on r${note.madeOnRevision}, which the Recap does not have (it is r${revision})`;
+    if (note.madeOnRevision < 1 || note.madeOnRevision > revision) return `${label} was made on r${note.madeOnRevision}, which the Overview does not have (it is r${revision})`;
     const sent = note.sentInRevision ?? null;
     const addressed = note.addressedInRevision ?? null;
     const sentFields = (sent === null ? 0 : 1) + (note.sentAt === null ? 0 : 1);

@@ -73,7 +73,7 @@ function setup(options: { failSend?: boolean } = {}) {
 }
 
 describe("the owner's notes go with Changes needed", () => {
-  it("sends the drafts and a comment in one decision: Recap order, one card comment, one notice, an objection and a receipt", async () => {
+  it("sends the drafts and a comment in one decision: Overview order, one card comment, one notice, an objection and a receipt", async () => {
     const f = setup();
     await f.ready();
     await f.attachLead();
@@ -87,7 +87,7 @@ describe("the owner's notes go with Changes needed", () => {
     expect(await f.states()).toEqual(["R1:sent", "R2:sent", "R3:sent"]);
     expect(f.plan()).toMatchObject({ recap_changes_revision: 1, recap_changes_comment: "Please cut the extras." });
     const onCard = f.comments().filter((entry) => entry.kind === "user" && /changes needed/.test(entry.body));
-    expect(onCard.map((entry) => entry.body)).toEqual(["Recap r1: changes needed\n\nPlease cut the extras.\n\n3 Recap notes sent on r1: R2, R3, R1"]);
+    expect(onCard.map((entry) => entry.body)).toEqual(["Overview r1: changes needed\n\nPlease cut the extras.\n\n3 Overview notes sent on r1: R2, R3, R1"]);
     expect(f.sends).toHaveLength(1);
     const text = f.sends[0]!.text;
     expect(f.sends[0]!.threadId).toBe("thr_lead");
@@ -106,7 +106,7 @@ describe("the owner's notes go with Changes needed", () => {
     await f.attachLead();
     await f.note("one table", { prefix: "You get ", suffix: "." });
     expect(await f.send({ comment: "  " })).toMatchObject({ ok: true, sent: { numbers: [1], delivery: "sent" } });
-    expect(f.plan().recap_changes_comment).toBe("1 Recap note sent on r1: R1");
+    expect(f.plan().recap_changes_comment).toBe("1 Overview note sent on r1: R1");
     expect(f.sends[0]!.text).not.toContain("His comment:");
     expect(f.sends[0]!.text).toContain("R1 · Comment");
     // An empty request is still refused: no comment and no notes.
@@ -121,7 +121,7 @@ describe("the owner's notes go with Changes needed", () => {
     expect(await f.send({ comment: "Just this.", notes: null })).toMatchObject({ ok: true, sent: null });
     expect(await f.states()).toEqual(["R1:draft"]);
     expect(f.sends[0]!.text).toContain("His comment:\n\nJust this.");
-    expect(f.sends[0]!.text).not.toContain("Recap notes on");
+    expect(f.sends[0]!.text).not.toContain("Overview notes on");
     expect(f.receipts()).toEqual([]);
     // The same comment again changes nothing.
     expect(await f.send({ comment: "Just this.", notes: null })).toMatchObject({ ok: true });
@@ -220,7 +220,7 @@ describe("the owner's notes go with Changes needed", () => {
     await f.ready();
     await f.note("one table", { prefix: "You get ", suffix: "." });
     await f.call("setTaskPlanState", { taskId: f.task.id, state: "approved", author: owner });
-    expect(await f.call("acknowledgePlanRecap", { taskId: f.task.id, revision: 1, author: owner })).toMatchObject({ ok: false, error: { code: "plan_state", message: expect.stringMatching(/Recap note draft/) } });
+    expect(await f.call("acknowledgePlanRecap", { taskId: f.task.id, revision: 1, author: owner })).toMatchObject({ ok: false, error: { code: "plan_state", message: expect.stringMatching(/Overview note draft/) } });
     await f.send({ comment: "" });
     expect(await f.call("acknowledgePlanRecap", { taskId: f.task.id, revision: 1, author: owner })).toMatchObject({ ok: true });
   });

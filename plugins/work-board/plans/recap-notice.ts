@@ -58,7 +58,7 @@ export async function noticeRecapDecision(bb: BbPluginApi, tasks: TasksStore, in
   if (!task) return "failed";
   const db = bb.storage.database();
   const decision: RecapDecision = input.kind === "approved" ? { kind: "approved", revision: input.revision } : { kind: "changes", revision: input.revision, comment: input.comment, ownerComment: input.ownerComment, notes: input.notes };
-  const what = decision.kind === "approved" ? `approved Recap r${decision.revision}` : `asked for changes to Recap r${decision.revision}`;
+  const what = decision.kind === "approved" ? `approved Overview r${decision.revision}` : `asked for changes to Overview r${decision.revision}`;
   const onCard = (body: string) => {
     tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body });
     bb.realtime.publish("comments:changed", { taskId: task.id });
@@ -73,17 +73,17 @@ export async function noticeRecapDecision(bb: BbPluginApi, tasks: TasksStore, in
       `${taskMarkdownLink(task.key)} · the owner ${what}`,
       "",
       ...(decision.kind === "approved"
-        ? [`Recap r${decision.revision} of ${task.key} is approved: the gate on executor, designer and QA starts is open for this revision while the plan stays approved.`]
+        ? [`Ready for work: the plan is approved and the owner approved Overview r${decision.revision}. Next, start the executor when the remaining start conditions allow it.`]
         : decision.notes
           ? [
-              `Update the Recap (\`bb work-board plan recap ${task.key}\`) and tell the owner when it is ready for a new Approve.${decision.ownerComment ? " His comment:" : ""}`,
+              `Update the Overview (\`bb work-board plan recap ${task.key}\`) and tell the owner when it is ready for a new Approve.${decision.ownerComment ? " His comment:" : ""}`,
               ...(decision.ownerComment ? ["", decision.ownerComment] : []),
               "",
               decision.notes.block,
               "",
               ...decision.notes.handoff,
             ]
-          : [`Update the Recap (\`bb work-board plan recap ${task.key}\`) and tell the owner when it is ready for a new Approve. His comment:`, "", decision.comment]),
+          : [`Update the Overview (\`bb work-board plan recap ${task.key}\`) and tell the owner when it is ready for a new Approve. His comment:`, "", decision.comment]),
       "",
       `Plan: ${taskPlanMarkdownLink(task.key)}`,
     ].join("\n");

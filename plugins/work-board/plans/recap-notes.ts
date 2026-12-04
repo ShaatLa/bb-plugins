@@ -89,14 +89,14 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
     const task = tasks.getTask(taskId);
     if (!task) throw new Error(`Task not found: ${taskId}`);
     assertPlanning(tasks, task);
-    if (task.archivedAt) throw new PlanError("plan_archived", `${task.key} is archived; restore the task before changing its Recap notes`);
+    if (task.archivedAt) throw new PlanError("plan_archived", `${task.key} is archived; restore the task before changing its Overview notes`);
     return task;
   }
   const recapRow = (taskId: string) => db.prepare<[string], RecapRow>("SELECT recap_body, recap_revision FROM task_plans WHERE task_id = ?").get(taskId);
   const noteRow = (noteId: string) => db.prepare<[string], NoteRow>("SELECT * FROM task_recap_notes WHERE id = ?").get(noteId);
   function requireNote(noteId: string) {
     const row = noteRow(noteId);
-    if (!row) throw new PlanError("plan_invalid", `Recap note not found: ${noteId}`);
+    if (!row) throw new PlanError("plan_invalid", `Overview note not found: ${noteId}`);
     return { row, task: requireEditable(row.task_id) };
   }
   const fresh = (noteId: string) => noteOf(noteRow(noteId)!);
@@ -122,11 +122,11 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
 
   const create = db.transaction((input: CreateRecapNoteInput & { authorName: string }): RecapNote => {
     const task = requireEditable(input.taskId);
-    if (!(RECAP_NOTE_KINDS as readonly string[]).includes(input.kind)) throw new PlanError("plan_invalid", "A Recap note is a comment or a removal");
-    if (tasks.getProject(task.projectId)?.strictPlanning !== "on") throw new PlanError("plan_state", `${task.key}: the project does not use strict planning, so there is no Recap to annotate`);
+    if (!(RECAP_NOTE_KINDS as readonly string[]).includes(input.kind)) throw new PlanError("plan_invalid", "A Overview note is a comment or a removal");
+    if (tasks.getProject(task.projectId)?.strictPlanning !== "on") throw new PlanError("plan_state", `${task.key}: the project does not use strict planning, so there is no Overview to annotate`);
     const recap = recapRow(input.taskId);
     if (!recap?.recap_body?.trim() || recap.recap_revision !== input.revision)
-      throw new PlanError("stale_recap", `The Recap of ${task.key} changed: ${recap?.recap_body?.trim() ? `it is r${recap.recap_revision} now, not r${input.revision}` : "it has none now"}. Select the passage again.`);
+      throw new PlanError("stale_recap", `The Overview of ${task.key} changed: ${recap?.recap_body?.trim() ? `it is r${recap.recap_revision} now, not r${input.revision}` : "it has none now"}. Select the passage again.`);
     const quote = input.exact;
     if (quote.trim() === "") throw new PlanError("plan_invalid", "A note on a passage needs the selected text");
     if (quote.length > PLAN_NOTE_QUOTE_MAX) throw new PlanError("plan_invalid", `The quote is at most ${PLAN_NOTE_QUOTE_MAX} characters`);
@@ -144,7 +144,7 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
     const span = resolveAnchor(projection, { exact: quote, prefix, suffix }, { strict: true });
     if (!span) {
       const wanted = fold(quote).folded;
-      throw new PlanError("plan_invalid", wanted && projection.folded.includes(wanted) ? `The quote occurs more than once in the Recap of ${task.key} and its context does not tell which: select a longer passage` : `The quote is not in the current Recap of ${task.key}: select the passage again`);
+      throw new PlanError("plan_invalid", wanted && projection.folded.includes(wanted) ? `The quote occurs more than once in the Overview of ${task.key} and its context does not tell which: select a longer passage` : `The quote is not in the current Overview of ${task.key}: select the passage again`);
     }
     const anchor = buildAnchor(projection.source, span.start, span.end);
     if (!anchor || anchor.exact.length > PLAN_NOTE_QUOTE_MAX) throw new PlanError("plan_invalid", `The quote must be 1–${PLAN_NOTE_QUOTE_MAX} characters`);
@@ -189,7 +189,7 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
     } else {
       if (row.state === "sent") throw new PlanError("plan_state", `${label} is waiting for the session's answer`);
       db.prepare("UPDATE task_recap_notes SET state = 'draft', sent_in_revision = NULL, sent_at = NULL, addressed_in_revision = NULL, updated_at = ? WHERE id = ?").run(now, noteId);
-      comment(row.task_id, "You", `${task.key} Recap note ${label} reopened as a draft (it was sent on r${row.sent_in_revision})`);
+      comment(row.task_id, "You", `${task.key} Overview note ${label} reopened as a draft (it was sent on r${row.sent_in_revision})`);
     }
     return fresh(noteId);
   });
@@ -197,14 +197,14 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
   /** The session answers a sent or answered note; `addressed` records that the current Recap revision answers it. Never for an unsent or resolved note. */
   const reply = db.transaction((input: { taskId: string; number: number; body: string; addressed: boolean; author: PlanAuthor }): RecapNote => {
     const task = requireEditable(input.taskId);
-    if (input.author.kind === "person") throw new PlanError("plan_invalid", `${task.key}: the owner writes Recap notes; the session that updates the Recap answers them`);
+    if (input.author.kind === "person") throw new PlanError("plan_invalid", `${task.key}: the owner writes Overview notes; the session that updates the Overview answers them`);
     const recap = recapRow(input.taskId);
-    if (!recap) throw new PlanError("plan_invalid", `${task.key} has no plan, so no Recap notes`);
+    if (!recap) throw new PlanError("plan_invalid", `${task.key} has no plan, so no Overview notes`);
     const row = db.prepare<[string, number], NoteRow>("SELECT * FROM task_recap_notes WHERE task_id = ? AND number = ?").get(input.taskId, input.number);
     const label = recapNoteLabel(input.number);
     if (!row) {
       const known = capturedNotes(input.taskId).filter((note) => note.state === "sent" || note.state === "addressed").map((note) => recapNoteLabel(note.number));
-      throw new PlanError("plan_invalid", `${task.key} has no Recap note ${label}${known.length ? `; sent notes: ${known.join(", ")}` : ""}`);
+      throw new PlanError("plan_invalid", `${task.key} has no Overview note ${label}${known.length ? `; sent notes: ${known.join(", ")}` : ""}`);
     }
     if (row.state === "draft") throw new PlanError("plan_state", `${label} has not been sent to you yet`);
     if (row.state === "resolved") throw new PlanError("plan_state", `${label} was resolved by the owner`);
@@ -237,9 +237,9 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
     const task = requireEditable(taskId);
     const recap = recapRow(taskId);
     if (!recap?.recap_body?.trim() || recap.recap_revision !== input.revision)
-      throw new PlanError("stale_recap", `The Recap of ${task.key} changed: ${recap?.recap_body?.trim() ? `it is r${recap.recap_revision} now, not r${input.revision}` : "it has none now"}. Read it again before sending notes.`);
+      throw new PlanError("stale_recap", `The Overview of ${task.key} changed: ${recap?.recap_body?.trim() ? `it is r${recap.recap_revision} now, not r${input.revision}` : "it has none now"}. Read it again before sending notes.`);
     const drafts = draftRows(taskId);
-    const mismatch = () => new PlanError("plan_conflict", `The Recap notes of ${task.key} changed since you loaded them. Refresh the page and send again; your drafts are kept.`);
+    const mismatch = () => new PlanError("plan_conflict", `The Overview notes of ${task.key} changed since you loaded them. Refresh the page and send again; your drafts are kept.`);
     if (draftToken(drafts) !== input.token) throw mismatch();
     const ids = new Set(input.ids);
     if (ids.size !== input.ids.length || ids.size !== drafts.length || drafts.some((row) => !ids.has(row.id))) throw mismatch();
@@ -279,7 +279,7 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
    */
   function restore(taskId: string, notes: readonly CapturedRecapNote[], revision: number): void {
     const problem = recapNoteRecordProblem(notes, revision);
-    if (problem) throw new Error(`Import conflict: Recap notes of ${taskId}: ${problem}`);
+    if (problem) throw new Error(`Import conflict: Overview notes of ${taskId}: ${problem}`);
     db.prepare("DELETE FROM task_recap_notes WHERE task_id = ?").run(taskId);
     db.prepare("DELETE FROM task_recap_send_receipts WHERE task_id = ?").run(taskId);
     const insert = db.prepare(

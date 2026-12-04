@@ -14,7 +14,7 @@ export function taskPlanHref(key: string): string {
 }
 
 /** What the owner is waited on for while the Recap of an approved plan is not read yet. */
-export const RECAP_WAITING_REASON = "Read the recap";
+export const RECAP_WAITING_REASON = "Read the Overview";
 
 /** Inline chat link for a task's plan, e.g. [EXA-12 plan](/plugins/work-board/work-board/task/EXA-12/plan). */
 export function taskPlanMarkdownLink(key: string): string {
@@ -30,7 +30,7 @@ Before starting a task, read its dependencies with \`bb work-board dependency li
 
 When you need the owner, ask on the task, not in chat, with \`bb work-board question add KEY --kind decision|check\`.
 
-In a project with strict planning, after the plan is approved write its Recap for the owner with \`plan recap KEY\`, and declare each change to an approved plan with \`--kind defect|scope\`.
+In a project with strict planning, after the plan is approved write its Overview for the owner with \`plan recap KEY\`, and declare each change to an approved plan with \`--kind defect|scope\`.
 
 After start, check your card role with \`bb work-board show KEY --brief\`.
 

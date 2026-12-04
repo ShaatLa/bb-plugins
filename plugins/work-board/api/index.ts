@@ -1439,7 +1439,7 @@ export function registerHandlers(
       if (JSON.stringify(project.doneFromStatuses ?? []) !== JSON.stringify(before?.doneFromStatuses ?? [])) bb.log.info(`done from statuses for ${project.prefix}: ${JSON.stringify(before?.doneFromStatuses ?? [])} → ${JSON.stringify(project.doneFromStatuses ?? [])}`);
       if ((project.strictPlanning ?? "off") !== (before?.strictPlanning ?? "off")) bb.log.info(`strict planning for ${project.prefix}: ${before?.strictPlanning ?? "off"} → ${project.strictPlanning}`);
       if ((project.planExemptionPolicy ?? "off") !== (before?.planExemptionPolicy ?? "off")) bb.log.info(`plan exemption policy for ${project.prefix}: ${before?.planExemptionPolicy ?? "off"} → ${project.planExemptionPolicy}`);
-      if ((project.requireRecapApproval ?? "off") !== (before?.requireRecapApproval ?? "off")) bb.log.info(`require Recap approval for ${project.prefix}: ${before?.requireRecapApproval ?? "off"} → ${project.requireRecapApproval}`);
+      if ((project.requireRecapApproval ?? "off") !== (before?.requireRecapApproval ?? "off")) bb.log.info(`require Overview approval for ${project.prefix}: ${before?.requireRecapApproval ?? "off"} → ${project.requireRecapApproval}`);
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);

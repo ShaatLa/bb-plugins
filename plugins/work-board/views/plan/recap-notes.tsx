@@ -12,7 +12,7 @@ import { usePlacements } from "./notes-data.js";
 import { PlanNotesList, sortNotes, type NoteActions, type NoteVocabulary } from "./notes-panel.js";
 import { CommentPopover, SelectionToolbar, useBodySelection, type Selected } from "./selection-toolbar.js";
 
-export const RECAP_VOCABULARY: NoteVocabulary = { label: recapNoteLabel, unit: "r", subject: "Recap" };
+export const RECAP_VOCABULARY: NoteVocabulary = { label: recapNoteLabel, unit: "r", subject: "Overview" };
 
 /**
  * A Recap note in the shape the shared note list reads. Only the owner writes Recap notes, so every note is the owner's; a Recap has no
@@ -182,8 +182,8 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
       // there more than once and its surroundings do not tell which one is meant.
       const wanted = fold(found.anchor.exact).folded;
       const message = wanted && projection.folded.includes(wanted)
-        ? "This passage occurs more than once in the Recap and its surroundings do not tell which: select a longer one"
-        : "This passage is not in the text notes are placed on (a link, an entity or other markup renders it differently from the Recap's source): select nearby plain text instead";
+        ? "This passage occurs more than once in the Overview and its surroundings do not tell which: select a longer one"
+        : "This passage is not in the text notes are placed on (a link, an entity or other markup renders it differently from the Overview's source): select nearby plain text instead";
       setMessage(message);
       return { ok: false as const, message, code: wanted && projection.folded.includes(wanted) ? "ambiguous_quote" : "quote_not_found" };
     }
@@ -220,10 +220,10 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
 
   const noteActions: NoteActions = actions;
   const notesPanel = listNotes.length > 0 || message ? (
-    <section aria-label="Recap notes" data-testid="recap-notes" className="mt-2 space-y-1.5 border-t border-border pt-2">
-      <h4 className="text-xs font-medium text-muted-foreground">Notes on the Recap ({listNotes.length})</h4>
+    <section aria-label="Overview notes" data-testid="recap-notes" className="mt-2 space-y-1.5 border-t border-border pt-2">
+      <h4 className="text-xs font-medium text-muted-foreground">Notes on the Overview ({listNotes.length})</h4>
       {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
-      {unpainted.length > 0 ? <p data-testid="recap-unpainted" className="text-xs text-muted-foreground">{`${unpainted.join(", ")} cannot be highlighted on this page: the text around ${unpainted.length === 1 ? "it is" : "them is"} rendered differently from the Recap's source (a link, an entity or other markup). ${unpainted.length === 1 ? "It is" : "They are"} still placed, listed and sent.`}</p> : null}
+      {unpainted.length > 0 ? <p data-testid="recap-unpainted" className="text-xs text-muted-foreground">{`${unpainted.join(", ")} cannot be highlighted on this page: the text around ${unpainted.length === 1 ? "it is" : "them is"} rendered differently from the Overview's source (a link, an entity or other markup). ${unpainted.length === 1 ? "It is" : "They are"} still placed, listed and sent.`}</p> : null}
       <PlanNotesList
         notes={listNotes}
         placements={placements}

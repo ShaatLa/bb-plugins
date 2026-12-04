@@ -21,7 +21,7 @@ async function host() {
   return { ...h, plans, recap, set, ack };
 }
 
-describe("Recap baseline", () => {
+describe("Overview baseline", () => {
   it("has none before the owner reads anything, and plain text is all there is", async () => {
     const h = await host();
     h.set("First.");
@@ -97,7 +97,7 @@ describe("Recap baseline", () => {
   });
 });
 
-describe("Recap baseline migration", () => {
+describe("Overview baseline migration", () => {
   it("backfills only a plan whose current text is the acknowledged revision", async () => {
     const h = await host();
     h.set("First.");

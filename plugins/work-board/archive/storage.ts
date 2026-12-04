@@ -396,7 +396,7 @@ export function restoreProject(
     const localRecapNotes = (taskId: string) => archiveRecapNoteSchema.array().parse(recapNotes.capture(taskId));
     for (const record of records) if (recapNotesOf(record) !== undefined && localTaskIds.has(record.task.id) && !overwrite) {
       if (JSON.stringify(localRecapNotes(record.task.id)) !== JSON.stringify(recapNotesOf(record)))
-        throw new Error(`Import conflict: Recap notes ${record.task.key}; use --overwrite`);
+        throw new Error(`Import conflict: Overview notes ${record.task.key}; use --overwrite`);
     }
     for (const record of records) {
       const imported = planOf(record);
@@ -404,7 +404,7 @@ export function restoreProject(
       const kept = recapNotes.capture(record.task.id);
       const revision = manifest.version >= 29 ? imported?.recapRevision ?? 0 : 0;
       const problem = kept.length ? recapNoteRecordProblem(kept, revision) : null;
-      if (problem) throw new Error(`Import conflict: the plan of ${record.task.key} would replace the Recap its local notes were written on (${problem}); import a v34 snapshot, or delete those notes first`);
+      if (problem) throw new Error(`Import conflict: the plan of ${record.task.key} would replace the Overview its local notes were written on (${problem}); import a v34 snapshot, or delete those notes first`);
     }
     // Archives before v19 cannot carry plan notes either, so they leave local notes untouched.
     const planNotes = createPlanNoteStore(db, store.tasks, plans.head);

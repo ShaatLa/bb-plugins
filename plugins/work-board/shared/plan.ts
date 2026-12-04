@@ -39,7 +39,7 @@ export function planAdvisory(plan: { version: number; state: PlanState } | null,
 
 /** The non-blocking line for an approved plan that has no Recap yet, in a project with strict planning (the head carries `recap` only then). */
 export function recapAdvisory(taskKey: string, plan: { approvedVersion?: number | null; recap?: { body: string | null } | null } | null): string | null {
-  return plan?.recap && plan.approvedVersion != null && !plan.recap.body ? `Recap missing: write it with bb work-board plan recap ${taskKey}` : null;
+  return plan?.recap && plan.approvedVersion != null && !plan.recap.body ? `Overview missing: write it with bb work-board plan recap ${taskKey}` : null;
 }
 
 export interface PlanHeading {

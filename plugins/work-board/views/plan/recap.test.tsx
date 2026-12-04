@@ -32,14 +32,15 @@ const tab = (host: Host, rpc: Host["rpc"] = host.rpc) => renderSlot(app.navPanel
 const block = async (slot: ReturnType<typeof card>) => within(await slot.findByTestId("recap-block"));
 const refresh = (slot: ReturnType<typeof card>, host: Host) => slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
 
-describe("Recap block", () => {
-  it("shows the Recap in a highlighted block with its state and an Approve button, in the Plan card and in the Plan tab", async () => {
+describe("Overview block", () => {
+  it("shows the Overview in a highlighted block with its state and an Approve button, in the Plan card and in the Plan tab", async () => {
     const host = await strictHost();
     for (const open of [card, tab]) {
       const slot = open(host);
       const recap = await block(slot);
       await recap.findByText(RECAP);
-      expect(recap.getByTestId("recap-state").textContent).toBe("Not approved yet");
+      expect(recap.getByRole("heading", { name: "Overview" })).toBeTruthy();
+      expect(recap.getByTestId("recap-state").textContent).toBe("Not read yet");
       expect(recap.getByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
       expect(recap.queryByTestId("recap-badge")).toBeNull();
       expect(recap.queryByText(/For your information/)).toBeNull();
@@ -47,7 +48,7 @@ describe("Recap block", () => {
     }
   });
 
-  it("explains why Approve is disabled on both surfaces until the plan and Recap are ready", async () => {
+  it("explains why Approve is disabled on both surfaces until the plan and Overview are ready", async () => {
     const host = await strictHost();
     host.store.tasks.updateProject(host.project.id, { requireRecapApproval: "on" });
     for (const open of [card, tab]) {
@@ -63,7 +64,7 @@ describe("Recap block", () => {
 
       host.db.prepare("UPDATE task_plans SET state='approved', approved_version=1 WHERE task_id=?").run(host.task.id);
       await refresh(slot, host);
-      const refreshHint = await recap.findByText("Approve is available after the lead refreshes the Recap for the scope change.");
+      const refreshHint = await recap.findByText("Approve is available after the lead refreshes the Overview for the scope change.");
       approve = recap.getByRole("button", { name: "Approve" });
       expect(approve).toHaveProperty("disabled", true);
       expect(approve.getAttribute("aria-describedby")).toBe(refreshHint.id);
@@ -86,16 +87,16 @@ describe("Recap block", () => {
     expect(reviewer.compareDocumentPosition(recap) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("acknowledges from the card, then both places show it read and folded behind an Approved badge", async () => {
+  it("acknowledges from the card, then both places show it read and folded behind a Read badge", async () => {
     const host = await strictHost();
     const slot = card(host);
     const recap = await block(slot);
     fireEvent.click(recap.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap!.acknowledged).toBe(true));
     await refresh(slot, host);
-    await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Approved by You · /));
+    await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Read by You · /));
     // An acknowledged Recap folds to one line with a badge in place of the button; a click opens it again and another closes it.
-    expect(recap.getByTestId("recap-badge").textContent).toBe("Approved");
+    expect(recap.getByTestId("recap-badge").textContent).toBe("Read");
     expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
     const body = recap.getByTestId("recap-body");
     expect(body.getAttribute("aria-hidden")).toBe("true");
@@ -115,29 +116,29 @@ describe("Recap block", () => {
     expect(body.getAttribute("aria-hidden")).toBe("true");
     cleanup();
     const other = tab(host);
-    expect((await block(other)).getByTestId("recap-state").textContent).toMatch(/^Approved by You · /);
-    expect((await block(other)).getByTestId("recap-badge").textContent).toBe("Approved");
+    expect((await block(other)).getByTestId("recap-state").textContent).toMatch(/^Read by You · /);
+    expect((await block(other)).getByTestId("recap-badge").textContent).toBe("Read");
   });
 
-  it("says Changed since you approved it when the Recap is set again, and stays open with the button", async () => {
+  it("says Changed since you read it when the Overview is set again, and stays open with the button", async () => {
     const host = await strictHost();
     expect(host.plans.acknowledgeRecap(host.task.id, 1, { kind: "person", threadId: null, name: "You" })).toMatchObject({ changed: true });
     const slot = card(host);
-    expect((await block(slot)).getByTestId("recap-badge").textContent).toBe("Approved");
+    expect((await block(slot)).getByTestId("recap-badge").textContent).toBe("Read");
     // A plan edit alone changes nothing about the acknowledgement.
     await host.save({ baseVersion: 1, body: `${BODY}- two\n`, summary: "Steps" });
     await refresh(slot, host);
-    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toMatch(/^Approved by You · /));
+    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toMatch(/^Read by You · /));
     host.plans.setRecap(host.task.id, "You get two tables.", AGENT);
     await refresh(slot, host);
-    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toBe("Changed since you approved it"));
+    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toBe("Changed since you read it"));
     const recap = await block(slot);
     await recap.findByText("You get two tables.");
     expect(recap.queryByTestId("recap-badge")).toBeNull();
     expect(recap.getByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
   });
 
-  it.each([["card", card], ["tab", tab]] as const)("reloads the head in the %s when the acknowledgement is refused because the Recap changed after it was loaded, and the retry succeeds", async (_name, open) => {
+  it.each([["card", card], ["tab", tab]] as const)("reloads the head in the %s when the acknowledgement is refused because the Overview changed after it was loaded, and the retry succeeds", async (_name, open) => {
     const host = await strictHost();
     const slot = open(host);
     const recap = await block(slot);
@@ -147,7 +148,7 @@ describe("Recap block", () => {
     fireEvent.click(recap.getByRole("button", { name: "Approve" }));
     // The stale click reloads the head: the new revision and its text show, with a short note, and no error stays.
     await recap.findByText("You get two tables.");
-    await recap.findByText("The Recap changed; showing revision r2");
+    await recap.findByText("The Overview changed; showing revision r2");
     expect(recap.queryByRole("alert")).toBeNull();
     expect(recap.queryByText(RECAP)).toBeNull();
     expect(host.plans.head(host.task.id)!.recap!.acknowledged).toBe(false);
@@ -155,7 +156,7 @@ describe("Recap block", () => {
     fireEvent.click(recap.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, revision: 2 }));
     await refresh(slot, host);
-    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Approved"));
+    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Read"));
   });
 
   it("asks for a comment before Changes needed, sends it to the card and shows it with the state, until a fresh Approve", async () => {
@@ -166,22 +167,22 @@ describe("Recap block", () => {
     // Nothing can be sent without a comment.
     const send = recap.getByRole("button", { name: "Send" });
     expect(send).toHaveProperty("disabled", true);
-    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Recap" }), { target: { value: "  " } });
+    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Overview" }), { target: { value: "  " } });
     expect(recap.getByRole("button", { name: "Send" })).toHaveProperty("disabled", true);
     expect(host.plans.head(host.task.id)!.recap!.changesRequested).toBeNull();
-    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Recap" }), { target: { value: "Name what is out of scope." } });
+    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Overview" }), { target: { value: "Name what is out of scope." } });
     fireEvent.click(recap.getByRole("button", { name: "Send" }));
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap!.changesRequested).toMatchObject({ revision: 1, comment: "Name what is out of scope." }));
     await refresh(slot, host);
     await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Changes needed/));
     expect(recap.getByTestId("recap-changes").textContent).toContain("Name what is out of scope.");
-    expect(host.db.prepare("SELECT body FROM comments WHERE task_id=? AND kind='user'").all(host.task.id)).toEqual([{ body: "Recap r1: changes needed\n\nName what is out of scope." }]);
+    expect(host.db.prepare("SELECT body FROM comments WHERE task_id=? AND kind='user'").all(host.task.id)).toEqual([{ body: "Overview r1: changes needed\n\nName what is out of scope." }]);
     // The owner can still change his mind with an Approve of the same revision.
     fireEvent.click(recap.getByRole("button", { name: "Approve" }));
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ approved: true, changesRequested: null }));
   });
 
-  it("offers no block, and so no Approve button, until the head with the Recap text has loaded", async () => {
+  it("offers no block, and so no Approve button, until the head with the Overview text has loaded", async () => {
     const host = await strictHost();
     // The Plan card reads the head and the Recap together: hold that read back.
     let release!: () => void;
@@ -197,7 +198,7 @@ describe("Recap block", () => {
     expect(recap.getByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
   });
 
-  it("is absent with strict planning off, for a plan with no Recap and after the Recap was cleared", async () => {
+  it("is absent with strict planning off, for a plan with no Overview and after the Overview was cleared", async () => {
     const off = await strictHost({ strict: false });
     const slot = card(off);
     await slot.findByRole("region", { name: "Plan" });
@@ -217,16 +218,16 @@ describe("Recap block", () => {
   });
 });
 
-describe("Recap diff", () => {
+describe("Overview diff", () => {
   const OWNER = { kind: "person" as const, threadId: null, name: "You" };
-  const FIRST = "# Recap\n\nYou get one table.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
-  const SECOND = "# Recap\n\nYou get two tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
+  const FIRST = "# Overview\n\nYou get one table.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
+  const SECOND = "# Overview\n\nYou get two tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
 
   /** A Recap the owner read (r1), then rewritten twice. */
   async function changed() {
     const host = await strictHost({ recap: FIRST });
     host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
-    host.plans.setRecap(host.task.id, "# Recap\n\nYou get three tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d", AGENT);
+    host.plans.setRecap(host.task.id, "# Overview\n\nYou get three tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d", AGENT);
     host.plans.setRecap(host.task.id, SECOND, AGENT);
     return host;
   }
@@ -265,7 +266,7 @@ describe("Recap diff", () => {
     // The pair the owner acts on is the one he was shown: r3 against r1.
     host.plans.setRecap(host.task.id, "A fourth text.", AGENT);
     fireEvent.click(recap.getByRole("button", { name: "Approve" }));
-    await recap.findByText("The Recap changed; showing revision r4");
+    await recap.findByText("The Overview changed; showing revision r4");
     expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: false, baselineRevision: 1 });
     // The next view is a diff of r4 against the same r1, and approving it captures r4.
     await recap.findByTestId("recap-diff-label");
@@ -273,7 +274,7 @@ describe("Recap diff", () => {
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 4, baselineBody: "A fourth text." }));
   });
 
-  it("shows plain text when the Recap was never read or its read text is not held", async () => {
+  it("shows plain text when the Overview was never read or its read text is not held", async () => {
     const host = await strictHost({ recap: FIRST });
     let recap = await block(card(host));
     await recap.findByText(/You get one table\./);
@@ -303,17 +304,17 @@ describe("Recap diff", () => {
     expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 3 });
     // The explanation survives a later refresh at the same revision r3.
     await refresh(slot, host);
-    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Approved"));
+    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Read"));
     expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
     cleanup();
     // The same text again, and a change of spacing only, are labelled instead of looking unchanged.
-    const same = await strictHost({ recap: "# Recap\n\nOne." });
+    const same = await strictHost({ recap: "# Overview\n\nOne." });
     same.plans.acknowledgeRecap(same.task.id, 1, OWNER);
     same.plans.setRecap(same.task.id, null, AGENT);
-    same.plans.setRecap(same.task.id, "# Recap\n\nOne.", AGENT);
+    same.plans.setRecap(same.task.id, "# Overview\n\nOne.", AGENT);
     expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Same text as r1, which you read");
     cleanup();
-    same.plans.setRecap(same.task.id, "# Recap\n\n\nOne.  ", AGENT);
+    same.plans.setRecap(same.task.id, "# Overview\n\n\nOne.  ", AGENT);
     expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Only spacing or line breaks changed since r1");
   });
 
@@ -336,7 +337,7 @@ describe("Recap diff", () => {
     const rpc = { ...host.rpc, acknowledgePlanRecap: (input: unknown) => { sent.push(input as Record<string, unknown>); return host.rpc.acknowledgePlanRecap!(input); } };
     return { sent, rpc };
   };
-  const approvals = (host: Host) => host.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Recap r% approved by %'").all(host.task.id);
+  const approvals = (host: Host) => host.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Overview r% approved by %'").all(host.task.id);
   /** The gate is on and the critic approved the plan; the owner read r1 before the Recap was rewritten to r3. */
   async function gated() {
     const host = await changed();
@@ -364,7 +365,7 @@ describe("Recap diff", () => {
     expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
   });
 
-  it.each([["card", card], ["tab", tab]] as const)("approves a read Recap from the %s with its own pair {r, r}, once however often it is sent", async (_name, open) => {
+  it.each([["card", card], ["tab", tab]] as const)("approves a read Overview from the %s with its own pair {r, r}, once however often it is sent", async (_name, open) => {
     const host = await strictHost({ recap: FIRST });
     host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
     host.store.tasks.updateProject(host.project.id, { requireRecapApproval: "on" });

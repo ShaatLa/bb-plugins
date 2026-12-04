@@ -32,7 +32,7 @@ async function setup() {
 }
 
 describe("plan recap-notes / recap-reply", () => {
-  it("lists the sent notes in Recap order, and every note with --all", async () => {
+  it("lists the sent notes in Overview order, and every note with --all", async () => {
     const { run, note, markSent } = await setup();
     const late = await note({ exact: "the data is small", prefix: "Assumption: ", suffix: ".", body: "Small how?" });
     const early = await note({ kind: "remove", exact: "the UI", prefix: "Out of scope: ", suffix: ".", body: "" });
@@ -71,7 +71,7 @@ describe("plan recap-notes / recap-reply", () => {
     const bad = await run(["plan", "recap-reply", "EXA-1", "X1", "--body", "ok"], AUTHOR);
     expect(bad).toMatchObject({ exitCode: expect.any(Number) });
     expect(bad.exitCode).not.toBe(0);
-    expect(bad.stderr).toContain("not a Recap note number");
+    expect(bad.stderr).toContain("not an Overview note number");
     const owner = await run(["plan", "recap-reply", "EXA-1", "R1", "--body", "ok"]);
     expect(owner.exitCode).not.toBe(0);
     const done = await run(["plan", "recap-reply", "EXA-1", "r1", "--body", "Shortened.", "--addressed"], AUTHOR);
@@ -83,6 +83,6 @@ describe("plan recap-notes / recap-reply", () => {
     expect(detail).toContain("Shortened.");
     const none = await run(["plan", "recap-reply", "EXA-1", "R9", "--body", "x"], AUTHOR);
     expect(none.exitCode).not.toBe(0);
-    expect(none.stderr).toContain("no Recap note R9");
+    expect(none.stderr).toContain("no Overview note R9");
   });
 });

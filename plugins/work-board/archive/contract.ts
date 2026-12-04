@@ -356,11 +356,11 @@ export function validateArchive(archive: ProjectArchive): void {
       if (record.planNotes.some((note) => note.madeOnVersion > record.plan!.version || (note.sentInVersion ?? 0) > record.plan!.version))
         throw new Error(`Plan notes of ${record.task.id} refer to a version the plan does not have`);
     }
-    if (manifest.version < RECAP_NOTES_ARCHIVE_VERSION && record.recapNotes !== undefined) throw new Error(`Recap notes require archive v${RECAP_NOTES_ARCHIVE_VERSION}`);
+    if (manifest.version < RECAP_NOTES_ARCHIVE_VERSION && record.recapNotes !== undefined) throw new Error(`Overview notes require archive v${RECAP_NOTES_ARCHIVE_VERSION}`);
     if (record.recapNotes !== undefined) {
-      if (!record.plan) throw new Error(`Recap notes of ${record.task.id} need a plan`);
+      if (!record.plan) throw new Error(`Overview notes of ${record.task.id} need a plan`);
       const problem = recapNoteRecordProblem(record.recapNotes, record.plan.recapRevision ?? 0);
-      if (problem) throw new Error(`Recap notes of ${record.task.id}: ${problem}`);
+      if (problem) throw new Error(`Overview notes of ${record.task.id}: ${problem}`);
     }
     if (record.plan) {
       const { versions } = record.plan;
@@ -371,36 +371,36 @@ export function validateArchive(archive: ProjectArchive): void {
       if (manifest.version < 28 && (approvedVersion !== undefined || approvedAt !== undefined || firstApprovedVersion !== undefined))
         throw new Error("Plan approved versions require archive v28");
       if (manifest.version < 29 && (recapFields.some((field) => field !== undefined)))
-        throw new Error("The Recap confirmation of a plan requires archive v29");
+        throw new Error("The Overview confirmation of a plan requires archive v29");
       if (manifest.version < 28 && scopeQuestionId !== undefined) throw new Error("Plan approved versions require archive v28");
       if (manifest.version >= 28 && (approvedVersion === undefined || approvedAt === undefined || firstApprovedVersion === undefined))
         throw new Error("Archive v28 requires approvedVersion, approvedAt and firstApprovedVersion on a plan");
       if (manifest.version === 28 && scopeQuestionId === undefined) throw new Error("Archive v28 requires scopeQuestionId on a plan");
       if (manifest.version === 29 && (scopeQuestionId !== undefined || recapFields.some((field) => field === undefined) || v30Recap.some((field) => field !== undefined)))
-        throw new Error("Archive v29 requires scopeChangedAt and the recap fields on a plan, no scopeQuestionId and no v30 recap field");
-      if (manifest.version < 30 && v30Recap.some((field) => field !== undefined)) throw new Error("The Recap field of a plan requires archive v30");
+        throw new Error("Archive v29 requires scopeChangedAt and the legacy Overview fields on a plan, no scopeQuestionId and no v30 recap field");
+      if (manifest.version < 30 && v30Recap.some((field) => field !== undefined)) throw new Error("The Overview field of a plan requires archive v30");
       if (manifest.version >= 30 && (scopeQuestionId !== undefined || rest.scopeChangedAt === undefined || v30Recap.some((field) => field === undefined) || v29Recap.some((field) => field !== undefined)))
-        throw new Error("Archive v30 requires scopeChangedAt and the Recap fields (recapBody … recapFirstAckAt) on a plan, no scopeQuestionId and no v29 recap field");
+        throw new Error("Archive v30 requires scopeChangedAt and the Overview fields (recapBody … recapFirstAckAt) on a plan, no scopeQuestionId and no v29 `recap` field");
       if (manifest.version >= 30 && ((rest.recapBody != null && (rest.recapRevision ?? 0) < 1) || (rest.recapAckRevision ?? 0) > (rest.recapRevision ?? 0)))
-        throw new Error(`Plan recap revisions of ${record.task.id} do not fit`);
+        throw new Error(`Plan Overview revisions of ${record.task.id} do not fit`);
       const v34Fields = [rest.recapGateApprovedRevision, rest.recapGateApprovedAt, rest.recapGateApprovedBy, rest.recapRefreshRequired, rest.recapChangesRevision, rest.recapChangesComment, rest.recapChangesAt, rest.recapChangesBy];
-      if (manifest.version < 34 && v34Fields.some((field) => field !== undefined)) throw new Error("The Recap gate facts of a plan require archive v34");
+      if (manifest.version < 34 && v34Fields.some((field) => field !== undefined)) throw new Error("The Overview gate facts of a plan require archive v34");
       if (rest.recapGateApprovedRevision != null && ((rest.recapAckRevision ?? 0) < rest.recapGateApprovedRevision || rest.recapGateApprovedRevision > (rest.recapRevision ?? 0)))
-        throw new Error(`Plan of ${record.task.id} has an approved Recap revision that is not an acknowledged one or is newer than the Recap`);
+        throw new Error(`Plan of ${record.task.id} has an approved Overview revision that is not an acknowledged one or is newer than the Overview`);
       if (rest.recapChangesRevision != null && (rest.recapChangesRevision > (rest.recapRevision ?? 0) || !rest.recapChangesComment?.trim()))
-        throw new Error(`Plan of ${record.task.id} has a request for Recap changes that does not fit its Recap or has no comment`);
-      if (rest.recapRefreshRequired === true && approvedVersion == null) throw new Error(`Plan of ${record.task.id} owes its Recap a refresh but was never approved`);
-      if (manifest.version < 35 && rest.recapBaselineBody !== undefined) throw new Error("The acknowledged Recap text of a plan requires archive v35");
+        throw new Error(`Plan of ${record.task.id} has a request for Overview changes that does not fit its Overview or has no comment`);
+      if (rest.recapRefreshRequired === true && approvedVersion == null) throw new Error(`Plan of ${record.task.id} owes its Overview a refresh but was never approved`);
+      if (manifest.version < 35 && rest.recapBaselineBody !== undefined) throw new Error("The acknowledged Overview text of a plan requires archive v35");
       if (manifest.version >= 35 && rest.recapBaselineBody === undefined) throw new Error("Archive v35 requires recapBaselineBody on a plan");
       if (rest.recapBaselineBody != null) {
         if (!rest.recapBaselineBody.trim() || new TextEncoder().encode(rest.recapBaselineBody).length > RECAP_MAX_BYTES || rest.recapAckRevision == null)
-          throw new Error(`Plan recap baseline of ${record.task.id} needs text within ${RECAP_MAX_BYTES} bytes and an acknowledged revision`);
+          throw new Error(`Plan Overview baseline of ${record.task.id} needs text within ${RECAP_MAX_BYTES} bytes and an acknowledged revision`);
         if (rest.recapAckRevision === rest.recapRevision && rest.recapBody !== rest.recapBaselineBody)
-          throw new Error(`Plan recap baseline of ${record.task.id} is not the acknowledged current text`);
+          throw new Error(`Plan Overview baseline of ${record.task.id} is not the acknowledged current text`);
       }
       if (rest.scopeChangedAt != null && approvedVersion == null) throw new Error(`Plan of ${record.task.id} has a scope change but was never approved`);
       if ((rest.recapConfirmedVersion ?? 0) > record.plan.version || (rest.recapRequestedVersion ?? 0) > record.plan.version)
-        throw new Error(`Plan recap versions of ${record.task.id} do not fit its versions`);
+        throw new Error(`Plan Overview versions of ${record.task.id} do not fit its versions`);
       if ((approvedVersion ?? 0) > record.plan.version || (firstApprovedVersion ?? 0) > (approvedVersion ?? 0) || (firstApprovedVersion == null) !== (approvedVersion == null))
         throw new Error(`Plan approved versions of ${record.task.id} do not fit its versions`);
       if (versions.some((version, index) => version.version !== index + 1))

@@ -533,7 +533,7 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
     registerTasksApi(bb, store);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze and Recap" });
+    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze and Overview" });
     await settings.findByRole("combobox", { name: "Mode" });
     expect(strict().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(strict());
@@ -544,7 +544,7 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner require his Approve on the Recap, off by default and only offered with plan freeze and Recap on", async () => {
+it("lets the owner require his Approve on the Overview, off by default and only offered with plan freeze and Overview on", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -555,9 +555,9 @@ it("lets the owner require his Approve on the Recap, off by default and only off
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
     const region = () => within(settings.getByRole("region", { name: "Planning" }));
     await settings.findByRole("combobox", { name: "Mode" });
-    expect(region().queryByRole("switch", { name: "Work waits for my Approve on the Recap" })).toBeNull();
-    fireEvent.click(region().getByRole("switch", { name: "Plan freeze and Recap" }));
-    const gate = async () => region().findByRole("switch", { name: "Work waits for my Approve on the Recap" });
+    expect(region().queryByRole("switch", { name: "Work waits for my Approve on the Overview" })).toBeNull();
+    fireEvent.click(region().getByRole("switch", { name: "Plan freeze and Overview" }));
+    const gate = async () => region().findByRole("switch", { name: "Work waits for my Approve on the Overview" });
     expect((await gate()).getAttribute("aria-checked")).toBe("false");
     expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off");
     fireEvent.click(await gate());

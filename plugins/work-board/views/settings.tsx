@@ -681,17 +681,17 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         </div>
       ) : null}
       {planning !== "off" ? (
-        <SwitchRow label="Plan freeze and Recap" checked={project.strictPlanning === "on"} disabled={busy}
+        <SwitchRow label="Plan freeze and Overview" checked={project.strictPlanning === "on"} disabled={busy}
           onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
-          hint="The lead writes a Recap for you after approval; approved plans freeze." details="With this on, once a plan is approved the lead writes its Recap (what you get and see, what is out of scope, the assumptions) as a field of the plan, and the card waits on you to read it; work does not wait. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved; a full review, and an updated Recap)." />
+          hint="The lead writes an Overview for you after approval; approved plans freeze." details="With this on, once a plan is approved the lead writes its Overview (what you get and see, what is out of scope, the assumptions) as a field of the plan, and the card waits on you to read it; work does not wait. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved; a full review, and an updated Overview)." />
       ) : null}
       {planning !== "off" && (project.strictPlanning === "on" || project.requireRecapApproval === "on") ? (
-        <SwitchRow label="Work waits for my Approve on the Recap" checked={project.requireRecapApproval === "on"} disabled={busy}
+        <SwitchRow label="Work waits for my Approve on the Overview" checked={project.requireRecapApproval === "on"} disabled={busy}
           onChange={(on) => void update({ requireRecapApproval: on ? "on" : "off" })}
-          hint="Executor, designer and QA starts wait until you press Approve on the current Recap."
+          hint="Executor, designer and QA starts wait until you press Approve on the current Overview."
           details={<>
-            <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Recap. Planning, review and scout sessions are not held, so they can prepare the Recap.</p>
-            <p>A scope change needs a new Recap and a new Approve; a defect fix keeps your Approve. Changes needed sends your comment to the card's lead. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
+            <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Overview. Planning, review and scout sessions are not held, so they can prepare the Overview.</p>
+            <p>A scope change needs a new Overview and a new Approve; a defect fix keeps your Approve. Changes needed sends your comment to the card's lead. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
           </>} />
       ) : null}
       {planning === "required" ? (

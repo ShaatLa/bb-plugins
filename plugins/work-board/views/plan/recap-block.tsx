@@ -29,8 +29,10 @@ export function recapStateLabel(recap: PlanRecap): string {
   const current = recap.changesRequested?.revision === recap.revision;
   if (current) return `Changes needed${recap.changesRequested?.at ? ` · ${formatRelativeTime(recap.changesRequested.at, Date.now())}` : ""}`;
   if (recap.refreshRequired) return "Being refreshed after a scope change";
-  if (recap.approved) return `Approved by ${recap.acknowledgedBy} · ${recap.acknowledgedAt ? formatRelativeTime(recap.acknowledgedAt, Date.now()) : ""}`;
-  return recap.acknowledgedAt ? "Changed since you approved it" : "Not approved yet";
+  if (recap.approved) return `${recap.approvalRequired ? "Approved" : "Read"} by ${recap.acknowledgedBy} · ${recap.acknowledgedAt ? formatRelativeTime(recap.acknowledgedAt, Date.now()) : ""}`;
+  return recap.approvalRequired
+    ? (recap.acknowledgedAt ? "Changed since you approved it" : "Not approved yet")
+    : (recap.acknowledgedAt ? "Changed since you read it" : "Not read yet");
 }
 
 /**
@@ -38,7 +40,7 @@ export function recapStateLabel(recap: PlanRecap): string {
  * from the same head, so they always agree. Shown only for a plan that has a Recap, in a project with strict planning. The text comes with
  * the head, so the buttons are never offered before the owner can read what he decides on. Changes needed asks for a comment first: it goes to the card and to the lead.
  */
-export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false }: { taskId: string; recap: PlanRecap | null | undefined; planState: PlanState; /** Reloads the plan head: the Recap changed after it was loaded. */ onStale: () => void; readOnly?: boolean }) {
+export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false }: { taskId: string; recap: PlanRecap | null | undefined; planState: PlanState; /** Reloads the plan head: the Overview changed after it was loaded. */ onStale: () => void; readOnly?: boolean }) {
   const rpc = useTasksRpc();
   const approvalHintId = useId();
   const [busy, setBusy] = useState(false);
@@ -81,7 +83,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const draftHold = drafts.count > 0 ? { reason: "recap_drafts", message: `${drafts.count} draft note${drafts.count === 1 ? "" : "s"} not sent yet: send ${drafts.count === 1 ? "it" : "them"} with Changes needed or delete ${drafts.count === 1 ? "it" : "them"} before approving.` } : null;
   const approvalHold = draftHold ?? (!recap.approvalRequired ? null : planState !== "approved"
     ? { reason: "plan_not_approved", message: "Approve is available after the critic approves the current plan." }
-    : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Recap for the scope change." } : null);
+    : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Overview for the scope change." } : null);
   const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, baselineRevision: recap.baselineRevision, author: PERSON_AUTHOR }), () => setAsking(false));
   // The drafts go with the request exactly as the owner sees them: the token of that set and their ids in the order shown. Comment-only stays a plain request.
   const sendChanges = () =>
@@ -98,7 +100,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const stale = staleFrom && (recap.revision !== staleFrom.revision || recap.baselineRevision !== staleFrom.baselineRevision) ? (
     <p role="status" className="text-xs text-muted-foreground">
       {recap.revision !== staleFrom.revision
-        ? `The Recap changed; showing revision r${recap.revision}`
+        ? `The Overview changed; showing revision r${recap.revision}`
         : `The revision you read changed (${staleFrom.baselineRevision === null ? "none" : `r${staleFrom.baselineRevision}`} before, ${recap.baselineRevision === null ? "none" : `r${recap.baselineRevision}`} now); showing revision r${recap.revision}`}
     </p>
   ) : null;
@@ -124,7 +126,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
       {objection ? <p data-testid="recap-changes" className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]"><span className="font-medium">Your comment: </span>{objection.comment}</p> : null}
       {asking ? (
         <div className="space-y-1.5">
-          <Textarea aria-label="What has to change in the Recap" rows={3} value={comment} disabled={busy} placeholder={drafts.count > 0 ? "A comment (optional with notes)" : "What has to change in the Recap"} className="min-h-16 text-xs" onChange={(event) => setComment(event.target.value)} />
+          <Textarea aria-label="What has to change in the Overview" rows={3} value={comment} disabled={busy} placeholder={drafts.count > 0 ? "A comment (optional with notes)" : "What has to change in the Overview"} className="min-h-16 text-xs" onChange={(event) => setComment(event.target.value)} />
           {drafts.count > 0 ? <p data-testid="recap-drafts-send" className="text-xs text-muted-foreground">{`${drafts.count} draft note${drafts.count === 1 ? "" : "s"} will be sent with it`}</p> : null}
           <div className="flex gap-2">
             <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || (!comment.trim() && drafts.count === 0)} onClick={() => void sendChanges()}>Send</Button>
@@ -141,12 +143,12 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   );
   if (recap.approved)
     return (
-      <section aria-label="Recap" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">
+      <section aria-label="Overview" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">
         <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpen((value) => !value)}>
           <Icon name="ChevronRight" aria-hidden className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none", open && "rotate-90")} />
-          <h3 className="text-sm font-medium">Recap</h3>
+          <h3 className="text-sm font-medium">Overview</h3>
           <span role="status" data-testid="recap-state" className="min-w-0 truncate text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
-          <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">Approved</span>
+          <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">{recap.approvalRequired ? "Approved" : "Read"}</span>
         </button>
         {/* Rows from 0fr to 1fr animate the height; reduced motion switches at once. */}
         <div data-testid="recap-body" aria-hidden={!open} inert={!open} className="grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
@@ -160,9 +162,9 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
       </section>
     );
   return (
-    <section aria-label="Recap" data-testid="recap-block" className="space-y-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
+    <section aria-label="Overview" data-testid="recap-block" className="space-y-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
       <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-medium">Recap</h3>
+        <h3 className="text-sm font-medium">Overview</h3>
         <span role="status" data-testid="recap-state" className="text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
         <span className="ml-auto flex gap-2">
           {changesButton}

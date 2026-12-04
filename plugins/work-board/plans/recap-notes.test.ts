@@ -88,14 +88,14 @@ describe("recap notes", () => {
     expect(await refused({ kind: "comment", exact: "one table", body: "x", revision: 4 })).toMatchObject({ ok: false, error: { code: "plan_archived" } });
   });
 
-  it("places a new note on the whole Recap: stores its own quote and context, refuses a missing or ambiguous quote, keeps a lost one listed", async () => {
+  it("places a new note on the whole Overview: stores its own quote and context, refuses a missing or ambiguous quote, keeps a lost one listed", async () => {
     const { start, call, task, setRecap, list, notes } = setup();
     await start();
     await setRecap("Alpha beta.\n\nSecond block says beta.\n\nThird.");
     const make = (input: Record<string, unknown>) => call("createRecapNote", { taskId: task.id, kind: "comment", revision: 2, body: "x", ...input });
     expect(await make({ exact: "beta" })).toMatchObject({ ok: false, error: { code: "plan_invalid", message: expect.stringMatching(/more than once/) } });
     expect(await make({ exact: "beta", prefix: "elsewhere ", suffix: " today" })).toMatchObject({ ok: false, error: { code: "plan_invalid" } });
-    expect(await make({ exact: "gamma" })).toMatchObject({ ok: false, error: { code: "plan_invalid", message: expect.stringMatching(/not in the current Recap/) } });
+    expect(await make({ exact: "gamma" })).toMatchObject({ ok: false, error: { code: "plan_invalid", message: expect.stringMatching(/not in the current Overview/) } });
     // The client's context is only used to tell occurrences apart; what is kept is the Recap's own.
     const made = await make({ exact: "beta", prefix: "Alpha ", suffix: "." });
     expect(made).toMatchObject({ ok: true, note: { exact: "beta", prefix: "Alpha ", suffix: expect.stringMatching(/^\.\s*Second block/) } });
@@ -164,7 +164,7 @@ describe("recap notes", () => {
     await start();
     const ack = (revision: number) => call("acknowledgePlanRecap", { taskId: task.id, revision, author: owner });
     const a = await note();
-    expect(await ack(1)).toMatchObject({ ok: false, error: { code: "plan_state", message: expect.stringContaining("1 Recap note draft") } });
+    expect(await ack(1)).toMatchObject({ ok: false, error: { code: "plan_state", message: expect.stringContaining("1 Overview note draft") } });
     // A draft made on an earlier revision, now Unanchored, still blocks.
     await call("setPlanRecap", { taskId: task.id, body: "Something else entirely.", author: agent });
     expect(await ack(2)).toMatchObject({ ok: false, error: { code: "plan_state" } });

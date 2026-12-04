@@ -50,18 +50,18 @@ export function evaluateRecapGate(db: Database, tasks: TasksStore, taskId: strin
 /** What a person or an agent can do about a blocked start, one sentence; the same words everywhere a Work Board launch is refused or waits. */
 export function recapGateAdvice(gate: RecapGate): string {
   switch (gate.reason) {
-    case "plan_not_approved": return "the card needs an approved plan; the owner presses Approve on the Recap once it is ready";
-    case "recap_refresh_required": return "the Recap must be refreshed after the scope change; the owner then presses Approve on the new revision";
-    case "recap_missing": return "the card has no current Recap; the lead adds it and the owner presses Approve";
-    case "recap_changes_requested": return `the owner asked for changes to Recap r${gate.recapRevision ?? "?"}; the lead updates it and the owner presses Approve`;
-    default: return gate.recapRevision === null ? "the owner presses Approve on the current Recap once it is available" : `the owner presses Approve on Recap r${gate.recapRevision}`;
+    case "plan_not_approved": return "the card needs an approved plan; the owner presses Approve on the Overview once it is ready";
+    case "recap_refresh_required": return "the Overview must be refreshed after the scope change; the owner then presses Approve on the new revision";
+    case "recap_missing": return "the card has no current Overview; the lead adds it and the owner presses Approve";
+    case "recap_changes_requested": return `the owner asked for changes to Overview r${gate.recapRevision ?? "?"}; the lead updates it and the owner presses Approve`;
+    default: return gate.recapRevision === null ? "the owner presses Approve on the current Overview once it is available" : `the owner presses Approve on Overview r${gate.recapRevision}`;
   }
 }
 
 /** A start that the gate holds back; `waiting` text is the reason a background start shows while it stays queued. */
 export class RecapGateRefusal extends Error {
   constructor(readonly key: string, readonly gate: RecapGate) {
-    super(`${key} cannot start executor, designer or QA work yet: ${recapGateAdvice(gate)} (Recap approval is required in this project; reason ${gate.reason})`);
+    super(`${key} cannot start executor, designer or QA work yet: ${recapGateAdvice(gate)} (Overview approval is required in this project; reason ${gate.reason})`);
     this.name = "RecapGateRefusal";
   }
 }

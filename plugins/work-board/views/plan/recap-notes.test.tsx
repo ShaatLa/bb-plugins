@@ -52,7 +52,7 @@ function select(slot: { container: HTMLElement }, text: string, scope = '[data-t
     act(() => void document.dispatchEvent(new Event("selectionchange")));
     return;
   }
-  throw new Error(`"${text}" is not in the Recap`);
+  throw new Error(`"${text}" is not in the Overview`);
 }
 /** A note whose passage is no longer on the Recap (the store refuses to create one): written as a note that was made earlier would be. */
 function seedLost(host: Host, note: { exact: string; prefix?: string; suffix?: string; revision: number; body: string }) {
@@ -64,7 +64,7 @@ function seedLost(host: Host, note: { exact: string; prefix?: string; suffix?: s
 }
 const stored = (host: Host) => host.notes.list(host.task.id).notes as RecapNote[];
 
-describe("notes on the Recap", () => {
+describe("notes on the Overview", () => {
   for (const [name, open] of [["Plan card", card], ["Plan tab", tab]] as const) {
     it(`leaves a comment on a selection in the ${name} and blocks Approve until the draft is gone`, async () => {
       const host = await strictHost();
@@ -105,7 +105,7 @@ describe("notes on the Recap", () => {
     await waitFor(() => expect(slot.queryByRole("textbox", { name: "Reason for R1 (optional)" })).toBeNull());
   });
 
-  it("marks a note whose quote left the Recap, or is ambiguous, Unanchored and keeps its revision", async () => {
+  it("marks a note whose quote left the Overview, or is ambiguous, Unanchored and keeps its revision", async () => {
     const host = await strictHost();
     host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Present", authorName: "You" });
     seedLost(host, { exact: "gone words", revision: 1, body: "Gone" });
@@ -124,7 +124,7 @@ describe("notes on the Recap", () => {
     expect(stored(host)[0]).toMatchObject({ madeOnRevision: 1, exact: "one table" });
   });
 
-  it("keeps the toolbar away from a folded, acknowledged Recap until it is opened, and from an archived card", async () => {
+  it("keeps the toolbar away from a folded, acknowledged Overview until it is opened, and from an archived card", async () => {
     const host = await strictHost();
     host.plans.acknowledgeRecap(host.task.id, 1, { kind: "person", threadId: null, name: "You" });
     const slot = card(host);
@@ -184,7 +184,7 @@ describe("notes on the Recap", () => {
     fireEvent.click(await recap.findByRole("button", { name: "Changes needed" }));
     expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
     expect((recap.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
-    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Recap" }), { target: { value: "And cut the UI." } });
+    fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Overview" }), { target: { value: "And cut the UI." } });
     fireEvent.click(recap.getByRole("button", { name: "Send" }));
     await waitFor(() => expect((host.db.prepare("SELECT recap_changes_comment AS comment FROM task_plans").get() as { comment: string }).comment).toBe("And cut the UI."));
     expect(receipts()).toHaveLength(1);
@@ -261,7 +261,7 @@ describe("notes on the Recap", () => {
   });
 });
 
-describe("notes on the Recap diff", () => {
+describe("notes on the Overview diff", () => {
   const OWNER = { kind: "person" as const, threadId: null, name: "You" };
   const FIRST = "You get one table.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known.";
   const SECOND = FIRST.replace("one table", "two tables");
@@ -339,7 +339,7 @@ describe("notes on the Recap diff", () => {
     await recap.findByRole("button", { name: /Show \d+ unchanged blocks/ });
   });
 
-  it("judges placement on the whole Recap: a passage repeated in a collapsed unchanged part is Unanchored in the panel and for the server alike", async () => {
+  it("judges placement on the whole Overview: a passage repeated in a collapsed unchanged part is Unanchored in the panel and for the server alike", async () => {
     const host = await strictHost();
     const first = "You get one table; see the glossary.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known; see the glossary.";
     host.plans.setRecap(host.task.id, first, AGENT);
@@ -382,7 +382,7 @@ describe("notes on the Recap diff", () => {
     expect(stored(host)).toHaveLength(0);
   });
 
-  it("stores a new note with the quote and context of the whole Recap, not of the page", async () => {
+  it("stores a new note with the quote and context of the whole Overview, not of the page", async () => {
     const host = await strictHost();
     const first = "You get one table; see the glossary.\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known; see the glossary.";
     host.plans.setRecap(host.task.id, first, AGENT);
@@ -427,7 +427,7 @@ describe("notes after Markdown that renders differently from its source", () => 
     await waitFor(() => expect(normal()?.map((range) => range.toString())).toEqual(["final sentence here"]));
     expect(recap.queryByTestId("recap-unpainted")).toBeNull();
     expect(recap.queryByText("Unanchored")).toBeNull();
-    fireEvent.click(await recap.findByRole("button", { name: "Show R1 in the Recap" }));
+    fireEvent.click(await recap.findByRole("button", { name: "Show R1 in the Overview" }));
     await waitFor(() => expect(active()?.map((range) => range.toString())).toEqual(["final sentence here"]));
   });
 

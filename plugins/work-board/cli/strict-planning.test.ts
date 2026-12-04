@@ -9,7 +9,7 @@ afterEach(async () => {
 });
 
 const RECAP = "You get one table. Out of scope: the UI. Assumption: the data is small.";
-const RECAP_LINE = "Write the Recap for the owner now: bb work-board plan recap EXA-1 --file recap.md (what the owner gets and sees; out of scope; assumptions). Work does not wait for the owner.";
+const RECAP_LINE = "Write the Overview for the owner now: bb work-board plan recap EXA-1 --file recap.md (what the owner gets and sees; out of scope; assumptions). If the project requires the owner's Approve, wait for that approval before starting executor, designer or QA work.";
 const STEPS = "## Steps\nAdd the table.\n\n## Risks\nNone known.\n";
 const PLAN = `# Plan\n\n${STEPS}`;
 const AUTHOR = "thr_author";
@@ -97,28 +97,28 @@ describe("strictPlanning setting", () => {
   });
 });
 
-describe("Recap field", () => {
+describe("Overview field", () => {
   it("sets, prints and clears it with a new revision each time, no plan version and a card comment", async () => {
     const { run, ok, strictOn, setPlan, setRecap, plan, comments } = await setup();
     await strictOn();
     await setPlan();
     expect(await plan()).toMatchObject({ version: 1, recap: { body: null, revision: 0, acknowledged: false, waiting: false } });
-    expect(await ok(["plan", "recap", "EXA-1"])).toBe("EXA-1 has no Recap");
-    expect((await setRecap()).stdout).toBe("EXA-1 Recap saved as r1");
-    expect(comments().at(-1)).toBe("Recap r1 by agent (thr_author)");
+    expect(await ok(["plan", "recap", "EXA-1"])).toBe("EXA-1 has no Overview");
+    expect((await setRecap()).stdout).toBe("EXA-1 Overview saved as r1");
+    expect(comments().at(-1)).toBe("Overview r1 by agent (thr_author)");
     // The field is not the body: no new plan version, and the body is not parsed for a Recap.
     expect(await plan()).toMatchObject({ version: 1, recap: { body: RECAP, revision: 1, updatedBy: "agent (thr_author)" } });
     expect(JSON.parse(await ok(["plan", "log", "EXA-1", "--json"])).versions).toHaveLength(1);
-    expect(await ok(["plan", "recap", "EXA-1"])).toMatch(new RegExp(`^Recap r1 by agent \\(thr_author\\) · .+ · not read by the owner yet\\n\\n${RECAP}$`));
+    expect(await ok(["plan", "recap", "EXA-1"])).toMatch(new RegExp(`^Overview r1 by agent \\(thr_author\\) · .+ · not read by the owner yet\\n\\n${RECAP}$`));
     expect(JSON.parse(await ok(["plan", "recap", "EXA-1", "--json"])).recap).toMatchObject({ body: RECAP, revision: 1 });
     // A set from a file or inline replaces it; the revision only grows.
-    expect((await setRecap("You get two tables.")).stdout).toBe("EXA-1 Recap saved as r2");
+    expect((await setRecap("You get two tables.")).stdout).toBe("EXA-1 Overview saved as r2");
     expect((await plan()).recap).toMatchObject({ body: "You get two tables.", revision: 2 });
-    expect((await ok(["plan", "recap", "EXA-1", "--clear"], AUTHOR))).toBe("EXA-1 Recap cleared as r3");
-    expect(comments().at(-1)).toBe("Recap r3 cleared by agent (thr_author)");
+    expect((await ok(["plan", "recap", "EXA-1", "--clear"], AUTHOR))).toBe("EXA-1 Overview cleared as r3");
+    expect(comments().at(-1)).toBe("Overview r3 cleared by agent (thr_author)");
     expect((await plan()).recap).toMatchObject({ body: null, revision: 3, acknowledged: false, waiting: false });
-    expect((await run(["plan", "recap", "EXA-1", "--clear"], AUTHOR)).stderr).toContain("EXA-1 has no Recap to clear");
-    expect((await setRecap()).stdout).toBe("EXA-1 Recap saved as r4");
+    expect((await run(["plan", "recap", "EXA-1", "--clear"], AUTHOR)).stderr).toContain("EXA-1 has no Overview to clear");
+    expect((await setRecap()).stdout).toBe("EXA-1 Overview saved as r4");
     // Nothing of the body is parsed for a Recap, whatever its headings say.
     await setPlan(`# Plan\n\n## Recap\nIgnored text.\n\n${STEPS}`, 1);
     expect((await plan()).recap).toMatchObject({ body: RECAP, revision: 4 });
@@ -133,7 +133,7 @@ describe("Recap field", () => {
     const big = await run(["plan", "recap", "EXA-1", "--body", "é".repeat(2049), "--json"], AUTHOR);
     expect(big.exitCode).toBe(1);
     expect(JSON.parse(big.stdout).error).toMatchObject({ code: "plan_invalid", message: expect.stringContaining("4098 bytes; at most 4 KB") });
-    expect((await setRecap("   \n")).stderr).toContain("the Recap is empty; clear it with --clear");
+    expect((await setRecap("   \n")).stderr).toContain("the Overview is empty; clear it with --clear");
     const secret = await run(["plan", "recap", "EXA-1", "--body", `Token ${"ghp_" + "a".repeat(36)}`, "--json"], AUTHOR);
     expect(JSON.parse(secret.stdout).error.code).toBe("secret_detected");
     expect((await plan()).recap).toMatchObject({ revision: 1 });
@@ -156,8 +156,8 @@ describe("Recap field", () => {
   });
 });
 
-describe("approval message and the missing-Recap advisory", () => {
-  it("ends the approval message with the Recap line in a strict project, and not otherwise", async () => {
+describe("approval message and the missing-Overview advisory", () => {
+  it("ends the approval message with the Overview line in a strict project, and not otherwise", async () => {
     const strict = await setup();
     await strict.approved();
     const sent = strict.sentTo(AUTHOR).at(-1)!;
@@ -174,29 +174,29 @@ describe("approval message and the missing-Recap advisory", () => {
     await off.setPlan();
     await off.ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
     await off.ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
-    expect(off.sentTo(AUTHOR).at(-1)).not.toContain("Recap");
+    expect(off.sentTo(AUTHOR).at(-1)).not.toContain("Overview");
   });
 
-  it("shows the advisory in show and plan show while an approved plan has no Recap, and never refuses anything", async () => {
+  it("shows the advisory in show and plan show while an approved plan has no Overview, and never refuses anything", async () => {
     const { ok, run, strictOn, setPlan, setRecap, plan, harness, projectId } = await setup();
     await strictOn();
     await setPlan();
     // Not approved yet: nothing is missing.
-    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Recap missing");
+    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Overview missing");
     expect(JSON.parse(await ok(["show", "EXA-1", "--json"])).recapWarning).toBeNull();
     await ok(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR);
     await ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
-    const advisory = "Recap missing: write it with bb work-board plan recap EXA-1";
+    const advisory = "Overview missing: write it with bb work-board plan recap EXA-1";
     expect(await ok(["plan", "show", "EXA-1"])).toContain(advisory);
     expect(JSON.parse(await ok(["plan", "show", "EXA-1", "--json"])).recapWarning).toBe(advisory);
-    expect(await ok(["show", "EXA-1"])).toContain(`Recap warning\n${advisory}`);
+    expect(await ok(["show", "EXA-1"])).toContain(`Overview warning\n${advisory}`);
     expect(JSON.parse(await ok(["show", "EXA-1", "--json"])).recapWarning).toBe(advisory);
     expect(await ok(["plan", "recap", "EXA-1"])).toBe(advisory);
     // An advisory only: a defect fix, a submit and everything else go through.
     expect((await run(["plan", "edit", "EXA-1", "--section", "Risks", "--body", "## Risks\nFixed.\n", "--base-version", "1", "--summary", "Fix", "--kind", "defect"], AUTHOR)).exitCode).toBe(0);
     expect((await run(["plan", "submit", "EXA-1"], AUTHOR)).exitCode).toBe(0);
     expect((await setRecap()).exitCode).toBe(0);
-    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Recap missing");
+    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Overview missing");
     expect(JSON.parse(await ok(["show", "EXA-1", "--json"])).recapWarning).toBeNull();
     // With strict planning off there is no Recap state, so no advisory.
     await harness.callRpc("updateProject", { projectId, strictPlanning: "off" });
@@ -205,8 +205,8 @@ describe("approval message and the missing-Recap advisory", () => {
   });
 });
 
-describe("Waiting on me for the Recap", () => {
-  it("holds only for an approved plan with an unread Recap, and carries the reason and the link everywhere", async () => {
+describe("Waiting on me for the Overview", () => {
+  it("holds only for an approved plan with an unread Overview, and carries the reason and the link everywhere", async () => {
     const { ok, strictOn, setPlan, setRecap, plan, counts, acknowledge, harness, taskId, projectId } = await setup();
     await strictOn();
     await setPlan();
@@ -223,12 +223,12 @@ describe("Waiting on me for the Recap", () => {
     const link = "/plugins/work-board/work-board/task/EXA-1/plan";
     const listed = JSON.parse(await ok(["list", "--project", "EXA", "--waiting-on-owner", "--json"])).tasks as Array<Record<string, unknown>>;
     expect(listed).toHaveLength(1);
-    expect(listed[0]).toMatchObject({ key: "EXA-1", waitingOnOwner: true, recapWaiting: true, waitingReason: "Read the recap", waitingLink: link });
+    expect(listed[0]).toMatchObject({ key: "EXA-1", waitingOnOwner: true, recapWaiting: true, waitingReason: "Read the Overview", waitingLink: link });
     const table = await ok(["list", "--project", "EXA", "--waiting-on-owner"]);
     expect(table).toContain("WAITING ON ME");
-    expect(table).toContain(`Read the recap: ${link}`);
-    expect(JSON.parse(await ok(["show", "EXA-1", "--json"])).task).toMatchObject({ waitingOnOwner: true, waitingReason: "Read the recap", waitingLink: link });
-    expect(await ok(["show", "EXA-1"])).toContain(`Waiting on you: Read the recap: ${link}`);
+    expect(table).toContain(`Read the Overview: ${link}`);
+    expect(JSON.parse(await ok(["show", "EXA-1", "--json"])).task).toMatchObject({ waitingOnOwner: true, waitingReason: "Read the Overview", waitingLink: link });
+    expect(await ok(["show", "EXA-1"])).toContain(`Waiting on you: Read the Overview: ${link}`);
     // Reading it clears the card; a new Recap brings it back.
     expect(await acknowledge(1)).toMatchObject({ ok: true });
     expect(await counts()).toMatchObject({ waitingOnOwner: false, unanswered: 0, recapWaiting: false });
@@ -252,7 +252,7 @@ describe("Waiting on me for the Recap", () => {
   });
 });
 
-describe("acknowledging the Recap", () => {
+describe("acknowledging the Overview", () => {
   it("is the owner's: it marks the revision read, writes the comment, messages nobody and is durable", async () => {
     const { ok, approved, setRecap, plan, acknowledge, comments, sentTo } = await setup();
     await approved();
@@ -260,7 +260,7 @@ describe("acknowledging the Recap", () => {
     expect((await plan()).recap).toMatchObject({ revision: 1, acknowledged: false, acknowledgedAt: null, firstAcknowledgedAt: null });
     const sends = sentTo(AUTHOR).length;
     expect(await acknowledge(1)).toMatchObject({ ok: true });
-    expect(comments().at(-1)).toBe("Recap r1 read by Owner");
+    expect(comments().at(-1)).toBe("Overview r1 read by Owner");
     expect(sentTo(AUTHOR)).toHaveLength(sends);
     const head = (await plan()).recap!;
     expect(head).toMatchObject({ acknowledged: true, acknowledgedBy: "Owner", acknowledgedAt: expect.any(String), firstAcknowledgedAt: head.acknowledgedAt, waiting: false });
@@ -284,10 +284,10 @@ describe("acknowledging the Recap", () => {
     await approved();
     await setRecap();
     const agent = { kind: "agent", threadId: AUTHOR, name: "agent (thr_author)" };
-    expect(await acknowledge(1, agent)).toMatchObject({ ok: false, error: { message: expect.stringContaining("only the owner acknowledges the Recap, in the Plan card") } });
+    expect(await acknowledge(1, agent)).toMatchObject({ ok: false, error: { message: expect.stringContaining("only the owner acknowledges the Overview, in the Plan card") } });
     const refused = await run(["plan", "acknowledge-recap", "EXA-1", "--revision", "1", "--json"], AUTHOR);
     expect(refused.exitCode).toBe(1);
-    expect(JSON.parse(refused.stdout).error).toMatchObject({ code: "owner_only", message: "Only the owner acknowledges the Recap, in the Plan card" });
+    expect(JSON.parse(refused.stdout).error).toMatchObject({ code: "owner_only", message: "Only the owner can approve the Overview, in the Plan card" });
     // The thread of the session is an agent's even when the CLI context carries none.
     vi.stubEnv("BB_THREAD_ID", AUTHOR);
     try { expect((await run(["plan", "acknowledge-recap", "EXA-1", "--revision", "1"])).exitCode).toBe(1); } finally { vi.unstubAllEnvs(); }
@@ -295,7 +295,7 @@ describe("acknowledging the Recap", () => {
     expect(await acknowledge(2)).toMatchObject({ ok: false, error: { code: "stale_recap" } });
     // From a terminal with no thread, the owner's command works.
     delete process.env.BB_THREAD_ID;
-    expect(await ok(["plan", "acknowledge-recap", "EXA-1", "--revision", "1"])).toBe("EXA-1 Recap r1 acknowledged");
+    expect(await ok(["plan", "acknowledge-recap", "EXA-1", "--revision", "1"])).toBe("EXA-1 Overview r1 read");
     expect((await plan()).recap!.acknowledged).toBe(true);
   });
 
@@ -317,8 +317,8 @@ describe("acknowledging the Recap", () => {
   });
 });
 
-describe("no Recap gate", () => {
-  it("submits with no Recap in a strict project, before the first approval and after a scope edit, and keeps the open-decision refusal first", async () => {
+describe("no Overview gate", () => {
+  it("submits with no Overview in a strict project, before the first approval and after a scope edit, and keeps the open-decision refusal first", async () => {
     const { run, ok, strictOn, setPlan, plan } = await setup();
     await strictOn();
     await setPlan();
@@ -340,7 +340,7 @@ describe("no Recap gate", () => {
   it("keeps a project with strict planning off as it was", async () => {
     const { run, ok, setPlan, plan } = await setup();
     await setPlan();
-    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Recap");
+    expect(await ok(["plan", "show", "EXA-1"])).not.toContain("Overview");
     expect((await run(["plan", "submit", "EXA-1", "--reviewer", REVIEWER], AUTHOR)).exitCode).toBe(0);
     expect((await plan()).recap).toBeNull();
   });
@@ -377,7 +377,7 @@ describe("approved plan freeze", () => {
     const { ok, run, approved, plan, harness, taskId, setPlan, projectId } = await setup();
     await approved();
     expect(await plan()).toMatchObject({ version: 1, state: "approved", approvedVersion: 1, firstApprovedVersion: 1, scopeChangedAt: null });
-    const frozen = "EXA-1 plan is frozen since the approval of v1. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v1) or --kind scope (a new or changed part; it gets a full review and an updated Recap).";
+    const frozen = "EXA-1 plan is frozen since the approval of v1. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v1) or --kind scope (a new or changed part; it gets a full review and an updated Overview).";
     for (const args of [
       ["plan", "set", "EXA-1", "--body", "# Other\n", "--base-version", "1", "--summary", "x"],
       ["plan", "edit", "EXA-1", "--section", "Risks", "--body", "## Risks\nNew.\n", "--base-version", "1", "--summary", "x"],
@@ -455,14 +455,14 @@ describe("scope change on an approved plan", () => {
     const saved = await run(scope(), AUTHOR);
     expect(saved).toMatchObject({ exitCode: 0, stderr: "" });
     expect(saved.stdout).toContain("EXA-1 plan saved as v2");
-    expect(saved.stdout).toContain("Scope change of approved v1 saved. It needs a full review: bb work-board plan submit EXA-1 [--reviewer <thread>]; after the approval, update the Recap for the owner. The project manager thr_manager was told.");
+    expect(saved.stdout).toContain("Scope change of approved v1 saved. It needs a full review: bb work-board plan submit EXA-1 [--reviewer <thread>]; after the approval, update the Overview for the owner. The project manager thr_manager was told.");
     expect(await plan()).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, scopeChangedAt: expect.any(String) });
     const log = comments();
     expect(log.some((body) => body.includes("scope change of approved v1") && body.includes("state approved → draft"))).toBe(true);
     expect(log.at(-1)).toBe(`Scope change saved on approved plan v1 by ${AUTHOR}: Add the report (section, Risks). Manager: ${MANAGER} · told`);
     expect(sentTo(MANAGER)).toHaveLength(1);
     expect(sentTo(MANAGER)[0]).toContain("a scope change of the approved plan v1 was saved");
-    expect(sentTo(MANAGER)[0]).toContain("the review is a full one, and the Recap is updated after the approval");
+    expect(sentTo(MANAGER)[0]).toContain("the review is a full one, and the Overview is updated after the approval");
     // Every scope change moves scopeChangedAt to the latest one, and each sends its own notice.
     const first = (await plan()).scopeChangedAt!;
     await pause();
@@ -519,7 +519,7 @@ describe("scope change on an approved plan", () => {
     expect(sentTo(MANAGER)).toHaveLength(2);
   });
 
-  it("goes to review as a full review without any Recap, and the approval clears scopeChangedAt so the next defect fix gets the defect line", async () => {
+  it("goes to review as a full review without any Overview, and the approval clears scopeChangedAt so the next defect fix gets the defect line", async () => {
     const { ok, approved, plan, setRecap, sentTo } = await setup();
     await approved();
     await setRecap();
@@ -534,7 +534,7 @@ describe("scope change on an approved plan", () => {
     expect(sentTo(REVIEWER).at(-1)).toContain("Defect fix of approved v2: review only the diff from it: bb work-board plan diff EXA-1 --from 2 --to 3");
   });
 
-  it("asks the lead after the re-approval to update the Recap for the new part, and a changed Recap is waiting on the owner again", async () => {
+  it("asks the lead after the re-approval to update the Overview for the new part, and a changed Overview is waiting on the owner again", async () => {
     const { ok, approved, setRecap, acknowledge, counts, sentTo } = await setup();
     await approved();
     await setRecap();
@@ -545,7 +545,7 @@ describe("scope change on an approved plan", () => {
     await ok(["plan", "submit", "EXA-1"], AUTHOR);
     await ok(["plan", "approve", "EXA-1", "--version", "2"], REVIEWER);
     const asked = sentTo(AUTHOR).at(-1)!;
-    expect(asked).toContain("The scope changed since the last approval: update the Recap for the new part.");
+    expect(asked).toContain("The scope changed since the last approval: update the Overview for the new part.");
     expect(asked.endsWith(RECAP_LINE)).toBe(true);
     await setRecap("You get one table and a report.");
     expect(await counts()).toMatchObject({ waitingOnOwner: true, recapWaiting: true });
