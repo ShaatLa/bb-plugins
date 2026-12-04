@@ -75,7 +75,7 @@ BB_THREAD_ID. Holder commands accept `--thread <id>` only for callers outside a 
 
 ```sh
 sh -c "$(bb slots wrapper)" slots-run --est 20m --job "..." -- <command> [args...]
-bb slots acquire --pool heavy --job "full test suite" --est 35m
+bb slots acquire --direct --pool heavy --job "full test suite" --est 35m
 sh -c "$(bb slots wrapper)" slots-run --pool service --job "preview server" --est 12h -- <server command>
 bb slots heartbeat --use <use-id>
 bb slots done <use-id>
@@ -542,7 +542,7 @@ A scheduler can hold one heavy lease on each explicitly selected host under
 its own thread. Run one acquire per configured host ID, each with its own job:
 
 ```sh
-bb slots acquire --pool heavy --target-host host_example --job "Remote lanes" --est 20m --json
+bb slots acquire --direct --pool heavy --target-host host_example --job "Remote lanes" --est 20m --json
 ```
 
 RPC and the acquire tool take `targetHostId`. RPC `hostId` remains the
@@ -613,3 +613,13 @@ During acquire, the supervisor also cancels a queued request when it detects
 that the wrapper was killed. If the supervisor is killed too, or a grant
 races with that exit, any abandoned use expires when its heartbeat stops.
 The JSON acquire CLI includes `data.renewSeconds` for script callers.
+
+
+Print `bb slots wrapper` for each run. To check a saved copy, compare its
+`wrapper_version='…'` line near the top with the installed Slots version.
+Slots refuses an invalid or mismatched version in every pool. A saved copy
+without a version is refused for heavy runs. For direct heavy CLI acquires,
+pass `--direct`. Other pools can acquire directly without that flag because
+only heavy runs can be placed remotely.
+Version refusals appear in `bb slots log` once Slots can resolve the caller
+thread and its host.

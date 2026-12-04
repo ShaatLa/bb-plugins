@@ -151,7 +151,7 @@ While away, heavy capacity rises to `heavyCapacityAway` on this Mac and `remoteH
 Other machines are checked on their probe readings (memory free, load below `remoteLoadMax`, default their core count); without a reading from the last minute (no host entry there, offline, or a failed probe) the machine works as before presence probing: no check and no extra slots, so placement never stops. The panel and `bb slots status` show each machine's mode, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`.
 
 For a scheduler that launches its own work on each machine,
-`bb slots acquire --pool heavy --target-host <host-id>` books the exact host
+`bb slots acquire --direct --pool heavy --target-host <host-id>` books the exact host
 without fallback. A thread may hold one heavy lease per explicitly selected
 host. Use a separate job and heartbeat/completion by use ID for each group.
 Do not pass placement or wrapper flags with `--target-host`. This form only
@@ -164,3 +164,11 @@ use ID, lease ID and host ID in a grant line on stderr, and keeps the normal
 result-return format. An explicit target has no placement fallback. An
 unsuccessful `--check-docker-clock` stops the targeted job before execution;
 a local target skips the remote clock probe.
+
+
+Print `bb slots wrapper` for each run. To check a saved copy, compare its
+`wrapper_version='…'` line near the top with the installed Slots version.
+Slots refuses an invalid or mismatched version in every pool. A saved copy
+without a version is refused for heavy runs. For direct heavy CLI acquires,
+pass `--direct`. Other pools can acquire directly without that flag because
+only heavy runs can be placed remotely.

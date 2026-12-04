@@ -1,3 +1,4 @@
+import { slotsVersion } from "./wrapper-version.js";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeHostResponse, makeThreadResponse, makePluginAgentConfigurationContext, makeMessageDispatchHookContext, makeQueueEntry, experimental_scanPublicSdkOnly } from "@get-bb/plugin-sdk/testing";
 import { mkdtemp, rm, readFile, writeFile, mkdir, readdir, realpath } from "node:fs/promises";
@@ -492,7 +493,7 @@ it("keeps observer and explicit overrides from an existing config file on restar
 
 it("exposes acquire, use heartbeat and done through CLI and RPC", async () => {
   const h = await setup();
-  const queued = await h.harness.behavior.runCli(["acquire", "--pool", "heavy", "--job", "test", "--est", "1m", "--timeout", "1ms"], { threadId: "a" });
+  const queued = await h.harness.behavior.runCli(["acquire", "--direct", "--pool", "heavy", "--job", "test", "--est", "1m", "--timeout", "1ms"], { threadId: "a" });
   expect(queued.exitCode).toBe(75);
   expect((await h.view()).pools[0].queue[0].graceUntil).not.toBeNull();
   const acquired = await h.invoke("acquire", { hostId: "local", pool: "heavy", threadId: "a", job: "test", estMs: 60000 });
@@ -508,7 +509,7 @@ it("withdraws a queued targeted use when its CLI client disconnects", async () =
   const h = await setup();
   const controller = new AbortController();
   const waiting = h.harness.behavior.runCli(
-    ["acquire", "--target-host", "local", "--pool", "heavy", "--job", "target cancellation", "--est", "1m"],
+    ["acquire", "--target-host", "local", "--pool", "heavy", "--job", "target cancellation", "--est", "1m", "--wrapper-version", slotsVersion],
     { threadId: "a", signal: controller.signal },
   );
   try {
@@ -527,7 +528,7 @@ it("keeps a prioritized request on disk across a CLI interruption and restart", 
   const h = await setup();
   const controller = new AbortController();
   const params = { hostId: "local", pool: "heavy", threadId: "a", job: "test", estMs: 60_000 };
-  const waiting = h.harness.behavior.runCli(["acquire", "--pool", "heavy", "--job", "test", "--est", "1m"], { threadId: "a", signal: controller.signal });
+  const waiting = h.harness.behavior.runCli(["acquire", "--direct", "--pool", "heavy", "--job", "test", "--est", "1m"], { threadId: "a", signal: controller.signal });
   try {
     await vi.waitFor(async () => expect((await h.view()).pools[0].queue).toHaveLength(1));
     const [{ id, createdAt, uses }] = (await h.view()).pools[0].queue;
@@ -572,7 +573,7 @@ it("acquire resolves a grant at its deadline and cleans up on client disconnect"
     return { ok: true, data: null };
   });
   registerCli(host.bb, invoke as Invoke);
-  const args = ["acquire", "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", "1ms"];
+  const args = ["acquire", "--direct", "--pool", "heavy", "--job", "tests", "--est", "1m", "--timeout", "1ms"];
   const granted = await host.harness.behavior.runCli(args, { threadId: "a" });
   expect(granted).toMatchObject({ exitCode: 0, stdout: "use use-3 lease lease-2 renew 200" });
   const controller = new AbortController(); controller.abort("Client connection prematurely closed.");
@@ -607,6 +608,89 @@ it("prints the wrapper through the CLI", async () => {
   const h = await setup();
   const result = await h.harness.behavior.runCli(["wrapper"], { threadId: "a" });
   expect(result.exitCode).toBe(0); expect(result.stdout).toContain('bb slots acquire');
+});
+
+it("rejects stale CLI wrapper versions before any request and audits a bounded refusal for the caller", async () => {
+  const h = await setup();
+  await h.configure({ remoteHosts: "host_example=1" });
+  const base = ["acquire", "--pool", "heavy", "--job", "suite", "--est", "1m", "--place", "auto", "--json"];
+  const cli = (extra: string[]) => h.harness.behavior.runCli([...base, ...extra], { threadId: "a" });
+  const older = "0.0.0";
+  const newer = "9999.0.0";
+  for (const [extra, expected] of [
+    [["--wrapper-version", older], `older than installed Slots (wrapper ${older}; installed ${slotsVersion})`],
+    [[], "bb slots wrapper, or pass --direct"],
+    [["--wrapper-version", newer], `newer than installed Slots (wrapper ${newer}; installed ${slotsVersion})`],
+    [["--wrapper-version", "@SLOTS_WRAPPER_VERSION@"], "Wrapper version is invalid"],
+    [["--wrapper-version", "0.01.0"], "Wrapper version is invalid"],
+    [["--wrapper-version", "unsafe!".repeat(20)], "wrapper invalid"],
+    [["--direct", "--wrapper-version", slotsVersion], "--direct cannot be combined"],
+  ] as const) {
+    const result = await cli([...extra]);
+    expect(result.exitCode).toBe(1);
+    expect(JSON.parse(result.stdout!)).toMatchObject({ ok: false, error: { message: expect.stringContaining(expected) } });
+  }
+  expect((await h.view()).pools.flatMap(pool => [...pool.queue, ...pool.leases])).toEqual([]);
+  const events = await h.harness.behavior.runCli(["log", "--json"]);
+  expect(JSON.parse(events.stdout!).data.events).toEqual([
+    expect.objectContaining({ type: "wrapper-refused", threadId: "a", reason: expect.stringContaining(older) }),
+  ]);
+  const human = await h.harness.behavior.runCli(["log"]);
+  expect(human.stdout).toContain("wrapper-refused · a");
+  h.advance(60_000);
+  await cli([]);
+  const again = JSON.parse((await h.harness.behavior.runCli(["log", "--json"])).stdout!);
+  expect(again.data.events.filter((event: { type: string }) => event.type === "wrapper-refused")).toHaveLength(2);
+  const spoofed = await cli(["--thread", "b"]);
+  expect(JSON.parse(spoofed.stdout!).error.code).toBe("forbidden");
+});
+
+it("accepts the printed wrapper version and keeps deliberate direct CLI and RPC acquires available", async () => {
+  const h = await setup();
+  const printed = await h.harness.behavior.runCli(["wrapper"], { threadId: "a" });
+  const version = printed.stdout?.match(/^wrapper_version='([^']+)'$/m)?.[1];
+  expect(version).toBe(slotsVersion);
+  expect(printed.stdout?.split("\n").at(2)).toBe(`wrapper_version='${slotsVersion}'`);
+  const cli = (threadId: string, extra: string[]) => h.harness.behavior.runCli(
+    ["acquire", "--pool", "service", "--job", "preview", "--est", "1m", "--json", ...extra], { threadId },
+  );
+  expect(JSON.parse((await cli("a", ["--wrapper-version", version!])).stdout!))
+    .toMatchObject({ ok: true, data: { kind: "leased", lease: { holderThreadId: "a" } } });
+  expect(JSON.parse((await cli("b", ["--direct"])).stdout!))
+    .toMatchObject({ ok: true, data: { kind: "leased", lease: { holderThreadId: "b" } } });
+  expect(await h.harness.behavior.callRpc("acquire", { hostId: "local", threadId: "a", pool: "service", job: "rpc", estMs: 60_000 }))
+    .toMatchObject({ ok: true, data: { kind: "leased" } });
+});
+
+it.each(["service", "local-model"])("allows a direct %s acquire without a version and still rejects a supplied stale version", async (pool) => {
+  const h = await setup();
+  await h.invoke("gate", { hostId: "local", threadId: "a" });
+  const cli = (extra: string[]) => h.harness.behavior.runCli(
+    ["acquire", "--pool", pool, "--job", "direct", "--est", "1m", "--timeout", "1s", "--json", ...extra], { threadId: "a" },
+  );
+  const stale = await cli(["--wrapper-version", "0.0.0"]);
+  expect(stale.exitCode).toBe(1);
+  expect(JSON.parse(stale.stdout!)).toMatchObject({
+    ok: false, error: { message: expect.stringContaining("older than installed Slots") },
+  });
+  expect((await h.view()).pools.flatMap(entry => [...entry.queue, ...entry.leases])).toEqual([]);
+  const direct = await cli([]);
+  expect(direct.exitCode).toBe(0);
+  const grant = JSON.parse(direct.stdout!);
+  expect(grant).toMatchObject({ ok: true, data: { kind: "leased", lease: { pool, holderThreadId: "a" } } });
+  const leaseId = grant.data.lease.id;
+  expect((await h.harness.behavior.runCli(["heartbeat"], { threadId: "a" })).exitCode).toBe(0);
+  expect((await h.harness.behavior.runCli(["release", leaseId], { threadId: "a" })).exitCode).toBe(0);
+  expect((await h.view()).pools.flatMap(entry => entry.leases)).toEqual([]);
+});
+
+it("allows heavy RPC and agent-tool acquires without a CLI client version", async () => {
+  const h = await setup();
+  const args = { pool: "heavy", job: "tests", estMs: 60_000 };
+  expect(await h.harness.behavior.callRpc("acquire", { ...args, hostId: "local", threadId: "a" }))
+    .toMatchObject({ ok: true, data: { kind: "queued" } });
+  const tool = await h.harness.behavior.callAgentTool("slots_acquire", args, { threadId: "b" });
+  expect(JSON.parse(tool as string)).toMatchObject({ ok: true, data: { kind: "queued" } });
 });
 
 it("validates watch settings, machine defaults/clamp, and preserves explicit 0.3.x observer filters", async () => {
@@ -946,7 +1030,7 @@ it("acquires two explicit heavy targets from one thread and reports the target o
   await h.configure({ remoteHosts: "host_example=2", gateSamples: 1 });
   await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
   const cli = (host: string, job: string, extra: string[] = []) => h.harness.behavior.runCli(
-    ["acquire", "--pool", "heavy", "--job", job, "--est", "1m", "--target-host", host, ...extra], { threadId: "a" },
+    ["acquire", "--direct", "--pool", "heavy", "--job", job, "--est", "1m", "--target-host", host, ...extra], { threadId: "a" },
   );
   expect((await cli("host_example", "conflict", ["--anywhere"])).exitCode).not.toBe(0);
   expect((await cli("host_unknown", "invalid")).exitCode).not.toBe(0);
@@ -983,7 +1067,7 @@ it("requires a reason to override heavy placement and audits refusals separately
   }, true);
   const release = () => h.invoke("release", { threadId: "a", all: true });
   const cli = (extra: string[]) => h.harness.behavior.runCli(
-    ["acquire", "--pool", "heavy", "--job", "suite", "--est", "1m", ...extra], { threadId: "a" },
+    ["acquire", "--direct", "--pool", "heavy", "--job", "suite", "--est", "1m", ...extra], { threadId: "a" },
   );
 
   expect(await cli(["--place", "local", "--why", "flag"])).toMatchObject({

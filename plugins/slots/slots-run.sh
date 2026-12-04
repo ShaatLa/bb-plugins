@@ -1,5 +1,6 @@
 #!/bin/sh
 # Run a foreground command under a renewable Machine Slots use.
+wrapper_version='@SLOTS_WRAPPER_VERSION@'
 interval=${SLOTS_RUN_TEST_STEP:-1}
 dir=$(mktemp -d "${TMPDIR:-/tmp}/slots-run.XXXXXX") || exit 70
 use= loop= cleaned= acquire_pid= acquire_signalled=
@@ -1158,7 +1159,7 @@ for arg in "$@"; do
   echo "slots-run: keeping local because command or argument names a path outside the worktree: $arg" >&2
 done
 acquire_cli() {
-  set -- --pool "$pool" --job "$job" --est "$est"
+  set -- --pool "$pool" --job "$job" --est "$est" --wrapper-version "$wrapper_version"
   [ -z "$priority" ] || set -- "$@" --priority "$priority"
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   if [ -n "$target_host" ]; then

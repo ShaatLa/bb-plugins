@@ -30,9 +30,20 @@ it("passes stdin and command status and cleans up once", async () => {
 });
 it("pins this Mac for a local-model use because the command runs here", async () => {
   const acquire = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
-  expect((await run(acquire, 'true', '', ['--pool', 'local-model'])).log).toContain('slots acquire --pool local-model --job test --est 1m --device local');
+  expect((await run(acquire, 'true', '', ['--pool', 'local-model'])).log).toContain('slots acquire --pool local-model --job test --est 1m --wrapper-version @SLOTS_WRAPPER_VERSION@ --device local');
   expect((await run(acquire, 'true')).log).not.toContain('--device');
 });
+it("passes the printed version for service and never retries a refused acquire", async () => {
+  const bb = 'case $2 in acquire) echo "Wrapper is older than installed Slots; print a fresh copy with bb slots wrapper" >&2; exit 1 ;; esac';
+  const { result, log } = await run(bb, "echo should-not-run", "", ["--pool", "service"]);
+  expect(result.status).toBe(1);
+  expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("bb slots wrapper");
+  expect(log).toContain("--pool service --job test --est 1m --wrapper-version @SLOTS_WRAPPER_VERSION@");
+  expect(log.match(/slots acquire/g)).toHaveLength(1);
+  expect(log).not.toContain("slots done");
+});
+
 it("does not run commands on timeout or malformed acquire output", async () => {
   const timeout = await run('exit 75', 'echo ran'); expect(timeout.result.status).toBe(75); expect(timeout.result.stdout).toBe('');
   const malformed = await run('echo "use use-x lease lease-1 renew 30"', 'echo ran'); expect(malformed.result.status).toBe(70); expect(malformed.log).not.toContain('slots done');
@@ -461,7 +472,7 @@ it("targets the local host with an explicit clock flag without opening a remote 
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe("local-result\n");
   expect(result.stderr).toBe("slots-run: grant use use-21 lease lease-22 host host_local\n");
-  expect(await w.log()).toContain("--timeout 8m --target-host host_local --json --clock-check");
+  expect(await w.log()).toContain("--wrapper-version @SLOTS_WRAPPER_VERSION@ --timeout 8m --target-host host_local --json --clock-check");
   expect(await w.log()).not.toMatch(/slots clock|terminal run/);
   expect(await w.log()).toContain("slots done use-21");
 });
@@ -1433,6 +1444,9 @@ it("names the abandoned remote use when it retries locally", async () => {
   });
   expect(clock.status, clock.stderr).toBe(0);
   expect(await w.log()).toContain("--place local --why docker-clock --retry-of use-1");
+  const acquisitions = (await w.log()).split("\n").filter(line => line.startsWith("slots acquire"));
+  expect(acquisitions).toHaveLength(2);
+  expect(acquisitions.every(line => line.includes("--wrapper-version @SLOTS_WRAPPER_VERSION@"))).toBe(true);
   const unborn = join(w.dir, "unborn");
   execFileSync("git", ["init", "-q", unborn]);
   const setup = spawnSync("sh", w.args("true", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });

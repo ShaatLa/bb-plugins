@@ -212,7 +212,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
     // Keep the new diagnostic out of the state ring so older releases can still load it.
-    if (type !== "gate" && type !== "local-override-ignored" && type !== "docker-health") state.audit.push(event);
+    if (type !== "gate" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -422,6 +422,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     return result;
   };
   switch (input.type) {
+    case "wrapperRefused":
+      audit("wrapper-refused", { hostId: input.hostId, threadId: input.threadId, reason: input.reason });
+      break;
     case "dockerHealth": {
       const current = host(input.hostId);
       const wasHeld = dockerHeld(current);

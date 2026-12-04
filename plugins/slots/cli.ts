@@ -1,3 +1,4 @@
+import { slotsVersion, type AcquireClient } from "./wrapper-version.js";
 import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
 import { readFile } from "node:fs/promises";
@@ -104,12 +105,12 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
   const id = (name: string, required = true) => [{ name, description: `${name} identifier`, required }] as const;
   // --thread is for callers outside a thread; inside one it must not act for another thread.
   const foreign = (own: string): Result<never> => ({ ok: false, error: { code: "forbidden", message: `--thread must be your own thread (${own}) or omitted; ask the other thread or the manager to act on its slots` } });
-  async function call(method: keyof RpcMethods, params: Record<string, unknown>, ctx: PluginCliContext, needsThread = true) {
+  async function call(method: keyof RpcMethods, params: Record<string, unknown>, ctx: PluginCliContext, needsThread = true, client?: AcquireClient) {
     if (needsThread && params.threadId && ctx.threadId && params.threadId !== ctx.threadId) return foreign(ctx.threadId);
     if (needsThread && !params.threadId) params.threadId = ctx.threadId;
     // The server picks the host from the caller thread (heavy runs on the thread's machine); only capacity names one.
     if (method === "setCapacity" && !params.hostId) params.hostId = (await bb.sdk.system.config()).primaryHostId;
-    return invoke(method, params, ["request", "acquire", "gate", "port"].includes(method));
+    return invoke(method, params, ["request", "acquire", "gate", "port"].includes(method), client);
   }
   const simple = (method: keyof RpcMethods, summary: string, needsThread = true) => cliCommand({ summary,
     options: { json, thread }, async run(input, ctx) {
@@ -195,6 +196,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     acquire: cliCommand({ summary: "Acquire a use and wait for a slot", options: {
       json, thread, pool, job: { type: "string", required: true, description: "Job description" },
       est: { type: "duration", defaultUnit: "m", required: true, description: "Estimated duration" }, priority, device,
+      direct: { type: "boolean", description: "Acquire directly without slots-run (required for direct heavy acquires; optional in other pools)" },
+      "wrapper-version": { type: "string", description: "Version supplied by a printed slots-run wrapper" },
       "target-host": { type: "string", description: "Heavy only: book this configured host ID, without fallback" },
       place: { type: "enum", values: ["project", "auto", "local"], description: "Placement policy" },
       anywhere: { type: "boolean", description: "Allow another machine" },
@@ -217,14 +220,15 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
       const localReason = o["local-reason"] ?? (o.local ? "" : undefined);
       const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(targetHostId === undefined ? {} : { targetHostId }), ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
+      const client = { direct: o.direct, wrapperVersion: o["wrapper-version"] };
       const deadline = Date.now() + timeout;
-      let result = await call("acquire", params, c);
+      let result = await call("acquire", params, c, true, client);
       const warning = result.ok ? result.warning : undefined;
       const withWarning = (output: PluginCliResult): PluginCliResult =>
         warning ? { ...output, stderr: warning } : output;
       while (result.ok && (result.data as UseOutcome).kind === "busy" && Date.now() < deadline && !c.signal?.aborted) {
         try { await sleep(Math.min(3000, deadline - Date.now()), undefined, { signal: c.signal }); } catch { return { exitCode: 1, stdout: "canceled" }; }
-        result = await call("acquire", params, c);
+        result = await call("acquire", params, c, true, client);
       }
       if (result.ok && (result.data as UseOutcome).kind === "busy") return withWarning({ exitCode: 75, stdout: "lease busy; timed out" });
       if (!result.ok) return renderResult("acquire", result, !!o.json);
@@ -307,7 +311,8 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     } }),
     wrapper: cliCommand({ summary: "Print the slots-run shell wrapper", options: {}, async run() {
       if (process.platform === "win32") return { exitCode: 1, stdout: "slots-run requires macOS or Linux" };
-      return { exitCode: 0, stdout: await readFile(new URL(import.meta.url.includes("/dist/") ? "../slots-run.sh" : "./slots-run.sh", import.meta.url), "utf8") };
+      const wrapper = await readFile(new URL(import.meta.url.includes("/dist/") ? "../slots-run.sh" : "./slots-run.sh", import.meta.url), "utf8");
+      return { exitCode: 0, stdout: wrapper.replace("wrapper_version='@SLOTS_WRAPPER_VERSION@'", `wrapper_version='${slotsVersion}'`) };
     } }),
     release: cliCommand({ summary: "Release one lease or cancel one queued request; without an ID only when you hold exactly one", options: { json, thread, all: { type: "boolean", description: "Release every lease and cancel every request of your thread" } }, positionals: id("id", false),
       async run(i, c) { return renderResult("release", await call("release", { threadId: i.options.thread, ...(i.positionals.id ? { leaseId: i.positionals.id } : {}), ...(i.options.all ? { all: true } : {}) }, c), !!i.options.json); } }),

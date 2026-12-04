@@ -1,3 +1,4 @@
+import { wrapperRefusal, type AcquireClient } from "./wrapper-version.js";
 import { dockerSample, dockerDesktopDescriptors, evaluateDocker, dockerHealthModes, dockerHealthReasons, DOCKER_HEALTH_INTERVAL, DOCKER_HEALTH_REMINDER, DOCKER_HEALTH_RETRY, type DockerHealth } from "./docker-health.js";
 import { randomInt } from "node:crypto";
 import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
@@ -35,7 +36,7 @@ export interface Runtime {
   /** One machine's presence probe; defaults to this plugin's host entry on that machine. */
   presence?: (hostId: string) => Promise<RawPresence>;
 }
-export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean) => Promise<Result<unknown>>;
+export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient) => Promise<Result<unknown>>;
 
 export default function plugin(bb: BbPluginApi) { return register(bb); }
 export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}) {
@@ -364,7 +365,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     catch { knownHosts = []; }
     for (const host of knownHosts) hostInfo.set(host.id, { connected: host.connected, name: host.name });
   }
-  const invoke: Invoke = async (method, raw, defaultHost = false) => {
+  const lastWrapperRefusal = new Map<string, number>();
+  const invoke: Invoke = async (method, raw, defaultHost = false, client) => {
     const result = await serial<Result<unknown>>(async () => {
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
@@ -374,6 +376,20 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     try {
       const thread = p.threadId ? await localThread(p.threadId) : null;
       const threadHost = thread?.slotsHostId ?? null;
+      if (method === "acquire" && client) {
+        const refusal = wrapperRefusal(client, p.pool === "heavy");
+        if (refusal) {
+          const now = runtime.now();
+          for (const [id, at] of lastWrapperRefusal) {
+            if (now - at >= 60_000) lastWrapperRefusal.delete(id);
+          }
+          if (thread && threadHost && !lastWrapperRefusal.has(thread.id) && lastWrapperRefusal.size < 1000) {
+            await transition({ type: "wrapperRefused", hostId: threadHost, threadId: thread.id, reason: refusal.detail });
+            lastWrapperRefusal.set(thread.id, now);
+          }
+          return invalid(`${refusal.detail}. ${refusal.fix}`);
+        }
+      }
       if (method === "clockBegin") p.token = Array.from({ length: 24 }, () => "abcdefghijklmnopqrstuvwxyz0123456789"[randomInt(36)]).join("");
       if (method === "acquire" && p.targetHostId !== undefined) {
         if (p.pool !== "heavy" || [p.place, p.spill, p.localReason, p.why, p.retryOf].some(value => value !== undefined))
