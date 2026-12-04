@@ -59,7 +59,9 @@ function setup(options: Options = {}) {
     call("saveTaskPlan", { taskId, op: "replace", baseVersion, body, summary: "Plan", author: agent, ...(editKind ? { editKind } : {}) });
   const approvePlan = (taskId = task.id) => plans.setState(taskId, "approved", owner);
   const recap = (text = "You get one table.", taskId = task.id) => call("setPlanRecap", { taskId, body: text, author: agent });
-  const approve = (revision: number, taskId = task.id) => call("acknowledgePlanRecap", { taskId, revision, author: owner });
+  /** `baselineRevision` is the revision the owner's diff was shown against; omitted, only the revision is checked. */
+  const approve = (revision: number, taskId = task.id, baselineRevision?: number | null) =>
+    call("acknowledgePlanRecap", { taskId, revision, ...(baselineRevision === undefined ? {} : { baselineRevision }), author: owner });
   const changes = (revision: number, comment: string, taskId = task.id) => call("requestPlanRecapChanges", { taskId, revision, comment, author: owner });
   /** A plan, approved by the critic, with Recap r1 set by the lead. */
   const ready = async () => { await save(); approvePlan(); await recap(); };
@@ -246,6 +248,34 @@ describe("Approve and Changes needed", () => {
     await f.approve(2);
     expect(f.plan()).toMatchObject({ recap_changes_revision: null, recap_gate_approved_revision: 2 });
     expect(f.gate().reason).toBe("approved");
+  });
+
+  it("approves the revision with the difference shown: a stale pair is refused and records nothing, the current pair is retried without a second approval", async () => {
+    const f = setup();
+    const head = () => f.plans.head(f.task.id)!.recap!;
+    await f.ready();
+    expect(await f.approve(1, f.task.id, null)).toMatchObject({ ok: true });
+    expect(head()).toMatchObject({ approved: true, baselineRevision: 1, baselineBody: "You get one table." });
+    for (const text of ["Two.", "Three."]) await f.recap(text);
+    // Changes needed on r3 takes the approval of r1 away at most; it never moves the baseline the owner read.
+    expect(await f.changes(3, "Shorter.")).toMatchObject({ ok: true });
+    expect(head()).toMatchObject({ revision: 3, baselineRevision: 1, baselineBody: "You get one table.", approved: false });
+    await f.recap("Four.");
+    const comments = f.comments().length;
+    // A view that showed r4 against r2 (or against nothing) is stale: nothing is approved, nothing is written to the card.
+    for (const shown of [2, null]) expect(await f.approve(4, f.task.id, shown)).toMatchObject({ ok: false, error: { code: "stale_recap" } });
+    expect(f.plan().recap_gate_approved_revision).toBe(1);
+    expect(f.comments()).toHaveLength(comments);
+    // The current pair approves, moves the baseline to what was approved and tells the lead once.
+    expect(await f.approve(4, f.task.id, 1)).toMatchObject({ ok: true });
+    expect(f.plan()).toMatchObject({ recap_gate_approved_revision: 4, recap_ack_revision: 4, recap_ack_body: "Four." });
+    const approved = f.comments();
+    expect(approved.filter((entry) => /^Recap r4 approved by /.test(entry.body))).toHaveLength(1);
+    // A retry from the same view is now the old pair; the new view's pair is a no-op that writes nothing more.
+    expect(await f.approve(4, f.task.id, 1)).toMatchObject({ ok: false, error: { code: "stale_recap" } });
+    expect(await f.approve(4, f.task.id, 4)).toMatchObject({ ok: true });
+    expect(f.comments()).toEqual(approved);
+    expect(head()).toMatchObject({ approved: true, baselineRevision: 4, baselineBody: "Four." });
   });
 
   it("works with the gate off too: the comment lands on the card and nothing is gated", async () => {

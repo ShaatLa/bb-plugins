@@ -856,6 +856,9 @@ export const planRecapSchema = z
     acknowledgedBy: z.string().nullable(),
     /** When the Recap was first acknowledged; set once and never cleared, whatever happens to the Recap later. */
     firstAcknowledgedAt: z.string().nullable(),
+    /** The revision the owner last acknowledged and its exact text, both null unless that text is held (a Recap acknowledged before it was kept has none). */
+    baselineRevision: z.number().int().min(1).nullable().default(null),
+    baselineBody: z.string().nullable().default(null),
     waiting: z.boolean(),
     /** The project requires the owner's Approve on the Recap before executor, designer and QA starts. */
     approvalRequired: z.boolean().default(false),
@@ -1663,7 +1666,8 @@ export const tasksRpcContract = {
   },
   // The owner marks a revision of the Recap as read; an agent author and a stale revision are refused.
   acknowledgePlanRecap: {
-    input: z.object({ taskId: idSchema, revision: z.number().int().min(1), author: planAuthorSchema }).strict(),
+    // `baselineRevision` is the revision the displayed diff is against (null: none held); omitted, only `revision` is checked.
+    input: z.object({ taskId: idSchema, revision: z.number().int().min(1), baselineRevision: z.number().int().min(1).nullable().optional(), author: planAuthorSchema }).strict(),
     output: z.discriminatedUnion("ok", [
       z.object({ ok: z.literal(true), plan: taskPlanHeadSchema }).strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),

@@ -1214,8 +1214,8 @@ export function registerHandlers(
       publishCommentsChanged(bb, task.id);
       return { task: apiTask(store, store.tasks.getTask(task.id)!) };
     },
-    acknowledgePlanRecap: async ({ taskId, revision, author }) => {
-      const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author));
+    acknowledgePlanRecap: async ({ taskId, revision, baselineRevision, author }) => {
+      const result = planWrite(() => plans.acknowledgeRecap(taskId, revision, author, baselineRevision));
       if (!result.ok) return result;
       // The state and the card comment are committed: the lead hears about an Approve the gate recorded, once (a repeat changes nothing and sends nothing).
       if (result.approved) await noticeRecapDecision(bb, store.tasks, { taskId, kind: "approved", revision });

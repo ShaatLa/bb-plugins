@@ -86,10 +86,12 @@ export function captureProject(
     const planStore = createPlanStore(bb.storage.database(), store.tasks);
     const plansByTask = planStore.captureProject(projectId);
     const gateFacts = [...plansByTask.values()].some(hasGateFacts);
+    // A held acknowledged Recap text on any plan needs v35; every other snapshot keeps its older version and carries no baseline field.
+    const baselines = [...plansByTask.values()].some((plan) => plan.recapBaselineBody !== null);
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -164,7 +166,7 @@ export function captureProject(
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines),
       planNotes: notesByTask.get(task.id) ?? [],
       planReviews: reviewsByTask.get(task.id) ?? [],
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
@@ -306,8 +308,12 @@ export function restoreProject(
     // Archives before v18 cannot carry plans, so they leave local plans untouched.
     const plans = createPlanStore(db, store.tasks);
     // A v29 plan carries the `## Recap` section and its confirmation: they become the Recap field and its acknowledgement, as the migration does.
+    // An older snapshot holds no acknowledged text: it is the current body when that is the acknowledged revision, otherwise unavailable (never a local text).
+    const inferred = <T extends { recapBody?: string | null; recapRevision?: number; recapAckRevision?: number | null }>(plan: T) =>
+      ({ ...plan, recapBaselineBody: plan.recapBody?.trim() && plan.recapAckRevision != null && plan.recapAckRevision === plan.recapRevision ? plan.recapBody : null });
     const carried = (plan: NonNullable<(typeof records)[number]["plan"]>) => {
-      if (manifest.version !== 29) return plan;
+      if (manifest.version >= 35) return plan;
+      if (manifest.version !== 29) return inferred(plan);
       const section = legacyRecap(plan.body);
       const matched = section?.text && section.hash === plan.recapConfirmedHash;
       return {
@@ -315,6 +321,7 @@ export function restoreProject(
         recapBody: section?.text ? section.text : null, recapRevision: section?.text ? 1 : 0, recapUpdatedAt: section?.text ? plan.updatedAt : null, recapUpdatedBy: section?.text ? plan.updatedBy.name : null,
         recapAckRevision: matched ? 1 : null, recapAckAt: matched ? (plan.recapConfirmedAt ?? null) : null, recapAckBy: matched ? (plan.recapConfirmedBy ?? null) : null,
         recapFirstAckAt: plan.recapFirstConfirmedAt ?? null,
+        recapBaselineBody: matched ? section!.text : null,
       };
     };
     const planOf = (record: (typeof records)[number]) => (manifest.version >= 18 ? (record.plan ? carried(record.plan) : null) : undefined);
@@ -325,6 +332,8 @@ export function restoreProject(
         ...(manifest.version >= 20 ? {} : { reviewer: undefined, reviewVersion: undefined }),
         ...(manifest.version >= 28 ? {} : { approvedVersion: undefined, approvedAt: undefined, firstApprovedVersion: undefined }),
         // The v28 field and the v29 confirmation columns are gone from a local capture; a v29 plan was mapped to the Recap field above, and older snapshots have none.
+        // The held text of the acknowledged revision is compared only in a snapshot that carries it.
+        ...(manifest.version >= 35 ? {} : { recapBaselineBody: undefined }),
         scopeQuestionId: undefined,
         recapConfirmedHash: undefined, recapConfirmedVersion: undefined, recapConfirmedAt: undefined, recapConfirmedBy: undefined, recapFirstConfirmedAt: undefined, recapRequestedVersion: undefined, recapRequestedBy: undefined,
         // The v34 gate facts: absent means none, so a plan without them and one with the empty facts are the same; before v34 they are not compared at all.
@@ -697,12 +706,13 @@ export function restoreProject(
         const keptReview = bound && local ? { state: local.state, reviewer: local.reviewer, reviewVersion: local.reviewVersion } : {};
         // A snapshot before v28 has no approved versions: they are derived from its plan and the review history that stays after the import.
         // A v28 one marks a pending scope change by its confirming question, which becomes the time of the approval; its recap is unconfirmed.
-        const noRecap = { recapBody: null, recapRevision: 0, recapUpdatedAt: null, recapUpdatedBy: null, recapAckRevision: null, recapAckAt: null, recapAckBy: null, recapFirstAckAt: null };
+        const noRecap = { recapBody: null, recapRevision: 0, recapUpdatedAt: null, recapUpdatedBy: null, recapAckRevision: null, recapAckAt: null, recapAckBy: null, recapFirstAckAt: null, recapBaselineBody: null };
         const approved = manifest.version >= 29
           ? {
               approvedVersion: imported.approvedVersion ?? null, approvedAt: imported.approvedAt ?? null, firstApprovedVersion: imported.firstApprovedVersion ?? null,
               scopeChangedAt: imported.scopeChangedAt ?? null, recapBody: imported.recapBody ?? null, recapRevision: imported.recapRevision ?? 0, recapUpdatedAt: imported.recapUpdatedAt ?? null,
               recapUpdatedBy: imported.recapUpdatedBy ?? null, recapAckRevision: imported.recapAckRevision ?? null, recapAckAt: imported.recapAckAt ?? null, recapAckBy: imported.recapAckBy ?? null, recapFirstAckAt: imported.recapFirstAckAt ?? null,
+              recapBaselineBody: imported.recapBaselineBody ?? null,
             }
           : manifest.version === 28
             ? { approvedVersion: imported.approvedVersion ?? null, approvedAt: imported.approvedAt ?? null, firstApprovedVersion: imported.firstApprovedVersion ?? null, scopeChangedAt: imported.scopeQuestionId ? (imported.approvedAt ?? new Date().toISOString()) : null, ...noRecap }

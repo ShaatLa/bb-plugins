@@ -15,6 +15,7 @@ import {
   taskThreadSchema,
   questionSchema,
   templateSchema,
+  RECAP_MAX_BYTES,
   planAuthorSchema,
   planStateSchema,
   planVersionSchema,
@@ -67,6 +68,7 @@ export const archiveProjectSchema = z
       z.literal(32),
       z.literal(33),
       z.literal(34),
+      z.literal(35),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -133,6 +135,8 @@ export const archivePlanSchema = z
     recapChangesComment: z.string().nullable().optional(),
     recapChangesAt: z.string().nullable().optional(),
     recapChangesBy: z.string().nullable().optional(),
+    /** v35: the text of the acknowledged Recap revision (`recapAckRevision`), null when it is not held; older snapshots infer it from the current body. */
+    recapBaselineBody: z.string().nullable().optional(),
     versions: z.array(planVersionSchema.extend({ body: z.string() }).strict()).min(1),
   })
   .strict();
@@ -373,6 +377,14 @@ export function validateArchive(archive: ProjectArchive): void {
       if (rest.recapChangesRevision != null && (rest.recapChangesRevision > (rest.recapRevision ?? 0) || !rest.recapChangesComment?.trim()))
         throw new Error(`Plan of ${record.task.id} has a request for Recap changes that does not fit its Recap or has no comment`);
       if (rest.recapRefreshRequired === true && approvedVersion == null) throw new Error(`Plan of ${record.task.id} owes its Recap a refresh but was never approved`);
+      if (manifest.version < 35 && rest.recapBaselineBody !== undefined) throw new Error("The acknowledged Recap text of a plan requires archive v35");
+      if (manifest.version >= 35 && rest.recapBaselineBody === undefined) throw new Error("Archive v35 requires recapBaselineBody on a plan");
+      if (rest.recapBaselineBody != null) {
+        if (!rest.recapBaselineBody.trim() || new TextEncoder().encode(rest.recapBaselineBody).length > RECAP_MAX_BYTES || rest.recapAckRevision == null)
+          throw new Error(`Plan recap baseline of ${record.task.id} needs text within ${RECAP_MAX_BYTES} bytes and an acknowledged revision`);
+        if (rest.recapAckRevision === rest.recapRevision && rest.recapBody !== rest.recapBaselineBody)
+          throw new Error(`Plan recap baseline of ${record.task.id} is not the acknowledged current text`);
+      }
       if (rest.scopeChangedAt != null && approvedVersion == null) throw new Error(`Plan of ${record.task.id} has a scope change but was never approved`);
       if ((rest.recapConfirmedVersion ?? 0) > record.plan.version || (rest.recapRequestedVersion ?? 0) > record.plan.version)
         throw new Error(`Plan recap versions of ${record.task.id} do not fit its versions`);

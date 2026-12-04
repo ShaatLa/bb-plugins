@@ -62,6 +62,7 @@ interface PlanRow extends AuthorColumns {
   recap_updated_at: string | null;
   recap_updated_by: string | null;
   recap_ack_revision: number | null;
+  recap_ack_body: string | null;
   recap_ack_at: string | null;
   recap_ack_by: string | null;
   recap_first_ack_at: string | null;
@@ -107,6 +108,8 @@ export interface CapturedPlan extends Omit<TaskPlanHead, "taskId" | "recap"> {
   recapUpdatedAt: string | null;
   recapUpdatedBy: string | null;
   recapAckRevision: number | null;
+  /** v35: the text of the acknowledged revision, null when it is not held. */
+  recapBaselineBody: string | null;
   recapAckAt: string | null;
   recapAckBy: string | null;
   recapFirstAckAt: string | null;
@@ -125,13 +128,17 @@ export interface CapturedPlan extends Omit<TaskPlanHead, "taskId" | "recap"> {
 /** Whether a captured plan carries any Recap gate fact: an explicit Approve, a refresh owed, or a request for changes. Only such a plan needs archive v34. */
 export const hasGateFacts = (plan: CapturedPlan | undefined | null): boolean =>
   Boolean(plan && (plan.recapGateApprovedRevision !== null || plan.recapRefreshRequired || plan.recapChangesRevision !== null));
-/** The plan as an archive record: the v34 fields only when the archive is v34 and this plan has some, so every older snapshot stays byte-identical. */
-export function archivePlanOf(plan: CapturedPlan | undefined, v34: boolean): CapturedPlanRecord | null {
+/**
+ * The plan as an archive record: the v34 fields only when the archive carries them and this plan has some, the v35 baseline only when the archive
+ * is v35 (`baselines`), so every older snapshot stays byte-identical.
+ */
+export function archivePlanOf(plan: CapturedPlan | undefined, v34: boolean, baselines = false): CapturedPlanRecord | null {
   if (!plan) return null;
-  const { recapGateApprovedRevision, recapGateApprovedAt, recapGateApprovedBy, recapRefreshRequired, recapChangesRevision, recapChangesComment, recapChangesAt, recapChangesBy, ...rest } = plan;
-  return v34 && hasGateFacts(plan) ? plan : rest;
+  const { recapGateApprovedRevision, recapGateApprovedAt, recapGateApprovedBy, recapRefreshRequired, recapChangesRevision, recapChangesComment, recapChangesAt, recapChangesBy, recapBaselineBody, ...rest } = plan;
+  const gate = v34 && hasGateFacts(plan) ? { recapGateApprovedRevision, recapGateApprovedAt, recapGateApprovedBy, recapRefreshRequired, recapChangesRevision, recapChangesComment, recapChangesAt, recapChangesBy } : {};
+  return { ...rest, ...gate, ...(baselines ? { recapBaselineBody } : {}) };
 }
-export type CapturedPlanRecord = Omit<CapturedPlan, "recapGateApprovedRevision" | "recapGateApprovedAt" | "recapGateApprovedBy" | "recapRefreshRequired" | "recapChangesRevision" | "recapChangesComment" | "recapChangesAt" | "recapChangesBy"> & Partial<CapturedPlan>;
+export type CapturedPlanRecord = Omit<CapturedPlan, "recapGateApprovedRevision" | "recapGateApprovedAt" | "recapGateApprovedBy" | "recapRefreshRequired" | "recapChangesRevision" | "recapChangesComment" | "recapChangesAt" | "recapChangesBy" | "recapBaselineBody"> & Partial<CapturedPlan>;
 
 /** Ends the open review attempt of a task, if there is one. Callers run it inside the transaction that changes the plan. */
 export function closePendingReview(db: Database, taskId: string, outcome: Exclude<PlanReview["outcome"], "pending">, decidedBy: string): void {
@@ -145,6 +152,9 @@ export function assertPlanning(tasks: TasksStore, task: { projectId: string }): 
 }
 
 const author = (row: AuthorColumns): PlanAuthor => ({ kind: row.author_kind, threadId: row.author_thread, name: row.author_name });
+/** The acknowledged Recap text, only while its exact non-empty text is held for the stored acknowledged revision; otherwise there is no baseline. */
+const heldBaseline = (row: Pick<PlanRow, "recap_ack_revision" | "recap_ack_body">): string | null =>
+  row.recap_ack_revision !== null && row.recap_ack_body?.trim() ? row.recap_ack_body : null;
 /** The Recap of a plan as the owner and the agents see it, in a project with strict planning. A cleared Recap has no body and nothing to read. */
 function recapOf(row: PlanRow, gateOn: boolean): PlanRecap {
   const body = row.recap_body?.trim() ? row.recap_body : null;
@@ -152,9 +162,12 @@ function recapOf(row: PlanRow, gateOn: boolean): PlanRecap {
   const objected = body !== null && row.recap_changes_revision === row.recap_revision;
   // With the gate on only an explicit Approve counts (an acknowledgement from before the switch does not), and not while the Recap is owed a refresh. The plan's own review state is not part of it: a defect fix keeps the owner's decision.
   const approved = body !== null && !objected && (gateOn ? row.recap_gate_approved_revision === row.recap_revision && row.recap_refresh_required === 0 : acknowledged);
+  const baseline = heldBaseline(row);
   return {
     body,
     revision: row.recap_revision,
+    baselineRevision: baseline ? row.recap_ack_revision : null,
+    baselineBody: baseline,
     updatedAt: row.recap_updated_at,
     updatedBy: row.recap_updated_by,
     acknowledged,
@@ -224,6 +237,7 @@ const capturedOf = (row: PlanRow, versions: VersionRow[]): CapturedPlan => ({
   recapUpdatedAt: row.recap_updated_at,
   recapUpdatedBy: row.recap_updated_by,
   recapAckRevision: row.recap_ack_revision,
+  recapBaselineBody: heldBaseline(row),
   recapAckAt: row.recap_ack_at,
   recapAckBy: row.recap_ack_by,
   recapFirstAckAt: row.recap_first_ack_at,
@@ -574,11 +588,19 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
    * The owner approves a revision of the Recap (the button was "Acknowledge"). Refused for an agent, and for any revision but the current non-empty one
    * (`stale_recap`: it was changed, cleared or re-set since the owner loaded it). It keeps writing the display acknowledgement. With the gate on it
    * also records the explicit approval the gate reads, and then needs the critic's approval of the current plan and no refresh owed to the Recap.
-   * A repeat of a recorded approval changes nothing; an Approve after an objection to the same revision clears the objection.
+   * `baseline` is the baseline revision the owner's diff was shown against (null: no text was held); when given it must still be the held one (`stale_recap`), so a
+   * Recap whose baseline moved is not approved unseen; omitted, only the revision is checked. The acknowledged text is kept as the next baseline in the same transaction;
+   * a request for changes never moves it. A repeat of a recorded approval changes nothing; an Approve after an objection to the same revision clears the objection.
    * `approved` is true only when this call recorded the gate's approval: the caller owes the lead a notice exactly then.
    */
-  const acknowledgeRecap = db.transaction((taskId: string, revision: number, by: PlanAuthor) => {
+  const acknowledgeRecap = db.transaction((taskId: string, revision: number, by: PlanAuthor, baseline?: number | null) => {
     const { task, row } = ownerRecapRow(taskId, revision, by, "acknowledges");
+    // The pair check comes before every other outcome, a repeat included: the owner approves the revision with the difference he was shown.
+    if (baseline !== undefined) {
+      const held = heldBaseline(row) === null ? null : row.recap_ack_revision;
+      if (held !== baseline)
+        throw new PlanError("stale_recap", `The Recap of ${task.key} changed: the revision it differs from is ${held === null ? "none" : `r${held}`} now, not ${baseline === null ? "none" : `r${baseline}`}. Read it again before acknowledging.`);
+    }
     const gateOn = gateOnFor(task.projectId);
     if (gateOn && row.state !== "approved")
       throw new PlanError("plan_state", `The plan of ${task.key} is not approved yet (v${row.version} is ${row.state.replace("_", " ")}). Approve the Recap after the critic approved the plan.`);
@@ -589,7 +611,7 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     const objection = row.recap_changes_revision === revision;
     if (!acknowledge && !approve && !objection) return { plan: headOf(row), changed: false, approved: false };
     const now = new Date().toISOString();
-    if (acknowledge) db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
+    if (acknowledge) db.prepare("UPDATE task_plans SET recap_ack_revision = ?, recap_ack_body = recap_body, recap_ack_at = ?, recap_ack_by = ?, recap_first_ack_at = COALESCE(recap_first_ack_at, ?) WHERE task_id = ?").run(revision, now, by.name, now, taskId);
     if (approve) db.prepare("UPDATE task_plans SET recap_gate_approved_revision = ?, recap_gate_approved_at = ?, recap_gate_approved_by = ? WHERE task_id = ?").run(revision, now, by.name, taskId);
     if (objection) db.prepare("UPDATE task_plans SET recap_changes_revision = NULL, recap_changes_comment = NULL, recap_changes_at = NULL, recap_changes_by = NULL WHERE task_id = ?").run(taskId);
     comment(taskId, by, `Recap r${revision} ${gateOn ? "approved" : "read"} by ${by.name}${objection ? " (the requested changes are withdrawn)" : ""}`);
@@ -725,9 +747,9 @@ export function createPlanStore(db: Database, tasks: TasksStore) {
     for (const v of plan.versions)
       insertVersion.run(taskId, v.version, v.body, v.baseVersion, v.op, v.target, v.summary, v.author.kind, v.author.threadId, v.author.name, v.added, v.removed, v.createdAt);
     db.prepare(
-      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_at, recap_ack_by, recap_first_ack_at, recap_gate_approved_revision, recap_gate_approved_at, recap_gate_approved_by, recap_refresh_required, recap_changes_revision, recap_changes_comment, recap_changes_at, recap_changes_by)
-       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapBody, plan.recapRevision, plan.recapUpdatedAt, plan.recapUpdatedBy, plan.recapAckRevision, plan.recapAckAt, plan.recapAckBy, plan.recapFirstAckAt, plan.recapGateApprovedRevision ?? null, plan.recapGateApprovedAt ?? null, plan.recapGateApprovedBy ?? null, plan.recapRefreshRequired ? 1 : 0, plan.recapChangesRevision ?? null, plan.recapChangesComment ?? null, plan.recapChangesAt ?? null, plan.recapChangesBy ?? null);
+      `INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name, reviewer_kind, reviewer_thread, review_version, approved_version, approved_at, first_approved_version, scope_changed_at, recap_body, recap_revision, recap_updated_at, recap_updated_by, recap_ack_revision, recap_ack_body, recap_ack_at, recap_ack_by, recap_first_ack_at, recap_gate_approved_revision, recap_gate_approved_at, recap_gate_approved_by, recap_refresh_required, recap_changes_revision, recap_changes_comment, recap_changes_at, recap_changes_by)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+    ).run(taskId, plan.format, plan.version, plan.body, plan.state, plan.updatedAt, plan.updatedBy.kind, plan.updatedBy.threadId, plan.updatedBy.name, plan.reviewer.kind, plan.reviewer.threadId, plan.reviewVersion, plan.approvedVersion, plan.approvedAt, plan.firstApprovedVersion, plan.scopeChangedAt, plan.recapBody, plan.recapRevision, plan.recapUpdatedAt, plan.recapUpdatedBy, plan.recapAckRevision, plan.recapAckRevision === null ? null : plan.recapBaselineBody ?? null, plan.recapAckAt, plan.recapAckBy, plan.recapFirstAckAt, plan.recapGateApprovedRevision ?? null, plan.recapGateApprovedAt ?? null, plan.recapGateApprovedBy ?? null, plan.recapRefreshRequired ? 1 : 0, plan.recapChangesRevision ?? null, plan.recapChangesComment ?? null, plan.recapChangesAt ?? null, plan.recapChangesBy ?? null);
     syncPlanDebt(db, taskId);
   }
 

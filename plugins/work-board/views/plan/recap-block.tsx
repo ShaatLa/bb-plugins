@@ -10,6 +10,8 @@ import { Textarea } from "@/components/ui/textarea";
 import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { WorkBoardMarkdown } from "../../components/markdown-links";
+import { RecapDiff } from "./recap-diff";
+import { diffRecap, recapChanged } from "../../shared/recap-diff.js";
 
 /** The states of the owner's decision on the current Recap revision; `Changed since you approved it` covers a Recap that was set again after he approved an earlier one. */
 export function recapStateLabel(recap: PlanRecap): string {
@@ -35,8 +37,10 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   // The comment box of Changes needed: closed until the button is pressed, and the text is kept while it is open.
   const [asking, setAsking] = useState(false);
   const [comment, setComment] = useState("");
-  // The revision the owner tried to decide on when it turned out to be stale; the note shows once the reloaded head carries a newer one.
-  const [staleFrom, setStaleFrom] = useState<number | null>(null);
+  // The revision pair the owner tried to decide on when it turned out to be stale; the note shows once the reloaded head carries a different pair.
+  const [staleFrom, setStaleFrom] = useState<{ revision: number; baselineRevision: number | null } | null>(null);
+  // Show the full current text instead of the diff. View state only: the revision pair the owner acts on is the one the head carries.
+  const [full, setFull] = useState(false);
   if (!recap || !recap.body) return null;
   const decide = async (call: () => Promise<{ ok: true } | { ok: false; error: { code: string; message: string } }>, done?: () => void) => {
     setBusy(true);
@@ -45,7 +49,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
     try {
       const result = await call();
       if (!result.ok && result.error.code === "stale_recap") {
-        setStaleFrom(recap.revision);
+        setStaleFrom({ revision: recap.revision, baselineRevision: recap.baselineRevision });
         onStale();
       } else if (!result.ok) setMessage({ tone: "error", text: result.error.message });
       else done?.();
@@ -58,10 +62,33 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const approvalHold = !recap.approvalRequired ? null : planState !== "approved"
     ? { reason: "plan_not_approved", message: "Approve is available after the critic approves the current plan." }
     : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Recap for the scope change." } : null;
-  const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, author: PERSON_AUTHOR }), () => setAsking(false));
+  const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, baselineRevision: recap.baselineRevision, author: PERSON_AUTHOR }), () => setAsking(false));
   const sendChanges = () => decide(() => rpc.call("requestPlanRecapChanges", { taskId, revision: recap.revision, comment, author: PERSON_AUTHOR }), () => { setAsking(false); setComment(""); });
-  const stale = staleFrom !== null && recap.revision !== staleFrom ? <p role="status" className="text-xs text-muted-foreground">{`The Recap changed; showing revision r${recap.revision}`}</p> : null;
-  const body = <WorkBoardMarkdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
+  const stale = staleFrom && (recap.revision !== staleFrom.revision || recap.baselineRevision !== staleFrom.baselineRevision) ? (
+    <p role="status" className="text-xs text-muted-foreground">
+      {recap.revision !== staleFrom.revision
+        ? `The Recap changed; showing revision r${recap.revision}`
+        : `The revision you read changed (${staleFrom.baselineRevision === null ? "none" : `r${staleFrom.baselineRevision}`} before, ${recap.baselineRevision === null ? "none" : `r${recap.baselineRevision}`} now); showing revision r${recap.revision}`}
+    </p>
+  ) : null;
+  const text = <WorkBoardMarkdown content={recap.body} className="text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm" />;
+  // A Recap that changed since the owner read it shows what changed against that revision; one with no held baseline shows its plain text.
+  const compared = !recap.acknowledged && recap.baselineBody !== null;
+  const changed = compared && recapChanged(diffRecap(recap.baselineBody!, recap.body));
+  // The diff is keyed by the displayed pair, so a fold opened in an older diff never opens another block of a newer one.
+  const body = !changed || full ? text : <RecapDiff key={`${recap.baselineRevision}:${recap.revision}`} before={recap.baselineBody!} after={recap.body} />;
+  // A text that differs from the read one without a visible block difference says so, instead of looking like an unchanged Recap.
+  const unchangedNote = compared && !changed ? (
+    <p data-testid="recap-diff-label" className="text-xs text-muted-foreground">
+      {recap.baselineBody === recap.body ? `Same text as r${recap.baselineRevision}, which you read` : `Only spacing or line breaks changed since r${recap.baselineRevision}`}
+    </p>
+  ) : null;
+  const toggle = changed ? (
+    <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
+      <span data-testid="recap-diff-label">{full ? `Full text of r${recap.revision}` : `Changes since r${recap.baselineRevision}`}</span>
+      <button type="button" aria-pressed={full} className="underline" onClick={() => setFull((value) => !value)}>{full ? "Show changes" : "Show full text"}</button>
+    </div>
+  ) : null;
   const objection = recap.changesRequested?.revision === recap.revision ? recap.changesRequested : null;
   const notes = (
     <>
@@ -111,6 +138,8 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
         </span>
       </div>
       {approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
+      {toggle}
+      {unchangedNote}
       {body}
       {notes}
     </section>

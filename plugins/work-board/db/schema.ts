@@ -1530,6 +1530,10 @@ export const MIGRATIONS = [
    ALTER TABLE task_plans ADD COLUMN recap_changes_at TEXT;
    ALTER TABLE task_plans ADD COLUMN recap_changes_by TEXT;`,
   `ALTER TABLE projects ADD COLUMN session_role_instructions TEXT;`,
+  // The text of the Recap revision the owner last acknowledged (`recap_ack_revision`), kept so a changed Recap can be shown as a diff against it.
+  // Only a plan whose current non-empty body is that revision can be backfilled; an older acknowledged text was not stored and stays unavailable.
+  `ALTER TABLE task_plans ADD COLUMN recap_ack_body TEXT;
+   UPDATE task_plans SET recap_ack_body = recap_body WHERE recap_ack_revision = recap_revision AND TRIM(COALESCE(recap_body, '')) <> '';`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -28,7 +28,7 @@ async function strictHost(options: { strict?: boolean; recap?: string | null } =
 }
 type Host = Awaited<ReturnType<typeof strictHost>>;
 const card = (host: Host, rpc: Host["rpc"] = host.rpc) => renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1" }, { rpc, experimental_panel: { openTab: () => true } });
-const tab = (host: Host) => renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc: host.rpc });
+const tab = (host: Host, rpc: Host["rpc"] = host.rpc) => renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc });
 const block = async (slot: ReturnType<typeof card>) => within(await slot.findByTestId("recap-block"));
 const refresh = (slot: ReturnType<typeof card>, host: Host) => slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
 
@@ -214,5 +214,170 @@ describe("Recap block", () => {
     bare.plans.setRecap(bare.task.id, null, AGENT);
     await refresh(other, bare);
     await waitFor(() => expect(other.queryByTestId("recap-block")).toBeNull());
+  });
+});
+
+describe("Recap diff", () => {
+  const OWNER = { kind: "person" as const, threadId: null, name: "You" };
+  const FIRST = "# Recap\n\nYou get one table.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
+  const SECOND = "# Recap\n\nYou get two tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d";
+
+  /** A Recap the owner read (r1), then rewritten twice. */
+  async function changed() {
+    const host = await strictHost({ recap: FIRST });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, "# Recap\n\nYou get three tables.\n\nOut of scope: the UI.\n\n- a\n- b\n- c\n- d", AGENT);
+    host.plans.setRecap(host.task.id, SECOND, AGENT);
+    return host;
+  }
+
+  it.each([["card", card], ["tab", tab]] as const)("shows one marked diff against the read revision in the %s, with labels not only color", async (_name, open) => {
+    const host = await changed();
+    const recap = await block(open(host));
+    await recap.findByTestId("recap-diff");
+    expect(recap.getByTestId("recap-diff-label").textContent).toBe("Changes since r1");
+    const removed = recap.getByTestId("recap-removed");
+    const added = recap.getByTestId("recap-added");
+    expect(removed.tagName).toBe("DEL");
+    expect(added.tagName).toBe("INS");
+    expect(removed.textContent).toContain("Removed:");
+    expect(removed.textContent).toContain("You get one table.");
+    expect(added.textContent).toContain("Added:");
+    expect(added.textContent).toContain("You get two tables.");
+    // The r2 text in between is not shown: one diff against r1.
+    expect(recap.queryByText(/three tables/)).toBeNull();
+    // Unchanged stretches longer than the context fold behind a button and open on demand.
+    const folded = recap.getByRole("button", { name: /Show \d+ unchanged blocks/ });
+    expect(folded.getAttribute("aria-expanded")).toBe("false");
+    fireEvent.click(folded);
+    await recap.findByText("Hide unchanged text");
+  });
+
+  it("toggles to the full current text without changing what Approve sends", async () => {
+    const host = await changed();
+    const slot = card(host);
+    const recap = await block(slot);
+    fireEvent.click(await recap.findByRole("button", { name: "Show full text" }));
+    expect(recap.queryByTestId("recap-diff")).toBeNull();
+    expect(recap.getByTestId("recap-diff-label").textContent).toBe("Full text of r3");
+    await recap.findByText(/You get two tables\./);
+    expect(recap.queryByText(/You get one table\./)).toBeNull();
+    // The pair the owner acts on is the one he was shown: r3 against r1.
+    host.plans.setRecap(host.task.id, "A fourth text.", AGENT);
+    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
+    await recap.findByText("The Recap changed; showing revision r4");
+    expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: false, baselineRevision: 1 });
+    // The next view is a diff of r4 against the same r1, and approving it captures r4.
+    await recap.findByTestId("recap-diff-label");
+    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 4, baselineBody: "A fourth text." }));
+  });
+
+  it("shows plain text when the Recap was never read or its read text is not held", async () => {
+    const host = await strictHost({ recap: FIRST });
+    let recap = await block(card(host));
+    await recap.findByText(/You get one table\./);
+    expect(recap.queryByTestId("recap-diff")).toBeNull();
+    cleanup();
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, SECOND, AGENT);
+    host.db.prepare("UPDATE task_plans SET recap_ack_body = NULL WHERE task_id = ?").run(host.task.id);
+    recap = await block(card(host));
+    await recap.findByText(/You get two tables\./);
+    expect(recap.queryByTestId("recap-diff")).toBeNull();
+    expect(recap.queryByRole("button", { name: "Show full text" })).toBeNull();
+    // Acknowledging with the explicit null pair is accepted and keeps r2 as the next baseline.
+    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 2 }));
+  });
+
+  it("explains an old pair when the current revision is unchanged but another view moved the baseline, and labels a change with no block difference", async () => {
+    const host = await changed();
+    const slot = card(host);
+    const recap = await block(slot);
+    await recap.findByTestId("recap-diff");
+    // Another view reads r3; this one still shows r3 against r1 and clicks.
+    host.plans.acknowledgeRecap(host.task.id, 3, OWNER, 1);
+    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
+    await recap.findByText("The revision you read changed (r1 before, r3 now); showing revision r3");
+    expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 3 });
+    // The explanation survives a later refresh at the same revision r3.
+    await refresh(slot, host);
+    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Approved"));
+    expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
+    cleanup();
+    // The same text again, and a change of spacing only, are labelled instead of looking unchanged.
+    const same = await strictHost({ recap: "# Recap\n\nOne." });
+    same.plans.acknowledgeRecap(same.task.id, 1, OWNER);
+    same.plans.setRecap(same.task.id, null, AGENT);
+    same.plans.setRecap(same.task.id, "# Recap\n\nOne.", AGENT);
+    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Same text as r1, which you read");
+    cleanup();
+    same.plans.setRecap(same.task.id, "# Recap\n\n\nOne.  ", AGENT);
+    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Only spacing or line breaks changed since r1");
+  });
+
+  it("folds the unchanged stretches again when the displayed revision changes", async () => {
+    const host = await changed();
+    const slot = card(host);
+    const recap = await block(slot);
+    fireEvent.click(await recap.findByRole("button", { name: /Show \d+ unchanged blocks/ }));
+    await recap.findByText("Hide unchanged text");
+    host.plans.setRecap(host.task.id, SECOND.replace("two", "four"), AGENT);
+    await refresh(slot, host);
+    await recap.findByText(/four tables/);
+    expect(recap.queryByText("Hide unchanged text")).toBeNull();
+    expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }).getAttribute("aria-expanded")).toBe("false");
+  });
+
+  /** Records what the Approve button sends, and passes it on. */
+  const spied = (host: Host) => {
+    const sent: Array<Record<string, unknown>> = [];
+    const rpc = { ...host.rpc, acknowledgePlanRecap: (input: unknown) => { sent.push(input as Record<string, unknown>); return host.rpc.acknowledgePlanRecap!(input); } };
+    return { sent, rpc };
+  };
+  const approvals = (host: Host) => host.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Recap r% approved by %'").all(host.task.id);
+  /** The gate is on and the critic approved the plan; the owner read r1 before the Recap was rewritten to r3. */
+  async function gated() {
+    const host = await changed();
+    host.store.tasks.updateProject(host.project.id, { requireRecapApproval: "on" });
+    host.plans.setState(host.task.id, "approved", OWNER);
+    return host;
+  }
+
+  it.each([["card", card], ["tab", tab]] as const)("sends the displayed pair from the %s Approve, and an old pair is refused once another view moved the baseline", async (_name, open) => {
+    const host = await gated();
+    const { sent, rpc } = spied(host);
+    const slot = open(host, rpc);
+    const recap = await block(slot);
+    await recap.findByTestId("recap-diff");
+    // Another view approves r3 against r1 first; this one still shows the pair {3, r1}.
+    host.plans.acknowledgeRecap(host.task.id, 3, OWNER, 1);
+    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
+    await recap.findByText("The revision you read changed (r1 before, r3 now); showing revision r3");
+    expect(sent).toEqual([{ taskId: host.task.id, revision: 3, baselineRevision: 1, author: expect.objectContaining({ kind: "person" }) }]);
+    // Refused: it recorded no second approval, and the explanation stays after the refresh.
+    expect(approvals(host)).toHaveLength(1);
+    expect(host.plans.head(host.task.id)!.recap).toMatchObject({ approved: true, baselineRevision: 3 });
+    await refresh(slot, host);
+    await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Approved"));
+    expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
+  });
+
+  it.each([["card", card], ["tab", tab]] as const)("approves a read Recap from the %s with its own pair {r, r}, once however often it is sent", async (_name, open) => {
+    const host = await strictHost({ recap: FIRST });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.store.tasks.updateProject(host.project.id, { requireRecapApproval: "on" });
+    host.plans.setState(host.task.id, "approved", OWNER);
+    const { sent, rpc } = spied(host);
+    const recap = await block(open(host, rpc));
+    // Read but not yet approved: nothing changed since it was read, so no diff, and Approve sends the current pair.
+    expect(recap.queryByTestId("recap-diff")).toBeNull();
+    fireEvent.click(await recap.findByRole("button", { name: "Approve" }));
+    await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ approved: true }));
+    expect(sent).toEqual([{ taskId: host.task.id, revision: 1, baselineRevision: 1, author: expect.objectContaining({ kind: "person" }) }]);
+    // The same pair again changes nothing and writes no second approval.
+    expect(await host.rpc.acknowledgePlanRecap!(sent[0])).toMatchObject({ ok: true });
+    expect(approvals(host)).toHaveLength(1);
   });
 });

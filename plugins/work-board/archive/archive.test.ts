@@ -1205,7 +1205,7 @@ it("exports plans (v18+) with every version, refuses a differing local plan with
   manifest.version = 18;
   await writeFile(manifestPath, jsonText(manifest));
   await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/Archive v18 requires plan/);
-  const { approvedVersion: _a, approvedAt: _t, scopeChangedAt: _c, recapBody: _h, recapRevision: _v, recapUpdatedAt: _u, recapUpdatedBy: _b, recapAckRevision: _ff, recapAckAt: _r, recapAckBy: _q, recapFirstAckAt: _g, firstApprovedVersion: _f, recapGateApprovedRevision: _g1, recapGateApprovedAt: _g2, recapGateApprovedBy: _g3, recapRefreshRequired: _g4, recapChangesRevision: _g5, recapChangesComment: _g6, recapChangesAt: _g7, recapChangesBy: _g8, ...legacyPlan } = sourcePlans.capture(source.task.id)!;
+  const { approvedVersion: _a, approvedAt: _t, scopeChangedAt: _c, recapBody: _h, recapRevision: _v, recapUpdatedAt: _u, recapUpdatedBy: _b, recapAckRevision: _ff, recapAckAt: _r, recapAckBy: _q, recapFirstAckAt: _g, recapBaselineBody: _bl, firstApprovedVersion: _f, recapGateApprovedRevision: _g1, recapGateApprovedAt: _g2, recapGateApprovedBy: _g3, recapRefreshRequired: _g4, recapChangesRevision: _g5, recapChangesComment: _g6, recapChangesAt: _g7, recapChangesBy: _g8, ...legacyPlan } = sourcePlans.capture(source.task.id)!;
   const inconsistent = { ...legacyPlan, version: 5 };
   await writeFile(recordPath, jsonText({ ...record, plan: inconsistent }));
   await expect(importProject(setup().bb, setup().store, out, false)).rejects.toThrow(/does not match its latest version/);
@@ -2525,7 +2525,7 @@ describe("archive v30: the Recap field of the plan", () => {
   const SECTION = "You get one table. Out of scope: the UI.";
   const LEGACY_BODY = `# Plan\n\n## Recap\n${SECTION}\n\n## Steps\n- one\n`;
   const sha = (text: string) => createHash("sha256").update(text).digest("hex");
-  const V30 = ["recapBody", "recapRevision", "recapUpdatedAt", "recapUpdatedBy", "recapAckRevision", "recapAckAt", "recapAckBy", "recapFirstAckAt"];
+  const V30 = ["recapBody", "recapRevision", "recapUpdatedAt", "recapUpdatedBy", "recapAckRevision", "recapAckAt", "recapAckBy", "recapFirstAckAt", "recapBaselineBody"];
   const V29 = ["recapConfirmedHash", "recapConfirmedVersion", "recapConfirmedAt", "recapConfirmedBy", "recapFirstConfirmedAt", "recapRequestedVersion", "recapRequestedBy"];
 
   /** An approved plan with a Recap the owner read (r1), then a scope change and a newer, unread Recap (r2). */
@@ -2581,16 +2581,72 @@ describe("archive v30: the Recap field of the plan", () => {
     const source = await withRecap();
     const out = await exportOf(source, "v30");
     const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
-    expect(manifest.version).toBe(30);
+    // A held acknowledged text is what makes the snapshot v35.
+    expect(manifest.version).toBe(35);
     expect(manifest.project).toMatchObject({ strictPlanning: "on" });
     const plan = JSON.parse(await readFile(join(out, "tasks", `${source.task.id}.json`), "utf8")).plan;
-    expect(plan).toMatchObject({ recapBody: "You get two tables.", recapRevision: 2, recapUpdatedBy: agent.name, recapAckRevision: 1, recapAckBy: "Owner", recapAckAt: expect.any(String), recapFirstAckAt: expect.any(String), scopeChangedAt: expect.any(String) });
+    expect(plan).toMatchObject({ recapBaselineBody: SECTION, recapBody: "You get two tables.", recapRevision: 2, recapUpdatedBy: agent.name, recapAckRevision: 1, recapAckBy: "Owner", recapAckAt: expect.any(String), recapFirstAckAt: expect.any(String), scopeChangedAt: expect.any(String) });
     for (const field of V29) expect(plan).not.toHaveProperty(field);
     const before = source.plans.head(source.task.id)!;
     expect(before).toMatchObject({ version: 2, state: "draft", approvedVersion: 1, recap: { body: "You get two tables.", revision: 2, acknowledged: false, waiting: true } });
     const targetPlans = await importedHead(out, source.task.id);
     expect(targetPlans.head(source.task.id)).toEqual(before);
     expect(targetPlans.capture(source.task.id)).toEqual(source.plans.capture(source.task.id));
+  });
+
+  it("keeps v30 for a snapshot with no held baseline, and refuses the baseline field below v35 and a v35 plan that breaks its pair", async () => {
+    const source = await scoped();
+    source.plans.setRecap(source.task.id, SECTION, agent);
+    const plain = await exportOf(source, "v30-plain");
+    expect(JSON.parse(await readFile(join(plain, "project.json"), "utf8")).version).toBe(30);
+    expect(JSON.parse(await readFile(join(plain, "tasks", `${source.task.id}.json`), "utf8")).plan).not.toHaveProperty("recapBaselineBody");
+    const held = await withRecap();
+    const out = await exportOf(held, "v35-rules");
+    for (const version of [34, 33, 32, 31, 30]) {
+      const older = await exportOf(held, `v${version}-with-baseline`);
+      await edit(older, (manifest) => { manifest.version = version; });
+      await expect(importProject(setup().bb, setup().store, older, false)).rejects.toThrow(/requires archive v35/);
+    }
+    const missing = await exportOf(held, "v35-missing");
+    await edit(missing, (_manifest, records) => { for (const record of records) if (record.plan) delete record.plan.recapBaselineBody; });
+    await expect(importProject(setup().bb, setup().store, missing, false)).rejects.toThrow(/Archive v35 requires recapBaselineBody/);
+    const noAck = await exportOf(held, "v35-no-ack");
+    await edit(noAck, (_manifest, records) => { for (const record of records) if (record.plan) { record.plan.recapAckRevision = null; record.plan.recapAckAt = null; record.plan.recapAckBy = null; } });
+    await expect(importProject(setup().bb, setup().store, noAck, false)).rejects.toThrow(/needs text within 4096 bytes and an acknowledged revision/);
+    const huge = await exportOf(held, "v35-huge");
+    await edit(huge, (_manifest, records) => { for (const record of records) if (record.plan) record.plan.recapBaselineBody = "x".repeat(4097); });
+    await expect(importProject(setup().bb, setup().store, huge, false)).rejects.toThrow(/needs text within 4096 bytes/);
+    const current = await exportOf(held, "v35-current");
+    await edit(current, (_manifest, records) => { for (const record of records) if (record.plan) { record.plan.recapAckRevision = 2; record.plan.recapBaselineBody = "Some other text."; } });
+    await expect(importProject(setup().bb, setup().store, current, false)).rejects.toThrow(/is not the acknowledged current text/);
+    // The untouched export still imports, with the pair intact.
+    const target = await importedHead(out, held.task.id);
+    expect(target.head(held.task.id)!.recap).toMatchObject({ baselineRevision: 1, baselineBody: SECTION, revision: 2 });
+  });
+
+  it("infers the baseline of an older snapshot only when its acknowledged revision is the current text, and never keeps a local one", async () => {
+    // r1 read and current: the text is the baseline. r1 read, r2 current: not held.
+    const read = await scoped();
+    read.plans.setRecap(read.task.id, SECTION, agent);
+    read.plans.acknowledgeRecap(read.task.id, 1, owner);
+    const same = await exportOf(read, "v34-same");
+    await edit(same, (manifest, records) => { manifest.version = 34; for (const record of records) if (record.plan) delete record.plan.recapBaselineBody; });
+    expect((await importedHead(same, read.task.id)).head(read.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 1, baselineBody: SECTION });
+    const moved = await withRecap();
+    // The target has this plan with a local baseline (r1). An older snapshot that says r2 is acknowledged replaces the pair with the text it carries (r2),
+    // and one that leaves r1 acknowledged keeps the local pair, which is the same acknowledgement.
+    const target = setup();
+    const local = createPlanStore(target.bb.storage.database(), target.store.tasks);
+    await importProject(target.bb, target.store, await exportOf(moved, "v35-first"), false);
+    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 2, baselineRevision: 1, baselineBody: SECTION });
+    const older = await exportOf(moved, "v32-moved");
+    await edit(older, (manifest, records) => { manifest.version = 32; for (const record of records) if (record.plan) { delete record.plan.recapBaselineBody; record.plan.recapAckRevision = 2; } });
+    await importProject(target.bb, target.store, older, true);
+    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 2, acknowledged: true, baselineRevision: 2, baselineBody: "You get two tables." });
+    const lost = await exportOf(moved, "v32-lost");
+    await edit(lost, (manifest, records) => { manifest.version = 32; for (const record of records) if (record.plan) { delete record.plan.recapBaselineBody; record.plan.recapRevision = 3; } });
+    await importProject(target.bb, target.store, lost, true);
+    expect(local.head(moved.task.id)!.recap).toMatchObject({ revision: 3, acknowledged: false, baselineRevision: null, baselineBody: null });
   });
 
   it("maps a v29 plan the way the migration does: the Recap section becomes revision 1, a matching confirmation its acknowledgement", async () => {
@@ -3018,12 +3074,13 @@ describe("archive v34: the Recap gate facts", () => {
   }
   const row = (bb: { storage: { database(): any } }, taskId: string) => bb.storage.database().prepare("SELECT * FROM task_plans WHERE task_id=?").get(taskId);
 
-  it("writes v34 only for a plan with gate facts, keeps the project switch local and round-trips the facts", async () => {
+  it("writes the gate facts only for a plan that has them, keeps the project switch local and round-trips the facts", async () => {
     const f = await gateSnapshot(true);
     const manifest = await f.manifest();
-    expect(manifest.version).toBe(34);
+    // An Approve also reads the Recap, so its text is the held baseline: the snapshot is v35, which still carries the gate facts.
+    expect(manifest.version).toBe(35);
     expect(JSON.stringify(manifest)).not.toMatch(/requireRecapApproval|require_recap_approval/);
-    expect((await f.record()).plan).toMatchObject({ recapGateApprovedRevision: 1, recapRefreshRequired: false, recapChangesRevision: null });
+    expect((await f.record()).plan).toMatchObject({ recapGateApprovedRevision: 1, recapRefreshRequired: false, recapChangesRevision: null, recapBaselineBody: expect.any(String) });
     const target = setup();
     await importProject(target.bb, target.store, f.out, false);
     expect(row(target.bb, f.task.id)).toMatchObject({ recap_gate_approved_revision: 1, recap_refresh_required: 0 });
