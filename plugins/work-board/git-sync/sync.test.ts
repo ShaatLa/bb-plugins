@@ -1954,3 +1954,37 @@ it("reports ineligible links without spending a card's cooldown", async () => {
   data.saveLink(link);
   await expect(f.service.handlers.refreshCardPrs({ taskId: f.task.id })).resolves.toMatchObject({ links: [{ status: "refreshed" }] });
 });
+
+it("lets only the current manager read up to 50 manual sync starts for the selected tracker", async () => {
+  const f = setup();
+  const db = f.bb.storage.database();
+  const other = f.store.tasks.createProject({ prefix: "OTH", name: "Other", color: "blue" });
+  const start = Date.parse("2026-11-11T12:00:00Z");
+  db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at) VALUES (?, ?, ?)")
+    .run(f.project.id, "thr_manager", new Date(start).toISOString());
+  const insert = db.prepare("INSERT INTO git_manual_syncs(project_id, started_at, caller_kind, thread_id) VALUES (?, ?, ?, ?)");
+  for (let index = 0; index < 55; index++) insert.run(f.project.id, start + index * 600_000, "client", null);
+  const latest = start + 55 * 600_000;
+  insert.run(f.project.id, latest, "manager_tool", "thr_manager");
+  insert.run(other.id, start, "plugin", null);
+  f.service.registerManagerTool();
+  const audit = (project: string, threadId?: string) =>
+    f.harness.callAgentTool("work_board_sync_project", { project, mode: "audit" }, { threadId } as never);
+  await expect(audit("ABC")).resolves.toMatchObject({ isError: true });
+  await expect(audit("ABC", "thr_other")).resolves.toMatchObject({ isError: true });
+  await expect(audit("OTH", "thr_manager")).resolves.toMatchObject({ isError: true });
+
+  const result = JSON.parse(String(await audit("abc", "thr_manager")));
+  expect(result).toEqual({ project: "ABC", entries: [
+    { startedAt: new Date(latest).toISOString(), callerKind: "manager_tool", threadId: "thr_manager" },
+    ...Array.from({ length: 49 }, (_, index) => ({
+      startedAt: new Date(latest - (index + 1) * 600_000).toISOString(),
+      callerKind: "client",
+      threadId: null,
+    })),
+  ] });
+  expect(db.prepare("SELECT count(*) AS total FROM git_manual_syncs").get()).toEqual({ total: 57 });
+  expect(f.client.discover).not.toHaveBeenCalled();
+  expect(f.client.snapshot).not.toHaveBeenCalled();
+  expect(createGitSyncStore(db).config(f.project.id).enabled).toBe(false);
+});

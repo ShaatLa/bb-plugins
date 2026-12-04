@@ -844,15 +844,28 @@ export function createGitSyncService(
 
   const registerManagerTool = () => bb.agents.registerTool({
     name: "work_board_sync_project",
-    description: "Force Git/PR synchronization for a Work Board tracker as its configured manager. For a single card use bb work-board pr refresh KEY.",
-    parameters: z.strictObject({ project: z.string().trim().min(1) }),
-    async execute({ project }, ctx) {
+    description: "Force Git/PR synchronization for a Work Board tracker as its configured manager. Set mode to audit to read the last 50 manual starts without syncing. For a single card use bb work-board pr refresh KEY.",
+    parameters: z.strictObject({
+      project: z.string().trim().min(1),
+      mode: z.enum(["sync", "audit"]).optional(),
+    }),
+    async execute({ project, mode }, ctx) {
       try {
         const tracker = store.tasks.listProjects().find((candidate) => candidate.prefix.toUpperCase() === project.toUpperCase());
         if (!tracker) throw new Error("Work Board tracker not found");
         const caller = ctx?.threadId;
         if (!caller?.startsWith("thr_") || managerOf(db, tracker.id) !== caller)
-          throw new Error("Only the configured manager session can sync a project. Use bb work-board pr refresh KEY for a card.");
+          throw new Error("Only the configured manager session can sync a project or read its sync audit. Use bb work-board pr refresh KEY for a card.");
+        if (mode === "audit") {
+          const rows = db.prepare<[string], { startedAt: number; callerKind: string; threadId: string | null }>(
+            `SELECT started_at AS startedAt, caller_kind AS callerKind, thread_id AS threadId
+             FROM git_manual_syncs WHERE project_id=? ORDER BY started_at DESC LIMIT 50`,
+          ).all(tracker.id);
+          return JSON.stringify({
+            project: tracker.prefix,
+            entries: rows.map((row) => ({ ...row, startedAt: new Date(row.startedAt).toISOString() })),
+          });
+        }
         return JSON.stringify(await manualSync(tracker.id, "manager_tool", caller));
       } catch (error) {
         return { isError: true, content: [{ type: "text", text: errorMessage(error) }] };
