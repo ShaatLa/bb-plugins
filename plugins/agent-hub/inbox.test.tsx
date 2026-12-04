@@ -2559,3 +2559,132 @@ it('leaves the authoritative row alone and releases the hold after an edit confl
   expect(slot.container.querySelector('[data-queue-row="q1"]')?.textContent).toContain('Original');
   expect(slot.queryByText('Conflicting edit')).toBeNull();
 });
+
+describe('merging queued messages', () => {
+  const threadId = 'thr_one';
+  const sendAt = Date.now() + 3_600_000;
+  const mention = { start: 0, end: 15, resource: { kind: 'thread', threadId: 'thr_one', label: 'One' } };
+  const earlier = {
+    id: 'early', threadId, editable: true, initiator: 'user', origin: 'app',
+    payload: { kind: 'inline' }, state: 'scheduled', updatedAt: 1, sendAt,
+    model: 'first-model', reasoningLevel: 'high', serviceTier: 'default', permissionMode: 'auto',
+    content: [{ type: 'text', text: 'First\n\n', mentions: [] }],
+  };
+  const later = {
+    ...earlier, id: 'late', updatedAt: 2, sendAt: sendAt + 60_000, model: 'second-model',
+    content: [{ type: 'text', text: '\n@thread:thr_one second', mentions: [{ ...mention, start: 1, end: 16 }] }],
+  };
+  async function openQueue(outcome?: 'update-fails' | 'delete-fails' | 'later-changed' | 'hold-expired', more: object[] = []) {
+    // Serve rows in storage order, with the schedule rendering the pair in reverse.
+    let rows = [later, earlier, ...more] as typeof earlier[];
+    const queueList = vi.fn(async () => rows);
+    const hold = vi.fn(async () => ({ leaseMs: 120_000 }));
+    const release = vi.fn(async () => ({ ok: true }));
+    const update = vi.fn(async ({ input }: { input: typeof earlier.content }) => {
+      if (outcome === 'update-fails') throw new Error('Queue version changed');
+      if (outcome === 'hold-expired') vi.spyOn(Date, 'now').mockReturnValue(Date.now() + 120_001);
+      const updated = { ...earlier, content: input, updatedAt: 3 };
+      rows = rows.map(row => row.id === earlier.id ? updated : row.id === later.id && outcome === 'later-changed'
+        ? { ...later, content: [{ type: 'text', text: 'Concurrent edit', mentions: [] }], updatedAt: 4 }
+        : row);
+      return updated;
+    });
+    const remove = vi.fn(async () => {
+      if (outcome === 'delete-fails') throw new Error('Delete unavailable');
+      rows = rows.filter(row => row.id !== later.id);
+      return { ok: true };
+    });
+    const { slot, recipients } = setup({ queuedMessages: {
+      list: queueList, update, delete: remove, experimental_holdForEdit: hold, experimental_releaseEditHold: release,
+    } });
+    fireEvent.click(await recipients.findByRole('option'));
+    return { slot, queueList, hold, release, update, remove };
+  }
+  async function merge(slot: Awaited<ReturnType<typeof openQueue>>['slot']) {
+    fireEvent.click(await slot.findByRole('button', { name: 'Merge queued message 2' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Merge with queued message 1' }));
+  }
+  const first = { threadId, queuedMessageId: earlier.id };
+  const second = { threadId, queuedMessageId: later.id };
+
+  it('merges in schedule order from a later source and only updates the earlier input', async () => {
+    const { slot, queueList, hold, release, update, remove } = await openQueue();
+    await merge(slot);
+    await waitFor(() => expect(release.mock.calls).toEqual([[first], [second]]));
+    expect(hold.mock.calls).toEqual([[first], [second]]);
+    expect(update).toHaveBeenCalledExactlyOnceWith({
+      ...first, expectedUpdatedAt: earlier.updatedAt,
+      input: [{ type: 'text', text: 'First\n\n@thread:thr_one second', mentions: [{ ...mention, start: 7, end: 22 }] }],
+    });
+    expect(remove).toHaveBeenCalledExactlyOnceWith(second);
+    const beforeDelete = remove.mock.invocationCallOrder[0]!;
+    expect(queueList.mock.invocationCallOrder.some(order => order > update.mock.invocationCallOrder[0]! && order < beforeDelete)).toBe(true);
+    await waitFor(() => expect(slot.container.querySelector('[data-queue-row="late"]')).toBeNull());
+    expect(slot.container.querySelector('[data-queue-row="early"]')?.textContent).toContain('Scheduled for');
+  });
+
+  it.each([
+    ['update-fails', 'Queue version changed', 0],
+    ['delete-fails', 'The earlier message was updated. The later message could not be removed: Delete unavailable', 1],
+    ['hold-expired', 'The earlier message was updated. The later message could not be removed: The hold on the later message expired.', 0],
+    ['later-changed', 'The earlier message was updated. The later message could not be removed: The later message changed or left the queue.', 0],
+  ] as const)('reports %s and leaves the later row in place', async (outcome, error, attempts) => {
+    const { slot, update, remove, release } = await openQueue(outcome);
+    await merge(slot);
+    expect((await slot.findByRole('alert')).textContent).toBe(error);
+    expect(update).toHaveBeenCalledTimes(1);
+    expect(remove).toHaveBeenCalledTimes(attempts);
+    expect(release.mock.calls).toEqual([[first], [second]]);
+    const laterRow = slot.container.querySelector('[data-queue-row="late"]');
+    expect(laterRow).toBeTruthy();
+    if (outcome === 'later-changed') {
+      await waitFor(() => expect(slot.container.querySelector('[data-queue-row="late"]')?.textContent).toContain('Concurrent edit'));
+    }
+  });
+
+  it('cannot merge while the inline editor is acquiring a hold', async () => {
+    const { slot, hold, release, update, remove } = await openQueue();
+    let finishHold!: (value: { leaseMs: number }) => void;
+    hold.mockImplementationOnce(() => new Promise(resolve => { finishHold = resolve; }));
+    fireEvent.click(await slot.findByRole('button', { name: 'Edit queued message 1' }));
+    await merge(slot);
+    expect((await slot.findByRole('alert')).textContent).toBe('Finish editing the queued message before merging.');
+    expect(hold).toHaveBeenCalledExactlyOnceWith(first);
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+    expect(release).not.toHaveBeenCalled();
+    await act(async () => finishHold({ leaseMs: 120_000 }));
+    await slot.findByRole('textbox', { name: 'Edit queued message' });
+    fireEvent.click(slot.getByRole('button', { name: 'Stop editing queued message' }));
+    await waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith(first));
+  });
+
+  it('keeps ineligible rows out of merge mode and cancels without writing', async () => {
+    const excluded = [
+      { id: 'attachment', content: [{ type: 'localFile', path: '/test' }] },
+      { id: 'plugin', originPluginId: 'other' },
+      { id: 'external', senderThreadId: 'thr_other' },
+      { id: 'draft', waitingOn: { kind: 'plugin', pluginId: 'agent-hub', reason: 'Draft' } },
+      { id: 'retry', payload: { kind: 'retry', reason: 'bb restarted' } },
+      { id: 'notice', systemNotice: { kind: 'unlabeled', subject: null } },
+      { id: 'claimed', state: 'claimed' },
+      { id: 'group-start', groupWithNext: true },
+      { id: 'group-end' },
+    ].map(fields => ({ ...earlier, sendAt: sendAt + 120_000, ...fields }));
+    const { slot, hold, update, remove } = await openQueue(undefined, excluded);
+    const source = await slot.findByRole('button', { name: 'Merge queued message 1' });
+    expect(slot.getAllByRole('button', { name: /^Merge queued message/ })).toHaveLength(2);
+    fireEvent.click(source);
+    expect(slot.getAllByRole('button', { name: /^Merge with queued message/ })).toHaveLength(1);
+    fireEvent.keyDown(window, { key: 'Escape' });
+    expect(slot.queryByRole('button', { name: 'Merge with queued message 2' })).toBeNull();
+    fireEvent.click(slot.getByRole('button', { name: 'Merge queued message 1' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Cancel merge from this message' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Merge queued message 1' }));
+    fireEvent.click(slot.getByRole('button', { name: 'Cancel' }));
+    expect(slot.queryByRole('button', { name: 'Merge with queued message 2' })).toBeNull();
+    expect(hold).not.toHaveBeenCalled();
+    expect(update).not.toHaveBeenCalled();
+    expect(remove).not.toHaveBeenCalled();
+  });
+});

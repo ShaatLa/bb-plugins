@@ -187,8 +187,8 @@ function editBody(text: string) { const lead = /^((?:>.*(?:\n|$))+)\n*/.exec(tex
 // bb's queue row under @dnd-kit sortable: the other rows slide apart to show where the dragged one lands, and the dragged
 // row lifts like bb's (border, shadow).
 type QueueRowHandle = { ref?: (node: HTMLElement | null) => void; props?: Record<string, unknown>; dragging: boolean };
-function SortableRow({ id, lifted = false, children }: { id: string; lifted?: boolean; children: (handle: QueueRowHandle) => ReactNode }) {
-  const { attributes, listeners, isDragging, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({ id });
+function SortableRow({ id, lifted = false, disabled = false, children }: { id: string; lifted?: boolean; disabled?: boolean; children: (handle: QueueRowHandle) => ReactNode }) {
+  const { attributes, listeners, isDragging, setActivatorNodeRef, setNodeRef, transform, transition } = useSortable({ id, disabled });
   // A dropped row waiting for its new send time stays lifted where it was dropped, like a row still being dragged.
   return <li ref={setNodeRef} data-queue-row={id} data-lifted={lifted || undefined} style={{ transform: DndCSS.Translate.toString(transform), transition }} className={`group/dispatch-row relative border-b border-border/35 px-2.5 py-0.5 ${isDragging ? 'opacity-0' : lifted ? 'z-20 rounded-lg border border-border bg-background shadow-lift' : ''}`}>{children({ ref: setActivatorNodeRef, props: { ...attributes, ...listeners }, dragging: isDragging })}</li>;
 }
@@ -266,12 +266,48 @@ export function matchLandings(items: readonly Item[], real: readonly QueueLandin
   return { rows, pending: stand };
 }
 const isScheduled = (row: QueueRow) => !!row.sendAt && row.sendAt > Date.now();
+const displayQueueOrder = (rows: QueueRow[]) => [
+  ...rows.filter(row => !isScheduled(row)),
+  ...rows.filter(isScheduled).sort((a, b) => a.sendAt! - b.sendAt!),
+];
+
+function mergeableQueueRows(rows: QueueRow[]) {
+  return new Set(rows.filter((row, index) =>
+    row.editable && row.initiator === 'user' && !row.originPluginId && row.origin !== 'plugin' &&
+    !row.senderThreadId && !row.systemNotice && row.payload.kind === 'inline' &&
+    !row.groupWithNext && !rows[index - 1]?.groupWithNext && row.waitingOn?.kind !== 'plugin' &&
+    !row.failureReason && ['queued', 'waiting', 'scheduled'].includes(row.state) &&
+    row.content.every(part => part.type === 'text' && !part.visibility) && visibleQueueText(row).trim()
+  ).map(row => row.id));
+}
+
+function mergedQueueInput(earlier: QueueRow, later: QueueRow) {
+  const parts = [earlier, later].map(row => {
+    let text = '';
+    const mentions = row.content.flatMap((part, index) => {
+      if (part.type !== 'text') return [];
+      if (index) text += '\n';
+      const offset = text.length;
+      text += part.text;
+      return part.mentions.map(mention => ({ ...mention, start: mention.start + offset, end: mention.end + offset }));
+    });
+    return { text, mentions };
+  });
+  const first = parts[0]!, second = parts[1]!;
+  const prefix = first.text.replace(/(?:\r?\n[ \t]*)+$/, '') + '\n\n';
+  const suffix = second.text.replace(/^(?:[ \t]*\r?\n)+/, '');
+  const offset = prefix.length - (second.text.length - suffix.length);
+  return [{ type: 'text' as const, text: prefix + suffix, mentions: [
+    ...first.mentions,
+    ...second.mentions.map(mention => ({ ...mention, start: mention.start + offset, end: mention.end + offset })),
+  ] }];
+}
 const RETIME_MINUTES = [3, 5, 10, 20, 40];
 const span = (minutes: number) => minutes < 60 ? `${minutes} min` : `${Math.floor(minutes / 60)} h${minutes % 60 ? ` ${minutes % 60} min` : ''}`;
 // How far the message's own send time moves (or, unscheduled, how soon it will go), not the step from its new neighbour.
 const shift = (row: QueueRow, at: number) => { if (!isScheduled(row)) return `in ${span(Math.max(1, Math.round((at - Date.now()) / 60000)))}`; const minutes = Math.round((at - row.sendAt!) / 60000); return `${minutes < 0 ? '−' : '+'}${span(Math.abs(minutes))}`; };
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-const QueueCard = memo(function QueueCard({ rows, pending = [], sourceName, sourceBrand, waitReason, projectId, edit, onEdit, onFinish, onSend, onDelete, onSchedule, onReorder }: { rows: QueueRow[]; pending?: string[]; sourceName: (row: QueueRow) => string | null; sourceBrand: (row: QueueRow) => { id: string; name: string; icon: string | null } | null; waitReason: (row: QueueRow) => { icon: ReactNode; text: string } | null; projectId?: string | null; edit: QueueEdit | null; onEdit: (row: QueueRow, update?: Partial<QueueEdit>) => void; onFinish: (row: QueueRow, save: boolean) => void; onSend: (row: QueueRow) => void; onDelete: (row: QueueRow) => void; onSchedule: (row: QueueRow, sendAt: number) => void; onReorder: (row: QueueRow, previousQueuedMessageId: string | null, nextQueuedMessageId: string | null) => void }) {
+const QueueCard = memo(function QueueCard({ rows, mergeable, onMerge, merging, pending = [], sourceName, sourceBrand, waitReason, projectId, edit, onEdit, onFinish, onSend, onDelete, onSchedule, onReorder }: { rows: QueueRow[]; mergeable: Set<string>; onMerge: (earlier: QueueRow, later: QueueRow) => void; merging: boolean; pending?: string[]; sourceName: (row: QueueRow) => string | null; sourceBrand: (row: QueueRow) => { id: string; name: string; icon: string | null } | null; waitReason: (row: QueueRow) => { icon: ReactNode; text: string } | null; projectId?: string | null; edit: QueueEdit | null; onEdit: (row: QueueRow, update?: Partial<QueueEdit>) => void; onFinish: (row: QueueRow, save: boolean) => void; onSend: (row: QueueRow) => void; onDelete: (row: QueueRow) => void; onSchedule: (row: QueueRow, sendAt: number) => void; onReorder: (row: QueueRow, previousQueuedMessageId: string | null, nextQueuedMessageId: string | null) => void }) {
   // The bottom fade only hints at rows hidden below; with nothing to scroll it would just shade the last row.
   const list = useRef<HTMLDivElement>(null), [more, setMore] = useState(false);
   const rowNode = (id: string) => list.current?.querySelector<HTMLElement>(`[data-queue-row="${id}"]`) ?? null;
@@ -284,7 +320,7 @@ const QueueCard = memo(function QueueCard({ rows, pending = [], sourceName, sour
   useEffect(() => setOrder(null), [ids]);
   if (order) rows = [...rows].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   // Scheduled messages line up by send time after the ones that go as soon as the thread is free.
-  rows = [...rows.filter(row => !isScheduled(row)), ...rows.filter(isScheduled).sort((a, b) => a.sendAt! - b.sendAt!)];
+  rows = displayQueueOrder(rows);
   // A row dropped among scheduled ones is held at its drop place while the owner picks a time, and after Yes until the new
   // time arrives (then the time sort keeps it there); Cancel lets it go back.
   const [retime, setRetime] = useState<{ row: QueueRow; options: { minutes: number; at: number }[] } | null>(null), [retimeMenu, setRetimeMenu] = useState(false);
@@ -306,6 +342,28 @@ const QueueCard = memo(function QueueCard({ rows, pending = [], sourceName, sour
     const timer = setTimeout(release, 8000); // the new time never came (the update failed): let the row go back
     return () => clearTimeout(timer);
   }, [held, retime, heldRow, heldSince]);
+  const [mergeSource, setMergeSource] = useState<string | null>(null);
+  const cancelMerge = () => setMergeSource(null);
+  const activeMergeSource = rows.find(row => row.id === mergeSource && mergeable.has(row.id));
+  const choosingMerge = !!activeMergeSource && !collapsed;
+  useEffect(() => {
+    if (mergeSource && !choosingMerge) setMergeSource(null);
+  }, [mergeSource, choosingMerge]);
+  useEffect(() => {
+    if (!choosingMerge) return;
+    const escape = (event: KeyboardEvent) => {
+      if (event.key === 'Escape') { event.preventDefault(); setMergeSource(null); }
+    };
+    window.addEventListener('keydown', escape);
+    return () => window.removeEventListener('keydown', escape);
+  }, [choosingMerge]);
+  const pickMergeTarget = (row: QueueRow, index: number) => {
+    if (!activeMergeSource || row.id === activeMergeSource.id) { cancelMerge(); return; }
+    cancelMerge();
+    if (rows.indexOf(activeMergeSource) < index) onMerge(activeMergeSource, row);
+    else onMerge(row, activeMergeSource);
+  };
+  const mergeAvailable = !edit && !later && !held && !merging && rows.filter(row => mergeable.has(row.id)).length > 1;
   const sensors = useSensors(useSensor(PointerSensor, { activationConstraint: { distance: 4 } }));
   const [draggedId, setDraggedId] = useState<string | null>(null);
   // Dropping a message among scheduled ones moves it in time, not in the queue: the owner confirms a new send time
@@ -338,16 +396,25 @@ const QueueCard = memo(function QueueCard({ rows, pending = [], sourceName, sour
     const brand = sourceBrand(row), shown = landsInChat(row) ? queueText : unlabel(queueText), source = brand ? null : sourceName(row), files = row.content.filter(part => part.type !== 'text').length;
     if (!overlay && edit?.id === row.id) return <li key={row.id} data-queued-message-inline-editor className="relative z-10 border-b border-border/35 px-2.5 py-1"><div className="mb-1.5 flex min-h-7 items-center gap-1.5 pl-1 text-xs text-subtle-foreground"><Icon name="Edit" aria-hidden className="size-3.5 shrink-0" /><span>Editing queued message {index + 1}</span><button type="button" aria-label="Stop editing queued message" className={`answers-hit ${action} ml-auto size-6`} onClick={() => onFinish(row, false)}><Icon name="X" aria-hidden className="size-3" /></button></div><Composer editMode label="Edit queued message" sendLabel="Confirm queued message edit" placeholder="Ask for a follow-up…" autoFocus value={editBody(edit.text).body} onChange={text => { const { quote } = editBody(edit.text); onEdit(row, { text: quote ? `${quote}\n\n${text}` : text }); }} header={editBody(edit.text).quote && <div className="px-4 pt-3"><div className="max-h-32 overflow-auto border-l-2 border-border-seam pl-2 text-sm text-muted-foreground [&_*]:text-muted-foreground [&_p]:m-0"><Markdown content={editBody(edit.text).quote.replace(/^>[ \t]?/gm, '')} /></div></div>} attachments={edit.files} onAttachments={update => onEdit(row, { files: update(edit.files) })} projectId={projectId} onSend={() => onFinish(row, true)} onCancel={() => onFinish(row, false)} /></li>;
     const content = (handle: QueueRowHandle) => (
-      <div className="flex items-center gap-1.5"><button type="button" ref={handle.ref} {...handle.props} aria-label={`Reorder queued message ${index + 1}`} className={`answers-hit ${action} cursor-grab touch-none active:cursor-grabbing`} onKeyDown={event => { if (event.key === 'ArrowUp' && index > 0) { event.preventDefault(); place(row, index - 1); } if (event.key === 'ArrowDown' && index < rows.length - 1) { event.preventDefault(); place(row, index + 1); } }}><Icon name="DragDropVertical" aria-hidden className={`size-3.5 shrink-0 opacity-60 transition-opacity group-hover/dispatch-row:opacity-100 focus:opacity-100 ${handle.dragging ? 'opacity-100' : ''}`} /></button>
+      <div className="flex items-center gap-1.5"><button type="button" ref={handle.ref} {...handle.props} disabled={choosingMerge || merging} aria-label={`Reorder queued message ${index + 1}`} className={`answers-hit ${action} cursor-grab touch-none active:cursor-grabbing`} onKeyDown={event => { if (event.key === 'ArrowUp' && index > 0) { event.preventDefault(); place(row, index - 1); } if (event.key === 'ArrowDown' && index < rows.length - 1) { event.preventDefault(); place(row, index + 1); } }}><Icon name="DragDropVertical" aria-hidden className={`size-3.5 shrink-0 opacity-60 transition-opacity group-hover/dispatch-row:opacity-100 focus:opacity-100 ${handle.dragging ? 'opacity-100' : ''}`} /></button>
         <div className="min-w-0 flex-1 py-1.5"><div className="flex min-w-0 items-center gap-1">{brand && <span role="img" aria-label={`From ${brand.name}`} title={`From ${brand.name}`} className="inline-flex shrink-0"><PluginIcon pluginId={brand.id} icon={brand.icon} className="size-3.5 shrink-0 text-muted-foreground" /></span>}{(() => { const parts = quoteSegments(shown), quote = parts.filter(part => part.quote).map(part => part.text).join(' '), body = parts.filter(part => !part.quote).map(part => part.text).join('\n');
           // A quoted reply gets its quote and its own text on separate lines, so the message is not cut off behind the quote.
           return retryTitle ? <div className={`min-w-0 flex-1 ${queuePreview}`} title={retryTitle}>{retryTitle}</div> : row.systemNotice ? <div data-queued-message-system-notice className={`flex min-w-0 flex-1 items-center gap-1.5 overflow-hidden ${failedNotice ? 'font-medium text-destructive' : 'text-foreground'}`} title={noticeText(row.systemNotice)}><Icon name={noticeIcons[row.systemNotice.kind]} className={`size-3.5 shrink-0 ${failedNotice ? 'text-destructive' : 'text-muted-foreground'}`} aria-hidden /><span className="block min-w-0 truncate !text-xs !leading-4">{noticeText(row.systemNotice)}</span></div> : quote && body ? <div className="min-w-0 flex-1" title={queueText}><div className={`${queuePreview.replace('text-foreground', 'text-muted-foreground')} border-l-2 border-surface-selected-border pl-2`}><Markdown content={quote} /></div><div className={`mt-0.5 ${queuePreview}`}><Markdown content={body} /></div></div> : <div className={`min-w-0 flex-1 ${queuePreview}`} title={queueText}><Markdown content={shown} /></div>; })()}{files > 0 && <span data-queued-message-attachment role="img" aria-label={files === 1 ? '1 attachment' : `${files} attachments`} className="ml-auto inline-flex shrink-0 items-center gap-0.5 text-2xs text-subtle-foreground opacity-70 transition-opacity group-hover/dispatch-row:opacity-0 group-focus-within/dispatch-row:opacity-0"><Icon name="FileAttachment" aria-hidden className="size-3.5" /><span aria-hidden>{files}</span></span>}</div>{wait && <div className={`mt-0.5 flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-2xs ${failed ? 'font-medium text-destructive' : 'text-subtle-foreground'}`} title={wait.text}>{wait.icon}<span className="min-w-0 truncate">{wait.text}</span></div>}{(source || scheduled) && <div className="mt-0.5 flex min-w-0 items-center gap-1 overflow-hidden whitespace-nowrap text-2xs text-subtle-foreground">{source && <><span className="inline-flex min-w-0 max-w-[40%] shrink-0 items-center gap-1"><span className="shrink-0">From</span><span className="min-w-0 truncate">{source}</span></span>{scheduled && <span className="shrink-0">·</span>}</>}{scheduled && <span className="flex min-w-0 items-center gap-1"><Icon name="TimeSchedule" aria-hidden className="size-3 shrink-0" /><span className="truncate">Scheduled for {new Date(row.sendAt!).toLocaleString('en-GB', { day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit', hour12: false })}</span><span className="shrink-0 tabular-nums">· in {relative}</span></span>}</div>}</div>
-        <div className="pointer-events-none absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center bg-surface-raised-solid opacity-0 before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-4 before:bg-gradient-to-r before:from-transparent before:to-surface-raised-solid before:content-[''] group-hover/dispatch-row:pointer-events-auto group-hover/dispatch-row:opacity-100 group-focus-within/dispatch-row:pointer-events-auto group-focus-within/dispatch-row:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100"><button type="button" className={action} aria-label={`Send queued message ${index + 1} now`} onClick={() => onSend(row)}><Icon name="Sent" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Edit queued message ${index + 1}`} onClick={() => onEdit(row)}><Icon name="Edit" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Change when queued message ${index + 1} sends`} onClick={() => { setLater(row.id); setDate(row.sendAt ? localInput(row.sendAt) : ''); }}><Icon name="Calendar" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Delete queued message ${index + 1}`} onClick={() => onDelete(row)}><Icon name="Trash2" aria-hidden className="size-4" /></button></div>
+        {!choosingMerge && !merging && <div className="pointer-events-none absolute right-2.5 top-1/2 flex -translate-y-1/2 items-center bg-surface-raised-solid opacity-0 before:pointer-events-none before:absolute before:inset-y-0 before:right-full before:w-4 before:bg-gradient-to-r before:from-transparent before:to-surface-raised-solid before:content-[''] group-hover/dispatch-row:pointer-events-auto group-hover/dispatch-row:opacity-100 group-focus-within/dispatch-row:pointer-events-auto group-focus-within/dispatch-row:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100">
+          {mergeAvailable && mergeable.has(row.id) && <button type="button" className={`${action} w-auto px-1.5 text-xs`} title="Merge with another queued message" aria-label={`Merge queued message ${index + 1}`} onClick={() => setMergeSource(row.id)}>Merge</button>}
+          <button type="button" className={action} aria-label={`Send queued message ${index + 1} now`} onClick={() => onSend(row)}><Icon name="Sent" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Edit queued message ${index + 1}`} onClick={() => onEdit(row)}><Icon name="Edit" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Change when queued message ${index + 1} sends`} onClick={() => { setLater(row.id); setDate(row.sendAt ? localInput(row.sendAt) : ''); }}><Icon name="Calendar" aria-hidden className="size-4" /></button><button type="button" className={action} aria-label={`Delete queued message ${index + 1}`} onClick={() => onDelete(row)}><Icon name="Trash2" aria-hidden className="size-4" /></button></div>}
       </div>
     );
     if (overlay) return <div data-queue-drag-overlay={row.id} aria-hidden="true" inert className="relative h-full rounded-lg border border-border bg-background px-2.5 py-0.5 opacity-90 shadow-lift">{content({dragging: true})}</div>;
-    return <SortableRow key={row.id} id={row.id} lifted={retime?.row.id === row.id}>{handle => <>
+    return <SortableRow key={row.id} id={row.id} lifted={retime?.row.id === row.id} disabled={choosingMerge || merging}>{handle => <>
       {content(handle)}
+      {choosingMerge && mergeable.has(row.id) && (
+        <button type="button"
+          className={`answers-hit absolute inset-0 w-full rounded-md border border-transparent focus-visible:border-ring ${mergeSource === row.id ? 'bg-state-hover/35 outline outline-1 -outline-offset-1 outline-border' : 'hover:bg-state-hover/50'}`}
+          aria-label={mergeSource === row.id ? 'Cancel merge from this message' : `Merge with queued message ${index + 1}`}
+          onClick={() => pickMergeTarget(row, index)}
+        />
+      )}
       {retime?.row.id === row.id && <RowPopover anchor={rowNode(row.id)} label="Change send time" className="w-60" onClose={() => { setRetime(null); release(); }}>
         <p className="px-1 text-sm text-foreground">Change send time?</p>
         <div className="flex justify-end gap-1"><Button size="sm" variant="ghost" onClick={() => { setRetime(null); release(); }}>Cancel</Button>
@@ -360,6 +427,12 @@ const QueueCard = memo(function QueueCard({ rows, pending = [], sourceName, sour
   const dragIndex = rows.findIndex(row => row.id === draggedId);
   return <section aria-label="Queued messages" className={`relative z-10 flex min-h-0 flex-col overflow-hidden rounded-xl border border-border bg-surface-raised-solid shadow-lift ${collapsed ? 'mb-1' : '-mb-[11px] rounded-b-none border-b-0 pb-3'}`}>
     <header className="shrink-0"><button type="button" aria-label="Toggle queued messages" aria-expanded={!collapsed} className="answers-hit flex min-h-8 w-full min-w-0 cursor-pointer items-center gap-1.5 px-3 py-1.5 text-xs text-foreground hover:bg-state-hover focus-visible:bg-state-hover" onClick={() => setCollapsed(!collapsed)}><span>Queue</span><span className="ml-auto mr-px flex w-6 shrink-0 items-center justify-center"><span className="inline-flex h-4 min-w-4 items-center justify-center rounded-full bg-surface-recessed px-1 text-2xs leading-none tabular-nums text-subtle-foreground">{rows.length + pending.length}</span></span></button></header>
+    {!collapsed && (choosingMerge || merging) && (
+      <div className="flex items-center justify-between gap-2 border-b border-border/35 px-3 py-1 text-xs text-muted-foreground">
+        <span role="status">{merging ? 'Merging queued messages…' : `Message ${rows.indexOf(activeMergeSource!) + 1} selected. Choose another text message without attachments.`}</span>
+        {choosingMerge && <Button size="sm" variant="ghost" onClick={cancelMerge}>Cancel</Button>}
+      </div>
+    )}
     {!collapsed && <><div className="relative min-h-0 flex-1"><div ref={list} onScroll={measure} className="max-h-64 min-w-0 overflow-y-auto overflow-x-hidden overscroll-contain"><DndContext sensors={sensors} modifiers={[keepInList]} onDragStart={({active}) => setDraggedId(String(active.id))} onDragCancel={() => setDraggedId(null)} onDragEnd={drop}><SortableContext items={rows.map(row => row.id)} strategy={verticalListSortingStrategy}><ul className="group/queue pt-1">{rows.map((row, index) => renderRow(row, index))}{pending.map((text, index) => <li key={`pending:${index}`} data-queue-pending className="border-b border-border/35 px-2.5 py-0.5 opacity-60"><div className="flex items-center gap-1.5"><span aria-hidden className="size-7 shrink-0" /><div className={`min-w-0 flex-1 py-1.5 ${queuePreview}`} title={text}><Markdown content={text} /></div></div></li>)}</ul></SortableContext>
       {/* A viewport-positioned overlay shares the collision rect, while the source retains its space in the list. */}
       <DragOverlay adjustScale={false} dropAnimation={null} style={{pointerEvents:'none'}}>{dragIndex >= 0 ? renderRow(rows[dragIndex]!, dragIndex, true) : null}</DragOverlay>
@@ -877,6 +950,70 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     catch (error) { if (!(goneIsDone && (error as { status?: number }).status === 404)) setQueueError(errorText(error)); }
     finally { setQueueVersion(n => n + 1); }
   }
+  const [queueEdit, setQueueEdit] = useState<QueueEdit | null>(null);
+  const editHold = useRef<{ threadId: string; queuedMessageId: string } | null>(null), editLease = useRef(120000);
+  const editOpening = useRef(false), editReleasing = useRef(false);
+  const [merging, setMerging] = useState(false);
+  const mergeInFlight = useRef(false);
+  async function mergeQueueRows(earlier: QueueRow, later: QueueRow) {
+    if (mergeInFlight.current || earlier.threadId !== selected || later.threadId !== selected) return;
+    if (editHold.current || editOpening.current || editReleasing.current) {
+      setQueueError('Finish editing the queued message before merging.');
+      return;
+    }
+    mergeInFlight.current = true;
+    setMerging(true);
+    const threadId = earlier.threadId;
+    const messages = sdk.threads.queuedMessages;
+    const first = { threadId, queuedMessageId: earlier.id };
+    const second = { threadId, queuedMessageId: later.id };
+    const holds: { target: typeof first; expiresAt: number }[] = [];
+    try {
+      await queueAction(async () => {
+        let saved = false;
+        try {
+          for (const target of [first, second]) {
+            const requestedAt = Date.now();
+            const { leaseMs } = await messages.experimental_holdForEdit(target);
+            holds.push({ target, expiresAt: requestedAt + leaseMs });
+          }
+          const current = await messages.list({ threadId });
+          const eligible = mergeableQueueRows(current);
+          const pair = displayQueueOrder(current).filter(row => row.id === earlier.id || row.id === later.id);
+          const [currentEarlier, currentLater] = pair;
+          if (!currentEarlier || !currentLater || currentEarlier.id !== earlier.id || currentLater.id !== later.id ||
+              currentEarlier.updatedAt !== earlier.updatedAt || currentLater.updatedAt !== later.updatedAt ||
+              !eligible.has(earlier.id) || !eligible.has(later.id)) {
+            throw new Error('The selected messages changed or are no longer available to merge.');
+          }
+          if (holds.some(hold => Date.now() >= hold.expiresAt)) throw new Error('The merge hold expired. Try again.');
+          await messages.update({
+            ...first,
+            expectedUpdatedAt: currentEarlier.updatedAt,
+            input: mergedQueueInput(currentEarlier, currentLater),
+          });
+          saved = true;
+
+          // bb deletes by ID only. Make this the last read before delete to narrow the race with a concurrent edit.
+          const latest = await messages.list({ threadId });
+          const latestLater = latest.find(row => row.id === later.id);
+          if (!latestLater || latestLater.updatedAt !== currentLater.updatedAt || !mergeableQueueRows(latest).has(later.id)) {
+            throw new Error('The later message changed or left the queue.');
+          }
+          if (Date.now() >= holds[1]!.expiresAt) throw new Error('The hold on the later message expired.');
+          await messages.delete(second);
+        } catch (error) {
+          if (saved) throw new Error(`The earlier message was updated. The later message could not be removed: ${errorText(error)}`);
+          throw error;
+        } finally {
+          await Promise.allSettled(holds.map(async ({ target }) => messages.experimental_releaseEditHold(target)));
+        }
+      });
+    } finally {
+      mergeInFlight.current = false;
+      setMerging(false);
+    }
+  }
   async function deleteQueueRow(row: QueueRow) {
     const target = { threadId:row.threadId, queuedMessageId:row.id };
     const update = (status: 'pending' | 'checking' | 'done') => {
@@ -892,9 +1029,14 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       update('done');
     });
   }
-  const [queueEdit, setQueueEdit] = useState<QueueEdit | null>(null);
-  const editHold = useRef<{ threadId: string; queuedMessageId: string } | null>(null), editLease = useRef(120000);
-  const releaseEditHold = async () => { const target = editHold.current; editHold.current = null; if (target) await sdk.threads.queuedMessages.experimental_releaseEditHold(target); };
+  const releaseEditHold = async () => {
+    const target = editHold.current;
+    if (!target) return;
+    editHold.current = null;
+    editReleasing.current = true;
+    try { await sdk.threads.queuedMessages.experimental_releaseEditHold(target); }
+    finally { editReleasing.current = false; }
+  };
   useEffect(() => () => { void releaseEditHold(); }, [selected]);
   // bb's edit hold is a lease (2 min); bb's own editor renews it every quarter lease, so a long edit never dispatches mid-way.
   useEffect(() => {
@@ -923,7 +1065,21 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   }
   const queueFiles = (row: typeof queue[number]): Attachment[] => row.content.flatMap(part => part.type === 'localImage' ? [{ type: 'localImage', path: part.path, name: part.path.split('/').at(-1) || 'Image', ...(part.sourceProjectId ? { sourceProjectId: part.sourceProjectId } : {}) }] as Attachment[] : part.type === 'localFile' ? [{ type: 'localFile', path: part.path, name: part.name || part.path.split('/').at(-1) || 'File', ...(part.mimeType ? { mimeType: part.mimeType } : {}), ...(part.sizeBytes ? { sizeBytes: part.sizeBytes } : {}), ...(part.sourceProjectId ? { sourceProjectId: part.sourceProjectId } : {}) }] as Attachment[] : []);
   // bb holds a queued row while it is edited so it cannot dispatch mid-edit; every exit path releases the hold.
-  async function startQueueEdit(row: typeof queue[number]) { try { const target = { threadId: row.threadId, queuedMessageId: row.id }; const { leaseMs } = await sdk.threads.queuedMessages.experimental_holdForEdit(target); if (leaseMs > 0) editLease.current = leaseMs; editHold.current = target; setQueueEdit({ id: row.id, text: queueText(row), files: queueFiles(row), model: row.model, reasoningLevel: row.reasoningLevel as QueueEdit['reasoningLevel'], serviceTier: row.serviceTier as QueueEdit['serviceTier'], permissionMode: row.permissionMode }); } catch (e) { setQueueError(errorText(e)); } }
+  async function startQueueEdit(row: QueueRow) {
+    if (mergeInFlight.current || editHold.current || editOpening.current || editReleasing.current) return;
+    editOpening.current = true;
+    try {
+      const target = { threadId: row.threadId, queuedMessageId: row.id };
+      const { leaseMs } = await sdk.threads.queuedMessages.experimental_holdForEdit(target);
+      editHold.current = target;
+      if (selectedRef.current !== row.threadId) { await releaseEditHold(); return; }
+      if (leaseMs > 0) editLease.current = leaseMs;
+      setQueueEdit({ id: row.id, text: queueText(row), files: queueFiles(row), model: row.model,
+        reasoningLevel: row.reasoningLevel as QueueEdit['reasoningLevel'], serviceTier: row.serviceTier as QueueEdit['serviceTier'],
+        permissionMode: row.permissionMode });
+    } catch (e) { setQueueError(errorText(e)); }
+    finally { editOpening.current = false; }
+  }
   async function finishQueueEdit(row: typeof queue[number], save: boolean) {
     const target = { threadId: row.threadId, queuedMessageId: row.id }, text = queueEdit?.text ?? '', files = queueEdit?.files ?? [];
     setQueueEdit(null);
@@ -1236,7 +1392,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const searchControls = <div className="relative flex min-w-0 items-center gap-1"><Button size="sm" variant="ghost" className="text-xs" aria-label="Full transcript" {...{ title: "Full transcript" }} onClick={openTranscript}><Icon name="FileText" aria-hidden /></Button>{search && <input aria-label="Search conversation" autoFocus className="w-32 min-w-0 rounded border border-border-seam bg-background px-2 text-sm max-[639px]:min-w-0 max-[639px]:w-20" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setSearch(false); setQuery(''); setOlder(false); } }} />}{search && query.trim() && <div role="listbox" aria-label="Search results" className="absolute right-3 top-full z-10 max-h-64 w-72 overflow-auto rounded border border-border-seam bg-background shadow-lg">{searchError && <p role="alert">{searchError}</p>}{matches.map(match => <button key={match.id} role="option" aria-selected={false} className="answers-hit block w-full border-b border-border-seam p-2 text-left text-xs hover:bg-state-hover" onClick={() => { jumpTo(match.id); setSearch(false); }}>{(match.answer || match.question).slice(0, 160)} <time className="block text-muted-foreground">{new Date(match.updatedAt).toLocaleDateString()}</time></button>)}</div>}{selected && <ConversationOutline key={selected} threadId={selected} onJump={seq => jumpTo(`seq:${seq}`)} />}<Button size="sm" variant="ghost" aria-label="Search conversation" {...{ title: `Search conversation (${chatShortcut('f')})` }} aria-pressed={search} onClick={() => { setSearch(!search); setOlder(false); }}><Icon name="Search" aria-hidden /></Button></div>;
   const headerTitle = selected && <><ThreadHeader thread={openThread} parent={sidebarThreads.find(thread => thread.id === openThread?.parentThreadId)} title={current?.threadTitle ?? 'Untitled thread'} onSelect={setSelected} actionsTarget={mergedHeader ? toolbarTargets!.actions : null} trailing={mergedHeader ? undefined : searchControls} /></>;
   const mobileHeader = selected && (mergedHeader ? <>{createPortal(headerTitle, toolbarTargets!.title!)}{createPortal(searchControls, toolbarTargets!.search!)}</> : <div ref={headerRef} className="sticky top-0 z-[2] flex items-center gap-2.5 border-b border-border-seam bg-background px-4 py-2"><Button size="sm" variant="ghost" className="min-[640px]:hidden" aria-label="Back" onClick={() => setSelected(undefined)}><Icon name="ArrowLeft" aria-hidden /></Button>{headerTitle}</div>);
-  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
+  const queueCard = useMemo(() => (<QueueCard rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }))} />), [queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
   // Activity uses display:none, so restore the offset before the first visible paint.
   const keptTop = useRef<number | null>(null);
   useLayoutEffect(() => {
