@@ -3,6 +3,7 @@ import { CurrentState } from "./current-state";
 import { PlanCard } from "../plan/card.js";
 import { useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll.js";
 import { ActivityStatus } from "./activity-status.js";
+import type { RoleAvailability } from "../../session-roles/guidance";
 import { TaskSessions } from "./sessions.js";
 import { QueueBlock } from "./queue-block.js";
 import { ScheduleBlock } from "./schedule-block.js";
@@ -422,7 +423,7 @@ function TaskDetail({
   const generationRef = useRef(generation);
   generationRef.current = generation;
   const threadsGeneration = useRef(generation);
-  const threads = useTasksQuery<TaskThread[]>(
+  const threads = useTasksQuery<(TaskThread & { roleAvailability?: RoleAvailability })[]>(
     async (query, publish) => {
       // Captured on entry, before any await, so an older overlapping read cannot record a newer generation.
       const coveredByRefresh = threadsGeneration.current !== generationRef.current;
@@ -430,7 +431,8 @@ function TaskDetail({
       const startedWithThreads = hasThreadsRef.current && !coveredByRefresh;
       const cached = await query.call("listTaskThreads", { taskId: task.id, reconcile: false });
       publish(cached.taskThreads);
-      const list = (await query.call("listTaskThreads", { taskId: task.id })).taskThreads;
+      const reconciled = await query.call("listTaskThreads", { taskId: task.id, roleAvailability: true });
+      const list = reconciled.taskThreads.map((thread) => ({ ...thread, roleAvailability: reconciled.roleAvailability?.[thread.threadId] ?? ("unknown" as const) }));
       if (startedWithThreads) reloadedWithThreads.current.add(list);
       return list;
     },

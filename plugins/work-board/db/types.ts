@@ -48,6 +48,7 @@ export interface Project {
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   requireRecapApproval?: ProjectContract["requireRecapApproval"];
+  sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
   planning?: ProjectContract["planning"];
   planFlagsInitialized?: boolean;
   planningChangedAt?: ProjectContract["planningChangedAt"];
@@ -209,6 +210,7 @@ export interface UpdateProjectInput {
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   requireRecapApproval?: ProjectContract["requireRecapApproval"];
+  sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
   planning?: ProjectContract["planning"];
   name?: string;
   prefix?: string;

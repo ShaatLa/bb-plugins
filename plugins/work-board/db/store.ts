@@ -16,7 +16,7 @@ import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, Revie
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
 import { exemptionViews, exemptStatuses, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -113,6 +113,7 @@ interface ProjectRow {
   steer_reviewer_verdicts: string;
   plan_exemption_policy: string;
   require_recap_approval: string;
+  session_role_instructions: string | null;
   planning: string | null;
   plan_flags_initialized: number;
   planning_changed_at: string | null;
@@ -436,6 +437,7 @@ function projectFromRow(row: ProjectRow): Project {
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
     planExemptionPolicy: planExemptionPolicySchema.parse(row.plan_exemption_policy ?? "off"),
     requireRecapApproval: archiveSettingSchema.parse(row.require_recap_approval ?? "off"),
+    ...(row.session_role_instructions == null ? {} : { sessionRoleInstructions: row.session_role_instructions }),
     planning: planningSchema.parse(row.planning ?? "off"),
     planFlagsInitialized: row.plan_flags_initialized === 1,
     planningChangedAt: row.planning_changed_at,
@@ -1003,6 +1005,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         id,
       );
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
+      if (input.sessionRoleInstructions !== undefined) {
+        const instructions = sessionRoleInstructionsSchema.parse(input.sessionRoleInstructions);
+        assertNoSecrets(instructions ?? undefined, "session role instructions");
+        db.prepare<[string | null, string]>("UPDATE projects SET session_role_instructions = ? WHERE id = ?").run(instructions, id);
+      }
       if (input.requireRecapApproval !== undefined) db.prepare<[string, string]>("UPDATE projects SET require_recap_approval = ? WHERE id = ?").run(archiveSettingSchema.parse(input.requireRecapApproval), id);
 
       const ids = new Set(statuses.map((status) => status.id));

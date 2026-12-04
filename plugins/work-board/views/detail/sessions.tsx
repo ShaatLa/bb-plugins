@@ -11,11 +11,14 @@ import type { DelegationRpcContract } from "../../delegate/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useTasksQuery } from "../../shell/data.js";
 
+import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../session-roles/guidance";
+
 const REACTIVATE = "__reactivate-lead";
 const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : label);
+const noRoleLabel = (availability?: RoleAvailability) => availability ? rolelessLabel(availability) : "No role";
 
 /** The role of one attached session, set from the project's roles; a role removed from them stays visible, marked, until corrected. */
-function RolePicker({ task, thread, roles, onError }: { task: Task; thread: TaskThread; roles: { key: string; label: string }[]; onError: (message: string | null) => void }) {
+function RolePicker({ task, thread, roles, onError }: { task: Task; thread: TaskThread & { roleAvailability?: RoleAvailability }; roles: { key: string; label: string }[]; onError: (message: string | null) => void }) {
   const rpc = useRpc<DelegationRpcContract>();
   const [busy, setBusy] = useState(false);
   const retired = thread.role !== null && !roles.some((role) => role.key === thread.role);
@@ -29,7 +32,7 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
   return (
     <select aria-label={`Role of ${thread.title || thread.threadId}`} value={thread.role ?? ""} disabled={busy || Boolean(task.archivedAt)} onChange={(event) => void change(event.target.value)}
       className="h-5 max-w-28 shrink-0 rounded border border-border bg-background px-1 text-xs">
-      <option value="">No role</option>
+      <option value="">{noRoleLabel(thread.roleAvailability)}</option>
       {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
       {/* The slot's holder reads Active lead and a replaced lead Former lead, from the stored fact: there is no second, plain Lead badge. */}
       {roles.map((role) => <option key={role.key} value={role.key}>{role.key === thread.role ? roleLabel(thread, role.label) : role.label}</option>)}
@@ -39,17 +42,19 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
 }
 
 /** The task's linked sessions in their own card, between the status card and the pause. */
-export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds }: { task: Task; threads: TaskThread[]; pullRequests?: TaskPullRequest[]; unavailableThreadIds: string[] }) {
+export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds }: { task: Task; threads: (TaskThread & { roleAvailability?: RoleAvailability })[]; pullRequests?: TaskPullRequest[]; unavailableThreadIds: string[] }) {
   const openThread = useOpenThread();
   const [choosing, setChoosing] = useState(false);
   const [roleError, setRoleError] = useState<string | null>(null);
   const catalog = useTasksQuery((client) => client.call("getSessionRoles", { projectId: task.projectId }), ["projects:changed"], [task.projectId]);
   // History of leads whose link cleanup removed (archived, deleted, missing, released): a stored read, since the thread list above already reconciled.
   const retired = useTasksQuery(async (client) => (await client.call("listTaskThreads", { taskId: task.id, reconcile: false })).retiredLeads ?? [], ["threads:changed"], [task.id], { relevantTaskIds: [task.id] });
+  const needsRole = threads.filter((thread) => thread.role === null && thread.roleAvailability === "live").length;
   return (
     <section aria-label="Sessions" className="mb-2 rounded-md border border-border px-3 py-2 text-xs">
       <div className="flex items-center gap-2">
         <span className="text-muted-foreground">Sessions</span>
+        {needsRole ? <span className="text-muted-foreground">{rolelessSummary(needsRole)}</span> : null}
         {/* The add icon sits on the header's right edge, as the pause card puts its end time. */}
         <span className="ml-auto flex items-center">
           {!task.archivedAt ? <IconButton label="Send to another thread" icon="Plus" onClick={() => setChoosing(true)} /> : null}
@@ -61,7 +66,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
         return <div key={thread.threadId} data-thread-status={thread.liveStatus} className={cn("rounded py-1", thread.liveStatus === "failed" && "border border-destructive/60 bg-destructive/5 px-1 text-destructive")}>
           <div className="flex min-w-0 items-center gap-1">
             <span className={cn("flex shrink-0 items-center gap-1", meta.textClassName)}><span aria-hidden className={cn("size-1.5 rounded-full", meta.dotClassName)} />{meta.label}</span>
-            {catalog.data ? <RolePicker task={task} thread={thread} roles={catalog.data.roles} onError={setRoleError} /> : thread.role ? <span className="shrink-0 text-muted-foreground">{roleLabel(thread, thread.role)}</span> : null}
+            {catalog.data ? <RolePicker task={task} thread={thread} roles={catalog.data.roles} onError={setRoleError} /> : <span className="shrink-0 text-muted-foreground">{thread.role ? roleLabel(thread, thread.role) : noRoleLabel(thread.roleAvailability)}</span>}
             <button type="button" title={title} aria-label={`Open thread ${title}`} className="min-w-0 flex-1 truncate text-left hover:underline" onClick={() => openThread(thread.threadId)}>{title}</button>
             <ThreadPullRequestPill pullRequest={pullRequests?.find((pr) => pr.threadIds.includes(thread.threadId))} unavailable={unavailableThreadIds.includes(thread.threadId)} />
           </div>

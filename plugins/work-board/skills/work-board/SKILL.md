@@ -27,6 +27,7 @@ For task dispatch and execution presets, read
 
    Read in text mode; use `--json` only when output feeds a script or another
    command. Start with `bb work-board show ABC-12 --brief` before any comments.
+   After start, that read shows your role on the card. See [Session roles](references/threads.md#session-roles).
    It includes Current state, full open questions and compact answered questions.
    Omission hints name commands for comments, evidence, full questions/history
    (`question list ABC-12`) and per-check PR details (`show ABC-12 --json --comments 0`). JSON puts

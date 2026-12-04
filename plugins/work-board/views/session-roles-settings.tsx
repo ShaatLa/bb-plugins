@@ -4,6 +4,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { cn } from "@/lib/utils";
 import { DEFAULT_SESSION_ROLES, MAX_SESSION_ROLES, reorderRoles, roleKeySchema, type SessionRole } from "../shared/session-roles.js";
+import { sessionRoleInstructionsSchema } from "../shared/project-settings";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { SettingsCard, useSaveStatus } from "./settings-card.js";
 
@@ -13,10 +14,19 @@ const sameRoles = (a: readonly SessionRole[], b: readonly SessionRole[]) => JSON
  * The project's session roles: the roles a session can hold on a card. Keys are stable and never edited, a label can change, and removing a
  * role retires it for new assignments without touching the sessions that hold it. The owner saves here; the project's manager uses the CLI or RPC.
  */
-export function SessionRolesSettings({ projectId }: { projectId: string }) {
+export function SessionRolesSettings({ projectId, instructions, onSaved }: { projectId: string; instructions: string; onSaved?: () => void }) {
   const rpc = useTasksRpc();
   const query = useTasksQuery((client) => client.call("getSessionRoles", { projectId }), ["projects:changed"], [projectId]);
   const saving = useSaveStatus();
+  const [instructionDraft, setInstructionDraft] = useState<{ value: string; base: string } | null>(null);
+  const instructionText = instructionDraft?.value ?? instructions;
+  const instructionError = !sessionRoleInstructionsSchema.safeParse(instructionText).success;
+  const instructionsMoved = instructionDraft != null && instructionDraft.base !== instructions;
+  const saveInstructions = () => saving.track(async () => {
+    await rpc.call("updateProject", { projectId, sessionRoleInstructions: instructionText });
+    setInstructionDraft(null);
+    onSaved?.();
+  }, undefined, "role instructions");
   // The catalog as it was loaded (`base`, at `revision`) and the owner's edits of it: a save is checked against that revision, never a newer one.
   const [draft, setDraft] = useState<{ roles: SessionRole[]; base: SessionRole[]; revision: number } | null>(null);
   const [newKey, setNewKey] = useState("");
@@ -111,6 +121,16 @@ export function SessionRolesSettings({ projectId }: { projectId: string }) {
         <Button size="sm" variant="outline" className="h-7" disabled={!newKey || !newLabel.trim() || keyError !== null || roles.length >= MAX_SESSION_ROLES}
           onClick={() => { edit([...roles, { key: newKey, label: newLabel.trim() }]); setNewKey(""); setNewLabel(""); }}>Add role</Button>
         {keyError ? <span role="alert" className="text-destructive">{keyError}</span> : null}
+      </div>
+      <div className="space-y-2 border-t border-border pt-3">
+        <label className="block text-xs" htmlFor={`role-instructions-${projectId}`}>Project role guidance</label>
+        <p className="text-xs text-muted-foreground">Optional guidance shown with card roles (1,000 UTF-8 bytes).</p>
+        <textarea id={`role-instructions-${projectId}`} rows={3} className="w-full rounded border border-border bg-background px-2 py-1 text-xs"
+          value={instructionText} disabled={saving.busy} onChange={(event) => setInstructionDraft({ value: event.target.value, base: instructionDraft?.base ?? instructions })} />
+        {instructionError ? <p role="alert" className="text-xs text-destructive">Use at most 1,000 UTF-8 bytes.</p> : null}
+        {instructionsMoved ? <p className="text-xs">Guidance changed elsewhere. Reload before saving.</p> : null}
+        {instructionsMoved ? <Button size="sm" variant="outline" onClick={() => setInstructionDraft(null)}>Reload guidance</Button> : null}
+        <Button size="sm" disabled={saving.busy || instructionError || instructionsMoved || instructionText === instructions} onClick={saveInstructions}>Save role guidance</Button>
       </div>
     </SettingsCard>
   );

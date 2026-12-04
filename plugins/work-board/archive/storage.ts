@@ -63,7 +63,7 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
-    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, ...archiveProject } = project;
+    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
     const questionsByTask = structured.listQuestionsForProject(projectId);
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));

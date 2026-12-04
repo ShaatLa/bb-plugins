@@ -32,4 +32,6 @@ When you need the owner, ask on the task, not in chat, with \`bb work-board ques
 
 In a project with strict planning, after the plan is approved write its Recap for the owner with \`plan recap KEY\`, and declare each change to an approved plan with \`--kind defect|scope\`.
 
+After start, check your card role with \`bb work-board show KEY --brief\`.
+
 Open the work-board skill before you take, plan, hand off or ask the owner on a task.`;

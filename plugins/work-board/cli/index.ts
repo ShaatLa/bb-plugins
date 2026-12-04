@@ -39,6 +39,7 @@ import {
   publishProjectsChanged,
   publishStatusMoves,
   cardsInStatuses,
+  getTaskRoleGuidance,
   registerHandlers,
   createPlanReviewFlow,
   type TasksApiStore,
@@ -94,6 +95,7 @@ import { LITERAL_TEXT_FIELDS } from "../checks/config";
 import { planCommands } from "./plan";
 import { planAdvisory, recapAdvisory } from "../shared/plan";
 import { startHint } from "../shared/start-hint";
+import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
 import { planningOn, planningRequired, READINESS_HINT, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY } from "../shared/project-settings";
 import { planGatedStatuses } from "../shared/workflow-policy";
 import { createPlanStore } from "../plans/store";
@@ -3042,10 +3044,11 @@ export function registerTasksCli(
           options: {
             brief: { type: "boolean", description: "Leave out comments, evidence records, question history and per-check PR details; counts stay" },
             comments: { type: "integer", min: 0, max: COMMENTS_PAGE_MAX, description: "Include only the latest N comments (default: all, or none with --brief)" },
+            "role-guidance": { type: "boolean", description: "Print role guidance again for this session (human output only)" },
             "with-plan": { type: "boolean", description: "Print the full task plan after the description (JSON: plan.body); without it show lists only the plan's version and state" },
             json: JSON_OPTION,
           },
-          run(input) {
+          run(input, ctx) {
             return guard(async () => {
               const task = await resolveTask(
                 domain,
@@ -3068,10 +3071,11 @@ export function registerTasksCli(
                     : { parentTaskId: task.id }),
                 }),
               );
-              const { taskThreads, retiredLeads } = tasksRpcContract.listTaskThreads.output.parse(
+              const { taskThreads, retiredLeads, roleAvailability } = tasksRpcContract.listTaskThreads.output.parse(
                 await domain.listTaskThreads(
                   tasksRpcContract.listTaskThreads.input.parse({
                     taskId: task.id,
+                    ...(!input.options.json ? { roleAvailability: true } : {}),
                   }),
                 ),
               );
@@ -3150,6 +3154,7 @@ export function registerTasksCli(
               const debtNow = openPlanDebt(bb.storage.database(), task.id);
               const planDebt = debtNow && { ...debtNow, pendingLookups: pendingLookupsOf(bb.storage.database(), task.id), notices: unsentNoticesOf(bb.storage.database(), task.id).map(({ trigger, destination, state, attempts, lastError }) => ({ trigger, destination, state, attempts, lastError })) };
               if (input.options.json) {
+                const { sessionRoleInstructions: _localGuidance, ...machineProject } = project;
                 return JSON.stringify({
                   prLinks,
                   overlaps,
@@ -3164,7 +3169,7 @@ export function registerTasksCli(
                   planning,
                   ...(planning !== "off" ? { planWarning: planAdvisory(taskPlan, planningRequired(project) && task.type !== "epic"), recapWarning: recapAdvisory(task.key, taskPlan) } : {}),
                   plan: taskPlan ? { version: taskPlan.version, state: taskPlan.state, approvedVersion: taskPlan.approvedVersion, approvedAt: taskPlan.approvedAt, scopeChangedAt: taskPlan.scopeChangedAt, recap: taskPlan.recap, firstApprovedVersion: taskPlan.firstApprovedVersion, reviewer: taskPlan.reviewer, review: { paused: taskPlan.paused }, noteCounts: taskPlan.noteCounts, updatedAt: taskPlan.updatedAt, updatedBy: taskPlan.updatedBy.name, ...(withPlan ? { body: taskPlan.requested.body } : {}) } : null,
-                  project,
+                  project: machineProject,
                   labels,
                   subtasks: task.type === "epic" ? [] : subtasks,
                   ...(task.type === "epic" ? { epicTasks: subtasks } : {}),
@@ -3199,7 +3204,12 @@ export function registerTasksCli(
                 if ("answer" in q) return `✓ ${place}${oneLine(q.prompt).slice(0, 160)} → ${oneLine(q.answer).slice(0, 160)} (${q.id})`;
                 return `${"heldBy" in q && q.heldBy ? `${heldLine(q)}\n` : ""}${JSON.stringify(q, hideBeyondDesign)}`;
               }).join("\n") : [JSON.stringify(shownQuestions, hideBeyondDesign, 2), ...questions.filter(q => q.withdrawnAt).map(withdrawalLine)].join("\n");
+              const caller = ctx.threadId || process.env.BB_THREAD_ID;
+              const guidance = caller ? getTaskRoleGuidance(bb, store, {
+                taskId: task.id, caller, availability: roleAvailability?.[caller] ?? "unknown", reprint: input.options["role-guidance"],
+              }) : null;
               return [
+                ...(guidance ? [guidance.text] : []),
                 ...(prLinks.length ? [`Git/PR links\n${prLinks.map(({link,snapshot,stale}) => `${link.repository}#${link.number} · ${link.role} · ${link.excluded ? "excluded" : snapshot?.state ?? "unchecked"} · CI ${snapshot?.ci ?? "unknown"}${stale ? " · stale" : ""}`).join("\n")}`] : []),
                 detail([
                   ["Task", `${task.key} — ${task.title}`],
@@ -4754,6 +4764,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 await domain.listTaskThreads(
                   tasksRpcContract.listTaskThreads.input.parse({
                     taskId: task.id,
+                    ...(!input.options.json ? { roleAvailability: true } : {}),
                     ...(input.options.role !== undefined ? { role: input.options.role } : {}),
                   }),
                 ),
@@ -4761,12 +4772,13 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               if (input.options.json) return JSON.stringify({ task, taskThreads: result.taskThreads, retiredLeads: result.retiredLeads });
               const catalog = sessionRoleCatalog(bb.storage.database(), task.projectId);
               // The slot's holder and a replaced lead are named from the stored fact, never from a title; a key the catalog dropped says so separately.
-              const roleText = (thread: { role: string | null; historicalLead: boolean }) => {
-                if (thread.role === null) return "-";
+              const roleText = (thread: { role: string | null; historicalLead: boolean; threadId: string }) => {
+                if (thread.role === null) return rolelessLabel(result.roleAvailability?.[thread.threadId]);
                 const base = thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : thread.role;
                 return isActiveRole(catalog, thread.role) ? base : `${base} (retired)`;
               };
-              return table(
+              const count = result.taskThreads.filter((thread) => thread.role === null && result.roleAvailability?.[thread.threadId] === "live").length;
+              const rows = table(
                 ["THREAD", "ROLE", "STATUS", "PRESET", "TITLE"],
                 [
                   ...result.taskThreads.map((thread) => [thread.threadId, roleText(thread), thread.liveStatus, thread.presetName, thread.title]),
@@ -4774,6 +4786,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 ],
                 input.options.role !== undefined ? `No attached threads with the role ${input.options.role}.` : "No attached threads.",
               );
+              return count ? `${rolelessSummary(count)}\n${rows}` : rows;
             });
           },
         }),

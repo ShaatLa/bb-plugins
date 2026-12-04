@@ -34,7 +34,8 @@ import { queueHandlers } from "../queue/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
 import { queueWaitingFor } from "../queue/start-queue";
-import { queuePlaces } from "../queue/store";
+import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
+import { managerOf, queuePlaces } from "../queue/store";
 import { attentionUiHandlers } from "../attention/rpc";
 import { checksUiHandlers } from "../checks/rpc";
 import { createLockHandlers } from "../locks/service";
@@ -59,7 +60,7 @@ import {
 import { deliverCommentToLatestAgent, notifyThread, steerThread } from "../steer";
 import { initialBriefRole } from "../notices/card-executor";
 import { getTaskCostSpans } from "../costs";
-import { reconcileTaskThreads, threadLiveStatus } from "../lifecycle/thread-links";
+import { reconcileTaskThreads, reconcileTaskThreadsWithAvailability, threadLiveStatus } from "../lifecycle/thread-links";
 import { truncateToWidth } from "../shared/text-measure";
 import { discoverRunningTaskThreads } from "../lifecycle/discovery";
 import { displayName } from "../shared/display-name";
@@ -1039,6 +1040,34 @@ export function createPlanReviewFlow(bb: BbPluginApi, store: TasksApiStore) {
   };
 }
 
+// CLI commands execute in the plugin backend; share first-read state across invocations.
+const roleGuidanceByBackend = new WeakMap<BbPluginApi, ReturnType<typeof createRoleGuidance>>();
+
+export function getTaskRoleGuidance(
+  bb: BbPluginApi,
+  store: TasksApiStore,
+  { taskId, caller, availability, reprint }: { taskId: string; caller: string; availability: RoleAvailability; reprint?: boolean },
+) {
+  const task = store.tasks.getTask(taskId);
+  const project = task && store.tasks.getProject(task.projectId);
+  if (!task || !project) throw new Error("Task or project not found");
+  const links = store.tasks.listTaskThreads(task.id);
+  const link = links.find((item) => item.threadId === caller);
+  const db = bb.storage.database();
+  let guidance = roleGuidanceByBackend.get(bb);
+  if (!guidance) roleGuidanceByBackend.set(bb, (guidance = createRoleGuidance()));
+  return { text: guidance({
+    projectId: project.id, taskId, key: task.key, caller, link,
+    retired: !link && store.tasks.listRetiredLeads(task.id).some((item) => item.threadId === caller),
+    hasLead: links.some((item) => item.role === "lead" && !item.historicalLead),
+    manager: managerOf(db, project.id) === caller,
+    roles: sessionRoleCatalog(db, project.id).roles,
+    instructions: project.sessionRoleInstructions,
+    availability,
+    force: reprint,
+  }) };
+}
+
 export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
@@ -1968,10 +1997,11 @@ export function registerHandlers(
     },
     async listTaskThreads(input) {
       if (input.reconcile !== false) await discoverRunningTaskThreads(bb, store);
-      const links = input.reconcile === false
-        ? store.tasks.listTaskThreads(input.taskId)
-        : await reconcileTaskThreads(bb, store.tasks, input.taskId);
+      const { links, availability } = input.reconcile === false
+        ? { links: store.tasks.listTaskThreads(input.taskId), availability: {} }
+        : await reconcileTaskThreadsWithAvailability(bb, store.tasks, input.taskId);
       return {
+        ...(input.roleAvailability ? { roleAvailability: availability } : {}),
         taskThreads: input.role === undefined ? links : links.filter((link) => link.role === input.role),
         retiredLeads: input.role === undefined || input.role === "lead" ? store.tasks.listRetiredLeads(input.taskId) : [],
       };

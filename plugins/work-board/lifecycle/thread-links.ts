@@ -10,7 +10,9 @@ type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
  * `error` is set when a thread read failed or the links changed during the reads (`changed`): the links are the stored ones,
  * unreconciled; after a change, without the sessions read as stopping.
  */
-type Reconciled = { links: TaskThread[]; error?: unknown; changed?: true };
+import type { RoleAvailability } from "../session-roles/guidance";
+
+type Reconciled = { links: TaskThread[]; availability?: Record<string, RoleAvailability>; error?: unknown; changed?: true };
 const pending = new WeakMap<TasksStore, Map<string, Promise<Reconciled>>>();
 
 export function threadUnavailable(thread: Pick<SdkThread, "archivedAt" | "deletedAt" | "originKind" | "originPluginId" | "visibility">): boolean {
@@ -222,6 +224,9 @@ async function reconcile(
         .filter((link) => snapshots.get(link.threadId)?.status !== "stopping"),
     };
   } catch (error) {
+    // A failed lookup leaves links stored, but only completed host observations can classify them.
+    const availability = Object.fromEntries([...snapshots].map(([id, thread]) =>
+      [id, thread && !threadUnavailable(thread) ? "live" : "unavailable"] as const));
     if (changedDuringReads)
       return {
         links: store
@@ -234,7 +239,7 @@ async function reconcile(
     bb.log.warn(
       `Could not reconcile task threads for ${taskId}: ${errorMessage(error)}`,
     );
-    return { links: store.listTaskThreads(taskId), error };
+    return { links: store.listTaskThreads(taskId), availability, error };
   }
 }
 
@@ -244,9 +249,15 @@ export async function reconcileTaskThreads(
   taskId: string,
   known?: SdkThread,
 ): Promise<TaskThread[]> {
+  return (await reconcileTaskThreadsWithAvailability(bb, store, taskId, known)).links;
+}
+
+export async function reconcileTaskThreadsWithAvailability(bb: BbPluginApi, store: TasksStore, taskId: string, known?: SdkThread) {
   const result = await reconcileShared(bb, store, taskId, known);
   // Links changed during the reads: one run from the fresh links, whose own change result is good enough to list.
-  return (result.changed ? await reconcileShared(bb, store, taskId, known) : result).links;
+  const settled = result.changed ? await reconcileShared(bb, store, taskId, known) : result;
+  const availability = settled.error ? settled.availability ?? {} : Object.fromEntries(settled.links.map((link) => [link.threadId, "live" as const]));
+  return { links: settled.links, availability };
 }
 
 /** As `reconcileTaskThreads`, but an incomplete run throws, also one it joined, instead of returning the stored links. */

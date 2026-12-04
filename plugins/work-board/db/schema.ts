@@ -1529,6 +1529,7 @@ export const MIGRATIONS = [
    ALTER TABLE task_plans ADD COLUMN recap_changes_comment TEXT;
    ALTER TABLE task_plans ADD COLUMN recap_changes_at TEXT;
    ALTER TABLE task_plans ADD COLUMN recap_changes_by TEXT;`,
+  `ALTER TABLE projects ADD COLUMN session_role_instructions TEXT;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

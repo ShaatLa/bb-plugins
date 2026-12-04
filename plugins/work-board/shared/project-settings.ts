@@ -1,5 +1,10 @@
 import { z } from "zod";
 
+export const sessionRoleInstructionsSchema = z.string()
+  .refine((value) => new TextEncoder().encode(value).length <= 1000, "Use at most 1,000 UTF-8 bytes")
+  .transform((value) => value.trim() || null)
+  .nullable();
+
 export const autoArchiveAfterDaysSchema = z.enum(["off", "3", "7", "14", "30"]);
 export const staleIdleThresholdSchema = z.enum(["off", "30", "45", "60", "120"]);
 export const statusNotificationsSchema = z.enum(["off", "all", "done"]);

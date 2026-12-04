@@ -602,6 +602,10 @@ describe("delegation seed prompt", () => {
 
       - TASK-2 · Add focused tests (in_progress)
 
+      ## Session role
+
+      After your start is confirmed, check your recorded role with bb work-board show TASK-1 --brief.
+
       ## Attachments
 
       - delegation-notes.md · 01J00000000000000000000006

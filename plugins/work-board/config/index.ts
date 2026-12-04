@@ -50,7 +50,7 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -96,6 +96,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const planningHistory = { planningChangedAt: project.planningChangedAt ?? null, planningPrevious: project.planningPrevious ?? null, planGatedStatuses: planGatedStatuses(project) };
       if (key === undefined) return { projectId, values: { ...all, ...planningHistory } };
       requireKey(key);
+      if (key === "sessionRoleInstructions") return { projectId, values: { sessionRoleInstructions: project.sessionRoleInstructions ?? null } };
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
     async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }) {
@@ -135,6 +136,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "doneRequiresReview") throw new Error(DONE_REVIEW_OWNER_ONLY);
       if (key === "planning") throw new Error(PLANNING_OWNER_ONLY);
       if (key === "planExemptionPolicy") throw new PluginCliError(PLAN_EXEMPTION_POLICY_OWNER_ONLY, { code: "owner_only" });
+      if (key === "sessionRoleInstructions") throw new PluginCliError("Session role instructions are changed by the owner in project settings", { code: "owner_only" });
       if (key === "requireRecapApproval") throw new PluginCliError(RECAP_APPROVAL_OWNER_ONLY, { code: "owner_only" });
       // Agents turn strict planning on (the project manager does); turning it off is the owner's.
       if (key === "strictPlanning" && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });

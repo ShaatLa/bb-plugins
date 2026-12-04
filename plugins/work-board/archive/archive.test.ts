@@ -3069,6 +3069,20 @@ describe("archive v34: the Recap gate facts", () => {
     }
   });
 
+  it("keeps local role guidance when importing an archive that omits the setting", async () => {
+    const f = await gateSnapshot(false);
+    const target = setup();
+    await importProject(target.bb, target.store, f.out, false);
+    target.store.tasks.updateProject(f.project.id, { sessionRoleInstructions: "Review role assignments before closing." });
+    await importProject(target.bb, target.store, f.out, false);
+    expect(target.store.tasks.getProject(f.project.id)?.sessionRoleInstructions).toBe("Review role assignments before closing.");
+    const out = join(await directory(), "role-instructions");
+    await exportProject(target.bb, target.store, f.project.id, out);
+    const manifest = JSON.parse(await readFile(join(out, "project.json"), "utf8"));
+    expect(manifest.version).toBe(30);
+    expect(manifest.project).not.toHaveProperty("sessionRoleInstructions");
+  });
+
   it("imports an older snapshot with no approval: absent facts never approve", async () => {
     const f = await gateSnapshot(false);
     const target = setup();

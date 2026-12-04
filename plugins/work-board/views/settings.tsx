@@ -794,7 +794,7 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
-  { id: "session-roles", Section: ({ project }) => <SessionRolesSettings projectId={project.id} /> },
+  { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
   { id: "archiving", Section: ArchivingSection },
   { id: "activity", Section: ActivitySection },
 ];

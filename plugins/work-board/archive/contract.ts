@@ -69,7 +69,7 @@ export const archiveProjectSchema = z
       z.literal(34),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
-    project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true }).extend({ specLabels: z.array(z.string()).optional() }),
+    project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
     gitSync: gitSyncConfigSchema.optional(),
     folders: z.array(folderSchema),
     labels: z.array(labelSchema),

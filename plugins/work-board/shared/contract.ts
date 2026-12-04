@@ -12,7 +12,7 @@ import { PLAN_FORMATS, PLAN_OPS, PLAN_STATES } from "./plan";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -372,6 +372,7 @@ export const projectSchema = z
     planExemptionPolicy: planExemptionPolicySchema.optional(),
     /** Whether starts of executor, designer and QA sessions wait for the owner's Approve on the Recap (absent means off); local to this machine, never in a snapshot. */
     requireRecapApproval: archiveSettingSchema.optional(),
+    sessionRoleInstructions: sessionRoleInstructionsSchema.optional(),
     planning: planningSchema.optional(),
     /** False until the "only with an approved plan" flags were set up (by the owner, or by the first switch to required). */
     planFlagsInitialized: z.boolean().optional(),
@@ -706,6 +707,7 @@ const updateProjectInputSchema = z
     planExemptionPolicy: planExemptionPolicySchema.optional(),
     /** Whether starts of executor, designer and QA sessions wait for the owner's Approve on the Recap (absent means off); local to this machine, never in a snapshot. */
     requireRecapApproval: archiveSettingSchema.optional(),
+    sessionRoleInstructions: sessionRoleInstructionsSchema.optional(),
     planning: planningSchema.optional(),
     color: nonBlankStringSchema.optional(),
     folderId: idSchema.nullable().optional(),
@@ -730,6 +732,7 @@ const updateProjectInputSchema = z
       input.steerReviewerVerdicts !== undefined ||
       input.planExemptionPolicy !== undefined ||
       input.requireRecapApproval !== undefined ||
+      input.sessionRoleInstructions !== undefined ||
       input.planning !== undefined ||
       input.name !== undefined ||
       input.color !== undefined ||
@@ -1858,9 +1861,9 @@ export const tasksRpcContract = {
   },
   listTaskThreads: {
     // `role`: only the attachments holding exactly this role key, a removed one included.
-    input: z.object({ taskId: idSchema, reconcile: z.boolean().optional(), role: roleKeySchema.optional() }).strict(),
+    input: z.object({ taskId: idSchema, reconcile: z.boolean().optional(), role: roleKeySchema.optional(), roleAvailability: z.boolean().optional() }).strict(),
     // `retiredLeads`: leads whose link cleanup removed (they read as former leads); they are listed when no role is asked for or `lead` is.
-    output: z.object({ taskThreads: z.array(taskThreadSchema), retiredLeads: z.array(retiredLeadSchema) }).strict(),
+    output: z.object({ taskThreads: z.array(taskThreadSchema), retiredLeads: z.array(retiredLeadSchema), roleAvailability: z.record(z.string(), z.enum(["live", "unavailable", "unknown"])).optional() }).strict(),
   },
   setTaskActivity: {
     input: z.object({ taskId: idSchema, threadId: z.string().startsWith("thr_"), active: z.boolean() }).strict(),

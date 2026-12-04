@@ -24,7 +24,7 @@ function Sessions(props: Partial<ComponentProps<typeof TaskSessions>>) {
   return <TasksRefreshProvider><TaskSessions task={task} threads={[]} unavailableThreadIds={[]} {...props} /></TasksRefreshProvider>;
 }
 function Settings() {
-  return <TasksRefreshProvider><SessionRolesSettings projectId={task.projectId} /></TasksRefreshProvider>;
+  return <TasksRefreshProvider><SessionRolesSettings instructions="" projectId={task.projectId} /></TasksRefreshProvider>;
 }
 
 it("shows each session's role on the card, marks a removed one, and changes it through the owner route", async () => {
