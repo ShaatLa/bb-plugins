@@ -26,6 +26,24 @@ it('opens a message’s local file links in bb’s file preview', async () => {
     { target: { kind: 'workspace', environmentId: 'env', path: 'docs/ui.md' }, location: null },
   ]);
 });
+it('opens a message’s local images in bb’s file preview and ignores web or data images', async () => {
+  const sdk = { threads: { get: async () => ({ id: 't_img', environmentId: 'env' }) }, environments: { get: async () => ({ id: 'env', hostId: 'host', path: '/repo/' }) } };
+  const imgs = [
+    ['host-route', '/api/v1/threads/t_img/host-files/Users/me/shot.jpg'],
+    ['env-route', '/api/v1/environments/env/files/docs%2Fshot.png'],
+    ['relative', './assets/pic.png'],
+    ['web', 'https://example.com/pic.png'],
+    ['data', 'data:image/png;base64,AA=='],
+  ];
+  const slot = renderSlot({ component: () => <LocalLinks threadId="t_img">{imgs.map(([alt, src]) => <img key={alt} alt={alt} src={src} />)}</LocalLinks> }, {}, { sdk } as any);
+  for (const [alt] of imgs) fireEvent.click(slot.getByAltText(alt));
+  await waitFor(() => expect(slot.inspection.navigateCalls.filter(call => call.method === 'experimental_openFilePreview')).toHaveLength(3));
+  expect(slot.inspection.navigateCalls.map(call => call.method === 'experimental_openFilePreview' ? call.options : call.method)).toEqual([
+    { target: { kind: 'workspace', environmentId: 'env', path: 'docs/shot.png' }, location: null },
+    { target: { kind: 'host', hostId: 'host', path: '/Users/me/shot.jpg' }, location: null },
+    { target: { kind: 'workspace', environmentId: 'env', path: 'assets/pic.png' }, location: null },
+  ]);
+});
 it('draws a ::task directive as a card with the task title and status name, linking to the task', async () => {
   const { AgentMarkdown } = await import('./inline-vis');
   const callRpc = async ({ method }: { method: string }) => method === 'getTaskByKey' ? { task: { key: 'EXA-4', title: 'Example plan', status: 'todo', projectId: 'p1' } } : { projects: [{ id: 'p1', statuses: [{ id: 'todo', name: 'Todo' }] }] };

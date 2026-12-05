@@ -80,26 +80,71 @@ export function localLink(href: string): { path: string; line: number | null } |
   try { path = decodeURIComponent(path.split(/[?#]/)[0]!); } catch { return null; }
   return path ? { path, line } : null;
 }
-const environments = new Map<string, Promise<{ id: string; hostId: string; path: string | null } | null>>();
+type ThreadEnv = { id: string; hostId: string; path: string | null };
+const environments = new Map<string, Promise<ThreadEnv | null>>();
+function threadEnvironment(sdk: ReturnType<typeof useSdk>, threadId: string): Promise<ThreadEnv | null> {
+  if (!environments.has(threadId)) {
+    const load = Promise.resolve()
+      .then(() => sdk.threads.get({ threadId }))
+      .then(t => t.environmentId ? sdk.environments.get({ environmentId: t.environmentId }) : null)
+      .then(e => e && { id: e.id, hostId: e.hostId, path: e.path })
+      .catch(() => { environments.delete(threadId); return null; });
+    environments.set(threadId, load);
+  }
+  return environments.get(threadId)!;
+}
+function useThreadEnv(threadId: string): ThreadEnv | null {
+  const sdk = useSdk(), [env, setEnv] = useState<ThreadEnv | null>(null);
+  useEffect(() => {
+    let live = true;
+    void threadEnvironment(sdk, threadId).then(next => { if (live) setEnv(next); });
+    return () => { live = false; };
+  }, [sdk, threadId]);
+  return env;
+}
+const HOST_FILE_SRC = /^\/api\/v1\/threads\/[^/]+\/host-files\/(.+)$/;
+const ENV_FILE_SRC = /^\/api\/v1\/environments\/([^/]+)\/files\/(.+)$/;
+function previewTarget(env: ThreadEnv, rawPath: string) {
+  const root = env.path?.replace(/\/+$/, '') ?? null, absolute = rawPath.startsWith('/');
+  if (!absolute && root === null) return null;
+  const inside = root !== null && (!absolute || rawPath.startsWith(root + '/'));
+  return inside ? { kind: 'workspace' as const, environmentId: env.id, path: absolute ? rawPath.slice(root!.length + 1) : rawPath.replace(/^\.\//, '') } : { kind: 'host' as const, hostId: env.hostId, path: rawPath };
+}
 export function LocalLinks({ threadId, children }: { threadId: string; children: React.ReactNode }) {
   const sdk = useSdk(), navigate = useBbNavigate();
   const onClick = (event: React.MouseEvent) => {
-    const anchor = (event.target as Element).closest?.('a[href]');
-    if (!anchor || event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
-    const link = localLink(anchor.getAttribute('href') ?? '');
+    if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
+    const targetEl = event.target as Element;
+    const anchor = targetEl.closest?.('a[href]');
+    if (anchor) {
+      const link = localLink(anchor.getAttribute('href') ?? '');
+      if (!link) return;
+      event.preventDefault(); event.stopPropagation();
+      void threadEnvironment(sdk, threadId).then(env => {
+        const target = env ? previewTarget(env, link.path) : null;
+        if (target) navigate.experimental_openFilePreview({ target, location: link.line ? { kind: 'line', line: link.line, column: null } : null });
+      });
+      return;
+    }
+    const img = targetEl.closest?.('img[src]');
+    const src = img?.getAttribute('src') ?? '';
+    if (!img || !src) return;
+    const envMatch = ENV_FILE_SRC.exec(src);
+    if (envMatch) {
+      event.preventDefault(); event.stopPropagation();
+      try { navigate.experimental_openFilePreview({ target: { kind: 'workspace', environmentId: decodeURIComponent(envMatch[1]!), path: decodeURIComponent(envMatch[2]!.split(/[?#]/)[0]!) }, location: null }); } catch { /* ignore malformed URI */ }
+      return;
+    }
+    const hostMatch = HOST_FILE_SRC.exec(src);
+    const link = hostMatch ? (() => { try { const p = decodeURIComponent(hostMatch[1]!.split(/[?#]/)[0]!); return { path: p.startsWith('/') ? p : '/' + p }; } catch { return null; } })() : localLink(src);
     if (!link) return;
     event.preventDefault(); event.stopPropagation();
-    if (!environments.has(threadId)) environments.set(threadId, sdk.threads.get({ threadId }).then(t => t.environmentId ? sdk.environments.get({ environmentId: t.environmentId }) : null).then(e => e && { id: e.id, hostId: e.hostId, path: e.path }).catch(() => { environments.delete(threadId); return null; }));
-    void environments.get(threadId)!.then(env => {
-      if (!env) return;
-      const root = env.path?.replace(/\/+$/, '') ?? null, absolute = link.path.startsWith('/');
-      if (!absolute && root === null) return;
-      const inside = root !== null && (!absolute || link.path.startsWith(root + '/'));
-      const target = inside ? { kind: 'workspace' as const, environmentId: env.id, path: absolute ? link.path.slice(root!.length + 1) : link.path.replace(/^\.\//, '') } : { kind: 'host' as const, hostId: env.hostId, path: link.path };
-      navigate.experimental_openFilePreview({ target, location: link.line ? { kind: 'line', line: link.line, column: null } : null });
+    void threadEnvironment(sdk, threadId).then(env => {
+      const target = env ? previewTarget(env, link.path) : null;
+      if (target) navigate.experimental_openFilePreview({ target, location: null });
     });
   };
-  return <div className="contents" onClickCapture={onClick}>{children}</div>;
+  return <div className="contents [&_img]:cursor-pointer" onClickCapture={onClick}>{children}</div>;
 }
 
 const taskSchema = z.object({ task: z.object({ key: z.string(), title: z.string(), status: z.string(), projectId: z.string() }).passthrough().nullable() });
@@ -121,7 +166,9 @@ export function TaskCard({ taskKey }: { taskKey: string }) {
 }
 
 export function AgentMarkdown({ content, threadId }: { content: string; threadId: string }) {
-  const prefixes = useWorkBoard()?.projects.map(p => p.prefix) ?? [], markdown = (text: string) => <Markdown content={linkTaskKeys(text, prefixes)} />;
+  const env = useThreadEnv(threadId);
+  const doc = env?.path ? { threadId, rootPath: env.path, target: { kind: 'workspace' as const, environmentId: env.id, path: 'index.md' } } : undefined;
+  const prefixes = useWorkBoard()?.projects.map(p => p.prefix) ?? [], markdown = (text: string) => <Markdown content={linkTaskKeys(text, prefixes)} experimental_document={doc} />;
   if (!content.includes('inline-vis') && !content.includes('::task{')) return <LocalLinks threadId={threadId}>{markdown(content)}</LocalLinks>;
   return <LocalLinks threadId={threadId}>{splitInlineVis(content).map((segment, i) => <Fragment key={i}>{segment.kind === 'markdown' ? markdown(segment.text) : segment.kind === 'page' ? <Page html={segment.html} /> : segment.kind === 'task' ? <TaskCard taskKey={segment.key} /> : <FilePage threadId={threadId} file={segment.file} source={segment.source} />}</Fragment>)}</LocalLinks>;
 }
