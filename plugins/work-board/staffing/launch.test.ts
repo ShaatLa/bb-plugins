@@ -207,6 +207,7 @@ describe("reminders", () => {
   it("queues one reminder for a missing declaration after 30 minutes, with no round, and cancels it once declared", async () => {
     const f = fixture();
     await f.ready();
+    f.plan("approved", f.task.id, PLANNER, new Date(Date.now() + 1000).toISOString());
     await f.sweep();
     expect(f.db.prepare<[], any>("SELECT kind, recipient, state FROM staffing_notices").all()).toEqual([{ kind: "declare", recipient: LEAD, state: "pending" }]);
     expect(f.sentTo(LEAD)).toHaveLength(0);
@@ -217,6 +218,7 @@ describe("reminders", () => {
 
     const g = fixture();
     await g.ready();
+    g.plan("approved", g.task.id, PLANNER, new Date(Date.now() + 1000).toISOString());
     await g.sweep();
     await g.ok(LEAD, { action: "declare", key: g.task.key, roles: [{ role: "executor", reason: "Work" }] });
     due(g);
@@ -243,12 +245,13 @@ describe("reminders", () => {
     expect(f.threads.requests.filter((request) => /launch roles|profile proposal/.test(request.text))).toHaveLength(0);
   });
 
-  it("reports a missing planner to the manager instead of waiting silently", async () => {
+  it("keeps a missing planner off the manager and shows it in the diagnostics", async () => {
     const f = fixture();
     f.plan(); f.attach(LEAD, "lead"); await f.enable();
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "executor", reason: "Work" }] });
     await f.sweep();
-    expect(f.db.prepare<[], any>("SELECT kind, recipient FROM staffing_notices WHERE kind='setup'").all()).toEqual([{ kind: "setup", recipient: MANAGER }]);
+    expect(f.db.prepare<[], any>("SELECT kind, recipient FROM staffing_notices WHERE kind='setup'").all()).toEqual([]);
+    expect(f.db.prepare<[], any>("SELECT kind, reason FROM staffing_reminder_decisions WHERE kind='setup'").all()).toEqual([{ kind: "setup", reason: "suppressed_no_planner" }]);
     // With several planners the lead selects one, and the choice is logged.
     f.attach("thr_a", "planner"); f.attach("thr_b", "planner");
     f.db.prepare("UPDATE task_plans SET author_thread=NULL").run();

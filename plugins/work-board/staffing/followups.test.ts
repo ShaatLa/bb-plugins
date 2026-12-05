@@ -158,30 +158,31 @@ describe("reminders follow who owns the step now", () => {
     await declared(f);
     replaceLead(f, "thr_lead2");
     await f.sweep();
-    expect(rows(f).map((row) => `${row.kind}:${row.recipient}:${row.state}`)).toEqual([`lead_proposal:${LEAD}:canceled`, "lead_proposal:thr_lead2:pending", `planner_proposal:${PLANNER}:pending`]);
+    // The same reminder moves to the new lead: one identity, one row.
+    expect(rows(f).map((row) => `${row.kind}:${row.recipient}:${row.state}`)).toEqual(["lead_proposal:thr_lead2:pending", `planner_proposal:${PLANNER}:pending`]);
     due(f);
     await f.sweep(); await f.sweep();
     expect(f.sentTo(LEAD)).toEqual([]);
     expect(f.sentTo("thr_lead2").filter((text) => proposalText.test(text))).toHaveLength(1);
     expect(f.sentTo("thr_lead2")).toHaveLength(1);
     expect(f.sentTo(PLANNER)).toHaveLength(1);
-    // The old lead owning the step again is reminded again, once.
+    // The reminder was delivered: the old lead owning the step again is not reminded a second time.
     replaceLead(f, LEAD);
     f.db.prepare("DELETE FROM task_threads WHERE thread_id='thr_lead2'").run();
     await f.sweep();
     due(f);
     await f.sweep(); await f.sweep();
-    expect(f.sentTo(LEAD).filter((text) => proposalText.test(text))).toHaveLength(1);
+    expect(f.sentTo(LEAD).filter((text) => proposalText.test(text))).toHaveLength(0);
   });
 
-  it("moves the planner reminder to the newly bound planner, and ends the manager's setup notice once a planner can be bound", async () => {
+  it("moves the planner reminder to the newly bound planner, and tells the manager nothing while no planner can be bound", async () => {
     const f = fixture();
     await declared(f);
     f.db.prepare("DELETE FROM task_threads WHERE thread_id=?").run(PLANNER);
     f.attach("thr_planner2", "planner");
     f.db.prepare("UPDATE task_plans SET author_thread='thr_planner2'").run();
     await f.sweep();
-    expect(rows(f).filter((row) => row.kind === "planner_proposal").map((row) => `${row.recipient}:${row.state}`)).toEqual([`${PLANNER}:canceled`, "thr_planner2:pending"]);
+    expect(rows(f).filter((row) => row.kind === "planner_proposal").map((row) => `${row.recipient}:${row.state}`)).toEqual(["thr_planner2:pending"]);
     due(f);
     await f.sweep(); await f.sweep();
     expect(f.sentTo(PLANNER)).toEqual([]);
@@ -191,10 +192,11 @@ describe("reminders follow who owns the step now", () => {
     g.plan(); g.attach(LEAD, "lead"); await g.service.sweep(); await g.enable();
     await g.ok(LEAD, { action: "declare", key: g.task.key, roles: [{ role: "executor", reason: "Work" }] });
     await g.sweep();
-    expect(rows(g).find((row) => row.kind === "setup")).toMatchObject({ recipient: MANAGER, state: "pending" });
+    expect(rows(g).find((row) => row.kind === "setup")).toBeUndefined();
+    expect(g.db.prepare("SELECT reason FROM staffing_reminder_decisions WHERE kind='setup'").all()).toEqual([{ reason: "suppressed_no_planner" }]);
     g.attach(PLANNER, "planner");
     await g.sweep();
-    expect(rows(g).find((row) => row.kind === "setup")).toMatchObject({ state: "canceled" });
+    expect(rows(g).find((row) => row.kind === "setup")).toBeUndefined();
     expect(rows(g).find((row) => row.kind === "planner_proposal")).toMatchObject({ recipient: PLANNER, state: "pending" });
   });
 

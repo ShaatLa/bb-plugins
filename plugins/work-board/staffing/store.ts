@@ -20,8 +20,6 @@ export function boundPlannerOf(round: { planner_thread: string | null } | undefi
   if (p.planAuthor && p.planners.includes(p.planAuthor)) return p.planAuthor;
   return !p.planAuthor && p.planners.length === 1 ? p.planners[0]! : null;
 }
-/** Who owes the lead steps (declaration, the lead's proposal, a mismatch): the current lead, or the manager only while the lead slot is empty. */
-export const leadOwner = (p: Participants): string | null => p.lead ?? p.manager;
 
 export interface RoundRow { id: string; task_id: string; number: number; state: "open" | "superseded" | "closed"; revision: number; scope_epoch: number; plan_version: number | null; declared_by: string; acting: number; planner_thread: string | null; imported: number; created_at: string }
 export interface RoleRow {
@@ -45,8 +43,35 @@ export function appendEvent<K extends EventKind>(db: Database, event: { taskId: 
 
 export const isEnabled = (db: Database, projectId: string): boolean =>
   db.prepare<[string], { enabled: number }>("SELECT enabled FROM staffing_projects WHERE project_id=?").get(projectId)?.enabled === 1;
+/**
+ * `enabled_since` is the moment of a real off-to-on change: set on it, cleared on off, kept by a same-value write. A project that was already on when the
+ * column was added keeps it null until it is turned off and on again; nothing infers the moment from `updated_at` or the install time.
+ */
 export function setEnabled(db: Database, projectId: string, enabled: boolean): void {
-  db.prepare<[string, number, string]>("INSERT INTO staffing_projects(project_id, enabled, updated_at) VALUES (?, ?, ?) ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at").run(projectId, enabled ? 1 : 0, now());
+  const at = now();
+  db.prepare<[string, number, string, string | null]>(`INSERT INTO staffing_projects(project_id, enabled, updated_at, enabled_since) VALUES (?, ?, ?, ?)
+    ON CONFLICT(project_id) DO UPDATE SET enabled=excluded.enabled, updated_at=excluded.updated_at,
+      enabled_since=CASE WHEN excluded.enabled=0 THEN NULL WHEN staffing_projects.enabled=1 THEN staffing_projects.enabled_since ELSE excluded.enabled_since END`)
+    .run(projectId, enabled ? 1 : 0, at, enabled ? at : null);
+}
+export const enabledSince = (db: Database, projectId: string): string | null =>
+  db.prepare<[string], { enabled_since: string | null }>("SELECT enabled_since FROM staffing_projects WHERE project_id=? AND enabled=1").get(projectId)?.enabled_since ?? null;
+
+/** How far ahead of this clock an approval time may be and still count: a larger lead is not a real approval. */
+const APPROVAL_SKEW_MS = 5 * 60_000;
+export type DeclareVerdict = "ok" | "no_plan" | "no_boundary" | "no_approval_time" | "pre_enable";
+/**
+ * Whether a missing declaration is worth a reminder: the card's current plan is approved, and that approval happened strictly after staffing was turned on.
+ * Cards approved earlier (or while the boundary is unknown) stay open for a manual declaration from the Staffing tab and are never reminded.
+ */
+export function declareVerdict(db: Database, taskId: string, projectId: string): DeclareVerdict {
+  const plan = db.prepare<[string], { state: string; approved_at: string | null }>("SELECT state, approved_at FROM task_plans WHERE task_id=?").get(taskId);
+  if (plan?.state !== "approved") return "no_plan";
+  const since = enabledSince(db, projectId);
+  if (since === null) return "no_boundary";
+  const approved = Date.parse(plan.approved_at ?? "");
+  if (!Number.isFinite(approved) || approved > Date.now() + APPROVAL_SKEW_MS) return "no_approval_time";
+  return approved > Date.parse(since) ? "ok" : "pre_enable";
 }
 
 export const scopeEpoch = (db: Database, taskId: string): number => db.prepare<[string], { epoch: number }>("SELECT epoch FROM staffing_scope WHERE task_id=?").get(taskId)?.epoch ?? 0;

@@ -1909,6 +1909,19 @@ export const MIGRATIONS = [
      exemptions TEXT NOT NULL CHECK (exemptions = 'none'),
      updated_at TEXT NOT NULL
    );`,
+  // Staffing reminders only follow approvals made after the project turned staffing on: `enabled_since` is that moment (null until a real off-to-on change),
+  // and `staffing_reminder_decisions` keeps one current diagnostic per card, reminder kind and role (local, never exported).
+  `ALTER TABLE staffing_projects ADD COLUMN enabled_since TEXT;
+   CREATE TABLE staffing_reminder_decisions (
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     kind TEXT NOT NULL,
+     role TEXT NOT NULL DEFAULT '',
+     project_id TEXT NOT NULL,
+     identity TEXT NOT NULL,
+     reason TEXT NOT NULL,
+     decided_at TEXT NOT NULL,
+     PRIMARY KEY (task_id, kind, role)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

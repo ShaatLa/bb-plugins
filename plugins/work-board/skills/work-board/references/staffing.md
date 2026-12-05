@@ -23,7 +23,7 @@ A scope change of the approved plan ends the round: declare again. A defect edit
 
 ## When a start is refused or stuck
 
-- Spawn Gate refused before anything started: the lead (or acting manager) gets one queued notice with the code. Nothing retries by itself. After the fix, `action: retry` makes a new attempt; editing the profile or inputs does too.
+- Spawn Gate refused before anything started: the current lead gets one queued notice with the code (with no lead nobody is messaged; the Staffing tab and log keep the refusal). Nothing retries by itself. After the fix, `action: retry` makes a new attempt; editing the profile or inputs does too.
 - `above_default_reason_required`: nothing was admitted. Call `action: override` with the same profile and `aboveDefaultReason`.
 - `project_active_card_limit`: the same attempt is asked again when the project has room; no notice per check.
 - Outcome unknown: a session may exist. It is reconciled by attempt id and never started again; the manager is told once. Check the card's attachments before acting.
@@ -31,7 +31,7 @@ A scope change of the approved plan ends the round: declare again. A defect edit
 
 ## Reminders
 
-A step still missing after 30 minutes gets one queued message to the session that owes it: the lead for the declaration, its proposal or a mismatch; the planner for its proposal; the manager when no planner can be bound. A step taken first cancels its reminder.
+A step still missing after 30 minutes gets one queued message to the session that owes it: the current lead for the declaration, its proposal or a mismatch; the planner for its proposal. The manager is never a fallback: with no lead, or no planner that can be bound, nobody is messaged and the Staffing tab shows the missing step. A declaration is reminded only for a plan approved after staffing was turned on, and each reminder is sent once per card and scope, whoever the lead or manager is later. A step taken first cancels its reminder.
 
 ## Snapshots
 

@@ -85,9 +85,9 @@ export function fixture() {
   const task = card();
   const attach = (threadId: string, role: string | null, taskId = task.id, live = "idle") =>
     db.prepare("INSERT OR REPLACE INTO task_threads(id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at, role) VALUES (?, ?, ?, 'x', 'Session', ?, ?, ?, ?)").run(`link_${threadId}_${taskId}`, taskId, threadId, live, new Date().toISOString(), new Date().toISOString(), role);
-  const plan = (state = "approved", taskId = task.id, author: string | null = PLANNER) =>
+  const plan = (state = "approved", taskId = task.id, author: string | null = PLANNER, approvedAt = new Date().toISOString()) =>
     db.prepare(`INSERT OR REPLACE INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_thread, author_name, approved_version, approved_at) VALUES (?, 1, '# Plan', ?, ?, 'agent', ?, 'Planner', ?, ?)`)
-      .run(taskId, state, new Date().toISOString(), author, state === "approved" ? 1 : null, state === "approved" ? new Date().toISOString() : null);
+      .run(taskId, state, new Date().toISOString(), author, state === "approved" ? 1 : null, state === "approved" ? approvedAt : null);
   const act = async (caller: string, input: Record<string, unknown>, tool = STAFFING_TOOL) => {
     const result = await harness.callAgentTool(tool, input, { threadId: caller } as never) as unknown;
     const text = typeof result === "string" ? result : (result as { content: { text: string }[] }).content[0]!.text;
