@@ -13,7 +13,7 @@ const openRussian = /(?:^|[\s,])(?:како(?:й|е|го|му|м|ю)|какая|
 const statusConfirmation = /^(?:confirm\s+(?:that|if|whether)|(?:tell me|let me know)\s+(?:if|whether))\b/i;
 const indirectStatusQuestion = /^(?:can|could|would|will)\s+you\s+(?:confirm|tell me|let me know)\b/i;
 const yesNoEnglish = /^(?:(?:can|could|may|should|shall|do|does|did|is|are|was|were|will|would|have|has)\s+\S|(?:proceed|continue|ready|ship it|approve|confirm|accept)$)/i;
-const yesNoRussian = /^(?:(?:можем|можно|нужно|стоит|следует|будем|будете|вы готовы|вы согласны|ты готов|ты согласен)(?:\s|$)|[а-яё-]+(?:ть|ти|чь)$)|(?:^|\s)ли(?:\s|$)/iu;
+const yesNoRussian = /^(?:(?:можем|можно|нужно|стоит|следует|будем|будете|вы готовы|вы согласны|ты готов|ты согласен)(?:\s|$)|[а-яё-]+(?:ть|ти|чь|ете|ите|аем|яем|уем|им|ем)(?:\s|$))|(?:^|\s)ли(?:\s|$)/iu;
 
 function alternatives(phrase: string): string[] {
   const clean = phrase.replace(choicePrefix, '');
@@ -32,23 +32,25 @@ function alternatives(phrase: string): string[] {
 /** Infer response buttons only when the final ask has a recognizable shape. */
 export function defaultChoices(question: string): AnswerChoices {
   const sentences = question.trim().split(/(?<=[.!?])\s+|\n+/u).map(sentence => sentence.trim()).filter(Boolean);
-  if (sentences.filter(sentence => sentence.endsWith('?')).length > 1) return { options: [] };
-  const last = sentences.at(-1) ?? '';
+  const questionSentences = sentences.filter(sentence => sentence.endsWith('?'));
+  if (questionSentences.length > 1) return { options: [] };
+  const last = questionSentences.length === 1 ? questionSentences[0]! : (sentences.at(-1) ?? '');
   const russian = cyrillic.test(last);
   const phrase = last.replace(/[.!?]$/u, '').trim().replace(/^(?:please|пожалуйста)[,\s]+/iu, '');
+  const tail = phrase.replace(/^.*[:,]\s*/u, '').replace(/^(?:please|пожалуйста)[,\s]+/iu, '');
   const part = reportBack.exec(phrase)?.[1];
   // A standalone question asking whether something worked is a yes/no question.
-  const confirmsStatus = statusConfirmation.test(phrase);
-  const asksForStatus = last.endsWith('?') && (confirmsStatus || indirectStatusQuestion.test(phrase));
+  const confirmsStatus = statusConfirmation.test(phrase) || statusConfirmation.test(tail);
+  const asksForStatus = last.endsWith('?') && (confirmsStatus || indirectStatusQuestion.test(phrase) || indirectStatusQuestion.test(tail));
   if (!asksForStatus && ((part && completion.test(part)) || resultReport.test(phrase))) {
     const failure = russian ? 'Не получилось' : "Couldn't do it";
     return { options: [russian ? 'Готово' : 'Done', failure], failure };
   }
-  if (englishValue.test(phrase) || russianValue.test(phrase)) return { options: [] };
+  if (englishValue.test(phrase) || englishValue.test(tail) || russianValue.test(phrase) || russianValue.test(tail)) return { options: [] };
   if (!last.endsWith('?')) return { options: [] };
   if (optionSeparator.test(phrase)) return { options: alternatives(phrase) };
   if (openEnglish.test(phrase) || openRussian.test(phrase)) return { options: [] };
-  const yesNo = russian ? yesNoRussian.test(phrase) : confirmsStatus || yesNoEnglish.test(phrase);
+  const yesNo = russian ? (yesNoRussian.test(phrase) || yesNoRussian.test(tail)) : (confirmsStatus || yesNoEnglish.test(phrase) || yesNoEnglish.test(tail));
   if (!yesNo) return { options: [] };
   return { options: russian ? ['Да', 'Нет'] : ['Yes', 'No'] };
 }

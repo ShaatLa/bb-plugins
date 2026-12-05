@@ -27,6 +27,10 @@ describe('default answer choices', () => {
     ['Can you tell me if it failed?', ['Yes', 'No']],
     ['Please confirm if the build is ready?', ['Yes', 'No']],
     ['Please let me know if it worked?', ['Yes', 'No']],
+    ['Разрешаете один раз сохранить макет и закрыть его без проверки? Для этого режима допуск не нужен.', ['Да', 'Нет']],
+    ['Делать так?', ['Да', 'Нет']],
+    ['Подтверждаете удаление черновика?', ['Да', 'Нет']],
+    ['Summary: after checking the logs, should we retry?', ['Yes', 'No']],
   ] as const)('keeps the language and literal choices in %s', (question, options) => {
     expect(defaultChoices(question)).toEqual({ options });
   });
@@ -48,6 +52,8 @@ describe('default answer choices', () => {
     'Could you tell me when it will finish?',
     'Уже проверили? Продолжить?',
     'Did the tests pass? Should we continue?',
+    'Note: please send me the code? Extra context follows.',
+    'Выбор: какой цвет использовать? Детали ниже.',
   ])('leaves %s open-ended', question => {
     expect(defaultChoices(question)).toEqual({ options: [] });
   });
