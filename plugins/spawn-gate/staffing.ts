@@ -54,7 +54,7 @@ export const attemptInput = z.object({ attemptId: id }).strict();
 const attempt = attemptInput.shape;
 const refusedCodes = z.enum(["unsupported", "stale_claim", "profile_unavailable", "profile_invalid", "gate_refused", "no_valid_equivalent"]);
 const refused = z.object({ ...attempt, status: z.literal("refused"), reasonCode: refusedCodes, message: z.string() }).strict();
-const held = z.object({ ...attempt, status: z.literal("held"), reasonCode: z.literal("above_default_reason_required"), message: z.string() }).strict();
+const held = z.object({ ...attempt, status: z.literal("held"), reasonCode: z.enum(["above_default_reason_required", "project_active_card_limit"]), message: z.string() }).strict();
 const progress = z.object({ ...attempt, status: z.literal("in_progress") }).strict();
 const unknown = z.object({ ...attempt, status: z.literal("unknown"), message: z.string() }).strict();
 const admittedLaunch = z.object({
@@ -91,7 +91,10 @@ type Launch = (binding: StaffingBinding, hooks: StaffingHooks, signal: AbortSign
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const uncertainty = "The launch may have started. Reconcile this attempt before requesting a replacement.";
 
-export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
+export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch,
+  confirmedNoStart: (attemptId: string) => boolean = () => false) {
+  const noStart = (attemptId: string): Outcome => ({ attemptId, status: "refused", reasonCode: "gate_refused",
+    message: "Spawn Gate confirmed that this attempt did not start a child." });
   db.exec(`CREATE TABLE IF NOT EXISTS staffing_receipts_v1 (
     attempt_id TEXT PRIMARY KEY, phase TEXT NOT NULL, bound_digest TEXT, outcome TEXT NOT NULL
   );`);
@@ -99,16 +102,27 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
   const save = db.prepare("UPDATE staffing_receipts_v1 SET phase = ?, outcome = ? WHERE attempt_id = ?");
   const get = db.prepare("SELECT outcome FROM staffing_receipts_v1 WHERE attempt_id = ?");
   const insert = db.prepare("INSERT OR IGNORE INTO staffing_receipts_v1 VALUES (?, 'checking', NULL, ?)");
+  db.exec("CREATE TABLE IF NOT EXISTS staffing_admitted_tuple_v1 (attempt_id TEXT PRIMARY KEY, receipt TEXT NOT NULL)");
+  const tuple = db.prepare<[string], { receipt: string }>("SELECT receipt FROM staffing_admitted_tuple_v1 WHERE attempt_id = ?");
+  const saveTuple = db.prepare<[string, string]>("INSERT OR IGNORE INTO staffing_admitted_tuple_v1 VALUES (?, ?)");
+  const retryCap = db.prepare<[string, string, string]>(`UPDATE staffing_receipts_v1 SET phase = 'checking', outcome = ?
+    WHERE attempt_id = ? AND phase = 'settled' AND outcome = ?`);
+  const bound = db.prepare<[string], { bound_digest: string | null }>("SELECT bound_digest FROM staffing_receipts_v1 WHERE attempt_id = ?");
   const bind = db.prepare("UPDATE staffing_receipts_v1 SET bound_digest = ? WHERE attempt_id = ? AND phase = 'checking'");
   for (const { attemptId, phase } of recover) {
     const outcome: Outcome = phase === "admission"
-      ? { attemptId, status: "unknown", message: uncertainty }
+      ? confirmedNoStart(attemptId) ? noStart(attemptId) : { attemptId, status: "unknown", message: uncertainty }
       : { attemptId, status: "refused", reasonCode: "gate_refused", message: "Spawn Gate restarted before admission. Request a new attempt." };
     save.run("settled", JSON.stringify(outcome), attemptId);
   }
   function lookup(attemptId: string) {
     const row = get.get(attemptId) as { outcome: string } | undefined;
-    return row && staffingStartOutput.parse(JSON.parse(row.outcome));
+    if (!row) return;
+    const outcome = staffingStartOutput.parse(JSON.parse(row.outcome));
+    if (outcome.status !== "unknown" || !confirmedNoStart(attemptId)) return outcome;
+    const settled = noStart(attemptId);
+    save.run("settled", JSON.stringify(settled), attemptId);
+    return settled;
   }
   function authorize(context: ExperimentalPluginRpcHandlerContext) {
     const caller = context.experimental_caller;
@@ -145,7 +159,11 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
     // A missing receiver or disconnected caller has not touched admission.
     // Once the attempt is claimed, only the winner can advance its phase.
     const pending = { attemptId, status: "in_progress" } as const;
-    if (!insert.run(attemptId, JSON.stringify(pending)).changes) return lookup(attemptId)!;
+    if (!insert.run(attemptId, JSON.stringify(pending)).changes) {
+      const current = lookup(attemptId)!;
+      if (current.status !== "held" || current.reasonCode !== "project_active_card_limit") return current;
+      if (!retryCap.run(JSON.stringify(pending), attemptId, JSON.stringify(current)).changes) return lookup(attemptId)!;
+    }
     let admitted: z.infer<typeof admittedLaunch> | undefined;
     let child: Started | undefined;
     const finish = (result: Outcome, phase = "settled") => {
@@ -156,6 +174,8 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
       const initial = await ready(attemptId, signal);
       if (initial.kind !== kind) throw new StaffingRefusal("stale_claim", "This claim belongs to a different launch method.");
       const digest = staffingDigest(initial);
+      const previous = bound.get(attemptId)?.bound_digest;
+      if (previous && previous !== digest) throw new StaffingRefusal("stale_claim", "The staffing claim changed during launch preparation.");
       bind.run(digest, attemptId);
       await launch(initial, {
         async beforeAdmission(result) {
@@ -163,7 +183,10 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
           const latest = await ready(attemptId, signal);
           if (staffingDigest(latest) !== digest) throw new StaffingRefusal("stale_claim", "The staffing claim changed during launch preparation.");
           signal.throwIfAborted();
-          finish(pending, "admission");
+          db.transaction(() => {
+            saveTuple.run(attemptId, JSON.stringify(verified));
+            finish(pending, "admission");
+          })();
           admitted = verified;
         },
         child(threadId) {
@@ -182,7 +205,11 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
       return child;
     } catch (error) {
       if (child) return finish({ ...child, attachment: "unconfirmed" });
-      if (admitted) return finish({ attemptId, status: "unknown", message: uncertainty });
+      if (admitted) return finish(confirmedNoStart(attemptId) ? noStart(attemptId) :
+        { attemptId, status: "unknown", message: uncertainty });
+      if (error instanceof StartRefusal && error.reasonCode === "project_active_card_limit") {
+        return finish({ attemptId, status: "held", reasonCode: "project_active_card_limit", message: error.message });
+      }
       if (error instanceof StartRefusal && ["reason_required", "builder:reason_required"].includes(error.reasonCode)) {
         return finish({ attemptId, status: "held", reasonCode: "above_default_reason_required", message: "Add an above-default reason to the settled role decision." });
       }
@@ -194,6 +221,15 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch) {
   }
   return {
     start,
+    recovered(attemptId: string, threadId: string, confirmed: boolean) {
+      const record = tuple.get(attemptId);
+      if (!record) return;
+      const previous = lookup(attemptId);
+      if (previous?.status === "started" && previous.threadId !== threadId) return;
+      const actual = admittedLaunch.parse(JSON.parse(record.receipt));
+      save.run("settled", JSON.stringify({ ...actual, attemptId, status: "started", threadId,
+        attachment: confirmed ? "confirmed" : "pending" }), attemptId);
+    },
     outcome({ attemptId }: z.infer<typeof attemptInput>, context: ExperimentalPluginRpcHandlerContext) {
       authorize(context);
       return lookup(attemptId) ?? { attemptId, status: "missing" as const };

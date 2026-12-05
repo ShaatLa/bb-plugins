@@ -1,3 +1,4 @@
+import { createActiveCardLedger } from "./active-card-ledger";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { join } from "node:path";
@@ -23,7 +24,7 @@ const roleCatalog = (...roles: string[]) => ({
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { vi.unstubAllEnvs(); for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function fixture(resolveSource: ResolveProcessSource = async () => null) {
+async function fixture(resolveSource: ResolveProcessSource = async () => null, enforceActiveCards = false) {
   const root = await mkdtemp(join(tmpdir(), "spawn-start-"));
   cleanups.push(() => rm(root, { recursive: true, force: true }));
   const cli = join(root, "bin", "bb");
@@ -57,7 +58,8 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null) {
   const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string>, templateFile: "" };
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
-  const start = createStart(scoped, mint, () => policy, revoke, metrics.record, resolveSource);
+  const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
+  const start = createStart(scoped, mint, () => policy, revoke, metrics.record, resolveSource, undefined, ledger);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
@@ -1236,9 +1238,9 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   } });
 });
 
-async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}) {
+async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false) {
   let source: ProcessSource | null = null;
-  const f = await fixture(async () => source);
+  const f = await fixture(async () => source, enforceActiveCards);
   const card = {
     task: { id: "task_a", key: "EXA-1", status: "in_progress", archivedAt: null },
     project: {
@@ -1681,4 +1683,109 @@ it("finds sessions by exact attachment role, including retired roles and the una
   expect(await lookup("lead")).toMatchObject({ exitCode: 1, stderr: 'EXA-1: this Work Board version does not support session attachment roles. Update Work Board to look up role "lead".' });
   expect(call).toHaveBeenLastCalledWith(expect.objectContaining({ method: "config.get" }));
   expect(f.mint).not.toHaveBeenCalled();
+});
+
+it("holds an Off-project transport failure before mint and retries the exact active-card attempt", async () => {
+  const f = await recapFixture("script", {}, true);
+  const attempts: string[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
+    method: string; input: { attemptId: string; threadId?: string };
+  }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: input.threadId };
+    expect(method).toBe("activeCards.reserve.v1");
+    attempts.push(input.attemptId);
+    if (attempts.length === 1) throw new Error("Work Board is reloading");
+    return { status: "off", attemptId: input.attemptId, taskId: f.card.task.id,
+      workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId, revision: 0 };
+  });
+  const request = { args: f.argsFor("executor") };
+  expect(await f.v2(request)).toMatchObject({
+    outcome: "refused", reasonCode: "project_active_card_admission_unavailable", retryable: true,
+    message: expect.stringContaining("Retry the same start later"),
+  });
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+  expect(attempts).toEqual([expect.any(String), attempts[0]]);
+  expect(f.mint).toHaveBeenCalledTimes(1);
+  expect(f.spawn).toHaveBeenCalledTimes(1);
+});
+
+it.each([
+  [{ status: 404, code: "unknown_method" }, true],
+  [{ status: 404, code: "handler_error" }, false],
+  [{ status: 500, code: "unknown_method" }, false],
+] as const)("only uses verified legacy Off for a genuine unknown method (%j)", async (failure, succeeds) => {
+  const f = await recapFixture("script", {}, true);
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.157.1" }] }));
+  const call = vi.fn(async ({ method, input }: { method: string; input: { threadId?: string } }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "taskThreadsAttach") return { threadId: input.threadId };
+    if (method === "getActiveCardLimit") return { limit: null, revision: 0 };
+    throw Object.assign(new Error("Work Board could not answer"), failure);
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const result = await f.v2({ args: f.argsFor("executor") });
+  if (succeeds) {
+    expect(result).toMatchObject({ outcome: "success" });
+    expect(call).toHaveBeenCalledWith(expect.objectContaining({ method: "getActiveCardLimit" }));
+    expect(f.spawn).toHaveBeenCalledTimes(1);
+  } else {
+    expect(result).toMatchObject({ reasonCode: "project_active_card_admission_unavailable", retryable: true });
+    expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ method: "getActiveCardLimit" }));
+    expect(f.mint).not.toHaveBeenCalled();
+  }
+});
+
+it("replays a correlated child after a lost capped settlement without minting a second time", async () => {
+  const f = await recapFixture("script", {}, true);
+  const call = vi.fn(async ({ method, input }: { method: string; input: { attemptId: string } }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "activeCards.settle.v1") throw new Error("Response lost");
+    expect(method).toBe("activeCards.reserve.v1");
+    return { status: "reserved", attemptId: input.attemptId, taskId: f.card.task.id,
+      workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId, reservationId: "reservation-a",
+      slot: "new", threadId: null };
+  });
+  f.harness.sdk.stub("plugins.callRpc", call);
+  const request = { args: f.argsFor("executor"), workBoardLaunchId: "12614698-940b-4bb4-8adc-0bdef7e84ec6" };
+  expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { attachment: { status: "unconfirmed" } } });
+  await f.setCard({ ...f.card, task: { ...f.card.task, status: "done" } });
+  expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+  expect(f.mint).toHaveBeenCalledTimes(1);
+  expect(f.spawn).toHaveBeenCalledTimes(1);
+  expect(call.mock.calls.filter(([call]) => call.method === "activeCards.reserve.v1")).toHaveLength(1);
+  expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ method: "taskThreadsAttach" }));
+});
+
+it.each(["cap held", "lost reply"] as const)("reuses reserve-pending identity after %s and a source update", async failure => {
+  const f = await recapFixture("script", {}, true);
+  const attempts: string[] = [];
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
+    method: string; input: { attemptId: string; threadId?: string };
+  }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, reservationId: "reservation-a", slot: "new" };
+    if (method === "activeCards.settle.v1") return { ...scope, status: "attached", threadId: input.threadId };
+    expect(method).toBe("activeCards.reserve.v1");
+    attempts.push(input.attemptId);
+    if (attempts.length === 1) {
+      if (failure === "lost reply") throw new Error("Work Board reply lost");
+      return { status: "held", reasonCode: "project_active_card_limit", message: "No slot available",
+        retryable: true, occupied: 1, limit: 1 };
+    }
+    return { ...scope, status: "reserved", threadId: null };
+  });
+  const request = { args: f.argsFor("executor") };
+  expect(await f.v2(request)).toMatchObject({ outcome: "refused" });
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+  const updated = await f.write("updated launch source");
+  expect(await f.v2(request)).toMatchObject({ outcome: "success",
+    result: { sourceCommit: updated, attachment: { status: "attached" } } });
+  expect(attempts).toEqual([expect.any(String), attempts[0]]);
+  expect(f.mint).toHaveBeenCalledTimes(1);
+  expect(f.spawn).toHaveBeenCalledTimes(1);
 });

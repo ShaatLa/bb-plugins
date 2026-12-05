@@ -1,3 +1,6 @@
+import { reconcileInput, reconcileOutput } from "./active-cards";
+import { createActiveCardRecovery } from "./active-card-recovery";
+import { createActiveCardLedger } from "./active-card-ledger";
 import { createHash, randomBytes } from "node:crypto";
 import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -9,7 +12,7 @@ import { createMetrics, reportContract } from "./metrics";
 import { defaultPaceThreshold } from "./pace";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
-import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Output } from "./start";
+import { briefInput, createStart, machineSetting, readProcessInstructions, startInput, startOutput, startV2, startV2Input, startV2Output } from "./start";
 import { modelRefusal, modelTiers, splitTarget, tierTarget, type ModelTiers } from "./tiers";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 import { createProfiles, profileListInput, profileListOutput, profileSettingsOutput, profileWriteInput, profileWriteOutput } from "./profiles";
@@ -48,7 +51,9 @@ export const rpcContract = defineRpcContract({
   "config.get": { experimental_description: 'Read a project setting, e.g. {"projectId":"proj_example","key":"enabled"}. Omit key to read all fields for that project.', input: configGetInput, output: projectValues.partial() },
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}. Set or remove one model tier with {"projectId":"proj_example","key":"modelTiers.example","value":"codex/model-example"} or value "".', input: configSetInput, output: projectValues.partial() },
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
-  "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startInput, output: startV2Output },
+  "activeCards.capabilities.v1": { input: z.object({}).strict(), output: z.object({ protocol: z.literal(1), cardStarts: z.literal("required") }).strict() },
+  "activeCards.reconcile.v1": { input: reconcileInput, output: reconcileOutput },
+  "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startV2Input, output: startV2Output },
   "profiles.list.v1": { input: profileListInput, output: profileListOutput },
   "profiles.settings.read": { input: profileListInput, output: profileSettingsOutput },
   "profiles.settings.write": { input: profileWriteInput, output: profileWriteOutput },
@@ -121,6 +126,13 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
+  const ledger = createActiveCardLedger(db);
+  const recovery = createActiveCardRecovery(bb, ledger);
+  const requireWorkBoard = (caller: { kind: string; pluginId?: string }) => {
+    if (caller.kind !== "plugin" || caller.pluginId !== "work-board") {
+      throw Object.assign(new Error("This method requires Work Board."), { code: "forbidden" });
+    }
+  };
   const metrics = await createMetrics(bb, db);
   const admitted = db.prepare("SELECT 1 FROM admissions WHERE thread = ?");
   const remember = db.prepare("INSERT OR IGNORE INTO admissions VALUES (?)");
@@ -136,26 +148,28 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const result = db.prepare("DELETE FROM tokens WHERE digest = ? AND project = ? AND parent = ? AND brief = ? AND expires > ?")
       .run(digest, project, parent, hash(brief), Date.now());
     if (!result.changes) return false;
+    ledger.consume(digest, thread);
     remember.run(thread);
     db.prepare("INSERT OR IGNORE INTO gate_admission_arms SELECT ?, arm FROM gate_token_arms WHERE digest = ?").run(thread, digest);
     removeTokenArm.run(digest);
     return true;
   });
-  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment) => {
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string) => {
     const now = Date.now();
     db.prepare("DELETE FROM gate_token_arms WHERE digest IN (SELECT digest FROM tokens WHERE expires <= ?)").run(now);
     db.prepare("DELETE FROM tokens WHERE expires <= ?").run(now);
     db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(digest, project, parent, hash(brief), expiresAt);
+    if (activeCardAttemptId) ledger.linkToken(activeCardAttemptId, digest);
     if (experiment) db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(digest, experiment.arm);
   });
-  const mint = async ({ projectId, parentThreadId, brief, experiment }: {
-    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment;
+  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId }: {
+    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string;
   }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId);
     const lines = brief.split("\n");
     lines.splice(1, 0, `agent-admission v1 token=${token}`);
     return { token, expiresAt, prompt: lines.join("\n") };
@@ -236,14 +250,43 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold);
+  const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold, ledger);
   registerWorkBoardOwnerTool(bb, profiles.managerTools);
+  // A prior activation can have persisted admission without claiming dispatch.
+  // This compare-and-set fences that attempt even if another process is still preparing it.
+  for (const row of ledger.preDispatch()) ledger.transition(row.localId, row.phase, "no_start");
   const staffing = createStaffing(bb, db, async (binding, hooks, signal) => {
     if (!policy(binding.projectId).enabled) throw new StaffingRefusal("unsupported", "Spawn Gate is not enabled for the staffing project.");
     await start({ projectId: binding.projectId, parentThreadId: binding.parentThreadId, args: [] }, signal, true, {
       binding, hooks, selected: staffingSelection(binding, profiles),
     });
+  }, attemptId => {
+    const row = ledger.get(`staffing:${attemptId}`);
+    return !!row && !row.childId && (row.phase === "no_start" || row.phase === "released");
   });
+  const recoveryStop = new AbortController();
+  let scanning = false;
+  async function recoverOutstanding() {
+    if (scanning || recoveryStop.signal.aborted) return;
+    scanning = true;
+    try {
+      for (const row of ledger.pending()) {
+        if (recoveryStop.signal.aborted) break;
+        const signal = AbortSignal.any([recoveryStop.signal, AbortSignal.timeout(10_000)]);
+        if (!row.reservationId) {
+          const childId = await recovery.recoverOff(row, signal).catch(() => undefined);
+          if (childId && row.localId.startsWith("staffing:")) staffing.recovered(row.attemptId, childId, true);
+          continue;
+        }
+        const result = await recovery.reconcile(row.attemptId, row.reservationId, signal).catch(() => undefined);
+        if (result?.status === "attached" && result.threadId && row.localId.startsWith("staffing:")) staffing.recovered(row.attemptId, result.threadId, true);
+      }
+    } finally { scanning = false; }
+  }
+  const recoveryTimer = setInterval(() => void recoverOutstanding().catch(() => undefined), 60_000);
+  recoveryTimer.unref();
+  bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
+  void recoverOutstanding().catch(() => undefined);
   registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, profileSettings: profiles.settings });
   bb.rpc.register(rpcContract, {
     async "settings.read"() {
@@ -258,7 +301,25 @@ Use the configured workflow. Changing gate settings to get a child started chang
       if (rules.method === "instruction") await instructionText(rules, source, context.experimental_signal);
     }),
     start: (input, context) => start(input, context.experimental_signal),
-    "start.v2": (input, context) => startV2(start, input, context.experimental_signal),
+    "activeCards.capabilities.v1": (_input, context) => {
+      requireWorkBoard(context.experimental_caller);
+      return { protocol: 1 as const, cardStarts: "required" as const };
+    },
+    "activeCards.reconcile.v1": async ({ attemptId, reservationId }, context) => {
+      requireWorkBoard(context.experimental_caller);
+      const result = await recovery.reconcile(attemptId, reservationId, context.experimental_signal, true);
+      if (result.status === "attached" && result.threadId && ledger.byReservation(attemptId, reservationId)?.localId.startsWith("staffing:")) {
+        staffing.recovered(attemptId, result.threadId, true);
+      }
+      return result;
+    },
+    "start.v2": (input, context) => {
+      if (input.workBoardLaunchId && (input.dryRun || context.experimental_caller.kind !== "plugin" ||
+        context.experimental_caller.pluginId !== "work-board")) {
+        throw Object.assign(new Error("Work Board launch correlation requires an authenticated live start."), { code: "forbidden" });
+      }
+      return startV2(start, input, context.experimental_signal);
+    },
     "profiles.list.v1": (input, context) => profiles.list(input, context.experimental_signal),
     "profiles.settings.read": profiles.settings,
     "profiles.settings.write": (input, context) => {

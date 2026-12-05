@@ -1,3 +1,6 @@
+import { createHash, randomUUID } from "node:crypto";
+import { admissionUnavailable, createActiveCards } from "./active-cards";
+import type { createActiveCardLedger } from "./active-card-ledger";
 import { tmpdir } from "node:os";
 import { validateTuple } from "./profiles";
 import { StaffingRefusal } from "./staffing";
@@ -15,7 +18,7 @@ import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
-import { readCard, readWorkBoard, requireOpenCard, scriptCardSelectors, showWorkBoardCard, type WorkBoardCard } from "./work-board";
+import { readCard, readWorkBoard, requireOpenCard, scriptCardSelectors, showWorkBoardCard, WorkBoardReadError, type WorkBoardCard } from "./work-board";
 import { StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
@@ -51,6 +54,7 @@ export const startInput = z.object({
   projectId, parentThreadId, args: z.array(z.string().max(100_000)).max(256), dryRun: z.boolean().optional(),
   machine: machineSetting.min(1).optional(), requiresHeavyLease: z.boolean().optional(),
 }).strict();
+export const startV2Input = startInput.extend({ workBoardLaunchId: z.uuid().optional() });
 const resultFields = { projectId, parentThreadId, sourceBranch: z.string().min(1), sourceCommit: z.string().regex(/^[a-f0-9]{40,64}$/),
   hostId: text.optional(), experimentArm: experimentArm.optional(), providerPace: paceReport.optional() };
 export const startOutput = z.discriminatedUnion("dryRun", [
@@ -61,7 +65,7 @@ export const startV2Output = z.discriminatedUnion("outcome", [
   z.object({ outcome: z.literal("success"), result: startOutput }).strict(),
   z.object({ outcome: z.literal("refused"), reasonCode: z.string(), retryable: z.boolean(), message: z.string() }).strict(),
 ]);
-type Request = z.infer<typeof startInput>;
+type Request = z.infer<typeof startV2Input>;
 
 async function executable(name: string, env: NodeJS.ProcessEnv, candidates: (string | undefined)[] = []) {
   for (const candidate of [...candidates, ...(env.PATH ?? "").split(delimiter).filter(isAbsolute).map(dir => join(dir, name))]) {
@@ -164,13 +168,16 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
+  const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
   const queues = new Map<string, Promise<unknown>>();
   return async (raw: Request, signal = controller.signal, structured = false, staffed?: StaffedLaunch) => {
     signal = AbortSignal.any([controller.signal, signal]);
-    const request = startInput.parse(raw);
+    const request = startV2Input.parse(raw);
+    const requestDigest = createHash("sha256").update(JSON.stringify([request, staffed?.binding])).digest("hex");
+    const scheduledAttemptId = request.workBoardLaunchId && `scheduled-${request.workBoardLaunchId}`;
     const mode = request.dryRun ? "dry-run" : "start";
     let tracked = false, enteredMint = false, reason = "request_error";
     let sourceCommit: string | null = null;
@@ -178,6 +185,20 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     const diagnostics: { stderr: string; exitCode?: number | null } = { stderr: "" };
     const operation = async () => {
       signal.throwIfAborted();
+      const scheduledReceipt = scheduledAttemptId ? ledger?.get(`schedule:${scheduledAttemptId}`) : undefined;
+      if (scheduledReceipt) {
+        if (scheduledReceipt.requestDigest !== requestDigest) throw new StartRefusal("attempt_conflict", "This Work Board launch ID has a different binding.");
+        if (scheduledReceipt.childId) {
+          return { dryRun: false as const, projectId: request.projectId, parentThreadId: request.parentThreadId,
+            sourceBranch: scheduledReceipt.sourceBranch, sourceCommit: scheduledReceipt.sourceCommit, threadId: scheduledReceipt.childId };
+        }
+        if (scheduledReceipt.phase === "released" || scheduledReceipt.phase === "no_start") {
+          throw new StartRefusal("project_active_card_launch_not_started", "The earlier attempt was confirmed not to have started.");
+        }
+        if (scheduledReceipt.phase !== "reserve_pending") {
+          throw new StartRefusal("project_active_card_launch_unresolved", "The earlier card start must be reconciled before another launch.", true);
+        }
+      }
       const parent = await bb.sdk.threads.get({ threadId: request.parentThreadId }).catch((error: unknown) => {
         if (typeof error === "object" && error !== null && "code" in error && error.code === "not_found" && error instanceof Error) {
           if (!structured) throw error;
@@ -200,7 +221,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
       let attachment: Awaited<ReturnType<typeof prepareRoleAttachment>>;
-      let refreshCard: (() => Promise<void>) | undefined;
+      let cardScope: { taskId: string; workBoardProjectId: string; bbProjectId: string; role: string; cardKey: string } | undefined;
+      let refreshCard: ((readSignal?: AbortSignal) => Promise<void>) | undefined;
       const checkClaimCard = (card: WorkBoardCard) => {
         if (!staffed) return;
         if (card.task.id !== staffed.binding.taskId) throw new StaffingRefusal("stale_claim", "Work Board returned a different task.");
@@ -213,10 +235,14 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         requireOpenCard(card);
         checkClaimCard(card);
         await requireRecapApproval(bb.sdk, card, role, signal);
+        if (ledger) {
+          if (!card.task.id || !card.project.id) throw admissionUnavailable();
+          cardScope = { taskId: card.task.id, workBoardProjectId: card.project.id, bbProjectId: request.projectId, role, cardKey: card.task.key };
+        }
         attachment = await prepareRoleAttachment(bb.sdk, card, role, signal);
-        refreshCard = async () => {
+        refreshCard = async (readSignal = signal) => {
           const key = card.task.key;
-          const latest = readCard(await showWorkBoardCard(env, key, signal), key, request.projectId);
+          const latest = readCard(await showWorkBoardCard(env, key, readSignal), key, request.projectId);
           requireOpenCard(latest);
           checkClaimCard(latest);
           if (latest.task.id !== card.task.id || latest.project.id !== card.project.id) {
@@ -502,7 +528,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,
         ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
         ...(experiment ? { experimentArm: experiment.arm } : {}) };
-      if (request.dryRun) return { dryRun: true as const, ...common, build };
+      if (request.dryRun) {
+        if (cardScope && refreshCard) await activeCards.inspect(cardScope, signal, refreshCard);
+        return { dryRun: true as const, ...common, build };
+      }
       try {
         await refreshCard?.();
       } catch (error) {
@@ -511,26 +540,100 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       signal.throwIfAborted();
       reason = "admission_error";
-      if (staffed) await staffed.hooks.beforeAdmission({
+      let attemptId: string | undefined;
+      let reservationId: string | null = null;
+      let wireAttemptId: string | undefined;
+      if (ledger && cardScope && refreshCard) {
+        const { role, cardKey, ...scope } = cardScope;
+        wireAttemptId = staffed?.binding.attemptId ?? scheduledAttemptId ??
+          ledger.findPending(scope.taskId, requestDigest)?.attemptId ?? randomUUID();
+        attemptId = `${staffed ? "staffing" : scheduledAttemptId ? "schedule" : "ordinary"}:${wireAttemptId}`;
+        const binding = { localId: attemptId, attemptId: wireAttemptId, taskId: scope.taskId, bbProjectId: scope.bbProjectId, parentThreadId: request.parentThreadId,
+          role, workBoardLaunchId: request.workBoardLaunchId, requestDigest, cardKey, sourceBranch, sourceCommit };
+        const entry = ledger.bind(binding);
+        reservationId = entry.reservationId;
+        if (entry.childId && entry.phase !== "released") {
+          if (staffed) throw new Error("Staffing dispatch already has a child");
+          return { dryRun: false as const, ...common, threadId: entry.childId };
+        }
+        if (entry.phase !== "reserve_pending" || ledger.unresolved(scope.taskId, attemptId)) {
+          throw new StartRefusal("project_active_card_launch_unresolved", "The earlier card start must be reconciled before another launch.", true);
+        }
+        const decision = await activeCards.reserve(scope, binding, signal, refreshCard);
+        if (decision.status !== "off" && decision.status !== "reserved") {
+          throw new StartRefusal("project_active_card_launch_unresolved", "The earlier card start must be reconciled before another launch.", true);
+        }
+        reservationId = decision.status === "reserved" ? decision.reservationId : null;
+        if (!ledger.recordAdmission(attemptId, reservationId, binding)) throw admissionUnavailable();
+      } else if (request.workBoardLaunchId) {
+        throw admissionUnavailable();
+      }
+      async function settleNoStart(from: "reserved" | "off" | "dispatching") {
+        if (!attemptId || !ledger?.transition(attemptId, from, "no_start")) return;
+        if (!reservationId || !wireAttemptId) {
+          ledger.transition(attemptId, "no_start", "released");
+          return;
+        }
+        const settled = await activeCards.settle({ attemptId: wireAttemptId, reservationId, outcome: "no_start" },
+          AbortSignal.timeout(10_000)).catch(() => undefined);
+        if (settled?.status === "released") ledger.transition(attemptId, "no_start", "released");
+      }
+      try {
+        if (staffed) await staffed.hooks.beforeAdmission({
         actual: { tier: actualTier!, providerId: build.spawn.providerId!, modelId: build.spawn.model!, effort: build.spawn.reasoningLevel! },
         catalogRevision: staffed.selected.revision,
-        ...(staffingFallback ? { fallbackReason: staffingFallback } : {}),
-      });
+          ...(staffingFallback ? { fallbackReason: staffingFallback } : {}),
+        });
+      } catch (error) {
+        await settleNoStart(reservationId ? "reserved" : "off");
+        throw error;
+      }
+      const marker = attemptId ? `spawn-gate-attempt ${randomUUID()}` : undefined;
+      if (attemptId && marker && !ledger?.claimDispatch(attemptId, new Date().toISOString(), marker)) throw admissionUnavailable();
       enteredMint = true;
-      const admission = await mint({ projectId: request.projectId, parentThreadId: request.parentThreadId, brief: build.brief, ...(experiment ? { experiment } : {}) });
+      const admission = await mint({
+        projectId: request.projectId, parentThreadId: request.parentThreadId,
+        brief: marker ? `${build.brief}\n\n${marker}` : build.brief,
+        ...(attemptId ? { activeCardAttemptId: attemptId } : {}), ...(experiment ? { experiment } : {}),
+      }).catch(async error => {
+        await settleNoStart("dispatching");
+        throw error;
+      });
+      if (signal.aborted) {
+        revoke(admission.token);
+        await settleNoStart("dispatching");
+        signal.throwIfAborted();
+      }
       let threadId: string;
       try {
         reason = "spawn_error";
-        signal.throwIfAborted();
         const thread = await bb.sdk.threads.spawn({ ...build.spawn, projectId: request.projectId, prompt: admission.prompt,
           environment: build.spawn.environment ?? { type: "project-default" }, senderThreadId: request.parentThreadId });
         threadId = thread.id;
       } catch (error) {
-        revoke(admission.token);
+        if (attemptId && ledger) {
+          ledger.markUnknown(attemptId);
+          if (reservationId && wireAttemptId) await activeCards.settle({ attemptId: wireAttemptId, reservationId, outcome: "unknown" }, AbortSignal.timeout(10_000)).catch(() => undefined);
+        } else revoke(admission.token);
         throw error;
       }
+      if (attemptId && !ledger?.recordChild(attemptId, threadId)) throw new Error("Could not save active card child");
       if (staffed) staffed.hooks.child(threadId);
-      const result = attachment ? await attachStartedThread(bb, attachment, threadId) : undefined;
+      let result: z.infer<typeof attachmentResult> | undefined;
+      if (attemptId && wireAttemptId && reservationId && cardScope && attachment) {
+        const settled = await activeCards.settle({ attemptId: wireAttemptId, reservationId, outcome: "child_confirmed", threadId },
+          AbortSignal.timeout(10_000)).catch(() => undefined);
+        if (settled?.status === "attached") {
+          ledger?.transition(attemptId, "child_confirmed", "attached");
+          result = { status: "attached", card: attachment.card, role: attachment.role };
+        } else {
+          result = { status: "unconfirmed", card: attachment.card, role: attachment.role,
+            message: "The child was started; Work Board attachment is pending reconciliation." };
+        }
+      } else {
+        result = attachment ? await attachStartedThread(bb, attachment, threadId) : undefined;
+        if (attemptId && result?.status !== "unconfirmed") ledger?.transition(attemptId, "child_confirmed", "attached");
+      }
       if (staffed) staffed.hooks.attached(result?.status === "attached");
       return { dryRun: false as const, ...common, threadId, ...(result ? { attachment: result } : {}) };
     };
@@ -547,7 +650,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
       } : undefined);
       return result;
-    } catch (error) {
+    } catch (failure) {
+      const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
+      if (error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) reason = error.reasonCode;
       if (tracked) {
         const firstCode = readBuilderRefusal(diagnostics.stderr.split("\n", 1)[0] ?? "")?.reasonCode;
         if (reason === "builder_error" && diagnostics.exitCode) {
@@ -561,7 +666,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           ...(experiment && !request.dryRun ? { experiment } : {}),
         });
       }
-      if ((!structured || enteredMint || signal.aborted) && error instanceof StartRefusal) throw new Error(error.message);
+      if (error instanceof StartRefusal && (enteredMint || signal.aborted ||
+        (!structured && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
       throw error;
     } finally {
       if (queues.get(request.projectId) === next) queues.delete(request.projectId);

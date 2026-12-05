@@ -398,7 +398,9 @@ no reliable Work Board card identity and follows its existing path.
 
 ## Versioned start result
 
-RPC `start.v2` accepts the same input as `start` and returns one of:
+RPC `start.v2` accepts the same input as `start`. An authenticated live call
+from Work Board may also carry its persisted `workBoardLaunchId`. It returns
+one of:
 
 ```ts
 type StartV2Result =
@@ -507,3 +509,36 @@ the original attempt continues to read as held. A `refused` result confirms a
 pre-admission refusal. `unknown` requires reconciliation and is not replayed.
 A `started` receipt records the confirmed child and actual tuple before the
 attachment is attempted. Attachment repair targets that child.
+
+## Work Board active-card admission
+
+Card starts and Script starts with card and role selectors verify Work Board
+admission before minting. A capped project returns `project_active_card_limit`
+when its Work Board slots are full. Machine capacity has a separate result.
+Previews inspect admission without reserving.
+
+A missing or unverifiable Work Board admission response, including a transport
+or application failure while the cap is Off, returns
+`project_active_card_admission_unavailable` with `retryable: true`. Retry the
+same start later. It has minted no admission token and created no child.
+
+When a launch may have reached the host, Spawn Gate keeps the reservation and
+reconciles the existing attempt. The original token keeps its normal expiry.
+A repeated start does not mint or dispatch another child for that attempt.
+
+An Off project has no Work Board reservation to reconcile through its settings.
+After an ambiguous Off launch, inspect the bound parent's children on the host.
+If Spawn Gate can verify the exact child, its recovery pass attaches that child
+to the card. If the owner no longer wants that verified child, archive that
+exact child so recovery can retire the local hold. Preserve the existing
+attempt while investigating. Finding no child, waiting for token expiry, or
+restarting either plugin does not establish that the host refused the launch.
+If the host supplies neither a verifiable child nor proof of no-start, the
+local hold remains and a later start of that card is blocked. Do not remove the
+ledger row to recover capacity; doing so removes the duplicate-start fence.
+
+Install the Work Board peer first with its cap guard still holding, then the
+compatible Spawn Gate build. Complete both disposable installed smoke checks
+and verify the older in-flight dispatches have drained before the owner can
+enable the cap. Turn the cap Off before disabling, downgrading or rolling
+back either plugin.

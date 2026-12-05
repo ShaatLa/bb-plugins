@@ -1,3 +1,4 @@
+import { StartRefusal } from "./refusal";
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Profiles } from "./profiles";
@@ -149,7 +150,14 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
         const result = await start({
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
-        }, ctx.signal);
+        }, ctx.signal).catch(error => {
+          if (values.json && error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) {
+            return { exitCode: 1 as const, stdout: JSON.stringify({ outcome: "refused", reasonCode: error.reasonCode,
+              retryable: error.retryable, message: error.message }) };
+          }
+          throw error;
+        });
+        if ("exitCode" in result) return result;
         const notice = values.json ? undefined : result.providerPace?.notice;
         const stderr = notice && [
           result.dryRun ? "Would start" : "Started",

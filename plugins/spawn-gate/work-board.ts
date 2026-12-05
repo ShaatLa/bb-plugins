@@ -54,8 +54,14 @@ const cardSchema = z.object({
   dependencies: z.object({ blockedBy: z.array(z.object({ key: z.string(), status: z.string() }).passthrough()) }).passthrough(),
 }).passthrough();
 export const boardError = z.object({ ok: z.literal(false), error: z.object({ code: z.string() }).passthrough() }).passthrough();
+export class WorkBoardReadError extends StartRefusal {
+  constructor() {
+    super("board_unavailable", "Work Board did not answer. Check that it is installed and the bb server is reachable, then retry.", true);
+  }
+}
+
 export function readCard(stdout: string, key: string, projectId: string) {
-  const unavailable = new StartRefusal("board_unavailable", "Work Board did not answer. Check that it is installed and the bb server is reachable, then retry.", true);
+  const unavailable = new WorkBoardReadError();
   let json: unknown;
   try { json = JSON.parse(stdout); } catch { throw unavailable; }
   const failure = boardError.safeParse(json);

@@ -185,3 +185,23 @@ it("recovers a pre-admission interruption as a confirmed refusal", () => {
   expect(restored.outcome({ attemptId }, trusted())).toMatchObject({ status: "refused", reasonCode: "gate_refused" });
   expect(launch).not.toHaveBeenCalled();
 });
+
+it("uses the active-card ledger's confirmed no-start after a post-hook mint failure", async () => {
+  const { bb, harness } = setup();
+  harness.sdk.stub("plugins.callRpc", async () => ({ status: "ready", binding: approved }));
+  const db = bb.storage.database();
+  let noStart = false;
+  const launch = vi.fn(async (_binding, hooks) => {
+    await hooks.beforeAdmission(selected);
+    noStart = true;
+    throw new Error("Mint failed before dispatch");
+  });
+  const staff = createStaffing(bb, db, launch, id => id === attemptId && noStart);
+  const input = { attemptId };
+  const failed = await staff.start("automatic", input, trusted());
+  expect(failed).toMatchObject({ status: "refused", reasonCode: "gate_refused",
+    message: expect.stringContaining("did not start a child") });
+  expect(staff.outcome(input, trusted())).toEqual(failed);
+  expect(await staff.start("automatic", input, trusted())).toEqual(failed);
+  expect(launch).toHaveBeenCalledOnce();
+});
