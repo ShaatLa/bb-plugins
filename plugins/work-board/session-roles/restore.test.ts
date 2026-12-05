@@ -6,7 +6,7 @@ import { notifyThread, SessionEnvironmentGoneError } from "../steer";
 import { recoverPendingRestores, restoreRetry, restoreSavedRole } from "./restore";
 import { createOnceNotices } from "../notices/once";
 import { deliverWithReceipt } from "../steer";
-import { replaceCatalog } from "./service";
+import { correctRole, replaceCatalog } from "./service";
 import { DEFAULT_SESSION_ROLES } from "./catalog";
 
 const harnesses: FakePluginHarness[] = [];
@@ -506,4 +506,43 @@ it("a stale flip during the queued-message lookup reaches neither an update nor 
   expect(await deliverWithReceipt(f.bb, "thr_a", "hello", "<!-- m -->", { fresh: true, guard: () => { const now = guard; guard = false; return now; } })).toMatchObject({ outcome: "failed" });
   expect(looked).toBe(false);
   expect(f.sent).toEqual([]);
+});
+
+const decide = (f: Awaited<ReturnType<typeof setup>>, id: string, role: string | null) =>
+  f.db.transaction(() => correctRole(f.db, { task: { id: f.task.id, key: "EXA-1", projectId: f.project.id }, threadId: id, role, actor: { kind: "owner" }, store: f.store.tasks, path: "owner app" }))();
+
+it("a role set and cleared by the owner while the restore awaits the host stays empty, with no automatic role audit", async () => {
+  const f = await setup();
+  f.add("thr_lead", "lead");
+  f.add("thr_a", "planner");
+  await f.archive("thr_a");
+  f.hooks.onThreadRead = (id) => { if (id === "thr_a") { f.hooks.onThreadRead = undefined; decide(f, "thr_a", "critic"); decide(f, "thr_a", null); } };
+  await f.resume("thr_a");
+  expect(f.role("thr_a")).toBeNull();
+  expect(f.saved()).toEqual([]);
+  expect(f.log().filter((line) => line.includes("by Work Board, role restore") || line.includes("not restored"))).toEqual([]);
+  expect(f.sent).toEqual([]);
+});
+
+it("an explicit clear of an already empty role settles the saved role, even though nothing changes", async () => {
+  const f = await setup({ lifecycle: false });
+  f.add("thr_a", "planner");
+  await reattachWithoutHandler(f, "thr_a");
+  expect(decide(f, "thr_a", null)).toBeNull();
+  expect(f.saved()).toEqual([]);
+  await recover(f);
+  expect(f.role("thr_a")).toBeNull();
+});
+
+it("keeps the saved role through a refused role write, a status update and another upsert", async () => {
+  const f = await setup({ lifecycle: false });
+  f.add("thr_a", "planner");
+  await reattachWithoutHandler(f, "thr_a");
+  expect(() => decide(f, "thr_a", "not-a-role")).toThrow();
+  const link = f.store.tasks.getTaskThreadByThreadId(f.task.id, "thr_a")!;
+  f.store.tasks.updateTaskThreadStatus(link.id, "working");
+  f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_a", presetName: "Attached", title: "thr_a", liveStatus: "idle", linkOrigin: "manual" });
+  expect(f.saved()).toEqual([{ thread_id: "thr_a", role: "planner" }]);
+  await recover(f);
+  expect(f.role("thr_a")).toBe("planner");
 });

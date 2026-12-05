@@ -8,7 +8,7 @@ import { isClosedStatus } from "../shared/workflow-policy";
 import { isActiveRole, LEAD_ROLE, roleKeySchema, sessionRoleCatalog } from "./catalog";
 import { noticeFormerLead } from "./notice";
 import { readFactsIfLimited } from "../active-limit/admission";
-import { writeAgentRole } from "./service";
+import { invalidateRestore, writeAgentRole } from "./service";
 
 export const CARD_SESSION_ROLE_TOOL = "work_board_set_card_session_role";
 
@@ -71,7 +71,7 @@ export function registerCardSessionRoleTool(bb: BbPluginApi, store: TasksApiStor
           if (before.actor.id !== actor.id || before.link.id !== link.id || before.lead !== lead ||
               before.link.role !== link.role || before.link.historicalLead !== link.historicalLead)
             throw new Error("The attachments or roles changed while checking availability; try again");
-          if (link.role === role && !(role === LEAD_ROLE && link.historicalLead)) return null;
+          if (link.role === role && !(role === LEAD_ROLE && link.historicalLead)) { if (role === null) invalidateRestore(db, card.id, target); return null; }
           return { transfer: writeAgentRole(db, card, target, link.role, role, { store: store.tasks, actor: caller, path: self ? "self role tool" : "lead role tool", host }) };
         })();
       } catch (error) {

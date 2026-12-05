@@ -24,7 +24,13 @@ type Row = { role: string | null; historical_lead: number };
 const rowOf = (db: Database, taskId: string, threadId: string) =>
   db.prepare<[string, string], Row>("SELECT role, historical_lead FROM task_threads WHERE task_id = ? AND thread_id = ?").get(taskId, threadId);
 
+/** An explicit role decision about this attachment settles any role saved from an archive, even a clear of a role that is already empty. */
+export function invalidateRestore(db: Database, taskId: string, threadId: string): void {
+  db.prepare<[string, string]>("DELETE FROM task_role_restorations WHERE task_id = ? AND thread_id = ?").run(taskId, threadId);
+}
+
 function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: string | null, historical = 0): void {
+  invalidateRestore(db, task.id, threadId);
   db.prepare<[string | null, number, string, string]>("UPDATE task_threads SET role = ?, historical_lead = ? WHERE task_id = ? AND thread_id = ?").run(role, historical, task.id, threadId);
 }
 
@@ -110,7 +116,7 @@ export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key"
   if (role !== null && !isActiveRole(sessionRoleCatalog(db, task.projectId), role))
     throw new Error(`Role ${role} is not one of the project's session roles; choose an active one or clear the role`);
   const actor = input.actor.kind === "manager" ? consumeGrant(db, input.actor.authorization, task.projectId, { kind: "correct", taskId: task.id, threadId, role, expectedRole: current.role }) : "owner";
-  if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) return null;
+  if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) { if (role === null) invalidateRestore(db, task.id, threadId); return null; }
   if (current.role === LEAD_ROLE && current.historical_lead === 1 && role === LEAD_ROLE && input.available !== true)
     throw new Error(`${threadId} is a former lead of ${task.key} and its session is no longer available, so it cannot take the lead role back`);
   return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor, host: input.host });
