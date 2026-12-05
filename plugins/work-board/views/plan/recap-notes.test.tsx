@@ -189,7 +189,7 @@ describe("notes on the Overview", () => {
     expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
     fireEvent.click(folded);
     expect((await recap.findAllByText("Sent")).length).toBeGreaterThan(0);
-    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(recap.getByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
     // No drafts left: the next Changes needed is a plain comment and needs one.
     fireEvent.click(await recap.findByRole("button", { name: "Changes needed" }));
     expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
@@ -198,6 +198,34 @@ describe("notes on the Overview", () => {
     fireEvent.click(recap.getByRole("button", { name: "Send" }));
     await waitFor(() => expect((host.db.prepare("SELECT recap_changes_comment AS comment FROM task_plans").get() as { comment: string }).comment).toBe("And cut the UI."));
     expect(receipts()).toHaveLength(1);
+  });
+
+  it.each(["note reply", "agent card comment"])("reopens with Approve after a later %s", async (answer) => {
+    const host = await strictHost();
+    const note = host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    host.db.transaction(() => host.notes.commitSend(host.task.id, { revision: 1, token: host.notes.list(host.task.id).token, ids: [note.id] }))();
+    host.plans.requestRecapChanges(host.task.id, 1, "Please clarify.", { kind: "person", threadId: null, name: "You" });
+    host.db.prepare("UPDATE task_plans SET recap_changes_at=? WHERE task_id=?").run("2026-01-02T00:00:00.000Z", host.task.id);
+    const old = host.store.tasks.createComment({ taskId: host.task.id, kind: "agent", threadId: AGENT.threadId, authorName: AGENT.name, body: "An earlier update." });
+    host.db.prepare("UPDATE comments SET created_at=? WHERE id=?").run("2026-01-01T00:00:00.000Z", old.id);
+    host.store.tasks.createComment({ taskId: host.task.id, kind: "user", authorName: "You", body: "An owner comment after the request." });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    const folded = await recap.findByRole("button", { name: /^Overview.*Changes needed/ });
+    expect(folded.getAttribute("aria-expanded")).toBe("false");
+    if (answer === "note reply") {
+      host.notes.reply({ taskId: host.task.id, number: 1, body: "The table is enough.", addressed: false, author: AGENT });
+      await refresh(slot, host);
+    } else {
+      host.store.tasks.createComment({ taskId: host.task.id, kind: "agent", threadId: AGENT.threadId, authorName: AGENT.name, body: "I answered the question." });
+      await slot.behavior.emitRealtime("comments:changed", { taskId: host.task.id });
+    }
+    expect(await recap.findByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
+    expect(folded.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(folded);
+    await refresh(slot, host);
+    expect(folded.getAttribute("aria-expanded")).toBe("false");
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
   });
 
   it("shows a refused send as a message and keeps the drafts", async () => {

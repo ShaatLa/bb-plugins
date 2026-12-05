@@ -2,7 +2,7 @@ import { useId, useMemo, useState } from "react";
 import type { PlanRecap } from "../../shared/contract.js";
 import type { PlanState } from "../../shared/plan.js";
 import { errorMessage } from "../../shared/errors.js";
-import { useTasksRpc } from "../../shell/data.js";
+import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { PERSON_AUTHOR } from "./data.js";
 import { Button } from "@/components/ui/button";
@@ -12,7 +12,7 @@ import { cn } from "@/lib/utils";
 import { WorkBoardMarkdown } from "../../components/markdown-links";
 import { RecapDiff } from "./recap-diff";
 import { diffRecap, recapChanged } from "../../shared/recap-diff.js";
-import { useRecapAnnotations } from "./recap-notes.js";
+import { useRecapAnnotations, useRecapNotes } from "./recap-notes.js";
 
 type SendDelivery = "pending" | "sent" | "failed" | "no_thread";
 /** What the owner is told when Changes needed was saved but the queue delivery did not (yet) reach a session; null when it did. Nothing is retried or reopened. */
@@ -45,10 +45,25 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const approvalHintId = useId();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  const [openedRevision, setOpenedRevision] = useState<number | null>(null);
+  const [foldChoice, setFoldChoice] = useState<{ key: string; open: boolean } | null>(null);
   const objection = recap?.changesRequested?.revision === recap?.revision ? recap?.changesRequested : null;
+  const noteQuery = useRecapNotes(taskId, Boolean(recap?.body));
+  const comments = useTasksQuery(
+    (rpc) => rpc.call("listComments", { taskId, resolveMetadata: false }),
+    ["comments:changed"], [taskId], { enabled: Boolean(objection?.at), relevantTaskIds: [taskId] },
+  );
+  const requestedAt = Date.parse(objection?.at ?? "");
+  // Only an answer after this request reopens it. A manual fold stays put until another answer or revision arrives.
+  const responseTimes = [
+    ...(noteQuery.data?.notes ?? []).flatMap((note) =>
+      note.sentInRevision !== null && note.reply && note.replyBy && note.repliedAt ? [Date.parse(note.repliedAt)] : []),
+    ...(comments.data?.comments ?? []).flatMap((comment) =>
+      comment.kind === "agent" && comment.threadId ? [Date.parse(comment.createdAt)] : []),
+  ];
+  const answerAt = responseTimes.reduce((latest, time) => time > requestedAt && time > latest ? time : latest, 0);
+  const foldKey = JSON.stringify([taskId, recap?.revision, recap?.approved, objection?.at, answerAt]);
   const foldable = Boolean(recap?.approved || objection);
-  const open = !foldable || openedRevision === recap?.revision;
+  const open = !foldable || (foldChoice?.key === foldKey ? foldChoice.open : answerAt > 0);
   // The comment box of Changes needed: closed until the button is pressed, and the text is kept while it is open.
   const [asking, setAsking] = useState(false);
   const [comment, setComment] = useState("");
@@ -62,7 +77,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const changed = parts !== null && recapChanged(parts);
   // Notes on the text: the owner selects a passage in the open Recap (an approved one is read folded, so only once opened). In the diff the
   // selectable text is the current text only; the unchanged stretch holding a note's passage is opened to show it.
-  const annotations = useRecapAnnotations({ taskId, recap, readOnly, active: open, onStale, parts: changed && !full ? parts : null });
+  const annotations = useRecapAnnotations({ taskId, recap, noteQuery, readOnly, active: open, onStale, parts: changed && !full ? parts : null });
   const drafts = annotations.drafts;
   if (!recap || !recap.body) return null;
   const decide = async (call: () => Promise<{ ok: true; sent?: { delivery: SendDelivery } | null } | { ok: false; error: { code: string; message: string } }>, done?: (sent: { delivery: SendDelivery } | null) => void) => {
@@ -86,7 +101,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const approvalHold = draftHold ?? (!recap.approvalRequired ? null : planState !== "approved"
     ? { reason: "plan_not_approved", message: "Approve is available after the critic approves the current plan." }
     : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Overview for the scope change." } : null);
-  const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, baselineRevision: recap.baselineRevision, author: PERSON_AUTHOR }), () => setAsking(false));
+  const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, baselineRevision: recap.baselineRevision, author: PERSON_AUTHOR }), () => { setAsking(false); setFoldChoice(null); });
   // The drafts go with the request exactly as the owner sees them: the token of that set and their ids in the order shown. Comment-only stays a plain request.
   const sendChanges = () =>
     decide(
@@ -95,7 +110,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
       (sent) => {
         setAsking(false);
         setComment("");
-        setOpenedRevision(null);
+        setFoldChoice(null);
         onStale();
         const undelivered = sent ? undeliveredMessage(sent.delivery) : null;
         if (undelivered) setMessage({ tone: "ok", text: undelivered });
@@ -145,7 +160,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   return (
     <section aria-label="Overview" data-testid="recap-block" className={cn("rounded-md border text-sm", recap.approved ? "border-border bg-muted/30" : "border-warning/50 bg-warning/10")}>
       {foldable ? (
-        <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpenedRevision(open ? null : recap.revision)}>
+        <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setFoldChoice({ key: foldKey, open: !open })}>
           <Icon name="ChevronRight" aria-hidden className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none", open && "rotate-90")} />
           {title}
           {recap.approved ? <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">{recap.approvalRequired ? "Approved" : "Read"}</span> : null}
@@ -155,10 +170,10 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
         <div className={cn(foldable && "min-h-0 overflow-hidden")}>
           <div className="space-y-2 px-3 pb-3">
             {toggle}{unchangedNote}{body}{annotations.notesPanel}
-            {!foldable && approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
+            {open && approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
             <div className="flex flex-wrap justify-end gap-2 empty:hidden">
               {!asking ? <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={askForChanges}>Changes needed{drafts.count ? ` · ${draftLabel}` : ""}</Button> : null}
-              {!foldable ? <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button> : null}
+              {open ? <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button> : null}
             </div>
             {notes}
           </div>

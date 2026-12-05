@@ -88,7 +88,7 @@ export interface RecapDrafts {
  * element that holds the rendered Recap text only (never on its buttons), so the plain text anchors are matched against is the Recap's.
  * `active` is whether the text can be selected now (it is not while folded); notes are still placed while it is not.
  */
-export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, parts = null }: { taskId: string; recap: PlanRecap | null | undefined; readOnly: boolean; active: boolean; onStale: () => void; /** The diff on screen, when there is one: notes are placed on its current text and the parts holding them open. */ parts?: readonly RecapDiffPart[] | null }): {
+export function useRecapAnnotations({ taskId, recap, noteQuery: query, readOnly, active, onStale, parts = null }: { taskId: string; recap: PlanRecap | null | undefined; noteQuery: ReturnType<typeof useRecapNotes>; readOnly: boolean; active: boolean; onStale: () => void; /** The diff on screen, when there is one: notes are placed on its current text and the parts holding them open. */ parts?: readonly RecapDiffPart[] | null }): {
   bodyRef: RefObject<HTMLDivElement | null>;
   drafts: RecapDrafts;
   /** Indexes of the unchanged parts of the diff that hold a note's passage; they stay open. */
@@ -98,7 +98,6 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
   styles: ReactNode;
 } {
   const hasBody = Boolean(recap?.body);
-  const query = useRecapNotes(taskId, hasBody);
   const bodyRef = useRef<HTMLDivElement>(null);
   const revision = recap?.revision ?? 0;
   const listNotes = useMemo(() => (query.data?.notes ?? []).map(asListNote), [query.data]);
