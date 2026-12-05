@@ -1938,6 +1938,11 @@ export function registerTasksCli(
               description: "Dedicated export directory on the invoking machine",
               placeholder: "directory",
             },
+            "compact-auto-pause-comments": {
+              type: "boolean",
+              description:
+                "Leave out the automatic pause and resume comments this machine proved it generated; nothing is deleted locally, the default export keeps every comment",
+            },
             machine: MACHINE_OPTION,
             json: JSON_OPTION,
           },
@@ -1962,6 +1967,7 @@ export function registerTasksCli(
                 project.id,
                 resolve(ctx.cwd ?? process.cwd(), input.options.out),
                 hostId,
+                { compactAutoPauseComments: input.options["compact-auto-pause-comments"] === true },
               );
               return input.options.json
                 ? JSON.stringify(result)

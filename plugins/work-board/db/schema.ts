@@ -5,6 +5,7 @@ import type { PlanState } from "../shared/plan";
 import { hasPlanDebt } from "../shared/plan-debt";
 import { legacyRecap } from "../plans/recap";
 import { CREATE_HOLDS_TABLE, rebuildCheckFlow } from "./check-flow";
+import { seedAutoPauseProof } from "../pause/auto-comments";
 
 type PluginDatabase = ReturnType<BbPluginApi["storage"]["database"]>;
 type Log = (message: string) => void;
@@ -1883,6 +1884,20 @@ export const MIGRATIONS = [
    ALTER TABLE staffing_launches ADD COLUMN brief_sha256 TEXT;
    ALTER TABLE staffing_launches ADD COLUMN fence_released_at TEXT;
    ALTER TABLE staffing_attempts ADD COLUMN dispatch_seq INTEGER NOT NULL DEFAULT 0;`,
+  // Which comments an applied automatic pause event wrote (local, never exported), proven while pause_log still shows the event; the compact
+  // export leaves out exactly these. It lives as long as its comment, not as long as the log rows.
+  (db: PluginDatabase) => {
+    db.exec(`CREATE TABLE auto_pause_comment_proof (
+      comment_id TEXT PRIMARY KEY REFERENCES comments(id) ON DELETE CASCADE,
+      task_id TEXT NOT NULL,
+      created_at TEXT NOT NULL,
+      body_sha256 TEXT NOT NULL,
+      event TEXT NOT NULL CHECK (event IN ('start', 'end')),
+      source TEXT NOT NULL,
+      signal TEXT NOT NULL
+    )`);
+    seedAutoPauseProof(db);
+  },
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

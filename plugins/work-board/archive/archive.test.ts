@@ -39,6 +39,9 @@ import { createRecapNoteStore, sendReceiptKey } from "../plans/recap-notes";
 import { createGitSyncStore } from "../git-sync/store";
 import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { startManualPause } from "../pause/store";
+import { pausedBody, resumedBody } from "../pause/auto-comments";
+import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
+import { captureProject } from "./storage";
 
 const harnesses: FakePluginHarness[] = [];
 const directories: string[] = [];
@@ -3435,5 +3438,128 @@ describe("Staffing history in an archive", () => {
       await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
       expect(target.store.tasks.listProjects(), name).toEqual([]);
     }
+  });
+});
+
+describe("compact export of automatic pause comments", () => {
+  const AT = (n: number) => new Date(Date.UTC(2026, 10, 1, 0, 0, n)).toISOString();
+  async function withLegacyRows() {
+    const source = await seed();
+    const db = source.bb.storage.database();
+    const taskId = source.task.id;
+    const log = (at: string, event: string, origin: string, endReason: string | null, thread: string, detail: string, until: string | null) =>
+      db.prepare("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,end_reason,thread_id,arm,applied,until,detail) VALUES (?,?,?,?,?,?,?,?,?,'auto',1,?,?)")
+        .run(source.project.id, taskId, source.task.key, at, event, origin, origin === "auto" ? "background" : "manual", endReason, thread, until, detail);
+    const comment = (id: string, at: string, body: string, extra: { kind?: string; author?: string; thread?: string | null; evidence?: string | null } = {}) =>
+      db.prepare("INSERT INTO comments(id,task_id,kind,author_name,thread_id,body,created_at,evidence) VALUES (?,?,?,?,?,?,?,?)")
+        .run(id, taskId, extra.kind ?? "system", extra.author ?? "Work Board", extra.thread ?? null, body, at, extra.evidence ?? null);
+    const proven: string[] = [];
+    for (let i = 0; i < 3; i++) {
+      const start = AT(i * 10), end = AT(i * 10 + 5);
+      const until = AT(i * 10 + 3600);
+      log(start, "start", "auto", null, "thr_example", "background work", until);
+      comment(`01ARZ3NDEKTSV4RRFFQ69G5F0${i}`, start, pausedBody("background work", until));
+      log(end, "end", "auto", "turn_started", "thr_example", "background work", null);
+      comment(`01ARZ3NDEKTSV4RRFFQ69G5F1${i}`, end, resumedBody("turn_started", "thr_example", "background work"));
+      proven.push(`01ARZ3NDEKTSV4RRFFQ69G5F0${i}`, `01ARZ3NDEKTSV4RRFFQ69G5F1${i}`);
+    }
+    // Never proven: older than the log, a lookalike by a user, one with a thread, an attached one, one with evidence, a manual resume, an ambiguous pair.
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F20", AT(100), pausedBody("older than the log", null));
+    log(AT(110), "start", "auto", null, "thr_example", "lookalike", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F21", AT(110), pausedBody("lookalike", null), { kind: "user", author: "Owner" });
+    log(AT(120), "start", "auto", null, "thr_example", "threaded", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F22", AT(120), pausedBody("threaded", null), { thread: "thr_example" });
+    log(AT(130), "start", "auto", null, "thr_example", "attached", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F23", AT(130), pausedBody("attached", null));
+    await saveAttachmentFromBytes(source.store.tasks, Buffer.from("x"), { commentId: "01ARZ3NDEKTSV4RRFFQ69G5F23", fileName: "a.txt" });
+    log(AT(140), "start", "auto", null, "thr_example", "evidence", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F24", AT(140), pausedBody("evidence", null), { evidence: JSON.stringify({ kind: "outcome" }) });
+    log(AT(150), "end", "manual", "resume", "owner", "waiting", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F25", AT(150), resumedBody("resume", "owner", "waiting"));
+    log(AT(160), "end", "auto", "resume", "owner", "waiting", null);
+    log(AT(160), "end", "manual", "resume", "owner", "waiting", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F26", AT(160), resumedBody("resume", "owner", "waiting"));
+    log(AT(170), "start", "auto", null, "thr_example", "twin", null);
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F27", AT(170), pausedBody("twin", null));
+    comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
+    // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
+    db.exec("DROP TABLE auto_pause_comment_proof");
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    initializeTasksSchema(db);
+    return { ...source, db, proven };
+  }
+  const exportOf = async (s: Awaited<ReturnType<typeof withLegacyRows>>, compact: boolean) => {
+    const out = join(await directory(), "snapshot");
+    const result = await exportProject(s.bb, s.store, s.project.id, out, undefined, { compactAutoPauseComments: compact });
+    return { out, result, tree: await fileTree(out) };
+  };
+  const taskFile = async (out: string, id: string) => JSON.parse(await readFile(join(out, "tasks", `${id}.json`), "utf8")) as { comments: Array<{ id: string }> };
+
+  it("proves only unambiguous generated comments and keeps the compact output after the log is pruned", async () => {
+    const s = await withLegacyRows();
+    expect(s.db.prepare<[], { comment_id: string }>("SELECT comment_id FROM auto_pause_comment_proof ORDER BY comment_id").all().map((row) => row.comment_id)).toEqual([...s.proven].sort());
+    const full = await exportOf(s, false);
+    const compact = await exportOf(s, true);
+    s.db.prepare("DELETE FROM pause_log").run();
+    const fullAfter = await exportOf(s, false);
+    const compactAfter = await exportOf(s, true);
+    expect(fullAfter.tree).toEqual(full.tree);
+    expect(compactAfter.tree).toEqual(compact.tree);
+    const all = (await taskFile(full.out, s.task.id)).comments.map((comment) => comment.id);
+    const kept = (await taskFile(compact.out, s.task.id)).comments.map((comment) => comment.id);
+    expect(all.filter((id) => !kept.includes(id)).sort()).toEqual([...s.proven].sort());
+    expect(all).toContain(s.comment.id);
+    const [card] = compact.result.compactAutoPauseComments!.cards;
+    expect(card).toMatchObject({ key: s.task.key, omitted: s.proven.length });
+    expect(card!.ordinaryBytesBefore).toBe(Buffer.byteLength(await readFile(join(full.out, "tasks", `${s.task.id}.json`), "utf8")));
+    expect(card!.ordinaryBytesAfter).toBe(Buffer.byteLength(await readFile(join(compact.out, "tasks", `${s.task.id}.json`), "utf8")));
+    expect(card!.ordinaryBytesAfter).toBeLessThan(card!.ordinaryBytesBefore);
+    expect(full.result).not.toHaveProperty("compactAutoPauseComments");
+    // Nothing is deleted locally.
+    expect(s.db.prepare("SELECT count(*) AS n FROM comments WHERE task_id=?").get(s.task.id)).toEqual({ n: all.length });
+  });
+
+  it("drops the proof of a changed comment and never lets a copy without proof qualify", async () => {
+    const s = await withLegacyRows();
+    const [a, b, c] = s.proven;
+    s.db.prepare("UPDATE comments SET body=body||' ' WHERE id=?").run(a);
+    s.db.prepare("UPDATE comments SET created_at=? WHERE id=?").run(AT(999), b);
+    s.db.prepare("UPDATE comments SET kind='agent' WHERE id=?").run(c);
+    const compact = await exportOf(s, true);
+    const kept = (await taskFile(compact.out, s.task.id)).comments.map((comment) => comment.id);
+    expect(kept).toEqual(expect.arrayContaining([a!, b!, c!]));
+    expect(kept.filter((id) => s.proven.includes(id))).toHaveLength(3);
+    // A deleted comment takes its proof along; a reused id starts without one.
+    s.db.prepare("DELETE FROM comments WHERE id=?").run(s.proven[3]);
+    expect(s.db.prepare("SELECT 1 FROM auto_pause_comment_proof WHERE comment_id=?").get(s.proven[3])).toBeUndefined();
+    // A copy on another machine has no proof and keeps every comment, also when exported compact.
+    const full = await exportOf(s, false);
+    const target = setup();
+    await importProject(target.bb, target.store, full.out, false);
+    const copy = await exportProject(target.bb, target.store, s.project.id, join(await directory(), "again"), undefined, { compactAutoPauseComments: true });
+    expect(copy.compactAutoPauseComments).toEqual({ omitted: 0, cards: [] });
+    // Importing a compact snapshot over the source deletes nothing.
+    const compactAgain = await exportOf(s, true);
+    const before = s.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM comments").get()!.n;
+    await importProject(s.bb, s.store, compactAgain.out, true);
+    expect(s.db.prepare("SELECT count(*) AS n FROM comments").get()).toEqual({ n: before });
+  });
+
+  it("reads the proof with one extra statement per project, however many comments there are", async () => {
+    const s = await withLegacyRows();
+    const statements = (compact: boolean) => {
+      const seen: string[] = [];
+      const real = s.db.prepare.bind(s.db);
+      (s.db as { prepare: unknown }).prepare = (sql: string) => { seen.push(sql); return real(sql); };
+      try { captureProject(s.bb, s.store, s.project.id, { compactAutoPauseComments: compact }); } finally { delete (s.db as { prepare?: unknown }).prepare; }
+      return seen;
+    };
+    const plain = statements(false), compact = statements(true);
+    expect(plain.filter((sql) => sql.includes("auto_pause_comment_proof"))).toEqual([]);
+    expect(compact.filter((sql) => sql.includes("auto_pause_comment_proof"))).toHaveLength(1);
+    expect(compact).toHaveLength(plain.length + 1);
+    for (let i = 0; i < 200; i++) s.db.prepare("INSERT INTO comments(id,task_id,kind,author_name,body,created_at) VALUES (?,?,'user','Owner','Note',?)").run(`01ARZ3NDEKTSV4RRFFQ69G6${String(i).padStart(3, "0")}`, s.task.id, AT(500 + i));
+    expect(statements(false)).toHaveLength(plain.length);
+    expect(statements(true)).toHaveLength(compact.length);
   });
 });

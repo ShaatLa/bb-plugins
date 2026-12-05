@@ -18,8 +18,10 @@ import {
   archiveTaskSchema,
   jsonText,
   validateArchive,
+  type ArchiveTask,
   type ProjectArchive,
 } from "./contract";
+import type { Comment } from "../shared/contract";
 import {
   archiveRecords,
   captureProject,
@@ -129,12 +131,29 @@ export async function readProjectArchive(
   return archive;
 }
 
+/** What the board checker measures of a record: the file without the plan fields when it has a plan, else the whole file. */
+function ordinaryBytes(record: ArchiveTask): number {
+  const { plan, planNotes: _notes, planReviews: _reviews, ...rest } = record;
+  return Buffer.byteLength(jsonText(plan ? rest : record));
+}
+
+function compactionReport(records: ArchiveTask[], omitted: Map<string, Comment[]>) {
+  const cards = records.flatMap((record) => {
+    const gone = omitted.get(record.task.id);
+    if (!gone?.length) return [];
+    const original = { ...record, comments: [...record.comments, ...gone].sort((a, b) => a.id.localeCompare(b.id)) };
+    return [{ key: record.task.key, omitted: gone.length, ordinaryBytesBefore: ordinaryBytes(original), ordinaryBytesAfter: ordinaryBytes(record) }];
+  });
+  return { omitted: cards.reduce((n, card) => n + card.omitted, 0), cards };
+}
+
 export async function exportProject(
   bb: BbPluginApi,
   store: TasksApiStore,
   projectId: string,
   out: string,
   hostId?: string,
+  options: { compactAutoPauseComments?: boolean } = {},
 ) {
   const key = `${hostId ?? "server"}:${out}`;
   if (exportsInProgress.has(key))
@@ -191,7 +210,7 @@ export async function exportProject(
       }
     };
     await checkDirectory();
-    const capture = captureProject(bb, store, projectId);
+    const capture = captureProject(bb, store, projectId, options);
     await files.mkdir(staged);
     const records = await archiveRecords(store, capture, (id, bytes) =>
       files.write(join(staged, "attachments", id), bytes),
@@ -229,6 +248,7 @@ export async function exportProject(
       out,
       tasks: records.length,
       attachments: records.reduce((n, r) => n + r.attachments.length, 0),
+      ...(options.compactAutoPauseComments ? { compactAutoPauseComments: compactionReport(records, capture.omittedByTask) } : {}),
     };
   } catch (error) {
     if (movedPrevious && !promoted) {

@@ -38,7 +38,8 @@ import {
   type ArchiveTask,
   type ProjectArchive,
 } from "./contract";
-import { planReviewSchema, questionSchema } from "../shared/contract";
+import { planReviewSchema, questionSchema, type Comment } from "../shared/contract";
+import { provenAutoPauseComments } from "../pause/auto-comments";
 import { assertSupersessionLinks } from "../shared/questions";
 import { refreshCheckFlow } from "../db/check-flow";
 import { customCatalog, sessionRoleCatalog, writeCatalog } from "../session-roles/catalog";
@@ -54,6 +55,7 @@ export function captureProject(
   bb: BbPluginApi,
   store: TasksApiStore,
   projectId: string,
+  options: { compactAutoPauseComments?: boolean } = {},
 ) {
   return store.transaction(() => {
     const structured = createStructuredStore(bb, store);
@@ -130,7 +132,15 @@ export function captureProject(
       return byOwner;
     };
     const byId = (a: { id: string }, b: { id: string }) => a.id.localeCompare(b.id);
-    const commentsByTask = group(store.tasks.listCommentsForProject(projectId), (c) => c.taskId);
+    // The opt-in compact projection leaves out only the comments with a stored proof of being automatic pause output; nothing is changed locally.
+    const proven = options.compactAutoPauseComments ? provenAutoPauseComments(db, projectId) : new Set<string>();
+    const omittedByTask = new Map<string, Comment[]>();
+    const kept = store.tasks.listCommentsForProject(projectId).filter((comment) => {
+      if (!proven.has(comment.id)) return true;
+      (omittedByTask.get(comment.taskId) ?? omittedByTask.set(comment.taskId, []).get(comment.taskId)!).push(comment);
+      return false;
+    });
+    const commentsByTask = group(kept, (c) => c.taskId);
     const commentTask = new Map<string, string>();
     for (const [taskId, list] of commentsByTask)
       for (const comment of list) commentTask.set(comment.id, taskId);
@@ -194,7 +204,7 @@ export function captureProject(
       ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
       aliases: (aliasesByTask.get(task.id) ?? []).map(({ prefix, number }) => ({ prefix, number })),
     }));
-    return { manifest, records };
+    return { manifest, records, omittedByTask };
   });
 }
 

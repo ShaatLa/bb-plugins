@@ -1,7 +1,7 @@
 import { expect, it } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { createStore } from "../api";
-import { endPauses, startManualPause } from "./store";
+import { endPauses, startManualPause, startSignalPause } from "./store";
 
 it("logs a manual pause and ends it atomically on a status change", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -165,5 +165,30 @@ it("rejects an end in the year 10000 and keeps one in 9999 from expiring at once
   await sweepPauseSignals(bb);
   expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 1 });
   expect(db.prepare("SELECT count(*) AS n FROM pause_expiry_notices").get()).toEqual({ n: 0 });
+  await harness.dispose();
+});
+
+it("traces automatic pauses in the log only, and keeps the comments of a manual pause", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  const store = createStore(bb);
+  const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
+  const db = bb.storage.database();
+  const systemComments = () => store.tasks.listComments(task.id).filter(comment => comment.kind === "system").map(comment => comment.body);
+  for (let turn = 0; turn < 3; turn++) {
+    startSignalPause(db, task.id, "background", "thr_example", "background work in thr_example", true);
+    // The pause itself is unchanged: one applied background pause with its deadline, and the card reads as paused.
+    expect(db.prepare("SELECT source,signal,thread_id,reason,applied,until IS NOT NULL AS has_until FROM task_pauses WHERE task_id=?").all(task.id)).toEqual([{ source: "auto", signal: "background", thread_id: "thr_example", reason: "background work in thr_example", applied: 1, has_until: 1 }]);
+    expect(db.transaction(() => endPauses(db, task.id, "turn_started", "thr_example"))()).toBe(1);
+  }
+  startSignalPause(db, task.id, "owner_question", "thr_example", "owner question", true);
+  expect(db.transaction(() => endPauses(db, task.id, "signal_cleared", "system", { signal: "owner_question" }))()).toBe(1);
+  expect(db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ n: 0 });
+  expect(systemComments().filter(body => /^(Paused automatically|Resumed)/.test(body))).toEqual([]);
+  expect(db.prepare("SELECT event,source,signal,end_reason,applied,detail FROM pause_log ORDER BY id").all()).toHaveLength(8);
+  expect(db.prepare("SELECT event,source,signal,end_reason,thread_id,applied,detail FROM pause_log ORDER BY id DESC LIMIT 1").get()).toEqual({ event: "end", source: "auto", signal: "owner_question", end_reason: "signal_cleared", thread_id: "system", applied: 1, detail: "owner question" });
+  startManualPause(db, task.id, "Waiting", 60_000, "thr_example");
+  db.transaction(() => endPauses(db, task.id, "resume", "owner"))();
+  expect(systemComments()).toEqual([expect.stringMatching(/^Paused by thr_example: Waiting, until /), "Resumed: resume by owner (pause: Waiting)"]);
   await harness.dispose();
 });

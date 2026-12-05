@@ -6,6 +6,7 @@ import { createUlid } from "../db/store";
 import { transitionExecutors } from "./executor";
 import { MAX_PAUSE_MS } from "../shared/pause";
 import { noteResume, resumeHold } from "../active-limit/admission";
+import { resumedBody } from "./auto-comments";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export type PauseEndReason = "resume" | "status_change" | "turn_started" | "takeover" | "signal_cleared" | "expired" | "replaced" | "mode_change";
@@ -48,7 +49,8 @@ export function endPauses(db: Database, taskId: string, reason: PauseEndReason, 
     db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,end_reason,thread_id,previous_threads,arm,applied,until,detail,signal_thread_id,pause_started_at,coverage_started_at) VALUES (?,?,?,?,'end',?,?,?,?,?,?,?,?,?,?,?,?)")
       // A manual end row describes its whole pause, so the report never needs the (prunable) start row.
       .run(task.project_id, taskId, task.key, at, row.source, row.signal, reason, actor, previous, "auto", row.applied, row.until, row.reason, row.thread_id, row.signal === "manual" ? row.started_at : null, row.signal === "manual" ? coverageOf(db, row) : null);
-    if (row.applied) comment(db, taskId, `Resumed: ${reason.replaceAll("_", " ")} by ${actor} (pause: ${row.reason})`, at);
+    // An automatic end is traced by its pause_log row only: a comment per turn grew a card past the export size limit.
+    if (row.applied && row.source !== "auto") comment(db, taskId, resumedBody(reason, actor, row.reason), at);
   }
   touchAttention(db, [taskId]);
   return rows.length;
@@ -61,7 +63,6 @@ export function startSignalPause(db: Database, taskId: string, signal: "backgrou
     .run(randomUUID(), taskId, signal, threadId, reason, at, until, applied ? 1 : 0);
   db.prepare<(string | number | null)[]>("INSERT INTO pause_log(project_id,task_id,task_key,at,event,source,signal,thread_id,arm,applied,until,detail,signal_thread_id) VALUES (?,?,?,?,'start','auto',?,?,?,?,?,?,?)")
     .run(task.project_id, taskId, task.key, at, signal, threadId, "auto", applied ? 1 : 0, until, reason, threadId);
-  if (applied) comment(db, taskId, `Paused automatically: ${reason}${until ? `, until ${until}` : ""}`, at);
   touchAttention(db, [taskId]);
 }
 export function setPauseMode(db: Database, projectId: string, mode: "off" | "on"): void {
