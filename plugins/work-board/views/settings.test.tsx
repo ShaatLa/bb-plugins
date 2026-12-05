@@ -490,7 +490,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     await settings.findByRole("combobox", { name: "Mode" });
     // The project cards come in this order, inside the Project group.
     const cards = (group: string) => within(settings.getByRole("region", { name: group })).getAllByRole("heading", { level: 3 }).map(node => node.textContent);
-    expect(cards("Project")).toEqual(["Statuses", "Planning", "Checks and review", "Repository checks", "Git and pull requests", "Manager", "Session roles", "Archiving", "Activity and notifications"]);
+    expect(cards("Project")).toEqual(["Statuses", "Planning", "Checks and review", "Repository checks", "Git and pull requests", "Manager", "Session roles", "Active cards", "Archiving", "Activity and notifications"]);
     expect(region().getByRole("heading", { name: "Planning" })).toBeTruthy();
     // The owner-only line covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
     fireEvent.click(region().getByRole("button", { name: "About Mode" }));
@@ -739,7 +739,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 9 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 10 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     if (sections) expect(sections.className).not.toMatch(/\b(bg-|border|p-|px-|py-|rounded)/);
     fireEvent.click(manage);
@@ -876,7 +876,7 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "listProjects"])).toEqual(["config.get", "config.get", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "listProjects"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "listProjects"])).toEqual(["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 

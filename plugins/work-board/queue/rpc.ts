@@ -27,7 +27,7 @@ export function queueHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Plugi
       const queues = listQueue(db, { threadId, ...(projectId ? { projectId } : {}), ...(start ? { start } : {}) });
       // Why a queued card waits is computed now, from the database (a start queue's also from one cached capacity read per project).
       const withWaiting = async (queue: ProjectQueue): Promise<ProjectQueue> => {
-        const waiting = queue.kind === "start" ? await startQueueWaiting(bb, queue.projectId) : await executorQueueWaiting(bb, queue.projectId);
+        const waiting = queue.kind === "start" ? await startQueueWaiting(bb, queue.projectId, store) : await executorQueueWaiting(bb, queue.projectId, store);
         return { ...queue, entries: queue.entries.map((entry) => ({ ...entry, ...(waiting.has(entry.taskId) ? { waiting: waiting.get(entry.taskId)! } : {}) })) };
       };
       return { queues: await Promise.all(queues.map(withWaiting)) };

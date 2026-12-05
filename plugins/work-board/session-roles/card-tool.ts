@@ -7,6 +7,7 @@ import { errorMessage } from "../shared/errors";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { isActiveRole, LEAD_ROLE, roleKeySchema, sessionRoleCatalog } from "./catalog";
 import { noticeFormerLead } from "./notice";
+import { readFactsIfLimited } from "../active-limit/admission";
 import { writeAgentRole } from "./service";
 
 export const CARD_SESSION_ROLE_TOOL = "work_board_set_card_session_role";
@@ -64,13 +65,14 @@ export function registerCardSessionRoleTool(bb: BbPluginApi, store: TasksApiStor
         // Host availability is a point-in-time read. Recheck every stored authority and attachment fact before writing.
         const checks = await Promise.all((target === caller ? [caller] : [caller, target]).map(available));
         if (checks.some((confirmed) => !confirmed)) return refuse("The host could not confirm the caller or target is available");
+        const host = role === null ? undefined : await readFactsIfLimited(bb, store, task.projectId);
         result = db.transaction(() => {
           const { card, actor, link, lead } = read();
           if (before.actor.id !== actor.id || before.link.id !== link.id || before.lead !== lead ||
               before.link.role !== link.role || before.link.historicalLead !== link.historicalLead)
             throw new Error("The attachments or roles changed while checking availability; try again");
           if (link.role === role && !(role === LEAD_ROLE && link.historicalLead)) return null;
-          return { transfer: writeAgentRole(db, card, target, link.role, role, { store: store.tasks, actor: caller, path: self ? "self role tool" : "lead role tool" }) };
+          return { transfer: writeAgentRole(db, card, target, link.role, role, { store: store.tasks, actor: caller, path: self ? "self role tool" : "lead role tool", host }) };
         })();
       } catch (error) {
         return refuse(`${errorMessage(error)}; nothing was changed`);

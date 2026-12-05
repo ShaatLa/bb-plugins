@@ -3,6 +3,7 @@ import { GeneralSettings } from "./general-settings";
 import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from "./settings-card";
 import { SETTINGS_MARKER, useHideNativeSettings } from "./native-settings";
 import { AttentionSettings } from "./attention-settings";
+import { ActiveLimitSettings } from "../components/active-limit";
 import { SessionRolesSettings } from "./session-roles-settings";
 import { ChecksSettings } from "./checks-settings";
 import { TasksRefreshProvider } from "../shell/refresh.js";
@@ -795,6 +796,7 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
   { id: "manager", Section: ({ project }) => <AttentionSettings projectId={project.id} /> },
   { id: "session-roles", Section: ({ project, onSaved }) => <SessionRolesSettings projectId={project.id} instructions={project.sessionRoleInstructions ?? ""} onSaved={onSaved} /> },
+  { id: "active-cards", Section: ({ project }) => <ActiveLimitSettings projectId={project.id} /> },
   { id: "archiving", Section: ArchivingSection },
   { id: "activity", Section: ActivitySection },
 ];

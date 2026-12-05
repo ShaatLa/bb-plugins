@@ -1594,6 +1594,50 @@ export const MIGRATIONS = [
      accessed_at INTEGER NOT NULL
    );
    CREATE INDEX github_rest_cache_expiry ON github_rest_cache(validated_at);`,
+  // The owner's per-project limit on active cards (no row is Off) with the revision a settings write is checked against, and the overage
+  // last recorded; the slot a launch in flight holds before its session exists; the audit of every admission decision; and the owner's
+  // per-card process designation. All of it is local to this machine: none of it is exported.
+  `CREATE TABLE project_active_card_limits (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     card_limit INTEGER CHECK (card_limit IS NULL OR card_limit >= 1),
+     revision INTEGER NOT NULL CHECK (revision >= 1),
+     overage_since TEXT,
+     overage_cause TEXT,
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE active_card_reservations (
+     id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     path TEXT NOT NULL,
+     actor TEXT NOT NULL,
+     state TEXT NOT NULL CHECK (state IN ('reserved', 'unknown', 'attached', 'released')),
+     thread_id TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL,
+     expires_at TEXT NOT NULL
+   );
+   CREATE UNIQUE INDEX idx_active_card_reservation_open ON active_card_reservations(task_id, path) WHERE state IN ('reserved', 'unknown');
+   CREATE INDEX idx_active_card_reservation_project ON active_card_reservations(project_id, state);
+   CREATE TABLE active_card_audit (
+     id INTEGER PRIMARY KEY AUTOINCREMENT,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     task_id TEXT REFERENCES tasks(id) ON DELETE SET NULL,
+     task_key TEXT,
+     at TEXT NOT NULL,
+     path TEXT NOT NULL,
+     actor TEXT NOT NULL,
+     outcome TEXT NOT NULL CHECK (outcome IN ('admitted', 'refused', 'held', 'resumed', 'limit_changed', 'overage', 'overage_cleared', 'reservation_unknown', 'reservation_released')),
+     occupancy INTEGER,
+     card_limit INTEGER,
+     cause TEXT NOT NULL,
+     dedupe TEXT
+   );
+   CREATE INDEX idx_active_card_audit_project ON active_card_audit(project_id, id);
+   CREATE TABLE task_process_cards (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     set_at TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

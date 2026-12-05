@@ -1,0 +1,562 @@
+import { afterEach, describe, expect, it } from "vitest";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { MANAGER } from "../attention/fixtures";
+import { bbCli, resetCapacityCache } from "../queue/capacity";
+import { sweepStartQueues } from "../queue/start-queue";
+import { createPlanStore } from "../plans/store";
+import { expireDuePauses } from "../pause/store";
+import { registerDelegation } from "../delegate";
+import { fixture as baseFixture, fixtures } from "../schedule/fixture";
+import { inspectAdmission } from "./admission";
+import { computeOccupancy, type CardWork } from "./occupancy";
+import { getLimit, listAudit } from "./store";
+import { sweepActiveLimits } from "./index";
+
+afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
+
+type F = ReturnType<typeof baseFixture>;
+/** The host answers every thread read with an idle, available session. */
+const hostIdle = (f: F) => f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, status: "idle" } as never)));
+/** A project whose cards launch through Work Board's own paths (Spawn Gate absent), with the delegation RPCs registered. */
+const fixture = () => { const f = baseFixture(); f.world.installed = false; hostIdle(f); registerDelegation(f.bb, f.store); return f; };
+
+const settle = () => new Promise((resolve) => setTimeout(resolve, 0));
+const setLimit = async (f: F, limit: number | null) => {
+  const { revision } = getLimit(f.db, f.tracker.id);
+  const result = await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit, expectedRevision: revision });
+  expect(result.status).toBe("saved");
+};
+/** A card with a current lead session; `status` follows the card, the session itself is idle. */
+const withLead = (f: F, title: string, status: "in_progress" | "in_review" | "in_testing" | "todo" = "in_progress", threadId = `thr_lead_${title.toLowerCase()}`) => {
+  const task = f.card(title, status);
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId, presetName: "Attached", title: threadId, liveStatus: "idle", linkOrigin: "manual" });
+  f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=? AND thread_id=?").run(task.id, threadId);
+  return { task, threadId };
+};
+const keys = (f: F, facts?: Map<string, CardWork>, verified = true) => computeOccupancy(f.db, f.tracker.id, facts, verified).holders.map((holder) => holder.key);
+const idle = (): CardWork => ({ working: false, interaction: false, inactive: new Set(), complete: true });
+const audit = (f: F) => listAudit(f.db, f.tracker.id, 100).reverse();
+describe("what holds a slot", () => {
+  it("is off without a limit and counts an idle available lead", () => {
+    const f = fixture();
+    const { task } = withLead(f, "Planning", "todo");
+    expect(inspectAdmission(f.db, task.id).kind).toBe("off");
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([task.key]);
+  });
+
+  it("does not count epics, process cards, closed cards, historical leads, manager-only links or a card nobody works on", async () => {
+    const f = fixture();
+    const epic = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Epic", status: "in_progress", type: "epic" });
+    f.store.tasks.upsertTaskThread({ taskId: epic.id, threadId: "thr_epic_lead", presetName: "Attached", title: "x", liveStatus: "idle", linkOrigin: "manual" });
+    f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(epic.id);
+    const process = withLead(f, "Process").task;
+    await f.call("updateProcessCard", { projectId: f.tracker.id, taskId: process.id, process: true });
+    const closed = withLead(f, "Closed").task;
+    f.store.tasks.updateTask(closed.id, { status: "done" });
+    const former = withLead(f, "Former", "in_progress", "thr_former");
+    f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE task_id=?").run(former.task.id);
+    const managerOnly = f.card("Manager only");
+    f.store.tasks.upsertTaskThread({ taskId: managerOnly.id, threadId: MANAGER, presetName: "Attached", title: "m", liveStatus: "working", linkOrigin: "manual" });
+    f.db.prepare("UPDATE task_threads SET role='manager' WHERE task_id=?").run(managerOnly.id);
+    f.card("Nobody", "in_progress");
+    expect(keys(f)).toEqual([]);
+  });
+
+  it("releases an idle lead only when owner input is the sole blocker, from a question or from a complete host interaction signal", () => {
+    const f = fixture();
+    const question = withLead(f, "Question").task;
+    f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q1', ?, ?)").run(question.id, JSON.stringify({ id: "q1", kind: "decision", status: "open", createdAt: new Date().toISOString() }));
+    const interaction = withLead(f, "Interaction").task;
+    const blocked = withLead(f, "Blocked").task;
+    const blocker = f.card("Predecessor", "in_progress");
+    f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(blocked.id, blocker.id);
+    const interactionBlocked = withLead(f, "Both").task;
+    f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(interactionBlocked.id, blocker.id);
+    const working = withLead(f, "Working").task;
+    f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q2', ?, ?)").run(working.id, JSON.stringify({ id: "q2", kind: "decision", status: "open", createdAt: new Date().toISOString() }));
+    const facts = new Map<string, CardWork>([
+      [question.id, idle()],
+      [interaction.id, { ...idle(), interaction: true }],
+      [interactionBlocked.id, { ...idle(), interaction: true }],
+      [working.id, { ...idle(), working: true }],
+    ]);
+    // A dependency-blocked idle lead still counts; a question beside ongoing work does not release; the interaction counts only from a complete read.
+    expect(keys(f, facts).sort()).toEqual([blocked.key, interactionBlocked.key, working.key].sort());
+    facts.set(interaction.id, { ...idle(), interaction: true, complete: false });
+    expect(keys(f, facts)).toContain(interaction.key);
+  });
+
+  it("releases a paused card on quiescence but keeps it for a confirmed open delivery PR, and never silently on unknown evidence", () => {
+    const f = fixture();
+    const pause = (taskId: string) => f.db.prepare("INSERT INTO task_pauses(id, task_id, source, signal, thread_id, reason, started_at, until, applied) VALUES (?, ?, 'manual', 'manual', 'owner', 'test', ?, ?, 1)").run(`pause_${taskId}`, taskId, new Date().toISOString(), new Date(Date.now() + 3600_000).toISOString());
+    const pr = (taskId: string, number: number, owner: string, state: "open" | "merged" | "failed") => {
+      const identity = `owner/repo#${number}`;
+      f.db.prepare("INSERT INTO task_pr_links(task_id, identity, payload) VALUES (?,?,?)").run(taskId, identity, JSON.stringify({ taskId, role: "delivers", confirmed: true, excluded: false, ...(owner === "related" ? { role: "related" } : {}) }));
+      f.db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?,?,?,?)").run(f.tracker.id, identity, state === "failed" ? null : JSON.stringify({ state }), state === "failed" ? "refresh failed" : null);
+    };
+    const quiet = withLead(f, "Quiet"), open = withLead(f, "Open"), merged = withLead(f, "Merged"), unrelated = withLead(f, "Unrelated"), unknown = withLead(f, "Unknown");
+    for (const { task } of [quiet, open, merged, unrelated, unknown]) pause(task.id);
+    pr(open.task.id, 1, open.threadId, "open");
+    pr(merged.task.id, 2, merged.threadId, "merged");
+    pr(unrelated.task.id, 3, "related", "open");
+    pr(unknown.task.id, 4, unknown.threadId, "failed");
+    expect(keys(f).sort()).toEqual([open.task.key, unknown.task.key].sort());
+  });
+
+  it("keeps a working session whose host read is incomplete, and drops one the host proves idle", () => {
+    const f = fixture();
+    const task = f.card("Legacy worker");
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", presetName: "Attached", title: "w", liveStatus: "working", linkOrigin: "manual" });
+    expect(keys(f, new Map([[task.id, { ...idle(), complete: false }]]), false)).toEqual([task.key]);
+    expect(keys(f)).toEqual([task.key]);
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+  });
+
+  it("counts split siblings separately: nothing but verified provenance could share a slot, and none is recorded", () => {
+    const f = fixture();
+    const parent = withLead(f, "Parent", "in_progress", "thr_shared");
+    const child = f.card("Child", "in_progress", { parentTaskId: parent.task.id });
+    f.store.tasks.upsertTaskThread({ taskId: child.id, threadId: "thr_shared", presetName: "Attached", title: "s", liveStatus: "idle", linkOrigin: "manual" });
+    f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(child.id);
+    expect(keys(f)).toEqual([parent.task.key, child.key]);
+  });
+});
+
+const pause = (f: F, taskId: string, until = new Date(Date.now() + 3600_000).toISOString()) =>
+  f.db.prepare("INSERT INTO task_pauses(id, task_id, source, signal, thread_id, reason, started_at, until, applied) VALUES (?, ?, 'manual', 'manual', 'owner', 'test', ?, ?, 1)").run(`pause_${taskId}`, taskId, new Date().toISOString(), until);
+const deliveryLink = (f: F, taskId: string, number: number, payload: Record<string, unknown>, state: "open" | "merged" | "closed" | "failed" | "none") => {
+  const identity = `owner/repo#${number}`;
+  f.db.prepare("INSERT INTO task_pr_links(task_id, identity, payload) VALUES (?,?,?)").run(taskId, identity, JSON.stringify({ taskId, role: "delivers", confirmed: true, excluded: false, ...payload }));
+  if (state !== "none") f.db.prepare("INSERT INTO git_pr_snapshots(project_id, identity, payload, error) VALUES (?,?,?,?)").run(f.tracker.id, identity, state === "failed" ? null : JSON.stringify({ state }), state === "failed" ? "refresh failed" : null);
+};
+
+describe("confirmed deliveries", () => {
+  it("count only confirmed, unexcluded delivery links; resolved, unrelated and unconfirmed ones do not, and unavailable data does", () => {
+    const f = fixture();
+    const cards = Object.fromEntries(["open", "merged", "closed", "related", "design", "unconfirmed", "excluded", "unavailable", "nolink"].map((name) => [name, withLead(f, name)]));
+    for (const { task } of Object.values(cards)) pause(f, task.id);
+    deliveryLink(f, cards.open!.task.id, 1, {}, "open");
+    deliveryLink(f, cards.merged!.task.id, 2, {}, "merged");
+    deliveryLink(f, cards.closed!.task.id, 3, {}, "closed");
+    deliveryLink(f, cards.related!.task.id, 4, { role: "related" }, "open");
+    deliveryLink(f, cards.design!.task.id, 5, { role: "design" }, "open");
+    deliveryLink(f, cards.unconfirmed!.task.id, 6, { confirmed: false }, "open");
+    deliveryLink(f, cards.excluded!.task.id, 7, { excluded: true }, "open");
+    deliveryLink(f, cards.unavailable!.task.id, 8, {}, "failed");
+    expect(keys(f).sort()).toEqual([cards.open!.task.key, cards.unavailable!.task.key].sort());
+  });
+
+  it("keep the slot of an unpaused card whose owner is the only thing it waits on, while a resolved delivery does not", () => {
+    const f = fixture();
+    const open = withLead(f, "Open"), merged = withLead(f, "Merged");
+    for (const { task } of [open, merged]) f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES (?, ?, ?)").run(`q_${task.id}`, task.id, JSON.stringify({ id: "q", kind: "decision", status: "open", createdAt: new Date().toISOString() }));
+    deliveryLink(f, open.task.id, 1, {}, "open");
+    deliveryLink(f, merged.task.id, 2, {}, "merged");
+    expect(keys(f)).toEqual([open.task.key]);
+  });
+});
+
+describe("pause and resume", () => {
+  it("refuses a resume that needs a new slot at the limit, keeps the pause, and resumes once a slot frees or a delivery PR is open", async () => {
+    const f = fixture();
+    const paused = withLead(f, "Paused"), holder = withLead(f, "Holder");
+    pause(f, paused.task.id);
+    await setLimit(f, 1);
+    await expect(f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).rejects.toThrow(/^project_active_card_limit: .* stays paused: resuming it needs a new active-card slot and 1 of 1/);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 1 });
+    expect(audit(f).find((entry) => entry.outcome === "refused" && entry.path === "resume")).toMatchObject({ taskKey: paused.task.key });
+    f.store.tasks.updateTask(holder.task.id, { status: "done" });
+    expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toEqual({ ended: 1 });
+    // A paused card with a confirmed open delivery still holds its slot, so resuming takes none.
+    const delivering = withLead(f, "Delivering");
+    pause(f, delivering.task.id);
+    deliveryLink(f, delivering.task.id, 9, {}, "open");
+    expect(await f.call("resumeTask", { taskId: delivering.task.id, actor: "owner" })).toEqual({ ended: 1 });
+  });
+
+  it("keeps a paused card paused past its deadline until a slot is free, records that once, then resumes it", async () => {
+    const f = fixture();
+    const paused = withLead(f, "Paused"), holder = withLead(f, "Holder");
+    const past = new Date(Date.now() - 1000).toISOString();
+    pause(f, paused.task.id, past);
+    await setLimit(f, 1);
+    f.db.transaction(() => { expireDuePauses(f.db, new Date().toISOString()); expireDuePauses(f.db, new Date().toISOString()); })();
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 1 });
+    expect(audit(f).filter((entry) => entry.outcome === "held" && entry.path === "resume")).toHaveLength(1);
+    f.store.tasks.updateTask(holder.task.id, { status: "done" });
+    f.db.transaction(() => expireDuePauses(f.db, new Date().toISOString()))();
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 0 });
+    expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
+    // Held again at the same limit after that resume: the resume ended the first hold, so the second is a new row.
+    const holder2 = withLead(f, "Holder2");
+    pause(f, paused.task.id, past);
+    f.db.transaction(() => { expireDuePauses(f.db, new Date().toISOString()); expireDuePauses(f.db, new Date().toISOString()); })();
+    expect(audit(f).filter((entry) => entry.path === "resume" && entry.taskKey === paused.task.key).map((entry) => entry.outcome)).toEqual(["held", "resumed", "held"]);
+    expect(holder2.task.id).toBeTruthy();
+  });
+});
+
+describe("Spawn Gate and the latest gate checks", () => {
+  it("refuses to raise or turn on the limit while Spawn Gate starts the cards, and holds its starts when the policy changes afterwards", async () => {
+    const f = baseFixture();
+    registerDelegation(f.bb, f.store);
+    f.world.installed = false;
+    await setLimit(f, 2);
+    f.world.installed = true;
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 3, expectedRevision: 1 })).toMatchObject({ status: "refused", limit: 2 });
+    const card = f.card("Gate", "todo");
+    // A direct start through the builder is refused, not launched unmediated.
+    await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: "owner" })).rejects.toThrow(/^project_active_card_limit: .*Spawn Gate cannot reserve|Spawn Gate/);
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
+    // A due scheduled gate start waits without spending an attempt.
+    await f.schedule("+10m", f.gate);
+    f.due();
+    await f.sweep();
+    expect(f.row()).toMatchObject({ state: "scheduled" });
+    expect(f.row().attempted_at).toBeNull();
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
+    // Turning it off frees them.
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: null, expectedRevision: 1 })).toMatchObject({ status: "saved" });
+    await f.sweep();
+    expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
+  });
+
+  it("reads the Overview gate again after the host read and leaves no reservation behind when it refuses", async () => {
+    const f = fixture();
+    const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+    const agent = { kind: "agent" as const, threadId: "thr_author", name: "agent (thr_author)" };
+    f.store.tasks.updateProject(f.tracker.id, { planning: "required", strictPlanning: "on", requireRecapApproval: "off" });
+    const card = f.card("Gated", "todo");
+    await f.call("saveTaskPlan", { taskId: card.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agent });
+    createPlanStore(f.db, f.store.tasks).setState(card.id, "approved", owner);
+    await f.call("setPlanRecap", { taskId: card.id, body: "You get one table.", author: agent });
+    f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_reader", presetName: "Attached", title: "r", liveStatus: "idle", linkOrigin: "manual" });
+    await setLimit(f, 2);
+    // The activity reads are shared for a second: let the setting's own read expire so the next one reaches the host.
+    await new Promise((resolve) => setTimeout(resolve, 1100));
+    // The gate closes while the host is being read.
+    f.harness.sdk.stub("threads.list", async () => { f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" }); return []; });
+    f.threads.threads.set("thr_target", {});
+    await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_target" })).rejects.toThrow(/Overview approval is required/);
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual([{ state: "released" }]);
+    expect(computeOccupancy(f.db, f.tracker.id).count).toBe(0);
+  });
+});
+
+describe("the limit setting", () => {
+  it("is checked against the revision it was read at, with no write on a stale one, and the same value keeps the revision", async () => {
+    const f = fixture();
+    await setLimit(f, 3);
+    const stale = await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 4, expectedRevision: 0 });
+    expect(stale).toMatchObject({ status: "conflict", limit: 3, revision: 1 });
+    expect(getLimit(f.db, f.tracker.id)).toMatchObject({ limit: 3, revision: 1 });
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 3, expectedRevision: 1 })).toMatchObject({ status: "saved", revision: 1 });
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: null, expectedRevision: 1 })).toMatchObject({ status: "saved", limit: null, revision: 2 });
+    expect(audit(f).filter((entry) => entry.outcome === "limit_changed").map((entry) => entry.cause)).toEqual(["limit off → 3", "limit 3 → off"]);
+  });
+
+  it("is read through config get, one key at a time, and refused for the CLI with owner_only", async () => {
+    const f = fixture();
+    await setLimit(f, 2);
+    expect(await f.call("config.get", { projectId: f.tracker.id, key: "activeCardLimit" })).toMatchObject({ values: { activeCardLimit: 2 } });
+    expect(await f.call("config.get", { projectId: f.tracker.id, key: "activeCardLimitRevision" })).toMatchObject({ values: { activeCardLimitRevision: 1 } });
+    expect((await f.call("config.get", { projectId: f.tracker.id })).values).toMatchObject({ activeCardLimit: 2, activeCardLimitRevision: 1 });
+    await expect(f.call("config.set", { projectId: f.tracker.id, key: "activeCardLimit", value: 9 })).rejects.toThrow(/changed by the owner in the project settings or the top bar/);
+    await expect(f.call("config.set", { projectId: f.tracker.id, key: "activeCardLimitRevision", value: 9 })).rejects.toThrow(/read-only/);
+    expect(getLimit(f.db, f.tracker.id).limit).toBe(2);
+  });
+
+  it("refuses to turn on while Spawn Gate starts the project's cards, and always allows lowering or turning off", async () => {
+    const f = baseFixture();
+    registerDelegation(f.bb, f.store);
+    const refused = await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 3, expectedRevision: 0 });
+    expect(refused).toMatchObject({ status: "refused", limit: null });
+    expect(refused.message).toMatch(/Spawn Gate/);
+    expect(getLimit(f.db, f.tracker.id).limit).toBeNull();
+    f.world.installed = false;
+    await setLimit(f, 3);
+    f.world.installed = true;
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 2, expectedRevision: 1 })).toMatchObject({ status: "saved", limit: 2 });
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: null, expectedRevision: 2 })).toMatchObject({ status: "saved", limit: null });
+  });
+
+  it("lowering below the current count stops nothing and records the overage once, with its cause", async () => {
+    const f = fixture();
+    const [a, b] = [withLead(f, "A"), withLead(f, "B")];
+    await setLimit(f, 5);
+    await setLimit(f, 1);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_threads").get()).toEqual({ n: 2 });
+    await sweepActiveLimits(f.bb, f.store);
+    await sweepActiveLimits(f.bb, f.store);
+    const overages = audit(f).filter((entry) => entry.outcome === "overage");
+    expect(overages).toHaveLength(1);
+    expect(overages[0]!.cause).toMatch(/^lowered:/);
+    expect(getLimit(f.db, f.tracker.id).overageSince).not.toBeNull();
+    f.store.tasks.updateTask(b.task.id, { status: "done" });
+    await sweepActiveLimits(f.bb, f.store);
+    expect(audit(f).map((entry) => entry.outcome)).toContain("overage_cleared");
+    expect(a.task.id).toBeTruthy();
+  });
+});
+
+describe("starts at the limit", () => {
+  const preset = async () => fixture();
+
+  it("refuses a direct start that needs a new slot with project_active_card_limit, and lets a card that holds one continue", async () => {
+    const f = await preset();
+    const held = withLead(f, "Held", "in_progress");
+    await setLimit(f, 1);
+    const next = f.card("Next", "todo");
+    await expect(f.call("startNow", { taskId: next.id, launch: f.viaAgent, actor: "owner" })).rejects.toThrow(new RegExp(`^project_active_card_limit: ${next.key} cannot take a new active-card slot: 1 of 1 .*queue add ${next.key} --start`));
+    await settle();
+    expect(f.world.spawned).toHaveLength(0);
+    expect(f.rows().filter((row) => row.task_id === next.id)).toHaveLength(0);
+    expect(audit(f).find((entry) => entry.outcome === "refused")).toMatchObject({ taskKey: next.key, occupancy: 1, limit: 1, path: "manual start" });
+    // The card already holding the slot starts through the same path.
+    await f.call("startNow", { taskId: held.task.id, launch: f.viaAgent, actor: "owner" });
+    expect(f.world.spawned).toHaveLength(1);
+  });
+
+  it("gives the last slot to one of two simultaneous starts, with no second launch", async () => {
+    const f = await preset();
+    await setLimit(f, 1);
+    const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
+    const results = await Promise.allSettled([a, b].map((task) => f.call("startNow", { taskId: task.id, launch: f.viaAgent, actor: "owner" })));
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(f.world.spawned).toHaveLength(1);
+  });
+
+  it("holds a due scheduled start without spending an attempt, then starts it once a slot frees or the limit rises", async () => {
+    const f = await preset();
+    withLead(f, "Held");
+    await setLimit(f, 1);
+    await f.schedule("+10m", f.viaPreset);
+    f.due();
+    await f.sweep();
+    await f.sweep();
+    expect(f.row()).toMatchObject({ state: "scheduled" });
+    expect(f.row().attempted_at).toBeNull();
+    expect(f.row().policy_error).toMatch(/^project_active_card_limit:/);
+    expect(f.world.spawned).toHaveLength(0);
+    expect(audit(f).filter((entry) => entry.outcome === "held")).toHaveLength(1);
+    await setLimit(f, 2);
+    await f.sweep();
+    expect(f.world.spawned).toHaveLength(1);
+    expect(f.row()).toMatchObject({ state: "launched" });
+    expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
+  });
+
+  it("reserves the slot for a delegate launch, attaches it without double counting, and frees it on a definite failure", async () => {
+    const f = await preset();
+    await setLimit(f, 1);
+    const card = f.card("Delegated", "todo");
+    const other = f.card("Other", "todo");
+    f.world.spawnFail = Object.assign(new Error("host unavailable"), { code: "host_unavailable" });
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    // A plain failure may have started something: the slot stays held, as unknown.
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ state: "unknown" });
+    await expect(f.call("delegate", { taskId: other.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_limit:/);
+    // The owner resolves the unknown outcome, and the next launch goes through and replaces the reservation by its session.
+    const id = (f.db.prepare("SELECT id FROM active_card_reservations WHERE task_id=?").get(card.id) as { id: string }).id;
+    // A stale or foreign action never frees a start: another card's id and a launch still in flight are refused; only the exact unknown one is released.
+    await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: other.id, reservationId: id })).rejects.toThrow(/not on this card/);
+    f.db.prepare("UPDATE active_card_reservations SET state='reserved' WHERE id=?").run(id);
+    await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/still in flight/);
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE id=?").get(id)).toEqual({ state: "reserved" });
+    f.db.prepare("UPDATE active_card_reservations SET state='unknown' WHERE id=?").run(id);
+    await f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id });
+    await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/already released/);
+    f.world.spawnFail = undefined;
+    await f.call("delegate", { taskId: other.id, presetId: f.preset.id });
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(other.id)).toEqual({ state: "attached" });
+    // The session now exists: its working link, not the reservation, is the hold, so the slot is never counted twice.
+    f.db.prepare("UPDATE task_threads SET live_status='working' WHERE task_id=?").run(other.id);
+    expect(computeOccupancy(f.db, f.tracker.id).holders).toMatchObject([{ key: other.key, reasons: ["work"] }]);
+  });
+
+  it("refuses a fresh launch of a card whose earlier launch is unknown, before any side effect, and leaves the earlier reservation as it was", async () => {
+    const f = await preset();
+    await setLimit(f, 3);
+    const card = f.card("Retried", "todo");
+    f.world.spawnLoseResponse = true;
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    const before = f.db.prepare("SELECT id, state, thread_id, updated_at FROM active_card_reservations WHERE task_id=?").all(card.id);
+    expect(before).toMatchObject([{ state: "unknown", thread_id: null }]);
+    // A retry carries no attempt id: the same card and path prove nothing, so it is refused and nothing is spawned.
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_launch_unresolved: .* of unknown outcome/);
+    expect(f.world.spawned).toHaveLength(1);
+    expect(f.db.prepare("SELECT id, state, thread_id, updated_at FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual(before);
+    expect(computeOccupancy(f.db, f.tracker.id).count).toBe(1);
+  });
+
+  it("does not let a dispatch to another session settle an unknown one: unknown to A, fresh attempt to B", async () => {
+    const f = await preset();
+    await setLimit(f, 3);
+    const card = f.card("Dispatch", "todo");
+    for (const id of ["thr_a", "thr_b"]) f.threads.threads.set(id, {});
+    f.threads.sendMode = "throw";
+    await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_a" })).rejects.toThrow();
+    const before = f.db.prepare("SELECT id, state, thread_id FROM active_card_reservations WHERE task_id=?").all(card.id);
+    expect(before).toEqual([expect.objectContaining({ state: "unknown", thread_id: "thr_a" })]);
+    f.threads.sendMode = "inline";
+    const sends = f.threads.sends;
+    await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_b" })).rejects.toThrow(/launch_unresolved/);
+    expect(f.threads.sends).toBe(sends);
+    expect(f.store.tasks.getTaskThreadByThreadId(card.id, "thr_b")).toBeUndefined();
+    expect(f.db.prepare("SELECT id, state, thread_id FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual(before);
+  });
+
+  it("does not release an earlier unknown launch when a later attempt is refused by the Overview gate", async () => {
+    const f = await preset();
+    const agent = { kind: "agent" as const, threadId: "thr_author", name: "agent (thr_author)" };
+    f.store.tasks.updateProject(f.tracker.id, { planning: "required", strictPlanning: "on", requireRecapApproval: "off" });
+    const card = f.card("Gated", "todo");
+    await f.call("saveTaskPlan", { taskId: card.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nDo it.\n", summary: "Plan", author: agent });
+    createPlanStore(f.db, f.store.tasks).setState(card.id, "approved", { kind: "person", threadId: null, name: "Owner" });
+    await f.call("setPlanRecap", { taskId: card.id, body: "You get one table.", author: agent });
+    await setLimit(f, 3);
+    f.world.spawnLoseResponse = true;
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" });
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual([{ state: "unknown" }]);
+  });
+
+  it("gives two concurrent fresh launches of one card a single reservation: one proceeds, the other is refused", async () => {
+    const f = await preset();
+    await setLimit(f, 3);
+    const card = f.card("Twice", "todo");
+    const results = await Promise.allSettled([1, 2].map(() => f.call("delegate", { taskId: card.id, presetId: f.preset.id })));
+    expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
+    expect(f.world.spawned).toHaveLength(1);
+    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ n: 1 });
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ state: "attached" });
+  });
+
+  it("resolves an unknown launch only by evidence of that launch: a roleless or unrelated link never releases it", async () => {
+    const f = await preset();
+    await setLimit(f, 2);
+    const card = f.card("Unknown", "todo");
+    f.world.spawnLoseResponse = true;
+    await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
+    const state = () => f.db.prepare("SELECT state, thread_id FROM active_card_reservations WHERE task_id=?").get(card.id);
+    // The response was lost: the launch may have started a session, so it is unknown, never a confirmed no-start.
+    expect(state()).toMatchObject({ state: "unknown", thread_id: null });
+    await sweepActiveLimits(f.bb, f.store);
+    // An unrelated roleless attach of some other session, then a lead of another origin: neither is evidence.
+    f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_other", presetName: "Attached", title: "o", liveStatus: "working", linkOrigin: "manual" });
+    await sweepActiveLimits(f.bb, f.store);
+    expect(state()).toMatchObject({ state: "unknown", thread_id: null });
+    expect(computeOccupancy(f.db, f.tracker.id).holders.map((holder) => holder.reasons).flat()).toContain("reservation");
+  });
+
+  it("binds an existing-thread launch to its session: only the link that dispatch made attaches it, and a gone session releases it", async () => {
+    const f = await preset();
+    await setLimit(f, 2);
+    const card = f.card("Dispatch", "todo");
+    f.threads.threads.set("thr_target", {});
+    f.threads.sendMode = "throw";
+    await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_target" })).rejects.toThrow();
+    const row = () => f.db.prepare("SELECT state, thread_id FROM active_card_reservations WHERE task_id=?").get(card.id);
+    expect(row()).toEqual({ state: "unknown", thread_id: "thr_target" });
+    // A manual attach of the same session is a reference, not this dispatch.
+    f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_target", presetName: "Attached", title: "t", liveStatus: "idle", linkOrigin: "manual" });
+    await sweepActiveLimits(f.bb, f.store);
+    expect(row()).toMatchObject({ state: "unknown" });
+    f.db.prepare("UPDATE task_threads SET link_origin='delegate_existing' WHERE task_id=?").run(card.id);
+    await sweepActiveLimits(f.bb, f.store);
+    expect(row()).toMatchObject({ state: "attached" });
+    const other = f.card("Gone", "todo");
+    f.threads.threads.set("thr_gone", {});
+    await expect(f.call("delegateToThread", { taskId: other.id, threadId: "thr_gone" })).rejects.toThrow();
+    f.db.prepare("UPDATE active_card_reservations SET state='unknown' WHERE task_id=?").run(other.id);
+    f.threads.threads.set("thr_gone", { archived: true });
+    await sweepActiveLimits(f.bb, f.store);
+    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(other.id)).toEqual({ state: "released" });
+  });
+
+  it("refuses an attach with a role that starts work, but not a roleless reference or a session that already exists in Spawn Gate's attach", async () => {
+    const f = await preset();
+    withLead(f, "Held");
+    await setLimit(f, 1);
+    const card = f.card("Attach", "todo");
+    f.threads.threads.set("thr_new", {});
+    f.threads.threads.set("thr_gate", {});
+    await expect(f.call("taskThreadsAttach", { taskId: card.id, threadId: "thr_new", role: "lead", authorization: "x" })).rejects.toThrow();
+    await f.call("taskThreadsAttach", { taskId: card.id, threadId: "thr_new" });
+    expect(f.store.tasks.getTaskThreadByThreadId(card.id, "thr_new")?.role ?? null).toBeNull();
+    await f.call("taskThreadsAttach", { taskId: card.id, threadId: "thr_gate", role: "lead" }, { kind: "plugin", pluginId: "spawn-gate" });
+    expect(f.store.tasks.getTaskThreadByThreadId(card.id, "thr_gate")?.role).toBe("lead");
+    // Over the limit now: recorded, nothing stopped, later starts held.
+    hostIdle(f);
+    await sweepActiveLimits(f.bb, f.store);
+    expect(audit(f).find((entry) => entry.outcome === "overage")?.cause).toMatch(/^external_host_work:/);
+  });
+});
+
+describe("the start queue", () => {
+  const realRun = bbCli.run;
+  afterEach(() => { bbCli.run = realRun; resetCapacityCache(); });
+  const machine = (running: number, limit = 1) => {
+    resetCapacityCache();
+    bbCli.run = async (args) => {
+      if (args[0] === "project") return JSON.stringify({ sources: [{ isDefault: true, hostId: "host_a" }] });
+      if (args[0] === "concurrency-limit") return JSON.stringify({ hosts: [{ id: "host_a", name: "Example Mac", effectiveLimit: limit }] });
+      return JSON.stringify({ total: running });
+    };
+  };
+
+  /** One project at a limit of 1 whose only lead is attached locally: the host says that lead is archived (`inactive`) or idle and available. */
+  const agreement = async (inactive: boolean) => {
+    const f = fixture();
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map((id) => makeThreadResponse({ id, status: "idle", ...(inactive && id === "thr_lead_a" ? { archivedAt: 1 } : {}) } as never)));
+    withLead(f, "A");
+    await setLimit(f, 1);
+    machine(0, 8);
+    const head = f.card("Head", "todo");
+    await f.call("queueAdd", { taskId: head.id, start: true, actor: MANAGER });
+    const promoted = f.card("Promoted", "todo");
+    f.store.tasks.upsertTaskThread({ taskId: promoted.id, threadId: "thr_c", presetName: "Attached", title: "c", liveStatus: "idle", linkOrigin: "manual" });
+    // The queue display, the reminder sweep and a role promotion all decide on the same host facts as occupancy.
+    const display = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting.reason;
+    await sweepStartQueues(f.bb, undefined, Date.now, f.store);
+    const reminders = (f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get() as { n: number }).n;
+    const promotion = await f.call("updateTaskThreadRole", { taskId: promoted.id, threadId: "thr_c", role: "lead", expected: { role: null, historicalLead: false } }).then(() => "admitted", (error: Error) => error.message);
+    return { display, reminders, promotion, count: computeOccupancy(f.db, f.tracker.id, undefined, true).count };
+  };
+
+  it("decides the queue display, the reminder and a role promotion on the host's facts: a host-inactive local lead frees the slot for all three", async () => {
+    const result = await agreement(true);
+    expect(result.display).not.toBe("project_limit");
+    expect(result.reminders).toBe(1);
+    expect(result.promotion).toBe("admitted");
+  });
+
+  it("holds all three while the host confirms the local lead is available", async () => {
+    const result = await agreement(false);
+    expect(result.display).toBe("project_limit");
+    expect(result.reminders).toBe(0);
+    expect(result.promotion).toMatch(/^project_active_card_limit:/);
+  });
+
+  it("shows the project limit before the machine's capacity, then capacity alone once the project hold clears, and reminds on the first free slot", async () => {
+    const f = fixture();
+    const held = withLead(f, "Held");
+    await setLimit(f, 1);
+    machine(5);
+    const head = f.card("Head", "todo");
+    await f.call("queueAdd", { taskId: head.id, start: true, actor: MANAGER });
+    const reason = async () => (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting.reason;
+    expect(await reason()).toBe("project_limit");
+    await sweepStartQueues(f.bb);
+    await sweepStartQueues(f.bb);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get()).toEqual({ n: 0 });
+    expect(audit(f).filter((entry) => entry.outcome === "held" && entry.taskKey === head.key)).toHaveLength(1);
+    f.store.tasks.updateTask(held.task.id, { status: "done" });
+    expect(await reason()).toBe("capacity_full");
+    machine(0);
+    await sweepStartQueues(f.bb);
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get()).toEqual({ n: 1 });
+    expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
+  });
+});

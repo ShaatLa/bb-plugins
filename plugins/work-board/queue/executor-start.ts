@@ -1,4 +1,6 @@
 import { randomUUID } from "node:crypto";
+import { admit, readFactsIfLimited } from "../active-limit/admission";
+import type { WorkFacts } from "../active-limit/occupancy";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
@@ -22,7 +24,7 @@ const getRow = (db: Database, id: string) => db.prepare<[string], QueueStartRow>
 const resolveHint = (key: string) => `check that session, then run bb work-board start ${key} --resolve sent|not-sent`;
 
 /** The claim, in one transaction: the refusals are read again and the row is inserted `sending`; the indexes make a second claim fail whoever it comes from. */
-function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string }): QueueStartRow {
+function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: string; actor: string }, limited: { facts?: WorkFacts; verified?: boolean } = {}): QueueStartRow {
   return db.transaction(() => {
     const card = cardFacts(db, input.taskId);
     if (!card) throw new Error("Task not found");
@@ -40,6 +42,8 @@ function claim(db: Database, tasks: TasksApiStore["tasks"], input: { taskId: str
     if (scheduled) throw new Error(`${card.key} has a scheduled start (${scheduled.state}); cancel it first (bb work-board schedule cancel ${card.key}) or wait for it`);
     const live = inFlightQueueStart(db, card.id);
     if (live) throw new Error(live.state === "unknown" ? `a start for ${card.key} to ${live.thread_id} has an unknown outcome: ${resolveHint(card.key)}` : `a start for ${card.key} is already in progress or was sent`);
+    // The claimed row is the card's hold: a card that needs a new project slot is refused here, before the row exists.
+    admit(db, { taskId: card.id, path: "queue start", actor: input.actor, ...limited });
     const stay = currentStay(db, card.id)!.stay;
     const id = randomUUID(), at = new Date().toISOString();
     try {
@@ -66,7 +70,7 @@ export async function startQueuedCard(bb: BbPluginApi, store: TasksApiStore, inp
     const thread = await bb.sdk.threads.get({ threadId: place.thread_id }).catch((error: unknown) => { throw new Error(`The executor ${place.thread_id} cannot be read (${errorMessage(error)}); nothing was sent`); });
     if (thread.deletedAt != null || thread.archivedAt != null || thread.status === "stopping") throw new Error(`The executor ${place.thread_id} is archived, deleted or stopping; nothing was sent. Queue the card for a live session first`);
   }
-  const row = claim(db, store.tasks, input);
+  const row = claim(db, store.tasks, input, await readFactsIfLimited(bb, store, cardFacts(db, input.taskId)?.projectId ?? ""));
   publishTasksChanged(bb, row.task_id, row.project_id);
   const progress = { stage: "before" as "before" | "sending" | "sent" };
   try {

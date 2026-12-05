@@ -1,0 +1,124 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { TasksApiStore } from "../api";
+import { activityService } from "../activity";
+import { workerAttachmentSql } from "../activity/qualification";
+import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
+import { isClosedIn, isDoneIn } from "../db/status-sql";
+import { errorMessage } from "../shared/errors";
+import { getLimit } from "./store";
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+
+/**
+ * Why a card holds one of the project's slots:
+ * - `lead`: an available current lead, even idle in Planning, In Review or In Testing;
+ * - `work`: a qualifying working or starting session (verified focus), or a legacy worker doing card work;
+ * - `reservation`: an admitted launch whose session does not exist yet;
+ * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
+ * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown).
+ */
+export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr";
+
+export interface SlotHolder { taskId: string; key: string; title: string; status: string; reasons: SlotReason[] }
+
+/** What the host says about the sessions of one card. Absent for a card means the host was not read: Work Board's own link state stands in, never an empty answer. */
+export interface CardWork { working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean }
+export type WorkFacts = ReadonlyMap<string, CardWork>;
+
+export interface Occupancy {
+  limit: number | null; revision: number; count: number; holders: SlotHolder[];
+  /** Holders whose session is not there yet: a reservation or a start in flight. */
+  pending: number;
+  overLimit: boolean;
+  /** False when the host could not be read for some card: the count then keeps what it cannot disprove. */
+  verified: boolean;
+  readAt: string;
+}
+
+/**
+ * The host's view of the project's cards that have sessions, through the same activity qualification the board uses. A failed read gives
+ * `verified: false` and no facts; it never releases a slot.
+ */
+export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, projectId: string): Promise<{ facts: WorkFacts; verified: boolean }> {
+  const db = bb.storage.database();
+  const ids = db.prepare<[string], { id: string }>("SELECT DISTINCT t.id FROM tasks t JOIN task_threads x ON x.task_id=t.id WHERE t.project_id=? AND t.archived_at IS NULL").all(projectId).map((row) => row.id);
+  if (!ids.length) return { facts: new Map(), verified: true };
+  try {
+    const metadata = await activityService(bb, store).metadata(ids);
+    const facts = new Map<string, CardWork>();
+    let verified = true;
+    for (const [taskId, activity] of metadata) {
+      const complete = activity.diagnostics?.complete === true;
+      if (!complete) verified = false;
+      facts.set(taskId, {
+        working: activity.sessions.some((session) => session.role === "worker" && session.state === "working"),
+        interaction: activity.sessions.some((session) => session.role === "worker" && session.state === "waiting-owner"),
+        inactive: new Set((activity.diagnostics?.inactiveSessions ?? []).map((session) => session.threadId)),
+        complete,
+      });
+    }
+    return { facts, verified };
+  } catch (error) {
+    bb.log.warn(`Active-card occupancy could not read the host: ${errorMessage(error)}`);
+    return { facts: new Map(), verified: false };
+  }
+}
+
+const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick));
+
+/**
+ * The project's slot holders from Work Board's own records plus the host facts read before (never inside a transaction). Synchronous, so a start can
+ * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, cards the owner designated as process cards, manager-only
+ * or inherited parent attachments, historical leads, and a card that only waits on the owner.
+ */
+export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: { paused?: ReadonlySet<string> } = {}): Occupancy {
+  const now = new Date(nowMs).toISOString();
+  const cards = db.prepare<[string], { id: string; key: string; title: string; status: string }>(
+    `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status FROM tasks t JOIN projects p ON p.id=t.project_id
+     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}
+       AND NOT EXISTS (SELECT 1 FROM task_process_cards x WHERE x.task_id=t.id) ORDER BY t.number`).all(projectId);
+  const inProject = "task_id IN (SELECT id FROM tasks WHERE project_id=?)";
+  const leads = new Map(db.prepare<[string], { task_id: string; thread_id: string }>(`SELECT task_id, thread_id FROM task_threads WHERE role='lead' AND historical_lead=0 AND ${inProject}`).all(projectId).map((row) => [row.task_id, row.thread_id]));
+  const localWork = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId), (row) => row.task_id);
+  const reserved = idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId), (row) => row.task_id);
+  const inFlight = idSet(db.prepare<[string, string], { task_id: string }>(
+    `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
+     UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, projectId), (row) => row.task_id);
+  const paused = idSet(db.prepare<[string, string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_pauses WHERE applied=1 AND (until IS NULL OR until>?) AND signal<>'held' AND ${inProject}`).all(now, projectId), (row) => row.task_id);
+  const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
+  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND ${WAITING_ON_OWNER}`).all(projectId), (row) => row.id);
+  // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
+  // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. Related, design, unconfirmed and excluded links are not deliveries.
+  const openPr = idSet(db.prepare<[string], { task_id: string }>(
+    `SELECT DISTINCT l.task_id FROM task_pr_links l JOIN tasks t ON t.id=l.task_id LEFT JOIN git_pr_snapshots s ON s.project_id=t.project_id AND s.identity=l.identity
+     WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
+       AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
+
+  const holders: SlotHolder[] = [];
+  for (const card of cards) {
+    const reasons: SlotReason[] = [];
+    if (reserved.has(card.id)) reasons.push("reservation");
+    if (inFlight.has(card.id)) reasons.push("delivery");
+    const seen = facts?.get(card.id);
+    // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
+    if (seen?.working || ((!seen || !seen.complete) && localWork.has(card.id))) reasons.push("work");
+    const lead = leads.get(card.id);
+    const isPaused = paused.has(card.id) || Boolean(options.paused?.has(card.id));
+    if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
+    else if (lead && !seen?.inactive.has(lead)) reasons.push("lead");
+    // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
+    const ownerWait = waitingOwner.has(card.id) || Boolean(seen?.complete && seen.interaction && !seen.working);
+    // An open delivery is outstanding work beside the owner's input: it keeps the slot.
+    if (ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work")) {
+      const index = reasons.indexOf("lead");
+      if (index >= 0) reasons.splice(index, 1);
+    }
+    if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
+  }
+  const { limit, revision } = getLimit(db, projectId);
+  return {
+    limit, revision, count: holders.length, holders,
+    pending: holders.filter((holder) => holder.reasons.some((reason) => reason === "reservation" || reason === "delivery")).length,
+    overLimit: limit !== null && holders.length > limit, verified, readAt: now,
+  };
+}

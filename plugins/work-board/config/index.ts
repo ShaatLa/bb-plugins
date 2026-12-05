@@ -20,6 +20,8 @@ import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PRE
 import { checksService } from "../checks/service";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
+import { getLimit } from "../active-limit/store";
+import { ACTIVE_LIMIT_OWNER_ONLY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
@@ -50,7 +52,9 @@ const GIT_KEYS = Object.keys(gitSyncConfigSchema.shape) as (keyof z.infer<typeof
 const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 // The builder arguments a scheduled start launches Spawn Gate with, `{key}` replaced by the card key.
 const START_ARGS_KEY = "scheduledStartArgs";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+// The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
+const ACTIVE_LIMIT_KEY = "activeCardLimit";
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -84,6 +88,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       [EXECUTOR_HOLDER_ROLES]: executorHolderRoles(bb.storage.database(), projectId),
       [SESSION_ROLES_KEY]: sessionRoleCatalog(bb.storage.database(), projectId).roles,
       [`${SESSION_ROLES_KEY}Revision`]: sessionRoleCatalog(bb.storage.database(), projectId).revision,
+      [ACTIVE_LIMIT_KEY]: getLimit(bb.storage.database(), projectId).limit,
+      [`${ACTIVE_LIMIT_KEY}Revision`]: getLimit(bb.storage.database(), projectId).revision,
       prEvents: prEventSettings(bb.storage.database(), projectId).events,
       manager: bb.storage.database().prepare<[string], { manager: string | null }>("SELECT manager FROM attention_manager WHERE tracker_id=?").get(projectId)?.manager ?? null,
     };
@@ -101,6 +107,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
     },
     async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }) {
       if (key === `${SESSION_ROLES_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${SESSION_ROLES_KEY} was read at`);
+      if (key === `${ACTIVE_LIMIT_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${ACTIVE_LIMIT_KEY} was read at`);
+      if (key === ACTIVE_LIMIT_KEY) throw new PluginCliError(ACTIVE_LIMIT_OWNER_ONLY, { code: "owner_only" });
       if (key === SESSION_ROLES_KEY) {
         // The manager replaces the catalog with a one-use authorization prepared for exactly this value and the revision it was read at; the owner uses the project settings.
         requireProject(projectId);

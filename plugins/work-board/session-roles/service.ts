@@ -1,5 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Task, TasksStore } from "../db";
+import { admitRole } from "../active-limit/admission";
+import type { WorkFacts } from "../active-limit/occupancy";
 import { consumeGrant } from "./grants";
 import { LEAD_ROLE, isActiveRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
 
@@ -15,7 +17,8 @@ const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin
 export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool";
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
-export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string };
+/** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */
+export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined };
 
 type Row = { role: string | null; historical_lead: number };
 const rowOf = (db: Database, taskId: string, threadId: string) =>
@@ -30,6 +33,8 @@ function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: s
  * (it keeps the role) and the transfer is logged on the card, all in the caller's transaction. The partial unique index backs the invariant.
  */
 function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext, previous?: string | null): LeadTransfer | null {
+  // Taking a role that starts work needs the card's project slot; a card that already holds one keeps it.
+  admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host });
   if (role !== LEAD_ROLE) { setRole(db, task, threadId, role); return null; }
   const incumbent = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId);
   if (incumbent) db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
@@ -98,7 +103,7 @@ export function applyRoleOnAttach(db: Database, task: Pick<Task, "id" | "key">, 
  * Change, clear or reactivate the role of an attached session: the owner's card picker, or the manager with the grant prepared for exactly this change.
  * Setting `lead` on a former lead brings it back and demotes the incumbent; `available` says the host still has that session.
  */
-export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string | null; actor: { kind: "owner" } | { kind: "manager"; authorization: string }; store: TasksStore; path: RolePath; available?: boolean }): LeadTransfer | null {
+export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string | null; actor: { kind: "owner" } | { kind: "manager"; authorization: string }; store: TasksStore; path: RolePath; available?: boolean; host?: RoleWriteContext["host"] }): LeadTransfer | null {
   const { task, threadId, role } = input;
   const current = rowOf(db, task.id, threadId);
   if (!current) throw new Error(`Thread ${threadId} is not attached to ${task.key}`);
@@ -108,7 +113,7 @@ export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key"
   if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) return null;
   if (current.role === LEAD_ROLE && current.historical_lead === 1 && role === LEAD_ROLE && input.available !== true)
     throw new Error(`${threadId} is a former lead of ${task.key} and its session is no longer available, so it cannot take the lead role back`);
-  return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor });
+  return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor, host: input.host });
 }
 
 /** Replace a project's catalog: the owner's settings, or the manager with a grant for exactly this catalog and revision. */

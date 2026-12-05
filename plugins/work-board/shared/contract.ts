@@ -5,6 +5,7 @@ import { taskActivitySchema } from "./task-activity.js";
 import { storageMethods } from "./storage";
 import { gitSyncMethods } from "./git-sync";
 import { lockMethods } from "./locks";
+import { activeLimitMethods } from "./active-limit";
 import { attentionUiMethods } from "./attention";
 import { checksUiMethods } from "./checks";
 import { taskDateFiltersSchema } from "./task-dates.js";
@@ -1145,7 +1146,7 @@ const planReviewResultSchema = z.discriminatedUnion("ok", [
 
 /** Why a card of the project's start queue is not started yet; computed when read, never stored. `readAt` is when the capacity behind it was read. */
 export const queueWaitingSchema = z.object({
-  reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
+  reason: z.enum(["blocked", "recap_approval", "scheduled", "behind_head", "project_limit", "capacity_full", "capacity_unknown", "no_manager", "no_live_manager", "ready", "reminding", "reminder_failed", "reminded", "reminder_unconfirmed", "reminder_on_card"]),
   detail: z.string(), readAt: z.string().optional(),
   blockers: z.array(z.object({ key: z.string(), status: z.string() }).strict()).optional(),
 }).strict();
@@ -1357,6 +1358,7 @@ export const tasksRpcContract = {
   listTaskClaims: { input: z.object({ taskId: idSchema }).strict(), output: z.object({ claims: z.array(sequenceClaimSchema) }).strict() },
 
   ...lockMethods,
+  ...activeLimitMethods,
   ...attentionUiMethods,
   ...checksUiMethods,
   createFolder: {

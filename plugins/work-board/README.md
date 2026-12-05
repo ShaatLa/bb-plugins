@@ -128,6 +128,17 @@ Each project has one start queue of cards that wait to be started, in order. It 
 - **Where it shows.** A chip "Start #N" on the board and list, and the card's Queue section: the place, why it waits (the head also carries the capacity and when it was read, refreshed every minute while open), and Move up, Move down and Remove. In JSON the entries carry `kind: "start"`, `threadId: null` and `waiting: { reason, detail, readAt? }`.
 - It is runtime state of this machine: not part of an archive export, and the export version is unchanged. The migration appends the table `task_start_reminders` and the column `scheduled_starts.manual`; the executor-queue start adds the table `queue_starts`.
 
+## Limit on active cards
+
+The owner can cap how many cards of a project hold a slot at once (project settings, **Active cards**, or the **Active** chip in the board's top bar; Off by default). Both write one field through `updateActiveCardLimit`, checked against a revision, so a stale write changes nothing. Agents read `config get activeCardLimit` and `activeCardLimitRevision`; `config set activeCardLimit` is refused with `owner_only`.
+
+- **What holds a slot:** an unfinished card with an available current lead (even idle in Planning, In Review or In Testing), a qualifying working session, a start in flight or an admitted launch not yet attached, or a paused card whose lead's delivery PR is still open or of unknown state. Epics, process cards (the owner designates them in the settings), closed cards, manager-only links, historical leads and cards that only wait on the owner hold none. A paused card releases once nothing works on it.
+- **At the limit:** a direct start, delegate, attach with a role that starts work and a promotion return `project_active_card_limit` and name `queue add --start`. A due scheduled start stays pending without spending an attempt; a start-queue head shows `project_limit` (before the machine's `capacity_full`, a different limit) and is reminded when a slot frees. A card that already holds its slot continues.
+- **Lowering the limit** stops nothing; the overage is recorded with its cause (lowered, unknown launch, external host work) and later starts wait. A session that exists before admission (Spawn Gate's attach) is never killed.
+- **Spawn Gate:** a project whose cards Spawn Gate starts cannot turn the limit on until Spawn Gate can reserve a slot before creating its child.
+- **Split cards** are counted one by one: sharing a slot needs verified split provenance, which does not exist yet.
+- Every admission, refusal, hold, resume and overage is written to a local audit; the limit, reservations, audit and process designation are local and are not exported.
+
 ## Scheduled start of a card
 
 A card can carry one scheduled start: a time and how its session launches. At that time Work Board starts the session itself, so nothing is sent to a session before it exists. Use it for night runs or when capacity is short.

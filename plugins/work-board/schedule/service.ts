@@ -1,4 +1,7 @@
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { LIMIT_CODE, SPAWN_GATE_HOLD, admit, automatedHold, readFactsIfLimited } from "../active-limit/admission";
+import { readWorkFacts } from "../active-limit/occupancy";
+import { getLimit, recordAudit } from "../active-limit/store";
+import { PluginCliError, type BbPluginApi, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { DelegationError, agentTarget, dispatchToTarget, handlers as delegationHandlers, presetSpawnEnvironment, presetTarget, publishThreadsChanged, type DispatchTarget } from "../delegate";
@@ -164,11 +167,19 @@ export function scheduleHandlers(bb: BbPluginApi, store: TasksApiStore): Pick<Pl
       const launchSpec = await prepare(input, ctx, parentThreadId, true);
       const held = recapHoldOf(db, store.tasks, { mode: launchSpec.mode, builderArgs: launchSpec.mode === "spawn_gate" ? launchSpec.args : null, taskId });
       if (held) throw new Error(held);
+      // Spawn Gate's own card start cannot reserve a slot yet: with a limit on, Work Board does not launch it.
+      if (launchSpec.mode === "spawn_gate" && getLimit(db, card.projectId).limit !== null) throw new PluginCliError(SPAWN_GATE_HOLD, { code: LIMIT_CODE });
       const current = startQueueStay ? await requireWaitingForStart(bb, taskId) : undefined;
+      const limited = await readFactsIfLimited(bb, store, card.projectId);
       const start = db.transaction(() => {
         const stay = currentStay(db, taskId);
         if (startQueueStay && (stay?.stay !== startQueueStay.stay || stay.threadId !== START_QUEUE || !current?.()))
           throw new Error(`${card.key} changed while checking the start queue; try again`);
+        // The reads above took time: the Overview gate is read again here, in the transaction that claims the start.
+        const stillHeld = recapHoldOf(db, store.tasks, { mode: launchSpec.mode, builderArgs: launchSpec.mode === "spawn_gate" ? launchSpec.args : null, taskId });
+        if (stillHeld) throw new Error(stillHeld);
+        // A card that needs a new project slot is refused here, in the transaction that would claim the start, before anything launches.
+        admit(db, { taskId, path: "manual start", actor, ...limited });
         return claimManualStart(db, { taskId, startAt: new Date().toISOString(), launch: launchSpec, setter: actor, parentThreadId });
       })();
       publish(taskId, start.projectId);
@@ -367,7 +378,17 @@ export function sweepScheduledStarts(bb: BbPluginApi, store: TasksApiStore): Pro
   const run = (chains.get(bb) ?? Promise.resolve()).then(async () => {
     // A start released after a read failure is due again at once: each is claimed at most once per pass.
     const seen = new Set<string>();
-    const holds = (due: ScheduledStart) => recapHoldOf(db, store.tasks, due);
+    // Projects with a limit are read from the host once, before any start is claimed (never inside the claim's transaction).
+    const dueProjects = db.prepare<[string], { project_id: string }>("SELECT DISTINCT project_id FROM scheduled_starts WHERE state='scheduled' AND start_at<=?").all(new Date().toISOString()).map((row) => row.project_id).filter((id) => getLimit(db, id).limit !== null);
+    const hostFacts = new Map(await Promise.all(dueProjects.map(async (id) => [id, await readWorkFacts(bb, store, id)] as const)));
+    // A Spawn Gate launch cannot reserve a slot yet, so with a limit on it waits (fails closed) instead of starting unmediated.
+    const gateHold = (due: ScheduledStart) => {
+      const limit = due.mode === "spawn_gate" ? getLimit(db, due.projectId).limit : null;
+      if (limit === null) return null;
+      recordAudit(db, { projectId: due.projectId, taskId: due.taskId, path: "scheduled start", actor: due.setter, outcome: "held", occupancy: null, limit, cause: "a Spawn Gate launch cannot reserve a slot yet, so it is held", dedupe: "spawn_gate" });
+      return SPAWN_GATE_HOLD;
+    };
+    const holds = (due: ScheduledStart) => recapHoldOf(db, store.tasks, due) ?? gateHold(due) ?? automatedHold(db, { taskId: due.taskId, path: "scheduled start", actor: due.setter, ...hostFacts.get(due.projectId) });
     for (let start = claimDue(db, new Date().toISOString(), seen, holds); start; start = claimDue(db, new Date().toISOString(), seen, holds)) {
       seen.add(start.id);
       try { await launch(bb, store, db, start); } catch (error) {

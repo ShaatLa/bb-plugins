@@ -1,4 +1,7 @@
 import { workerAttachmentSql } from "../activity/qualification";
+import { activeLimitHandlers } from "../active-limit";
+import { ProjectLimitRefusal, holdText, resumeHold } from "../active-limit/admission";
+import { recordAudit } from "../active-limit/store";
 import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
@@ -1158,7 +1161,16 @@ export function registerHandlers(
       const db = bb.storage.database();
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error("Task not found");
-      const ended = db.transaction(() => endPauses(db, taskId, "resume", actor))();
+      // The slot check and the end share one transaction, so a slot taken meanwhile cannot be overshot.
+      const { held, ended } = db.transaction(() => {
+        const ending = db.prepare<[string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND signal IN ('manual','background')").all(taskId).map(row => row.id);
+        const hold = ending.length ? resumeHold(db, taskId, ending, "resume") : null;
+        return hold ? { held: hold, ended: 0 } : { held: null, ended: endPauses(db, taskId, "resume", actor) };
+      })();
+      if (held) {
+        recordAudit(db, { projectId: task.projectId, taskId, taskKey: task.key, path: "resume", actor, outcome: "refused", occupancy: held.occupied, limit: held.limit, cause: `${holdText(held.occupied, held.limit)}; the card stays paused` });
+        throw new ProjectLimitRefusal(task.key, held.occupied, held.limit, "resume");
+      }
       if (ended) { publishTasksChanged(bb, taskId, task.projectId); publishCommentsChanged(bb, taskId); }
       return { ended };
     },
@@ -1369,6 +1381,7 @@ export function registerHandlers(
       publishProjectsChanged(bb, projectId);
       return catalog;
     },
+    ...activeLimitHandlers(bb, store),
     ...attentionUiHandlers(bb, store),
     ...queueHandlers(bb, store),
     ...scheduleHandlers(bb, store),
@@ -2000,7 +2013,7 @@ export function registerHandlers(
       const scopedActivity = await activityService(bb, store).metadata(ids, discoveryComplete, allLinks);
       const blockedBy = dependencies.blockers(ids);
       const places = queuePlaces(bb.storage.database(), ids);
-      const startWaiting = places.size ? await queueWaitingFor(bb, [...places.keys()]) : new Map();
+      const startWaiting = places.size ? await queueWaitingFor(bb, [...places.keys()], store) : new Map();
       const starts = startsForCards(bb.storage.database(), ids);
       const advisories = taskAdvisories(bb, activity, blockedBy, scopedActivity, threads);
       const projects = store.tasks.listProjects();

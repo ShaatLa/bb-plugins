@@ -26,6 +26,7 @@ import { planDebtService } from "./plan-debt/service";
 import { checkOutbox } from "./structured/check-outbox";
 import { autoArchiveTasks } from "./lifecycle/task-archive";
 import { sweepPauseSignals } from "./pause/signals";
+import { sweepActiveLimits } from "./active-limit";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./schedule/service";
 import { samplePauses } from "./pause/sample";
 import { syncCapacityWaits } from "./attention/capacity-wait";
@@ -94,6 +95,7 @@ export default async function plugin(bb: BbPluginApi) {
   if (interrupted) bb.log.warn(`${interrupted} scheduled start(s) were interrupted by a restart; their outcome is unknown and they are not launched again`);
   void sweepScheduledStarts(bb, store);
   bb.background.schedule("scheduled-starts", "* * * * *", () => sweepScheduledStarts(bb, store));
+  bb.background.schedule("active-card-limits", "* * * * *", () => sweepActiveLimits(bb, store));
   bb.background.schedule("pause-signals", "* * * * *", () => sweepPauseSignals(bb));
   bb.background.schedule("capacity-waits", "* * * * *", () => syncCapacityWaits(bb, store.tasks));
   bb.background.schedule("pause-samples", "*/10 * * * *", () => samplePauses(bb));

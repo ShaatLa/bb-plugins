@@ -1,4 +1,6 @@
-import { notifyThread, withPluginHeader } from "../steer";
+import { isDefiniteSendFailure, notifyThread, withPluginHeader } from "../steer";
+import { admitRole, readFactsIfLimited, reserveSlot, settle } from "../active-limit/admission";
+import { slotMarker, type Reservation } from "../active-limit/store";
 import { buildPlanAdvisoryNotice } from "../shared/plan-notes";
 import { dispatchMarker } from "../activity/dispatch.js";
 import { createPlanStore } from "../plans/store";
@@ -443,6 +445,10 @@ export async function dispatchToTarget(
   };
   // The environment read took time: the last point before a session exists at which the gate can still refuse.
   assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
+  // A card that needs a new project slot takes it here, before the session exists; a card that already holds its slot (a start in flight, a lead) continues.
+  const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "delegate", actor: input.parentThreadId ?? "rpc" });
+  // The host read behind the reservation took time: the approval gate is read once more, and a refusal here leaves no reservation behind.
+  try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   const thread = await bb.sdk.threads
     .spawn({
       projectId: linkedBbProjectId,
@@ -455,14 +461,18 @@ export async function dispatchToTarget(
         : { serviceTier: execution.serviceTier }),
       permissionMode: execution.permissionMode,
       title,
-      prompt,
+      // The reservation's mark rides in the first prompt: recovery finds the one session of exactly this launch by it.
+      prompt: reservation ? `${prompt}\n\n${slotMarker(reservation.id)}` : prompt,
       ...parentLink,
     })
-    .catch((error: unknown) => target.spawnError(error));
+    .catch((error: unknown) => target.spawnError(error))
+    // A definite refusal started nothing and frees the slot; any other failure may have started a session, so the slot stays held until recovery knows.
+    .catch((error: unknown) => { settle(bb.storage.database(), reservation, error instanceof DelegationError ? "released" : "unknown"); throw error; });
 
   let skippedMove = false;
   let lateClosure: string | null = null;
   const taskThread = store.transaction(() => {
+    settle(bb.storage.database(), reservation, "attached", thread.id);
     const attached = store.tasks.upsertTaskThread({
       taskId: task.id,
       threadId: thread.id,
@@ -581,14 +591,17 @@ export async function delegateToExistingThread(
   });
   // The reads above took time: the gate is read again right before the send, the last point a start can still be refused.
   assertRecapGateOpen(bb.storage.database(), store.tasks, task.id);
+  const reservation = await reserveSlot(bb, store, { taskId: task.id, path: "existing thread", actor: "rpc", threadId: thread.id });
+  // The host read behind the reservation took time: the approval gate is read once more, and a refusal here leaves no reservation behind.
+  try { assertRecapGateOpen(bb.storage.database(), store.tasks, task.id); } catch (error) { settle(bb.storage.database(), reservation, "released"); throw error; }
   hooks.beforeSend?.();
   const delivery = await bb.sdk.threads.send({
     threadId: thread.id,
     mode: "queue-if-active",
     input: [{ type: "text", text: withPluginHeader(bb.pluginId, prompt), mentions: [] }],
-  });
+  }).catch((error: unknown) => { settle(bb.storage.database(), reservation, isDefiniteSendFailure(error) ? "released" : "unknown"); throw error; });
   hooks.afterSend?.();
-  await recordExistingDispatch(bb, store, task, thread, { delivery, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}) });
+  await recordExistingDispatch(bb, store, task, thread, { delivery, reservation, noticeSkippedMove: !planWarning, ...(hooks.inTransaction ? { inTransaction: hooks.inTransaction } : {}), ...(hooks.mayMove ? { mayMove: hooks.mayMove } : {}), ...(hooks.onStale ? { onStale: hooks.onStale } : {}) });
   return { threadId: thread.id };
 }
 
@@ -602,14 +615,15 @@ export async function recordExistingDispatch(
   store: TasksApiStore,
   task: Task,
   thread: ThreadRecord,
-  options: { delivery?: { delivery?: string; queuedMessage?: { id: string } } | undefined; noticeSkippedMove: boolean; inTransaction?: () => void; mayMove?: () => boolean; onStale?: () => void },
+  options: { delivery?: { delivery?: string; queuedMessage?: { id: string } } | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: () => void; mayMove?: () => boolean; onStale?: () => void },
 ): Promise<void> {
   let skippedMove = false;
   let stale = false;
   let lateClosure: string | null = null;
   store.transaction(() => {
     // The card may have moved on while the send was in flight: then only the caller's own record is written and the card is not touched.
-    if (options.mayMove && !options.mayMove()) { stale = true; options.inTransaction?.(); options.onStale?.(); return; }
+    if (options.mayMove && !options.mayMove()) { stale = true; settle(bb.storage.database(), options.reservation ?? null, "released"); options.inTransaction?.(); options.onStale?.(); return; }
+    settle(bb.storage.database(), options.reservation ?? null, "attached", thread.id);
     const link = store.tasks.upsertTaskThread({
       taskId: task.id,
       threadId: thread.id,
@@ -670,12 +684,14 @@ export function handlers(
     const before = store.tasks.getTaskThreadByThreadId(task.id, input.threadId);
     // Bringing a former lead back needs its session to exist: the host is asked here, outside the write, and the write decides on that answer.
     const available = before?.role === "lead" && before.historicalLead && input.role === "lead" ? await sessionAvailable(input.threadId) : undefined;
+    // The host facts behind the slot check are read here, outside the write; the write checks again with them.
+    const host = input.role ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
     const transfer = store.transaction(() => {
       // The state the caller saw is compared inside the write, so a role or a lead change made since then is never overwritten blindly.
       const current = input.expected ? store.tasks.getTaskThreadByThreadId(task.id, input.threadId) : undefined;
       if (input.expected && current && (current.role !== input.expected.role || current.historicalLead !== input.expected.historicalLead))
         throw new Error(`The role of this session changed since the card was loaded (now ${current.role === "lead" ? (current.historicalLead ? "Former lead" : "Active lead") : current.role ?? "no role"}); reload and try again`);
-      return correctRole(bb.storage.database(), { task, threadId: input.threadId, role: input.role, actor, store: store.tasks, path, available });
+      return correctRole(bb.storage.database(), { task, threadId: input.threadId, role: input.role, actor, store: store.tasks, path, available, host });
     });
     publishRoleChange(task, transfer);
     if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
@@ -706,9 +722,12 @@ export function handlers(
       );
 
       let transfer: LeadTransfer | null = null;
+      const host = input.role !== undefined ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
       store.transaction(() => {
         // A role the attach asks for is checked before anything is written; a refusal leaves no link and no role, and a retry never needs a roleless attach.
         const authorized = input.role !== undefined && checkRoleOnAttach(bb.storage.database(), { task, threadId: thread.id, role: input.role, authorization: input.authorization, caller: context?.experimental_caller });
+        // Before the link is written: a roleless link of a working session would already count as the card's hold.
+        if (authorized && input.role !== undefined) admitRole(bb.storage.database(), { taskId: task.id, role: input.role, path: authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : context?.path ?? "manager RPC", actor: authorized.actor, host });
         store.tasks.upsertTaskThread({
           taskId: task.id,
           threadId: thread.id,
@@ -719,7 +738,7 @@ export function handlers(
         });
         if (authorized && input.role !== undefined)
           transfer = applyRoleOnAttach(bb.storage.database(), task, thread.id, input.role, {
-            store: store.tasks, actor: authorized.actor,
+            store: store.tasks, actor: authorized.actor, host,
             path: authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : context?.path ?? "manager RPC",
           });
 
