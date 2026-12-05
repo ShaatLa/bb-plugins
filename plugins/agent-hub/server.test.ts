@@ -1309,3 +1309,24 @@ it('lists valid keys for unknown keys in either scope',async()=>{
  await expect(harness.behavior.callRpc('config.get',{key:'unknown'})).rejects.toThrow(/notify/);
  await expect(harness.behavior.callRpc('config.get',{projectId:'proj_example',key:'unknown'})).rejects.toThrow(/channelCommands/);
 });
+
+it('excludes archived and deleted threads from waiting, for_me, and counts while keeping history',async()=>{
+ const {harness,db}=setup();
+ const now=Date.now();
+ const add=(id:string,threadId:string,kind:'mine'|'for_me',status:string,deleted=0)=>db.prepare('INSERT INTO items(id,kind,thread_id,status,question,thread_deleted,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)').run(id,kind,threadId,status,id,deleted,now,now);
+ add('ans_wait_arch','thr_arch','mine','waiting');
+ add('ans_ask_arch','thr_arch','for_me','open');
+ add('ans_wait_del','thr_del','mine','waiting',1);
+ add('ans_ask_del','thr_del','for_me','open',1);
+ add('ans_wait_live','thr_live','mine','waiting');
+ add('ans_ask_live','thr_live','for_me','open');
+ await harness.behavior.emitThreadEvent('thread.archived',{thread:makeThreadResponse({id:'thr_arch'})});
+ expect(await harness.behavior.callRpc('counts',{})).toMatchObject({waiting:1,forMe:1});
+ expect((await harness.behavior.callRpc('list',{view:'waiting'}) as any).items.map((i:any)=>i.id)).toEqual(['ans_wait_live']);
+ expect((await harness.behavior.callRpc('list',{view:'for_me'}) as any).items.map((i:any)=>i.id)).toEqual(['ans_ask_live']);
+ expect((await harness.behavior.callRpc('list',{view:'all',threadId:'thr_arch'}) as any).items.map((i:any)=>i.id).sort()).toEqual(['ans_ask_arch','ans_wait_arch']);
+ await harness.behavior.emitThreadEvent('thread.unarchived',{thread:makeThreadResponse({id:'thr_arch'})});
+ expect(await harness.behavior.callRpc('counts',{})).toMatchObject({waiting:2,forMe:2});
+ expect((await harness.behavior.callRpc('list',{view:'waiting'}) as any).items.map((i:any)=>i.id).sort()).toEqual(['ans_wait_arch','ans_wait_live']);
+ expect((await harness.behavior.callRpc('list',{view:'for_me'}) as any).items.map((i:any)=>i.id).sort()).toEqual(['ans_ask_arch','ans_ask_live']);
+});
