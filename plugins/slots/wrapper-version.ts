@@ -1,4 +1,5 @@
 import { readFileSync } from "node:fs";
+import type { PathEvidence } from "./contract.js";
 
 const metadataPath = new URL(import.meta.url.includes("/dist/") ? "../package.json" : "./package.json", import.meta.url);
 
@@ -33,7 +34,8 @@ function compareVersion(left: NonNullable<ReturnType<typeof parseVersion>>, righ
   return left.prerelease.length - right.prerelease.length;
 }
 
-export interface AcquireClient {
+export interface AcquireClient extends PathEvidence {
+  outcome?: string;
   direct?: boolean;
   wrapperVersion?: string;
   commandName?: string;

@@ -15,7 +15,12 @@ cleanup() {
     wait "$loop" 2>/dev/null
   fi
   if [ -n "$use" ]; then
-    bb slots done "$use" >/dev/null 2>&1 & dp=$!
+    outcome=exit:$1
+    [ -z "$interrupted" ] || outcome=cancelled
+    if [ -n "$retry" ] && [ -z "$interrupted" ]; then
+      if [ -n "$clock_fallback" ]; then outcome=docker-clock; else outcome=setup-failed; fi
+    fi
+    bb slots done "$use" --outcome "$outcome" >/dev/null 2>&1 & dp=$!
     n=0
     while kill -0 "$dp" 2>/dev/null && [ "$n" -lt 10 ]; do sleep "$interval"; n=$((n + 1)); done
     if kill -0 "$dp" 2>/dev/null; then kill -KILL "$dp" 2>/dev/null; fi
@@ -1059,7 +1064,7 @@ remote_run() {
   if [ -n "$known" ] && [ -z "$retry" ] && [ -z "$interrupted" ]; then bring_back; fi
   return "$rcode"
 }
-trap 'cleanup' EXIT
+trap 'cleanup "$?"' EXIT
 interrupt() {
   interrupted=1
   if [ -n "$acquire_pid" ] && [ -z "$acquire_signalled" ]; then
@@ -1111,10 +1116,57 @@ case $command_name in
   [!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) command_name= ;;
 esac
 [ "${#command_name}" -le 64 ] || command_name=
-root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree" >&2; }
+# Return a category only. Check complete directory prefixes, never store the path.
+path_class() {
+  storage_root=
+  if [ -n "${BB_THREAD_STORAGE:-}" ]; then
+    storage_root=$(cd "$BB_THREAD_STORAGE" 2>/dev/null && pwd -P) || storage_root=
+  fi
+  if [ -n "$storage_root" ]; then
+    case $1 in "$storage_root"|"$storage_root"/*) echo thread-storage; return ;; esac
+  fi
+  case $1 in
+    /dev/*) echo device; return ;;
+    /tmp|/tmp/*|/private/tmp|/private/tmp/*) echo temporary; return ;;
+  esac
+  temp_root=$(cd "${TMPDIR:-/tmp}" 2>/dev/null && pwd -P) || temp_root=
+  if [ -n "$temp_root" ]; then
+    case $1 in "$temp_root"|"$temp_root"/*) echo temporary; return ;; esac
+  fi
+  # The repository identifies its own registered worktrees. Unrelated clones
+  # have no reliable role or origin label here.
+  if [ -n "$root" ]; then
+    checkout_class=$(git -C "$root" worktree list --porcelain 2>/dev/null | SLOTS_SCAN_ROOT="$root" SLOTS_SCAN_PATH="$1" awk '
+      /^worktree / {
+        dir = substr($0, 10)
+        if (dir != ENVIRON["SLOTS_SCAN_ROOT"] && length(dir) > best &&
+            (ENVIRON["SLOTS_SCAN_PATH"] == dir || index(ENVIRON["SLOTS_SCAN_PATH"], dir "/") == 1)) {
+          best = length(dir)
+          kind = seen ? "other-worktree" : "main-checkout"
+        }
+        seen = 1
+      }
+      END { if (best) print kind }')
+    if [ -n "$checkout_class" ]; then echo "$checkout_class"; return; fi
+  fi
+  home_root=
+  if [ -n "${HOME:-}" ]; then
+    home_root=$(cd "$HOME" 2>/dev/null && pwd -P) || home_root=
+  fi
+  if [ -n "$home_root" ]; then
+    case $1 in "$home_root"|"$home_root"/*) echo home; return ;; esac
+  fi
+  echo other
+}
+
+root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree; run from the project worktree to allow remote placement" >&2; }
 # Inspect the executable as well as arguments. A command without a path is resolved
 # through PATH on the selected machine, as before.
-first=1
+first=1 path_trigger= detected_class=
+if [ "$why" = not-git ]; then
+  path_trigger=cwd
+  detected_class=$(path_class "$(pwd -P)")
+fi
 for arg in "$@"; do
   path=$arg
   if [ "$first" != 1 ]; then
@@ -1125,6 +1177,7 @@ for arg in "$@"; do
   if [ "$first" != 1 ] && [ -L "$path" ]; then
     case $path in /*) ;; *) path=./$path ;; esac
   fi
+  path_is_command=$first
   first=0
   case $path in
     '~/'*) path=$HOME/${path#\~/} ;;
@@ -1160,12 +1213,28 @@ for arg in "$@"; do
   if [ -n "$root" ] && [ -n "$parent" ] && [ ! -L "$path" ]; then
     case $parent in "$root"|"$root"/*) continue ;; esac
   fi
+  if [ -z "$path_trigger" ]; then
+    if [ "$path_is_command" = 1 ]; then
+      path_trigger=executable
+    else
+      case $arg in
+        --output=*|--output-file=*|--out-dir=*|--output-dir=*) path_trigger=output ;;
+        --report=*|--report-file=*|--report-dir=*) path_trigger=report ;;
+        *) path_trigger=argument ;;
+      esac
+    fi
+    if [ -n "$parent" ]; then path=$parent/${path##*/}; fi
+    detected_class=$(path_class "$path")
+  fi
   place=local; why=${why:-outside-path}
-  echo "slots-run: keeping local because command or argument names a path outside the worktree: $arg" >&2
+  echo "slots-run: keeping local because a command or argument names a path outside the worktree; write inside the worktree or use --include for an ignored in-tree input" >&2
 done
 acquire_cli() {
   set -- --pool "$pool" --job "$job" --est "$est" --wrapper-version "$wrapper_version"
   if [ "$pool" = heavy ] && [ -n "$command_name" ]; then set -- "$@" --command-name "$command_name"; fi
+  if [ "$pool" = heavy ] && [ -n "$path_trigger" ]; then
+    set -- "$@" --path-trigger "$path_trigger" --path-class "$detected_class"
+  fi
   [ -z "$priority" ] || set -- "$@" --priority "$priority"
   [ -z "$timeout" ] || set -- "$@" --timeout "$timeout"
   if [ -n "$target_host" ]; then
@@ -1222,7 +1291,10 @@ acquire_cli() {
   [ -z "$retry_of" ] || set -- "$@" --retry-of "$retry_of"
   [ -z "$check_clock" ] || [ "$pool" != heavy ] || { [ "$place" = local ] && { [ -z "$explicit_local" ] || [ -n "$why" ]; }; } || set -- "$@" --clock-check
   [ -z "$needs" ] || set -- "$@" --needs "$needs"
-  bb slots acquire "$@"
+  bb slots acquire "$@" --grant-host
+}
+grant_marker() {
+  printf 'slots-run: grant use %s lease %s host %s\n' "$use" "$lease" "$1" >&2
 }
 acquire() {
 if [ -n "$target_host" ]; then
@@ -1275,12 +1347,12 @@ EOF_TARGET
   fi
   host=
   [ "$execution" = local ] || host=$target_host
-  echo "slots-run: grant use $use lease $lease host $target_host" >&2
+  grant_marker "$target_host"
   return 0
 fi
 case $line in *'
 '*) exit 70 ;; esac
-read -r label use label2 lease label3 renew label4 host extra <<EOF_LINE
+read -r label use label2 lease label3 renew label4 grant_host extra <<EOF_LINE
 $line
 EOF_LINE
 case $use in use-*) digits=${use#use-} ;; *) exit 70 ;; esac
@@ -1290,8 +1362,15 @@ case $digits in ''|*[!0-9]*) use=; exit 70 ;; esac
 case $renew in ''|*[!0-9]*|0) use=; exit 70 ;; esac
 [ "$renew" -gt 0 ] 2>/dev/null || { use=; exit 70; }
 [ "$label" = use ] && [ "$label2" = lease ] && [ "$label3" = renew ] && [ -z "$extra" ] || { use=; exit 70; }
-# `host <id>` appears only for a spilled lease on another machine.
-{ [ -z "$label4" ] && [ -z "$host" ]; } || { [ "$label4" = host ] && { [ "$place" != local ] || { [ -n "$explicit_local" ] && [ -z "$why" ]; }; } && [ -n "$host" ]; } || { use=; exit 70; }
+case $grant_host in ''|*[!A-Za-z0-9._-]*) return 70 ;; esac
+case $label4 in
+  local-host) host= ;;
+  host)
+    { [ "$place" != local ] || { [ -n "$explicit_local" ] && [ -z "$why" ]; }; } || return 70
+    host=$grant_host ;;
+  *) return 70 ;;
+esac
+grant_marker "$grant_host"
 }
 acquire || exit $?
 start_heartbeat() {
@@ -1356,8 +1435,8 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   if [ -z "$clock_fallback" ]; then echo "slots-run: remote setup failed before the command started; retrying locally" >&2; fi
   : > "$dir/stop"; kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null; loop=
   retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi
-  bb slots done "$use" >/dev/null 2>&1; use=; host=; rm -f "$dir/stop"
-  place=local; explicit_local=
+  bb slots done "$use" --outcome "$why" >/dev/null 2>&1; use=; host=; rm -f "$dir/stop"
+  place=local; explicit_local=; retry=
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   acquire || exit $?
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi

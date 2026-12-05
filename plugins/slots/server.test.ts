@@ -1126,12 +1126,25 @@ it("requires a reason to override heavy placement and audits refusals separately
   expect(audit.stdout).not.toContain("place local · flag");
 });
 
+it("distinguishes a missing local flag reason from a fallback without a flag", async () => {
+  const h = await setup();
+  const base = { hostId: "local", pool: "heavy", threadId: "a", job: "suite", estMs: 60_000, place: "local", why: "not-git" };
+  const withoutFlag = await h.invoke("acquire", base, true, { wrapperVersion: slotsVersion, trigger: "cwd", pathClass: "temporary" });
+  expect(withoutFlag).toMatchObject({ ok: true, data: { kind: "queued", request: { uses: [{ gitRootLookup: "failed" }] } } });
+  const explicit = await h.invoke("acquire", { ...base, localReason: "" }, true, { wrapperVersion: slotsVersion, trigger: "cwd", pathClass: "temporary" });
+  expect(explicit).toMatchObject({ ok: true, data: { kind: "queued", request: { uses: [
+    { gitRootLookup: "failed" }, { gitRootLookup: "failed", localReasonStatus: "absent" },
+  ] } } });
+  const queue = (await h.view()).pools.flatMap(pool => pool.queue);
+  expect(queue[0].uses?.[0]).not.toHaveProperty("localReasonStatus");
+});
+
 it("persists accepted placement metadata across reload and leaves unsafe CLI names out", async () => {
   const h = await setup();
   const acquire = { hostId: "local", pool: "heavy", threadId: "a", job: "suite", estMs: 60_000 };
   const request = await h.invoke("acquire", {
     ...acquire, place: "local", why: "outside-path", localReason: "canvas-replay",
-  }, true, { wrapperVersion: slotsVersion, commandName: "check" });
+  }, true, { wrapperVersion: slotsVersion, commandName: "check", trigger: "argument", pathClass: "thread-storage" });
   expect(request).toMatchObject({ ok: true, data: { kind: "queued" } });
   await expect(h.harness.behavior.callRpc("acquire", { ...acquire, commandName: "check" })).rejects.toThrow();
   const next = await setup(h.path);
@@ -1141,14 +1154,16 @@ it("persists accepted placement metadata across reload and leaves unsafe CLI nam
   const result = await next.harness.behavior.runCli([
     "acquire", "--pool", "heavy", "--est", "1m", "--job", "next", "--target-host", "local",
     "--wrapper-version", slotsVersion, "--command-name", "/private/env=secret",
+    "--path-trigger", "argument", "--path-class", "home",
   ], { threadId: "a" });
   expect(result.exitCode).toBe(0);
   const stdout = (await next.harness.behavior.runCli(["log", "--json"])).stdout!;
   const places = JSON.parse(stdout).data.events.filter((event: { type: string }) => event.type === "place");
   expect(places).toHaveLength(2);
-  expect(places[0]).toMatchObject({ placeReason: "outside-path", localReason: "canvas-replay", commandName: "check" });
+  expect(places[0]).toMatchObject({ placeReason: "outside-path", localReason: "canvas-replay", commandName: "check", trigger: "argument", pathClass: "thread-storage", localReasonStatus: "accepted" });
   expect(places[1]).not.toHaveProperty("commandName");
   expect(places[1]).not.toHaveProperty("localReason");
+  expect(places[1]).not.toHaveProperty("pathClass");
   expect(stdout).not.toContain("env=secret");
 });
 

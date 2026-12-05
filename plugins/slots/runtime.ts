@@ -100,12 +100,12 @@ export class DiskStore {
     }
     return result;
   }
-  /** Every retained `place` event (one per heavy run), oldest first; a copy replayed after a crash is read once. */
-  async places(now: number): Promise<AuditEvent[]> {
+  /** Placement records oldest first; copies replayed after a crash are read once. */
+  async places(now: number, withEnds = false): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [], seen = new Set<string>();
-    for await (const event of this.events(now, '"type":"place"')) {
+    for await (const event of this.events(now, withEnds ? '"type":"place' : '"type":"place"')) {
       const key = placeKey(event);
-      if (event.type === "place" && !seen.has(key)) { seen.add(key); result.push(event); }
+      if ((event.type === "place" || (withEnds && event.type === "place-end")) && !seen.has(key)) { seen.add(key); result.push(event); }
     }
     return result;
   }

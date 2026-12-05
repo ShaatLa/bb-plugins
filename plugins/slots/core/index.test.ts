@@ -1,3 +1,4 @@
+import { placementTime } from "../placement-time.js";
 import { evaluateDocker } from "../docker-health.js";
 import { formatNotification } from "../server.js";
 import type { Effect } from "../contract.js";
@@ -962,7 +963,71 @@ describe("heavy run placement", () => {
     const summary = placementSummary(events, 1, 7, voidedRuns(events));
     expect(summary.hosts).toEqual({ h: 3, r: 1 });
     expect(summary.avoidableByHost).toEqual({ h: 2, r: 1 });
+    expect(summary.avoidableByThread).toEqual([
+      { hostId: "h", threadId: null, reason: "direct", runs: 2 },
+      { hostId: "r", threadId: null, reason: "direct", runs: 1 },
+    ]);
     expect(Object.values(summary.avoidableByHost).reduce((sum, count) => sum + count, 0)).toBe(summary.avoidable);
+  });
+
+  it("aggregates closed path categories, root lookup, flag status and completed outcomes", () => {
+    const event = (seq: number, extra: Partial<AuditEvent>): AuditEvent =>
+      ({ seq, at: seq, hostId: "h", type: "place", ...extra });
+    const events = [
+      event(1, { useId: "use-1", placeReason: "outside-path", trigger: "argument", pathClass: "thread-storage", placementShadow: "needs-input" }),
+      event(2, { placeReason: "outside-path" }),
+      event(3, { placeReason: "not-git", trigger: "cwd", pathClass: "temporary", gitRootLookup: "failed" }),
+      event(4, { placeReason: "flag", localReasonStatus: "accepted" }),
+      event(5, { type: "place-end", useId: "use-1", outcome: "exit:0" }),
+    ];
+    expect(placementSummary(events, 0, 5, new Set()).diagnostics).toEqual({
+      outsidePath: [
+        { trigger: "argument", pathClass: "thread-storage", runs: 1 },
+        { trigger: "unknown", pathClass: "unknown", runs: 1 },
+      ],
+      notGit: [{ pathClass: "temporary", gitRootLookup: "failed", runs: 1 }],
+      localReasonStatus: { accepted: 1 },
+      shadow: { "needs-input": 1, unknown: 3 },
+      outcomes: { "exit:0": 1, unknown: 3 },
+    });
+  });
+
+  it("counts occupied slot time once and apportions overlapping uses across the selected window", () => {
+    const place = (seq: number, at: number, useId: string, extra: Partial<AuditEvent> = {}): AuditEvent =>
+      ({ seq, at, useId, type: "place", leaseId: "lease-1", hostId: "h", placeReason: "flag", timed: true, ...extra });
+    const first = place(1, 0, "use-1", {
+      threadId: "a", avoidable: true, placeReason: "outside-path", trigger: "argument", pathClass: "thread-storage",
+    });
+    const second = place(2, 20, "use-2", { threadId: "b" });
+    const legacy = place(3, 25, "use-3", { timed: undefined });
+    const events = [
+      first, second, legacy, { ...first, seq: 4, at: 41, type: "place-end" as const },
+      { ...second, seq: 5, at: 60, type: "place-end" as const },
+    ];
+    expect(placementTime(events, [], 10, 50, 60)).toEqual({
+      slotMs: 40, avoidableSlotMs: 21, slotMsByHost: { h: 40 }, avoidableSlotMsByHost: { h: 21 },
+      avoidableByThread: [{ hostId: "h", threadId: "a", reason: "outside-path", slotMs: 21 }],
+      avoidableByPath: [{ hostId: "h", threadId: "a", trigger: "argument", pathClass: "thread-storage", slotMs: 21 }],
+      measuredIntervals: 2, unmeasuredStarts: 1,
+    });
+  });
+
+  it("measures active uses to the query boundary and closes only the finished use", () => {
+    const h = setup();
+    const first = acquire(h, "a", { place: "auto" });
+    const firstId = places(first)[0].useId!;
+    h.now += 20;
+    const second = acquire(h, "a", { place: "auto" });
+    const secondId = places(second)[0].useId!;
+    h.now += 20;
+    const done = h.send({ type: "done", threadId: "a", useId: firstId, outcome: "exit:0" });
+    const ended = done.effects.flatMap(effect => effect.type === "audit" && effect.event.type === "place-end" ? [effect.event] : []);
+    expect(ended).toMatchObject([{ useId: firstId, at: h.now, outcome: "exit:0" }]);
+    expect(h.state.placeOutbox).toEqual(expect.arrayContaining(ended));
+    expect(h.state.leases[0].uses).toMatchObject([{ id: secondId }]);
+    h.now += 20;
+    expect(placementTime([...places(first), ...places(second), ...ended], h.state.leases, 0, h.now + 1, h.now))
+      .toMatchObject({ slotMsByHost: { r: 60 }, measuredIntervals: 2, unmeasuredStarts: 0 });
   });
 
   it("sends no message per avoidable run unless the observer opts in to avoidable-local", () => {

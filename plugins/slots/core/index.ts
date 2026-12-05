@@ -131,21 +131,72 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
 }
 export { voidedRuns };
 export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
-  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, reasons: {}, byHost: {} };
+  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, reasons: {}, byHost: {}, avoidableByThread: [], outsidePaths: [] };
+  const threads = new Map<string, PlacementSummary["avoidableByThread"][number]>();
+  const paths = new Map<string, PlacementSummary["outsidePaths"][number]>();
+  const diagnosticCounts = new Map<string, { trigger: NonNullable<AuditEvent["trigger"]>; pathClass: NonNullable<AuditEvent["pathClass"]>; runs: number }>();
+  const gitCounts = new Map<string, NonNullable<PlacementSummary["diagnostics"]>["notGit"][number]>();
+  const diagnostics: NonNullable<PlacementSummary["diagnostics"]> = {
+    outsidePath: [], notGit: [], localReasonStatus: {}, shadow: {}, outcomes: {},
+  };
+  const id = (e: AuditEvent) => e.useId ?? e.leaseId;
+  const ends = new Map(events.flatMap(e => {
+    const key = id(e);
+    return e.type === "place-end" && key && e.outcome ? [[key, e.outcome] as const] : [];
+  }));
+  const increment = (counts: Record<string, number>, key: string) => {
+    counts[key] = (counts[key] ?? 0) + 1;
+  };
   const prefers = new Set<string>();
   for (const e of events) {
     if (e.type !== "place" || !e.hostId || !e.placeReason || e.at < since || e.at >= until || (e.useId && voided.has(e.useId))) continue;
     summary.total++;
     prefers.add(e.preferHost ?? "");
+    increment(diagnostics.shadow, e.placementShadow ?? "unknown");
+    const runId = id(e);
+    increment(diagnostics.outcomes, (runId ? ends.get(runId) : undefined) ?? "unknown");
+    if (e.localReasonStatus || e.placeReason === "flag") {
+      increment(diagnostics.localReasonStatus, e.localReasonStatus ?? (e.localReason ? "accepted" : "unknown"));
+    }
+    if (e.placeReason === "not-git") {
+      const row = { pathClass: e.pathClass ?? "unknown" as const, gitRootLookup: e.gitRootLookup ?? "unknown" as const };
+      const key = JSON.stringify(row);
+      const previous = gitCounts.get(key);
+      if (previous) previous.runs++;
+      else gitCounts.set(key, { ...row, runs: 1 });
+    }
     if (e.avoidable) {
       summary.avoidable++;
       summary.avoidableByHost[e.hostId] = (summary.avoidableByHost[e.hostId] ?? 0) + 1;
+      const threadId = e.threadId ?? null;
+      const key = JSON.stringify([e.hostId, threadId, e.placeReason]);
+      const row = threads.get(key);
+      if (row) row.runs++;
+      else threads.set(key, { hostId: e.hostId, threadId, reason: e.placeReason, runs: 1 });
+    }
+    if (e.placeReason === "outside-path") {
+      const { trigger = "unknown", pathClass = "unknown" } = e;
+      const categoryKey = JSON.stringify([trigger, pathClass]);
+      const category = diagnosticCounts.get(categoryKey);
+      if (category) category.runs++;
+      else diagnosticCounts.set(categoryKey, { trigger, pathClass, runs: 1 });
+      const row = { hostId: e.hostId, threadId: e.threadId ?? null, trigger, pathClass };
+      const key = JSON.stringify(row);
+      const previous = paths.get(key);
+      if (previous) { previous.runs++; previous.avoidable += Number(Boolean(e.avoidable)); }
+      else paths.set(key, { ...row, runs: 1, avoidable: Number(Boolean(e.avoidable)) });
     }
     summary.hosts[e.hostId] = (summary.hosts[e.hostId] ?? 0) + 1;
     summary.reasons[e.placeReason] = (summary.reasons[e.placeReason] ?? 0) + 1;
     const byHost = summary.byHost[e.hostId] ??= {};
     byHost[e.placeReason] = (byHost[e.placeReason] ?? 0) + 1;
   }
+  summary.avoidableByThread = [...threads.values()].sort((a, b) => b.runs - a.runs
+    || a.hostId.localeCompare(b.hostId) || (a.threadId ?? "").localeCompare(b.threadId ?? "") || a.reason.localeCompare(b.reason));
+  diagnostics.notGit = [...gitCounts.values()].sort((a, b) => b.runs - a.runs);
+  diagnostics.outsidePath = [...diagnosticCounts.values()].sort((a, b) => b.runs - a.runs);
+  summary.diagnostics = diagnostics;
+  summary.outsidePaths = [...paths.values()].sort((a, b) => b.runs - a.runs);
   const [prefer] = prefers;
   if (prefers.size === 1 && prefer) summary.preferHost = prefer;
   return summary;
@@ -215,7 +266,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
     // Keep the new diagnostic out of the state ring so older releases can still load it.
-    if (type !== "gate" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused") state.audit.push(event);
+    if (type !== "gate" && type !== "place-end" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -288,11 +339,19 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
   const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use) => {
     const spare = !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
+    const placementShadow = reason === "not-git" ? "needs-git"
+      : reason === "outside-path" ? "needs-input"
+      : !use?.commandName ? "needs-transport"
+      : lease.hostId === prefer || room(needs) > 0 ? "preferred-candidate"
+      : "preferred-unavailable";
     const threadId = use?.threadId ?? lease.holderThreadId;
-    const event = audit("place", { ...fields(lease), threadId, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
+    const event = audit("place", { ...fields(lease), threadId, timed: true, placementShadow, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
       ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}),
       ...(use?.localReason ? { localReason: use.localReason } : {}),
-      ...(use?.commandName ? { commandName: use.commandName } : {}) });
+      ...(use?.commandName ? { commandName: use.commandName } : {}),
+      ...(use?.trigger ? { trigger: use.trigger } : {}), ...(use?.pathClass ? { pathClass: use.pathClass } : {}),
+      ...(use?.gitRootLookup ? { gitRootLookup: use.gitRootLookup } : {}),
+      ...(use?.localReasonStatus ? { localReasonStatus: use.localReasonStatus } : {}) });
     (state.placeOutbox ??= []).push(structuredClone(event));
     if (spare) observer(lease.hostId, "avoidable-local", { title: "Heavy work ran off the preferred host", lines: [{ value: lease.job }, { label: "Thread", value: `\`${threadId}\`` },
       { label: "Reason", value: `\`${reason}\` · ${placeReasonText(reason, prefer)}` }, { label: "Lease", value: `\`${lease.id}\`${use ? ` · use \`${use.id}\`` : ""} on \`${lease.hostId}\`` },
@@ -519,7 +578,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
         expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}),
         ...(input.localReason ? { localReason: input.localReason } : {}),
-        ...(input.commandName ? { commandName: input.commandName } : {}) };
+        ...(input.commandName ? { commandName: input.commandName } : {}),
+        ...(input.trigger ? { trigger: input.trigger } : {}), ...(input.pathClass ? { pathClass: input.pathClass } : {}),
+        ...(input.gitRootLookup ? { gitRootLookup: input.gitRootLookup } : {}),
+        ...(input.localReasonStatus ? { localReasonStatus: input.localReasonStatus } : {}) };
       (booking.uses ??= []).push(use); booking.graceUntil = null;
       if (!lease && (booking.pool !== "heavy" || request!.place === "auto" || request!.spill || gateless(booking.hostId))) {
         schedule();
@@ -840,6 +902,18 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   }
   for (const old of original.leases.filter(l => l.pool === "heavy")) {
     const current = state.leases.find(l => l.id === old.id);
+    // Compare the tracked runs before/after any reducer transition so explicit
+    // release, expiry, transfer, cancellation and done share one accounting path.
+    const end = (use?: Use) => {
+      const outcome = input.type === "done" && use?.id === input.useId ? input.outcome : undefined;
+      const event = audit("place-end", { ...fields(old), threadId: use?.threadId ?? old.holderThreadId,
+        ...(use ? { useId: use.id } : {}), ...(outcome ? { outcome } : {}) });
+      (state.placeOutbox ??= []).push(structuredClone(event));
+    };
+    if (!current && !old.autoRelease) end();
+    for (const use of old.uses ?? []) {
+      if (!current?.uses?.some(active => active.id === use.id)) end(use);
+    }
     if (!current || current.holderThreadId !== old.holderThreadId) { const h = host(old.hostId); h.watch ??= { lastEndAt: null, settings: "", heavyEndAt: {}, subjects: {} }; h.watch.heavyEndAt[old.holderThreadId] = ctx.now; }
   }
   for (const l of state.leases.filter(l => l.pool === "heavy")) {

@@ -58,6 +58,18 @@ export const DEFAULT_SETTINGS: Settings = {
 /** Why heavy work runs where it does, recorded per run (`place` audit event). */
 export const PLACE_REASONS = ["preferred", "direct", "flag", "not-git", "outside-path", "setup-failed", "docker-clock", "held-lease", "needs", "project", "prefer-busy", "prefer-offline", "no-prefer"] as const;
 export type PlaceReason = (typeof PLACE_REASONS)[number];
+export const PATH_TRIGGERS = ["cwd", "executable", "argument", "output", "report", "unknown"] as const;
+export const PATH_CLASSES = ["thread-storage", "temporary", "main-checkout", "process-clone", "other-worktree", "home", "device", "other", "unknown"] as const;
+export const LOCAL_REASON_STATUSES = ["absent", "accepted", "rejected"] as const;
+export interface PathEvidence {
+  trigger?: (typeof PATH_TRIGGERS)[number];
+  pathClass?: (typeof PATH_CLASSES)[number];
+}
+interface PlacementEvidence extends PathEvidence {
+  gitRootLookup?: "failed";
+  localReasonStatus?: (typeof LOCAL_REASON_STATUSES)[number];
+}
+type PathCategory = Required<PathEvidence>;
 /** Justifications callers can give for a heavy placement override. */
 export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing"];
 /** Placement reasons slots-run passes to acquire as `why`. */
@@ -76,7 +88,7 @@ export function placeReasonText(reason: PlaceReason, prefer = "the preferred mac
   };
   return text[reason];
 }
-export interface Use { id: string; job?: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
+export interface Use extends PlacementEvidence { id: string; job?: string; threadId: string; startedAt: number; expiresAt: number; why?: UseWhy; retryOf?: string; placeReason?: PlaceReason;
   localReason?: string; commandName?: string;
   /** `pending` from its clockBegin until its own clockEnd passes (`done`): its command has not started. */
   clock?: "pending" | "done" }
@@ -125,8 +137,8 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused";
-export interface AuditEvent {
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused";
+export interface AuditEvent extends PlacementEvidence {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
   readings?: GateReadings; reason?: string; manual?: boolean;
@@ -134,15 +146,40 @@ export interface AuditEvent {
   placement?: "local" | "remote"; placeReason?: PlaceReason; preferHost?: string; avoidable?: true; useId?: string; retryOf?: string;
   /** Optional per-use metadata on a place event. */
   localReason?: string; commandName?: string;
+  /** Whether this place event has per-use completion tracking. */
+  timed?: true;
+  outcome?: string;
+  placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
   clock?: ClockRecord;
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[] };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
+export interface PlacementTime {
+  slotMs: number;
+  avoidableSlotMs: number;
+  slotMsByHost: Record<string, number>;
+  avoidableSlotMsByHost: Record<string, number>;
+  avoidableByThread: { hostId: string; threadId: string | null; reason: PlaceReason; slotMs: number }[];
+  avoidableByPath: ({ hostId: string; threadId: string | null; slotMs: number } & PathCategory)[];
+  measuredIntervals: number;
+  unmeasuredStarts: number;
+}
 /** Heavy runs counted from `place` events in [since, until); a run named by any retained `retryOf` is left out. */
 export interface PlacementSummary {
   since: number; until: number; total: number; avoidable: number;
   hosts: Record<string, number>; avoidableByHost: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
+  /** Avoidable run counts by physical host, thread and placement reason. */
+  avoidableByThread: { hostId: string; threadId: string | null; reason: PlaceReason; runs: number }[];
+  outsidePaths: ({ hostId: string; threadId: string | null; runs: number; avoidable: number } & PathCategory)[];
+  diagnostics?: {
+    outsidePath: (PathCategory & { runs: number })[];
+    notGit: { pathClass: PathCategory["pathClass"]; gitRootLookup: "failed" | "unknown"; runs: number }[];
+    localReasonStatus: Partial<Record<NonNullable<PlacementEvidence["localReasonStatus"]> | "unknown", number>>;
+    shadow: Record<string, number>;
+    outcomes: Record<string, number>;
+  };
+  time?: PlacementTime;
   /** The preferred host in force at every counted run; absent when none was set or it changed within the window. */
   preferHost?: string;
 }
@@ -295,8 +332,8 @@ export type Input =
   | { type: "usage"; hostId: string; startAt: number; endAt: number; valid: boolean; unknownCores: number; subjects: UsageSubject[]; resetKeys?: string[] }
   | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }
-  | ({ type: "acquire"; commandName?: string } & Omit<RequestParams, "wait" | "timeoutMs">)
-  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string }
+  | ({ type: "acquire"; commandName?: string } & PlacementEvidence & Omit<RequestParams, "wait" | "timeoutMs">)
+  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string }
   | ({ type: "release" } & ReleaseParams)
   | ({ type: "heartbeat" } & HeartbeatParams)
   | ({ type: "gate" } & GateParams)

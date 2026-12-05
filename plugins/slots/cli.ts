@@ -1,3 +1,4 @@
+import { PATH_CLASSES, PATH_TRIGGERS } from "./contract.js";
 import { slotsVersion, type AcquireClient } from "./wrapper-version.js";
 import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
@@ -72,7 +73,25 @@ function humanOutput(method: string, data: unknown): string {
     }
     case "placement": {
       const summary = data as PlacementSummary;
-      return placementLine(summary, host => host, `heavy ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
+      const runs = placementLine(summary, host => host, `heavy ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
+      const outsideCount = summary.reasons["outside-path"] ?? 0;
+      const minutes = (ms: number) => (ms / 60_000).toFixed(2);
+      const detail = [
+        ...(summary.avoidableByThread ?? []).slice(0, 10).map(row =>
+          `  ${row.runs} avoidable · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.reason}`),
+        ...(summary.diagnostics?.outsidePath ?? []).map(row =>
+          `  ${row.runs} outside-path (${(100 * row.runs / outsideCount).toFixed(1)}%) · ${row.trigger} · ${row.pathClass}`),
+        ...(summary.outsidePaths ?? []).slice(0, 10).map(row =>
+          `  ${row.runs} outside-path · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.trigger} · ${row.pathClass}`),
+        ...(summary.time?.avoidableByThread ?? []).slice(0, 10).map(row =>
+          `  ${minutes(row.slotMs)} avoidable slot-minutes · ${row.hostId} · ${row.threadId ?? "unknown thread"} · ${row.reason}`),
+      ];
+      if ([summary.avoidableByThread, summary.outsidePaths, summary.time?.avoidableByThread].some(rows => (rows?.length ?? 0) > 10)) {
+        detail.push("  More rows in --json.");
+      }
+      if (!summary.time) return [runs, ...detail].join("\n");
+      const time = summary.time;
+      return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${minutes(time.slotMs)}, avoidable: ${minutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)`;
     }
     default: return "Done.";
   }
@@ -197,6 +216,9 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       json, thread, pool, job: { type: "string", required: true, description: "Job description" },
       est: { type: "duration", defaultUnit: "m", required: true, description: "Estimated duration" }, priority, device,
       direct: { type: "boolean", description: "Acquire directly without slots-run (required for direct heavy acquires; optional in other pools)" },
+      "path-trigger": { type: "enum", values: PATH_TRIGGERS, description: "Internal: wrapper path trigger category" },
+      "path-class": { type: "enum", values: PATH_CLASSES, description: "Internal: wrapper path class" },
+      "grant-host": { type: "boolean", description: "Internal: include the physical host in a local wrapper grant" },
       "command-name": { type: "string", description: "Internal: executable name sent by slots-run" },
       "wrapper-version": { type: "string", description: "Version supplied by a printed slots-run wrapper" },
       "target-host": { type: "string", description: "Heavy only: book this configured host ID, without fallback" },
@@ -221,7 +243,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const place = o.local ? "local" : o.anywhere || o.spill ? "auto" : o.place;
       const localReason = o["local-reason"] ?? (o.local ? "" : undefined);
       const params: Record<string, unknown> = { threadId: caller, pool: o.pool, job: o.job, estMs: o.est, ...(targetHostId === undefined ? {} : { targetHostId }), ...(o.priority ? { priority: o.priority } : {}), ...(o.device ? { device: o.device } : {}), ...(place ? { place } : {}), ...(localReason === undefined ? {} : { localReason }), ...(o.needs ? { needs: o.needs.split(",") } : {}), ...(o.why ? { why: o.why } : {}), ...(o["retry-of"] ? { retryOf: o["retry-of"] } : {}), ...(o["clock-check"] ? { clockCheck: true } : {}) };
-      const client = { direct: o.direct, wrapperVersion: o["wrapper-version"], commandName: o["command-name"] };
+      const client = { direct: o.direct, wrapperVersion: o["wrapper-version"], commandName: o["command-name"], trigger: o["path-trigger"], pathClass: o["path-class"] };
       const deadline = Date.now() + timeout;
       let result = await call("acquire", params, c, true, client);
       const warning = result.ok ? result.warning : undefined;
@@ -239,7 +261,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const success = (outcome: AcquireGrant, interval: number) => {
         const renewSeconds = Math.max(30, Math.floor(interval / 3000));
         return withWarning({ exitCode: 0, stdout: o.json ? JSON.stringify({ ok: true, data: { ...outcome, renewSeconds }, warning })
-          : `use ${useId} lease ${outcome.lease.id} renew ${renewSeconds}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : ""}` });
+          : `use ${useId} lease ${outcome.lease.id} renew ${renewSeconds}${targetHostId !== undefined || outcome.lease.homeHostId ? ` host ${outcome.lease.hostId}` : o["grant-host"] ? ` local-host ${outcome.lease.hostId}` : ""}` });
       };
       const failUse = async (failure: Result<never>): Promise<PluginCliResult> => {
         await invoke("done", use);
@@ -305,8 +327,10 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return failUse({ ok: false, error: { code: "not-found", message: String(error) } });
       }
     } }),
-    done: cliCommand({ summary: "Finish a wrapper use", options: { json, thread }, positionals: id("use"), async run(i,c) {
-      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c);
+    done: cliCommand({ summary: "Finish a wrapper use", options: { json, thread,
+      outcome: { type: "string", description: "Internal: observed wrapper outcome" },
+    }, positionals: id("use"), async run(i,c) {
+      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome });
       if (!result.ok && result.error.code === "not-found") return { exitCode: 0, stdout: i.options.json ? JSON.stringify(result) : "Done." };
       return renderResult("done", result, !!i.options.json);
     } }),

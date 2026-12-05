@@ -1,4 +1,5 @@
 import { wrapperRefusal, type AcquireClient } from "./wrapper-version.js";
+import { placementTime } from "./placement-time.js";
 import { dockerSample, dockerDesktopDescriptors, evaluateDocker, dockerHealthModes, dockerHealthReasons, DOCKER_HEALTH_INTERVAL, DOCKER_HEALTH_REMINDER, DOCKER_HEALTH_RETRY, type DockerHealth } from "./docker-health.js";
 import { randomInt } from "node:crypto";
 import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
@@ -261,7 +262,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     for (const effect of change.effects) {
       if (effect.type === "audit") {
         await store.audit(effect.event);
-        if (effect.event.type === "place") persisted.add(placeKey(effect.event));
+        if (effect.event.type === "place" || effect.event.type === "place-end") persisted.add(placeKey(effect.event));
       }
       else {
         if (effect.watch) {
@@ -279,7 +280,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     if (!outbox.length) return;
     for (const event of outbox) {
       if (!persisted.has(placeKey(event))) { await store.audit(event); persisted.add(placeKey(event)); }
-      remember(event);
+      if (event.type === "place") remember(event);
     }
     state = { ...state, placeOutbox: [] };
     const serialized = JSON.stringify(state);
@@ -311,7 +312,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     dataDir = config.dataDir;
     const saved = await store.load();
     state = saved === undefined ? initialState() : stateSchema.parse(saved);
-    for (const event of await store.places(runtime.now())) { persisted.add(placeKey(event)); if (event.at >= runtime.now() - DAY || event.retryOf) remember(event); }
+    for (const event of await store.places(runtime.now(), true)) {
+      persisted.add(placeKey(event));
+      if (event.type === "place" && (event.at >= runtime.now() - DAY || event.retryOf)) remember(event);
+    }
     await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
     const ids = new Set([...(settings.observerThreadId ? [settings.observerThreadId] : []), ...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId)]);
     // Owners first: a dead child must never return a lease to a dead owner.
@@ -398,6 +402,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           return invalid("targetHostId must be the BB server host or a host configured in Slots");
       }
       let acceptedLocalReason: string | undefined;
+      let localReasonStatus: "absent" | "accepted" | "rejected" | undefined;
       if (method === "acquire" && p.pool === "heavy" && p.place === "local") {
         if (p.why === "flag" && p.localReason === undefined) {
           return invalid("Refresh your saved slots-run wrapper with bb slots wrapper before using --local.");
@@ -407,10 +412,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         if (p.localReason !== undefined) {
           if (LOCAL_OVERRIDE_REASONS.includes(p.localReason)) {
             acceptedLocalReason = p.localReason;
+            localReasonStatus = "accepted";
             p.why ??= "flag";
             p.spill = false;
             delete p.clockCheck;
           } else {
+            localReasonStatus = p.localReason === "" ? "absent" : "rejected";
             p.placementWarning = `Ignored --local: --local-reason (RPC localReason) must be one of ${LOCAL_OVERRIDE_REASONS.join(", ")}.`;
             if (forcedLocal) p.placementWarning += ` The wrapper still requires a local lease (${p.why}).`;
             if (!forcedLocal) {
@@ -423,6 +430,17 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (method === "acquire") {
         p.localReason = acceptedLocalReason;
         // The CLI context stays separate from the strict public acquire schema.
+        p.localReasonStatus = localReasonStatus;
+        if (p.pool === "heavy" && client?.wrapperVersion && !client.direct) {
+          if (p.why === "not-git") {
+            p.gitRootLookup = "failed";
+            p.trigger = "cwd";
+            p.pathClass = client.pathClass;
+          } else if (p.why === "outside-path" && client.trigger !== "cwd") {
+            p.trigger = client.trigger;
+            p.pathClass = client.pathClass;
+          }
+        }
         const name = client?.commandName;
         if (p.pool === "heavy" && name && name.length <= 64 && /^[A-Za-z0-9_]/.test(name) && !/[^A-Za-z0-9_.-]/.test(name)) {
           p.commandName = name;
@@ -486,8 +504,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
       if (method === "placement") {
-        const now = runtime.now(), events = await store.places(now);
-        return { ok: true, data: placementSummary(events, p.since ?? now - DAY, p.until ?? now + 1, voidedRuns(events)) };
+        const now = runtime.now(), events = await store.places(now, true);
+        const since = p.since ?? now - DAY, until = p.until ?? now + 1;
+        return { ok: true, data: {
+          ...placementSummary(events, since, until, voidedRuns(events)),
+          time: placementTime(events, state.leases, since, until, now),
+        } };
       }
       if (method === "log") return { ok: true, data: { events: await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId) } };
       if (method === "gate" || method === "grant") await sample(method === "grant");
@@ -526,6 +548,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         if (p.pool === "heavy" && p.capacity > cores) return invalid(`Heavy capacity cannot exceed ${cores} CPU cores`);
         await persistConfig(p.pool === "heavy" ? { heavyCapacity: p.capacity } : p.pool === "service" ? { serviceCapacity: p.capacity } : { localModelCapacity: p.capacity });
         settings = await getSettings();
+      }
+      if (method === "done") {
+        const outcome = client?.outcome;
+        if (outcome && !/[^a-z0-9:-]/.test(outcome) && (/^exit:[0-9]{1,3}$/.test(outcome)
+          ? Number(outcome.slice(5)) <= 255 : ["cancelled", "setup-failed", "docker-clock"].includes(outcome))) {
+          p.outcome = outcome;
+        }
       }
       const outcome = await transition({ ...p, type: method } as Input);
       return outcome.ok && p.placementWarning ? { ...outcome, warning: p.placementWarning } : outcome;

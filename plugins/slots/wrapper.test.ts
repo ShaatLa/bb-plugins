@@ -25,11 +25,12 @@ async function run(body: string, command: string, input = "", args: string[] = [
   return { result, log: await readFile(log, "utf8") };
 }
 it("passes stdin and command status and cleans up once", async () => {
-  const { result, log } = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac', 'cat; exit 7', 'hello\n');
-  expect(result.status).toBe(7); expect(result.stdout).toBe('hello\n'); expect(log.match(/slots done use-1/g)).toHaveLength(1);
+  const { result, log } = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'cat; exit 7', 'hello\n');
+  expect(result.status).toBe(7); expect(result.stdout).toBe('hello\n');
+  expect(result.stderr).toBe('slots-run: grant use use-1 lease lease-2 host host_local\n'); expect(log.match(/slots done use-1/g)).toHaveLength(1);
 });
 it("pins this Mac for a local-model use because the command runs here", async () => {
-  const acquire = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
+  const acquire = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac';
   expect((await run(acquire, 'true', '', ['--pool', 'local-model'])).log).toContain('slots acquire --pool local-model --job test --est 1m --wrapper-version @SLOTS_WRAPPER_VERSION@ --device local');
   expect((await run(acquire, 'true')).log).not.toContain('--device');
 });
@@ -58,7 +59,7 @@ it.each([
   expect(log).not.toContain("slots done");
 });
 it("passes placement and tool requirements to acquire", async () => {
-  const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
+  const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac';
   expect((await run(bb, 'true')).log).toContain('--place project');
   expect((await run(bb, 'true', '', ['--anywhere', '--needs', 'go,docker'])).log).toContain('--place auto --needs go,docker');
   expect((await run(bb, 'true', '', ['--spill', 'auto'])).log).toContain('--place auto');
@@ -66,26 +67,26 @@ it("passes placement and tool requirements to acquire", async () => {
   expect((await run(bb, 'true', '', ['--local', '--git'])).result.stderr).toContain('slots-run: placement=local');
 });
 it("bounds a hung done and ignores its failure", async () => {
-  const hung = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; done) exec sleep 20 ;; esac', 'exit 9');
+  const hung = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; done) exec sleep 20 ;; esac', 'exit 9');
   expect(hung.result.status).toBe(9); expect(hung.log).toContain('slots done use-1');
-  const failed = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; done) exit 1 ;; esac', 'exit 4');
+  const failed = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; done) exit 1 ;; esac', 'exit 4');
   expect(failed.result.status).toBe(4);
 });
 it("renews during a command and stops on a forbidden heartbeat", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 2 ;; esac', waitLog(1, "sleep 0.1"));
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) exit 2 ;; esac', waitLog(1, "sleep 0.1"));
   expect(r.result.status).toBe(0); expect(r.log.match(/slots heartbeat/g)).toHaveLength(1); expect(r.log.match(/slots done/g)).toHaveLength(1);
 });
 it("retries failed heartbeats and kills a hung heartbeat before done", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exit 1 ;; esac', waitLog(2));
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) exit 1 ;; esac', waitLog(2));
   expect((r.log.match(/slots heartbeat/g) ?? []).length).toBeGreaterThan(1);
-  const hung = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) exec sleep 20 ;; esac', 'sleep 0.06');
+  const hung = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) exec sleep 20 ;; esac', 'sleep 0.06');
   expect(hung.result.status).toBe(0); expect(hung.log).toContain('slots done use-1');
 });
 
 it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGINT"]] as const)("keeps renewing until a signaled command exits (group=%s, signal=%s)", async (group, signal) => {
   const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready"), go = join(dir, "go");
-  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; esac\n`); await chmod(bb, 0o755);
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n`); await chmod(bb, 0o755);
   const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "" TERM INT; : > "$READY"; i=0; until [ -e "$GO" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; exit 7'], {
     cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, READY: ready, GO: go, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore",
   });
@@ -102,13 +103,13 @@ it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGIN
   expect(code).toBe(7); expect((await readFile(log, "utf8")).match(/slots done/g)).toHaveLength(1);
 });
 it("preserves a signal exit status", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac', 'kill -TERM $$');
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac', 'kill -TERM $$');
   expect(r.result.status).toBe(143); expect(r.log).toContain('slots done use-1');
 });
 it("falls back to pid liveness when ps is unavailable", async () => {
   const dir = await mkdtemp(join(tmpdir(), "slots-no-ps-")); dirs.push(dir);
   const log = join(dir, "log");
-  await writeFile(join(dir, "bb"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; esac\n');
+  await writeFile(join(dir, "bb"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n');
   await chmod(join(dir, "bb"), 0o755); await writeFile(join(dir, "ps"), '#!/bin/sh\nexit 1\n'); await chmod(join(dir, "ps"), 0o755);
   const result = spawnSync("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.1"], { cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000 });
   expect(result.status).toBe(0); expect(await readFile(log, "utf8")).toContain("slots heartbeat");
@@ -116,7 +117,7 @@ it("falls back to pid liveness when ps is unavailable", async () => {
 it("stops renewing after the wrapper is killed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "slots-killed-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log");
-  await writeFile(bb, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; esac\n'); await chmod(bb, 0o755);
+  await writeFile(bb, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n'); await chmod(bb, 0o755);
   const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.6"], { cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore" });
   for (let i = 0; i < 100; i++) { try { if ((await readFile(log, "utf8")).includes("heartbeat")) break; } catch {} await sleep(10); }
   const exited = new Promise(resolve => child.once("exit", resolve)); child.kill("SIGKILL"); await exited;
@@ -125,7 +126,7 @@ it("stops renewing after the wrapper is killed", async () => {
   try { process.kill(-child.pid!, "SIGKILL"); } catch {}
 });
 it("kills a heartbeat that ignores TERM after the polling deadline", async () => {
-  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) trap "" TERM; echo "heartbeat-pid $$" >> "$LOG"; exec sleep 20 ;; esac', 'sleep 0.5');
+  const r = await run('case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) trap "" TERM; echo "heartbeat-pid $$" >> "$LOG"; exec sleep 20 ;; esac', 'sleep 0.5');
   expect(r.result.status).toBe(0);
   const pids = [...r.log.matchAll(/heartbeat-pid (\d+)/g)].map(match => Number(match[1]));
   expect(pids.length).toBeGreaterThan(0);
@@ -133,7 +134,7 @@ it("kills a heartbeat that ignores TERM after the polling deadline", async () =>
 });
 it.each([true, false])("cleans up around heartbeat %s", async hung => {
   const action = hung ? 'exec sleep 20' : 'exit 0';
-  const r = await run(`case $2 in acquire) echo "use use-1 lease lease-2 renew 1" ;; heartbeat) echo "helper $$" >> "$LOG"; ${action} ;; esac`, 'while ! grep -q helper "$LOG"; do sleep 0.01; done');
+  const r = await run(`case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) echo "helper $$" >> "$LOG"; ${action} ;; esac`, 'while ! grep -q helper "$LOG"; do sleep 0.01; done');
   expect(r.result.status).toBe(0); expect(r.log.match(/slots done/g)).toHaveLength(1);
   for (const match of r.log.matchAll(/helper (\d+)/g)) expect(() => process.kill(Number(match[1]), 0)).toThrow();
 });
@@ -142,7 +143,7 @@ it.each([true, false])("cleans up around heartbeat %s", async hung => {
 it("creates and removes its run directory inside TMPDIR", async () => {
   const dir = await mkdtemp(join(tmpdir(), "slots-tmp-")); dirs.push(dir);
   const bb = join(dir, "bb"), marker = join(dir, "marker");
-  await writeFile(bb, '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac\n');
+  await writeFile(bb, '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n');
   await chmod(bb, 0o755);
   const result = spawnSync("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'find "$TMPDIR" -maxdepth 1 -type d -name "slots-run.*" > "$MARKER"'], {
     cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, TMPDIR: dir, PATH: `${dir}:${process.env.PATH}`, MARKER: marker, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000,
@@ -196,7 +197,7 @@ esac
   // The nonce marker immediately before the terminal trailer proves setup failed.
   await writeFile(bb, `#!/bin/sh
 case "$1 $2" in
-  "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;;
+  "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;;
   "file write") cat >/dev/null ;;
   "terminal run") shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift
     shift 8; echo "slots-run setup-failed $1"; echo "Terminal $id exited with code 69."; exit 69 ;;
@@ -207,7 +208,7 @@ esac
   expect(setupFailed.stderr).toContain("retrying locally");
   // A failed copy proves that the command did not start and is retried here.
 
-  await writeFile(bb, `#!/bin/sh\ncase "$1 $2" in "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;; "file write") cat >/dev/null; echo "Error: HTTP 404: Host not found" >&2; exit 1 ;; esac\n`);
+  await writeFile(bb, `#!/bin/sh\ncase "$1 $2" in "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;; "file write") cat >/dev/null; echo "Error: HTTP 404: Host not found" >&2; exit 1 ;; esac\n`);
   const offline = run("true");
   expect(offline.status).toBe(0); expect(offline.stderr).toContain("could not copy the worktree to host_example");
 }, 30000);
@@ -282,11 +283,11 @@ case "$1 $2" in
     fi
     if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
     case " $* " in
-      *" --why outside-path "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30" ;;
+      *" --why outside-path "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 local-host host_local" ;;
       *" --local-reason unknown "*|*" --local-reason local-dependency "*) echo "Ignored --local" >&2; echo "use use-1 lease lease-2 renew 30 host host_example" ;;
       *" --place local "*)
-        if [ -n "$CLOCK_CONFIG" ]; then echo "use use-3 lease lease-4 renew 30"
-        else echo "use use-1 lease lease-2 renew 30"; fi ;;
+        if [ -n "$CLOCK_CONFIG" ]; then echo "use use-3 lease lease-4 renew 30 local-host host_local"
+        else echo "use use-1 lease lease-2 renew 30 local-host host_local"; fi ;;
       *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
     esac ;;
   "slots heartbeat")
@@ -1367,7 +1368,7 @@ it("forwards an interrupt to the command's process group and returns nothing", a
 }, 60000);
 
 it("tells acquire why a heavy run stays local", async () => {
-  const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30" ;; esac';
+  const bb = 'case $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac';
   expect((await run(bb, 'true', '', ['--local', '--local-reason', 'canvas-replay'])).log)
     .toContain('--place local --local --local-reason canvas-replay');
   expect((await run(bb, 'true', '', ['--local', '--pool', 'local-model'])).log).not.toContain('--why');
@@ -1438,6 +1439,30 @@ it.each(["./pkg/run.sh", "./run-link.sh"])("keeps the worktree executable %s eli
   expect(await w.log()).not.toContain("--why outside-path");
 });
 
+it.each([
+  ["BB_THREAD_STORAGE", "thread-storage"],
+  ["TMPDIR", "temporary"],
+])("reports the %s class through a symlink without disclosing a sh -c argument", async (variable, category) => {
+  const w = await world();
+  const storage = await realpath(w.dir);
+  const target = join(storage, "root");
+  const alias = join(storage, "alias");
+  await mkdir(target);
+  await symlink(target, alias);
+  const path = join(target, "private-fixture.sh");
+  await writeFile(path, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
+  const result = spawnSync("sh", w.args(`${path} marker`), {
+    cwd: w.repo, env: w.env({ [variable]: alias }), encoding: "utf8",
+  });
+  expect(result.status, result.stderr).toBe(0);
+  const log = await w.log();
+  expect(log).toContain(`--path-trigger argument --path-class ${category}`);
+  expect(log).toContain("--why outside-path");
+  expect(log).not.toContain("private-fixture.sh");
+  expect(log).not.toContain("marker");
+  expect(result.stderr).not.toContain("private-fixture.sh");
+});
+
 it("names the abandoned remote use when it retries locally", async () => {
   const w = await world();
   const clock = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
@@ -1445,8 +1470,14 @@ it("names the abandoned remote use when it retries locally", async () => {
   });
   expect(clock.status, clock.stderr).toBe(0);
   expect(await w.log()).toContain("--place local --why docker-clock --retry-of use-1");
+  expect(await w.log()).toContain("slots done use-1 --outcome docker-clock");
+  expect(await w.log()).toContain("slots done use-3 --outcome exit:0");
   const acquisitions = (await w.log()).split("\n").filter(line => line.startsWith("slots acquire"));
   expect(acquisitions).toHaveLength(2);
+  expect(clock.stderr.match(/^slots-run: grant .*$/gm)).toEqual([
+    "slots-run: grant use use-1 lease lease-2 host host_example",
+    "slots-run: grant use use-3 lease lease-4 host host_local",
+  ]);
   expect(acquisitions.every(line => line.includes("--command-name sh"))).toBe(true);
   expect(acquisitions.every(line => line.includes("--wrapper-version @SLOTS_WRAPPER_VERSION@"))).toBe(true);
   const unborn = join(w.dir, "unborn");

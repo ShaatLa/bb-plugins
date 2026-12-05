@@ -234,7 +234,31 @@ runs, first check that `bb slots placement --json` includes the
 `avoidableByHost` map. If it is absent, the measurement is unavailable.
 With the map present, take `localHostId` from `bb slots status --json` and
 divide `avoidableByHost[localHostId] ?? 0` by `hosts[localHostId] ?? 0`.
-A zero denominator means there were no runs to measure.
+A zero denominator means there were no runs to measure. The
+`avoidableByThread` rows break those same run counts down by physical host,
+thread ID and placement reason. An absent thread ID is reported as null.
+`outsidePaths` groups `outside-path` runs by host, thread, trigger and path
+class. The optional `diagnostics` object shows category counts across hosts,
+Git-root lookup failures by working-directory class, local reason status,
+passive placement observations and wrapper outcomes. Older events may have
+unknown values. A `place` event carries only closed path categories. The
+wrapper records the class of a detected path in an argument to `sh -c`
+without parsing shell syntax. No path, basename, argument text or environment
+value is included in these diagnostics. Repository-specific classes require
+an identifiable root. Treat these observations as advisory. An executable
+path trigger does not verify equivalent tools on another host. Matching
+`place-end` events can include the wrapper's outcome, such as `exit:0`,
+`cancelled` or `setup-failed`.
+
+The `time` object reports occupied slot time in milliseconds: `slotMs`,
+`slotMsByHost`, `avoidableSlotMs`, `avoidableSlotMsByHost` and
+`avoidableByThread` and `avoidableByPath`. Overlapping uses of the same lease split its duration,
+so a busy slot contributes only once. An active use is measured up to the
+query boundary or current time, whichever is earlier. `measuredIntervals`
+and `unmeasuredStarts` describe coverage. Legacy starts without timing data
+are excluded from minutes. The original top-level fields still count runs,
+and the time totals reflect physical occupancy, including a superseded
+attempt if it occupied a slot.
 
 For a breakdown by accepted override reason or executable, read `bb slots log
 --json` and select events with `type: "place"`. They can carry `localReason`
@@ -612,8 +636,8 @@ sh -c "$(bb slots wrapper)" slots-run --target-host host_example --git \
 ```
 
 Use one invocation per job. Slots acquires, renews and ends that job’s own
-heavy use. The wrapper writes a grant line to stderr before it starts the
-heartbeat or transport:
+heavy use. Every successful wrapper grant, targeted or untargeted, writes the
+same line to stderr before heartbeat, transport or command execution:
 
 ```text
 slots-run: grant use use-123 lease lease-456 host host_example
