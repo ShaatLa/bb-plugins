@@ -50,6 +50,10 @@ export interface NoteVocabulary {
 }
 export const PLAN_VOCABULARY: NoteVocabulary = { label: noteLabel, unit: "v", subject: "plan" };
 
+function noteReference(note: PlanNote, vocabulary: NoteVocabulary): string {
+  return vocabulary.unit === "r" && note.exact ? `note on “${note.exact}”` : vocabulary.label(note.number);
+}
+
 function NoteBodyEditor({ note, actions, vocabulary, onDone }: { note: PlanNote; actions: Actions; vocabulary: NoteVocabulary; onDone: () => void }) {
   const [text, setText] = useState(note.body);
   const [error, setError] = useState<string | null>(null);
@@ -65,7 +69,7 @@ function NoteBodyEditor({ note, actions, vocabulary, onDone }: { note: PlanNote;
   return (
     <div className="mt-1.5 space-y-1.5">
       <Textarea
-        aria-label={optional ? `Reason for ${vocabulary.label(note.number)} (optional)` : `Text of ${vocabulary.label(note.number)}`}
+        aria-label={optional ? `Reason for ${noteReference(note, vocabulary)} (optional)` : `Text of ${noteReference(note, vocabulary)}`}
         autoFocus
         rows={3}
         value={text}
@@ -110,6 +114,7 @@ function NoteItem({
   const [error, setError] = useState<string | null>(null);
   const [kindIcon, kindFallback] = KIND_ICONS[note.kind];
   const overview = vocabulary.unit === "r";
+  const reference = noteReference(note, vocabulary);
   const unanchored = known && note.kind !== "general" && !span;
   const act = async (call: () => Promise<Outcome>) => {
     const result = await call();
@@ -117,7 +122,7 @@ function NoteItem({
   };
   const head = (
     <>
-      <span className={cn("shrink-0", overview ? "text-2xs text-muted-foreground" : "font-semibold")}>{vocabulary.label(note.number)}</span>
+      {!overview ? <span className="shrink-0 font-semibold">{reference}</span> : null}
       <Icon name={kindIcon} fallback={kindFallback} className="mt-px size-3 shrink-0 text-muted-foreground" aria-label={noteKindLabel(note.kind)} />
       {note.exact ? <span className={cn("min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]", overview ? "line-clamp-2" : "line-clamp-1")} title={note.exact}>“{note.exact}”</span> : <span className="flex-1 text-muted-foreground">General note</span>}
     </>
@@ -140,7 +145,7 @@ function NoteItem({
       onMouseLeave={() => onHover(null)}
     >
       {note.kind !== "general" && !unanchored ? (
-        <button type="button" aria-label={`Show ${vocabulary.label(note.number)} in the ${vocabulary.subject}`} className={cn(quoteClass, "text-left")} onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
+        <button type="button" aria-label={overview ? `Show quoted passage: ${note.exact}` : `Show ${reference} in the ${vocabulary.subject}`} className={cn(quoteClass, "text-left")} onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
           {head}
         </button>
       ) : (
@@ -168,15 +173,15 @@ function NoteItem({
           <div className={cn("flex flex-wrap gap-1.5", overview ? "ml-auto" : "mt-1.5")}>
             {canEdit ? (
               <>
-                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Edit ${vocabulary.label(note.number)}`} onClick={() => onEdit(true)}>Edit</Button>
-                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Delete ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
+                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Edit ${reference}`} onClick={() => onEdit(true)}>Edit</Button>
+                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Delete ${reference}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
               </>
             ) : null}
             {note.state === "addressed" ? (
-              <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
+              <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${reference}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
             ) : null}
             {note.state === "addressed" || note.state === "resolved" ? (
-              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
+              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${reference}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
             ) : null}
           </div>
         ) : null}

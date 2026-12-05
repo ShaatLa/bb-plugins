@@ -79,7 +79,7 @@ describe("notes on the Overview", () => {
       fireEvent.change(within(dialog).getByRole("textbox", { name: "Note" }), { target: { value: "Why only one?" } });
       fireEvent.click(within(dialog).getByRole("button", { name: "Add note" }));
       const item = await waitFor(() => recap.getByText("Why only one?").closest("li")!);
-      expect(within(item).getByText("R1")).toBeTruthy();
+      expect(within(item).queryByText("R1")).toBeNull();
       expect(within(item).queryByText("Draft")).toBeNull();
       expect(within(item).queryByText("You")).toBeNull();
       expect(recap.getByRole("heading", { name: "Notes · 1 draft" })).toBeTruthy();
@@ -89,7 +89,7 @@ describe("notes on the Overview", () => {
       // Approving is refused while a draft is unsent, in the UI and (see the store tests) in the RPC.
       await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
       expect(recap.getByText(/1 draft note not sent yet/).textContent).toMatch(/send it with Changes needed or delete it before approving/);
-      fireEvent.click(within(item).getByRole("button", { name: "Delete R1" }));
+      fireEvent.click(within(item).getByRole("button", { name: "Delete note on “one table”" }));
       await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));
       expect(recap.queryByText(/draft note not sent yet/)).toBeNull();
     });
@@ -101,10 +101,11 @@ describe("notes on the Overview", () => {
     await (await recapOf(slot)).findByText(/one table/);
     select(slot, "the UI");
     fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
-    const reason = await slot.findByRole("textbox", { name: "Reason for R1 (optional)" });
+    const reasonLabel = "Reason for note on “the UI” (optional)";
+    const reason = await slot.findByRole("textbox", { name: reasonLabel });
     expect(stored(host)[0]).toMatchObject({ kind: "remove", exact: "the UI", body: "" });
     fireEvent.click(within(reason.closest("li")!).getByRole("button", { name: "Save" }));
-    await waitFor(() => expect(slot.queryByRole("textbox", { name: "Reason for R1 (optional)" })).toBeNull());
+    await waitFor(() => expect(slot.queryByRole("textbox", { name: reasonLabel })).toBeNull());
   });
 
   it("marks a note whose quote left the Overview, or is ambiguous, Unanchored and keeps its revision", async () => {
@@ -157,7 +158,7 @@ describe("notes on the Overview", () => {
     const item = await waitFor(() => recap.getByText("Shortened it.").closest("li")!);
     expect(within(item).getByText("Addressed")).toBeTruthy();
     expect(within(item).getByText(/addressed in r1/)).toBeTruthy();
-    fireEvent.click(within(item).getByRole("button", { name: "Reopen R1" }));
+    fireEvent.click(within(item).getByRole("button", { name: "Reopen note on “one table”" }));
     await recap.findByRole("heading", { name: "Notes · 1 draft" });
     expect(stored(host)[0]).toMatchObject({ state: "draft", number: 1, madeOnRevision: 1, sentInRevision: null });
     await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
@@ -436,7 +437,7 @@ describe("notes after Markdown that renders differently from its source", () => 
     await waitFor(() => expect(normal()?.map((range) => range.toString())).toEqual(["final sentence here"]));
     expect(recap.queryByTestId("recap-unpainted")).toBeNull();
     expect(recap.queryByText("Unanchored")).toBeNull();
-    fireEvent.click(await recap.findByRole("button", { name: "Show R1 in the Overview" }));
+    fireEvent.click(await recap.findByRole("button", { name: "Show quoted passage: final sentence here" }));
     await waitFor(() => expect(active()?.map((range) => range.toString())).toEqual(["final sentence here"]));
   });
 
@@ -450,7 +451,7 @@ describe("notes after Markdown that renders differently from its source", () => 
     const recap = await recapOf(slot);
     await recap.findByTestId("bb-markdown");
     await waitFor(() => expect(normal()?.map((range) => range.toString())).toEqual(["final sentence here"]));
-    expect((await recap.findByTestId("recap-unpainted")).textContent).toMatch(/^R2 cannot be highlighted on this page/);
+    expect((await recap.findByTestId("recap-unpainted")).textContent).toMatch(/^One note cannot be highlighted on this page/);
     const entity = recap.getByText("Across.").closest("li")!;
     expect(within(entity).queryByText("Unanchored")).toBeNull();
   });

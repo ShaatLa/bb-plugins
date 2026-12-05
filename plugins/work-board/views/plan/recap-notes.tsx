@@ -150,7 +150,7 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
     const open = listNotes.filter((note) => note.state !== "resolved" && placements?.get(note.id));
     const found = open.map((note) => [note, rangesOf(note.id)] as const);
     paintHighlight(names.normal, found.flatMap(([, ranges]) => ranges));
-    const lost = found.filter(([, ranges]) => ranges.length === 0).map(([note]) => recapNoteLabel(note.number));
+    const lost = found.filter(([, ranges]) => ranges.length === 0).map(([note]) => note.id);
     setUnpainted((before) => (before.join() === lost.join() ? before : lost));
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [listNotes, placements, bodyText, openParts, names.normal]);
@@ -223,7 +223,7 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
     <section aria-label="Overview notes" data-testid="recap-notes" className="mt-4 space-y-2 border-t border-border pt-2">
       <h4 className="text-xs font-medium text-muted-foreground">Notes{drafts.count ? ` · ${drafts.count} draft${drafts.count === 1 ? "" : "s"}` : ""}</h4>
       {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
-      {unpainted.length > 0 ? <p data-testid="recap-unpainted" className="text-xs text-muted-foreground">{`${unpainted.join(", ")} cannot be highlighted on this page: the text around ${unpainted.length === 1 ? "it is" : "them is"} rendered differently from the Overview's source (a link, an entity or other markup). ${unpainted.length === 1 ? "It is" : "They are"} still placed, listed and sent.`}</p> : null}
+      {unpainted.length > 0 ? <p data-testid="recap-unpainted" className="text-xs text-muted-foreground">{`${unpainted.length === 1 ? "One note" : `${unpainted.length} notes`} cannot be highlighted on this page because the quoted text renders differently. ${unpainted.length === 1 ? "It is" : "They are"} still placed, listed and sent.`}</p> : null}
       <PlanNotesList
         notes={listNotes}
         placements={placements}
