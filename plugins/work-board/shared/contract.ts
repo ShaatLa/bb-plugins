@@ -1746,9 +1746,9 @@ export const tasksRpcContract = {
   },
   // Sets (a body) or clears (null) the Recap field: no plan version, no base version, any plan state. The new revision is returned.
   setPlanRecap: {
-    input: z.object({ taskId: idSchema, body: z.string().nullable(), author: planAuthorSchema }).strict(),
+    input: z.object({ taskId: idSchema, body: z.string().nullable(), author: planAuthorSchema, includeRewriteWarning: z.literal(true).optional() }).strict(),
     output: z.discriminatedUnion("ok", [
-      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, revision: z.number().int().min(1) }).strict(),
+      z.object({ ok: z.literal(true), plan: taskPlanHeadSchema, revision: z.number().int().min(1), rewriteWarning: z.object({ baselineRevision: z.number().int().min(1), revision: z.number().int().min(1), changedWordPercent: z.number().int().min(0).max(100), paragraphs: z.array(z.number().int().min(1)).max(5), additionalParagraphCount: z.number().int().min(0) }).strict().optional() }).strict(),
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
   },

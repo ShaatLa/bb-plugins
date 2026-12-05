@@ -2,6 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
 import { createUlid } from "../db/store";
+import * as rewriteAnalysis from "../plans/recap-rewrite-warning";
 
 const disposers: Array<() => Promise<void>> = [];
 afterEach(async () => {
@@ -98,6 +99,187 @@ describe("strictPlanning setting", () => {
 });
 
 describe("Overview field", () => {
+  it("saves the revision when advisory analysis fails", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId, plan } = await setup();
+    await strictOn();
+    await setPlan();
+    await setRecap("The team sends a clear useful report to every reader each Monday.");
+    expect((await acknowledge(1)).ok).toBe(true);
+    const spy = vi.spyOn(rewriteAnalysis, "recapRewriteWarning").mockImplementation(() => { throw new Error("analysis failed"); });
+    try {
+      const body = "Every Monday the team sends a clear useful report to each reader.";
+      const result = await harness.callRpc("setPlanRecap", { taskId, body, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Record<string, unknown>;
+      expect(result).toMatchObject({ ok: true, revision: 2 });
+      expect(result).not.toHaveProperty("rewriteWarning");
+      expect(await plan()).toMatchObject({ recap: { body, revision: 2 } });
+      expect(spy).toHaveBeenCalledOnce();
+    } finally { spy.mockRestore(); }
+  });
+
+  it("skips warnings after an objection before the first acknowledgement", async () => {
+    const { strictOn, setPlan, setRecap, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    await setRecap("The team sends a clear useful report to every reader each Monday.");
+    expect(await harness.callRpc("requestPlanRecapChanges", { taskId, revision: 1, baselineRevision: null, comment: "Please adjust it.", author: OWNER })).toMatchObject({ ok: true });
+    const result = await harness.callRpc("setPlanRecap", { taskId, body: "Every Monday the team sends a clear useful report to each reader.", author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Record<string, unknown>;
+    expect(result).toMatchObject({ ok: true, revision: 2 });
+    expect(result).not.toHaveProperty("rewriteWarning");
+  });
+
+  it("skips warnings when an acknowledged revision has no held body", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId, db } = await setup();
+    await strictOn();
+    await setPlan();
+    await setRecap("The team sends a clear useful report to every reader each Monday.");
+    expect((await acknowledge(1)).ok).toBe(true);
+    db.prepare("UPDATE task_plans SET recap_ack_body = NULL WHERE task_id = ?").run(taskId);
+    const result = await harness.callRpc("setPlanRecap", { taskId, body: "Every Monday the team sends a clear useful report to each reader.", author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Record<string, unknown>;
+    expect(result).toMatchObject({ ok: true, revision: 2 });
+    expect(result).not.toHaveProperty("rewriteWarning");
+  });
+
+  it("advises on rewording against the held baseline and preserves the legacy RPC shape", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId, run } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = Array.from({ length: 6 }, (_, i) => `Paragraph ${i + 1} gives readers a clear useful summary of the planned changes.`).join("\n\n");
+    const after = Array.from({ length: 6 }, (_, i) => `Paragraph ${i + 1} gives a clear useful summary of the planned changes to readers.`).join("\n\n");
+    expect((await setRecap(before)).exitCode).toBe(0);
+    expect((await acknowledge(1)).ok).toBe(true);
+    const author = { kind: "agent", threadId: AUTHOR, name: "Agent" };
+    const legacy = await harness.callRpc("setPlanRecap", { taskId, body: after, author }) as Record<string, unknown>;
+    expect(legacy.ok).toBe(true);
+    expect(legacy).not.toHaveProperty("rewriteWarning");
+    const optIn = await harness.callRpc("setPlanRecap", { taskId, body: after, author, includeRewriteWarning: true }) as { ok: boolean; rewriteWarning: unknown };
+    expect(optIn.ok).toBe(true);
+    expect(optIn.rewriteWarning).toMatchObject({ baselineRevision: 1, revision: 3, changedWordPercent: 100, paragraphs: [1, 2, 3, 4, 5], additionalParagraphCount: 1 });
+    const human = await run(["plan", "recap", "EXA-1", "--body", after], AUTHOR);
+    expect(human.exitCode).toBe(0);
+    expect(human.stdout).toContain("EXA-1 Overview saved as r4\n");
+    expect(human.stdout).toContain("A paragraph whose content really changed may be rewritten.");
+    expect(human.stdout).toContain("bb work-board plan recap EXA-1 --file PATH");
+    const json = await run(["plan", "recap", "EXA-1", "--body", after, "--json"], AUTHOR);
+    expect(JSON.parse(json.stdout).rewriteWarning).toMatchObject({ baselineRevision: 1, revision: 5, paragraphs: [1, 2, 3, 4, 5], additionalParagraphCount: 1 });
+  });
+
+  it("skips warnings without a held baseline and for a small genuine edit", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = "You get one table.";
+    await setRecap(before);
+    const author = { kind: "agent", threadId: AUTHOR, name: "Agent" };
+    const save = (body: string) => harness.callRpc("setPlanRecap", { taskId, body, author, includeRewriteWarning: true }) as Promise<Record<string, unknown>>;
+    expect(await save("You get two tables.")).not.toHaveProperty("rewriteWarning");
+    expect((await acknowledge(2)).ok).toBe(true);
+    expect(await save("You get three tables.")).not.toHaveProperty("rewriteWarning");
+  });
+
+  it("keeps the acknowledged baseline after an objection and bounds a short warning", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = "The team sends a clear useful report to every reader each Monday.";
+    const after = "Every Monday the team sends a clear useful report to each reader.";
+    await setRecap(before);
+    expect((await acknowledge(1)).ok).toBe(true);
+    await setRecap(after);
+    expect(await harness.callRpc("requestPlanRecapChanges", { taskId, revision: 2, baselineRevision: 1, comment: "Please adjust it.", author: OWNER })).toMatchObject({ ok: true });
+    const result = await harness.callRpc("setPlanRecap", { taskId, body: after, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true });
+    expect(result).toMatchObject({ ok: true, rewriteWarning: { baselineRevision: 1, revision: 3, paragraphs: [1], additionalParagraphCount: 0 } });
+  });
+
+  it("saves repeats, whitespace-only changes, clears and deliberate rewrites", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = "The team sends a clear useful report to every reader each Monday.";
+    await setRecap(before);
+    expect((await acknowledge(1)).ok).toBe(true);
+    const author = { kind: "agent", threadId: AUTHOR, name: "Agent" };
+    const save = (body: string | null) => harness.callRpc("setPlanRecap", { taskId, body, author, includeRewriteWarning: true }) as Promise<Record<string, unknown>>;
+    for (const body of [before, before.replace("clear useful", "clear  useful"), null]) {
+      const result = await save(body);
+      expect(result.ok).toBe(true);
+      expect(result).not.toHaveProperty("rewriteWarning");
+    }
+    const rewritten = await save("Every Monday the team sends a clear useful report to each reader.");
+    expect(rewritten.ok).toBe(true);
+    expect(rewritten).toHaveProperty("rewriteWarning");
+  });
+
+  it("saves without an advisory when a later changed stretch exceeds the analysis budget", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = ["The team sends a clear useful report to every reader each Monday.", "A stable separator.", ...Array.from({ length: 257 }, (_, i) => `old${i}`)].join("\n\n");
+    const after = ["Every Monday the team sends a clear useful report to each reader.", "A stable separator.", ...Array.from({ length: 257 }, (_, i) => `new${i}`)].join("\n\n");
+    expect((await setRecap(before)).exitCode).toBe(0);
+    expect((await acknowledge(1)).ok).toBe(true);
+    const result = await harness.callRpc("setPlanRecap", { taskId, body: after, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Record<string, unknown>;
+    expect(result.ok).toBe(true);
+    expect(result).not.toHaveProperty("rewriteWarning");
+  });
+
+  it("skips isolated word edits but warns on a broader rewrite that also changes a number", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const before = "The team sends a clear useful report to every reader each Monday after 10 days.";
+    await setRecap(before);
+    expect((await acknowledge(1)).ok).toBe(true);
+    const save = (body: string) => harness.callRpc("setPlanRecap", { taskId, body, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Promise<Record<string, unknown>>;
+    for (const body of [
+      "The team sends a clear useful report to every reader each Monday after 20 days.",
+      "The team sends a clear useful report to every reader each Tuesday after 10 days.",
+      "The team sends a clear useful report to every reader each Monday after 10 business days.",
+      "The team sends a useful report to every reader each Monday after 10 days.",
+    ]) expect(await save(body)).not.toHaveProperty("rewriteWarning");
+    const changed = await save("After 20 days every reader receives each Monday a clear useful report the team sends.");
+    expect(changed.ok).toBe(true);
+    expect(changed).toHaveProperty("rewriteWarning");
+  });
+
+  it("requires six shared occurrences for a rewording hint", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const save = (body: string) => harness.callRpc("setPlanRecap", { taskId, body, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Promise<Record<string, unknown>>;
+    await setRecap("Alpha beta gamma delta epsilon.");
+    expect((await acknowledge(1)).ok).toBe(true);
+    expect(await save("Epsilon delta gamma beta alpha.")).not.toHaveProperty("rewriteWarning");
+    await save("Alpha beta gamma delta epsilon zeta.");
+    expect((await acknowledge(3)).ok).toBe(true);
+    expect(await save("Zeta epsilon delta gamma beta alpha.")).toMatchObject({ ok: true, rewriteWarning: { baselineRevision: 3, revision: 4, paragraphs: [1], additionalParagraphCount: 0 } });
+  });
+
+  it("counts only original block text as verbatim when whitespace differs", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    await setRecap("Stable text.\n\nThese  words remain in the paragraph.\n\nThe team sends a clear useful report to every reader each Monday.");
+    expect((await acknowledge(1)).ok).toBe(true);
+    const result = await harness.callRpc("setPlanRecap", { taskId, body: "Stable text.\n\nThese words remain in the paragraph.\n\nEvery Monday the team sends a clear useful report to each reader.", author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true });
+    expect(result).toMatchObject({ ok: true, rewriteWarning: { baselineRevision: 1, revision: 2, changedWordPercent: 90, paragraphs: [3], additionalParagraphCount: 0 } });
+  });
+
+  it("counts whole retained blocks and does not warn for deleting a block", async () => {
+    const { strictOn, setPlan, setRecap, acknowledge, harness, taskId } = await setup();
+    await strictOn();
+    await setPlan();
+    const retained = "One two three four five six.";
+    const old = "The team sends a clear useful report to every reader each Monday.";
+    const rewritten = "Every Monday the team sends a clear useful report to each reader.";
+    await setRecap(`${retained}\n\n${old}`);
+    expect((await acknowledge(1)).ok).toBe(true);
+    const save = (body: string) => harness.callRpc("setPlanRecap", { taskId, body, author: { kind: "agent", threadId: AUTHOR, name: "Agent" }, includeRewriteWarning: true }) as Promise<Record<string, unknown>>;
+    expect(await save(`${retained}\n\n${rewritten}`)).toMatchObject({ ok: true, rewriteWarning: { baselineRevision: 1, revision: 2, changedWordPercent: 67, paragraphs: [2], additionalParagraphCount: 0 } });
+    const deletion = await save(retained);
+    expect(deletion.ok).toBe(true);
+    expect(deletion).not.toHaveProperty("rewriteWarning");
+  });
+
   it("sets, prints and clears it with a new revision each time, no plan version and a card comment", async () => {
     const { run, ok, strictOn, setPlan, setRecap, plan, comments } = await setup();
     await strictOn();

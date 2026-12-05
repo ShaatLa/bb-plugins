@@ -13,6 +13,7 @@ import { isPaused, submitRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
 import { supersedeForScope } from "../staffing/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
+import { recapRewriteWarning } from "./recap-rewrite-warning";
 import {
   applyPlanEdits,
   assertPlanText,
@@ -569,10 +570,19 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       assertNoSecrets(text, "recap");
     }
     const revision = row.recap_revision + 1;
+    const baseline = heldBaseline(row);
+    let rewriteWarning: ReturnType<typeof recapRewriteWarning>;
+    if (text && baseline && row.recap_ack_revision !== null) {
+      try {
+        rewriteWarning = recapRewriteWarning(baseline, text, row.recap_ack_revision, revision);
+      } catch {
+        // The advisory must never prevent an otherwise valid Overview save.
+      }
+    }
     // A new Recap pays the refresh a scope edit owed; clearing it pays nothing (and blocks, as a missing Recap does).
     db.prepare("UPDATE task_plans SET recap_body = ?, recap_revision = ?, recap_updated_at = ?, recap_updated_by = ?, recap_refresh_required = CASE WHEN ? IS NULL THEN recap_refresh_required ELSE 0 END WHERE task_id = ?").run(text, revision, new Date().toISOString(), by.name, text, taskId);
     comment(taskId, by, text === null ? `Overview r${revision} cleared by ${by.name}` : `Overview r${revision} by ${by.name}`);
-    return { plan: headOf(planRow(taskId)!), revision };
+    return { plan: headOf(planRow(taskId)!), revision, ...(rewriteWarning ? { rewriteWarning } : {}) };
   });
 
   /** The Recap gate's switch for a task's project, with the strict-planning requirement the Recap itself has. */

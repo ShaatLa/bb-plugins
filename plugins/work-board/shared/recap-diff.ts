@@ -77,6 +77,10 @@ const blockType = (text: string): string | null => {
   return "paragraph";
 };
 
+// Reuse the scorer's tokenization and classification for non-rendering consumers.
+export const recapWords = words;
+export const recapBlockType = blockType;
+
 /**
  * Pure, renderer-independent block analysis (reused by anything that compares two Recap texts). `oldIndex` and `newIndex` address `before` and
  * `after`, the blocks of `recapBlocks`. `matches` rise on both sides (no crossing): `exact` is a block equal after whitespace folding (score 1),

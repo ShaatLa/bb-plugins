@@ -1233,7 +1233,10 @@ export function registerHandlers(
       const notice = await noticeScopeChange(bb, store, input, { approved: scopeFrom.approved });
       return { ...saved, scopeChange: { notice } };
     },
-    setPlanRecap: ({ taskId, body, author }) => planWrite(() => plans.setRecap(taskId, body, author)),
+    setPlanRecap: ({ taskId, body, author, includeRewriteWarning }) => planWrite(() => {
+      const { rewriteWarning, ...result } = plans.setRecap(taskId, body, author);
+      return includeRewriteWarning && rewriteWarning ? { ...result, rewriteWarning } : result;
+    }),
     async setTaskPlanExemption({ taskId, enabled, reason, authorization }) {
       const task = store.tasks.getTask(taskId);
       if (!task) throw new Error(`Task not found: ${taskId}`);

@@ -307,6 +307,7 @@ export function planCommands(deps: PlanCliDeps) {
     }),
     "plan recap": cliCommand({
       summary: "Strict planning: set, print or clear the plan's Overview (what the owner gets and sees, scope limits, assumptions). Use short Markdown headings, sentences or bullets, and inline code for paths and commands. Skip tables.",
+      description: "Edit the Overview in place: change only what changed and keep the rest word for word.",
       positionals: [deps.keyPositional],
       options: {
         file: { type: "string", placeholder: "path", description: "Markdown file with the Overview, at most 4 KB" },
@@ -327,8 +328,13 @@ export function planCommands(deps: PlanCliDeps) {
             return `Overview r${plan.recap.revision} by ${plan.recap.updatedBy} · ${plan.recap.updatedAt} · ${recapStateText(plan.recap)}\n\n${plan.recap.body}`;
           }
           const text = input.options.clear ? null : await body(ctx, input.options.machine, input.options.file, input.options.body);
-          const result = unwrap(tasksRpcContract.setPlanRecap.output.parse(await domain.setPlanRecap({ taskId: task.id, body: text ?? null, author: authorOf(ctx) })));
-          return input.options.json ? JSON.stringify({ plan: result.plan, revision: result.revision }) : `${task.key} Overview ${input.options.clear ? "cleared" : "saved"} as r${result.revision}`;
+          const result = unwrap(tasksRpcContract.setPlanRecap.output.parse(await domain.setPlanRecap({ taskId: task.id, body: text ?? null, author: authorOf(ctx), includeRewriteWarning: true })));
+          if (input.options.json) return JSON.stringify({ plan: result.plan, revision: result.revision, ...(result.rewriteWarning ? { rewriteWarning: result.rewriteWarning } : {}) });
+          const success = `${task.key} Overview ${input.options.clear ? "cleared" : "saved"} as r${result.revision}`;
+          const warning = result.rewriteWarning;
+          if (!warning) return success;
+          const omitted = warning.additionalParagraphCount ? ` (and ${warning.additionalParagraphCount} more)` : "";
+          return `${success}\nCompared with acknowledged r${warning.baselineRevision}, ${warning.changedWordPercent}% of the new text's words are outside verbatim aligned blocks. Paragraphs ${warning.paragraphs.join(", ")}${omitted} may have been reworded. Keep unchanged paragraphs word for word. A paragraph whose content really changed may be rewritten. If the rewrite was incidental, resubmit with bb work-board plan recap ${task.key} --file PATH.`;
         });
       },
     }),
