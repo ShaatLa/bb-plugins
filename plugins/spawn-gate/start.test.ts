@@ -47,6 +47,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null) {
   const first = await write();
   const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", sdk: { projects: { get: async () => ({ gitRemoteUrl: repo }), list: async () => [{ id: "proj_example", name: "Example" }] }, threads: { get: async () => makeThreadResponse({ projectId: "proj_example" }) } } });
   cleanups.push(() => harness.lifecycle.dispose());
+  harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
   const mint = vi.fn(async ({ brief }) => ({ token: "test-token", prompt: `${brief}\nagent-admission v1 token=example` }));
   const spawn = vi.fn(async (_request: Record<string, unknown>) => makeThreadResponse({ id: "thr_child" }));
   harness.sdk.stub("threads.spawn", spawn);
@@ -769,70 +770,77 @@ it("checks weekly pace before mint and uses the configured order for opted-in fa
   });
 }, 15_000);
 
-it("uses the weekly quota of available pooled accounts even without local provider usage", async () => {
+it("delegates pooled quotas and treats unknown routing as no evidence", async () => {
   const f = await fixture();
   const hostId = "host_example";
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
+  f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
+  let routing = { claude: true, codex: true };
+  let parent: { mode: string; availability: typeof routing } | null = null;
+  let fail = false;
   const observedAt = Date.now() - 1000;
-  const window = (utilization: number, elapsed: number) => ({
-    windowMinutes: 10_080, utilization, observedAt, status: null,
-    resetAt: observedAt + Math.round((1 - elapsed) * 604_800_000),
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (pluginId === "account-pool" && !fail) return { routing, parent, accepting: false, accounts: [] };
+    if (pluginId === "provider-codex") return method.endsWith("listResources")
+      ? { resources: [{ id: "resource", providerId: "codex", scope: { kind: "host", hostId } }] }
+      : { observedAt, usage: { status: "ok", windows: [{ kind: "weekly", label: "Weekly", usedPercent: 20,
+        resetsAt: new Date(observedAt + 302_400_000).toISOString(), model: null }] } };
+    throw new Error("unavailable");
   });
-  const account = (provider: string, status: string, utilization: number, elapsed: number) => ({
-    provider, status, enabled: true, limitWindows: [window(utilization, elapsed)],
-    familyWeekly: {} as Record<string, ReturnType<typeof window>>,
-  });
-  const claude = account("claude", "ready", 0.03, 0.1);
-  const pool = {
-    accepting: true, routing: { claude: true, codex: true }, parent: null,
-    accounts: [
-      account("codex", "exhausted", 0, 0.1),
-      account("codex", "ready", 0.52, 0.31),
-      account("claude", "ready", 0.95, 0.7),
-      claude,
-    ],
-  };
-  f.harness.sdk.stub("projects.get", async () => ({ gitRemoteUrl: f.repo, sources: [{ isDefault: true, hostId }] }));
+  const policy = { eligible: [{ providerId: "codex" }, { providerId: "claude-code" }], pinned: true };
+  const assess = (host: string | undefined = hostId) => assessPace(f.bb, policy, policy.eligible[0], host, 1.25, new AbortController().signal);
+  expect((await assess()).report.providers).toMatchObject([{ sourceKind: "account-pool", pace: null }, { sourceKind: "account-pool", pace: null }]);
+  parent = { mode: "proxy", availability: { claude: true, codex: true } };
+  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "account-pool", pace: null });
+  parent = { mode: "isolate", availability: { claude: false, codex: false } };
+  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "account-pool", pace: null });
+  expect((await assess("host_other")).report.providers[0]).toMatchObject({ source: null, pace: null });
+  fail = true;
+  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
+  fail = false; parent = { mode: "proxy", availability: { claude: true, codex: false } };
+  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20, pace: expect.closeTo(0.4) });
+  parent = { mode: "unexpected", availability: { claude: true, codex: true } };
+  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
+  parent = null; routing = { claude: false, codex: false };
+  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20 });
+  f.harness.sdk.stub("plugins.list", async () => { throw new Error("inventory unavailable"); });
+  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
+  f.harness.sdk.stub("system.config", async () => { throw new Error("config unavailable"); });
+  expect((await assess()).report.providers[0]).toMatchObject({ source: null, pace: null });
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
+  expect((await assess()).report.providers[0]).toMatchObject({ sourceKind: "provider", usedPercent: 20 });
+});
+
+it("keeps pooled pins and never uses pooled alternatives for pace fallback", async () => {
+  const f = await fixture();
+  const hostId = "host_example", observedAt = Date.now() - 1000;
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: hostId }));
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("providers.list", async () => [
-    { id: "codex", pluginId: "provider-codex" }, { id: "claude-code", pluginId: "provider-claude-code" },
-  ]);
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
+  f.harness.sdk.stub("providers.list", async () => ["codex", "claude-code"].map(id => ({ id, pluginId: `provider-${id}` })));
+  let routing = { codex: true, claude: false };
   f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
-    if (pluginId === "account-pool" && method === "status.get") return pool;
-    throw new Error("Local usage unavailable");
+    if (pluginId === "account-pool") return { routing, parent: null, accepting: false, accounts: [{ status: "exhausted" }] };
+    if (!pluginId.startsWith("provider-")) throw new Error("unavailable");
+    const providerId = pluginId.slice("provider-".length);
+    if (method.endsWith("listResources")) return { resources: [{ id: providerId, providerId, scope: { kind: "host", hostId } }] };
+    return { observedAt, usage: { status: "ok", windows: [{ kind: "weekly", label: "Weekly", model: null,
+      usedPercent: providerId === "codex" ? 90 : 10, resetsAt: new Date(observedAt + 302_400_000).toISOString() }] } };
   });
-  await f.write("Review the change.", undefined, {
-    eligible: [{ providerId: "codex" }, { providerId: "claude-code", model: "claude-sonnet-example" }],
-  });
-  const dryRun = { ...f.request, dryRun: true };
-  await expect(f.start(dryRun)).rejects.toThrow("Use claude-code or give an explicit reason");
-
-  claude.status = "held";
-  expect((await f.start(dryRun)).providerPace?.providers).toMatchObject([
-    { providerId: "codex", source: "account-pool", usedPercent: 52 },
-    { providerId: "claude-code", source: "account-pool", usedPercent: 95 },
-  ]);
-
-  claude.status = "ready";
-  claude.familyWeekly.sonnet = window(1, 0.5);
-  expect((await f.start(dryRun)).providerPace?.providers[1]).toMatchObject({
-    source: "account-pool", usedPercent: 95,
-  });
-
-  claude.limitWindows = [window(0.02, 1 / 168)];
-  claude.familyWeekly.sonnet = window(0.64, 0.5);
-  expect((await f.start(dryRun)).providerPace?.providers[1]).toMatchObject({
-    window: "Weekly · sonnet", usedPercent: 64, pace: expect.closeTo(1.28),
-  });
-  claude.familyWeekly.sonnet = window(0.3, 0.5);
-  await expect(f.start(dryRun)).rejects.toThrow("Use claude-code or give an explicit reason");
-
-  pool.routing.claude = false;
-  expect((await f.start(dryRun)).providerPace?.providers[1]).toMatchObject({
-    source: "provider-claude-code", pace: null,
-  });
-  expect(f.mint).not.toHaveBeenCalled();
-  expect(f.spawn).not.toHaveBeenCalled();
+  const eligible = [{ providerId: "codex" }, { providerId: "claude-code" }];
+  await f.write("Pooled pin", undefined, { eligible, pinned: true });
+  expect(await f.start(f.request)).toMatchObject({ threadId: "thr_child", providerPace: { overridden: false,
+    providers: [{ sourceKind: "account-pool", pace: null }, { sourceKind: "provider", usedPercent: 10 }] } });
+  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
+  await f.write("Pooled primary", undefined, { eligible, orderedFallback: true });
+  expect(await f.start(f.request)).toMatchObject({ threadId: "thr_child", providerPace: { overridden: false } });
+  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
+  routing = { codex: false, claude: true };
+  await expect(f.start(f.request)).rejects.toThrow("No eligible alternative has room");
+  expect(f.spawn).toHaveBeenCalledTimes(2);
 });
 
 it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible account", async () => {
@@ -863,7 +871,7 @@ it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible a
       status: "ok", observedAt, stale: false, windows: [{ ...window }],
     };
   };
-  const claude = account("claude-code", "account-pool", poolAccount.id);
+  const claude = account("claude-code", "provider-claude", "resource-example");
   const codex = account("codex", "provider-codex", "resource-example");
   claude.sources.push({ pluginId: "provider-claude", resourceId: "native-example" });
   claude.source = claude.sources[1];
@@ -879,7 +887,7 @@ it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible a
       return { accepting: true, routing: { claude: true, codex: false }, parent: null, accounts: [poolAccount] };
     }
     if (method.endsWith("listResources")) {
-      return { resources: [{ id: "resource-example", providerId: "codex", scope: { kind: "host", hostId } }] };
+      return { resources: [{ id: "resource-example", providerId: pluginId === "provider-claude" ? "claude-code" : "codex", scope: { kind: "host", hostId } }] };
     }
     return { observedAt, usage: { status: "ok", windows: [{
       label: "Weekly limit", kind: "weekly", model: null, usedPercent: 60,
@@ -927,24 +935,6 @@ it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible a
     build: { spawn: { providerId: "codex" }, brief: expect.stringContaining("unknown forecast: no-previous-window") },
   });
 
-  claude.windows[0] = { ...window };
-  claude.windows.push({ ...window, key: "weekly:fable", model: "fable", pace: 9, room: false });
-  expect((await preview()).providerPace?.providers[1]).toMatchObject({ sourceKind: "tokenomos", pace: window.pace });
-  poolAccount.familyWeekly.sonnet = { ...poolWindow, utilization: 1 };
-  expect((await preview()).providerPace?.providers[1]).toMatchObject({ source: "account-pool", pace: null });
-  delete poolAccount.familyWeekly.sonnet;
-  claude.windows[0].stale = true;
-  expect((await preview()).providerPace?.providers).toMatchObject([
-    { sourceKind: "tokenomos", pace: null }, { sourceKind: "account-pool", pace: expect.closeTo(52 / 31) },
-  ]);
-  codex.host = { id: "host_other" };
-  expect((await preview()).providerPace?.providers).toMatchObject([
-    { sourceKind: "provider", pace: 1.2 }, { sourceKind: "account-pool", pace: expect.closeTo(52 / 31) },
-  ]);
-  limitsAvailable = false;
-  expect((await preview()).providerPace?.providers).toMatchObject([
-    { sourceKind: "provider" }, { sourceKind: "account-pool" },
-  ]);
   calls.mockClear();
   const unresolved = await assessPace(f.bb, ordered, eligible[0], undefined, 1.25, new AbortController().signal);
   expect(unresolved.report.providers).toMatchObject([{ source: null, pace: null }, { source: null, pace: null }]);
@@ -1232,6 +1222,18 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   });
   const events = (await f.report({ events: true })).events ?? [];
   expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
+  f.policy.templateFile = ".bb/brief.md";
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId }: { pluginId: string }) => {
+    if (pluginId === "work-board") throw oldRoleCatalog();
+    if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null,
+      accepting: false, accounts: [{ provider: "codex", enabled: true, status: "exhausted" }] };
+    throw new Error("unavailable");
+  });
+  expect(await f.start({ ...f.request, args })).toMatchObject({ threadId: "thr_child", providerPace: {
+    providers: [{ providerId: "codex", sourceKind: "account-pool", pace: null, usedPercent: null }],
+  } });
 });
 
 async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}) {
@@ -1274,7 +1276,9 @@ printf '%s' '${JSON.stringify(result)}'
 }
 
 it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
-  const f = await recapFixture("card");
+  const f = await recapFixture("card", { quotaLimits: { codex: 95 } });
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
@@ -1284,7 +1288,8 @@ it("starts a staffed Card launch from its bound brief and records the child befo
   }));
   f.harness.sdk.stub("providers.models", discovery);
   const events: string[] = [];
-  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
     if (method === "config.get") return roleCatalog("executor");
     if (method === "taskThreadsAttach") {
       events.push("attach");
@@ -1307,7 +1312,7 @@ it("starts a staffed Card launch from its bound brief and records the child befo
     selected: { revision: "catalog-example", primary, equivalents: [] },
     hooks,
   };
-  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child" });
+  await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child", providerPace: { providers: [{ sourceKind: "account-pool", pace: null }] } });
   expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md") }));
   expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", hostId: "host_example", preferCached: false }));
   expect(hooks.beforeAdmission).toHaveBeenCalledWith({ catalogRevision: "catalog-example", actual: { ...primary, tier: "standard" } });

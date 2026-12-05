@@ -89,12 +89,12 @@ Optional builder output field for role-aware provider admission:
   observation time, the reported pace is null and a fresh reading has room
   only when more than 96% of the quota remains. After that point, room means
   pace below 1.0 with quota remaining. All applicable windows must have room.
-- For Codex and Claude Code routed through Account Pooler, Spawn Gate reads
-  `account-pool`'s `status.get` instead. It scores each ready account using
-  its applicable weekly windows and excludes accounts with a blocked or
-  exhausted applicable window. It reports the lowest pace with confirmed room,
-  falling back to the lowest known pace among available accounts. Provider
-  pace describes pool capacity. Account Pooler selects the session account.
+- For Codex and Claude Code routed through Account Pooler, account selection,
+  quota and exhaustion belong to Pooler. Spawn Gate reports quota and pace as
+  unknown and admits an otherwise valid start; the first request can still be
+  rejected by Pooler. Project `quotaLimits` applies only to confirmed direct
+  provider readings. Unknown routing or placement provides no quota or fallback
+  evidence. The server-local routing snapshot cannot classify a different host.
 - The native `paceThreshold` setting defaults to 1.25 and accepts a ratio of
   at least 1.0. Without opt-in the selected provider reaching it causes a
   refusal when an eligible alternative has room.

@@ -59,18 +59,9 @@ const tokenomosLimits = z.object({
 type Limits = z.infer<typeof tokenomosLimits>;
 type LimitWindow = Limits["accounts"][number]["windows"][number];
 const poolRouting = z.object({ claude: z.boolean(), codex: z.boolean() });
-const poolWindow = z.object({
-  utilization: z.number().nonnegative().nullable(), resetAt: z.number().nullable(),
-  observedAt: z.number(), status: z.string().nullable(),
-});
 const poolStatus = z.object({
-  accepting: z.boolean(), routing: poolRouting,
+  routing: poolRouting,
   parent: z.object({ mode: z.string(), availability: poolRouting }).nullable(),
-  accounts: z.array(z.object({
-    id: z.string().optional(), provider: z.string(), enabled: z.boolean(), status: z.string(),
-    limitWindows: z.array(poolWindow.extend({ windowMinutes: z.number().nullable() })),
-    familyWeekly: z.record(z.string(), poolWindow.nullable()),
-  })),
 });
 export const paceFallback = z.object({
   fromProviderId: providerId, toProviderId: providerId, pace: z.number(), threshold: z.number(),
@@ -113,7 +104,7 @@ function unknownReading(item: Candidate, source: string | null) {
 
 function score(item: Candidate, source: string, weekly: PaceWindow[]) {
   const unknown = unknownReading(item, source);
-  const sourceKind: z.infer<typeof paceSource>["sourceKind"] = source === poolId ? poolId : "provider";
+  const sourceKind = "provider" as const;
   const now = Date.now();
   const rows = weekly.flatMap(({ label, usedPercent, resetAt, observedAt }) => {
     const elapsedMs = weekMs - (resetAt - observedAt);
@@ -160,44 +151,6 @@ function tokenomosReading(item: Candidate, limits: Limits | null, hostId: string
   return { row, room: windows.every(window => window.room === true && window.pace !== null && window.usedPercent < 100), peak: Math.max(...windows.map(window => window.usedPercent)) };
 }
 
-function pooledReading(item: Candidate, pool: z.infer<typeof poolStatus>, limits: Limits | null, hostId: string | undefined) {
-  const provider = item.providerId === "claude-code" ? "claude" : item.providerId;
-  if ((provider !== "claude" && provider !== "codex") || !pool.routing[provider]) return;
-  // A nested server's local accounts do not describe the parent pool.
-  if (pool.parent?.mode === "proxy") {
-    return pool.parent.availability[provider] ? unknownReading(item, poolId) : undefined;
-  }
-  const accounts = pool.accounts.filter(account => account.provider === provider && account.enabled);
-  if (!accounts.length) return;
-  const unknown = unknownReading(item, poolId);
-  if (!pool.accepting) return unknown;
-  const now = Date.now();
-  const model = (item.model ?? "").toLowerCase();
-  const family = ["fable", "sonnet", "opus", "haiku"].find(name => model.includes(name)) ?? "other";
-  const readings = accounts.flatMap(account => {
-    if (account.status !== "ready") return [];
-    const familyWindow = provider === "claude" ? account.familyWeekly[family] : null;
-    const activeWindows = familyWindow ? [...account.limitWindows, familyWindow] : account.limitWindows;
-    if (activeWindows.some(window => (window.resetAt === null || window.resetAt > now) &&
-      (window.status?.toLowerCase() === "rejected" || (window.utilization ?? 0) >= 1))) return [];
-    const weekly = account.limitWindows.filter(window => window.windowMinutes === 10_080)
-      .map(window => ({ ...window, label: "Weekly limit" }));
-    const windows = familyWindow ? [...weekly, { ...familyWindow, label: `Weekly · ${family}` }] : weekly;
-    const tokenomos = account.id && tokenomosReading(item, limits, hostId, poolId, account.id, all => {
-      const general = all.filter(window => window.kind === "weekly" && window.model === null && !window.key.startsWith("weekly:"));
-      const scoped = provider === "claude" ? all.filter(window => window.kind === "weekly" && window.key === `weekly:${family}`) : [];
-      return general.length < weekly.length || (familyWindow && !scoped.length) ? [] : [...general, ...scoped];
-    });
-    if (tokenomos) return [tokenomos];
-    return [score(item, poolId, windows.map(window => ({
-      label: window.label, usedPercent: (window.utilization ?? NaN) * 100,
-      observedAt: window.observedAt, resetAt: window.resetAt ?? NaN,
-    })))];
-  }).sort((a, b) => (a.row.pace ?? Infinity) - (b.row.pace ?? Infinity) ||
-    Number(b.row.elapsedShare !== null) - Number(a.row.elapsedShare !== null));
-  return readings.find(reading => reading.room) ?? readings[0] ?? unknown;
-}
-
 function applies(window: Pick<Window, "kind" | "label" | "model">, { providerId, model }: Candidate) {
   if (providerId === "antigravity") {
     // Antigravity publishes these weekly buckets as custom windows to preserve its labels.
@@ -237,22 +190,39 @@ async function sample(bb: BbPluginApi, item: Candidate, hostId: string | undefin
 export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof providerPolicy>, selected: Candidate,
   hostId: string | undefined, threshold: number, signal: AbortSignal) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-  const [sources, pool, limits] = await Promise.all([
+  // The status RPC describes this server, not an arbitrary execution host.
+  const [sources, inventory, localHost] = await Promise.all([
     hostId ? bb.sdk.providers.list({ hostId, capability: "usage" }).catch(() => []) : [],
-    hostId && policy.eligible.some(item => item.providerId === "codex" || item.providerId === "claude-code")
-      ? bb.sdk.plugins.callRpc({ pluginId: poolId, method: "status.get", input: null, outputSchema: poolStatus, signal: deadline })
-        .catch(() => null)
-      : null,
-    hostId ? bb.sdk.plugins.callRpc({
-      pluginId: tokenomosId, method: "limits.get", input: { hostId }, outputSchema: tokenomosLimits,
-      signal: AbortSignal.any([deadline, AbortSignal.timeout(3000)]),
-    }).catch(() => null) : null,
+    bb.sdk.plugins.list({ signal: deadline }).catch(() => null),
+    Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
   ]);
+  const poolInstalled = inventory === null ? null : inventory.plugins.some(plugin => plugin.id === poolId && plugin.enabled);
+  const local = !!hostId && !!localHost && hostId === localHost;
+  const pool = poolInstalled && local
+    ? await bb.sdk.plugins.callRpc({ pluginId: poolId, method: "status.get", input: null, outputSchema: poolStatus, signal: deadline }).catch(() => null)
+    : null;
+  const routing = (item: Candidate): "pooled" | "direct" | "unknown" => {
+    const provider = item.providerId === "claude-code" ? "claude" : item.providerId;
+    if (provider !== "claude" && provider !== "codex") return "direct";
+    if (poolInstalled === false) return "direct";
+    if (!local || !pool) return "unknown";
+    if (!pool.routing[provider]) return "direct";
+    if (pool.parent && pool.parent.mode !== "proxy" && pool.parent.mode !== "isolate") return "unknown";
+    if (pool.parent?.mode === "proxy" && !pool.parent.availability[provider]) return "direct";
+    return "pooled";
+  };
+  const limits = hostId && policy.eligible.some(item => routing(item) === "direct") ? await bb.sdk.plugins.callRpc({
+    pluginId: tokenomosId, method: "limits.get", input: { hostId }, outputSchema: tokenomosLimits,
+    signal: AbortSignal.any([deadline, AbortSignal.timeout(3000)]),
+  }).catch(() => null) : null;
   const readings = await Promise.all(policy.eligible.map(async candidate => {
     const item = candidate.providerId === selected.providerId ? selected : candidate;
+    const route = routing(item);
     const source = sources.find(source => source.id === item.providerId)?.pluginId ?? null;
-    const reading = (source && pool ? pooledReading(item, pool, limits, hostId) : undefined) ?? await sample(bb, item, hostId, source, limits, deadline);
-    return { ...reading, candidate };
+    const reading = route === "direct" ? await sample(bb, item, hostId, source, limits, deadline)
+      : unknownReading(item, route === "pooled" ? poolId : null);
+    if (route === "pooled") reading.row.sourceKind = poolId;
+    return { ...reading, candidate, route };
   }));
   const peaks = Object.fromEntries(readings.map(({ row, peak }) => [row.providerId, peak]));
   const providers = readings.map(({ row }) => row);
@@ -270,7 +240,7 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     }
     const projection = row.forecastPercent == null ? "" : `; ${row.forecastPercent.toFixed(1)}% forecast at reset`;
     const source = row.sourceKind === "provider" ? `provider · ${row.source}` : row.source;
-    return `${row.providerId}: ${pace}${projection} (${source ?? "no usage source"}${row.window ? ` · ${row.window}` : ""})`;
+    return `${row.providerId}: ${pace}${row.sourceKind === poolId ? " (quota managed by Account Pooler)" : ""}${projection} (${source ?? "no usage source"}${row.window ? ` · ${row.window}` : ""})`;
   }).join("; ");
   if (pace == null || pace < threshold) return { report, summary, peaks };
   if (!policy.pinned && !ordered && !withRoom.length) {
