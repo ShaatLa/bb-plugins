@@ -38,9 +38,9 @@ export function chatQuestion(text: string): string | null {
 // An update seemingly asks the owner something when a '?' ends a phrase outside code, links, URLs and quotes ('?query=' does not).
 export function asksOwner(text: string) {
  const prose = text.replace(/(```|~~~)[\s\S]*?(?:\1|$)/g,' ').replace(/`[^`\n]*`/g,' ').replace(/^[ \t]*>.*$/gm,' ').replace(/\]\([^)\s]*\)/g,'] ').replace(/\b(?:https?|ftp):\/\/\S+|\bwww\.\S+/gi,' ');
- if (/[?？](?=[\s)\]»"'”’*_!]|$)/.test(prose)) return true;
- // A handoff counts only when it is due now: "когда оба одобрят, нужна ваша команда" is a status line, not a request.
- return prose.split(/[.!;\n]+/).some(sentence => HANDOFF_RE.test(sentence) && !CONDITION_RE.test(sentence));
+ return prose.split(/(?<=[?？])(?=[\s)\]»"'”’*_!]|$)|[.!;\n]+/).some(sentence =>
+  !CHANNEL_RE.test(sentence) && (/[?？](?=[\s)\]»"'”’*_!]|$)/.test(sentence) || (HANDOFF_RE.test(sentence) && !CONDITION_RE.test(sentence)))
+ );
 }
 const CONDITION_RE = /(?:^|[^а-яё])(?:когда|после|как только|если|потом)(?![а-яё])|\b(?:when|once|after|if)\b/i;
 // Work handed to the owner with no '?': "EXA-1 готова к вашей проверке", "снова у вас", "ваших решений ждут", "ready for your review".
