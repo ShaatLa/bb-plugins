@@ -247,7 +247,7 @@ describe("Overview diff", () => {
     expect(added.textContent).toContain("You get two tables.");
     // The r2 text in between is not shown: one diff against r1.
     expect(recap.queryByText(/three tables/)).toBeNull();
-    // Unchanged stretches longer than the context fold behind a button and open on demand.
+    // Unchanged stretches fold behind a button and open on demand.
     const folded = recap.getByRole("button", { name: /Show \d+ unchanged blocks/ });
     expect(folded.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(folded);
@@ -258,22 +258,25 @@ describe("Overview diff", () => {
   });
 
   it.each([["the Plan card", card, 1], ["the Plan tab", tab, 2]] as const)(
-    "lets the owner hide short unchanged text on %s",
+    "folds short unchanged text by default on %s and keeps focus when toggled",
     async (_name, open, blocks) => {
       const context = blocks === 1 ? "Context one." : "Context one.\n\nContext two.";
       const host = await strictHost({ recap: `Old text.\n\n${context}` });
       host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
       host.plans.setRecap(host.task.id, `New text.\n\n${context}`, AGENT);
       const recap = await block(open(host));
-      const toggle = await recap.findByRole("button", { name: "Hide unchanged text" });
-      expect(recap.getByText(/Context one\./)).toBeTruthy();
+      const label = blocks === 1 ? "Show 1 unchanged block" : "Show 2 unchanged blocks";
+      const toggle = await recap.findByRole("button", { name: label });
+      expect(recap.queryByText(/Context one\./)).toBeNull();
       toggle.focus();
       fireEvent.click(toggle);
-      expect(recap.queryByText(/Context one\./)).toBeNull();
-      expect(recap.getByRole("button", { name: blocks === 1 ? "Show 1 unchanged block" : "Show 2 unchanged blocks" })).toBe(toggle);
+      expect(recap.getByText(/Context one\./)).toBeTruthy();
+      expect(recap.getByRole("button", { name: "Hide unchanged text" })).toBe(toggle);
       expect(document.activeElement).toBe(toggle);
       fireEvent.click(toggle);
-      expect(recap.getByText(/Context one\./)).toBeTruthy();
+      expect(recap.queryByText(/Context one\./)).toBeNull();
+      expect(recap.getByRole("button", { name: label })).toBe(toggle);
+      expect(document.activeElement).toBe(toggle);
     },
   );
 
@@ -351,8 +354,8 @@ describe("Overview diff", () => {
     host.plans.setRecap(host.task.id, SECOND.replace("two", "four"), AGENT);
     await refresh(slot, host);
     await recap.findByText(/four tables/);
-    expect(recap.getAllByRole("button", { name: "Hide unchanged text" })).toHaveLength(1);
-    expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }).getAttribute("aria-expanded")).toBe("false");
+    expect(recap.queryByRole("button", { name: "Hide unchanged text" })).toBeNull();
+    expect(recap.getAllByRole("button", { name: /Show \d+ unchanged blocks?/ })).toHaveLength(2);
   });
 
   /** Records what the Approve button sends, and passes it on. */

@@ -11,8 +11,6 @@ const NO_ANCHOR = { [NO_ANCHOR_ATTR]: "" };
 /** Marks the element that holds one shown part's text; its value is the part's index in the diff. */
 export const PART_ATTR = "data-recap-part";
 const MARKDOWN = "text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm";
-/** Unchanged stretches up to this many blocks stay visible as context; longer ones fold behind a button. */
-const CONTEXT_BLOCKS = 2;
 
 /** One changed part. Marked by a glyph, a text label for assistive technology and the strike-through or underline of its element, never by color alone. */
 function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
@@ -30,10 +28,10 @@ function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
 }
 
 function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index: number; /** A note's passage is in this part: it stays open while the note is. */ forceOpen: boolean }) {
-  const [opened, setOpen] = useState(() => part.blocks <= CONTEXT_BLOCKS);
+  const [opened, setOpen] = useState(false);
   const open = opened || forceOpen;
   return (
-    <div className={open ? "px-2 text-muted-foreground" : undefined}>
+    <div data-recap-fold="" className={cn("flex flex-col items-start gap-2", open && "px-2 text-muted-foreground")}>
       {open ? <div {...{ [PART_ATTR]: index }} data-testid="recap-same">
         <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
       </div> : null}
@@ -46,12 +44,12 @@ function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index:
 }
 
 /**
- * The Recap as a diff against the text the owner last read: added text underlined, removed text struck through, long unchanged stretches folded.
+ * The Recap as a diff against the text the owner last read: added text underlined, removed text struck through, unchanged stretches folded.
  * `openParts` are the indexes of unchanged parts held open (they contain a note's passage).
  */
 export function RecapDiff({ parts, openParts }: { parts: readonly RecapDiffPart[]; openParts?: ReadonlySet<number> }) {
   return (
-    <div data-testid="recap-diff" className="space-y-1">
+    <div data-testid="recap-diff" className="flex flex-col [&>*+*]:mt-1 [&>*+[data-recap-fold]]:mt-4 [&>[data-recap-fold]+*]:mt-4">
       {parts.map((part, index) => (part.kind === "same" ? <UnchangedPart key={index} part={part} index={index} forceOpen={openParts?.has(index) ?? false} /> : <ChangedPart key={index} part={part} index={index} />))}
     </div>
   );
