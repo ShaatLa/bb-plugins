@@ -19,7 +19,7 @@ import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
 import { readCard, readWorkBoard, requireCardParent, requireOpenCard, scriptCardSelectors, showWorkBoardCard, WorkBoardReadError, type WorkBoardCard } from "./work-board";
-import { isCardParentRefusal, StartRefusal } from "./refusal";
+import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { applyTiers, tierName, type ModelTiers } from "./tiers";
@@ -168,7 +168,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -418,6 +418,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw error;
         }
       }
+      if (source?.cardAdmissionRequired && (!cardScope || !refreshParentRole)) throw cardAdmissionRequired();
       if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
       try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], rules.modelTiers); }
       catch (error) {
@@ -619,6 +620,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         projectId: request.projectId, parentThreadId: request.parentThreadId,
         brief: marker ? `${build.brief}\n\n${marker}` : build.brief,
         ...(attemptId ? { activeCardAttemptId: attemptId } : {}), ...(experiment ? { experiment } : {}),
+        ...(source?.cardAdmissionRequired ? { verifiedCardAdmission: true } : {}),
       }).catch(async error => {
         await settleNoStart("dispatching");
         throw error;
@@ -677,7 +679,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     } catch (failure) {
       const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
       if (error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) reason = error.reasonCode;
-      const parentRoleRefusal = error instanceof StartRefusal && isCardParentRefusal(error);
+      const parentRoleRefusal = error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error));
       if (parentRoleRefusal) reason = error.reasonCode;
       if (tracked) {
         const firstCode = readBuilderRefusal(diagnostics.stderr.split("\n", 1)[0] ?? "")?.reasonCode;

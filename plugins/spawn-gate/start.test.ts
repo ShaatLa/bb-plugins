@@ -1238,7 +1238,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   } });
 });
 
-async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false) {
+async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false) {
   let source: ProcessSource | null = null;
   const f = await fixture(async () => source, enforceActiveCards);
   const card = {
@@ -1266,7 +1266,7 @@ printf '%s' '${JSON.stringify(result)}'
     await writeFile(join(f.repo, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{role} {card}", ...templateRules })}\n---\n{task}\n`);
     f.git("add", "brief.md");
     f.git("commit", "-m", "Add launch template");
-    source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD") };
+    source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD"), cardAdmissionRequired };
     Object.assign(f.policy, { method: mode, templateFile: "brief.md", modelTiers: { standard: "codex/example-model" }, planPartExperimentRole: "executor" });
   }
   const argsFor = (role: string, part = false) => [
@@ -1278,7 +1278,7 @@ printf '%s' '${JSON.stringify(result)}'
 }
 
 it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
-  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true });
+  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true }, true, true);
   f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
   let parentRole = "lead";
@@ -1293,13 +1293,17 @@ it("starts a staffed Card launch from its bound brief and records the child befo
   }));
   f.harness.sdk.stub("providers.models", discovery);
   const events: string[] = [];
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string; attemptId?: string } }) => {
     if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
     if (method === "listTaskThreads") return { taskThreads: [
       { taskId: f.card.task.id, threadId: f.request.parentThreadId, role: parentRole, historicalLead: false },
     ] };
     if (input?.key === "manager") return { projectId: f.card.project.id, values: { manager: null } };
     if (method === "config.get") return roleCatalog("executor");
+    if (method === "activeCards.reserve.v1") return {
+      status: "off", attemptId: input.attemptId, taskId: f.card.task.id,
+      workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId, revision: 0,
+    };
     if (method === "taskThreadsAttach") {
       events.push("attach");
       return { threadId: "thr_child" };
@@ -1322,7 +1326,7 @@ it("starts a staffed Card launch from its bound brief and records the child befo
     hooks,
   };
   await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({ dryRun: false, threadId: "thr_child", providerPace: { providers: [{ sourceKind: "account-pool", pace: null }] } });
-  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md") }));
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: expect.stringContaining("Read /tmp/example/evidence.md"), verifiedCardAdmission: true }));
   expect(discovery).toHaveBeenCalledWith(expect.objectContaining({ providerId: "codex", hostId: "host_example", preferCached: false }));
   expect(hooks.beforeAdmission).toHaveBeenCalledWith({ catalogRevision: "catalog-example", actual: { ...primary, tier: "standard" } });
   expect(hooks.child).toHaveBeenCalledWith("thr_child");
@@ -1759,7 +1763,7 @@ it.each([
 });
 
 it("replays a correlated child after a lost capped settlement without minting a second time", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true);
+  const f = await recapFixture("card", { requireCardParentRole: true }, true, true);
   let parentRole = "lead";
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
     id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: "thr_ancestor", environmentId: "env_example",
@@ -1780,6 +1784,7 @@ it("replays a correlated child after a lost capped settlement without minting a 
   f.harness.sdk.stub("plugins.callRpc", call);
   const request = { args: f.argsFor("executor"), workBoardLaunchId: "12614698-940b-4bb4-8adc-0bdef7e84ec6" };
   expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { attachment: { status: "unconfirmed" } } });
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ verifiedCardAdmission: true }));
   parentRole = "executor";
   const readsBeforeReplay = call.mock.calls.length;
   await f.setCard({ ...f.card, task: { ...f.card.task, status: "done" } });
@@ -1928,6 +1933,18 @@ it.each(["lead", "manager"] as const)("releases a scheduled reservation when par
   const result = await f.v2({ args: f.argsFor("executor"), workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf" });
   expect(result).toMatchObject({ outcome: "refused", reasonCode: "card_parent_role_forbidden" });
   expect(settled).toHaveBeenCalledWith(expect.objectContaining({ reservationId: "reservation_example", outcome: "no_start" }));
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it("refuses an enrolled Script launch without a declared card before mint", async () => {
+  const f = await recapFixture("card", { requireCardParentRole: true }, true, true);
+  f.policy.method = "script";
+  for (const dryRun of [false, true]) {
+    expect(await f.v2({ args: [], dryRun })).toMatchObject({
+      outcome: "refused", reasonCode: "card_admission_required",
+    });
+  }
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
 });

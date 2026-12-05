@@ -400,7 +400,15 @@ no reliable Work Board card identity and follows its existing path.
 
 Set `"requireCardParentRole": true` in the verified Card template front matter to require the actual launch parent to be the current lead on the exact Work Board card, the configured manager of its tracker, or a live top-level session in the same project. This also applies to a configured Script template with an explicit card selector. Pass `--card` and `--role` once each for such a Script launch. A lead can have its own parent. Work Board scheduled and staffed starts, including emergency starts, use the same check. A real start refreshes authority before mint; a concurrent edit after that read remains possible.
 
-`card_parent_role_forbidden` is a confirmed, nonretryable refusal. Ask the card's lead to start the child. `card_parent_role_unverified` is retryable. Neither mints an admission or starts the child. Staffing retains its `gate_refused` outcome and includes the reason in the message. An unset flag preserves existing behavior. Bare mint and launches without a verified card are outside this rule.
+`card_parent_role_forbidden` is a confirmed, nonretryable refusal. Ask the card's lead to start the child. `card_parent_role_unverified` is retryable. Neither mints an admission or starts the child. Staffing retains its `gate_refused` outcome and includes the reason in the message. An unset flag in verified policy preserves existing behavior.
+
+## Card-bound admissions
+
+In an enrolled project, the public `mint` method refuses with `card_admission_required` in the forbidden diagnostic. Use a verified card start through the card's lead. Existing Work Board Schedule, Start now and staffing continue through the shared builder. The parent rule checks the launch parent. Requester authority is a separate policy.
+
+A new agent child needs the one-use token and card proof persisted by the verified launch. Dispatch checks both against the launch ledger, project, parent and exact brief. A previously issued token without proof, or a token whose proof disagrees with the ledger, returns `card_admission_required`. Expiry, revocation and consumption remove the token and its proof together; existing sessions and the host top-level human exception remain available.
+
+Enrollment is persisted after a verified policy read. An unreadable policy never clears enrollment. Enrolled or never-verified configured policy holds new admissions with `card_policy_unverified` on read failure. The diagnostic names the cause and the clone when known. A verified Off record preserves legacy dispatch through a source outage; building a new brief still needs its usual source reads. Before rollback, drain or invalidate outstanding admissions and account for the older version's lack of this check.
 
 ## Versioned start result
 

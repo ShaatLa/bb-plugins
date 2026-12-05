@@ -16,7 +16,13 @@ const sourceResult = z.object({
   synced: z.object({ from: sha, to: sha }).nullable().optional(),
 });
 
-export type ProcessSource = { clonePath: string; branch: string; commit: string };
+export type ProcessSource = { clonePath: string; branch: string; commit: string; cardAdmissionRequired?: boolean };
+
+export class ProcessSourceError extends Error {
+  constructor(readonly state: string, message: string, readonly clonePath?: string | null, readonly branch?: string | null) {
+    super(message);
+  }
+}
 export type ResolveProcessSource = (projectId: string, options?: { signal?: AbortSignal; sync?: boolean }) => Promise<ProcessSource | null>;
 
 export function isProcessPath(path: string) {
@@ -33,9 +39,9 @@ export function createProcessSourceResolver(bb: BbPluginApi): ResolveProcessSour
     if (refusal) bb.log.warn(line);
     else bb.log.info(line);
   };
-  const refuse = (projectId: string, state: string, message: string): never => {
+  const refuse = (projectId: string, state: string, message: string, source?: z.infer<typeof sourceResult>): never => {
     log(projectId, `Project Instructions refused (${state})`, true);
-    throw new Error(message);
+    throw new ProcessSourceError(state, message, source?.clonePath, source?.branch);
   };
   return async (projectId, { signal, sync = false } = {}) => {
     // Leave room for the 50-second sync budget and Git process cleanup.
@@ -62,11 +68,11 @@ export function createProcessSourceResolver(bb: BbPluginApi): ResolveProcessSour
     }
     if (source.state !== "fresh") {
       const reason = source.reason ?? "check the process clone";
-      return refuse(projectId, source.state, `Project Instructions launch source is ${source.state}: ${reason}. Restore the configured process checkout and retry.`);
+      return refuse(projectId, source.state, `Project Instructions launch source is ${source.state}: ${reason}. Restore the configured process checkout and retry.`, source);
     }
     if (!source.enabled || !source.configured || !source.clonePath || !isAbsolute(source.clonePath) ||
       !source.branch || !isBuilderBranch(source.branch) || !source.head || source.head !== source.originHead) {
-      return refuse(projectId, "invalid_source", "Project Instructions returned an incomplete or unverified launch source. Check the source.get integration.");
+      return refuse(projectId, "invalid_source", "Project Instructions returned an incomplete or unverified launch source. Check the source.get integration.", source);
     }
     log(projectId, `Project Instructions ${source.clonePath} @ ${source.branch} ${source.head}`);
     return { clonePath: source.clonePath, branch: source.branch, commit: source.head };

@@ -34,7 +34,7 @@ async function setup(enabled = true, existing = false) {
     }
     for (const [projectId, patch] of Object.entries(groups)) await harness.behavior.callRpc("settings.write", { projectId, values: patch });
   };
-  return { setSettings, get harness() { return harness; }, check, mint, reload: async () => {
+  return { setSettings, get harness() { return harness; }, database: () => bb.storage.database(), check, mint, reload: async () => {
     ({ bb, harness } = await harness.lifecycle.reload(plugin));
     harness.sdk.stub("plugins.list", async () => ({ plugins: [] }));
   } };
@@ -537,4 +537,157 @@ it("queues the same owner notice for effective host and project catalog manager 
   }
   await vi.advanceTimersByTimeAsync(60_000);
   expect(notices).toHaveBeenCalledTimes(3);
+});
+
+it("blocks bare and old admissions for a verified card policy and persists its clone across restart", async () => {
+  const h = await setup();
+  const old = await h.mint();
+  const clonePath = await mkdtemp(join(tmpdir(), "spawn-card-policy-"));
+  cleanups.push(() => rm(clonePath, { recursive: true, force: true }));
+  const git = (...args: string[]) => execFileSync("git", args, { cwd: clonePath, encoding: "utf8", stdio: ["ignore", "pipe", "pipe"] }).trim();
+  git("init", "-b", "main");
+  git("config", "user.name", "Test");
+  git("config", "user.email", "test@example.test");
+  const writePolicy = async (required: boolean) => {
+    await writeFile(join(clonePath, "brief.md"), `---\n${JSON.stringify({
+      version: 1, title: "{card}", requireCardParentRole: required,
+    })}\n---\n{task}\n`);
+    git("add", "brief.md");
+    git("commit", "-m", "Set card policy");
+    return git("rev-parse", "HEAD");
+  };
+  let head = await writePolicy(true);
+  let state = "wrong_branch";
+  let busy = false;
+  const setSource = () => {
+    h.harness.sdk.stub("plugins.callRpc", async ({ method, input, outputSchema }: {
+      method: string; input: { attemptId: string }; outputSchema: { parse(value: unknown): unknown };
+    }) => {
+      if (method === "config.get") return outputSchema.parse({
+        projectId: "tracker_example", values: { sessionRoles: [{ key: "reader", label: "Reader" }] },
+      });
+      if (method === "activeCards.inspect.v1") return outputSchema.parse({
+        taskId: "task_example", bbProjectId: PROJECT, workBoardProjectId: "tracker_example",
+        status: "ok", admission: "off", limit: null, occupied: 0, revision: 0, verified: true,
+      });
+      if (method === "activeCards.reserve.v1") return outputSchema.parse({
+        taskId: "task_example", bbProjectId: PROJECT, workBoardProjectId: "tracker_example", attemptId: input.attemptId,
+        status: "off", revision: 0,
+      });
+      if (method === "taskThreadsAttach") return outputSchema.parse({ threadId: "thr_child" });
+      if (method !== "source.get" || busy) throw new Error("source unavailable");
+      return outputSchema.parse({ projectId: PROJECT, configured: true, enabled: true, clonePath, branch: "main",
+        head, originHead: head, state, reason: null, fetchedAt: null });
+    });
+    h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
+  };
+  setSource();
+  await h.setSettings({ method_proj_sample: "card", templateFile_proj_sample: "brief.md" });
+  await expect(h.mint()).rejects.toMatchObject({
+    code: "conflict", message: expect.stringContaining(`wrong_branch) in process clone ${clonePath}`),
+  });
+  state = "fresh";
+  await expect(h.mint()).rejects.toThrow("card_admission_required");
+  expect(await h.check({ input: { text: old.prompt } })).toEqual({
+    action: "reject",
+    message: "Spawn Gate (card_admission_required): This session needs a verified card admission. Ask the card's lead to start it.",
+  });
+  await h.setSettings({ templateFile_proj_sample: "" });
+  await expect(h.mint()).rejects.toMatchObject({
+    code: "conflict", message: expect.stringContaining("template_not_configured"),
+  });
+  await h.setSettings({ templateFile_proj_sample: "brief.md" });
+  await h.reload();
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
+  // The missing RPC has no clone path. Dispatch must report the durable path and hold.
+  expect(await h.check({ input: { text: old.prompt } })).toMatchObject({
+    action: "reject", message: expect.stringContaining(`unavailable) in process clone ${clonePath}`),
+  });
+  setSource();
+  const fakeCli = join(clonePath, "bb-fixture");
+  const card = { task: { id: "task_example", key: "EXA-1", status: "in_progress", archivedAt: null },
+    project: { id: "tracker_example", linkedBbProjectId: PROJECT, statuses: [{ id: "in_progress" }] },
+    dependencies: { blockedBy: [] } };
+  await writeFile(fakeCli, `#!/bin/sh\nprintf '%s' '${JSON.stringify(card)}'\n`, { mode: 0o755 });
+  vi.stubEnv("BB_CLI", fakeCli);
+  h.harness.sdk.stub("providers.models", async () => ({ models: [{ id: "example-model" }] }));
+  await h.setSettings({ modelTiers_proj_sample: { standard: "codex/example-model" } });
+  h.harness.sdk.stub("projects.get", async () => ({ id: PROJECT, sources: [] }));
+  h.harness.sdk.stub("providers.list", async () => []);
+  const spawn = vi.fn(async (_input: { prompt: string }) => makeThreadResponse({ id: "thr_child", projectId: PROJECT }));
+  h.harness.sdk.stub("threads.spawn", spawn);
+  const input = { projectId: PROJECT, parentThreadId: "thr_parent", args: [
+    "--card", "EXA-1", "--role", "reader", "--tier", "standard", "--effort", "medium", "--task", "Read the change",
+  ] };
+  h.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: "thr_parent", projectId: PROJECT, parentThreadId: null, environmentId: "env_example",
+  }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  state = "wrong_branch";
+  expect(await h.harness.behavior.callRpc("start.v2", input)).toMatchObject({
+    outcome: "refused", reasonCode: "card_policy_unverified", message: expect.stringContaining(clonePath),
+  });
+  state = "fresh";
+  expect(await h.harness.behavior.callRpc("start.v2", { ...input, dryRun: true })).toMatchObject({
+    outcome: "success", result: { dryRun: true },
+  });
+  expect(spawn).not.toHaveBeenCalled();
+  const scheduled = { ...input, workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf" };
+  const workBoard = { experimental_caller: { kind: "plugin", pluginId: "work-board" } } as const;
+  expect(await h.harness.behavior.callRpc("start.v2", scheduled, workBoard)).toMatchObject({
+    outcome: "success", result: { threadId: "thr_child" },
+  });
+  const prompt = spawn.mock.calls[0]![0].prompt;
+  const requestedExecution = { providerId: "codex", model: "example-model" };
+  const db = () => h.database();
+  const proofCount = () => db().prepare("SELECT COUNT(*) AS count FROM card_admission_proofs_v1").get();
+  expect(proofCount()).toEqual({ count: 1 });
+  await h.reload();
+  setSource();
+  const alteredProof = [
+    ["role", "executor", "reader"], ["parent", "thr_unrelated", "thr_parent"], ["card", "EXA-2", "EXA-1"],
+    ["attempt", "another-attempt", db().prepare("SELECT attempt FROM card_admission_proofs_v1").pluck().get()],
+    ["brief", "different-digest", db().prepare("SELECT brief FROM card_admission_proofs_v1").pluck().get()],
+  ] as const;
+  for (const [field, changed, original] of alteredProof) {
+    const update = db().prepare(`UPDATE card_admission_proofs_v1 SET ${field}=?`);
+    update.run(changed);
+    expect(await h.check({ requestedExecution, input: { text: prompt } })).toMatchObject({
+      action: "reject", message: expect.stringContaining("card_admission_required"),
+    });
+    expect(proofCount()).toEqual({ count: 1 });
+    update.run(original);
+  }
+  expect(db().prepare(`SELECT a.phase,a.child_id,p.project,p.card,p.role,p.parent,
+    (p.digest = a.token_digest) AS same_token, (p.brief = t.brief) AS same_brief
+    FROM card_admission_proofs_v1 p JOIN active_card_launches_v1 a ON a.local_id=p.local_id
+    JOIN tokens t ON t.digest=p.digest`).get()).toMatchObject({
+    phase: "attached", child_id: "thr_child", project: PROJECT, card: "EXA-1", role: "reader", parent: "thr_parent",
+    same_token: 1, same_brief: 1,
+  });
+  expect(await h.check({ requestedExecution, input: { text: prompt } })).toEqual({ action: "proceed" });
+  expect(proofCount()).toEqual({ count: 0 });
+  expect(await h.harness.behavior.callRpc("start.v2", scheduled, workBoard)).toMatchObject({
+    outcome: "success", result: { threadId: "thr_child" },
+  });
+  expect(spawn).toHaveBeenCalledTimes(1);
+  expect(await h.check({ thread: { id: "thr_other", projectId: PROJECT }, requestedExecution, input: { text: prompt } })).toMatchObject({
+    action: "reject", message: expect.stringContaining("card_admission_required"),
+  });
+  h.harness.sdk.stub("projects.get", async () => ({ id: PROJECT, sources: [] }));
+  h.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: "thr_parent", projectId: PROJECT, parentThreadId: null, environmentId: "env_example",
+  }));
+  h.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  h.harness.sdk.stub("providers.list", async () => []);
+  h.harness.sdk.stub("threads.spawn", spawn);
+  expect(await h.harness.behavior.callRpc("start.v2", input)).toMatchObject({ outcome: "success" });
+  expect(proofCount()).toEqual({ count: 1 });
+  db().prepare("UPDATE tokens SET expires=0 WHERE digest IN (SELECT digest FROM card_admission_proofs_v1)").run();
+  head = await writePolicy(false);
+  setSource();
+  await expect(h.mint()).resolves.toMatchObject({ token: expect.any(String) });
+  expect(proofCount()).toEqual({ count: 0 });
+  busy = true;
+  expect(await h.check({ thread: { id: "thr_legacy", projectId: PROJECT }, requestedExecution, input: { text: old.prompt } })).toEqual({ action: "proceed" });
 });

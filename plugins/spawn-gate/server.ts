@@ -1,9 +1,10 @@
-import { isCardParentRefusal, StartRefusal } from "./refusal";
+import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
+import { createCardEnrollment, createCardProofs } from "./card-admission";
 import { reconcileInput, reconcileOutput } from "./active-cards";
 import { createActiveCardRecovery } from "./active-card-recovery";
 import { createActiveCardLedger } from "./active-card-ledger";
 import { createHash, randomBytes } from "node:crypto";
-import { defineRpcContract, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
+import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { roleName } from "./card";
@@ -128,6 +129,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
   const ledger = createActiveCardLedger(db);
+  const enrollment = createCardEnrollment(db, resolveSource, policy);
+  const proofs = createCardProofs(db, ledger);
   const recovery = createActiveCardRecovery(bb, ledger);
   const requireWorkBoard = (caller: { kind: string; pluginId?: string }) => {
     if (caller.kind !== "plugin" || caller.pluginId !== "work-board") {
@@ -141,36 +144,44 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const removeTokenArm = db.prepare("DELETE FROM gate_token_arms WHERE digest = ?");
   const revoke = db.transaction((token: string) => {
     const digest = hash(token);
+    proofs.revoke(digest);
     removeToken.run(digest);
     removeTokenArm.run(digest);
   });
-  const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string) => {
-    const digest = hash(token);
+  const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string, cardRequired: boolean) => {
+    const digest = hash(token), briefDigest = hash(brief);
+    if (cardRequired && !proofs.matches(digest, project, parent, briefDigest, thread)) return "unverified_card";
     const result = db.prepare("DELETE FROM tokens WHERE digest = ? AND project = ? AND parent = ? AND brief = ? AND expires > ?")
-      .run(digest, project, parent, hash(brief), Date.now());
+      .run(digest, project, parent, briefDigest, Date.now());
     if (!result.changes) return false;
+    proofs.revoke(digest);
     ledger.consume(digest, thread);
     remember.run(thread);
     db.prepare("INSERT OR IGNORE INTO gate_admission_arms SELECT ?, arm FROM gate_token_arms WHERE digest = ?").run(thread, digest);
     removeTokenArm.run(digest);
     return true;
   });
-  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string) => {
-    const now = Date.now();
+  const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string, verifiedCardAdmission = false) => {
+    const now = Date.now(), briefDigest = hash(brief);
     db.prepare("DELETE FROM gate_token_arms WHERE digest IN (SELECT digest FROM tokens WHERE expires <= ?)").run(now);
+    proofs.expire(now);
     db.prepare("DELETE FROM tokens WHERE expires <= ?").run(now);
-    db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(digest, project, parent, hash(brief), expiresAt);
+    db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(digest, project, parent, briefDigest, expiresAt);
     if (activeCardAttemptId) ledger.linkToken(activeCardAttemptId, digest);
+    if (verifiedCardAdmission) {
+      if (!activeCardAttemptId) throw cardAdmissionRequired();
+      proofs.issue(digest, project, parent, briefDigest, activeCardAttemptId);
+    }
     if (experiment) db.prepare("INSERT INTO gate_token_arms VALUES (?, ?)").run(digest, experiment.arm);
   });
-  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId }: {
-    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string;
+  const mint = async ({ projectId, parentThreadId, brief, experiment, activeCardAttemptId, verifiedCardAdmission }: {
+    projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean;
   }, verifySource?: () => Promise<void>) => {
     const parent = await bb.sdk.threads.get({ threadId: parentThreadId });
     if (parent.projectId !== projectId) throw new Error("Use a parent thread in the requested project, or change projectId to match the parent");
     if (verifySource) await verifySource();
     const token = randomBytes(32).toString("hex"), expiresAt = Date.now() + policy(projectId).ttl;
-    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId);
+    insertToken(hash(token), projectId, parentThreadId, brief, expiresAt, experiment, activeCardAttemptId, verifiedCardAdmission);
     const lines = brief.split("\n");
     lines.splice(1, 0, `agent-admission v1 token=${token}`);
     return { token, expiresAt, prompt: lines.join("\n") };
@@ -251,7 +262,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const start = createStart(bb, mint, policy, revoke, metrics.record, resolveSource, async () => (await settings.get()).paceThreshold, ledger);
+  const start = createStart(bb, mint, policy, revoke, metrics.record, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger);
   registerWorkBoardOwnerTool(bb, profiles.managerTools);
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.
@@ -298,11 +309,20 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "config.set": configSet,
     mint: (input, context) => mint(input, async () => {
       const rules = policy(input.projectId);
-      const source = await resolveSource(input.projectId, { signal: context.experimental_signal, sync: true });
+      const source = await enrollment.resolve(input.projectId, { signal: context.experimental_signal, sync: true });
+      if (source?.cardAdmissionRequired) throw cardAdmissionRequired();
       if (rules.method === "instruction") await instructionText(rules, source, context.experimental_signal);
+    }).catch(error => {
+      if (error instanceof StartRefusal && isCardAdmissionRefusal(error)) {
+        throw new experimental_PluginRpcRefusal({
+          code: error.retryable ? "conflict" : "forbidden",
+          message: `${error.reasonCode}: ${error.message}`,
+        });
+      }
+      throw error;
     }),
     start: (input, context) => start(input, context.experimental_signal).catch(error => {
-      if (error instanceof StartRefusal && isCardParentRefusal(error)) {
+      if (error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
         // The uncapped Work Board scheduler recognizes the legacy Builder envelope as a definite refusal.
         throw new Error(`Builder refused: ${error.message} ${JSON.stringify({ reasonCode: error.reasonCode })}`);
       }
@@ -361,8 +381,23 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const lines = ctx.input.text.split("\n"), parent = ctx.parentThreadId, token = admission.exec(lines[1] ?? "")?.[1];
     const hasMarker = lines[1]?.startsWith("agent-admission ");
     lines.splice(1, 1);
-    if (parent && token && consume(token, ctx.project.id, parent, lines.join("\n"), ctx.thread.id))
-      return { action: "proceed" };
+    if (parent && token) {
+      let required: boolean;
+      try {
+        required = await enrollment.required(ctx.project.id);
+      } catch (error) {
+        if (!(error instanceof StartRefusal)) throw error;
+        metrics.record(ctx.project.id, "dispatch", error.reasonCode, { parentThreadId: parent });
+        return { action: "reject", message: `Spawn Gate (${error.reasonCode}): ${error.message}` };
+      }
+      const result = consume(token, ctx.project.id, parent, lines.join("\n"), ctx.thread.id, required);
+      if (result === true) return { action: "proceed" };
+      if (result === "unverified_card") {
+        const error = cardAdmissionRequired();
+        metrics.record(ctx.project.id, "dispatch", error.reasonCode, { parentThreadId: parent });
+        return { action: "reject", message: `Spawn Gate (${error.reasonCode}): ${error.message}` };
+      }
+    }
     metrics.record(ctx.project.id, "dispatch", hasMarker ? "invalid_admission" : "missing_admission", { parentThreadId: ctx.parentThreadId });
     bb.log.info(`Rejected start ${ctx.thread.id} in ${ctx.project.id} (${ctx.thread.providerId}, ${ctx.initiator})`);
     const problem = !parent ? "Choose a parent thread in this project." : hasMarker
