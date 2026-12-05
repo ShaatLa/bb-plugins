@@ -2,7 +2,7 @@ import { dockerHealthReasons } from "../docker-health.js";
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText, voidedRuns,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
@@ -131,7 +131,7 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
 }
 export { voidedRuns };
 export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
-  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, reasons: {}, byHost: {}, avoidableByThread: [], outsidePaths: [] };
+  const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, localReasonByHost: Object.create(null), reasons: {}, byHost: {}, avoidableByThread: [], outsidePaths: [] };
   const threads = new Map<string, PlacementSummary["avoidableByThread"][number]>();
   const paths = new Map<string, PlacementSummary["outsidePaths"][number]>();
   const diagnosticCounts = new Map<string, { trigger: NonNullable<AuditEvent["trigger"]>; pathClass: NonNullable<AuditEvent["pathClass"]>; runs: number }>();
@@ -165,7 +165,13 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
       if (previous) previous.runs++;
       else gitCounts.set(key, { ...row, runs: 1 });
     }
-    if (e.avoidable) {
+    const acceptedReason = acceptedLocalReason(e);
+    if (e.placement === "local" && acceptedReason) {
+      const byReason = summary.localReasonByHost[e.hostId] ??= Object.create(null);
+      increment(byReason, acceptedReason);
+    }
+    const avoidable = isAvoidablePlace(e);
+    if (avoidable) {
       summary.avoidable++;
       summary.avoidableByHost[e.hostId] = (summary.avoidableByHost[e.hostId] ?? 0) + 1;
       const threadId = e.threadId ?? null;
@@ -183,8 +189,8 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
       const row = { hostId: e.hostId, threadId: e.threadId ?? null, trigger, pathClass };
       const key = JSON.stringify(row);
       const previous = paths.get(key);
-      if (previous) { previous.runs++; previous.avoidable += Number(Boolean(e.avoidable)); }
-      else paths.set(key, { ...row, runs: 1, avoidable: Number(Boolean(e.avoidable)) });
+      if (previous) { previous.runs++; previous.avoidable += Number(avoidable); }
+      else paths.set(key, { ...row, runs: 1, avoidable: Number(avoidable) });
     }
     summary.hosts[e.hostId] = (summary.hosts[e.hostId] ?? 0) + 1;
     summary.reasons[e.placeReason] = (summary.reasons[e.placeReason] ?? 0) + 1;
@@ -233,7 +239,7 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
     gates: Object.fromEntries(hosts.map(host => [host, Object.hasOwn(state.hosts, host) ? state.hosts[host].gate : emptyGate()])),
     ports: state.ports.filter(p => hosts.includes(p.hostId)),
     // Every retained event (at most 50): the page keeps its 15 lines after dropping bookkeeping.
-    audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").sort((a, b) => b.at - a.at || b.seq - a.seq),
+    audit: logSince(state, typeof hostId === "string" ? { hostId } : {}).filter(e => e.type !== "gate").map(visiblePlaceEvent).sort((a, b) => b.at - a.at || b.seq - a.seq),
   });
 }
 
@@ -338,7 +344,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   };
   /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
   const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use) => {
-    const spare = !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
+    const spare = (use && acceptedLocalReason(use)) || !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
     const placementShadow = reason === "not-git" ? "needs-git"
       : reason === "outside-path" ? "needs-input"
       : !use?.commandName ? "needs-transport"
@@ -793,7 +799,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         if (first) break;
         const summary = placementSummary(input.events, since, ctx.now + 1, voidedRuns(input.events));
         const voided = voidedRuns(input.events);
-        const avoidable = input.events.filter(e => e.type === "place" && e.avoidable && e.at >= since && e.at <= ctx.now && !(e.useId && voided.has(e.useId)));
+        const avoidable = input.events.filter(e => isAvoidablePlace(e) && e.at >= since && e.at <= ctx.now && !(e.useId && voided.has(e.useId)));
         const clocks = input.events.filter(e => e.type === "clock-resync" && e.at >= since && e.at <= ctx.now && e.clock && QUIET_CLOCK.has(e.clock.result));
         if (!summary.total && !clocks.length) break;
         const count = <T>(items: T[], key: (item: T) => string) => [...items.reduce((m, item) => m.set(key(item), (m.get(key(item)) ?? 0) + 1), new Map<string, number>())].sort((a, b) => b[1] - a[1]);

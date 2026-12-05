@@ -924,15 +924,18 @@ describe("heavy run placement", () => {
     expect(h.state.leases[0]).toMatchObject({ placement: "remote", placeReason: "preferred", preferHost: "r" });
     expect(remoteRun.effects.filter(e => e.type === "audit" && e.event.type === "grant")).toMatchObject([{ event: { placement: "remote" } }]);
     const flag = queued(h, "b", { why: "flag", localReason: "canvas-replay", commandName: "check" });
-    expect(places(flag)).toMatchObject([{ localReason: "canvas-replay", commandName: "check", hostId: "h", placement: "local", placeReason: "flag", avoidable: true, job: "b suite", preferFree: 1 }]);
-    expect(alerts(flag)).toHaveLength(1);
-    expect(rendered(alerts(flag)[0])).toContain("had 1 free heavy slot");
+    expect(places(flag)).toMatchObject([{ localReason: "canvas-replay", commandName: "check", hostId: "h", placement: "local", placeReason: "flag" }]);
+    for (const field of ["avoidable", "job", "preferFree"]) expect(places(flag)[0]).not.toHaveProperty(field);
+    expect(alerts(flag)).toHaveLength(0);
     const plain = queued(h, "p", {}, () => h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute }));
     expect(places(plain)).toEqual([expect.objectContaining({ placeReason: "direct", leaseId: expect.any(String), avoidable: true })]);
     expect(places(plain)[0].useId).toBeUndefined();
     const held = acquire(h, "p", { place: "auto" });
     expect(places(held)).toMatchObject([{ placeReason: "held-lease", avoidable: true }]);
-    expect(places(acquire(h, "p", { place: "local", why: "outside-path" }))).toMatchObject([{ placeReason: "outside-path" }]);
+    const fallback = acquire(h, "p", { place: "local", why: "outside-path", localReason: "owner-preview", localReasonStatus: "accepted" });
+    expect(places(fallback)).toMatchObject([{ placeReason: "outside-path", localReason: "owner-preview" }]);
+    expect(places(fallback)[0]).not.toHaveProperty("avoidable");
+    expect(alerts(fallback)).toHaveLength(0);
     // A second run of a wrapper lease joins it: held-lease, but its root cause was already reported.
     const joined = acquire(h, "b", { place: "auto", commandName: "second" });
     expect(places(joined)).toMatchObject([{ placeReason: "held-lease", commandName: "second", leaseId: places(flag)[0].leaseId }]);
@@ -942,7 +945,7 @@ describe("heavy run placement", () => {
     expect(alerts(joined)).toHaveLength(0);
     // Every place counts once; grants are descriptive only.
     const summary = placementSummary(h.state.audit, 0, h.now + 1, voidedRuns(h.state.audit));
-    expect(summary).toMatchObject({ total: 6, hosts: { r: 1, h: 5 }, avoidable: 4, avoidableByHost: { h: 4 }, byHost: { h: { flag: 1, direct: 1, "held-lease": 2, "outside-path": 1 } } });
+    expect(summary).toMatchObject({ total: 6, hosts: { r: 1, h: 5 }, avoidable: 2, avoidableByHost: { h: 2 }, localReasonByHost: { h: { "canvas-replay": 1, "owner-preview": 1 } }, byHost: { h: { flag: 1, direct: 1, "held-lease": 2, "outside-path": 1 } } });
   });
 
   it("keeps an allowed override reason when the preferred host cannot take the run", () => {
@@ -989,6 +992,39 @@ describe("heavy run placement", () => {
       localReasonStatus: { accepted: 1 },
       shadow: { "needs-input": 1, unknown: 3 },
       outcomes: { "exit:0": 1, unknown: 3 },
+    });
+  });
+
+  it("excludes accepted reasons from historical counts and minutes per use", () => {
+    const run = (seq: number, extra: Partial<AuditEvent> = {}): AuditEvent => ({
+      seq, at: 10, type: "place", leaseId: "lease-1", useId: `use-${seq}`, timed: true,
+      hostId: "h", placement: "local", placeReason: "outside-path", avoidable: true, ...extra,
+    });
+    const recorded = [
+      run(1, { localReason: "canvas-replay" }),
+      run(2, { placeReason: "held-lease" }),
+      run(3, { localReasonStatus: "rejected" }),
+      run(4, { leaseId: "lease-2", placement: "remote", hostId: "r", localReason: "same-machine-timing", localReasonStatus: "accepted" }),
+      run(5, { localReason: "owner-preview", localReasonStatus: "accepted", retryOf: "use-1" }),
+    ];
+    const ended = recorded.map(e => ({ ...e, type: "place-end" as const, seq: e.seq + 10, at: 70 }));
+    const events = [...recorded, ...ended];
+    const h = setup();
+    h.state.audit = recorded;
+    const visible = statusSnapshot(h.state, { now: h.now, settings: h.settings }).audit;
+    expect(visible.find(e => e.useId === "use-1")).not.toHaveProperty("avoidable");
+    expect(visible.find(e => e.useId === "use-2")).toMatchObject({ avoidable: true });
+    expect(recorded[0]).toMatchObject({ avoidable: true });
+    expect(placementSummary(events, 0, 100, new Set())).toMatchObject({
+      total: 5, avoidable: 2, avoidableByHost: { h: 2 },
+      localReasonByHost: { h: { "canvas-replay": 1, "owner-preview": 1 } },
+      outsidePaths: [{ hostId: "h", runs: 3, avoidable: 1 }, { hostId: "r", runs: 1, avoidable: 0 }],
+    });
+    expect(placementSummary(events, 0, 100, voidedRuns(events)).localReasonByHost).toEqual({ h: { "owner-preview": 1 } });
+    expect(placementTime(events, [], 0, 100, 100)).toMatchObject({
+      slotMs: 120, slotMsByHost: { h: 60, r: 60 },
+      avoidableSlotMs: 30, avoidableSlotMsByHost: { h: 30 },
+      avoidableByPath: [{ hostId: "h", slotMs: 15 }],
     });
   });
 
@@ -1050,7 +1086,7 @@ describe("heavy run placement", () => {
     h.now += 86_400_000;
     const events = [
       at(1, { hostId: "h", placeReason: "flag", avoidable: true, job: "persistence shard", preferFree: 2, useId: "use-1" }),
-      at(2, { hostId: "h", placeReason: "flag", avoidable: true, job: "persistence shard", preferFree: 4, useId: "use-2" }),
+      at(2, { hostId: "h", placeReason: "flag", avoidable: true, job: "owner preview", preferFree: 4, useId: "use-2", localReason: "owner-preview" }),
       at(3, { hostId: "h", placeReason: "direct", avoidable: true, job: "design review", preferFree: 1 }),
       at(4, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-3" }),
       at(5, { hostId: "r", placement: "remote", placeReason: "preferred", useId: "use-4" }),
@@ -1062,9 +1098,10 @@ describe("heavy run placement", () => {
     const text = rendered(digests(sent)[0]);
     expect(digests(sent)).toHaveLength(1);
     expect(text).toContain("`h` 4 (80%) · `r` 1 (20%)");
-    expect(text).toContain("4 of 5: flag 2, direct 1, docker-clock 1");
-    expect(text).toContain("persistence shard ×2; design review ×1; retried ×1");
-    expect(text).toContain("1–4 free heavy slots at those runs");
+    expect(text).toContain("3 of 5: flag 1, direct 1, docker-clock 1");
+    expect(text).toContain("persistence shard ×1; design review ×1; retried ×1");
+    expect(text).toContain("1–3 free heavy slots at those runs");
+    expect(text).not.toContain("owner preview");
     expect(text).toContain("`r` synced 1");
     expect(text).not.toContain("failed");
     expect(h.state.audit.at(-1)).toMatchObject({ type: "placement-digest", hostId: "h" });

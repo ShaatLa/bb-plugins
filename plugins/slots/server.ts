@@ -9,7 +9,7 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
 import { apply, capacityFor, deviceList, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
@@ -511,7 +511,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           time: placementTime(events, state.leases, since, until, now),
         } };
       }
-      if (method === "log") return { ok: true, data: { events: await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId) } };
+      if (method === "log") return { ok: true, data: { events: (await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId)).map(visiblePlaceEvent) } };
       if (method === "gate" || method === "grant") await sample(method === "grant");
       if (method === "transfer") {
         const target = await localThread(p.toThreadId);

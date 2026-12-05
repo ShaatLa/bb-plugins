@@ -19,7 +19,8 @@ run on another configured machine. `--anywhere` permits placement there.
 Set the native `preferHost` setting to a configured host ID to try it first for portable heavy runs.
 For heavy jobs, `--local --local-reason <reason>` keeps the run here with
 `canvas-replay` (unchanged replay requiring a local lease) or
-`same-machine-timing` (same-machine timing comparison). With a missing or unknown reason, the project
+`same-machine-timing` (same-machine timing comparison), or `owner-preview`
+(localhost product-preview preflight). With a missing or unknown reason, the project
 policy applies and Slots logs a diagnostic. Run portable suites, type checks,
 and builds with the default policy.
 Use `--needs go,docker,chrome,playwright,node,bun` to require installed tools.
@@ -47,8 +48,11 @@ included), so reports, screenshots, coverage and build output need no `--local`.
 
 Slots records where each heavy run went and why (`bb slots status`, `bb slots placement`). A run kept on this Mac for an avoidable reason (`--local`, a plain lease, an output path outside the worktree, a held lease) while the preferred host had room is counted in the manager's daily digest, so drop `--local` and keep outputs inside the worktree for portable work.
 For an accepted override reason and executable basename, read `place` events
-with `bb slots log --json`. A missing field means unknown. An accepted reason
-can still count as avoidable. For this Mac's share, use
+with `bb slots log --json`. Accepted reasons are excluded from avoidable counts,
+minutes and alerts. Retained events without a recorded reason keep their
+original classification. Count accepted local reasons with
+`localReasonByHost[hostId][reason]` in `bb slots placement --json`.
+For this Mac's avoidable share, use
 `avoidableByHost[localHostId] / hosts[localHostId]` from `bb slots placement --json`
 with `localHostId` from status, a present `avoidableByHost` map and a nonzero denominator.
 A file you edited here during the run is kept and reported (`kept your local

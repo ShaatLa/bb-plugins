@@ -136,6 +136,7 @@ For a heavy run, pass `--local --local-reason <reason>` with one of these values
 
 - `canvas-replay` for an unchanged replay that requires a local lease.
 - `same-machine-timing` for timings that must be measured on the same machine.
+- `owner-preview` for a product-preview preflight served on this Mac via localhost.
 
 With a missing or unknown reason, the run uses the project's placement policy. Slots
 writes a diagnostic to stderr and records `local-override-ignored` in `bb slots log`.
@@ -205,7 +206,8 @@ results go into the daily digest.
 lease, and each lease granted through `request` without a use. It carries
 `placement` (`local` or `remote`, relative to the thread's machine), `placeReason`,
 the `preferHost` in force, `useId` or the lease, and `avoidable: true` when the
-reason could change and the preferred host had room (connected, tools, open check,
+run has no accepted local override, its placement reason could change and the
+preferred host had room (connected, tools, open check,
 a free slot, no queued local model). Reasons:
 
 | Reason | Meaning |
@@ -269,9 +271,13 @@ dots or hyphens. When a command starts with `env` or `sh`, that is the name
 reported. Arguments, paths and environment are omitted. Missing metadata in old events or calls without
 metadata means unknown. The wrapper uses the installed package version as
 before, and the command field is internal to the CLI wrapper transport.
-An allowed local override can still count as avoidable when the preferred
-host had room. The summary uses the original `avoidable` flag even for older
-events.
+Runs with an accepted local reason are excluded from avoidable counts,
+slot-minutes and alerts. Use `localReasonByHost[hostId][reason]` in
+`bb slots placement --json` to count these local runs by physical host and reason.
+A use that joins a lease is counted using its own reason. Remote runs are
+excluded from this breakdown. Reports apply the same definition to retained
+events without rewriting the audit files. Events that lack the accepted reason,
+including events from before 0.27.0, keep their original classification.
 
 Avoidable runs also record their `job` and the preferred host's free slots
 (`preferFree`). The observer gets one `placement-digest` a day (on by default),

@@ -71,7 +71,7 @@ interface PlacementEvidence extends PathEvidence {
 }
 type PathCategory = Required<PathEvidence>;
 /** Justifications callers can give for a heavy placement override. */
-export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing"];
+export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing", "owner-preview"];
 /** Placement reasons slots-run passes to acquire as `why`. */
 export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];
@@ -155,6 +155,19 @@ export interface AuditEvent extends PlacementEvidence {
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
+/** Older servers stored only accepted reasons, before adding the status field. */
+export function acceptedLocalReason(run: Pick<AuditEvent, "localReason" | "localReasonStatus">): string | undefined {
+  return run.localReason && (run.localReasonStatus === undefined || run.localReasonStatus === "accepted")
+    ? run.localReason : undefined;
+}
+export function isAvoidablePlace(event: AuditEvent): boolean {
+  return event.type === "place" && event.avoidable === true && !acceptedLocalReason(event);
+}
+export function visiblePlaceEvent(event: AuditEvent): AuditEvent {
+  if (event.type !== "place" || !acceptedLocalReason(event)) return event;
+  const { avoidable: _avoidable, preferFree: _preferFree, ...visible } = event;
+  return visible;
+}
 export interface PlacementTime {
   slotMs: number;
   avoidableSlotMs: number;
@@ -169,6 +182,8 @@ export interface PlacementTime {
 export interface PlacementSummary {
   since: number; until: number; total: number; avoidable: number;
   hosts: Record<string, number>; avoidableByHost: Record<string, number>; reasons: Partial<Record<PlaceReason, number>>; byHost: Record<string, Partial<Record<PlaceReason, number>>>;
+  /** Local heavy runs grouped by physical host and the reason accepted for that use. */
+  localReasonByHost: Record<string, Record<string, number>>;
   /** Avoidable run counts by physical host, thread and placement reason. */
   avoidableByThread: { hostId: string; threadId: string | null; reason: PlaceReason; runs: number }[];
   outsidePaths: ({ hostId: string; threadId: string | null; runs: number; avoidable: number } & PathCategory)[];

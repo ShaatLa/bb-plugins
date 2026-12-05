@@ -1090,7 +1090,7 @@ it("requires a reason to override heavy placement and audits refusals separately
     await release();
   }
   const help = await h.harness.behavior.runCli(["acquire", "--help"]);
-  expect(help.stdout).toContain("canvas-replay, same-machine-timing");
+  expect(help.stdout).toContain("canvas-replay, same-machine-timing, owner-preview");
   expect(help.stdout).not.toContain("local-dependency");
 
   for (const localReason of ["canvas-replay", "same-machine-timing"]) {
@@ -1124,6 +1124,37 @@ it("requires a reason to override heavy placement and audits refusals separately
   const audit = await h.harness.behavior.runCli(["log", "--limit", "100"]);
   expect(audit.stdout?.match(/local-override-ignored/g)).toHaveLength(6);
   expect(audit.stdout).not.toContain("place local · flag");
+});
+
+it("accepts owner-preview through the CLI and normalizes retained placement without rewriting it", async () => {
+  const h = await setup();
+  const lease = await h.grant("a");
+  const result = await h.harness.behavior.runCli([
+    "acquire", "--wrapper-version", slotsVersion, "--pool", "heavy", "--est", "1m",
+    "--job", "preview preflight", "--local", "--local-reason", "owner-preview", "--json",
+  ], { threadId: "a" });
+  expect(result.exitCode).toBe(0);
+  expect(JSON.parse(result.stdout!)).toMatchObject({ ok: true, data: { lease: { id: lease.id, hostId: "local" } } });
+  const retained = {
+    seq: 10_000, at: h.runtime.now(), type: "place" as const, pool: "heavy" as const,
+    hostId: "local", threadId: "a", placement: "local" as const, placeReason: "outside-path" as const,
+    localReason: "canvas-replay", avoidable: true as const, preferFree: 1,
+  };
+  await h.runtime.store.audit(retained);
+  const auditFile = join(h.path, new Date(retained.at).toISOString().slice(0, 10) + ".jsonl");
+  const before = await readFile(auditFile, "utf8");
+  const run = (args: string[]) => h.harness.behavior.runCli(args);
+  const audit = JSON.parse((await run(["log", "--json"])).stdout!).data.events;
+  expect(audit.find((e: { seq: number }) => e.seq === retained.seq)).toMatchObject({ localReason: "canvas-replay", placeReason: "outside-path" });
+  expect(audit.find((e: { seq: number }) => e.seq === retained.seq)).not.toHaveProperty("avoidable");
+  expect(audit.find((e: { seq: number }) => e.seq === retained.seq)).not.toHaveProperty("preferFree");
+  expect((await run(["log"])).stdout).not.toContain("local outside-path avoidable");
+  const placement = JSON.parse((await run([
+    "placement", "--json", "--since", new Date(retained.at - 60_000).toISOString(),
+    "--until", new Date(retained.at + 1).toISOString(),
+  ])).stdout!).data;
+  expect(placement).toMatchObject({ avoidable: 0, localReasonByHost: { local: { "canvas-replay": 1, "owner-preview": 1 } } });
+  expect(await readFile(auditFile, "utf8")).toBe(before);
 });
 
 it("distinguishes a missing local flag reason from a fallback without a flag", async () => {

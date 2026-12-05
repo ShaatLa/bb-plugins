@@ -1,4 +1,4 @@
-import type { AuditEvent, Lease, PlacementTime } from "./contract.js";
+import { isAvoidablePlace, type AuditEvent, type Lease, type PlacementTime } from "./contract.js";
 
 const runId = (leaseId: string, useId?: string) => useId ?? leaseId;
 type Boundary = { at: number; start: boolean; event: AuditEvent };
@@ -57,7 +57,7 @@ export function placementTime(events: AuditEvent[], leases: Lease[], since: numb
           const hostId = run.hostId!;
           byHost.set(hostId, (byHost.get(hostId) ?? 0) + share);
           slotMs += share;
-          if (!run.avoidable || !share) continue;
+          if (!isAvoidablePlace(run) || !share) continue;
           avoidableSlotMs += share;
           avoidableByHost.set(hostId, (avoidableByHost.get(hostId) ?? 0) + share);
 
