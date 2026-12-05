@@ -3,7 +3,9 @@ import { describe, expect, it } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { tasksRpcContract } from "./contract";
-import { assertNoSecrets, SecretDetectedError } from "./secret-guard";
+import { createPlanStore } from "../plans/store";
+import { createStructuredStore } from "../structured/store";
+import { assertNoSecrets, assertNoSecretsInValue, SecretDetectedError } from "./secret-guard";
 
 // Synthetic fixtures are assembled to avoid storing token-shaped strings in source.
 const token = (prefix: string, length: number) => prefix + "a".repeat(length);
@@ -79,6 +81,73 @@ describe("write-time secret guard", () => {
       expect(harness.realtimeSignals).toEqual([]);
       expect(harness.sdk.calls).toEqual([]);
       expect(store.tasks.updateTask(task.id, { description: "Credentials removed" }).description).toBe("Credentials removed");
+    } finally {
+      await harness.dispose();
+    }
+  });
+});
+
+describe("classes of the board snapshot checker", () => {
+  const jwtHeader = Buffer.from('{"alg":"none"}').toString("base64url");
+  const named: [string, string, string][] = [
+    ["generic-credential", "to" + "ken=" + "z".repeat(14), "generic-credential"],
+    ["header-decoded JWT candidate", [jwtHeader, Buffer.from("{}").toString("base64url"), "s".repeat(32)].join("."), "jwt"],
+    ["AWS key id with a 40-character secret", "AK" + "IA" + "Q".repeat(16) + " " + "h".repeat(40), "AWS access key"],
+    ["sk-admin-", "sk-" + "admin-" + "x".repeat(30), "OpenAI admin key"],
+  ];
+  it.each(named)("refuses %s, names the class and field, tells how to rephrase, never echoes", (_label, value, cls) => {
+    try { assertNoSecrets(`Context ${value} end`, "comment body"); expect.fail("expected a refusal"); }
+    catch (error) {
+      const message = (error as Error).message;
+      expect(error).toBeInstanceOf(SecretDetectedError);
+      expect(error).toMatchObject({ field: "comment body", name: "SecretDetectedError" });
+      expect(message).toContain("comment body");
+      expect(message).toContain(cls);
+      expect(message).toMatch(/placeholder|non-secret identifier/);
+      expect(message).not.toContain(value);
+    }
+  });
+  it("keeps authorization wording possible without the value, and does not accept the value after a label", () => {
+    expect(() => assertNoSecrets("authorization: <reference>, role authorization wbsr_<id>", "comment body")).not.toThrow();
+    expect(() => assertNoSecrets("to" + "ken: wbsr_" + "a".repeat(30), "comment body")).toThrow(/generic-credential/);
+    expect(() => assertNoSecrets("a".repeat(40) + " " + "0123456789abcdef".repeat(4), "comment body")).not.toThrow();
+  });
+  it("scans object keys and decoded strings", () => {
+    expect(() => assertNoSecretsInValue({ ["to" + "ken=" + "z".repeat(14)]: 1 }, "evidence")).toThrow(/generic-credential/);
+    expect(() => assertNoSecretsInValue({ nested: [{ note: "AK" + "IA" + "Q".repeat(16) }] }, "evidence")).toThrow(/AWS access key/);
+  });
+
+  it("refuses at the plan, question, comment, label and project boundaries without writing", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    try {
+      const project = store.tasks.createProject({ name: "Guard", prefix: "GRD", color: "blue" });
+      store.tasks.updateProject(project.id, { planning: "optional" });
+      const task = store.tasks.createTask({ projectId: project.id, title: "Safe task" });
+      const plans = createPlanStore(bb.storage.database(), store.tasks);
+      const structured = createStructuredStore(bb, store).handlers;
+      const bad = "to" + "ken=" + "z".repeat(14);
+      expect(() => plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: `# Plan\n${bad}\n`, summary: "x", author: { kind: "person", threadId: null, name: "Owner" } })).toThrow(/plan: detected generic-credential/);
+      expect(plans.get(task.id)).toBeNull();
+      await expect(structured.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: bad, steps: [], options: ["A", "B"], mode: "single" })).rejects.toThrow(/question: detected generic-credential/);
+      const { question } = await structured.createQuestion({ taskId: task.id, kind: "decision", askedByThread: null, prompt: "Which?", steps: [], options: ["A", "B"], mode: "single", allowOther: true });
+      await expect(structured.answerQuestion({ questionId: question.id, revision: question.revision, selectedOptionIds: [], answerText: bad, authorName: "Owner" })).rejects.toThrow(/detected generic-credential/);
+      expect(store.tasks.createComment({ taskId: task.id, kind: "user", authorName: "Owner", body: "ok" }).body).toBe("ok");
+      const comments = store.tasks.listComments(task.id).length;
+      expect(() => store.tasks.createComment({ taskId: task.id, kind: "user", authorName: bad, body: "ok" })).toThrow(/comment author/);
+      expect(store.tasks.listComments(task.id)).toHaveLength(comments);
+      const labels = store.tasks.listLabels(project.id);
+      expect(() => store.tasks.createLabel({ projectId: project.id, name: bad, color: "red" })).toThrow(/label name/);
+      expect(store.tasks.listLabels(project.id)).toEqual(labels);
+      expect(() => store.tasks.updateProject(project.id, { name: bad })).toThrow(/project name/);
+      expect(store.tasks.getProject(project.id)!.name).toBe("Guard");
+      const folder = store.tasks.createFolder({ name: "Safe folder" });
+      expect(() => store.tasks.createFolder({ name: bad })).toThrow(/folder name/);
+      expect(() => store.tasks.updateFolder(folder.id, { name: bad })).toThrow(/folder name/);
+      expect(store.tasks.listFolders()).toEqual([folder]);
+      expect(() => store.tasks.createProject({ name: bad, prefix: "BAD", color: "blue" })).toThrow(/project name/);
+      expect(store.tasks.listProjects().map((entry) => entry.prefix)).toEqual(["GRD"]);
     } finally {
       await harness.dispose();
     }

@@ -1,3 +1,4 @@
+import { safeDisplayName } from "../shared/secret-guard";
 import { assertSessionDeliverable, isDefiniteSendFailure, notifyThread, withPluginHeader } from "../steer";
 import { admitRole, readFactsIfLimited, reserveSlot, settle } from "../active-limit/admission";
 import { slotMarker, type Reservation } from "../active-limit/store";
@@ -339,7 +340,8 @@ export function createSystemComment(
     taskId: input.taskId,
     kind: "system",
     authorName: SYSTEM_AUTHOR_NAME,
-    presetName: input.presetName,
+    // A preset name, like a thread title in a body, is host-supplied display text: a value the guard refuses must not stop the attach or the note.
+    presetName: safeDisplayName(input.presetName),
     threadId: input.threadId,
     body: input.body,
   });
@@ -517,7 +519,7 @@ export async function dispatchToTarget(
       taskId: task.id,
       presetName: target.name,
       threadId: thread.id,
-      body: `Dispatched to ${target.name}`,
+      body: `Dispatched to ${safeDisplayName(target.name)}`,
     });
     lateClosure = snapshotLateLink(store.tasks, task.id, attached, true, "delegate_spawn");
     return attached;
@@ -665,7 +667,7 @@ export async function recordExistingDispatch(
       taskId: task.id,
       presetName: "Existing thread",
       threadId: thread.id,
-      body: `Dispatched to existing thread ${thread.title ?? thread.titleFallback ?? thread.id}`,
+      body: `Dispatched to existing thread ${safeDisplayName(thread.title ?? thread.titleFallback ?? thread.id)}`,
     });
     lateClosure = snapshotLateLink(store.tasks, task.id, link, false, "delegate_existing");
   });

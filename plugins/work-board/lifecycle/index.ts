@@ -1,3 +1,4 @@
+import { safeDisplayName } from "../shared/secret-guard";
 import { workerAttachmentSql } from "../activity/qualification";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { publishCommentsChanged, type TasksApiStore } from "../api";
@@ -45,7 +46,7 @@ function statusCommentBody(
 ): string {
   const outcome =
     liveStatus === "completed" ? "completed — final message posted" : "failed";
-  return `Thread "${thread.title}" ${outcome} · ${thread.threadId}`;
+  return `Thread "${safeDisplayName(thread.title)}" ${outcome} · ${thread.threadId}`;
 }
 
 function sdkErrorCode(error: unknown): string | undefined {

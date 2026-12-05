@@ -6,6 +6,10 @@ import { tasksRpcContract } from "../shared/contract";
 import { registerTasksCli } from "../cli";
 import { registerLifecycle } from ".";
 import { attachNamedTaskThread, discoverRunningTaskThreads } from "./discovery";
+import { archiveTaskSchema } from "../archive/contract";
+import { captureProject, restoreProject } from "../archive/storage";
+import { createSystemComment } from "../delegate";
+import { safeDisplayName, WITHHELD_NAME } from "../shared/secret-guard";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -215,3 +219,38 @@ it("includes the discovered link and its explanation on the first CLI show", asy
     comments: [{ body: expect.stringContaining("automatic: title references") }],
   });
 });
+
+it("exports a neutral label for a secret-like session title and preset while the local link keeps them, and restores it", () => {
+  const f = setup();
+  const bad = "to" + "ken=" + "z".repeat(14);
+  const clean = store2(f, "Clean title");
+  // A real attach by title: the title is bb's, it names the card and carries the unsafe text.
+  attachNamedTaskThread(f.bb, f.store, { ...f.thread, title: `${f.task.key} ${bad}` });
+  const link = f.store.tasks.listTaskThreads(f.task.id)[0]!;
+  f.bb.storage.database().prepare("UPDATE task_threads SET preset_name = ?, role = 'executor' WHERE id = ?").run(bad, link.id);
+  const local = f.store.tasks.listTaskThreads(f.task.id)[0]!;
+  expect(local).toMatchObject({ title: `${f.task.key} ${bad}`, presetName: bad, role: "executor" });
+  // The same display text reaches a system comment: the write neither fails nor stores it.
+  createSystemComment(f.store.tasks, { taskId: f.task.id, presetName: bad, threadId: link.threadId, body: "Dispatched to existing thread " + safeName(bad) });
+
+  const capture = captureProject(f.bb, f.store, f.project.id);
+  const exported = capture.records.find((record) => record.task.id === f.task.id)!.threads[0]!;
+  expect(exported).toEqual({ ...local, title: WITHHELD_NAME, presetName: WITHHELD_NAME });
+  expect(JSON.stringify(capture)).not.toContain(bad);
+  expect(capture.records.find((record) => record.task.id === clean.id)!.threads[0]).toMatchObject({ title: "Clean title", presetName: "Attached" });
+  expect(f.store.tasks.listTaskThreads(f.task.id)[0]).toEqual(local);
+  expect(f.store.tasks.listComments(f.task.id).some((comment) => comment.presetName === WITHHELD_NAME)).toBe(true);
+
+  const target = createFakePluginHost({ pluginId: "work-board" });
+  hosts.push(target);
+  const targetStore = createStore(target.bb);
+  restoreProject(target.bb, targetStore, { manifest: capture.manifest, records: capture.records.map((record) => archiveTaskSchema.parse(record)) }, new Map(), false);
+  expect(targetStore.tasks.listTaskThreads(f.task.id)[0]).toMatchObject({ id: local.id, taskId: local.taskId, threadId: local.threadId, role: "executor", title: WITHHELD_NAME });
+});
+
+function store2(f: ReturnType<typeof setup>, title: string) {
+  const task = f.store.tasks.createTask({ projectId: f.project.id, title: "Other card", status: "in_progress" });
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_clean", title, presetName: "Attached", liveStatus: "working" });
+  return task;
+}
+const safeName = (text: string) => safeDisplayName(text);

@@ -7,6 +7,7 @@ import { createGitSyncStore } from "../git-sync/store";
 import { prLinkSchema } from "../shared/git-sync";
 import { createStructuredStore } from "../structured/store";
 import { archiveTaskSchema } from "./contract";
+import { SecretDetectedError } from "../shared/secret-guard";
 import { captureProject, restoreProject } from "./storage";
 
 const harnesses: FakePluginHarness[] = [];
@@ -186,5 +187,49 @@ describe("captureProject batching", () => {
     const again = captureProject(target.bb, target.store, project.id);
     expect(again.manifest).toEqual(capture.manifest);
     expect(again.records).toEqual(capture.records);
+  });
+
+  it("refuses an import holding one rejected value anywhere it carries text, before any write", async () => {
+    const source = host();
+    const project = await populate(source, 3, { rich: true });
+    const folder = source.store.tasks.createFolder({ name: "Safe folder" });
+    source.store.tasks.updateProject(project.id, { folderId: folder.id });
+    const capture = captureProject(source.bb, source.store, project.id);
+    const bad = "to" + "ken=" + "z".repeat(14);
+    const exempt = { reason: "Small change", byThreadId: "thr_example", at: "2026-11-05T00:00:00.000Z" };
+    // Newer archive versions require every plan to carry the Overview baseline and gate fields; only the one value under test changes.
+    const upgrade = (a: any) => {
+      a.manifest.version = Math.max(35, a.manifest.version);
+      const gate = { recapGateApprovedRevision: null, recapGateApprovedAt: null, recapGateApprovedBy: null, recapRefreshRequired: false, recapChangesRevision: null, recapChangesComment: null, recapChangesAt: null, recapChangesBy: null };
+      for (const record of a.records) { record.plan.recapBaselineBody ??= null; Object.assign(record.plan, { ...gate, ...record.plan }); }
+    };
+    const mutations: [string, (archive: any) => void][] = [
+      ["folder name", (a) => { a.manifest.folders[0].name = bad; }],
+      ["workflowPolicy", (a) => { a.manifest.project.workflowPolicy = { ...a.manifest.project.workflowPolicy, [bad]: "x" }; }],
+      ["recap", (a) => { Object.assign(a.records[0].plan, { recapBody: bad, recapRevision: 1 }); }],
+      ["recap baseline", (a) => { upgrade(a); Object.assign(a.records[0].plan, { recapBody: "Overview text", recapRevision: 2, recapAckRevision: 1, recapBaselineBody: bad }); }],
+      ["recap comment", (a) => { upgrade(a); Object.assign(a.records[0].plan, { recapBody: "Overview text", recapRevision: 1, recapChangesRevision: 1, recapChangesComment: bad, recapChangesAt: "2026-11-05T00:00:00.000Z", recapChangesBy: "Owner" }); }],
+      // The record's own validity check (a card with an exemption holds no plan) runs first and refuses an unsafe reason itself.
+      ["malformed plan exemption", (a) => { upgrade(a); Object.assign(a.records[0], { plan: undefined, planReviews: [], planExemption: { ...exempt, reason: bad } }); }],
+      ["plan review", (a) => { a.records[0].planReviews = [{ decidedBy: bad }]; }],
+      ["session link", (a) => { a.records[0].threads[0].title = bad; }],
+      ["session roles", (a) => { upgrade(a); a.manifest.sessionRoles = [{ key: "executor", label: bad }]; }],
+    ];
+    for (const [field, mutate] of mutations) {
+      const target = host();
+      const archive = JSON.parse(JSON.stringify({ manifest: capture.manifest, records: capture.records }));
+      mutate(archive);
+      let error: unknown;
+      try { restoreProject(target.bb, target.store, archive, new Map(), true); } catch (caught) { error = caught; }
+      if (field === "malformed plan exemption") expect(String(error)).toMatch(/malformed plan exemption/);
+      else {
+        expect(error, field).toBeInstanceOf(SecretDetectedError);
+        expect(error, field).toMatchObject({ pattern: "generic-credential", field });
+      }
+      expect(String((error as Error).message), field).not.toContain(bad);
+      expect(target.store.tasks.listProjects(), field).toEqual([]);
+      expect(target.store.tasks.listFolders(), field).toEqual([]);
+      expect(target.store.tasks.listTasks(), field).toEqual([]);
+    }
   });
 });

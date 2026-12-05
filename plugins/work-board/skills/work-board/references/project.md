@@ -4,7 +4,9 @@ Read this file when you change project workflows or statuses, set up status push
 
 ## Secret guard
 
-Task/epic titles, descriptions and comment bodies are checked at write time for common GitHub, AWS, Slack, Google, Anthropic, OpenAI, JWT and private-key formats. Remove detected credentials and retry; never repeat the value in an error report. There is no bypass flag, including for imports with `--overwrite`. Attachments and existing records are not scanned; retain the Git-side secret check.
+Card text that the board export carries is checked at write time against the credential classes of the board snapshot checker, and a refusal stops that write: titles, descriptions, current state, comment bodies, authors and presets, attachment names and MIME types, evidence, questions and answers, plans and notes, project, folder and label names, and imports. The classes are GitHub, AWS, Slack, Google, Anthropic and OpenAI keys (the `sk-admin-` kind included), JWTs, private keys, an AWS access key id anywhere, and a generic assignment: `password`, `secret`, `token` or `api_key` (any letter case, with `_` or `-`) followed by `:` or `=` and 12 or more non-space characters. A 40-character hash or digest alone is fine. The refusal names the class and the field, never the value. Remove the credential and refer to it by a non-secret identifier or a placeholder; there is no bypass flag, including for imports with `--overwrite`.
+
+A one-use role authorization is a credential for this guard. Never write its value after `token:`, `token=` or the like; write `authorization: <reference>` or `the role authorization (see the command output)` instead. A bb thread title or preset name that the guard would refuse cannot be refused (the attach must work): the local session link keeps it, and the export and card notes show a fixed neutral label instead. Existing records are not rescanned.
 
 Project status pushes apply to agent and plugin automation changes. Owner changes in the UI or CLI outside an agent thread never send a status push, including Done.
 

@@ -726,6 +726,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function createFolder(input: CreateFolderInput): Folder {
+    assertNoSecrets(input.name, "folder name");
     const id = createUlid();
     const parentFolderId = input.parentFolderId ?? null;
     validateFolderParent(parentFolderId, id);
@@ -752,6 +753,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
 
   function updateFolder(id: string, input: UpdateFolderInput): Folder {
     const current = requireFolder(id);
+    assertNoSecrets(input.name, "folder name");
     const parentFolderId =
       input.parentFolderId === undefined
         ? current.parentFolderId
@@ -815,6 +817,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function createProject(input: CreateProjectInput): Project {
+    assertNoSecrets(input.name, "project name");
     const id = createUlid();
     assertLinkChangeAllowed(db, id, null, validateLinkedBbProjectId(input.linkedBbProjectId ?? null));
     const folderId = input.folderId ?? null;
@@ -944,6 +947,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       }
       assertNoSecretsInValue(statuses, "statuses");
       assertNoSecretsInValue(policy, "workflowPolicy");
+      assertNoSecrets(input.name, "project name");
       const moves = input.statusMoves ?? {};
       assertChangedRoles(current, statuses, policy);
       // Nothing is written until the whole request validates: cards still in a deleted status need a move, and a single
@@ -2188,6 +2192,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function createLabel(input: CreateLabelInput): Label {
+    assertNoSecrets(input.name, "label name");
     const id = createUlid();
     requireProject(input.projectId);
     db.prepare<[string, string, string, string]>(
@@ -2215,6 +2220,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
 
   function updateLabel(id: string, input: UpdateLabelInput): Label {
     const current = requireLabel(id);
+    assertNoSecrets(input.name, "label name");
     db.prepare<[string, string, string]>(
       "UPDATE labels SET name = ?, color = ? WHERE id = ?",
     ).run(
@@ -2335,6 +2341,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
 
   function insertComment(input: CreateCommentInput): Comment {
     assertNoSecrets(input.body, "comment body");
+    assertNoSecrets(input.authorName, "comment author");
+    assertNoSecrets(input.presetName ?? undefined, "comment preset");
     const evidence =
       input.evidence === undefined
         ? undefined
@@ -2439,6 +2447,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function createAttachment(input: CreateAttachmentInput): Attachment {
+    assertNoSecrets(input.fileName, "attachment filename");
+    assertNoSecrets(input.mime, "attachment MIME type");
     const taskId = input.taskId ?? null;
     const commentId = input.commentId ?? null;
     if ((taskId === null) === (commentId === null)) {

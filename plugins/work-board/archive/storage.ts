@@ -13,6 +13,7 @@ import { createHash } from "node:crypto";
 import {
   assertNoSecrets,
   assertNoSecretsInValue,
+  safeDisplayName,
 } from "../shared/secret-guard.js";
 import { createStructuredStore } from "../structured/store";
 import { archivePlanOf, createPlanStore, deriveApprovedVersions, hasGateFacts } from "../plans/store";
@@ -138,8 +139,10 @@ export function captureProject(
       (a) => (a.taskId ?? commentTask.get(a.commentId!))!,
     );
     const labelsByTask = group(store.tasks.listTaskLabelsForProject(projectId), (l) => l.taskId);
-    const threadsByTask = group(projectThreads.map(({ role, historicalLead, ...thread }) => (roles ? { ...thread, role, historicalLead } : thread)), (t) => t.taskId);
-    const retiredByTask = group(retiredLeads, (lead) => lead.taskId);
+    // The title and preset name of a session link come from bb: the local link keeps them, the snapshot carries a neutral label for a value the guard refuses.
+    const named = <T extends { title: string; presetName: string | null }>(link: T): T => ({ ...link, title: safeDisplayName(link.title) as string, presetName: safeDisplayName(link.presetName) as string | null });
+    const threadsByTask = group(projectThreads.map(({ role, historicalLead, ...thread }) => named(roles ? { ...thread, role, historicalLead } : thread)), (t) => t.taskId);
+    const retiredByTask = group(retiredLeads.map(named), (lead) => lead.taskId);
     const notesByTask = createPlanNoteStore(bb.storage.database(), store.tasks, planStore.head).captureProject(projectId);
     const reviewsByTask = planStore.captureReviewsProject(projectId);
     const linksByTask = group(createGitSyncStore(db).linksForProject(projectId), (l) => l.taskId);
@@ -263,8 +266,15 @@ export function restoreProject(
     assertNoSecrets(record.task.progressNote ?? undefined, "current state");
     if (record.task.progressNote != null && Buffer.byteLength(record.task.progressNote, "utf8") > 4096)
       throw new Error("Current state exceeds 4 KB; keep it to current state and move details to a comment or attachment");
-    for (const comment of record.comments)
+    for (const comment of record.comments) {
       assertNoSecrets(comment.body, "comment body");
+      assertNoSecrets(comment.authorName, "comment author");
+      assertNoSecrets(comment.presetName ?? undefined, "comment preset");
+    }
+    for (const attachment of record.attachments) {
+      assertNoSecrets(attachment.fileName, "attachment filename");
+      assertNoSecrets(attachment.mime, "attachment MIME type");
+    }
     for (const comment of record.comments)
       if (comment.evidence)
         assertNoSecretsInValue(comment.evidence, "evidence");
@@ -285,7 +295,21 @@ export function restoreProject(
       assertNoSecrets(note.reply ?? undefined, "plan note reply");
       assertNoSecrets(note.exact ?? undefined, "plan note quote");
     }
+    // The rest of the plan section and the card's other exported structures; each is read before anything is written.
+    assertNoSecrets(record.plan?.recapBody ?? undefined, "recap");
+    assertNoSecrets(record.plan?.recapBaselineBody ?? undefined, "recap baseline");
+    assertNoSecrets(record.plan?.recapChangesComment ?? undefined, "recap comment");
+    assertNoSecrets(record.planExemption?.reason, "plan exemption reason");
+    assertNoSecretsInValue(record.planReviews, "plan review");
+    assertNoSecretsInValue(record.threads, "session link");
+    assertNoSecretsInValue(record, "archived record");
   }
+  assertNoSecrets(archive.manifest.project.name, "project name");
+  for (const folder of archive.manifest.folders) assertNoSecrets(folder.name, "folder name");
+  if (archive.manifest.sessionRoles) assertNoSecretsInValue(archive.manifest.sessionRoles, "session roles");
+  assertNoSecretsInValue(archive.manifest.project.workflowPolicy, "workflowPolicy");
+  assertNoSecretsInValue(archive.manifest, "archive manifest");
+  for (const label of archive.manifest.labels) assertNoSecrets(label.name, "label name");
   for (const template of archive.manifest.templates) {
     assertNoSecrets(template.name, "template name");
     assertNoSecrets(template.body, "template body");
