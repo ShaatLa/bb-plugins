@@ -159,7 +159,7 @@ describe("Overview block", () => {
     await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Read"));
   });
 
-  it("asks for a comment before Changes needed, sends it to the card and shows it with the state, until a fresh Approve", async () => {
+  it("folds after Changes needed and offers Approve again on the next revision", async () => {
     const host = await strictHost();
     const slot = card(host);
     const recap = await block(slot);
@@ -175,11 +175,15 @@ describe("Overview block", () => {
     await waitFor(() => expect(host.plans.head(host.task.id)!.recap!.changesRequested).toMatchObject({ revision: 1, comment: "Name what is out of scope." }));
     await refresh(slot, host);
     await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Changes needed/));
+    expect(recap.getByTestId("recap-body").getAttribute("aria-hidden")).toBe("true");
     expect(recap.getByTestId("recap-changes").textContent).toContain("Name what is out of scope.");
     expect(host.db.prepare("SELECT body FROM comments WHERE task_id=? AND kind='user'").all(host.task.id)).toEqual([{ body: "Overview r1: changes needed\n\nName what is out of scope." }]);
-    // The owner can still change his mind with an Approve of the same revision.
-    fireEvent.click(recap.getByRole("button", { name: "Approve" }));
-    await waitFor(() => expect(host.plans.head(host.task.id)!.recap).toMatchObject({ approved: true, changesRequested: null }));
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
+    host.plans.setRecap(host.task.id, "New Overview response.", AGENT);
+    await refresh(slot, host);
+    await recap.findByText("New Overview response.");
+    expect(recap.getByTestId("recap-body").getAttribute("aria-hidden")).toBe("false");
+    expect(recap.getByRole("button", { name: "Approve" })).toHaveProperty("disabled", false);
   });
 
   it("offers no block, and so no Approve button, until the head with the Overview text has loaded", async () => {

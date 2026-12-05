@@ -109,6 +109,7 @@ function NoteItem({
 }) {
   const [error, setError] = useState<string | null>(null);
   const [kindIcon, kindFallback] = KIND_ICONS[note.kind];
+  const overview = vocabulary.unit === "r";
   const unanchored = known && note.kind !== "general" && !span;
   const act = async (call: () => Promise<Outcome>) => {
     const result = await call();
@@ -116,35 +117,40 @@ function NoteItem({
   };
   const head = (
     <>
-      <span className="shrink-0 font-semibold">{vocabulary.label(note.number)}</span>
+      <span className={cn("shrink-0", overview ? "text-2xs text-muted-foreground" : "font-semibold")}>{vocabulary.label(note.number)}</span>
       <Icon name={kindIcon} fallback={kindFallback} className="mt-px size-3 shrink-0 text-muted-foreground" aria-label={noteKindLabel(note.kind)} />
-      {note.exact ? <span className="line-clamp-1 min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]" title={note.exact}>“{note.exact}”</span> : <span className="flex-1 text-muted-foreground">General note</span>}
+      {note.exact ? <span className={cn("min-w-0 flex-1 text-muted-foreground [overflow-wrap:anywhere]", overview ? "line-clamp-2" : "line-clamp-1")} title={note.exact}>“{note.exact}”</span> : <span className="flex-1 text-muted-foreground">General note</span>}
     </>
   );
+  const quoteClass = cn("flex w-full items-start gap-1.5", overview && "border-l-2 border-border pl-2");
+  const metadata = !overview || note.state !== "draft" || unanchored || note.kind === "remove" || note.authorKind === "thread" ? (
+    <div className={cn("flex flex-wrap items-center gap-1", !overview && "mt-1")}>
+      {!overview || note.state !== "draft" ? <span className={cn(chip, STATE_TONES[note.state])}>{STATE_LABELS[note.state]}</span> : null}
+      {unanchored ? <span className={cn(chip, "text-muted-foreground")} title={`The quoted text is not in this ${vocabulary.unit === "v" ? "version" : "revision"} (the note was made on ${vocabulary.unit}${note.madeOnVersion})`}>Unanchored</span> : null}
+      {note.kind === "remove" ? <span className="text-2xs text-muted-foreground">Remove this</span> : null}
+      {!overview || note.authorKind === "thread" ? <span className="text-2xs text-muted-foreground">by <ActorLabel name={note.authorKind === "thread" ? note.authorName : "You"} threadId={note.authorThread} /></span> : null}
+    </div>
+  ) : null;
+  const canEdit = note.state === "draft" && note.authorKind === "person";
   return (
     <li
       data-note={note.number}
-      className="rounded-md border border-border bg-card p-2 text-xs"
+      className={cn("rounded-md border border-border bg-card p-2 text-xs", overview && "space-y-2")}
       onMouseEnter={() => onHover(note.id)}
       onMouseLeave={() => onHover(null)}
     >
       {note.kind !== "general" && !unanchored ? (
-        <button type="button" aria-label={`Show ${vocabulary.label(note.number)} in the ${vocabulary.subject}`} className="flex w-full items-start gap-1.5 text-left" onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
+        <button type="button" aria-label={`Show ${vocabulary.label(note.number)} in the ${vocabulary.subject}`} className={cn(quoteClass, "text-left")} onClick={() => onJump(note.id)} onFocus={() => onHover(note.id)} onBlur={() => onHover(null)}>
           {head}
         </button>
       ) : (
-        <div className="flex w-full items-start gap-1.5">{head}</div>
+        <div className={quoteClass}>{head}</div>
       )}
-      <div className="mt-1 flex flex-wrap items-center gap-1">
-        <span className={cn(chip, STATE_TONES[note.state])}>{STATE_LABELS[note.state]}</span>
-        {unanchored ? <span className={cn(chip, "text-muted-foreground")} title={`The quoted text is not in this ${vocabulary.unit === "v" ? "version" : "revision"} (the note was made on ${vocabulary.unit}${note.madeOnVersion})`}>Unanchored</span> : null}
-        {note.kind === "remove" ? <span className="text-2xs text-muted-foreground">Remove this</span> : null}
-        <span className="text-2xs text-muted-foreground">by <ActorLabel name={note.authorKind === "thread" ? note.authorName : "You"} threadId={note.authorThread} /></span>
-      </div>
+      {!overview ? metadata : null}
       {editing ? (
         <NoteBodyEditor note={note} actions={actions} vocabulary={vocabulary} onDone={() => onEdit(false)} />
       ) : note.body ? (
-        <p className="mt-1.5 whitespace-pre-wrap [overflow-wrap:anywhere]">{note.body}</p>
+        <p className={cn("whitespace-pre-wrap [overflow-wrap:anywhere]", !overview && "mt-1.5")}>{note.body}</p>
       ) : null}
       {note.reply ? (
         <div className="mt-1.5 border-l-2 border-border pl-2">
@@ -156,22 +162,25 @@ function NoteItem({
         </div>
       ) : null}
       {error ? <p role="alert" className="mt-1 text-destructive">{error}</p> : null}
-      {!readOnly && !editing ? (
-        <div className="mt-1.5 flex flex-wrap gap-1.5">
-          {note.state === "draft" && note.authorKind === "person" ? (
-            <>
-              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Edit ${vocabulary.label(note.number)}`} onClick={() => onEdit(true)}>Edit</Button>
-              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Delete ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
-            </>
-          ) : null}
-          {note.state === "addressed" ? (
-            <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
-          ) : null}
-          {note.state === "addressed" || note.state === "resolved" ? (
-            <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
-          ) : null}
-        </div>
-      ) : null}
+      <div className={cn("empty:hidden", overview && "flex flex-wrap items-center justify-between gap-2")}>
+        {overview ? metadata : null}
+        {!readOnly && !editing && (canEdit || note.state === "addressed" || note.state === "resolved") ? (
+          <div className={cn("flex flex-wrap gap-1.5", overview ? "ml-auto" : "mt-1.5")}>
+            {canEdit ? (
+              <>
+                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Edit ${vocabulary.label(note.number)}`} onClick={() => onEdit(true)}>Edit</Button>
+                <Button type="button" size="sm" variant={overview ? "outline" : "ghost"} className={cn("h-6 px-2 text-2xs", overview && "text-muted-foreground")} aria-label={`Delete ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.remove(note.id))}>Delete</Button>
+              </>
+            ) : null}
+            {note.state === "addressed" ? (
+              <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-2xs" aria-label={`Resolve ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "resolved"))}>Resolve</Button>
+            ) : null}
+            {note.state === "addressed" || note.state === "resolved" ? (
+              <Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-2xs" aria-label={`Reopen ${vocabulary.label(note.number)}`} onClick={() => void act(() => actions.setState(note.id, "draft"))}>Reopen</Button>
+            ) : null}
+          </div>
+        ) : null}
+      </div>
     </li>
   );
 }
@@ -212,11 +221,13 @@ export function PlanNotesList({
   // The owner's own drafts wait to be sent; a reviewer thread's drafts are shown with the others and are not the owner's to send.
   const drafts = notes.filter((note) => note.state === "draft" && note.authorKind === "person");
   const others = notes.filter((note) => note.state !== "draft" || note.authorKind !== "person");
+  const overview = vocabulary.unit === "r";
+  const both = drafts.length > 0 && others.length > 0;
   const group = (items: readonly PlanNote[], label: string | null) =>
     items.length === 0 ? null : (
-      <div className="space-y-1.5">
+      <div className={overview ? "space-y-2" : "space-y-1.5"}>
         {label ? <h3 className="text-xs font-medium text-muted-foreground">{label}</h3> : null}
-        <ul aria-label={label ?? "Notes"} className="space-y-1.5">
+        <ul aria-label={label ?? "Notes"} className={overview ? "space-y-2" : "space-y-1.5"}>
           {sortNotes(items, placements).map((note) => (
             <NoteItem
               key={note.id}
@@ -236,9 +247,9 @@ export function PlanNotesList({
       </div>
     );
   return (
-    <div role="group" aria-label={`${vocabulary.subject === "plan" ? "Plan" : vocabulary.subject} notes`} className="space-y-3">
-      {group(drafts, `Drafts to send (${drafts.length})`)}
-      {group(others, drafts.length > 0 ? "Sent and answered" : null)}
+    <div role="group" aria-label={`${vocabulary.subject === "plan" ? "Plan" : vocabulary.subject} notes`} className={overview ? "space-y-4" : "space-y-3"}>
+      {group(drafts, overview ? (both ? "Drafts" : null) : `Drafts to send (${drafts.length})`)}
+      {group(others, overview ? (both ? "Sent" : null) : drafts.length > 0 ? "Sent and answered" : null)}
     </div>
   );
 }

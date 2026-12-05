@@ -220,8 +220,8 @@ export function useRecapAnnotations({ taskId, recap, readOnly, active, onStale, 
 
   const noteActions: NoteActions = actions;
   const notesPanel = listNotes.length > 0 || message ? (
-    <section aria-label="Overview notes" data-testid="recap-notes" className="mt-2 space-y-1.5 border-t border-border pt-2">
-      <h4 className="text-xs font-medium text-muted-foreground">Notes on the Overview ({listNotes.length})</h4>
+    <section aria-label="Overview notes" data-testid="recap-notes" className="mt-4 space-y-2 border-t border-border pt-2">
+      <h4 className="text-xs font-medium text-muted-foreground">Notes{drafts.count ? ` · ${drafts.count} draft${drafts.count === 1 ? "" : "s"}` : ""}</h4>
       {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
       {unpainted.length > 0 ? <p data-testid="recap-unpainted" className="text-xs text-muted-foreground">{`${unpainted.join(", ")} cannot be highlighted on this page: the text around ${unpainted.length === 1 ? "it is" : "them is"} rendered differently from the Overview's source (a link, an entity or other markup). ${unpainted.length === 1 ? "It is" : "They are"} still placed, listed and sent.`}</p> : null}
       <PlanNotesList

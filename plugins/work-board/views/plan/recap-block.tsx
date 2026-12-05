@@ -45,8 +45,10 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const approvalHintId = useId();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
-  // An approved Recap folds to one line; a click opens it to read again. View state only, nothing is stored.
-  const [open, setOpen] = useState(false);
+  const [openedRevision, setOpenedRevision] = useState<number | null>(null);
+  const objection = recap?.changesRequested?.revision === recap?.revision ? recap?.changesRequested : null;
+  const foldable = Boolean(recap?.approved || objection);
+  const open = !foldable || openedRevision === recap?.revision;
   // The comment box of Changes needed: closed until the button is pressed, and the text is kept while it is open.
   const [asking, setAsking] = useState(false);
   const [comment, setComment] = useState("");
@@ -60,7 +62,7 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const changed = parts !== null && recapChanged(parts);
   // Notes on the text: the owner selects a passage in the open Recap (an approved one is read folded, so only once opened). In the diff the
   // selectable text is the current text only; the unchanged stretch holding a note's passage is opened to show it.
-  const annotations = useRecapAnnotations({ taskId, recap, readOnly, active: !recap?.approved || open, onStale, parts: changed && !full ? parts : null });
+  const annotations = useRecapAnnotations({ taskId, recap, readOnly, active: open, onStale, parts: changed && !full ? parts : null });
   const drafts = annotations.drafts;
   if (!recap || !recap.body) return null;
   const decide = async (call: () => Promise<{ ok: true; sent?: { delivery: SendDelivery } | null } | { ok: false; error: { code: string; message: string } }>, done?: (sent: { delivery: SendDelivery } | null) => void) => {
@@ -93,6 +95,8 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
       (sent) => {
         setAsking(false);
         setComment("");
+        setOpenedRevision(null);
+        onStale();
         const undelivered = sent ? undeliveredMessage(sent.delivery) : null;
         if (undelivered) setMessage({ tone: "ok", text: undelivered });
       },
@@ -120,13 +124,14 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
       <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setFull((value) => !value)}>{full ? "Show comparison" : "Show full text"}</Button>
     </div>
   ) : null;
-  const objection = recap.changesRequested?.revision === recap.revision ? recap.changesRequested : null;
+  const draftLabel = `${drafts.count} note${drafts.count === 1 ? "" : "s"}`;
+  const askForChanges = () => { setAsking(true); setMessage(null); };
   const notes = (
     <>
       {objection ? <p data-testid="recap-changes" className="whitespace-pre-wrap text-xs [overflow-wrap:anywhere]"><span className="font-medium">Your comment: </span>{objection.comment}</p> : null}
       {asking ? (
         <div className="space-y-1.5">
-          <Textarea aria-label="What has to change in the Overview" rows={3} value={comment} disabled={busy} placeholder={drafts.count > 0 ? "A comment (optional with notes)" : "What has to change in the Overview"} className="min-h-16 text-xs" onChange={(event) => setComment(event.target.value)} />
+          <Textarea autoFocus aria-label="What has to change in the Overview" rows={3} value={comment} disabled={busy} placeholder={drafts.count > 0 ? "A comment (optional with notes)" : "What has to change in the Overview"} className="min-h-16 text-xs" onChange={(event) => setComment(event.target.value)} />
           {drafts.count > 0 ? <p data-testid="recap-drafts-send" className="text-xs text-muted-foreground">{`${drafts.count} draft note${drafts.count === 1 ? "" : "s"} will be sent with it`}</p> : null}
           <div className="flex gap-2">
             <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || (!comment.trim() && drafts.count === 0)} onClick={() => void sendChanges()}>Send</Button>
@@ -134,49 +139,35 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
           </div>
         </div>
       ) : null}
-      {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{message.text}</p> : null}
-      {stale}
     </>
   );
-  const changesButton = asking ? null : (
-    <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={() => { setAsking(true); setMessage(null); }}>Changes needed</Button>
-  );
-  if (recap.approved)
-    return (
-      <section aria-label="Overview" data-testid="recap-block" className="rounded-md border border-border bg-muted/30 text-sm">
-        <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpen((value) => !value)}>
+  const title = <><span className="text-sm font-medium">Overview</span><span role="status" data-testid="recap-state" className="min-w-0 text-xs text-muted-foreground">{recapStateLabel(recap)}</span></>;
+  return (
+    <section aria-label="Overview" data-testid="recap-block" className={cn("rounded-md border text-sm", recap.approved ? "border-border bg-muted/30" : "border-warning/50 bg-warning/10")}>
+      {foldable ? (
+        <button type="button" aria-expanded={open} className="flex w-full items-center gap-2 px-3 py-2 text-left" onClick={() => setOpenedRevision(open ? null : recap.revision)}>
           <Icon name="ChevronRight" aria-hidden className={cn("size-3.5 shrink-0 text-muted-foreground transition-transform duration-200 motion-reduce:transition-none", open && "rotate-90")} />
-          <h3 className="text-sm font-medium">Overview</h3>
-          <span role="status" data-testid="recap-state" className="min-w-0 truncate text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
-          <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">{recap.approvalRequired ? "Approved" : "Read"}</span>
+          {title}
+          {recap.approved ? <span data-testid="recap-badge" className="ml-auto inline-flex shrink-0 items-center rounded-full border border-success/40 px-2 py-0.5 text-xs font-medium text-success">{recap.approvalRequired ? "Approved" : "Read"}</span> : null}
         </button>
-        {/* Rows from 0fr to 1fr animate the height; reduced motion switches at once. */}
-        <div data-testid="recap-body" aria-hidden={!open} inert={!open} className="grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none" style={{ gridTemplateRows: open ? "1fr" : "0fr" }}>
-          <div className="min-h-0 overflow-hidden">
-            <div className="space-y-2 px-3 pb-3">{body}{annotations.notesPanel}{changesButton}</div>
+      ) : <h3 aria-label="Overview" className="flex flex-wrap items-center gap-2 px-3 py-2">{title}</h3>}
+      <div data-testid="recap-body" aria-hidden={!open} inert={!open} className={cn(foldable && "grid transition-[grid-template-rows] duration-200 ease-out motion-reduce:transition-none")} style={foldable ? { gridTemplateRows: open ? "1fr" : "0fr" } : undefined}>
+        <div className={cn(foldable && "min-h-0 overflow-hidden")}>
+          <div className="space-y-2 px-3 pb-3">
+            {toggle}{unchangedNote}{body}{annotations.notesPanel}
+            {!foldable && approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
+            <div className="flex flex-wrap justify-end gap-2 empty:hidden">
+              {!asking ? <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={askForChanges}>Changes needed{drafts.count ? ` · ${draftLabel}` : ""}</Button> : null}
+              {!foldable ? <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button> : null}
+            </div>
+            {notes}
           </div>
         </div>
-        <div className="space-y-2 px-3 pb-2 empty:hidden">{notes}</div>
-        {annotations.styles}
-        {annotations.floating}
-      </section>
-    );
-  return (
-    <section aria-label="Overview" data-testid="recap-block" className="space-y-2 rounded-md border border-warning/50 bg-warning/10 p-3 text-sm">
-      <div className="flex flex-wrap items-center gap-2">
-        <h3 className="text-sm font-medium">Overview</h3>
-        <span role="status" data-testid="recap-state" className="text-xs text-muted-foreground">{recapStateLabel(recap)}</span>
-        <span className="ml-auto flex gap-2">
-          {changesButton}
-          <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button>
-        </span>
       </div>
-      {approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
-      {toggle}
-      {unchangedNote}
-      {body}
-      {annotations.notesPanel}
-      {notes}
+      <div className="space-y-2 px-3 pb-2 empty:hidden">
+        {message ? <p role={message.tone === "error" ? "alert" : "status"} className={message.tone === "error" ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{message.text}</p> : null}
+        {stale}
+      </div>
       {annotations.styles}
       {annotations.floating}
     </section>

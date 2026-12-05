@@ -80,7 +80,9 @@ describe("notes on the Overview", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Add note" }));
       const item = await waitFor(() => recap.getByText("Why only one?").closest("li")!);
       expect(within(item).getByText("R1")).toBeTruthy();
-      expect(within(item).getByText("Draft")).toBeTruthy();
+      expect(within(item).queryByText("Draft")).toBeNull();
+      expect(within(item).queryByText("You")).toBeNull();
+      expect(recap.getByRole("heading", { name: "Notes · 1 draft" })).toBeTruthy();
       expect(within(item).getByText("“one table”")).toBeTruthy();
       expect(within(item).queryByText("Unanchored")).toBeNull();
       expect(stored(host)[0]).toMatchObject({ kind: "comment", exact: "one table", madeOnRevision: 1, state: "draft", body: "Why only one?" });
@@ -156,7 +158,7 @@ describe("notes on the Overview", () => {
     expect(within(item).getByText("Addressed")).toBeTruthy();
     expect(within(item).getByText(/addressed in r1/)).toBeTruthy();
     fireEvent.click(within(item).getByRole("button", { name: "Reopen R1" }));
-    await waitFor(() => expect(within(recap.getByRole("listitem")).getByText("Draft")).toBeTruthy());
+    await recap.findByRole("heading", { name: "Notes · 1 draft" });
     expect(stored(host)[0]).toMatchObject({ state: "draft", number: 1, madeOnRevision: 1, sentInRevision: null });
     await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
   });
@@ -167,7 +169,8 @@ describe("notes on the Overview", () => {
     const slot = card(host);
     const recap = await recapOf(slot);
     await recap.findByText("Small how?");
-    fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+    expect(recap.getByRole("button", { name: "Changes needed · 2 notes" })).toBeTruthy();
+    fireEvent.click(recap.getByRole("button", { name: "Changes needed · 2 notes" }));
     // Notes alone are enough: no comment is needed, and the box says what goes with the request.
     expect((await recap.findByTestId("recap-drafts-send")).textContent).toBe("2 draft notes will be sent with it");
     const send = recap.getByRole("button", { name: "Send" }) as HTMLButtonElement;
@@ -180,6 +183,12 @@ describe("notes on the Overview", () => {
     expect(stored(host)[0]).toMatchObject({ sentInRevision: 1 });
     await refresh(slot, host);
     await waitFor(() => expect(recap.queryByText(/draft notes? not sent yet/)).toBeNull());
+    const folded = await recap.findByRole("button", { name: /^Overview.*Changes needed/ });
+    expect(folded.getAttribute("aria-expanded")).toBe("false");
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
+    fireEvent.click(folded);
+    expect((await recap.findAllByText("Sent")).length).toBeGreaterThan(0);
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
     // No drafts left: the next Changes needed is a plain comment and needs one.
     fireEvent.click(await recap.findByRole("button", { name: "Changes needed" }));
     expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
@@ -196,7 +205,7 @@ describe("notes on the Overview", () => {
     const slot = card(host);
     const recap = await recapOf(slot);
     await recap.findByText("Why one?");
-    fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+    fireEvent.click(recap.getByRole("button", { name: "Changes needed · 1 note" }));
     // Another window edits the draft after this page loaded it: the token no longer matches.
     host.db.prepare("UPDATE task_recap_notes SET body = 'Edited elsewhere.', updated_at = '2030-01-01T00:00:00.000Z'").run();
     fireEvent.click(recap.getByRole("button", { name: "Send" }));
@@ -220,7 +229,7 @@ describe("notes on the Overview", () => {
       const slot = card(host);
       const recap = await recapOf(slot);
       await recap.findByText("Why one?");
-      fireEvent.click(recap.getByRole("button", { name: "Changes needed" }));
+      fireEvent.click(recap.getByRole("button", { name: "Changes needed · 1 note" }));
       fireEvent.click(recap.getByRole("button", { name: "Send" }));
       await waitFor(() => expect(stored(host)[0]).toMatchObject({ state: "sent", sentInRevision: 1 }));
       return { host, slot, recap };
