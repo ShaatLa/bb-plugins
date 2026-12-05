@@ -396,6 +396,12 @@ caller can retry after Work Board recovers. No child is admitted while the
 lifecycle is unknown. A bare mint or a Script start with opaque arguments has
 no reliable Work Board card identity and follows its existing path.
 
+## Card parent authority
+
+Set `"requireCardParentRole": true` in the verified Card template front matter to require the actual launch parent to be the current lead on the exact Work Board card, the configured manager of its tracker, or a live top-level session in the same project. This also applies to a configured Script template with an explicit card selector. Pass `--card` and `--role` once each for such a Script launch. A lead can have its own parent. Work Board scheduled and staffed starts, including emergency starts, use the same check. A real start refreshes authority before mint; a concurrent edit after that read remains possible.
+
+`card_parent_role_forbidden` is a confirmed, nonretryable refusal. Ask the card's lead to start the child. `card_parent_role_unverified` is retryable. Neither mints an admission or starts the child. Staffing retains its `gate_refused` outcome and includes the reason in the message. An unset flag preserves existing behavior. Bare mint and launches without a verified card are outside this rule.
+
 ## Versioned start result
 
 RPC `start.v2` accepts the same input as `start`. An authenticated live call

@@ -1,3 +1,4 @@
+import { isCardParentRefusal, StartRefusal } from "./refusal";
 import { reconcileInput, reconcileOutput } from "./active-cards";
 import { createActiveCardRecovery } from "./active-card-recovery";
 import { createActiveCardLedger } from "./active-card-ledger";
@@ -300,7 +301,13 @@ Use the configured workflow. Changing gate settings to get a child started chang
       const source = await resolveSource(input.projectId, { signal: context.experimental_signal, sync: true });
       if (rules.method === "instruction") await instructionText(rules, source, context.experimental_signal);
     }),
-    start: (input, context) => start(input, context.experimental_signal),
+    start: (input, context) => start(input, context.experimental_signal).catch(error => {
+      if (error instanceof StartRefusal && isCardParentRefusal(error)) {
+        // The uncapped Work Board scheduler recognizes the legacy Builder envelope as a definite refusal.
+        throw new Error(`Builder refused: ${error.message} ${JSON.stringify({ reasonCode: error.reasonCode })}`);
+      }
+      throw error;
+    }),
     "activeCards.capabilities.v1": (_input, context) => {
       requireWorkBoard(context.experimental_caller);
       return { protocol: 1 as const, cardStarts: "required" as const };

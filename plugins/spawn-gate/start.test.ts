@@ -1278,10 +1278,13 @@ printf '%s' '${JSON.stringify(result)}'
 }
 
 it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
-  const f = await recapFixture("card", { quotaLimits: { codex: 95 } });
+  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true });
   f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }] }));
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
+  let parentRole = "lead";
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: f.request.parentThreadId, projectId: f.request.projectId, environmentId: "env_example", parentThreadId: "thr_ancestor",
+  }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
   const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
@@ -1290,8 +1293,12 @@ it("starts a staffed Card launch from its bound brief and records the child befo
   }));
   f.harness.sdk.stub("providers.models", discovery);
   const events: string[] = [];
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
     if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
+    if (method === "listTaskThreads") return { taskThreads: [
+      { taskId: f.card.task.id, threadId: f.request.parentThreadId, role: parentRole, historicalLead: false },
+    ] };
+    if (input?.key === "manager") return { projectId: f.card.project.id, values: { manager: null } };
     if (method === "config.get") return roleCatalog("executor");
     if (method === "taskThreadsAttach") {
       events.push("attach");
@@ -1321,6 +1328,15 @@ it("starts a staffed Card launch from its bound brief and records the child befo
   expect(hooks.child).toHaveBeenCalledWith("thr_child");
   expect(hooks.attached).toHaveBeenCalledWith(true);
   expect(events).toEqual(["gate", "child", "attach"]);
+  parentRole = "executor";
+  const emergency: StaffedLaunch = {
+    ...staffed, binding: { ...staffed.binding, kind: "emergency", actorThreadId: f.request.parentThreadId,
+      reason: "Profile unavailable", selection: { kind: "explicit", ...primary } },
+  };
+  await expect(f.start(f.request, undefined, true, emergency)).rejects.toMatchObject({
+    code: "gate_refused", message: expect.stringContaining("card_parent_role_forbidden"),
+  });
+  expect(f.mint).toHaveBeenCalledTimes(1);
 });
 
 it("uses the pace engine only for verified same-ceiling and same-effort profile equivalents", async () => {
@@ -1501,6 +1517,10 @@ it("preserves ordinary Script starts and rejects ambiguous or unverified Work Bo
   expect(await f.v2({ args: ["--role=executor"], dryRun: true })).toMatchObject({ outcome: "success" });
   expect(await f.v2({ args: ["--card", "EXA-1", "--", "--role=executor"], dryRun: true })).toMatchObject({ outcome: "success" });
   const selected = ["--card", "EXA-1", "--role", "executor"];
+  f.policy.templateFile = "stale-card-template.md";
+  call.mockResolvedValue(roleCatalog("executor"));
+  await expect(f.v2({ args: selected, dryRun: true })).resolves.toMatchObject({ outcome: "success" });
+  call.mockClear();
   for (const duplicate of [["--card=EXA-2"], ["--role=scout"]]) {
     expect(await f.v2({ args: [...selected, ...duplicate] })).toMatchObject({ outcome: "refused", reasonCode: "invalid_arguments" });
   }
@@ -1739,8 +1759,17 @@ it.each([
 });
 
 it("replays a correlated child after a lost capped settlement without minting a second time", async () => {
-  const f = await recapFixture("script", {}, true);
+  const f = await recapFixture("card", { requireCardParentRole: true }, true);
+  let parentRole = "lead";
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: "thr_ancestor", environmentId: "env_example",
+  }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);;
   const call = vi.fn(async ({ method, input }: { method: string; input: { attemptId: string } }) => {
+    if (method === "listTaskThreads") return { taskThreads: [
+      { taskId: f.card.task.id, threadId: f.request.parentThreadId, role: parentRole, historicalLead: false },
+    ] };
     if (method === "config.get") return roleCatalog("executor");
     if (method === "activeCards.settle.v1") throw new Error("Response lost");
     expect(method).toBe("activeCards.reserve.v1");
@@ -1751,8 +1780,11 @@ it("replays a correlated child after a lost capped settlement without minting a 
   f.harness.sdk.stub("plugins.callRpc", call);
   const request = { args: f.argsFor("executor"), workBoardLaunchId: "12614698-940b-4bb4-8adc-0bdef7e84ec6" };
   expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { attachment: { status: "unconfirmed" } } });
+  parentRole = "executor";
+  const readsBeforeReplay = call.mock.calls.length;
   await f.setCard({ ...f.card, task: { ...f.card.task, status: "done" } });
   expect(await f.v2(request)).toMatchObject({ outcome: "success", result: { threadId: "thr_child" } });
+  expect(call.mock.calls).toHaveLength(readsBeforeReplay);
   expect(f.mint).toHaveBeenCalledTimes(1);
   expect(f.spawn).toHaveBeenCalledTimes(1);
   expect(call.mock.calls.filter(([call]) => call.method === "activeCards.reserve.v1")).toHaveLength(1);
@@ -1788,4 +1820,114 @@ it.each(["cap held", "lost reply"] as const)("reuses reserve-pending identity af
   expect(attempts).toEqual([expect.any(String), attempts[0]]);
   expect(f.mint).toHaveBeenCalledTimes(1);
   expect(f.spawn).toHaveBeenCalledTimes(1);
+});
+
+it("requires a verified Card parent only for a project that opts in", async () => {
+  const f = await recapFixture("card", { requireCardParentRole: true });
+  let ancestor: string | null = "thr_ancestor";
+  let role: string | null = "executor";
+  let historicalLead = false;
+  let attached = true;
+  let manager: string | null = null;
+  let tracker = "tracker_example";
+  let duplicate = false;
+  let attachedTaskId = f.card.task.id;
+  let boardUnavailable = false;
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: ancestor, archivedAt: null, deletedAt: null, environmentId: "env_example",
+  }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { key?: string } }) => {
+    if (boardUnavailable) throw new Error("Work Board unavailable");
+    const row = { taskId: attachedTaskId, threadId: f.request.parentThreadId, role, historicalLead };
+    if (method === "listTaskThreads") return { taskThreads: attached ? (duplicate ? [row, row] : [row]) : [] };
+    if (input?.key === "manager") return { projectId: tracker, values: { manager } };
+    if (method === "config.get") return roleCatalog("executor");
+    throw new Error("unexpected RPC");
+  });
+  const start = () => f.v2({ dryRun: true, args: f.argsFor("executor") });
+  for (const denied of ["executor", "reader", "planner", "scout", "manager", null]) {
+    role = denied;
+    await expect(start()).resolves.toMatchObject({
+      outcome: "refused", reasonCode: "card_parent_role_forbidden", retryable: false,
+      message: expect.stringContaining("Ask this card's lead to start the child."),
+    });
+  }
+  role = "lead";
+  await expect(start()).resolves.toMatchObject({ outcome: "success" });
+  historicalLead = true;
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+  duplicate = true;
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_unverified", retryable: true });
+  duplicate = false;
+  attachedTaskId = "task_other";
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_unverified", retryable: true });
+  attachedTaskId = f.card.task.id;
+  boardUnavailable = true;
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_unverified", retryable: true });
+  boardUnavailable = false;
+  attached = false;
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_forbidden" });
+  manager = f.request.parentThreadId;
+  await expect(start()).resolves.toMatchObject({ outcome: "success" });
+  tracker = "other_tracker";
+  await expect(start()).resolves.toMatchObject({ reasonCode: "card_parent_role_unverified", retryable: true });
+  ancestor = null;
+  await expect(start()).resolves.toMatchObject({ outcome: "success" });
+  ancestor = "thr_ancestor";
+  tracker = "tracker_example";
+  manager = null;
+  f.policy.method = "script";
+  await expect(f.v2({ dryRun: true, args: ["--card", "EXA-1", "--role", "executor"] })).resolves.toMatchObject({
+    outcome: "refused", reasonCode: "card_parent_role_forbidden",
+  });
+  await expect(f.v2({ dryRun: true, args: ["--card", "EXA-1"] })).resolves.toMatchObject({
+    outcome: "refused", reasonCode: "invalid_arguments",
+  });
+  f.policy.templateFile = "missing-template.md";
+  f.policy.modelTiers = {};
+  await expect(f.v2({ dryRun: true, args: ["--card", "EXA-1", "--role", "executor"] })).resolves.toMatchObject({
+    outcome: "success",
+  });
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
+it.each(["lead", "manager"] as const)("releases a scheduled reservation when parent loses %s authority before mint", async authority => {
+  const f = await recapFixture("card", { requireCardParentRole: true }, true);
+  let role = authority === "lead" ? "lead" : "executor";
+  let manager = authority === "manager" ? f.request.parentThreadId : null;
+  const settled = vi.fn();
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: "thr_ancestor", archivedAt: null, deletedAt: null, environmentId: "env_example",
+  }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: {
+    method: string; input: { key?: string; attemptId: string; reservationId?: string; outcome?: string };
+  }) => {
+    if (method === "listTaskThreads") return { taskThreads: [
+      { taskId: f.card.task.id, threadId: f.request.parentThreadId, role, historicalLead: false },
+    ] };
+    if (input?.key === "manager") return { projectId: f.card.project.id, values: { manager } };
+    if (method === "config.get") return roleCatalog("executor");
+    const scope = { attemptId: input.attemptId, taskId: f.card.task.id, workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, reservationId: "reservation_example", slot: "new", threadId: null };
+    if (method === "activeCards.reserve.v1") {
+      role = "reader";
+      manager = "thr_replacement";
+      return { ...scope, status: "reserved" };
+    }
+    if (method === "activeCards.settle.v1") {
+      settled(input);
+      return { ...scope, status: "released" };
+    }
+    throw new Error("unexpected RPC");
+  });
+  const result = await f.v2({ args: f.argsFor("executor"), workBoardLaunchId: "9d1d5837-9e6d-4335-be89-75771ad796bf" });
+  expect(result).toMatchObject({ outcome: "refused", reasonCode: "card_parent_role_forbidden" });
+  expect(settled).toHaveBeenCalledWith(expect.objectContaining({ reservationId: "reservation_example", outcome: "no_start" }));
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
 });

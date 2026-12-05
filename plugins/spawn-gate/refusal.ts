@@ -1,9 +1,10 @@
 const retryableCodes = [
+  "card_parent_role_unverified",
   "project_active_card_admission_unavailable", "project_active_card_limit", "project_active_card_launch_unresolved",
   "machine_unavailable", "parent_not_ready", "over_pace", "provider_not_ready", "slots_status_unavailable", "board_unavailable", "plan_unavailable", "quota_exhausted", "recap_gate_unavailable", "session_roles_unavailable",
 ] as const;
 type RetryableCode = typeof retryableCodes[number];
-type RefusalCode = RetryableCode | "project_active_card_launch_not_started" | "scope_mismatch" | "card_ineligible" | "attempt_conflict" | "unsupported" | "invalid_parent" | "wrong_mode" | "invalid_builder_config" |
+type RefusalCode = RetryableCode | "card_parent_role_forbidden" | "project_active_card_launch_not_started" | "scope_mismatch" | "card_ineligible" | "attempt_conflict" | "unsupported" | "invalid_parent" | "wrong_mode" | "invalid_builder_config" |
   "builder_unavailable" | "builder_timeout" | "builder_output_limit" | "builder_error" |
   "invalid_builder_output" | "provider_not_allowed" | "invalid_machine" |
   "invalid_placement" | "heavy_slots_unsupported" | "unknown_tier" | "model_not_current" | "tier_required" | "invalid_arguments" | "invalid_template" | "card_not_found" | "card_not_open" |
@@ -15,4 +16,8 @@ export class StartRefusal extends Error {
     readonly retryable = retryableCodes.some(code => code === reasonCode)) {
     super(message);
   }
+}
+
+export function isCardParentRefusal(error: StartRefusal) {
+  return error.reasonCode === "card_parent_role_forbidden" || error.reasonCode === "card_parent_role_unverified";
 }

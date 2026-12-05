@@ -21,6 +21,7 @@ const role = z.object({
 }).strict();
 const frontMatter = z.object({
   version: z.literal(1),
+  requireCardParentRole: z.boolean().optional(),
   title: z.string().min(1).max(500),
   roleFile: z.string().min(1).max(500).optional(),
   parentNotifications: z.enum(["auto", "stuck", "off"]).optional(),
@@ -166,7 +167,7 @@ export type CardContext = {
   readTemplate: (path: string) => Promise<string>;
   processFileExists: (path: string) => Promise<boolean>;
   showCard: (key: string) => Promise<string>;
-  checkCard?: (card: ReturnType<typeof readCard>, role: string) => Promise<void>;
+  checkCard?: (card: ReturnType<typeof readCard>, role: string, requireCardParentRole: boolean) => Promise<void>;
   showPlanPart?: (key: string, version: number, part: string) => Promise<string>;
   planPartExperimentRole?: string;
   staffed?: { brief?: string; planVersion?: number };
@@ -215,7 +216,7 @@ export async function buildFromCard(context: CardContext) {
   if (required) throw new StartRefusal("role_required", `This task needs --role ${required.role}. Replace --role and start again.`);
   if (earlyCard && "error" in earlyCard) throw earlyCard.error;
   const card = earlyCard ? earlyCard.card : await lookup();
-  await context.checkCard?.(card, args.role);
+  await context.checkCard?.(card, args.role, rules.requireCardParentRole === true);
   const version = approvedVersion(card.plan);
   if (context.staffed?.planVersion !== undefined && context.staffed.planVersion !== version) {
     throw new StartRefusal("plan_not_approved", "The settled plan section no longer refers to the current approved plan version.");

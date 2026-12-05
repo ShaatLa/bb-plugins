@@ -11,15 +11,15 @@ import { delimiter, dirname, isAbsolute, join, relative } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
-import { approvedVersion, buildFromCard, referenceForPart } from "./card";
+import { approvedVersion, buildFromCard, parseTemplate, referenceForPart } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { RecordMetric } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
-import { readCard, readWorkBoard, requireOpenCard, scriptCardSelectors, showWorkBoardCard, WorkBoardReadError, type WorkBoardCard } from "./work-board";
-import { StartRefusal } from "./refusal";
+import { readCard, readWorkBoard, requireCardParent, requireOpenCard, scriptCardSelectors, showWorkBoardCard, WorkBoardReadError, type WorkBoardCard } from "./work-board";
+import { isCardParentRefusal, StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { applyTiers, tierName, type ModelTiers } from "./tiers";
@@ -231,9 +231,14 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           throw new StaffingRefusal("stale_claim", "The pinned plan is no longer the current approved version.");
         }
       };
-      const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>) => {
+      let refreshParentRole: (() => Promise<void>) | undefined;
+      const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
         requireOpenCard(card);
         checkClaimCard(card);
+        if (requireParentRole) {
+          refreshParentRole = () => requireCardParent(bb.sdk, card, request.projectId, request.parentThreadId, signal);
+          await refreshParentRole();
+        }
         await requireRecapApproval(bb.sdk, card, role, signal);
         if (ledger) {
           if (!card.task.id || !card.project.id) throw admissionUnavailable();
@@ -285,7 +290,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             processFileExists: path => processFileExists(source, path, signal),
             // A failing bb --json command prints its error object on stdout.
             showCard: key => showWorkBoardCard(env, key, signal),
-            checkCard: primary ? (card, role) => checkCard(card, role, env) : undefined,
+            checkCard: primary ? (card, role, required) => checkCard(card, role, env, required) : undefined,
             showPlanPart: (key, version, part) => readWorkBoard(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"], signal),
             planPartExperimentRole: staffed ? undefined : rules.planPartExperimentRole,
             staffed: staffed ? { brief: staffed.binding.builderInputs.brief, planVersion: staffed.binding.builderInputs.planPart?.planVersion } : undefined,
@@ -313,6 +318,21 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         build = validated.data;
         quotaLimit = card.quotaLimit;
       } else {
+        const separator = request.args.indexOf("--");
+        const explicitCard = request.args.slice(0, separator < 0 ? undefined : separator)
+          .some(arg => arg === "--card" || arg.startsWith("--card="));
+        // A leftover Card template setting does not configure Script mode.
+        const scriptParentGuard = source && rules.templateFile && explicitCard
+          ? await readProcessInstructions(source, rules.templateFile, signal, "templateFile")
+            .then(template => parseTemplate(template, rules.templateFile).rules.requireCardParentRole === true)
+            .catch(() => { signal.throwIfAborted(); return false; })
+          : false;
+        if (scriptParentGuard) {
+          const selectors = scriptCardSelectors(request.args, true)!;
+          const env = await builderEnvironment();
+          const card = readCard(await showWorkBoardCard(env, selectors.key, signal), selectors.key, request.projectId);
+          await checkCard(card, selectors.role, env, true);
+        }
         if (source && !isProcessPath(rules.script)) throw new StartRefusal("invalid_builder_config", "Set script to a file relative to the Project Instructions clone.");
         if (!source && !isBuilderRemote(rules.remote)) throw new StartRefusal("invalid_builder_config", invalidRemote);
         if (!source && !isBuilderBranch(rules.branch)) throw new StartRefusal("invalid_builder_config", invalidBranch);
@@ -389,7 +409,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         build = validated.data;
         try {
           const selectedCard = scriptCardSelectors(request.args);
-          if (selectedCard) {
+          if (selectedCard && !scriptParentGuard) {
             const card = readCard(await showWorkBoardCard(env, selectedCard.key, signal), selectedCard.key, request.projectId);
             await checkCard(card, selectedCard.role, env);
           }
@@ -579,6 +599,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (settled?.status === "released") ledger.transition(attemptId, "no_start", "released");
       }
       try {
+        if (refreshParentRole) {
+          await refreshCard?.();
+          await refreshParentRole();
+        }
         if (staffed) await staffed.hooks.beforeAdmission({
         actual: { tier: actualTier!, providerId: build.spawn.providerId!, modelId: build.spawn.model!, effort: build.spawn.reasoningLevel! },
         catalogRevision: staffed.selected.revision,
@@ -653,6 +677,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     } catch (failure) {
       const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
       if (error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) reason = error.reasonCode;
+      const parentRoleRefusal = error instanceof StartRefusal && isCardParentRefusal(error);
+      if (parentRoleRefusal) reason = error.reasonCode;
       if (tracked) {
         const firstCode = readBuilderRefusal(diagnostics.stderr.split("\n", 1)[0] ?? "")?.reasonCode;
         if (reason === "builder_error" && diagnostics.exitCode) {
@@ -665,6 +691,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           stderr: firstCode ? JSON.stringify({ reasonCode: firstCode }) : null,
           ...(experiment && !request.dryRun ? { experiment } : {}),
         });
+      }
+      if (parentRoleRefusal && !enteredMint && !signal.aborted) {
+        if (staffed) throw new StaffingRefusal("gate_refused", `${error.reasonCode}: ${error.message}`);
+        throw error;
       }
       if (error instanceof StartRefusal && (enteredMint || signal.aborted ||
         (!structured && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);

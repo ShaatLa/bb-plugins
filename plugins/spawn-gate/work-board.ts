@@ -1,5 +1,6 @@
 import { execFile } from "node:child_process";
 import { promisify } from "node:util";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
 
@@ -28,7 +29,7 @@ export function legacyWorkBoardSetting(error: unknown, key: "sessionRoles" | "re
   return message.startsWith(prefix) && /^[\w., ]+$/.test(message.slice(prefix.length));
 }
 
-export function scriptCardSelectors(args: string[]) {
+export function scriptCardSelectors(args: string[], requireRoleForCard = false) {
   const cards: string[] = [], roles: string[] = [];
   for (let index = 0; index < args.length; index++) {
     const arg = args[index];
@@ -40,7 +41,7 @@ export function scriptCardSelectors(args: string[]) {
     const next = args[index + 1];
     values.push(equals >= 0 ? arg.slice(equals + 1) : next && !next.startsWith("-") ? args[++index] : "");
   }
-  if (!cards.length || !roles.length) return;
+  if (!cards.length || (!roles.length && !requireRoleForCard)) return;
   if (cards.length !== 1 || roles.length !== 1 || !cards[0].trim() || !roles[0].trim()) {
     throw new StartRefusal("invalid_arguments", "Pass --card and --role once each for a Work Board start.");
   }
@@ -98,4 +99,48 @@ export function requireOpenCard(card: WorkBoardCard) {
   if (task.archivedAt !== null || task.status === doneStatus || task.status === canceledStatus) {
     throw new StartRefusal("card_not_open", `${card.task.key}: Restore or reopen this card, or choose another.`);
   }
+}
+
+const threadId = z.string().regex(/^thr_[A-Za-z0-9_-]+$/);
+const parentAttachments = z.object({
+  taskThreads: z.array(z.object({
+    taskId: z.string().min(1), threadId, role: z.string().regex(/^[a-z][a-z0-9-]{0,31}$/).nullable(),
+    historicalLead: z.boolean(),
+  })),
+});
+const projectManager = z.object({ projectId: z.string(), values: z.object({ manager: threadId.nullable() }) });
+
+export async function requireCardParent(
+  sdk: BbPluginApi["sdk"], card: WorkBoardCard, projectId: string, parentId: string, signal: AbortSignal,
+) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const unverified = () => new StartRefusal("card_parent_role_unverified",
+    `${card.task.key}: Cannot verify the card parent's authority. Retry when Work Board can verify the parent.`, true);
+  const parent = await sdk.threads.get({ threadId: parentId, signal: deadline }).catch(() => null);
+  if (!parent || parent.id !== parentId || parent.projectId !== projectId || parent.archivedAt != null || parent.deletedAt != null) {
+    signal.throwIfAborted();
+    throw unverified();
+  }
+  if (parent.parentThreadId === null) return;
+  if (!threadId.safeParse(parent.parentThreadId).success || !card.task.id || !card.project.id) throw unverified();
+  const taskId = card.task.id;
+  const trackerId = card.project.id;
+  const attachments = await sdk.plugins.callRpc({
+    pluginId: "work-board", method: "listTaskThreads", input: { taskId, reconcile: false }, outputSchema: parentAttachments, signal: deadline,
+  }).then(value => parentAttachments.parse(value)).catch(() => null);
+  signal.throwIfAborted();
+  const rows = attachments?.taskThreads.filter(row => row.threadId === parentId);
+  const verified = !!attachments && !!rows && rows.length <= 1 && attachments.taskThreads.every(row => row.taskId === taskId);
+  const attachment = verified ? rows?.[0] : undefined;
+  if (attachment?.role === "lead" && !attachment.historicalLead) return;
+  const manager = await sdk.plugins.callRpc({
+    pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline,
+  }).then(value => projectManager.parse(value)).catch(() => null);
+  signal.throwIfAborted();
+  if (manager?.projectId !== trackerId) throw unverified();
+  if (manager.values.manager === parentId) return;
+  if (!verified) throw unverified();
+  const role = attachment?.historicalLead ? "a former lead" : attachment?.role ?? (attachment ? "unassigned" : "unattached");
+  throw new StartRefusal("card_parent_role_forbidden",
+    `${card.task.key}: The parent is ${role}. Only the current card lead or project manager may start from a nested session. Ask this card's lead to start the child.`);
 }
