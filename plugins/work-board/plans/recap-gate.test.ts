@@ -22,18 +22,23 @@ interface Options { on?: boolean; strict?: boolean; planning?: "off" | "optional
 
 function setup(options: Options = {}) {
   const gone = new Set(options.gone ?? []);
+  const archived = new Set<string>();
   const sends: { threadId: string; text: string }[] = [];
   const spawns: unknown[] = [];
-  const state = { failSend: options.failSend ?? false };
+  const state = { failSend: options.failSend ?? false, errors: new Map<string, number>(), attempts: [] as string[], onSend: null as null | ((id: string) => void), environmentThread: "", environmentStatus: "destroyed", onEnvironment: null as null | (() => void) };
   const host = createFakePluginHost({
     pluginId: "work-board",
     sdk: {
+      environments: { get: async () => { state.onEnvironment?.(); return { status: state.environmentStatus } as any; } },
       threads: {
         get: async ({ threadId }: { threadId: string }) => {
           if (gone.has(threadId)) throw Object.assign(new Error("gone"), { code: "thread_not_found" });
-          return makeThreadResponse({ id: threadId, status: "idle" });
+          return makeThreadResponse({ id: threadId, status: "idle", ...(state.environmentThread === threadId ? { environmentId: "env_example" } : {}), ...(archived.has(threadId) ? { archivedAt: Date.now() } : {}) });
         },
         send: async (input: any) => {
+          state.attempts.push(input.threadId);
+          state.onSend?.(input.threadId);
+          if (state.errors.has(input.threadId)) throw Object.assign(new Error("rejected"), { status: state.errors.get(input.threadId) });
           if (state.failSend) throw new Error("send failed");
           sends.push({ threadId: input.threadId, text: (input.input as { text: string }[]).map((part) => part.text).join("\n") });
           return {};
@@ -68,7 +73,7 @@ function setup(options: Options = {}) {
   const comments = (taskId = task.id) => db.prepare<[string], { kind: string; body: string }>("SELECT kind, body FROM comments WHERE task_id=? ORDER BY rowid").all(taskId);
   const plan = (taskId = task.id) => db.prepare<[string], any>("SELECT * FROM task_plans WHERE task_id=?").get(taskId);
   const setProject = (changes: Record<string, unknown>) => store.tasks.updateProject(project.id, changes as never);
-  return { ...host, store, db, project, plans, call, task, gate, save, approvePlan, recap, approve, changes, ready, comments, plan, sends, spawns, gone, state, setProject };
+  return { ...host, store, db, project, plans, call, task, gate, save, approvePlan, recap, approve, changes, ready, comments, plan, sends, spawns, gone, archived, state, setProject };
 }
 
 describe("Overview gate state (getTaskPlan.recapGate)", () => {
@@ -290,7 +295,7 @@ describe("Approve and Changes needed", () => {
 describe("notices of the owner's decision", () => {
   const attach = (f: ReturnType<typeof setup>, threadId: string, role: string) => f.call("taskThreadsAttach", { taskId: f.task.id, threadId, role }, GATE);
 
-  it("tell the lead once with the revision, and the comment for Changes needed", async () => {
+  it("tells the lead on Approve and the planner on Changes needed, once per decision", async () => {
     const f = setup();
     await f.ready();
     await attach(f, ID(1), "lead");
@@ -306,7 +311,7 @@ describe("notices of the owner's decision", () => {
     expect(f.sends).toHaveLength(1);
     await f.changes(1, "Cut the UI part.");
     expect(f.sends).toHaveLength(2);
-    expect(f.sends[1]).toMatchObject({ threadId: ID(1) });
+    expect(f.sends[1]).toMatchObject({ threadId: ID(2) });
     expect(f.sends[1]!.text).toMatch(/asked for changes to Overview r1/);
     expect(f.sends[1]!.text).toContain("Cut the UI part.");
     await f.changes(1, "Cut the UI part.");
@@ -323,19 +328,143 @@ describe("notices of the owner's decision", () => {
     f.db.prepare("UPDATE task_threads SET attached_at='2020-01-01T00:00:00.000Z' WHERE thread_id=?").run(ID(2));
     f.gone.add(ID(1));
     await f.approve(1);
-    // The lead is gone for the host: the newest planner hears it.
-    expect(f.sends.map((send) => send.threadId)).toEqual([ID(3)]);
+    // Approve skips planners and goes to the manager.
+    expect(f.sends.map((send) => send.threadId)).toEqual([ID(8)]);
     f.gone.add(ID(3));
     f.gone.add(ID(2));
     await f.changes(1, "One more thing.");
-    expect(f.sends.map((send) => send.threadId)).toEqual([ID(3), ID(8)]);
+    expect(f.sends.map((send) => send.threadId)).toEqual([ID(8), ID(8)]);
+  });
+
+  it("falls through rejected roles once and stops on an unconfirmed response", async () => {
+    const f = setup();
+    f.db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(f.project.id, ID(8), new Date().toISOString());
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    f.state.errors.set(ID(2), 403);
+    f.state.errors.set(ID(1), 400);
+    await f.changes(1, "Fix this.");
+    expect(f.state.attempts).toEqual([ID(2), ID(1), ID(8)]);
+    expect(f.sends.map((send) => send.threadId)).toEqual([ID(8)]);
+    expect(f.plan().recap_changes_comment).toBe("Fix this.");
+    expect(f.comments().filter((comment) => comment.body.includes("was rejected"))).toHaveLength(2);
+    f.state.attempts.length = 0;
+    f.state.errors.set(ID(1), 503);
+    await f.approve(1);
+    expect(f.state.attempts).toEqual([ID(1)]);
+    expect(f.comments().some((comment) => comment.body.includes("was not confirmed"))).toBe(true);
+  });
+
+  it("selects the newest available planner and falls back when planners are detached, archived or gone", async () => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    await attach(f, ID(3), "planner");
+    f.db.prepare("UPDATE task_threads SET attached_at='2020-01-01T00:00:00.000Z' WHERE thread_id=?").run(ID(2));
+    f.archived.add(ID(3));
+    await f.changes(1, "First.");
+    expect(f.sends.at(-1)?.threadId).toBe(ID(2));
+    f.gone.add(ID(2));
+    await f.changes(1, "Second.");
+    expect(f.sends.at(-1)?.threadId).toBe(ID(1));
+    f.db.prepare("DELETE FROM task_threads WHERE task_id=? AND role='planner'").run(f.task.id);
+    await f.changes(1, "Third.");
+    expect(f.sends.at(-1)?.threadId).toBe(ID(1));
+  });
+
+  it("stops after all definite failures and deduplicates a manager who is also the lead", async () => {
+    const f = setup();
+    f.db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(f.project.id, ID(1), new Date().toISOString());
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    f.state.errors.set(ID(2), 403);
+    f.state.errors.set(ID(1), 403);
+    await f.changes(1, "Fix all.");
+    expect(f.state.attempts).toEqual([ID(2), ID(1)]);
+    expect(f.sends).toHaveLength(0);
+    expect(f.plan().recap_changes_comment).toBe("Fix all.");
+  });
+
+  it.each([408, 499, 500])("does not fall back after an uncertain %s response", async (status) => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    f.state.errors.set(ID(2), status);
+    await f.changes(1, "Fix it.");
+    expect(f.state.attempts).toEqual([ID(2)]);
+    expect(f.plan().recap_changes_comment).toBe("Fix it.");
+  });
+
+  it("drops a replaced decision after a failed attempt", async () => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    f.state.errors.set(ID(2), 403);
+    f.state.onSend = () => f.db.prepare("UPDATE task_plans SET recap_changes_comment=? WHERE task_id=?").run("Replaced.", f.task.id);
+    await f.changes(1, "Fix it.");
+    expect(f.state.attempts).toEqual([ID(2)]);
+    expect(f.sends).toHaveLength(0);
+  });
+
+  it("falls back after an environment preflight rejection", async () => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(42), "planner");
+    f.state.environmentThread = ID(42);
+    await f.changes(1, "Fix it.");
+    expect(f.state.attempts).toEqual([ID(1)]);
+    expect(f.comments().some((comment) => comment.body.includes(`planner ${ID(42)} was rejected`))).toBe(true);
+  });
+
+  it("drops a decision replaced during preflight without sending a fallback", async () => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(42), "planner");
+    f.state.environmentThread = ID(42);
+    f.state.onEnvironment = () => f.db.prepare("UPDATE task_plans SET recap_changes_comment=? WHERE task_id=?").run("Replaced.", f.task.id);
+    await f.changes(1, "Fix it.");
+    expect(f.state.attempts).toEqual([]);
+  });
+
+  it("skips a planner detached during preflight and selects the next available planner", async () => {
+    const f = setup();
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    await attach(f, ID(42), "planner");
+    f.db.prepare("UPDATE task_threads SET attached_at='2020-01-01T00:00:00.000Z' WHERE thread_id=?").run(ID(2));
+    f.state.environmentThread = ID(42);
+    f.state.environmentStatus = "ready";
+    f.state.onEnvironment = () => f.db.prepare("DELETE FROM task_threads WHERE task_id=? AND thread_id=?").run(f.task.id, ID(42));
+    await f.changes(1, "Fix it.");
+    expect(f.state.attempts).toEqual([ID(2)]);
+    expect(f.sends.map((send) => send.threadId)).toEqual([ID(2)]);
+  });
+
+  it("sends approval to the manager after a rejected lead", async () => {
+    const f = setup();
+    f.db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(f.project.id, ID(8), new Date().toISOString());
+    await f.ready();
+    await attach(f, ID(1), "lead");
+    await attach(f, ID(2), "planner");
+    f.state.errors.set(ID(1), 403);
+    await f.approve(1);
+    expect(f.state.attempts).toEqual([ID(1), ID(8)]);
+    expect(f.sends.map((send) => send.threadId)).toEqual([ID(8)]);
   });
 
   it("write a failed or impossible delivery on the card and never undo the decision", async () => {
     const f = setup();
     await f.ready();
     expect(await f.approve(1)).toMatchObject({ ok: true });
-    expect(f.comments().some((comment) => /no lead, planner or manager session is available/.test(comment.body))).toBe(true);
+    expect(f.comments().some((comment) => /no lead or manager session is available/.test(comment.body))).toBe(true);
     await attach(f, ID(1), "lead");
     f.state.failSend = true;
     expect(await f.changes(1, "Fix it.")).toMatchObject({ ok: true });

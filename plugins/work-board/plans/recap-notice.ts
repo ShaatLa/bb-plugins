@@ -2,9 +2,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import { sessionAvailable } from "../plan-exemption/service";
 import { managerOf } from "../queue/store";
-import { errorMessage } from "../shared/errors";
 import { taskMarkdownLink, taskPlanMarkdownLink } from "../shared/task-link";
-import { notifyThread } from "../steer";
+import { isDefiniteSendFailure, notifyThreadSeparate, SessionEnvironmentGoneError } from "../steer";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -17,8 +16,8 @@ export type RecapDecision =
   | { kind: "changes"; revision: number; comment: string; ownerComment?: string | null; notes?: { block: string; handoff: readonly string[] } };
 /** How a notice ended: told, nobody to tell, not confirmed or failed, or no longer wanted (the decision was replaced first). */
 export type RecapNoticeOutcome = "sent" | "no_thread" | "failed" | "dropped";
-/** The session an owner's decision on the Recap is told to, in order: the card's current lead, then its planner (the newest attachment, the larger id on a tie), then the project's manager. */
-export type RecapRecipient = { threadId: string; role: "lead" | "planner" | "manager" };
+/** A possible recipient of an owner's decision on the Recap. */
+type RecapRecipient = { threadId: string; role: "lead" | "planner" | "manager" };
 
 /** Attached sessions by session role (a former lead holds no lead slot), newest first; availability is the host's, read by the caller outside any write. */
 function candidates(db: Database, taskId: string, projectId: string): RecapRecipient[] {
@@ -33,12 +32,6 @@ function candidates(db: Database, taskId: string, projectId: string): RecapRecip
   return manager ? [...found, { threadId: manager, role: "manager" }] : found;
 }
 
-/** The first candidate the host still has (not archived, not deleted); null when none. */
-export async function recapRecipient(bb: BbPluginApi, db: Database, taskId: string, projectId: string): Promise<RecapRecipient | null> {
-  for (const candidate of candidates(db, taskId, projectId)) if (await sessionAvailable(bb, candidate.threadId)) return candidate;
-  return null;
-}
-
 /** The decision still stands now: the same Approve, or the same objection to the same revision. */
 function standing(db: Database, taskId: string, decision: RecapDecision): boolean {
   const row = db.prepare<[string], { rev: number; gate: number | null; changes: number | null; comment: string | null }>(
@@ -50,8 +43,8 @@ function standing(db: Database, taskId: string, decision: RecapDecision): boolea
 
 /**
  * After the commit of the owner's Approve or request for changes: tells one session once, by queue, with the revision (and the comment for changes).
- * The state and the card comment are already saved, so a failure never undoes them: it is written on the card, and nothing is retried. A decision that
- * was replaced before the send (a newer Recap, an Approve taken back, another comment) is dropped, so an obsolete notice never goes out.
+ * The state and the card comment are already saved. An explicit rejection advances to the next role; an unconfirmed send ends delivery.
+ * A decision replaced before the next send is dropped, so an obsolete notice never goes out.
  */
 export async function noticeRecapDecision(bb: BbPluginApi, tasks: TasksStore, input: { taskId: string } & RecapDecision): Promise<RecapNoticeOutcome> {
   const task = tasks.getTask(input.taskId);
@@ -64,11 +57,6 @@ export async function noticeRecapDecision(bb: BbPluginApi, tasks: TasksStore, in
     bb.realtime.publish("comments:changed", { taskId: task.id });
   };
   try {
-    const recipient = await recapRecipient(bb, db, task.id, task.projectId);
-    if (!recipient) {
-      onCard(`The owner ${what}; no lead, planner or manager session is available to tell.`);
-      return "no_thread";
-    }
     const text = [
       `${taskMarkdownLink(task.key)} · the owner ${what}`,
       "",
@@ -87,14 +75,55 @@ export async function noticeRecapDecision(bb: BbPluginApi, tasks: TasksStore, in
       "",
       `Plan: ${taskPlanMarkdownLink(task.key)}`,
     ].join("\n");
-    const sent = await notifyThread(bb, recipient.threadId, text, () => standing(db, task.id, decision));
-    if (sent) return "sent";
+    const tried = new Set<string>();
+    let failed = false;
+    const roles: RecapRecipient["role"][] = decision.kind === "changes" ? ["planner", "lead", "manager"] : ["lead", "manager"];
+    const currentCandidates = () => {
+      const currentTask = tasks.getTask(task.id);
+      return currentTask ? candidates(db, currentTask.id, currentTask.projectId) : [];
+    };
+    for (const role of roles) {
+      if (!standing(db, task.id, decision)) return "dropped";
+      // A role can have several attached planners. Select the newest available one;
+      // a rejected send moves to the next role, never to another planner.
+      for (const { threadId } of currentCandidates().filter((entry) => entry.role === role && !tried.has(entry.threadId))) {
+        const available = await sessionAvailable(bb, threadId);
+        if (!standing(db, task.id, decision)) return "dropped";
+        const eligible = () => currentCandidates().some((entry) => entry.role === role && entry.threadId === threadId);
+        if (!available || !eligible()) continue;
+        let sent: boolean;
+        try {
+          sent = await notifyThreadSeparate(bb, threadId, text, () => standing(db, task.id, decision) && eligible());
+        } catch (error) {
+          if (error instanceof SessionEnvironmentGoneError) {
+            if (!standing(db, task.id, decision)) return "dropped";
+            if (!eligible()) continue;
+          }
+          const status = typeof error === "object" && error !== null && "status" in error ? error.status : undefined;
+          const rejected = error instanceof SessionEnvironmentGoneError || (isDefiniteSendFailure(error) && status !== 408 && status !== 499);
+          if (!rejected) {
+            onCard(`The owner ${what}; telling the ${role} ${threadId} was not confirmed.`);
+            return "failed";
+          }
+          tried.add(threadId);
+          failed = true;
+          onCard(`The owner ${what}; telling the ${role} ${threadId} was rejected.`);
+          break;
+        }
+        if (sent) {
+          onCard(`The owner ${what}; notice accepted by the ${role} ${threadId}.`);
+          return "sent";
+        }
+        if (!standing(db, task.id, decision)) return "dropped";
+        // The role disappeared before the transport call. No attempt was made.
+      }
+    }
     if (!standing(db, task.id, decision)) return "dropped";
-    onCard(`The owner ${what}; telling the ${recipient.role} ${recipient.threadId} was not confirmed.`);
-    return "failed";
-  } catch (error) {
-    bb.log.warn(`${task.key}: could not tell a session that the owner ${what}: ${errorMessage(error)}`);
-    onCard(`The owner ${what}; telling the session failed (${errorMessage(error)}).`);
+    const unavailable = decision.kind === "changes" ? "no lead, planner or manager" : "no lead or manager";
+    onCard(`The owner ${what}; ${failed ? "no further" : unavailable} session is available to tell.`);
+    return failed ? "failed" : "no_thread";
+  } catch {
+    onCard(`The owner ${what}; telling the session failed.`);
     return "failed";
   }
 }

@@ -163,6 +163,11 @@ export function notifyThread(
   return appendOrSend(bb, threadId, text, "queue-if-active", wanted);
 }
 
+/** Send a separate queued notice without appending to an existing queue row. */
+export function notifyThreadSeparate(bb: BbPluginApi, threadId: string, text: string, wanted?: () => boolean): Promise<boolean> {
+  return appendOrSend(bb, threadId, text, "queue-if-active", wanted, false);
+}
+
 /**
  * Like `notifyThread` for a reviewer verdict a project chose to steer: it joins the thread's running turn, and no queued notice
  * is merged into or extended, so an earlier queued report of the same sender stays as it is. Throws on failure.

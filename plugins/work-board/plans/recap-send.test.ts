@@ -17,15 +17,19 @@ const RECAP = "You get one table.\n\nOut of scope: the UI.\n\nAssumption: the da
 
 function setup(options: { failSend?: boolean } = {}) {
   const sends: { threadId: string; text: string }[] = [];
-  const state = { failSend: options.failSend ?? false };
+  const attempted: typeof sends = [];
+  const state = { failSend: options.failSend ?? false, rejectThread: "" };
   const host = createFakePluginHost({
     pluginId: "work-board",
     sdk: {
       threads: {
         get: async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "idle" }),
         send: async (input: any) => {
+          const entry = { threadId: input.threadId, text: (input.input as { text: string }[]).map((part) => part.text).join("\n") };
+          attempted.push(entry);
+          if (state.rejectThread === input.threadId) throw Object.assign(new Error("Rejected by the host"), { status: 403 });
           if (state.failSend) throw new Error("send failed");
-          sends.push({ threadId: input.threadId, text: (input.input as { text: string }[]).map((part) => part.text).join("\n") });
+          sends.push(entry);
           return {};
         },
       },
@@ -63,13 +67,14 @@ function setup(options: { failSend?: boolean } = {}) {
       author: owner,
     });
   const attachLead = () => call("taskThreadsAttach", { taskId: task.id, threadId: "thr_lead", role: "lead" }, GATE);
+  const attachPlanner = () => call("taskThreadsAttach", { taskId: task.id, threadId: "thr_planner", role: "planner" }, GATE);
   const ready = async () => {
     await call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nSteps.", summary: "Plan", author: agent });
     await call("setPlanRecap", { taskId: task.id, body: RECAP, author: agent });
   };
   const receipts = () => db.prepare<[string], { delivery: string }>("SELECT delivery FROM task_recap_send_receipts WHERE task_id=? ORDER BY rowid").all(task.id);
   const states = async () => (await listed()).notes.map((entry) => `R${entry.number}:${entry.state}`);
-  return { ...host, db, task, call, comments, plan, listed, note, offered, send, attachLead, ready, receipts, states, sends, state };
+  return { ...host, db, task, call, comments, plan, listed, note, offered, send, attachLead, attachPlanner, ready, receipts, states, sends, attempted, state };
 }
 
 describe("the owner's notes go with Changes needed", () => {
@@ -77,6 +82,7 @@ describe("the owner's notes go with Changes needed", () => {
     const f = setup();
     await f.ready();
     await f.attachLead();
+    await f.attachPlanner();
     // Made late-to-early on purpose: the notice follows the text of the Recap, not the numbers.
     await f.note("the data is small", { prefix: "Assumption: ", suffix: "." });
     await f.note("one table", { prefix: "You get ", suffix: "." });
@@ -90,7 +96,7 @@ describe("the owner's notes go with Changes needed", () => {
     expect(onCard.map((entry) => entry.body)).toEqual(["Overview r1: changes needed\n\nPlease cut the extras.\n\n3 Overview notes sent on r1: R2, R3, R1"]);
     expect(f.sends).toHaveLength(1);
     const text = f.sends[0]!.text;
-    expect(f.sends[0]!.threadId).toBe("thr_lead");
+    expect(f.sends[0]!.threadId).toBe("thr_planner");
     expect(text).toContain("His comment:\n\nPlease cut the extras.");
     expect(text.indexOf("R2 · Comment")).toBeLessThan(text.indexOf("R3 · Remove"));
     expect(text.indexOf("R3 · Remove")).toBeLessThan(text.indexOf("R1 · Comment"));
@@ -98,6 +104,26 @@ describe("the owner's notes go with Changes needed", () => {
     expect(text).toContain("bb work-board plan recap-notes EXA-1");
     expect(text).toContain("bb work-board plan recap-reply EXA-1 R1");
     expect(f.receipts()).toEqual([{ delivery: "sent" }]);
+  });
+
+  it("passes the complete batch unchanged to the lead after a definite planner rejection", async () => {
+    const f = setup();
+    await f.ready();
+    await f.attachLead();
+    await f.attachPlanner();
+    await f.note("one table");
+    await f.note("the UI");
+    f.state.rejectThread = "thr_planner";
+    const options = { comment: "Review both points.", notes: await f.offered() };
+    expect(await f.send(options)).toMatchObject({ ok: true, sent: { numbers: [1, 2], replayed: false, delivery: "sent" } });
+    expect(f.attempted.map(({ threadId }) => threadId)).toEqual(["thr_planner", "thr_lead"]);
+    expect(f.attempted[0]!.text).toBe(f.attempted[1]!.text);
+    expect(f.sends).toHaveLength(1);
+    expect(f.sends[0]!.text).toContain("Review both points.");
+    expect(f.sends[0]!.text).toContain("> one table");
+    expect(f.sends[0]!.text).toContain("> the UI");
+    expect(await f.send(options)).toMatchObject({ ok: true, sent: { replayed: true, delivery: "sent" } });
+    expect(f.attempted).toHaveLength(2);
   });
 
   it("sends notes alone without a comment, and states the drafts it sent in the objection", async () => {

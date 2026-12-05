@@ -1766,7 +1766,7 @@ export const tasksRpcContract = {
       z.object({ ok: z.literal(false), error: planErrorSchema }).strict(),
     ]),
   },
-  // The owner asks for changes to a revision of the Recap; the comment lands on the card, and the lead is told. With `notes` his drafts of Recap
+  // The owner asks for changes to a revision of the Recap; the comment lands on the card and the notice routes planner, lead, then manager. With `notes` his drafts of Recap
   // notes go in the same decision (token and the ordered ids of exactly the drafts he saw): then the comment may be empty. `baselineRevision`
   // is the revision the displayed diff was against; with the revision it is the displayed pair. An identical repeat returns the first outcome.
   requestPlanRecapChanges: {
