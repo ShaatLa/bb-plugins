@@ -1,0 +1,38 @@
+# Staffing: launch profiles for a card's roles
+
+Read this file when a project has staffing on and you are the card's lead or planner, when a staffing reminder reached you, or when a staffed start was refused. Staffing is off by default; with it off every start works as before.
+
+A card that needs a session (executor, designer or QA) is staffed in a round, after its plan is approved. Nobody names a model: the lead and the planner each pick a **profile** by key from Spawn Gate's catalog (`bb agent-spawn-gate profiles list`), and two proposals match when they name the same key. Work Board stores keys, never model ids; the catalog maps a key to a provider, model and effort and may change it for every plugin at once.
+
+## Steps (agent tool `work_board_staffing`)
+
+The tool takes the calling thread from the host; no input names an actor. Every refusal says why and changes nothing.
+
+1. **Declare** (current lead, or the manager while the card has no lead): `action: declare`, `roles: [{role, reason}]` for the roles this card needs. A role is never inferred.
+2. **Lead proposes**: `action: propose`, `role`, `profile`, a short `reason`, and the launch `inputs` (`task`, optional `boundary`, `consumers`, `brief`, `planPart`, `environment`). Look at the card and the limits first; the proposal stores the limits reading Work Board took (source, time, pace figures, or "unavailable"). A heavy profile needs `heavyReason` when the observed heavy-model share is above its target. A profile above the role's default tier needs `aboveDefaultReason`.
+3. **Planner proposes** after it has written the plan: `action: propose`, `role`, `profile`, `reason`. The planner is the plan's author while it holds the planner role; with several planners the lead names one with `action: select_planner`. One session cannot supply both proposals.
+4. **Agreement.** Equal keys agree at once. If they differ, the lead settles it with `action: decide`, `choose: planner|lead`, a `reason` and the `expectedRevision` read from `bb work-board staffing show KEY`. The lead or the configured manager can also `action: override` an eligible profile before a launch is claimed.
+5. **Start.** When a role is agreed and every existing gate allows it (the critic's plan approval, the owner's Approve when that is on, dependencies, the start queue, no live holder of the role), Work Board claims the launch and Spawn Gate starts the session under the lead (the manager only while the lead slot is empty). An agreed card does not jump the start queue.
+
+A scope change of the approved plan ends the round: declare again. A defect edit keeps the agreed profile and only waits for the critic.
+
+## Reading
+
+- `bb work-board staffing show KEY [--json]`: roles, both proposals, the effective profile, why a role waits, the started session and the provider, model and effort Spawn Gate actually used.
+- `bb work-board staffing log KEY [--json]`: every event of the card's staffing in committed order, outcomes on Done included. The card's Staffing tab shows the same log.
+
+## When a start is refused or stuck
+
+- Spawn Gate refused before anything started: the lead (or acting manager) gets one queued notice with the code. Nothing retries by itself. After the fix, `action: retry` makes a new attempt; editing the profile or inputs does too.
+- `above_default_reason_required`: nothing was admitted. Call `action: override` with the same profile and `aboveDefaultReason`.
+- `project_active_card_limit`: the same attempt is asked again when the project has room; no notice per check.
+- Outcome unknown: a session may exist. It is reconciled by attempt id and never started again; the manager is told once. Check the card's attachments before acting.
+- **Emergency start** (`action: emergency`, current lead, or the manager only without a lead): after an automatic start was blocked or refused, start by hand with a short `reason` and either `profile` or all of `providerId`, `modelId`, `effort`, never both. The plan approval, the owner's Approve, dependencies, queue and role occupancy still apply. It goes through Spawn Gate's admission and is logged as an emergency start, and the manager gets one notice. While Spawn Gate is unreachable the request is held, not bypassed.
+
+## Reminders
+
+A step still missing after 30 minutes gets one queued message to the session that owes it: the lead for the declaration, its proposal or a mismatch; the planner for its proposal; the manager when no planner can be bound. A step taken first cancels its reminder.
+
+## Snapshots
+
+A snapshot with staffing history is archive v38. It carries the confirmed provider, model and effort of each started session for analysis, and the SHA-256 of its task and brief with the environment's kind and base branch. It never carries a task, brief, boundary, consumers, environment id, claim, attempt or peer message (holds and refusals appear as codes). Imported rounds are closed history and never queue a session.

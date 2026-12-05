@@ -3323,3 +3323,117 @@ describe("Overview notes in an archive", () => {
     expect(f.notes.capture(f.task.id)).toHaveLength(2);
   });
 });
+
+describe("Staffing history in an archive", () => {
+  const at = "2026-01-01T00:00:00.000Z";
+  const digest = "a".repeat(64);
+  async function withStaffing() {
+    const source = await seed();
+    const db = source.bb.storage.database();
+    db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, revision, declared_by, created_at) VALUES ('round-1', ?, 1, 'open', 4, 'thr_lead', ?)").run(source.task.id, at);
+    const quota = JSON.stringify({ unavailable: true, observedAt: at });
+    const role = db.prepare("INSERT INTO staffing_roles(round_id, role, state, reason, lead_profile, lead_reason, lead_by, lead_at, lead_quota, lead_catalog, planner_profile, planner_reason, planner_by, planner_at, planner_quota, planner_catalog, inputs, above_default_reason, agreed_profile, agreed_how, agreed_by, agreed_at, agreed_reason) VALUES ('round-1', ?, ?, 'Work', 'standard', 'Fits', 'thr_lead', ?, ?, ?, 'standard', 'Same', 'thr_planner', ?, ?, ?, ?, 'SENTINEL_ABOVE_DEFAULT', ?, 'match', 'Work Board', ?, 'Both proposals match.')");
+    const inputs = JSON.stringify({ task: "SENTINEL_TASK_TEXT" });
+    role.run("executor", "started", at, quota, digest, at, quota, digest, inputs, "standard", at);
+    role.run("qa", "agreed", at, quota, digest, at, quota, digest, inputs, "standard", at);
+    db.prepare("INSERT INTO staffing_roles(round_id, role, state, reason) VALUES ('round-1', 'designer', 'waiting', 'Mockups')").run();
+    db.prepare("INSERT INTO staffing_launches(attempt_id, task_id, round_id, role, kind, profile_key, thread_id, tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256, fence_released_at) VALUES ('attempt-1', ?, 'round-1', 'executor', 'automatic', 'standard', 'thr_child', 'medium', 'provider-a', 'model-a', 'high', ?, NULL, 'unconfirmed', ?, 'worktree', 'release/example', ?, NULL, NULL)").run(source.task.id, digest, at, digest);
+    db.prepare("INSERT INTO staffing_outcomes(attempt_id, task_id, version, data, created_at) VALUES ('attempt-1', ?, 1, ?, ?)").run(source.task.id, JSON.stringify({ role: "executor", profileKey: "standard", threadId: "thr_child", actual: { providerId: "provider-a", modelId: "model-a", effort: "high", tier: "medium" }, observedAt: at, cost: { usd: 1.5, partial: false }, reviewRounds: { value: 0, scope: "card", note: "text" }, defects: { unavailable: true, reason: "text" }, sources: ["tokenomos costs.sum"] }), at);
+    const event = db.prepare("INSERT INTO staffing_events(task_id, round_id, role, kind, actor, data, created_at) VALUES (?, 'round-1', ?, ?, ?, ?, ?)");
+    event.run(source.task.id, null, "roles_declared", "thr_lead", JSON.stringify({ roles: [{ role: "executor", reason: "Work" }], acting: false }), at);
+    event.run(source.task.id, "executor", "claim", "Work Board", JSON.stringify({ attemptId: "attempt-1", kind: "automatic", roundRevision: 2 }), at);
+    event.run(source.task.id, "qa", "hold", "Spawn Gate", JSON.stringify({ attemptId: "attempt-2", code: "project_active_card_limit", message: "SENTINEL_RPC_TOKEN" }), at);
+    event.run(source.task.id, "executor", "started", "Spawn Gate", JSON.stringify({ attemptId: "attempt-1", kind: "automatic", profile: "standard", threadId: "thr_child", actual: { providerId: "provider-a", modelId: "model-a", effort: "high", tier: "medium" }, catalogRevision: digest, fallbackReason: null, attachment: "unconfirmed" }), at);
+    // Local, never exported: the attempt of the role that has not started.
+    db.prepare("INSERT INTO staffing_attempts(attempt_id, task_id, round_id, role, kind, role_revision, scope_epoch, binding, state, created_at, updated_at) VALUES ('attempt-2', ?, 'round-1', 'qa', 'automatic', 1, 0, '{}', 'claimed', ?, ?)").run(source.task.id, at, at);
+    const out = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, out);
+    const recordPath = join(out, "tasks", `${source.task.id}.json`);
+    return { ...source, db, out, recordPath, manifestPath: join(out, "project.json"), record: async () => JSON.parse(await readFile(recordPath, "utf8")), manifest: async () => JSON.parse(await readFile(join(out, "project.json"), "utf8")) };
+  }
+
+  it("writes v38 only where a card has staffing history, and no claim, local attempt, input or peer text", async () => {
+    const f = await withStaffing();
+    expect(await f.manifest()).toMatchObject({ version: 38 });
+    const record = await f.record();
+    expect(record.staffing.rounds[0].roles.map((role: { role: string }) => role.role).sort()).toEqual(["designer", "executor", "qa"]);
+    expect(record.staffing.events.map((event: { kind: string }) => event.kind)).toEqual(["roles_declared", "hold", "started"]);
+    expect(record.staffing.events[1].data).toEqual({ code: "project_active_card_limit" });
+    expect(record.staffing.launches[0]).toMatchObject({ providerId: "provider-a", modelId: "model-a", effort: "high", attachment: "unconfirmed", identity: { environment: { kind: "worktree", baseBranch: "release/example" }, taskSha256: digest, briefSha256: null } });
+    const text = JSON.stringify(record);
+    for (const absent of ["attempt-2", "SENTINEL_RPC_TOKEN", "SENTINEL_TASK_TEXT", "SENTINEL_ABOVE_DEFAULT", "roundRevision", '"inputs"', '"message"']) expect(text, absent).not.toContain(absent);
+    const plain = await seed();
+    const again = join(await directory(), "snapshot");
+    await exportProject(plain.bb, plain.store, plain.project.id, again);
+    expect(JSON.parse(await readFile(join(again, "project.json"), "utf8")).version).toBe(30);
+    expect(JSON.parse(await readFile(join(again, "tasks", `${plain.task.id}.json`), "utf8"))).not.toHaveProperty("staffing");
+  });
+
+  it("imports the history as closed rounds with the confirmed tuple and identity, and nothing that could start a session", async () => {
+    const f = await withStaffing();
+    const target = setup();
+    await importProject(target.bb, target.store, f.out, false);
+    const db = target.bb.storage.database();
+    expect(db.prepare("SELECT state, imported FROM staffing_rounds").all()).toEqual([{ state: "closed", imported: 1 }]);
+    expect(db.prepare("SELECT role, state FROM staffing_roles ORDER BY role").all()).toEqual([{ role: "designer", state: "withdrawn" }, { role: "executor", state: "started" }, { role: "qa", state: "withdrawn" }]);
+    expect(db.prepare("SELECT provider_id, model_id, effort, attachment, task_sha256, env_kind, env_base_branch FROM staffing_launches").all()).toEqual([{ provider_id: "provider-a", model_id: "model-a", effort: "high", attachment: "unconfirmed", task_sha256: digest, env_kind: "worktree", env_base_branch: "release/example" }]);
+    for (const table of ["staffing_attempts", "staffing_notices", "staffing_projects"]) expect(db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get(), table).toEqual({ n: 0 });
+    expect(db.prepare("SELECT COUNT(*) AS n FROM staffing_roles WHERE inputs IS NOT NULL OR above_default_reason IS NOT NULL").get()).toEqual({ n: 0 });
+    // The imported identity re-exports byte for byte: a new snapshot of the imported project carries the same staffing block.
+    const again = join(await directory(), "snapshot");
+    await exportProject(target.bb, target.store, f.project.id, again);
+    const second = JSON.parse(await readFile(join(again, "tasks", `${f.task.id}.json`), "utf8"));
+    const first = await f.record();
+    expect(second.staffing.launches).toEqual(first.staffing.launches);
+    expect(second.staffing.outcomes).toEqual(first.staffing.outcomes);
+  });
+
+  it("keeps a card's local staffing records when the same card is imported again", async () => {
+    const f = await withStaffing();
+    f.db.prepare("UPDATE staffing_rounds SET revision=9").run();
+    await importProject(f.bb, f.store, f.out, true);
+    expect(f.db.prepare("SELECT revision, state, imported FROM staffing_rounds").all()).toEqual([{ revision: 9, state: "open", imported: 0 }]);
+    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_attempts").get()).toEqual({ n: 1 });
+  });
+
+  it("refuses an id that already belongs to another card in this store, with a diagnostic, importing nothing", async () => {
+    const f = await withStaffing();
+    const target = setup();
+    const project = target.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+    const card = target.store.tasks.createTask({ projectId: project.id, title: "Holder" });
+    const db = target.bb.storage.database();
+    db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, declared_by, created_at) VALUES ('round-1', ?, 1, 'closed', 'thr_lead', ?)").run(card.id, at);
+    await expect(importProject(target.bb, target.store, f.out, false)).rejects.toThrow(/round round-1 already exists on another card in this store/);
+    expect(target.store.tasks.listProjects().map((entry) => entry.prefix)).toEqual(["OTH"]);
+    db.prepare("DELETE FROM staffing_rounds").run();
+    db.prepare("INSERT INTO staffing_launches(attempt_id, task_id, round_id, role, kind, thread_id, provider_id, model_id, effort, attachment, created_at) VALUES ('attempt-1', ?, 'r', 'executor', 'automatic', 'thr_x', 'p', 'm', 'high', 'confirmed', ?)").run(card.id, at);
+    await expect(importProject(target.bb, target.store, f.out, false)).rejects.toThrow(/attempt attempt-1 already exists on another card in this store/);
+    expect(target.store.tasks.listProjects().map((entry) => entry.prefix)).toEqual(["OTH"]);
+  });
+
+  it("refuses the field in an older format, duplicate roles or outcome versions, unknown keys, peer text and a secret, importing nothing", async () => {
+    const f = await withStaffing();
+    const record = await f.record();
+    const manifest = await f.manifest();
+    const role = record.staffing.rounds[0].roles[0];
+    const attempts: Array<[string, () => Promise<void>, RegExp]> = [
+      ["v37", async () => { await writeFile(f.manifestPath, jsonText({ ...manifest, version: 37 })); }, /requires archive v38/],
+      ["a role twice", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, rounds: [{ ...record.staffing.rounds[0], roles: [role, role] }] } })); }, /lists a role twice/],
+      ["an outcome version twice", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, outcomes: [record.staffing.outcomes[0], record.staffing.outcomes[0]] } })); }, /repeat attempt attempt-1 version 1/],
+      ["event of another round", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, events: [{ ...record.staffing.events[0], roundId: "other" }] } })); }, /round the card does not have/],
+      ["a claim event", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, events: [{ ...record.staffing.events[0], kind: "claim", data: {} }] } })); }, /./],
+      ["peer text in a hold", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, events: [{ ...record.staffing.events[1], data: { code: "project_active_card_limit", message: "text" } }] } })); }, /./],
+      ["a task text in the launch identity", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, launches: [{ ...record.staffing.launches[0], identity: { ...record.staffing.launches[0].identity, task: "text" } }] } })); }, /./],
+      ["an unstarted attempt id", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, events: [{ ...record.staffing.events[2], data: { ...record.staffing.events[2].data, attemptId: "attempt-2" } }] } })); }, /not a confirmed launch/],
+      ["a secret", async () => { await writeFile(f.recordPath, jsonText({ ...record, staffing: { ...record.staffing, rounds: [{ ...record.staffing.rounds[0], roles: [{ ...role, reason: `leak ghp_${"a".repeat(36)}` }, ...record.staffing.rounds[0].roles.slice(1)] }] } })); }, /ghp|secret|GitHub|github/i],
+    ];
+    for (const [name, change, message] of attempts) {
+      await writeFile(f.manifestPath, jsonText(manifest));
+      await writeFile(f.recordPath, jsonText(record));
+      await change();
+      const target = setup();
+      await expect(importProject(target.bb, target.store, f.out, false), name).rejects.toThrow(message);
+      expect(target.store.tasks.listProjects(), name).toEqual([]);
+    }
+  });
+});

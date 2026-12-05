@@ -1,0 +1,42 @@
+import type { QuotaObservation } from "../shared/staffing";
+
+/**
+ * Every event kind the live code writes to the staffing log, with the shape of its `data` as written. This is the one vocabulary: `appendEvent` only
+ * takes a kind and data of this table, and the archive projects each kind exhaustively from it (a kind added here without a projection does not compile).
+ * Free texts here (`message`, `detail`) come from peers or errors and are display-only: no export copies them.
+ */
+export interface EventData {
+  roles_declared: { roles: { role: string; reason: string }[]; acting: boolean };
+  planner_selected: { plannerThreadId: string; reason: string };
+  proposal: { side: "lead" | "planner"; profile: string; reason: string; heavy: boolean; catalogRevision: string; quota: QuotaObservation };
+  mismatch: { lead: string | null; planner: string | null };
+  match: { profile: string; how: string; reason: string | null };
+  decision: { profile: string; how: string; reason: string | null };
+  override: { profile: string; how: string; reason: string | null };
+  retry: { reason: string; after: string };
+  /** Claim routing: never exported. */
+  claim: { attemptId: string; kind: string; roundRevision: number; profile?: string };
+  hold: { attemptId: string; code: string; message: string; detail?: string };
+  refusal: { attemptId: string; kind?: string; code: string; message: string; detail?: string };
+  emergency_requested: { attemptId: string; reason: string; selection: unknown; acting: boolean; previous: string };
+  unknown: { attemptId: string; kind: string; message: string };
+  started: { attemptId: string; kind: string; profile: string | null; threadId: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null }; catalogRevision: string; fallbackReason: string | null; attachment: string };
+  fallback: { attemptId: string; profile: string | null; reason: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null } };
+  attachment: { attemptId: string; attachment: string };
+  fulfilled_elsewhere: { detail: string };
+  superseded: { cause: string; detail: string };
+  outcome: { attemptId: string; version: number; cost: unknown; reviewRounds: unknown };
+  outcome_update: { attemptId: string; version: number; cost: unknown; reviewRounds: unknown };
+}
+export type EventKind = keyof EventData;
+
+export const EVENT_KINDS = [
+  "roles_declared", "planner_selected", "proposal", "mismatch", "match", "decision", "override", "retry", "claim", "hold", "refusal", "emergency_requested",
+  "unknown", "started", "fallback", "attachment", "fulfilled_elsewhere", "superseded", "outcome", "outcome_update",
+] as const satisfies readonly EventKind[];
+// Compile-time: the list names every kind of the table.
+const complete: Exclude<EventKind, (typeof EVENT_KINDS)[number]> extends never ? true : never = true;
+void complete;
+
+/** Outcome entries are versioned per attempt: the first is the `outcome` event, every later one an `outcome_update`. */
+export const outcomeEventKind = (version: number): "outcome" | "outcome_update" => (version === 1 ? "outcome" : "outcome_update");

@@ -3,6 +3,7 @@ import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
+import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_ARCHIVE_VERSION } from "../staffing/archive";
 import {
   attachmentSchema,
   commentSchema,
@@ -33,6 +34,7 @@ import { MAX_ATTACHMENT_SIZE_BYTES } from "../shared/attachments";
 import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shared/scheduled";
 
 export const ANSWERED_WITHDRAWAL_ARCHIVE_VERSION = 37;
+export { STAFFING_ARCHIVE_VERSION };
 
 export const archiveProjectSchema = z
   .object({
@@ -75,6 +77,7 @@ export const archiveProjectSchema = z
       z.literal(35),
       z.literal(36),
       z.literal(ANSWERED_WITHDRAWAL_ARCHIVE_VERSION),
+      z.literal(STAFFING_ARCHIVE_VERSION),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -171,6 +174,8 @@ export const archiveTaskSchema = z
     planNotes: z.array(archivePlanNoteSchema).optional(),
     /** v34: the owner's notes on the Recap, by number; absent for a card with none. Send receipts are local and never exported. */
     recapNotes: z.array(archiveRecapNoteSchema).optional(),
+    /** v38: the card's staffing rounds, log, confirmed launches and outcomes; absent for a card with none. Historical: an import never starts a session from it. */
+    staffing: archiveStaffingSchema.optional(),
     /** v20: every review attempt of the plan, oldest first. */
     planReviews: z.array(planReviewSchema).optional(),
     attachments: z.array(
@@ -293,6 +298,8 @@ function validateQuestionLinks({ manifest, records }: ProjectArchive): void {
       if (record.questions.some((question) => question.taskId !== record.task.id)) throw new Error(`A question of ${record.task.id} belongs to another task`);
   }
   assertSupersessionLinks(all, { crossCard: () => manifest.version >= 31 });
+  // Staffing history: a round or confirmed attempt id must belong to one card of the archive.
+  assertStaffingArchive(records);
 }
 
 export function validateArchive(archive: ProjectArchive): void {
@@ -360,6 +367,11 @@ export function validateArchive(archive: ProjectArchive): void {
       unique(record.planNotes.map((note) => note.id), "plan note");
       if (record.planNotes.some((note) => note.madeOnVersion > record.plan!.version || (note.sentInVersion ?? 0) > record.plan!.version))
         throw new Error(`Plan notes of ${record.task.id} refer to a version the plan does not have`);
+    }
+    if (manifest.version < STAFFING_ARCHIVE_VERSION && record.staffing !== undefined) throw new Error(`Staffing history requires archive v${STAFFING_ARCHIVE_VERSION}`);
+    if (record.staffing !== undefined) {
+      const problem = staffingRecordProblem(record.staffing);
+      if (problem) throw new Error(`${problem} (${record.task.id})`);
     }
     if (manifest.version < RECAP_NOTES_ARCHIVE_VERSION && record.recapNotes !== undefined) throw new Error(`Overview notes require archive v${RECAP_NOTES_ARCHIVE_VERSION}`);
     if (record.recapNotes !== undefined) {

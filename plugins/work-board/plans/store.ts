@@ -11,6 +11,7 @@ import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
 import { syncPlanDebt } from "../plan-debt/store";
+import { supersedeForScope } from "../staffing/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
 import {
   applyPlanEdits,
@@ -402,7 +403,11 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     if (exemption) comment(input.taskId, by, `Plan exemption cleared: the first plan (v1) was saved (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})`);
     // Every scope change moves scope_changed_at to the latest one.
     // It also owes the Recap a refresh, whatever the Recap gate's switch says: the existing text cannot approve the changed scope after the critic approves it.
-    if (scopeChange) db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
+    if (scopeChange) {
+      db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
+      // A changed scope ends the staffing round of the old scope (a defect fix does not).
+      supersedeForScope(db, input.taskId);
+    }
     syncPlanDebt(db, input.taskId);
 
     closePendingReview(db, input.taskId, "superseded", by.name);

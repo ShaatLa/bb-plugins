@@ -93,7 +93,7 @@ describe("tasks storage", () => {
         { state: "draft", version: 1, approved: [], expected: [null, null, null] },
       ];
       db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 30);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 33);
       const tasks = cases.map((entry, index) => {
         const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
         db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
@@ -115,7 +115,7 @@ describe("tasks storage", () => {
       // The state before the appended migration: its tables and triggers do not exist yet.
       db.exec(`DROP TRIGGER task_threads_lead_tenure_insert; DROP TRIGGER task_threads_lead_tenure_end; DROP TRIGGER task_threads_lead_tenure_start; DROP TRIGGER task_threads_lead_tenure_delete;
         DROP TRIGGER tasks_tracker_change_voids_provenance; DROP TABLE card_create_requests; DROP TABLE card_provenance; DROP TABLE lead_tenure;`);
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 2);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 5);
       const led = store.createTask({ projectId: project.id, title: "Has a current lead" });
       const onlyFormer = store.createTask({ projectId: project.id, title: "Only a former lead" });
       const bare = store.createTask({ projectId: project.id, title: "No sessions" });
@@ -150,7 +150,7 @@ describe("tasks storage", () => {
     try {
       const project = createProject(store, "EXA");
       db.exec("ALTER TABLE task_plans DROP COLUMN scope_changed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_hash; ALTER TABLE task_plans DROP COLUMN recap_confirmed_version; ALTER TABLE task_plans DROP COLUMN recap_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_by; ALTER TABLE task_plans DROP COLUMN recap_first_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_requested_version; ALTER TABLE task_plans DROP COLUMN recap_requested_by;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 29);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 32);
       const pending = store.createTask({ projectId: project.id, title: "Pending scope" });
       const plain = store.createTask({ projectId: project.id, title: "Plain" });
       const insert = db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, approved_at, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, '2026-01-01T00:00:00.000Z', ?)");
@@ -172,7 +172,7 @@ describe("tasks storage", () => {
     try {
       const project = createProject(store, "EXA");
       db.exec("ALTER TABLE task_plans DROP COLUMN recap_body; ALTER TABLE task_plans DROP COLUMN recap_revision; ALTER TABLE task_plans DROP COLUMN recap_updated_at; ALTER TABLE task_plans DROP COLUMN recap_updated_by; ALTER TABLE task_plans DROP COLUMN recap_ack_revision; ALTER TABLE task_plans DROP COLUMN recap_ack_at; ALTER TABLE task_plans DROP COLUMN recap_ack_by; ALTER TABLE task_plans DROP COLUMN recap_first_ack_at;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 28);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 31);
       const text = "You get one table.\nOut of scope: the UI.";
       const hash = (value: string) => createHash("sha256").update(value).digest("hex");
       const plan = (title: string, body: string, confirmation: { hash: string | null; first: string | null }) => {

@@ -243,3 +243,4 @@ Open the reference when the task involves its topic; each file starts with what 
 - `references/storage.md`: Git snapshots (export, import), task archive, archive queries, storage maintenance.
 - `references/attachments.md`: files and images on tasks, comments and answers.
 - `references/delegation.md`: start queue, executor queues, task dispatch and execution presets.
+- `references/staffing.md`: launch profiles per role (lead and planner proposals, agreement, automatic start), staffing reminders, a refused start and the emergency start.

@@ -29,6 +29,7 @@ import { autoArchiveTasks } from "./lifecycle/task-archive";
 import { sweepPauseSignals } from "./pause/signals";
 import { sweepActiveLimits } from "./active-limit";
 import { registerActiveCardGate } from "./active-limit/gate-rpc";
+import { registerStaffing } from "./staffing";
 import { recoverScheduledStarts, sweepScheduledStarts } from "./schedule/service";
 import { samplePauses } from "./pause/sample";
 import { syncCapacityWaits } from "./attention/capacity-wait";
@@ -67,6 +68,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerTasksCli(bb, store, statusPayload());
   registerDelegation(bb, store);
   registerActiveCardGate(bb, store);
+  registerStaffing(bb, store);
   registerPublicApi(bb, store.tasks);
   registerMentions(bb, store);
   planDebtService(bb, store.tasks).register();

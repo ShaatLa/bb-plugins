@@ -1,0 +1,77 @@
+import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type ExperimentalPluginRpcHandlerContext, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import { z } from "zod";
+import type { TasksApiStore } from "../api";
+import type { tasksRpcContract } from "../shared/contract";
+import { errorMessage } from "../shared/errors";
+import { launchRole, profileKey, profileTuple, builderInputsSchema, SPAWN_GATE, staffingPeerMethods, staffingToolInput } from "../shared/staffing";
+import { staffingService, StaffingError } from "./service";
+
+export const STAFFING_TOOL = "work_board_staffing";
+
+/** The flat shape an agent tool takes; `staffingToolInput` then checks the one action it names. */
+const toolParameters = z.strictObject({
+  action: z.enum(["declare", "select_planner", "propose", "decide", "override", "retry", "emergency"]).describe("Which step: declare roles, select_planner, propose a profile, decide a mismatch, override, retry after a refusal, or emergency (manual start)"),
+  key: z.string().min(1).describe("Card key, e.g. EXA-12"),
+  role: launchRole.optional().describe("executor, designer or qa"),
+  roles: z.array(z.object({ role: launchRole, reason: z.string() })).optional().describe("declare: the roles the card needs, each with a reason"),
+  profile: profileKey.optional().describe("A profile key from the Spawn Gate catalog (bb agent-spawn-gate profiles list)"),
+  reason: z.string().optional().describe("A short reason for this step"),
+  heavyReason: z.string().optional().describe("propose: why a heavy profile is needed when the heavy-model share is above its target"),
+  choose: z.enum(["planner", "lead"]).optional().describe("decide: accept the planner's proposal or keep the lead's"),
+  expectedRevision: z.number().int().optional().describe("decide/override: the role revision you read in staffing show"),
+  plannerThreadId: z.string().optional().describe("select_planner: the attached planner to bind"),
+  inputs: builderInputsSchema.optional().describe("The launch inputs: task, boundary, consumers, brief, planPart, environment"),
+  aboveDefaultReason: z.string().optional().describe("Why the profile is above the role's default tier"),
+  providerId: profileTuple.shape.providerId.optional().describe("emergency: explicit provider (with modelId and effort), instead of a profile"),
+  modelId: profileTuple.shape.modelId.optional(),
+  effort: profileTuple.shape.effort.optional(),
+});
+
+const forbidden = () => new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only Spawn Gate may read staffing claims." });
+
+type Names = "getStaffing" | "getStaffingSetting" | "updateStaffingSetting";
+const services = new WeakMap<BbPluginApi, ReturnType<typeof staffingService>>();
+/** One service per plugin instance: the app's reads, the tool, the peer method and the sweep all share its serialized passes. */
+export function staffingFor(bb: BbPluginApi, store: TasksApiStore) {
+  let service = services.get(bb);
+  if (!service) services.set(bb, service = staffingService(bb, store));
+  return service;
+}
+
+export function registerStaffing(bb: BbPluginApi, store: TasksApiStore) {
+  const service = staffingFor(bb, store);
+  bb.rpc.register(defineRpcContract(staffingPeerMethods), {
+    "staffing.claim.get.v1": (input, context: ExperimentalPluginRpcHandlerContext) => {
+      if (context.experimental_caller.kind !== "plugin" || context.experimental_caller.pluginId !== SPAWN_GATE) throw forbidden();
+      return service.claimGet(input.attemptId);
+    },
+  });
+  bb.agents.registerTool({
+    name: STAFFING_TOOL,
+    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog profile per role with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start). The caller is the verified calling thread.",
+    parameters: toolParameters,
+    async execute(input, ctx) {
+      const caller = ctx?.threadId;
+      if (!caller?.startsWith("thr_")) return { content: [{ type: "text" as const, text: "No calling thread context; nothing was changed" }], isError: true };
+      const parsed = staffingToolInput.safeParse(Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)));
+      if (!parsed.success) return { content: [{ type: "text" as const, text: `Invalid input for ${(input as { action?: string }).action}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "value"}: ${issue.message}`).join("; ")}; nothing was changed` }], isError: true };
+      try { return await service.act(caller, parsed.data); } catch (error) {
+        return { content: [{ type: "text" as const, text: `${error instanceof StaffingError ? error.message : errorMessage(error)}; nothing was changed` }], isError: true };
+      }
+    },
+  });
+  bb.background.schedule("staffing", "* * * * *", () => service.sweep());
+  void service.sweep().catch((error) => bb.log.warn(`Staffing startup pass failed: ${errorMessage(error)}`));
+  return service;
+}
+
+/** The app's and CLI's reads, and the owner's switch. */
+export function staffingHandlers(service: ReturnType<typeof staffingService>): Pick<PluginRpcHandlers<typeof tasksRpcContract>, Names> {
+  return {
+    getStaffing: ({ taskId }) => service.view(taskId),
+    getStaffingSetting: ({ projectId }) => service.settingOf(projectId),
+    updateStaffingSetting: async ({ projectId, enabled }) => {
+      try { return await service.setting(projectId, enabled); } catch (error) { throw error instanceof StaffingError ? new Error(error.message) : error; }
+    },
+  };
+}

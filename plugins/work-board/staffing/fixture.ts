@@ -1,0 +1,112 @@
+import { vi } from "vitest";
+import { MANAGER, setup } from "../attention/fixtures";
+import { receiptPolling } from "../steer";
+import { registerTasksCli } from "../cli";
+import { registerStaffing, STAFFING_TOOL } from "./index";
+import type { SpawnOutcome } from "../shared/staffing";
+
+export const fixtures: { dispose: () => unknown }[] = [];
+export { MANAGER };
+export const LEAD = "thr_lead", PLANNER = "thr_planner", OTHER = "thr_other";
+const GATE = { kind: "plugin", pluginId: "spawn-gate" } as const;
+export const INPUTS = { task: "Implement the example change" };
+export const rpcError = (code: string, message: string) => Object.assign(new Error(message), { code });
+
+type Profile = { key: string; label: string; heavy: boolean; status: "available" | "invalid" | "unverified" };
+
+export function fixture() {
+  receiptPolling.tries = 1; receiptPolling.delayMs = 0;
+  const f = setup();
+  fixtures.push(f);
+  f.threads.sendMode = "inline";
+  const { db, bb, store, harness, threads } = f;
+  const world = {
+    profiles: [
+      { key: "light", label: "Light", heavy: false, status: "available" },
+      { key: "standard", label: "Standard", heavy: false, status: "available" },
+      { key: "strong", label: "Strong", heavy: true, status: "available" },
+      { key: "broken", label: "Broken", heavy: false, status: "invalid" },
+    ] as Profile[],
+    revision: "rev-1",
+    catalogFail: undefined as Error | undefined,
+    tokenomosFail: false,
+    heavy: { share: 0.2 as number | null, target: 0.5 as number | null },
+    gateInstalled: true,
+    /** Only the start methods are missing (an older Spawn Gate). */
+    startUnsupported: false,
+    /** Calls the fake Spawn Gate saw, in order: method and attempt id. */
+    calls: [] as { method: string; attemptId: string }[],
+    claims: [] as { attemptId: string; status: string; reasonCode?: string }[],
+    /** What `staffing.start.v1` / `staffing.emergency.start.v1` answer after reading the claim, like the real receiver; throw to lose the answer. */
+    answer: undefined as ((attemptId: string, method: string) => Promise<SpawnOutcome> | SpawnOutcome) | undefined,
+    outcomes: new Map<string, SpawnOutcome>(),
+    cost: 1.5 as number | null,
+    costPartial: false,
+    /** The child thread of every Tokenomos cost read, in order. */
+    costCalls: [] as string[],
+  };
+  const started = (attemptId: string, threadId = "thr_child", extra: Record<string, unknown> = {}): SpawnOutcome => ({
+    attemptId, status: "started", threadId, actual: { tier: "medium", providerId: "codex", modelId: "model-a", effort: "high" }, catalogRevision: "rev-1", attachment: "confirmed", ...extra,
+  } as SpawnOutcome);
+  harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input: { attemptId?: string }; outputSchema: { parse: (value: unknown) => unknown } }) => {
+    const parse = (value: unknown) => args.outputSchema.parse(value);
+    if (args.pluginId === "tokenomos") {
+      if (world.tokenomosFail) throw rpcError("handler_error", "tokenomos down");
+      if (args.method === "limits.get") return parse({ accounts: [{ providerId: "codex", status: "ok", windows: [{ id: "week", kind: "weekly", usedPercent: 40, elapsedShare: 0.5, pace: 0.8, forecastPercent: 80, room: true }] }] });
+      if (args.method === "limits") return parse({ heavyTarget: world.heavy.target, accounts: [{ windows: [{ usage: { heavyShare: world.heavy.share } }] }] });
+      if (args.method === "costs.sum") { world.costCalls.push((args.input as unknown as { threadIds: string[] }).threadIds[0]!); return parse({ cost: { usd: world.cost, partial: world.costPartial } }); }
+    }
+    if (args.pluginId !== "spawn-gate") throw rpcError("plugin_not_found", "no such plugin");
+    if (!world.gateInstalled) throw rpcError("unknown_method", "unknown method");
+    const attemptId = args.input.attemptId ?? "";
+    if (args.method === "profiles.list.v1") {
+      if (world.catalogFail) throw world.catalogFail;
+      return parse({ revision: world.revision, profiles: world.profiles });
+    }
+    if (args.method === "staffing.outcome.v1") return parse(world.outcomes.get(attemptId) ?? { attemptId, status: "missing" });
+    if (world.startUnsupported) throw rpcError("unknown_method", "unknown method");
+    world.calls.push({ method: args.method, attemptId });
+    const claim = await harness.callRpc("staffing.claim.get.v1", { attemptId }, { experimental_caller: GATE }) as { status: string; reasonCode?: string };
+    world.claims.push({ attemptId, status: claim.status, ...(claim.reasonCode ? { reasonCode: claim.reasonCode } : {}) });
+    if (claim.status !== "ready") {
+      const outcome: SpawnOutcome = { attemptId, status: "refused", reasonCode: "stale_claim", message: `held (${claim.reasonCode ?? claim.status})` };
+      world.outcomes.set(attemptId, outcome);
+      return parse(outcome);
+    }
+    const outcome = world.answer ? await world.answer(attemptId, args.method) : started(attemptId);
+    world.outcomes.set(attemptId, outcome);
+    return parse(outcome);
+  });
+  const project = f.tracker;
+  db.prepare("UPDATE projects SET planning='required' WHERE id=?").run(project.id);
+  registerTasksCli(bb, store, { name: "Work Board", version: "test" });
+  const service = registerStaffing(bb, store);
+  const card = (title = "Example", status: "todo" | "in_progress" = "in_progress") => f.card(title, status);
+  const task = card();
+  const attach = (threadId: string, role: string | null, taskId = task.id, live = "idle") =>
+    db.prepare("INSERT OR REPLACE INTO task_threads(id, task_id, thread_id, preset_name, title, live_status, attached_at, updated_at, role) VALUES (?, ?, ?, 'x', 'Session', ?, ?, ?, ?)").run(`link_${threadId}_${taskId}`, taskId, threadId, live, new Date().toISOString(), new Date().toISOString(), role);
+  const plan = (state = "approved", taskId = task.id, author: string | null = PLANNER) =>
+    db.prepare(`INSERT OR REPLACE INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_thread, author_name, approved_version, approved_at) VALUES (?, 1, '# Plan', ?, ?, 'agent', ?, 'Planner', ?, ?)`)
+      .run(taskId, state, new Date().toISOString(), author, state === "approved" ? 1 : null, state === "approved" ? new Date().toISOString() : null);
+  const act = async (caller: string, input: Record<string, unknown>, tool = STAFFING_TOOL) => {
+    const result = await harness.callAgentTool(tool, input, { threadId: caller } as never) as unknown;
+    const text = typeof result === "string" ? result : (result as { content: { text: string }[] }).content[0]!.text;
+    return { text, refused: typeof result !== "string" && (result as { isError?: boolean }).isError === true };
+  };
+  const ok = async (caller: string, input: Record<string, unknown>) => { const result = await act(caller, input); if (result.refused) throw new Error(`refused: ${result.text}`); return result.text; };
+  /** The standard path to a started session: roles declared, both sides propose the same profile. */
+  const agreeOn = async (profile = "standard", role = "executor") => {
+    await ok(LEAD, { action: "declare", key: task.key, roles: [{ role, reason: "Implementation work" }] });
+    await ok(LEAD, { action: "propose", key: task.key, role, profile, reason: "Fits the card", inputs: INPUTS });
+    await ok(PLANNER, { action: "propose", key: task.key, role, profile, reason: "Matches the plan" });
+  };
+  const enable = () => f.call("updateStaffingSetting", { projectId: project.id, enabled: true });
+  const sweep = () => service.sweep();
+  const attempts = () => db.prepare<[], any>("SELECT * FROM staffing_attempts ORDER BY rowid").all();
+  const events = (kind?: string) => (service.eventsOf(task.id)).filter((event) => !kind || event.kind === kind);
+  const sentTo = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && /staffing|launch roles|profile/i.test(request.text)).map((request) => request.text);
+  /** Ready for staffing: linked, planning on, plan approved, a lead and a planner attached, a manager configured, the setting on. */
+  // The startup pass is let through first, so it cannot run in the middle of a test.
+  const ready = async () => { await service.sweep(); plan(); attach(LEAD, "lead"); attach(PLANNER, "planner"); await enable(); };
+  return { ...f, world, started, service, task, project, card, attach, plan, act, ok, agreeOn, enable, sweep, attempts, events, sentTo, ready, MANAGER, vi, run: (args: string[]) => harness.runCli(args), claim: (attemptId: string, caller: Record<string, unknown> = GATE) => harness.callRpc("staffing.claim.get.v1", { attemptId }, { experimental_caller: caller } as never) as Promise<any> };
+}

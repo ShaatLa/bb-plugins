@@ -151,7 +151,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(24);
+    expect(counts[0]).toBeLessThanOrEqual(25);
   });
 
   it("keeps the statement count constant for populated questions, evidence, attachments and threads", async () => {
@@ -164,7 +164,7 @@ describe("captureProject batching", () => {
       counts.push(h.counter.statements);
     }
     expect(counts[1]).toBe(counts[0]);
-    expect(counts[0]).toBeLessThanOrEqual(24);
+    expect(counts[0]).toBeLessThanOrEqual(25);
   });
 
 

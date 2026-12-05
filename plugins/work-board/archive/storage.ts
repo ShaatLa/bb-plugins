@@ -21,10 +21,13 @@ import { createPlanNoteStore } from "../plans/notes";
 import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } from "../plan-exemption/record";
 import { createRecapNoteStore } from "../plans/recap-notes";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
+import { assertSafeText } from "../staffing/secret-scan";
+import { assertNoLocalStaffingCollision, captureStaffingProject, restoreStaffing } from "../staffing/archive";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
   ANSWERED_WITHDRAWAL_ARCHIVE_VERSION,
+  STAFFING_ARCHIVE_VERSION,
   archiveProjectSchema,
   archivePlanSchema,
   archivePlanNoteSchema,
@@ -95,11 +98,14 @@ export function captureProject(
     // Recap notes need v36 and are written only for a card that has some; every other snapshot keeps its older version.
     const recapNotesByTask = createRecapNoteStore(bb.storage.database(), store.tasks).captureProject(projectId);
     const recapNotes = recapNotesByTask.size > 0;
+    // A card's staffing history needs v38 and is written only for a card that has some; every other snapshot keeps its older version.
+    const staffingByTask = captureStaffingProject(bb.storage.database(), projectId);
+    const staffing = staffingByTask.size > 0;
     const answeredWithdrawals = [...questionsByTask.values()].some(list => list.some(question => question.withdrawnByDecision));
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -174,9 +180,10 @@ export function captureProject(
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals || staffing),
       planNotes: notesByTask.get(task.id) ?? [],
       ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
+      ...(staffingByTask.has(task.id) ? { staffing: staffingByTask.get(task.id) } : {}),
       planReviews: reviewsByTask.get(task.id) ?? [],
       attachments: [...(attachmentsByTask.get(task.id) ?? [])].sort(byId),
       threads: [...(threadsByTask.get(task.id) ?? [])].sort(byId),
@@ -268,6 +275,8 @@ export function restoreProject(
       assertNoSecrets(version.summary, "plan summary");
       assertNoSecrets(version.target ?? undefined, "plan target");
     }
+    // Staffing text is held to the board checker's classes too (a superset of the Work Board guard), over every string of the section.
+    if (record.staffing) JSON.stringify(record.staffing, (_key, value) => { if (typeof value === "string") assertSafeText(value, "staffing history"); return value; });
     for (const note of record.recapNotes ?? []) {
       for (const text of [note.body, note.reply ?? undefined, note.exact, note.prefix, note.suffix]) assertNoSecrets(text, "recap note");
     }
@@ -295,6 +304,8 @@ export function restoreProject(
   let confirmedLinks = false;
   store.transaction(() => {
     const reviewMark = db.prepare<[], { id: number }>("SELECT coalesce(max(id), 0) AS id FROM task_review_log").get()!.id;
+    // Staffing history is checked against this store before the first write: a round or attempt id that belongs to another card here refuses the whole import.
+    assertNoLocalStaffingCollision(db, records);
     const localTaskIds = new Set(db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=?").all(projectId).map(row => row.id));
     const localDependencies = new Map<string, string[]>();
     for (const row of db.prepare<[string], { taskId: string; blockingTaskId: string }>(`
@@ -771,6 +782,8 @@ export function restoreProject(
       const revision = db.prepare<[string], { recap_revision: number }>("SELECT recap_revision FROM task_plans WHERE task_id = ?").get(record.task.id)?.recap_revision ?? 0;
       recapNotes.restore(record.task.id, imported, revision);
     }
+    // Staffing history is imported as closed rounds for a card with no local staffing records; a local record is never replaced, and nothing here can queue a session.
+    for (const record of records) if (record.staffing) restoreStaffing(db, record.task.id, record.staffing);
     for (const record of records) {
       const imported = reviewsOf(record);
       if (imported !== undefined && JSON.stringify(localReviews(record.task.id)) !== JSON.stringify(imported)) plans.restoreReviews(record.task.id, imported);

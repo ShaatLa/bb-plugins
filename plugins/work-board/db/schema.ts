@@ -1763,6 +1763,126 @@ export const MIGRATIONS = [
    WHEN OLD.role IS NOT NEW.role BEGIN
      DELETE FROM task_role_restorations WHERE task_id = NEW.task_id AND thread_id = NEW.thread_id;
    END;`,
+  // Staffing: each launch role of a card is staffed in a round (lead and planner each propose a catalog profile, the lead settles a mismatch), then Spawn Gate starts the session.
+  // `staffing_events` is the append-only log; attempts, notices and the opt-in are local, and only rounds, roles, events and launches are exported.
+  `CREATE TABLE staffing_projects (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     enabled INTEGER NOT NULL DEFAULT 0 CHECK (enabled IN (0, 1)),
+     updated_at TEXT NOT NULL
+   );
+   CREATE TABLE staffing_scope (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     epoch INTEGER NOT NULL DEFAULT 0
+   );
+   CREATE TABLE staffing_rounds (
+     id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     number INTEGER NOT NULL CHECK (number >= 1),
+     state TEXT NOT NULL CHECK (state IN ('open', 'superseded', 'closed')),
+     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+     scope_epoch INTEGER NOT NULL DEFAULT 0,
+     plan_version INTEGER,
+     declared_by TEXT NOT NULL,
+     acting INTEGER NOT NULL DEFAULT 0 CHECK (acting IN (0, 1)),
+     planner_thread TEXT,
+     imported INTEGER NOT NULL DEFAULT 0 CHECK (imported IN (0, 1)),
+     created_at TEXT NOT NULL,
+     UNIQUE (task_id, number)
+   );
+   CREATE UNIQUE INDEX idx_staffing_one_open_round ON staffing_rounds(task_id) WHERE state = 'open';
+   CREATE TABLE staffing_roles (
+     round_id TEXT NOT NULL REFERENCES staffing_rounds(id) ON DELETE CASCADE,
+     role TEXT NOT NULL CHECK (role IN ('executor', 'designer', 'qa')),
+     revision INTEGER NOT NULL DEFAULT 1 CHECK (revision >= 1),
+     state TEXT NOT NULL CHECK (state IN ('waiting', 'agreed', 'started', 'fulfilled', 'withdrawn')),
+     reason TEXT NOT NULL,
+     lead_profile TEXT, lead_reason TEXT, lead_by TEXT, lead_at TEXT, lead_quota TEXT, lead_catalog TEXT,
+     planner_profile TEXT, planner_reason TEXT, planner_by TEXT, planner_at TEXT, planner_quota TEXT, planner_catalog TEXT,
+     inputs TEXT,
+     above_default_reason TEXT,
+     agreed_profile TEXT, agreed_how TEXT, agreed_by TEXT, agreed_at TEXT, agreed_reason TEXT,
+     PRIMARY KEY (round_id, role)
+   );
+   CREATE TABLE staffing_events (
+     seq INTEGER PRIMARY KEY AUTOINCREMENT,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     round_id TEXT,
+     role TEXT,
+     kind TEXT NOT NULL,
+     actor TEXT NOT NULL,
+     data TEXT NOT NULL,
+     created_at TEXT NOT NULL
+   );
+   CREATE INDEX idx_staffing_events_task ON staffing_events(task_id, seq);
+   CREATE TABLE staffing_attempts (
+     attempt_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     round_id TEXT NOT NULL,
+     role TEXT NOT NULL,
+     kind TEXT NOT NULL CHECK (kind IN ('automatic', 'emergency')),
+     role_revision INTEGER NOT NULL,
+     scope_epoch INTEGER NOT NULL,
+     binding TEXT NOT NULL,
+     state TEXT NOT NULL CHECK (state IN ('claimed', 'in_progress', 'cap_held', 'reason_held', 'refused', 'started', 'unknown', 'superseded', 'offline_held')),
+     reason_code TEXT,
+     message TEXT,
+     receipt TEXT,
+     thread_id TEXT,
+     attachment TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   );
+   CREATE UNIQUE INDEX idx_staffing_open_attempt ON staffing_attempts(task_id, role) WHERE state IN ('claimed', 'in_progress', 'cap_held', 'unknown');
+   CREATE TABLE staffing_launches (
+     attempt_id TEXT PRIMARY KEY,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     round_id TEXT NOT NULL,
+     role TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     profile_key TEXT,
+     thread_id TEXT NOT NULL,
+     tier TEXT, provider_id TEXT NOT NULL, model_id TEXT NOT NULL, effort TEXT NOT NULL,
+     catalog_revision TEXT, fallback_reason TEXT,
+     attachment TEXT NOT NULL,
+     created_at TEXT NOT NULL
+   );
+   CREATE TABLE staffing_outcomes (
+     attempt_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     version INTEGER NOT NULL CHECK (version >= 1),
+     data TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     PRIMARY KEY (attempt_id, version)
+   );
+   CREATE TABLE staffing_notices (
+     notice_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL,
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     task_key TEXT NOT NULL,
+     setter TEXT NOT NULL,
+     kind TEXT NOT NULL,
+     ref TEXT NOT NULL,
+     text TEXT NOT NULL,
+     dedup_key TEXT NOT NULL UNIQUE,
+     state TEXT NOT NULL DEFAULT 'pending',
+     attempts INTEGER NOT NULL DEFAULT 0,
+     recipient TEXT,
+     attempted_at TEXT,
+     next_at TEXT,
+     cursor TEXT,
+     last_error TEXT,
+     created_at TEXT NOT NULL
+   );`,
+  // Staffing outcome sweep: when a launch's outcome was last looked at, so unchanged partial readings take turns instead of crowding out new ones.
+  `ALTER TABLE staffing_launches ADD COLUMN outcome_checked_at TEXT;`,
+  // Staffing launch identity (digests of the task and brief, the environment's kind and base branch, written when the child is confirmed or imported; never inputs),
+  // the release of the fence an unattached child puts on its role, and the exact dispatch sequence that makes one dispatch the single winner.
+  `ALTER TABLE staffing_launches ADD COLUMN env_kind TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN env_base_branch TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN task_sha256 TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN brief_sha256 TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN fence_released_at TEXT;
+   ALTER TABLE staffing_attempts ADD COLUMN dispatch_seq INTEGER NOT NULL DEFAULT 0;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

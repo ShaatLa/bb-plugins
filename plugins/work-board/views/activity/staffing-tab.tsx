@@ -1,0 +1,92 @@
+import { useOpenThread } from "../../components/open-thread";
+import { codeText } from "../../shared/staffing.js";
+import type { StaffingEvent, StaffingRoleView, StaffingRoundView, StaffingView } from "../../shared/staffing.js";
+
+/** One line per event, in the words of the log; a kind this build does not know shows its name. Reasons come from the stored event, never from the live catalog. */
+export function describeStaffingEvent(event: StaffingEvent): string {
+  const data = event.data as Record<string, any>;
+  const role = event.role ? `${event.role}: ` : "";
+  switch (event.kind) {
+    case "roles_declared": return `${event.actor} declared ${(data.roles ?? []).map((item: { role: string; reason: string }) => `${item.role} (${item.reason})`).join(", ")}${data.acting ? " as the acting lead" : ""}`;
+    case "planner_selected": return `${event.actor} selected ${data.plannerThreadId} as the planner: ${data.reason}`;
+    case "proposal": return `${role}${data.side} proposal by ${event.actor}: ${data.profile}${data.heavy ? " (heavy)" : ""} — ${data.reason}`;
+    case "mismatch": return `${role}the proposals differ: lead ${data.lead}, planner ${data.planner}`;
+    case "match": return `${role}both proposals name ${data.profile}: agreed`;
+    case "decision": return `${role}${event.actor} ${data.how === "lead_accept" ? "accepted the planner's profile" : "kept the lead's profile"} ${data.profile}: ${data.reason}`;
+    case "override": return `${role}${event.actor} overrode the choice with ${data.profile}: ${data.reason}`;
+    case "retry": return `${role}${event.actor} asked for a new attempt: ${data.reason}`;
+    case "claim": return `${role}${data.kind} launch claimed${data.profile ? ` for ${data.profile}` : ""} (attempt ${data.attemptId})`;
+    case "hold": return `${role}held (${data.code}): ${data.message ?? codeText(data.code)}`;
+    case "refusal": return `${role}refused (${data.code}): ${data.message ?? codeText(data.code)}`;
+    case "emergency_requested": return `${role}${event.actor} asked for a manual start${data.acting ? " as the acting lead" : ""}: ${data.reason}`;
+    case "unknown": return `${role}outcome unknown: ${data.message ?? "a session may exist; it is reconciled by attempt id"}`;
+    case "started": return `${role}${data.kind === "emergency" ? "manual start" : "started"} ${data.threadId}${data.profile ? ` for ${data.profile}` : ""}: ${data.actual?.providerId}/${data.actual?.modelId} ${data.actual?.effort}${data.actual?.tier ? ` (tier ${data.actual.tier})` : ""}; attachment ${data.attachment}`;
+    case "fallback": return `${role}Spawn Gate used another provider: ${data.reason}`;
+    case "attachment": return `${role}attachment ${data.attachment}`;
+    case "fulfilled_elsewhere": return `${role}already held by a live session; nothing started`;
+    case "superseded": return `Round ended: ${data.detail ?? data.cause}`;
+    case "outcome": case "outcome_update": return `${role}outcome v${data.version}: cost ${data.cost?.usd ?? "unavailable"}${data.cost?.partial ? " (partial)" : ""}; ${data.reviewRounds?.value} plan review rounds (whole card)`;
+    default: return `${role}${event.kind}`;
+  }
+}
+
+function Proposal({ label, proposal }: { label: string; proposal: StaffingRoleView["leadProposal"] }) {
+  if (!proposal) return <div className="text-muted-foreground">{label}: not yet</div>;
+  return <div><span className="font-medium">{label}:</span> {proposal.profile} <span className="text-muted-foreground">— {proposal.reason} ({proposal.by})</span></div>;
+}
+
+function RoleCard({ role }: { role: StaffingRoleView }) {
+  const openThread = useOpenThread();
+  const launch = role.launch;
+  return (
+    <li className="rounded-md border border-border-hairline p-2 text-xs" aria-label={`Role ${role.role}`}>
+      <div className="flex flex-wrap items-center gap-2"><span className="font-medium">{role.role}</span><span className="text-muted-foreground">{role.state} · revision {role.revision}</span></div>
+      <div className="mt-1 space-y-0.5">
+        <Proposal label="Lead" proposal={role.leadProposal} />
+        <Proposal label="Planner" proposal={role.plannerProposal} />
+        <div><span className="font-medium">Effective:</span> {role.effective ? `${role.effective.profile} (${role.effective.how.replace("_", " ")} by ${role.effective.by})` : "not agreed"}</div>
+        {role.hold ? <div className="text-amber-600" data-testid="staffing-hold">Waiting: {role.hold.code} — {role.hold.message}</div> : null}
+        {launch ? (
+          <div data-testid="staffing-launch">
+            <span className="font-medium">Started:</span>{" "}
+            <button type="button" className="underline" onClick={() => openThread(launch.threadId)}>{launch.threadId}</button>
+            {" "}with {launch.providerId}/{launch.modelId} {launch.effort}{launch.tier ? ` (tier ${launch.tier})` : ""} · attachment {launch.attachment}
+            {launch.fallbackReason ? ` · fallback: ${launch.fallbackReason}` : ""}
+          </div>
+        ) : role.attempts.some((attempt) => attempt.state === "unknown") ? <div className="text-amber-600">Started: outcome unknown — a session may exist; it is reconciled by attempt id.</div> : null}
+      </div>
+    </li>
+  );
+}
+
+function Round({ round, outcomes }: { round: StaffingRoundView; outcomes: StaffingView["outcomes"] }) {
+  return (
+    <div className="space-y-2" data-testid={`staffing-round-${round.number}`}>
+      <div className="text-xs text-muted-foreground">Round {round.number} · {round.state}{round.imported ? " · imported" : ""} · declared by {round.declaredBy}{round.acting ? " (manager acting as lead)" : ""}</div>
+      <ul className="space-y-2">{round.roles.map((role) => <RoleCard key={role.role} role={role} />)}</ul>
+      <ol className="space-y-1 border-l border-border-hairline pl-3 text-xs" aria-label={`Round ${round.number} events`}>
+        {round.events.map((event) => <li key={event.seq}><span className="text-muted-foreground">{event.createdAt.slice(0, 19).replace("T", " ")}</span> {describeStaffingEvent(event)}</li>)}
+      </ol>
+      {outcomes.filter((entry) => round.roles.some((role) => role.launch?.attemptId === entry.attemptId)).length ? <div className="text-xs text-muted-foreground">Outcomes are in the log above.</div> : null}
+    </div>
+  );
+}
+
+/** The card's staffing round: the current one first, older ones below, every event in committed order. Reads only the stored log, so an imported card renders with no live Spawn Gate. */
+export function StaffingTab({ view }: { view: StaffingView }) {
+  const [current, ...older] = view.rounds;
+  return (
+    <div className="space-y-4" role="tabpanel" aria-label="Staffing">
+      {!current ? (
+        <div className="text-xs text-muted-foreground" data-testid="staffing-missing">
+          {view.missingDeclaration ? "The plan is approved, but the lead has not declared the roles yet." : "No staffing round yet."}
+        </div>
+      ) : <Round round={current} outcomes={view.outcomes} />}
+      {older.length ? (
+        <details className="text-xs"><summary className="cursor-pointer text-muted-foreground">Earlier rounds ({older.length})</summary>
+          <div className="mt-2 space-y-4">{older.map((round) => <Round key={round.id} round={round} outcomes={view.outcomes} />)}</div>
+        </details>
+      ) : null}
+    </div>
+  );
+}

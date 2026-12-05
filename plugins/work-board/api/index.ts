@@ -38,6 +38,7 @@ import { replaceCatalog } from "../session-roles/service";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
 import { scheduleHandlers } from "../schedule/service";
+import { staffingFor, staffingHandlers } from "../staffing";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
 import { queueWaitingFor } from "../queue/start-queue";
 import { createRoleGuidance, type RoleAvailability } from "../session-roles/guidance";
@@ -1385,6 +1386,7 @@ export function registerHandlers(
     ...attentionUiHandlers(bb, store),
     ...queueHandlers(bb, store),
     ...scheduleHandlers(bb, store),
+    ...staffingHandlers(staffingFor(bb, store)),
     ...checksUiHandlers(bb),
     ...createLockHandlers(bb, store),
     createFolder(input) {
