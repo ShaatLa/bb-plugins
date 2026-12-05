@@ -1,4 +1,4 @@
-import { isDefiniteSendFailure, notifyThread, withPluginHeader } from "../steer";
+import { assertSessionDeliverable, isDefiniteSendFailure, notifyThread, withPluginHeader } from "../steer";
 import { admitRole, readFactsIfLimited, reserveSlot, settle } from "../active-limit/admission";
 import { slotMarker, type Reservation } from "../active-limit/store";
 import { buildPlanAdvisoryNotice } from "../shared/plan-notes";
@@ -591,6 +591,8 @@ export async function delegateToExistingThread(
       "Choose a thread that is not archived, deleted, or stopping",
     );
   }
+  // Before the prompt is built, any reservation or hook: a session whose environment is gone cannot take the card.
+  await assertSessionDeliverable(bb, thread.id, thread);
   const comments = store.tasks.listComments(task.id);
   const planWarning = createPlanStore(bb.storage.database(), store.tasks).advisoryFor(task);
   const prompt = buildSeedPrompt({

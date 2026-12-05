@@ -7,6 +7,7 @@ import { errorMessage } from "../shared/errors";
 import { reconcileTaskThreads, recordThreadLink } from "./thread-links";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { attachNamedTaskThread } from "./discovery";
+import { recoverPendingRestores, restoreSavedRole } from "../session-roles/restore";
 
 const TERMINAL_LIVE_STATUSES = new Set<TaskThreadLiveStatus>(["completed"]);
 
@@ -199,6 +200,7 @@ export async function registerLifecycle(
   // A restart cannot tell a missed idle from none: pending intents are retired, and nothing is archived by startup.
   const { unknownNotices } = store.tasks.closures.recoverOnStartup();
   if (unknownNotices) bb.log.warn(`${unknownNotices} closed-card notice(s) were interrupted by a restart; their delivery is unknown and they are not resent`);
+  store.tasks.onReattachWithSavedRole((taskId, threadId) => { void restoreSavedRole(bb, store, taskId, threadId); });
   bb.events.on("thread.created", ({ thread }) => {
     attachNamedTaskThread(bb, store, thread);
     transitionTrackedThread(bb, store, thread.id, liveStatusFromThread(thread));
@@ -248,5 +250,6 @@ export async function registerLifecycle(
     store.tasks.closures.clearArchived(thread.id);
   });
 
+  recoverPendingRestores(bb, store);
   await reconcileTrackedThreads(bb, store);
 }

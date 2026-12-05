@@ -1746,6 +1746,23 @@ export const MIGRATIONS = [
    CREATE UNIQUE INDEX idx_gate_attempt_open_card ON active_card_gate_attempts(task_id) WHERE state IN ('reserved', 'unknown', 'attachment_pending');
    CREATE UNIQUE INDEX idx_gate_attempt_launch ON active_card_gate_attempts(launch_id) WHERE launch_id IS NOT NULL;
    CREATE INDEX idx_gate_attempt_project ON active_card_gate_attempts(project_id, state);`,
+  // The role a session held when its attachment was retired by a verified archive: one local record per card and session, used once if the same unarchived session attaches again. `link_id` and `link_attached_at` name the first attachment made after the archive, so a restart can resume exactly that reattachment. Never exported.
+  `CREATE TABLE task_role_restorations (
+     task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     thread_id TEXT NOT NULL CHECK (thread_id GLOB 'thr_*'),
+     role TEXT NOT NULL,
+     captured_at TEXT NOT NULL,
+     episode TEXT NOT NULL,
+     project_id TEXT NOT NULL,
+     link_id TEXT,
+     link_attached_at TEXT,
+     PRIMARY KEY (task_id, thread_id)
+   );
+   -- Any change of a session's role on the card decides the matter: a saved role never outlives a set-and-clear on the same attachment.
+   CREATE TRIGGER task_role_restorations_role_change AFTER UPDATE OF role ON task_threads
+   WHEN OLD.role IS NOT NEW.role BEGIN
+     DELETE FROM task_role_restorations WHERE task_id = NEW.task_id AND thread_id = NEW.thread_id;
+   END;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

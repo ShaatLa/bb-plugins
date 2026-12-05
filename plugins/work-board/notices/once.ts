@@ -138,6 +138,15 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     }
     if (isConfirmed(receipt)) { update(db, row, { state: "sent" }); config.settled?.(bb, db, row, "sent", receipt); return; }
     if (receipt.outcome !== "failed") { update(db, row, { state: "unknown", last_error: receipt.outcome === "unknown" ? receipt.error : "Waiting for evidence that the message was accepted" }); return; }
+    // The recipient's environment is gone: no retry can deliver, so the failure is recorded once with what to do.
+    if (receipt.terminal) {
+      if (config.cardless) { update(db, row, { state: "canceled", next_at: null, last_error: receipt.error }); config.settled?.(bb, db, row, "canceled"); return; }
+      db.transaction(() => {
+        cardComment(db, row.task_id, `${text} Not delivered to ${recipient.threadId}: ${receipt.error}.`, new Date().toISOString());
+        update(db, row, { state: "on_card", last_error: receipt.error, next_at: null });
+      })();
+      return;
+    }
     const wait = Math.min(BACKOFF_CAP_MS, BACKOFF_START_MS * 2 ** (row.attempts - 1));
     db.transaction(() => {
       const surface = !config.cardless && row.attempts >= CARD_AFTER_FAILURES && before !== "failed_on_card";

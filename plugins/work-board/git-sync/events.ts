@@ -760,7 +760,7 @@ export function createPrEventService(bb: BbPluginApi, tasks: TasksStore) {
     if (dropped) return void definite(`skipped:${dropped}`, { transport_started_at: null });
     if (receipt.outcome === "appended" || receipt.outcome === "queued" || receipt.outcome === "inline") definite("sent", { error: null });
     // Three transport attempts in total: a definite rejection is retried twice at most.
-    else if (receipt.outcome === "failed") definite(attempt < MAX_ATTEMPTS ? "pending" : "failed", { error: receipt.error, claim_owner: null });
+    else if (receipt.outcome === "failed") definite(attempt < MAX_ATTEMPTS && !receipt.terminal ? "pending" : "failed", { error: receipt.error, claim_owner: null });
     // An inline send whose acceptance has not shown yet is searched later like any other unproven write.
     else own(row.id, ["sending"], "unknown", { error: receipt.outcome === "unknown" ? receipt.error : "Awaiting the accepted-input event" });
   }

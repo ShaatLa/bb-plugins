@@ -2651,8 +2651,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const thread = getTaskThreadByThreadId(input.taskId, input.threadId);
     if (!thread) throw new Error("Task thread upsert failed");
     notifyStartQueueAttachmentChanged(db, input.taskId);
+    // A session that comes back after an archive: the record names this first attachment (kept for a restart), and the session is offered its last role once, after the enclosing write has settled.
+    if (!previous && db.prepare<[string, string, string, string]>("UPDATE task_role_restorations SET link_id = ?, link_attached_at = ? WHERE task_id = ? AND thread_id = ? AND link_id IS NULL").run(thread.id, thread.attachedAt, input.taskId, input.threadId).changes && reattachListener) {
+      const listener = reattachListener;
+      queueMicrotask(() => listener(input.taskId, input.threadId));
+    }
     return thread;
   }
+
+  /** Called once, after the write that made it, for a new link whose session has a saved role from an archive; set by the lifecycle. */
+  let reattachListener: ((taskId: string, threadId: string) => void) | undefined;
+  function onReattachWithSavedRole(listener: (taskId: string, threadId: string) => void): void { reattachListener = listener; }
 
   function listTaskThreadsForTasks(taskIds: readonly string[]): TaskThread[] {
     if (!taskIds.length) return [];
@@ -2724,8 +2733,12 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   }
 
   function deleteTaskThread(id: string): boolean {
-    const removed = db.prepare<[string], { task_id: string }>("DELETE FROM task_threads WHERE id = ? RETURNING task_id").get(id);
-    if (removed) notifyStartQueueAttachmentChanged(db, removed.task_id);
+    const removed = db.prepare<[string], { task_id: string; thread_id: string }>("DELETE FROM task_threads WHERE id = ? RETURNING task_id, thread_id").get(id);
+    if (removed) {
+      // A detach, a release or a deletion is not an archive: no saved role may outlive it.
+      db.prepare<[string, string]>("DELETE FROM task_role_restorations WHERE task_id = ? AND thread_id = ?").run(removed.task_id, removed.thread_id);
+      notifyStartQueueAttachmentChanged(db, removed.task_id);
+    }
     return !!removed;
   }
 
@@ -2740,7 +2753,11 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         `INSERT INTO task_retired_leads (id, task_id, thread_id, preset_name, title, attached_at, retired_at, reason) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
          ON CONFLICT (task_id, thread_id) DO UPDATE SET id = excluded.id, preset_name = excluded.preset_name, title = excluded.title, attached_at = excluded.attached_at, retired_at = excluded.retired_at, reason = excluded.reason`,
       ).run(link.id, link.taskId, link.threadId, link.presetName, link.title, link.attachedAt, new Date().toISOString(), reason);
-    return deleteTaskThread(id);
+    const removed = deleteTaskThread(id);
+    // Only an archive saves a role, and never a former lead's or an empty one: the deletion above already dropped any older record.
+    if (removed && reason === "archived" && link?.role && !link.historicalLead)
+      db.prepare<[string, string, string, string, string, string]>("INSERT INTO task_role_restorations (task_id, thread_id, role, captured_at, episode, project_id) VALUES (?, ?, ?, ?, ?, (SELECT project_id FROM tasks WHERE id = ?))").run(link.taskId, link.threadId, link.role, new Date().toISOString(), createUlid(), link.taskId);
+    return removed;
   }
 
   function listRetiredLeads(taskId: string): RetiredLead[] {
@@ -3072,6 +3089,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     updateAttachment,
     deleteAttachment,
     upsertTaskThread: upsertTaskThreadHooked,
+    onReattachWithSavedRole,
     getTaskThread,
     getTaskThreadByThreadId,
     listTaskThreadsByThreadId,

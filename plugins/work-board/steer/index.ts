@@ -4,6 +4,9 @@ import { reconcileTaskThreads, reconcileTaskThreadsStrict, threadUnavailable } f
 import { errorMessage } from "../shared/errors";
 import { isSideChatShapedThread } from "../shared/side-chat";
 import { deliveredTexts } from "../shared/delivered-texts";
+import { assertSessionDeliverable, noteThreadEnvironment, SessionEnvironmentGoneError } from "./environment";
+
+export { assertSessionDeliverable, SessionEnvironmentGoneError, sessionEnvironmentState } from "./environment";
 
 interface DeliverCommentInput {
   taskId: string;
@@ -125,6 +128,10 @@ function appendOrSend(
     // The check runs inside the serialized job, right before each transport call, so a notice that went stale while it
     // waited for its turn or for the queue read is dropped.
     if (wanted && !wanted()) return false;
+    // A session whose environment is gone is refused before any queue write, the merge into a queued notice included.
+    await assertSessionDeliverable(bb, threadId);
+    // The check awaited the host: a notice that went stale meanwhile is dropped before any append or send.
+    if (wanted && !wanted()) return false;
     // Built right before each transport call, retries included, so it reflects the state after every await.
     const text = () => (typeof message === "function" ? message() : message);
     // The outcome is the transport's own: once the update or send has started, its success is a delivery.
@@ -219,6 +226,7 @@ export async function firstReachable(bb: BbPluginApi, candidates: string[], at: 
       if (skipMissing && typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found") continue;
       throw error;
     }
+    noteThreadEnvironment(thread);
     if (isSideChatShapedThread(thread)) continue;
     if (thread.archivedAt != null || thread.deletedAt != null) {
       // An archived asker's work moved up to its parent, so the message follows it there.
@@ -315,7 +323,8 @@ export type Receipt =
   /** The write may or may not have happened and nothing proves either; it is never resent automatically. */
   | { outcome: "unknown"; error: string }
   /** Definitely not delivered: an explicit rejection, so a later pass may send again. */
-  | { outcome: "failed"; error: string; status?: number };
+  /** `terminal` marks a failure no later pass can change: the session's own environment is gone. */
+  | { outcome: "failed"; error: string; status?: number; terminal?: "session_environment_gone" };
 
 /** How long an inline send waits for its accepted-input event before it stays `sending`; tests shorten it. */
 export const receiptPolling = { tries: 3, delayMs: 300 };
@@ -569,6 +578,12 @@ const STALE: Receipt = { outcome: "failed", error: "The message is no longer due
 export function deliverWithReceipt(bb: BbPluginApi, threadId: string, text: string, marker: string, options: DeliverOptions = {}): Promise<Receipt> {
   const body = `${text}\n\n${marker}`;
   return serialPerThread(threadId, async (): Promise<Receipt> => {
+    if (options.guard && !options.guard()) return STALE;
+    try { await assertSessionDeliverable(bb, threadId); } catch (error) {
+      if (error instanceof SessionEnvironmentGoneError) return { outcome: "failed", error: error.message, terminal: "session_environment_gone" };
+      throw error;
+    }
+    // The check awaited the host: the guard is read again before any append or send.
     if (options.guard && !options.guard()) return STALE;
     const appended = options.fresh ? ({ kind: "none" } as AppendResult) : await appendMarked(bb, threadId, body, marker);
     if (appended.kind === "done") return appended.receipt;
