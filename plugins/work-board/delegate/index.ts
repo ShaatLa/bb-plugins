@@ -352,7 +352,7 @@ export function publishThreadsChanged(bb: BbPluginApi, taskId: string): void {
 
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 
-function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
+export function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
   if (thread.deletedAt != null) return "completed";
   switch (thread.status) {
     case "pending":

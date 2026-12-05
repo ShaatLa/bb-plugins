@@ -1638,6 +1638,90 @@ export const MIGRATIONS = [
      task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
      set_at TEXT NOT NULL
    );`,
+  // Created-card provenance and lead tenure: local authority records, never exported. A tenure id is born whenever a session enters a card's one
+  // active lead slot (insert, role or historical-flag update, or a link that changes owner) and ends when it leaves (update or delete), so the
+  // triggers cover every writer. A provenance row is one immutable source-to-target edge written only by the created-card tool; the target's
+  // first lead is stamped by the same triggers and never cleared; a move of either card across trackers voids the edge.
+  `CREATE TABLE lead_tenure (
+     task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE,
+     thread_id TEXT NOT NULL,
+     tenure TEXT NOT NULL,
+     started_at TEXT NOT NULL
+   );
+   INSERT INTO lead_tenure(task_id, thread_id, tenure, started_at)
+     SELECT task_id, thread_id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now') FROM task_threads WHERE role = 'lead' AND historical_lead = 0;
+   CREATE TABLE card_provenance (
+     id TEXT PRIMARY KEY,
+     source_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     target_id TEXT NOT NULL UNIQUE REFERENCES tasks(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL,
+     creator_thread_id TEXT NOT NULL CHECK (creator_thread_id GLOB 'thr_*'),
+     source_tenure TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     voided_at TEXT,
+     target_lead_used_at TEXT,
+     claim_thread_id TEXT,
+     claim_tenure TEXT,
+     claimed_at TEXT,
+     CHECK (source_id <> target_id)
+   );
+   CREATE INDEX idx_card_provenance_source ON card_provenance(source_id);
+   CREATE TABLE card_create_requests (
+     creator_thread_id TEXT NOT NULL,
+     source_id TEXT NOT NULL,
+     request_id TEXT NOT NULL,
+     fingerprint TEXT NOT NULL,
+     target_id TEXT NOT NULL,
+     provenance_id TEXT NOT NULL,
+     created_at TEXT NOT NULL,
+     PRIMARY KEY (creator_thread_id, source_id, request_id)
+   );
+   CREATE TRIGGER card_provenance_immutable
+   BEFORE UPDATE OF id, source_id, target_id, project_id, creator_thread_id, source_tenure, created_at ON card_provenance BEGIN
+     SELECT RAISE(ABORT, 'card_provenance identity is immutable');
+   END;
+   CREATE TRIGGER card_provenance_lead_used_once
+   BEFORE UPDATE OF target_lead_used_at ON card_provenance
+   WHEN OLD.target_lead_used_at IS NOT NULL AND NEW.target_lead_used_at IS NOT OLD.target_lead_used_at BEGIN
+     SELECT RAISE(ABORT, 'target_lead_used_at is monotonic');
+   END;
+   CREATE TRIGGER card_create_requests_immutable
+   BEFORE UPDATE ON card_create_requests BEGIN
+     SELECT RAISE(ABORT, 'card_create_requests rows are immutable');
+   END;
+   CREATE TRIGGER lead_tenure_started
+   AFTER INSERT ON lead_tenure BEGIN
+     UPDATE card_provenance SET target_lead_used_at = COALESCE(target_lead_used_at, NEW.started_at) WHERE target_id = NEW.task_id;
+   END;
+   CREATE TRIGGER task_threads_lead_tenure_insert
+   AFTER INSERT ON task_threads
+   WHEN NEW.role IS 'lead' AND NEW.historical_lead = 0 BEGIN
+     INSERT OR REPLACE INTO lead_tenure(task_id, thread_id, tenure, started_at)
+       VALUES (NEW.task_id, NEW.thread_id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+   END;
+   CREATE TRIGGER task_threads_lead_tenure_end
+   AFTER UPDATE ON task_threads
+   WHEN OLD.role IS 'lead' AND OLD.historical_lead = 0
+     AND NOT (NEW.role IS 'lead' AND NEW.historical_lead = 0 AND NEW.task_id = OLD.task_id AND NEW.thread_id = OLD.thread_id) BEGIN
+     DELETE FROM lead_tenure WHERE task_id = OLD.task_id AND thread_id = OLD.thread_id;
+   END;
+   CREATE TRIGGER task_threads_lead_tenure_start
+   AFTER UPDATE ON task_threads
+   WHEN NEW.role IS 'lead' AND NEW.historical_lead = 0
+     AND NOT (OLD.role IS 'lead' AND OLD.historical_lead = 0 AND OLD.task_id = NEW.task_id AND OLD.thread_id = NEW.thread_id) BEGIN
+     INSERT OR REPLACE INTO lead_tenure(task_id, thread_id, tenure, started_at)
+       VALUES (NEW.task_id, NEW.thread_id, lower(hex(randomblob(16))), strftime('%Y-%m-%dT%H:%M:%fZ','now'));
+   END;
+   CREATE TRIGGER task_threads_lead_tenure_delete
+   AFTER DELETE ON task_threads
+   WHEN OLD.role IS 'lead' AND OLD.historical_lead = 0 BEGIN
+     DELETE FROM lead_tenure WHERE task_id = OLD.task_id AND thread_id = OLD.thread_id;
+   END;
+   CREATE TRIGGER tasks_tracker_change_voids_provenance
+   AFTER UPDATE OF project_id ON tasks
+   WHEN OLD.project_id IS NOT NEW.project_id BEGIN
+     UPDATE card_provenance SET voided_at = COALESCE(voided_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE source_id = NEW.id OR target_id = NEW.id;
+   END;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

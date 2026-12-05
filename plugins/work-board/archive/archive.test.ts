@@ -27,7 +27,7 @@ import {
   saveAttachmentFromBytes,
 } from "../attachments";
 import { exportProject, importProject, readProjectArchive } from ".";
-import { jsonText } from "./contract";
+import { ANSWERED_WITHDRAWAL_ARCHIVE_VERSION, jsonText } from "./contract";
 import { legacyBoard, scheduleHistory } from "../db/legacy-schedule-fixture";
 import { restoreProject } from "./storage";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition } from "../shared/statuses";
@@ -571,6 +571,39 @@ describe("project archives", () => {
     expect(createStructuredStore(target.bb, target.store).listQuestions(taskId)).toEqual([withdrawn]);
     await writeFile(path, jsonText({ ...manifest, version: 36 }));
     await expect(importProject(target.bb, target.store, out, true)).rejects.toThrow("Withdrawn answered checks require archive v37");
+  });
+
+  it("keeps created-card records out of the archive without a version change and voids them on import", async () => {
+    const source = await seed();
+    const db = source.bb.storage.database();
+    const split = source.store.tasks.createTask({ projectId: source.project.id, title: "Split card" });
+    db.prepare("INSERT INTO card_provenance(id, source_id, target_id, project_id, creator_thread_id, source_tenure, created_at) VALUES ('rel_example', ?, ?, ?, 'thr_example', 'tenure_example', ?)")
+      .run(source.task.id, split.id, source.project.id, new Date().toISOString());
+    const everything = async (dir: string) => (await Promise.all([join(dir, "project.json"), join(dir, "tasks", `${source.task.id}.json`), join(dir, "tasks", `${split.id}.json`)].map((file) => readFile(file, "utf8")))).join("\n");
+    // Without an answered withdrawal the version stays at the lower one, and a lower version still imports.
+    const plain = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, plain);
+    expect(JSON.parse(await readFile(join(plain, "project.json"), "utf8")).version).toBe(30);
+    expect(await everything(plain)).not.toMatch(/rel_example|tenure_example|card_provenance|lead_tenure|creator_thread/);
+    // With one, the version is the current high-water mark and nothing about the records is added.
+    const taskId = source.task.id;
+    const { handlers: h } = createStructuredStore(source.bb, source.store);
+    const { question: check } = await h.createQuestion({ taskId, kind: "check", askedByThread: null, prompt: "Does the test page load?", options: [], mode: "single" });
+    const { question: answered } = await h.answerQuestion({ questionId: check.id, revision: check.revision, selectedOptionIds: [check.options[0]!.id], authorName: "You" });
+    const { question: pending } = await h.createQuestion({ taskId, kind: "decision", askedByThread: null, prompt: "Retire the requirement to check the test page?", options: ["Retire", "Keep"], mode: "single" });
+    const { question: decision } = await h.answerQuestion({ questionId: pending.id, revision: pending.revision, selectedOptionIds: [pending.options[0]!.id], authorName: "You" });
+    await h.withdrawQuestion({ taskId, questionId: check.id, revision: answered.revision, reason: "No longer needed", ownerDecision: { id: decision.id, revision: decision.revision }, authorName: "Agent" });
+    const withdrawn = join(await directory(), "snapshot");
+    await exportProject(source.bb, source.store, source.project.id, withdrawn);
+    expect(JSON.parse(await readFile(join(withdrawn, "project.json"), "utf8")).version).toBe(ANSWERED_WITHDRAWAL_ARCHIVE_VERSION);
+    expect(await everything(withdrawn)).not.toMatch(/rel_example|tenure_example|card_provenance|lead_tenure|creator_thread/);
+    // Importing either card voids the local record before the imported rows apply; the record stays for display.
+    await importProject(source.bb, source.store, plain, true);
+    expect(db.prepare("SELECT voided_at FROM card_provenance WHERE id='rel_example'").get()).toMatchObject({ voided_at: expect.any(String) });
+    // A new project database restores without any record.
+    const target = setup();
+    await importProject(target.bb, target.store, withdrawn, false);
+    expect(target.bb.storage.database().prepare("SELECT COUNT(*) AS n FROM card_provenance").get()).toEqual({ n: 0 });
   });
 
   it("round-trips supersede links and refuses an import that would strand one", async () => {

@@ -93,7 +93,7 @@ describe("tasks storage", () => {
         { state: "draft", version: 1, approved: [], expected: [null, null, null] },
       ];
       db.exec("ALTER TABLE task_plans DROP COLUMN approved_version; ALTER TABLE task_plans DROP COLUMN approved_at; ALTER TABLE task_plans DROP COLUMN scope_question; ALTER TABLE task_plans DROP COLUMN first_approved_version;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 27);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 28);
       const tasks = cases.map((entry, index) => {
         const task = store.createTask({ projectId: project.id, title: `Plan ${index}` });
         db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name) VALUES (?, 'markdown', ?, '# Plan', ?, '2026-01-01T00:00:00.000Z', 'agent', 'author')").run(task.id, entry.version, entry.state);
@@ -108,12 +108,49 @@ describe("tasks storage", () => {
     } finally { await harness.dispose(); }
   });
 
+  it("seeds a stable tenure only for each existing current lead and grants no created-card record to old cards", async () => {
+    const { db, store, harness } = setup();
+    try {
+      const project = createProject(store, "EXA");
+      // The state before the appended migration: its tables and triggers do not exist yet.
+      db.exec(`DROP TRIGGER task_threads_lead_tenure_insert; DROP TRIGGER task_threads_lead_tenure_end; DROP TRIGGER task_threads_lead_tenure_start; DROP TRIGGER task_threads_lead_tenure_delete;
+        DROP TRIGGER tasks_tracker_change_voids_provenance; DROP TABLE card_create_requests; DROP TABLE card_provenance; DROP TABLE lead_tenure;`);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length);
+      const led = store.createTask({ projectId: project.id, title: "Has a current lead" });
+      const onlyFormer = store.createTask({ projectId: project.id, title: "Only a former lead" });
+      const bare = store.createTask({ projectId: project.id, title: "No sessions" });
+      const link = (taskId: string, threadId: string, role: string | null, historical = 0) => {
+        store.upsertTaskThread({ taskId, threadId, presetName: "Attached", title: threadId, liveStatus: "idle", linkOrigin: "manual" });
+        db.prepare("UPDATE task_threads SET role = ?, historical_lead = ? WHERE task_id = ? AND thread_id = ?").run(role, historical, taskId, threadId);
+      };
+      link(led.id, "thr_former", "lead", 1);
+      link(led.id, "thr_current", "lead");
+      link(led.id, "thr_worker", "executor");
+      link(led.id, "thr_plain", null);
+      link(onlyFormer.id, "thr_gone", "lead", 1);
+      createTasksStore(db);
+      const tenures = () => db.prepare("SELECT task_id, thread_id, tenure FROM lead_tenure").all() as { task_id: string; thread_id: string; tenure: string }[];
+      expect(tenures()).toEqual([{ task_id: led.id, thread_id: "thr_current", tenure: expect.stringMatching(/^[0-9a-f]{32}$/) }]);
+      const seeded = tenures()[0]!.tenure;
+      // Ordinary reads, reopening and edits that leave the slot alone keep the term; a change of the slot starts a new one.
+      createTasksStore(db);
+      db.prepare("UPDATE task_threads SET live_status = 'working' WHERE task_id = ?").run(led.id);
+      expect(tenures()[0]!.tenure).toBe(seeded);
+      db.prepare("UPDATE task_threads SET role = NULL WHERE task_id = ? AND thread_id = 'thr_current'").run(led.id);
+      db.prepare("UPDATE task_threads SET role = 'lead' WHERE task_id = ? AND thread_id = 'thr_current'").run(led.id);
+      expect(tenures()[0]!.tenure).not.toBe(seeded);
+      // No old card gains a relationship, a request record or a first-lead stamp.
+      expect(db.prepare("SELECT (SELECT COUNT(*) FROM card_provenance) AS provenance, (SELECT COUNT(*) FROM card_create_requests) AS requests").get()).toEqual({ provenance: 0, requests: 0 });
+      expect([led.id, onlyFormer.id, bare.id].map((id) => db.prepare("SELECT COUNT(*) AS n FROM lead_tenure WHERE task_id = ?").get(id))).toEqual([{ n: 1 }, { n: 0 }, { n: 0 }]);
+    } finally { await harness.dispose(); }
+  });
+
   it("starts the re-confirmation of a plan that a release left with an accepted scope change", async () => {
     const { db, store, harness } = setup();
     try {
       const project = createProject(store, "EXA");
       db.exec("ALTER TABLE task_plans DROP COLUMN scope_changed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_hash; ALTER TABLE task_plans DROP COLUMN recap_confirmed_version; ALTER TABLE task_plans DROP COLUMN recap_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_confirmed_by; ALTER TABLE task_plans DROP COLUMN recap_first_confirmed_at; ALTER TABLE task_plans DROP COLUMN recap_requested_version; ALTER TABLE task_plans DROP COLUMN recap_requested_by;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 26);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 27);
       const pending = store.createTask({ projectId: project.id, title: "Pending scope" });
       const plain = store.createTask({ projectId: project.id, title: "Plain" });
       const insert = db.prepare("INSERT INTO task_plans(task_id, format, version, body, state, updated_at, author_kind, author_name, approved_version, approved_at, scope_question) VALUES (?, 'markdown', 2, '# Plan', 'draft', '2026-01-02T00:00:00.000Z', 'agent', 'author', 1, '2026-01-01T00:00:00.000Z', ?)");
@@ -135,7 +172,7 @@ describe("tasks storage", () => {
     try {
       const project = createProject(store, "EXA");
       db.exec("ALTER TABLE task_plans DROP COLUMN recap_body; ALTER TABLE task_plans DROP COLUMN recap_revision; ALTER TABLE task_plans DROP COLUMN recap_updated_at; ALTER TABLE task_plans DROP COLUMN recap_updated_by; ALTER TABLE task_plans DROP COLUMN recap_ack_revision; ALTER TABLE task_plans DROP COLUMN recap_ack_at; ALTER TABLE task_plans DROP COLUMN recap_ack_by; ALTER TABLE task_plans DROP COLUMN recap_first_ack_at;");
-      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 25);
+      db.prepare("DELETE FROM schema_version WHERE version = ?").run(MIGRATIONS.length - 26);
       const text = "You get one table.\nOut of scope: the UI.";
       const hash = (value: string) => createHash("sha256").update(value).digest("hex");
       const plan = (title: string, body: string, confirmation: { hash: string | null; first: string | null }) => {

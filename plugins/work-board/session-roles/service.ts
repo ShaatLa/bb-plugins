@@ -14,7 +14,7 @@ export const SPAWN_GATE_PLUGIN_ID = "spawn-gate";
 const isSpawnGate = (caller: RoleCaller | undefined) => caller?.kind === "plugin" && caller.pluginId === SPAWN_GATE_PLUGIN_ID;
 
 /** The path of a role write, as the card history names it. */
-export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool";
+export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate RPC" | "self role tool" | "lead role tool" | "created-card claim" | "created-card attach";
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 /** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */

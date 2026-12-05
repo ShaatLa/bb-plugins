@@ -669,6 +669,10 @@ export function restoreProject(
     const lastly = (change: (typeof changes)[number]) => change.table === "task_pr_links" ? 2 : change.table === "task_threads" && change.row.role === "lead" && !change.row.historical_lead ? 1 : 0;
     const orderedChanges = [...changes].sort((a, b) => lastly(a) - lastly(b));
     const statusChanges: Array<{ taskId: string; status: string }> = [];
+    // Local authority is never carried by an import: a created-card record of either end of an imported card is voided before the records apply, so an imported lead or move cannot leave a usable one.
+    const voidRecord = db.prepare<[string, string, string]>("UPDATE card_provenance SET voided_at = COALESCE(voided_at, ?) WHERE source_id = ? OR target_id = ?");
+    const voidedAt = new Date().toISOString();
+    for (const record of records) voidRecord.run(voidedAt, record.task.id, record.task.id);
     for (const { table, row, keys } of orderedChanges) {
       if (table === "tasks" && typeof row.id === "string" && typeof row.status === "string") {
         const current = db.prepare<[string], { status: string }>("SELECT status FROM tasks WHERE id=?").get(row.id);
