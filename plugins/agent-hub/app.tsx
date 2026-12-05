@@ -319,20 +319,20 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     return () => { window.removeEventListener('scroll', close, true); window.removeEventListener('resize', place); document.removeEventListener('pointerdown', close, true); setMenuAt(null); };
   }, [menu]);
   const workBoard = useWorkBoard();
+  const askable = answerable(item);
   const [expanded, setExpanded] = useState(false);
   const question = useRef<HTMLDivElement>(null);
   const [clamped, setClamped] = useState(false);
-  // Offer Expand only when the 2-line clamp actually hides text.
+  // Offer Expand only when the clamp actually hides text.
   useEffect(() => {
     const node = question.current;
     if (!node) return;
-    const measure = () => setClamped(node.scrollHeight > node.clientHeight + 1);
+    const measure = () => setClamped(!askable && node.scrollHeight > node.clientHeight + 1);
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     observer?.observe(node);
     return () => observer?.disconnect();
-  }, [item.question]);
-  const askable = answerable(item);
+  }, [item.question, askable]);
   const suggested = part !== 'question' && askable && !item.threadDeleted && !item.questions && item.options === null
     ? defaultChoices(item.question) : undefined;
   const [replyMode, setReplyMode] = useState<'manual' | 'closed'>();
@@ -426,7 +426,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {/* The time sits in the action row, as under the owner's messages; this row only carries labels and the link out. */}
       {((item.status === 'open' && item.deadlineAt !== null) || (item.status === 'replied' && item.answerSource === 'agent') || item.urgency === 'blocking' || item.chatAsked || (item.dismissedAt !== null && item.answerSource === 'agent') || declinedOpen || (!!open && !item.threadDeleted)) && <div className="flex min-h-8 items-center gap-2 pl-2 text-xs text-muted-foreground">{item.status === 'open' && item.deadlineAt !== null && <Deadline item={item} />}{item.status === 'replied' && item.answerSource === 'agent' && <span>Defaulted</span>}{item.urgency === 'blocking' && <span>Blocking</span>}{item.chatAsked && <span title="The agent asked this in its reply text, not through Agent Hub" className="inline-flex items-center gap-1"><Icon name="MessageSquare" aria-hidden className="size-3" />Asked in chat</span>}{item.dismissedAt !== null && item.answerSource === 'agent' && <span title="The agent withdrew this question; its reason is below">Withdrawn</span>}{declinedOpen && <span title="You chose not to reply; the question stays open for the agent">Won’t reply</span>}<span className="flex-1" /><span className="opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100">{/* Only outside the chat it leads anywhere: in the chat the conversation is already open. */}{open && !item.threadDeleted && <Button asChild size="sm" {...iconProps(open.label)}><UrlLink href={open.href} onClick={event => { if (open.onClick) { event.preventDefault(); open.onClick(); } }}><Icon name="ExternalLink" aria-hidden /></UrlLink></Button>}</span></div>}
       {/* A question of several parts still to answer shows each prompt in its form's tabs, so its text above would only repeat them. */}
-      {!(askable && (item.questions?.length ?? 0) > 1) && <div ref={question} className={expanded ? '' : 'line-clamp-6'}>{agentBody(item.question, item.questionSeq)}</div>}
+      {!(askable && (item.questions?.length ?? 0) > 1) && <div ref={question} className={expanded || askable ? '' : 'line-clamp-6'}>{agentBody(item.question, item.questionSeq)}</div>}
     </div> : item.kind === 'update' ? <><IncomingHeader item={item} time={chat ? time : null} />
       {/* The quote has no header text: bb's [bb message from …] header, a notice's own line and a sender's leading [tag] are already in the header. */}
       {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown content={quoteText} threadId={item.threadId} /></div></div>}

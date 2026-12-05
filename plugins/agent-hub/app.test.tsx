@@ -62,6 +62,30 @@ describe('Answers app', () => {
     expect(decline.className).toContain('text-muted-foreground');
   });
 
+  it('renders a long open question without clamping while keeping answered questions clamped', async () => {
+    const { ItemCard } = await import('./app');
+    const longQuestion = [
+      'Please choose how to proceed with the next release:',
+      '',
+      '1. Keep the current layout and adjust only the spacing.',
+      '2. Move the summary block above the action buttons so it stays visible.',
+      '3. Split the configuration panel into two separate tabs for clarity.',
+      '',
+      'Let me know which option fits best.',
+    ].join('\n');
+    const openAsk = { ...item, id: 'ans_long_open', kind: 'for_me' as const, status: 'open' as const, question: longQuestion, answer: null };
+    const openSlot = renderSlot({ component: () => <ul><ItemCard item={openAsk} chat compact /></ul> }, {}, {} as any);
+    const openBody = openSlot.container.querySelector('[data-agent-body]')!.parentElement!;
+    expect(openBody.className).not.toContain('line-clamp-6');
+    expect(openSlot.getByText(/Split the configuration panel/)).toBeTruthy();
+    openSlot.unmount();
+
+    const repliedAsk = { ...openAsk, id: 'ans_long_replied', status: 'replied' as const, answer: 'Option 2' };
+    const repliedSlot = renderSlot({ component: () => <ul><ItemCard item={repliedAsk} chat /></ul> }, {}, {} as any);
+    const repliedBody = repliedSlot.container.querySelector('[data-agent-body]')!.parentElement!;
+    expect(repliedBody.className).toContain('line-clamp-6');
+  });
+
   it('offers yes and no in the question\'s language when the agent gave no choices', async () => {
     const { ItemCard } = await import('./app');
     const reply = vi.fn(() => ({ ok: true }));
