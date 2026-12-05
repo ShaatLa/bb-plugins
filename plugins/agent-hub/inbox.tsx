@@ -14,6 +14,7 @@ import { Activity, memo, useCallback, useEffect, useLayoutEffect, useMemo, useRe
 import { createPortal } from 'react-dom';
 import { experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_ProviderIcon as ProviderIcon, experimental_resolveThreadStatus as resolveThreadStatus, experimental_useSidebarThreads, ThreadChat, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useRpcRefresh, experimental_useAppPanel, type ExperimentalProviderModelPickerValue, type ExperimentalPermissionModePickerProps } from '@get-bb/plugin-sdk/app';
 import { landsInChat, visibleQueueText } from './queue-message';
+import { isScheduled, displayQueueOrder, flattenTextParts } from './queue-order';
 import { SCRIPT_TAG } from './script-tag';
 import { sameSpawnGateBrief, spawnGateBrief, spawnGateMessageBody } from './spawn-gate-message';
 import { useFirstSpawnRequest } from './spawn-brief';
@@ -281,12 +282,6 @@ export function matchLandings(items: readonly Item[], real: readonly QueueLandin
   for (const row of pending) { const id = take(`pending:${row.id}`, item => !row.seenIds.includes(item.id) && item.threadId === row.threadId && sameText(item.question, row.text)); if (id) stand.set(row.id, id); }
   return { rows, pending: stand };
 }
-const isScheduled = (row: QueueRow) => !!row.sendAt && row.sendAt > Date.now();
-const displayQueueOrder = (rows: QueueRow[]) => [
-  ...rows.filter(row => !isScheduled(row)),
-  ...rows.filter(isScheduled).sort((a, b) => a.sendAt! - b.sendAt!),
-];
-
 function mergeableQueueRows(rows: QueueRow[]) {
   return new Set(rows.filter((row, index) =>
     row.editable && row.initiator === 'user' &&
@@ -300,18 +295,7 @@ function mergeableQueueRows(rows: QueueRow[]) {
 }
 
 function mergedQueueInput(earlier: QueueRow, later: QueueRow) {
-  const parts = [earlier, later].map(row => {
-    let text = '';
-    const mentions = row.content.flatMap((part, index) => {
-      if (part.type !== 'text') return [];
-      if (index) text += '\n';
-      const offset = text.length;
-      text += part.text;
-      return part.mentions.map(mention => ({ ...mention, start: mention.start + offset, end: mention.end + offset }));
-    });
-    return { text, mentions };
-  });
-  const first = parts[0]!, second = parts[1]!;
+  const first = flattenTextParts(earlier), second = flattenTextParts(later);
   const prefix = first.text.replace(/(?:\r?\n[ \t]*)+$/, '') + '\n\n';
   const suffix = second.text.replace(/^(?:[ \t]*\r?\n)+/, '');
   const offset = prefix.length - (second.text.length - suffix.length);

@@ -1330,3 +1330,99 @@ it('excludes archived and deleted threads from waiting, for_me, and counts while
  expect((await harness.behavior.callRpc('list',{view:'waiting'}) as any).items.map((i:any)=>i.id).sort()).toEqual(['ans_wait_arch','ans_wait_live']);
  expect((await harness.behavior.callRpc('list',{view:'for_me'}) as any).items.map((i:any)=>i.id).sort()).toEqual(['ans_ask_arch','ans_ask_live']);
 });
+
+describe('auto-merge queued thread-to-thread messages',()=>{
+ const makeQueueRow=(id:string,text:string,extra:Record<string,unknown>={})=>({
+  id,origin:null,originPluginId:null,initiator:'agent',senderThreadId:'thr_sender',threadId:'thr_target',
+  content:[{type:'text',text,mentions:[]}],model:'model-a',reasoningLevel:'medium',permissionMode:'auto',serviceTier:'default',
+  groupWithNext:false,sendAt:null,state:'queued',waitingOn:{kind:'thread-busy'},failureReason:null,payload:{kind:'inline'},
+  systemNotice:null,editable:true,createdAt:100,updatedAt:100,...extra,
+ });
+
+ it('merges consecutive thread-to-thread rows on message.queued, logs, and skips when autoMergeQueue=false',async()=>{
+  let rows=[makeQueueRow('q1','[bb message from thread:thr_sender]\n\nOne'),makeQueueRow('q2','[bb message from thread:thr_sender]\n\nTwo',{updatedAt:101})];
+  const holds:string[]=[],releases:string[]=[];
+  const {harness,bb}=setup();
+  harness.sdk.stub('threads.queuedMessages.list',async()=>rows as any);
+  harness.sdk.stub('threads.queuedMessages.experimental_holdForEdit',async({queuedMessageId}:any)=>{holds.push(queuedMessageId);return {leaseMs:60000};});
+  harness.sdk.stub('threads.queuedMessages.experimental_releaseEditHold',async({queuedMessageId}:any)=>{releases.push(queuedMessageId);return {};});
+  harness.sdk.stub('threads.queuedMessages.update',async({queuedMessageId,expectedUpdatedAt,input}:any)=>{const r=rows.find(x=>x.id===queuedMessageId)!;expect(expectedUpdatedAt).toBe(r.updatedAt);r.content=input;r.updatedAt++;return r as any;});
+  harness.sdk.stub('threads.queuedMessages.delete',async({queuedMessageId}:any)=>{rows=rows.filter(x=>x.id!==queuedMessageId);return {};});
+  const info=vi.spyOn(bb.log,'info');
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await vi.waitFor(()=>expect(rows).toHaveLength(1));
+  expect(rows[0]!.content[0]!.text).toBe('[bb message from thread:thr_sender]\n\nOne\n\n---\n\n[bb message from thread:thr_sender]\n\nTwo');
+  expect(holds).toEqual(['q1','q2']);
+  expect(releases).toEqual(['q1','q2']);
+  expect(info).toHaveBeenCalledWith(expect.stringMatching(/^auto-merge thread=thr_target source=thread:thr_sender kept=q1 removed=q2 kind=thread-tell at=/));
+
+  // Setting autoMergeQueue=false disables auto-merge.
+  await harness.behavior.callRpc('config.set',{key:'autoMergeQueue',value:false});
+  rows.push(makeQueueRow('q3','[bb message from thread:thr_sender]\n\nThree',{updatedAt:102}));
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await new Promise(r=>setTimeout(r,20));
+  expect(rows).toHaveLength(2);
+ });
+
+ it('keeps both rows when 409 busy or concurrency-limit hold appears on re-read',async()=>{
+  let rows=[makeQueueRow('q1','One'),makeQueueRow('q2','Two',{updatedAt:101})];
+  let mode:'busy'|'concurrency'='busy';
+  const del=vi.fn(async()=>({}));
+  const {harness}=setup();
+  harness.sdk.stub('threads.queuedMessages.list',async()=>{if(mode==='concurrency') rows[1]={...rows[1]!,state:'waiting',waitingOn:{kind:'plugin',pluginId:'concurrency-limit',reason:'8 of 8 running'} as any}; return rows as any;});
+  harness.sdk.stub('threads.queuedMessages.experimental_holdForEdit',async()=>{if(mode==='busy') throw Object.assign(new Error('HTTP 409: already being sent'),{status:409}); return {leaseMs:60000};});
+  harness.sdk.stub('threads.queuedMessages.experimental_releaseEditHold',async()=>({}));
+  harness.sdk.stub('threads.queuedMessages.update',async()=>{throw new Error('should not update');});
+  harness.sdk.stub('threads.queuedMessages.delete',del);
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await new Promise(r=>setTimeout(r,20));
+  expect(rows).toHaveLength(2); expect(del).not.toHaveBeenCalled();
+
+  mode='concurrency';
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await new Promise(r=>setTimeout(r,20));
+  expect(rows).toHaveLength(2); expect(del).not.toHaveBeenCalled();
+ });
+
+ it('compensates failed delete only for recorded pairs and keeps legitimate identical messages',async()=>{
+  let rows=[makeQueueRow('q1','Same'),makeQueueRow('q2','Same',{updatedAt:101})];
+  let failDeletes=2;
+  const {harness,bb}=setup();
+  harness.sdk.stub('threads.queuedMessages.list',async()=>rows as any);
+  harness.sdk.stub('threads.queuedMessages.experimental_holdForEdit',async()=>({leaseMs:60000}));
+  harness.sdk.stub('threads.queuedMessages.experimental_releaseEditHold',async()=>({}));
+  harness.sdk.stub('threads.queuedMessages.update',async({queuedMessageId,input}:any)=>{const r=rows.find(x=>x.id===queuedMessageId)!;r.content=input;r.updatedAt++;return r as any;});
+  harness.sdk.stub('threads.queuedMessages.delete',async({queuedMessageId}:any)=>{if(failDeletes>0){failDeletes--;throw new Error('transient delete error');} rows=rows.filter(x=>x.id!==queuedMessageId);return {};});
+  const warn=vi.spyOn(bb.log,'warn');
+  // Pass 1: update succeeds, delete + 1 retry both fail -> warns with auto-merge-delete-failed and records pair.
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await vi.waitFor(()=>expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^auto-merge-delete-failed thread=thr_target kept=q1 removed=q2/)));
+  expect(rows).toHaveLength(2);
+
+  // Pass 2: next event triggers recorded cleanup of q2 without re-appending; legitimate identical q3 merges normally.
+  rows.push(makeQueueRow('q3','Same',{updatedAt:102}));
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[2]});
+  await vi.waitFor(()=>expect(rows.map(r=>r.id)).toEqual(['q1']));
+  expect(rows[0]!.content[0]!.text).toBe('Same\n\n---\n\nSame\n\n---\n\nSame');
+ });
+
+ it('records pendingDeletes when post-update hold expires before delete',async()=>{
+  let rows=[makeQueueRow('q1','A'),makeQueueRow('q2','B',{updatedAt:101})];
+  let expireLater=true;
+  const {harness,bb}=setup();
+  harness.sdk.stub('threads.queuedMessages.list',async()=>rows as any);
+  harness.sdk.stub('threads.queuedMessages.experimental_holdForEdit',async({queuedMessageId}:any)=>({leaseMs:expireLater && queuedMessageId==='q2' ? 10 : 60000}));
+  harness.sdk.stub('threads.queuedMessages.experimental_releaseEditHold',async()=>({}));
+  harness.sdk.stub('threads.queuedMessages.update',async({queuedMessageId,input}:any)=>{if(expireLater) await new Promise(r=>setTimeout(r,20)); const r=rows.find(x=>x.id===queuedMessageId)!;r.content=input;r.updatedAt++;return r as any;});
+  harness.sdk.stub('threads.queuedMessages.delete',async({queuedMessageId}:any)=>{rows=rows.filter(x=>x.id!==queuedMessageId);return {};});
+  const warn=vi.spyOn(bb.log,'warn');
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await vi.waitFor(()=>expect(warn).toHaveBeenCalledWith(expect.stringMatching(/^auto-merge-delete-failed thread=thr_target kept=q1 removed=q2/)));
+  expect(rows).toHaveLength(2);
+
+  expireLater=false;
+  await harness.behavior.emitThreadEvent('message.queued' as any,{entry:rows[1]});
+  await vi.waitFor(()=>expect(rows).toHaveLength(1));
+  expect(rows[0]!.content[0]!.text).toBe('A\n\n---\n\nB');
+ });
+});

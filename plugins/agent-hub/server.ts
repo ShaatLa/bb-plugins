@@ -16,6 +16,7 @@ import { createDriver, notFound } from './driver';
 import { registerCli } from './cli';
 import { createNotifier } from './notify';
 import { buildReplyMessage } from './reply-message';
+import { createAutoMerger } from './queue-merge';
 export { buildReplyMessage };
 import { inlineCommentPreview } from './inline-comments';
 import { spawnGateMessageBody } from './spawn-gate-message';
@@ -867,11 +868,15 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   }});
   // The event payload avoids a metadata lookup for both contacts and sub-sessions.
   if (!migrationPending) bb.events.on('experimental_thread.events',({thread})=>driver.schedule(thread.id,thread).catch(e=>bb.log.warn(`Agent Hub ingest: ${String(e)}`)));
+  let autoMergeQueue = true;
+  const autoMerger = createAutoMerger(bb, () => autoMergeQueue);
   // bb pushes no queue changes to plugin apps; a per-thread stamp lets an open chat re-read its queue as soon as a row
   // is queued, dispatched or deleted anywhere (bb's chat, an agent's thread tell, a script).
   for (const name of ['message.queued','message.dispatched','message.cancelled'] as const) bb.events.on(name,({entry}) => {
     const {id, threadId} = entry;
-    if (name !== 'message.queued') {
+    if (name === 'message.queued') {
+      void autoMerger.schedule(threadId);
+    } else {
       if (!migrationPending) db.prepare('UPDATE items SET owner_answer_queue_id=NULL WHERE thread_id=? AND owner_answer_queue_id=?').run(threadId,id);
       const at = Date.now();
       for (const [thread, outcomes] of queueOutcomes) {
@@ -885,7 +890,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     queueStamps.set(threadId, (queueStamps.get(threadId) ?? 0) + 1);
     bb.rpc.experimental_invalidate([QUEUE_TAG]);
   });
-  bb.events.on('thread.deleted',({thread})=>{queueOutcomes.delete(thread.id); queueStamps.delete(thread.id); return driver.deleteThread(thread.id);});
+  bb.events.on('thread.deleted',({thread})=>{queueOutcomes.delete(thread.id); queueStamps.delete(thread.id); autoMerger.clear(thread.id); return driver.deleteThread(thread.id);});
   // Adopting or releasing a thread sends no thread events, so its contact row would wait for the thread's next turn.
   if (!migrationPending) bb.events.on('experimental_thread.parentChanged',({thread})=>driver.schedule(thread.id,thread).then(invalidate,e=>bb.log.warn(`Agent Hub ingest: ${String(e)}`)));
   // A new thread's first events can wait (e.g. behind bb's concurrency limit); tracking it now lists it as a contact at once.
@@ -896,9 +901,9 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   bb.events.on('turn.failed',event=>{
     if (!event.inputAccepted && failRequest(db,event.threadId,event.requestId,Date.now(),true,true)) {invalidate(); onAttention();}
   });
-  notifier.settings.onChange(next=>{reminderSettingsChanged=true;remindHours=next.remindHours;wakeDue();});
-  void notifier.settings.get().then(next=>{if(reminderSettingsChanged) return;remindHours=next.remindHours;wakeDue();}).catch(e=>bb.log.warn(`Agent Hub reminders: ${String(e)}`));
+  notifier.settings.onChange(next=>{reminderSettingsChanged=true;remindHours=next.remindHours;autoMergeQueue=next.autoMergeQueue;wakeDue();});
+  void notifier.settings.get().then(next=>{autoMergeQueue=next.autoMergeQueue;if(reminderSettingsChanged) return;remindHours=next.remindHours;wakeDue();}).catch(e=>bb.log.warn(`Agent Hub reminders: ${String(e)}`));
   wakeDue();
   const startup = (migrationPending ? Promise.resolve() : driver.reconcile()).catch(e=>bb.log.warn(`Agent Hub discovery: ${String(e)}`));
-  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
+  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); await autoMerger.dispose(); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
 }
