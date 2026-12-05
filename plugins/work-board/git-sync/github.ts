@@ -78,7 +78,8 @@ const API_VERSION = "2022-11-28";
 const USER_AGENT = "bb-work-board";
 const CACHE_PROJECTION_VERSION = 1;
 const MEMORY_CACHE_BYTES = 8 * 1024 * 1024;
-const CACHE_VARY = new Set(["accept", "accept-encoding", "authorization", "cookie", "user-agent", "x-github-api-version", "x-requested-with"]);
+// Work Board never sends OTP; a future OTP-bearing transport must bypass validators and both caches.
+const CACHE_VARY = new Set(["x-github-otp", "accept", "accept-encoding", "authorization", "cookie", "user-agent", "x-github-api-version", "x-requested-with"]);
 
 const persistableResponses: readonly [RegExp, z.ZodType][] = [
   [/^\/repos\/[^/]+\/[^/]+\/pulls\/\d+$/, pull],

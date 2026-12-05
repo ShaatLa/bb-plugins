@@ -14,8 +14,9 @@ const pull = (number = 1, title = "Change the sample") => ({
   state: "closed", draft: false, merge_commit_sha: null, mergeable: true, mergeable_state: "clean", updated_at: "2026-10-25T12:00:00.000Z",
   head: { sha: SHA, ref: "topic" }, base: { ref: "main", sha: SHA, repo: { id: 1, full_name: repo } },
 });
+const githubVary = "Accept, Authorization, Cookie, X-GitHub-OTP, Accept-Encoding, Accept, X-Requested-With";
 const ok = (body: unknown, etag = '"v1"', extra: HeadersInit = {}) =>
-  Response.json(body, { headers: { etag, "x-ratelimit-remaining": "4999", "x-ratelimit-reset": String(Date.now() / 1000 + 300), ...Object.fromEntries(new Headers(extra)) } });
+  Response.json(body, { headers: { etag, vary: githubVary, "x-ratelimit-remaining": "4999", "x-ratelimit-reset": String(Date.now() / 1000 + 300), ...Object.fromEntries(new Headers(extra)) } });
 function fixture() {
   const host = createFakePluginHost({ pluginId: "work-board" });
   hosts.push(host);
@@ -23,7 +24,10 @@ function fixture() {
   initializeTasksSchema(db);
   const disk = createGithubHttpCache(db);
   const client = (fetcher: typeof fetch, token = "test-token", persistent = true) => createGithubClient({
-    token: async () => token, fetcher, signal: new AbortController().signal, ...(persistent ? { persistentCache: disk } : {}),
+    token: async () => token, fetcher: (target, init) => {
+      expect(new Headers(init?.headers).has("X-GitHub-OTP")).toBe(false);
+      return fetcher(target, init);
+    }, signal: new AbortController().signal, ...(persistent ? { persistentCache: disk } : {}),
   });
   return { db, disk, client };
 }
@@ -34,8 +38,10 @@ it("replays pull, check-run, status and workflow pages after a client restart wi
   const config = gitSyncConfigSchema.parse({});
   const counter = { free: 0 };
   const fetcher: typeof fetch = async (target, init) => {
+    expect(new Headers(init?.headers).has("X-GitHub-OTP")).toBe(false);
     const url = new URL(String(target));
     if (conditional(init)) {
+      expect(conditional(init)).toBe('"v1"');
       counter.free++;
       return new Response(null, { status: 304, headers: ok({}).headers });
     }
@@ -69,8 +75,9 @@ it("replays pull, check-run, status and workflow pages after a client restart wi
   expect(restarted).toEqual({ ...baseline, debits: baseline.debits - counter.free });
   expect(restarted.checks).toEqual(["test", "second page", "build"]);
   expect(counter.free).toBe(7);
-  const rows = db.prepare<[], { body: string }>("SELECT body FROM github_rest_cache").all();
+  const rows = db.prepare<[], { body: string; etag: string }>("SELECT body, etag FROM github_rest_cache").all();
   expect(rows).toHaveLength(7);
+  expect(rows.every(row => row.etag === '"v1"' && row.body.length > 2)).toBe(true);
   expect(rows.every(row => !row.body.includes("Markdown stays out"))).toBe(true);
 });
 
@@ -148,4 +155,26 @@ it("drops corrupt or expired pairs and persists neither oversized bodies nor uns
   disk.renew("latest", stale.generation, now + 2);
   disk.replace("latest", stale.generation, { etag: '"late"', body: "{}" }, now + 2);
   expect(disk.load("latest")).toMatchObject({ etag: '"new"', validatedAt: now + 1 });
+});
+
+
+it.each([
+  ["no-store", { "cache-control": "private, no-store" }],
+  ["unknown Vary", { vary: `${githubVary}, X-Unknown` }],
+])("rejects and evicts responses with %s", async (_name, extra) => {
+  const { db, client } = fixture();
+  const run = { workflow_id: 1, id: 2, name: "Build", head_sha: SHA, head_branch: "main", event: "push",
+    status: "completed", conclusion: "success", html_url: "https://github.com/example/service/actions/runs/2",
+    created_at: "2026-10-25T12:00:00.000Z", head_repository: null };
+  const rows = () => db.prepare("SELECT key FROM github_rest_cache").all();
+  await client(async () => ok(run, '"v1"', extra)).workflowRunById(repo, 2);
+  expect(rows()).toHaveLength(0);
+  await client(async () => ok(run)).workflowRunById(repo, 2);
+  expect(rows()).toHaveLength(1);
+  await client(async (_target, init) => {
+    expect(conditional(init)).toBe('"v1"');
+    expect(new Headers(init?.headers).has("X-GitHub-OTP")).toBe(false);
+    return new Response(null, { status: 304, headers: ok({}, '"v1"', extra).headers });
+  }).workflowRunById(repo, 2);
+  expect(rows()).toHaveLength(0);
 });
