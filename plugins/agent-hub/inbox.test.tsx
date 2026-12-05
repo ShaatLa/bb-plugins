@@ -951,6 +951,76 @@ it('drops a queued row bb already sent: Send now answers 404 quietly and the row
   await waitFor(() => expect(slot.queryByText('Already sent')).toBeNull());
   expect(slot.queryByText(/Queued message not found/)).toBeNull();
 });
+it('keeps the optimistic bubble and shows no error when Send now races dispatch (409 already being sent)', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Racing message', mentions:[] }], createdAt:1, updatedAt:1 };
+  let rows = [row];
+  const sendNow = vi.fn(() => { rows = []; return Promise.reject(Object.assign(new Error('HTTP 409: Queued message is already being sent'), { status:409 })); });
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve(rows), send:sendNow } }); fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Send queued message 1 now' }));
+  await waitFor(() => expect(sendNow).toHaveBeenCalled());
+  await waitFor(() => expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeNull());
+  expect(within(slot.getByRole('list', { name:'Sending' })).getByText('Racing message')).toBeTruthy();
+  expect(slot.queryByRole('alert')).toBeNull();
+});
+it('closes edit quietly when bb is already dispatching the row during hold renewal', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Dispatching row', mentions:[] }], createdAt:1, updatedAt:1 };
+  let rows = [row], holds = 0;
+  const hold = vi.fn(() => ++holds === 1 ? Promise.resolve({ leaseMs:80 }) : Promise.reject(Object.assign(new Error('HTTP 409: Queued message is already being sent'), { status:409 })));
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve(rows), experimental_holdForEdit:hold, experimental_releaseEditHold: () => Promise.resolve({}) } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Edit queued message 1' }));
+  await slot.findByRole('textbox', { name:'Edit queued message' });
+  rows = [];
+  await waitFor(() => expect(slot.queryByRole('textbox', { name:'Edit queued message' })).toBeNull());
+  expect(slot.queryByRole('alert')).toBeNull();
+});
+it('keeps the edited text in the composer draft and shows a neutral status when saving a queue edit races dispatch (409)', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Original queued', mentions:[] }], updatedAt:7 };
+  let rows = [row];
+  const release = vi.fn(() => Promise.resolve({}));
+  const update = vi.fn(() => { rows = []; return Promise.reject(Object.assign(new Error('HTTP 409: Queued message is already being sent'), { status:409 })); });
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve(rows), experimental_holdForEdit: () => Promise.resolve({ leaseMs:120_000 }), experimental_releaseEditHold:release, update } });
+  fireEvent.click(await recipients.findByRole('option'));
+  const composer = await slot.findByRole('textbox', { name:'Send message' });
+  change(composer, { target:{ value:'Existing draft' } });
+  fireEvent.click(await slot.findByRole('button', { name:'Edit queued message 1' }));
+  change(await slot.findByRole('textbox', { name:'Edit queued message' }), { target:{ value:'Follow-up edit' } });
+  fireEvent.click(slot.getByRole('button', { name:'Confirm queued message edit' }));
+  await waitFor(() => expect(slot.getByRole('status').textContent).toBe('Already sent — your edit was not applied.'));
+  expect(slot.queryByRole('alert')).toBeNull();
+  expect(release).toHaveBeenCalledWith({ threadId:'thr_one', queuedMessageId:'q1' });
+  expect(composer.textContent).toBe('Existing draft\n\nFollow-up edit');
+});
+it('deletes quietly when bb is already dispatching the row (409 already being sent)', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Dispatching row', mentions:[] }], createdAt:1, updatedAt:1 };
+  let rows = [row];
+  const remove = vi.fn(() => { rows = []; return Promise.reject(Object.assign(new Error('HTTP 409: Queued message is already being sent'), { status:409 })); });
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve(rows), delete:remove } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Delete queued message 1' }));
+  await waitFor(() => expect(slot.queryByText('Dispatching row')).toBeNull());
+  expect(slot.queryByRole('alert')).toBeNull();
+});
+it('keeps existing error handling for other 409 conflicts on Send now', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Still queued', mentions:[] }], createdAt:1, updatedAt:1 };
+  const sendNow = vi.fn(() => Promise.reject(Object.assign(new Error('HTTP 409: Thread cannot accept message'), { status:409 })));
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve([row]), send:sendNow } }); fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Send queued message 1 now' }));
+  expect((await slot.findByRole('alert')).textContent).toContain('Thread cannot accept message');
+  expect(slot.container.querySelector('[data-queue-row="q1"]')).toBeTruthy();
+  expect(slot.queryByRole('list', { name:'Sending' })).toBeNull();
+});
+it('keeps existing error handling for other 409 conflicts on edit hold renewal', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Still queued', mentions:[] }], createdAt:1, updatedAt:1 };
+  let holds = 0;
+  const hold = vi.fn(() => ++holds === 1 ? Promise.resolve({ leaseMs:80 }) : Promise.reject(Object.assign(new Error('HTTP 409: Edit hold conflict'), { status:409 })));
+  const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve([row]), experimental_holdForEdit:hold, experimental_releaseEditHold: () => Promise.resolve({}) } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Edit queued message 1' }));
+  await slot.findByRole('textbox', { name:'Edit queued message' });
+  expect((await slot.findByRole('alert')).textContent).toContain('Edit hold conflict');
+  expect(slot.queryByRole('textbox', { name:'Edit queued message' })).toBeNull();
+});
 it('says why a queued message is held, as bb does', async () => {
   const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Held text', mentions:[] }], updatedAt:1, waitingOn:{ kind:'plugin', pluginId:'concurrency-limit', reason:'14 of 14 running on host Mac' } };
   const { slot, recipients } = setup({ queuedMessages: { list: () => Promise.resolve([row]) }, plugins: { list: async () => ({ plugins:[{ id:'concurrency-limit', name:'Concurrency limit', icon:'Gauge' }] }) } }); fireEvent.click(await recipients.findByRole('option'));
