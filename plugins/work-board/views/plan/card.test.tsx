@@ -63,7 +63,7 @@ describe("Plan card in the task detail", () => {
     expect(slot.container.querySelector(".tiptap")!.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
-  it("shows version, state, author, time and the summary of the last version, not the plan itself", async () => {
+  it("shows version, state, author and time without the version summary", async () => {
     const host = openDetail(() => true);
     await host.save({ baseVersion: 0, body: BODY, summary: "First draft" });
     await host.save({ baseVersion: 1, body: `${BODY}\nMore.\n`, summary: "Added a closing note" });
@@ -73,7 +73,7 @@ describe("Plan card in the task detail", () => {
     expect(plan.getByText(/Updated by/)).toBeTruthy();
     expect(plan.getByRole("button", { name: "Open thread thr_example" })).toBeTruthy();
     expect(plan.getByTestId("plan-reviewer").textContent).toBe("Reviewer: owner");
-    expect(plan.getByText("Added a closing note")).toBeTruthy();
+    expect(plan.queryByText("Added a closing note")).toBeNull();
     expect(plan.queryByText("Release plan")).toBeNull();
     expect(plan.queryByRole("button", { name: "Write plan" })).toBeNull();
   });

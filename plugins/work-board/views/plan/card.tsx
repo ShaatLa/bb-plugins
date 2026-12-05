@@ -13,7 +13,7 @@ import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
 
-/** The "Plan" card of the task detail: version, state, last summary and meta; the whole card opens the plan tab. */
+/** The "Plan" card of the task detail: version, state and meta; the whole card opens the plan tab. */
 export function PlanCard({ task }: { task: Task }) {
   const planning = usePlanning(task.projectId);
   // With planning off the card has no Plan section, and nothing of the plan is read.
@@ -26,7 +26,6 @@ export function PlanCard({ task }: { task: Task }) {
     return () => window.clearTimeout(timer);
   }, [copied]);
   const plan = overview.data?.plan ?? null;
-  const last = overview.data?.versions.at(-1);
   const copyLink = async () => {
     try {
       setCopied((await experimental_copyToClipboard({ text: taskPlanMarkdownLink(task.key) })) ? "done" : "failed");
@@ -95,7 +94,6 @@ export function PlanCard({ task }: { task: Task }) {
               </Tooltip>
             </TooltipProvider>
           </div>
-          {last?.summary ? <p className="mt-2 line-clamp-2 text-sm [overflow-wrap:anywhere]">{last.summary}</p> : null}
           <p className="mt-1 text-xs text-muted-foreground">
             Updated by <ActorLabel name={plan.updatedBy.name} threadId={plan.updatedBy.threadId} /> · <time dateTime={plan.updatedAt} title={plan.updatedAt}>{formatRelativeTime(plan.updatedAt, Date.now())}</time>
             {counts.length ? <span data-testid="note-counts"> · {counts.join(" · ")}</span> : null}
