@@ -62,7 +62,7 @@ describe('Answers app', () => {
     expect(decline.className).toContain('text-muted-foreground');
   });
 
-  it('renders a long open question without clamping while keeping answered questions clamped', async () => {
+  it('clamps a long open question like answered questions', async () => {
     const { ItemCard } = await import('./app');
     const longQuestion = [
       'Please choose how to proceed with the next release:',
@@ -76,7 +76,7 @@ describe('Answers app', () => {
     const openAsk = { ...item, id: 'ans_long_open', kind: 'for_me' as const, status: 'open' as const, question: longQuestion, answer: null };
     const openSlot = renderSlot({ component: () => <ul><ItemCard item={openAsk} chat compact /></ul> }, {}, {} as any);
     const openBody = openSlot.container.querySelector('[data-agent-body]')!.parentElement!;
-    expect(openBody.className).not.toContain('line-clamp-6');
+    expect(openBody.className).toContain('line-clamp-6');
     expect(openSlot.getByText(/Split the configuration panel/)).toBeTruthy();
     openSlot.unmount();
 
@@ -84,6 +84,34 @@ describe('Answers app', () => {
     const repliedSlot = renderSlot({ component: () => <ul><ItemCard item={repliedAsk} chat /></ul> }, {}, {} as any);
     const repliedBody = repliedSlot.container.querySelector('[data-agent-body]')!.parentElement!;
     expect(repliedBody.className).toContain('line-clamp-6');
+  });
+
+  it('shows a labelled Expand/Collapse question button for a clamped question in chat view', async () => {
+    const clientHeight = vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(120);
+    const scrollHeight = vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(240);
+    try {
+      const { ItemCard } = await import('./app');
+      const openAsk = { ...item, id: 'ans_clamped_open', kind: 'for_me' as const, status: 'open' as const, question: 'Line 1\nLine 2\nLine 3\nLine 4\nLine 5\nLine 6\nLine 7', answer: null };
+      const slot = renderSlot({ component: () => <ul><ItemCard item={openAsk} chat compact /></ul> }, {}, {} as any);
+      const body = slot.container.querySelector('[data-agent-body]')!.parentElement!;
+      const toggle = slot.getByRole('button', { name: 'Expand question' });
+      expect(body.className).toContain('line-clamp-6');
+      expect(toggle.getAttribute('aria-expanded')).toBe('false');
+      expect(toggle.hasAttribute('data-preserve-message-top')).toBe(true);
+      expect(slot.queryByRole('button', { name: 'Show more' })).toBeNull();
+
+      fireEvent.click(toggle);
+      expect(body.className).not.toContain('line-clamp-6');
+      const collapse = slot.getByRole('button', { name: 'Collapse question' });
+      expect(collapse.getAttribute('aria-expanded')).toBe('true');
+
+      fireEvent.click(collapse);
+      expect(body.className).toContain('line-clamp-6');
+      expect(slot.getByRole('button', { name: 'Expand question' }).getAttribute('aria-expanded')).toBe('false');
+    } finally {
+      clientHeight.mockRestore();
+      scrollHeight.mockRestore();
+    }
   });
 
   it('offers yes and no in the question\'s language when the agent gave no choices', async () => {

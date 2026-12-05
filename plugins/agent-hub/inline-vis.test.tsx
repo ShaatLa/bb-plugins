@@ -26,23 +26,15 @@ it('opens a message’s local file links in bb’s file preview', async () => {
     { target: { kind: 'workspace', environmentId: 'env', path: 'docs/ui.md' }, location: null },
   ]);
 });
-it('opens a message’s local images in bb’s file preview and ignores web or data images', async () => {
-  const sdk = { threads: { get: async () => ({ id: 't_img', environmentId: 'env' }) }, environments: { get: async () => ({ id: 'env', hostId: 'host', path: '/repo/' }) } };
-  const imgs = [
-    ['host-route', '/api/v1/threads/t_img/host-files/Users/me/shot.jpg'],
-    ['env-route', '/api/v1/environments/env/files/docs%2Fshot.png'],
-    ['relative', './assets/pic.png'],
-    ['web', 'https://example.com/pic.png'],
-    ['data', 'data:image/png;base64,AA=='],
-  ];
-  const slot = renderSlot({ component: () => <LocalLinks threadId="t_img">{imgs.map(([alt, src]) => <img key={alt} alt={alt} src={src} />)}</LocalLinks> }, {}, { sdk } as any);
-  for (const [alt] of imgs) fireEvent.click(slot.getByAltText(alt));
-  await waitFor(() => expect(slot.inspection.navigateCalls.filter(call => call.method === 'experimental_openFilePreview')).toHaveLength(3));
-  expect(slot.inspection.navigateCalls.map(call => call.method === 'experimental_openFilePreview' ? call.options : call.method)).toEqual([
-    { target: { kind: 'workspace', environmentId: 'env', path: 'docs/shot.png' }, location: null },
-    { target: { kind: 'host', hostId: 'host', path: '/Users/me/shot.jpg' }, location: null },
-    { target: { kind: 'workspace', environmentId: 'env', path: 'assets/pic.png' }, location: null },
-  ]);
+it('styles inline images as thumbnails and opens ImageLightbox on click', async () => {
+  const src = '/api/v1/environments/env/files/docs%2Fshot.png';
+  const slot = renderSlot({ component: () => <LocalLinks threadId="t_img"><img alt="Example preview" src={src} /></LocalLinks> }, {}, {} as any);
+  const wrapper = slot.container.firstElementChild!;
+  expect(wrapper.className).toContain('[&_img]:max-h-48');
+  expect(wrapper.className).toContain('[&_img]:max-w-64');
+  fireEvent.click(slot.getByAltText('Example preview'));
+  await waitFor(() => expect(slot.container.ownerDocument.querySelectorAll('img[src="' + src + '"]')).toHaveLength(2));
+  expect(slot.inspection.navigateCalls).toHaveLength(0);
 });
 it('draws a ::task directive as a card with the task title and status name, linking to the task', async () => {
   const { AgentMarkdown } = await import('./inline-vis');

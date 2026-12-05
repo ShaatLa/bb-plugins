@@ -1,5 +1,5 @@
 import { Fragment, useEffect, useId, useRef, useState } from 'react';
-import { Markdown, UrlLink, experimental_Icon as Icon, experimental_useRpcQuery as useQuery, useBbNavigate, useSdk } from '@get-bb/plugin-sdk/app';
+import { Markdown, UrlLink, experimental_Icon as Icon, experimental_ImageLightbox as ImageLightbox, experimental_useRpcQuery as useQuery, useBbNavigate, useSdk } from '@get-bb/plugin-sdk/app';
 import { z } from 'zod';
 import { rpcContract } from './contract';
 import { linkTaskKeys, useWorkBoard } from './task-links';
@@ -102,8 +102,6 @@ function useThreadEnv(threadId: string): ThreadEnv | null {
   }, [sdk, threadId]);
   return env;
 }
-const HOST_FILE_SRC = /^\/api\/v1\/threads\/[^/]+\/host-files\/(.+)$/;
-const ENV_FILE_SRC = /^\/api\/v1\/environments\/([^/]+)\/files\/(.+)$/;
 function previewTarget(env: ThreadEnv, rawPath: string) {
   const root = env.path?.replace(/\/+$/, '') ?? null, absolute = rawPath.startsWith('/');
   if (!absolute && root === null) return null;
@@ -111,7 +109,7 @@ function previewTarget(env: ThreadEnv, rawPath: string) {
   return inside ? { kind: 'workspace' as const, environmentId: env.id, path: absolute ? rawPath.slice(root!.length + 1) : rawPath.replace(/^\.\//, '') } : { kind: 'host' as const, hostId: env.hostId, path: rawPath };
 }
 export function LocalLinks({ threadId, children }: { threadId: string; children: React.ReactNode }) {
-  const sdk = useSdk(), navigate = useBbNavigate();
+  const sdk = useSdk(), navigate = useBbNavigate(), [lightbox, setLightbox] = useState<{ src: string; alt: string } | null>(null);
   const onClick = (event: React.MouseEvent) => {
     if (event.defaultPrevented || event.button !== 0 || event.metaKey || event.ctrlKey || event.shiftKey || event.altKey) return;
     const targetEl = event.target as Element;
@@ -129,22 +127,13 @@ export function LocalLinks({ threadId, children }: { threadId: string; children:
     const img = targetEl.closest?.('img[src]');
     const src = img?.getAttribute('src') ?? '';
     if (!img || !src) return;
-    const envMatch = ENV_FILE_SRC.exec(src);
-    if (envMatch) {
-      event.preventDefault(); event.stopPropagation();
-      try { navigate.experimental_openFilePreview({ target: { kind: 'workspace', environmentId: decodeURIComponent(envMatch[1]!), path: decodeURIComponent(envMatch[2]!.split(/[?#]/)[0]!) }, location: null }); } catch { /* ignore malformed URI */ }
-      return;
-    }
-    const hostMatch = HOST_FILE_SRC.exec(src);
-    const link = hostMatch ? (() => { try { const p = decodeURIComponent(hostMatch[1]!.split(/[?#]/)[0]!); return { path: p.startsWith('/') ? p : '/' + p }; } catch { return null; } })() : localLink(src);
-    if (!link) return;
     event.preventDefault(); event.stopPropagation();
-    void threadEnvironment(sdk, threadId).then(env => {
-      const target = env ? previewTarget(env, link.path) : null;
-      if (target) navigate.experimental_openFilePreview({ target, location: null });
-    });
+    setLightbox({ src, alt: img.getAttribute('alt') ?? '' });
   };
-  return <div className="contents [&_img]:cursor-pointer" onClickCapture={onClick}>{children}</div>;
+  return <>
+    <div className="contents [&_img]:max-h-48 [&_img]:max-w-64 [&_img]:w-auto [&_img]:h-auto [&_img]:object-contain [&_img]:rounded-lg [&_img]:border [&_img]:border-border-seam [&_img]:cursor-pointer" onClickCapture={onClick}>{children}</div>
+    {lightbox && <ImageLightbox isOpen imageSrc={lightbox.src} imageAlt={lightbox.alt || 'Image'} title={lightbox.alt || 'Image'} onClose={() => setLightbox(null)} />}
+  </>;
 }
 
 const taskSchema = z.object({ task: z.object({ key: z.string(), title: z.string(), status: z.string(), projectId: z.string() }).passthrough().nullable() });

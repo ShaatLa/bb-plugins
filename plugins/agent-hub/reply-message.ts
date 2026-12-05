@@ -9,3 +9,28 @@ export function buildReplyMessage(entries: readonly {quote:string;note:string}[]
   if (message.length > 32000) throw new Error('Message exceeds 32,000 characters — split the pool');
   return message;
 }
+
+export const WHOLE_MESSAGE_QUOTE_LIMIT = 1500;
+export const WHOLE_MESSAGE_EXCERPT_LIMIT = 600;
+export function formatWholeMessageQuote(text: string, ref?: { threadId: string; seq: number | null }): string {
+  const trimmed = text.trim();
+  if (trimmed.length <= WHOLE_MESSAGE_QUOTE_LIMIT) return trimmed;
+  const prefix = trimmed.slice(0, WHOLE_MESSAGE_EXCERPT_LIMIT);
+  let end = prefix.lastIndexOf('\n\n');
+  if (end < 300) {
+    end = -1;
+    for (const match of prefix.matchAll(/[.!?](?= )|\n/g)) if (match.index >= 300) end = match.index + 1;
+  }
+  if (end < 300) {
+    end = -1;
+    for (const match of prefix.matchAll(/\s/g)) if (match.index >= 200) end = match.index;
+  }
+  let excerpt = prefix.slice(0, end < 0 ? 600 : end).trimEnd();
+  let fence: string | null = null;
+  for (const line of excerpt.split('\n')) {
+    const match = line.match(/^ {0,3}(`{3,}|~{3,})/);
+    if (match) { if (!fence) fence = match[1]; else if (match[1][0] === fence[0] && match[1].length >= fence.length) fence = null; }
+  }
+  if (fence) excerpt += '\n' + fence;
+  return excerpt + '\n…' + (ref ? ` @thread:${ref.threadId}${ref.seq != null ? `#msg=${ref.seq}` : ''}` : '');
+}

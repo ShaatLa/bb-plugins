@@ -1,3 +1,4 @@
+import { formatWholeMessageQuote } from './reply-message';
 import { spawnGateMessageBody } from './spawn-gate-message';
 import { DesktopNotifier } from './desktop-notifier';
 import { useQuestionStack } from './question-stack';
@@ -143,6 +144,8 @@ function useReadOnView(ref: React.RefObject<HTMLElement | null>, enabled: boolea
 // Set by the chat: opens bb's "Editing message" box for one of the owner's sent messages.
 // Editing a sent message happens inside its bubble: the target is stable, the live editor comes through its own context
 // so typing re-renders only the editor, not every card.
+export type ReplyTarget = { quote: string; itemId: string; seq: number | null; threadId: string };
+export const ReplyMessageContext = createContext<((target: ReplyTarget) => void) | null>(null);
 export const EditSentContext = createContext<{ start: (item: Item) => void; editing: { threadId: string; seq: number } | null; saved?: readonly { threadId: string; seq: number; text: string; files: readonly Attachment[]; state: 'saving' | 'late'; refresh: () => void }[] } | null>(null);
 export const SentEditorContext = createContext<ReactNode>(null);
 function SentEditor() { return <>{useContext(SentEditorContext)}</>; }
@@ -299,6 +302,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   // Agent Hub's own writes refresh through the server's realtime invalidation; a reply goes to bb's thread, so it refreshes here.
   const refresh = useContext(RefreshContext) ?? experimental_useRpcRefresh().refresh;
   const editSent = useContext(EditSentContext);
+  const replyMessage = useContext(ReplyMessageContext);
   const group = members?.length ? members : [item], last = group.at(-1)!;
   const inEdit = !!editSent?.editing && item.kind === 'mine' && editSent.editing.threadId === item.threadId && editSent.editing.seq === item.questionSeq && group.length === 1;
   const saved = item.kind === 'mine' && group.length === 1 ? editSent?.saved?.find(edit => edit.threadId === item.threadId && edit.seq === item.questionSeq) ?? null : null;
@@ -327,12 +331,12 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   useEffect(() => {
     const node = question.current;
     if (!node) return;
-    const measure = () => setClamped(!askable && node.scrollHeight > node.clientHeight + 1);
+    const measure = () => setClamped(node.scrollHeight > node.clientHeight + 1);
     measure();
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure);
     observer?.observe(node);
     return () => observer?.disconnect();
-  }, [item.question, askable]);
+  }, [item.question]);
   const suggested = part !== 'question' && askable && !item.threadDeleted && !item.questions && item.options === null
     ? defaultChoices(item.question) : undefined;
   const [replyMode, setReplyMode] = useState<'manual' | 'closed'>();
@@ -384,6 +388,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   const iconProps = (text: string) => ({ 'aria-label': text, title: text, variant: 'ghost' as const, className: 'size-6 px-0 [&_[data-icon-root]]:size-[13px] [@media(hover:none)]:size-8' });
   // In the chat every clamped body (owner bubble, agent text, incoming quote) expands from this icon at the left of its message's action row.
   const expandButton = (clamped || expanded) && <Button size="sm" {...iconProps(expanded ? 'Show less' : 'Show more')} data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden /></Button>;
+  const wholeReply = (text: string, itemId: string, seq: number | null) => chat && replyMessage && !placeholder && !item.threadDeleted && text.trim() && <Button size="sm" {...{ ...iconProps('Reply to message'), title: 'Reply' }} onClick={() => replyMessage({ quote: formatWholeMessageQuote(text, { threadId: item.threadId, seq }), itemId, seq, threadId: item.threadId })}><Icon name="ArrowTurnBackward" aria-hidden /></Button>;
   // Always visible on touch screens, where there is no hover.
   const rowFade = 'text-muted-foreground opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100';
   const unread = group.some(isUnread), card = useRef<HTMLLIElement>(null);
@@ -426,11 +431,12 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {/* The time sits in the action row, as under the owner's messages; this row only carries labels and the link out. */}
       {((item.status === 'open' && item.deadlineAt !== null) || (item.status === 'replied' && item.answerSource === 'agent') || item.urgency === 'blocking' || item.chatAsked || (item.dismissedAt !== null && item.answerSource === 'agent') || declinedOpen || (!!open && !item.threadDeleted)) && <div className="flex min-h-8 items-center gap-2 pl-2 text-xs text-muted-foreground">{item.status === 'open' && item.deadlineAt !== null && <Deadline item={item} />}{item.status === 'replied' && item.answerSource === 'agent' && <span>Defaulted</span>}{item.urgency === 'blocking' && <span>Blocking</span>}{item.chatAsked && <span title="The agent asked this in its reply text, not through Agent Hub" className="inline-flex items-center gap-1"><Icon name="MessageSquare" aria-hidden className="size-3" />Asked in chat</span>}{item.dismissedAt !== null && item.answerSource === 'agent' && <span title="The agent withdrew this question; its reason is below">Withdrawn</span>}{declinedOpen && <span title="You chose not to reply; the question stays open for the agent">Won’t reply</span>}<span className="flex-1" /><span className="opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100">{/* Only outside the chat it leads anywhere: in the chat the conversation is already open. */}{open && !item.threadDeleted && <Button asChild size="sm" {...iconProps(open.label)}><UrlLink href={open.href} onClick={event => { if (open.onClick) { event.preventDefault(); open.onClick(); } }}><Icon name="ExternalLink" aria-hidden /></UrlLink></Button>}</span></div>}
       {/* A question of several parts still to answer shows each prompt in its form's tabs, so its text above would only repeat them. */}
-      {!(askable && (item.questions?.length ?? 0) > 1) && <div ref={question} className={expanded || askable ? '' : 'line-clamp-6'}>{agentBody(item.question, item.questionSeq)}</div>}
+      {!(askable && (item.questions?.length ?? 0) > 1) && <div ref={question} className={expanded ? '' : 'line-clamp-6'}>{agentBody(item.question, item.questionSeq)}</div>}
+      {chat && (clamped || expanded) && <Button variant="ghost" size="sm" className="px-2" data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}>{expanded ? 'Collapse question' : 'Expand question'}</Button>}
     </div> : item.kind === 'update' ? <><IncomingHeader item={item} time={chat ? time : null} />
       {/* The quote has no header text: bb's [bb message from …] header, a notice's own line and a sender's leading [tag] are already in the header. */}
       {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown content={quoteText} threadId={item.threadId} /></div></div>}
-      {chat && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{expandButton}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
+      {chat && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
     </> : part === 'answer' ? <div className="ml-auto flex w-fit min-w-0 max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1">{group.map(echo)}</div> : <div className={`ml-auto flex ${inEdit ? 'w-full' : 'w-fit'} max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1`}>
       {late?.map(echo)}
       {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`whitespace-pre-wrap break-words ${expanded ? '' : 'line-clamp-6'}`}><InlineCommentText threadId={member.threadId} text={shown.text} prefixes={workBoard?.projects.map(p => p.prefix)} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: member.question, files: member.attachments })}</div>)}
@@ -438,6 +444,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {/* bb's row under the owner's own message: time, then Copy and Save, shown on hover (always on touch screens). */}
       {chat && <div className="flex items-center gap-[13px] text-muted-foreground">{time}<span className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
         {expandButton}
+        {item.kind === 'mine' && wholeReply(group.map(member => member.question).filter(Boolean).join('\n\n'), last.id, item.questionSeq)}
         <MessageCopy small text={group.map(member => member.question).filter(Boolean).join('\n\n')} />
         <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />
         {item.kind === 'mine' && group.every(member => member.questionSeq !== null) && <Button size="sm" {...iconProps(savedOwn ? 'Saved to Agent Hub' : 'Save to Agent Hub')} className="size-6 px-0 [&_[data-icon-root]]:size-[13px] [@media(hover:none)]:size-8" onClick={() => void act(async () => { for (const member of group) await rpc.call('save', { threadId: member.threadId, seq: member.questionSeq!, role: 'user', text: member.question }); setSavedOwn(true); })}><Icon name={savedOwn ? 'Check' : 'Star'} aria-hidden /></Button>}
@@ -482,7 +489,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {part !== 'question' && item.notice && <NoticeActions item={item} />}
     {part !== 'question' && <>{/* One action row for all agent text. An incoming message with no reply of its own has none: its own row has expand and its link. */}{!bare && <div className="flex items-center gap-2">{chat && item.kind === 'for_me' && <span className="pl-2">{time}</span>}<div className={`flex items-center gap-0.5 px-1 ${rowFade} has-[[role=menu]]:opacity-100`}>
       {item.kind === 'for_me' && replyButton}
-      {chat && item.kind === 'for_me' && expandButton}
+      {item.kind !== 'for_me' && item.answer && wholeReply(fullText || item.answer, last.id, item.answerSeq ?? item.questionSeq)}
       {(text => text && <MessageCopy small text={text} />)(fullText || item.answer || (item.kind === 'for_me' ? item.question : ''))}
       {!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, seq)} />}
       {/* In the chat the conversation is already open here; other views still link to it. */}{!chat && item.kind !== 'for_me' && !item.threadDeleted && !placeholder && <Button asChild size="sm" {...iconProps('Open in chat')}><UrlLink href={href} onClick={() => { if (unread) void act(() => rpc.call('markRead', { ids: group.filter(isUnread).map(member => member.id) })); }}><Icon name="ExternalLink" aria-hidden /></UrlLink></Button>}

@@ -9,7 +9,7 @@ function snapshot() {
   let raw: string | null = null; try { raw = localStorage.getItem(COMPOSE_KEY); } catch { /* storage unavailable */ }
   if (raw === cache.raw) return cache.ids;
   const ids = new Set<string>();
-  try { for (const [id, draft] of Object.entries(JSON.parse(raw ?? '{}') as Record<string, { text?: string; files?: unknown[] }>)) if (draft?.text?.trim() || draft?.files?.length) ids.add(id); } catch { /* malformed: treat as none */ }
+  try { for (const [id, draft] of Object.entries(JSON.parse(raw ?? '{}') as Record<string, { text?: string; files?: unknown[]; replyTarget?: unknown }>)) if (draft?.text?.trim() || draft?.files?.length || draft?.replyTarget) ids.add(id); } catch { /* malformed: treat as none */ }
   cache = { raw, ids }; return ids;
 }
 function subscribe(changed: () => void) {

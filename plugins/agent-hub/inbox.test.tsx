@@ -3142,3 +3142,79 @@ it('keeps new background turns inline only if the owner was watching when they s
   expect(grouped('seen_first')).toBe(false);
   expect(grouped('seen_after_return')).toBe(false);
 });
+
+it('replies to a whole message, replaces and removes the quote, and sends a quote-only message', async () => {
+  const { slot, recipients, send } = setup({ send: () => Promise.resolve({ ok:true, delivery:'sent' }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('Answer one');
+  const replies = slot.getAllByRole('button', { name:'Reply to message' });
+  expect(replies.length).toBeGreaterThanOrEqual(2);
+  fireEvent.click(replies[0]!);
+  expect(await slot.findByRole('button', { name:'Remove quote' })).toBeTruthy();
+  fireEvent.click(replies[1]!);
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose') ?? '{}').thr_one.replyTarget.quote).toBe('Answer one'));
+  fireEvent.click(slot.getByRole('button', { name:'Remove quote' }));
+  expect(slot.queryByRole('button', { name:'Remove quote' })).toBeNull();
+  fireEvent.click(replies[1]!);
+  fireEvent.click(slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0]![0]).toMatchObject({ threadId:'thr_one', input:[{ type:'text', text:'> Answer one' }] });
+});
+
+it('shows Reply on owner, agent, and update rows only, delivers text/steer/pool, and persists across reload', async () => {
+  const poolAdd = vi.fn(() => ({ id:'pool_example' }));
+  const items = [
+    itemSchema.parse({ ...base, id:'ans_update', kind:'update', status:'waiting', question:'[bb message from thread:thr_src]\n\nUpdate text', questionSeq:3, answer:null, answerSeq:null, trigger:{ kind:'agent', sourceId:'thr_src', sourceTitle:'Source' } }),
+    itemSchema.parse({ ...base, id:'ans_for_me', kind:'for_me', status:'waiting', question:'Question for me', questionSeq:4, answer:null, answerSeq:null }),
+    itemSchema.parse({ ...base, id:'ans_deleted', kind:'mine', question:'Deleted chat', questionSeq:5, answer:'Deleted answer', answerSeq:6, threadDeleted:true }),
+  ];
+  const { slot, recipients, send } = setup({ list: () => ({ items, total:items.length, hasMore:false }), rpc:{ poolAdd }, send: () => Promise.resolve({ ok:true, delivery:'sent' }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('Update text');
+  // update row = 1 Reply button (for_me and threadDeleted excluded; owner + agent covered in base test).
+  expect(slot.getAllByRole('button', { name:'Reply to message' })).toHaveLength(1);
+
+  // Send with reply text.
+  fireEvent.click(slot.getByRole('button', { name:'Reply to message' }));
+  change(slot.getByRole('textbox', { name:'Send message' }), { target:{ value:'Follow-up' } });
+  fireEvent.click(slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(send).toHaveBeenCalledOnce());
+  expect(send.mock.calls[0]![0]).toMatchObject({ threadId:'thr_one', input:[{ type:'text', text:'> Update text\n\nFollow-up' }] });
+
+  // Quote-only pool passes itemId, quote, and quoteSeq.
+  fireEvent.click(slot.getAllByRole('button', { name:'Reply to message' })[0]!);
+  fireEvent.click(slot.getByRole('button', { name:'More send options' }));
+  fireEvent.click(slot.getByRole('menuitem', { name:'Add to reply pool' }));
+  await waitFor(() => expect(poolAdd).toHaveBeenCalledWith({ threadId:'thr_one', itemId:'ans_update', quote:'Update text', quoteSeq:3, note:'', attachments:[] }));
+
+  // Reload preserves quote-only draft.
+  fireEvent.click(slot.getAllByRole('button', { name:'Reply to message' })[0]!);
+  await slot.findByRole('button', { name:'Remove quote' });
+  slot.unmount();
+  const reloaded = setup({ list: () => ({ items, total:items.length, hasMore:false }), send: () => Promise.resolve({ ok:true, delivery:'steered' }) });
+  fireEvent.click(await reloaded.recipients.findByRole('option'));
+  expect(await reloaded.slot.findByRole('button', { name:'Remove quote' })).toBeTruthy();
+
+  // Steer delivers the formatted quote too.
+  fireEvent.click(reloaded.slot.getByRole('button', { name:'More send options' }));
+  fireEvent.click(reloaded.slot.getByRole('menuitem', { name:'Steer' }));
+  await waitFor(() => expect(reloaded.send).toHaveBeenCalledWith(expect.objectContaining({ threadId:'thr_one', mode:'steer', input:[expect.objectContaining({ type:'text', text:'> Update text' })] })));
+});
+
+it('includes whole-message quote in handoff spawn input', async () => {
+  const spawn = vi.fn(async () => ({ id:'thr_new_example' }));
+  const { slot, recipients } = setup({
+    spawn,
+    sidebarThreads:{ threads:[{ id:'thr_one', title:'One', displayTitle:'One', projectId:'pr_one', providerId:'provider_example', status:'idle', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false }, environment:{ id:'env_example' } }], projects:[] },
+    events:{ list: async () => [{ data:{ execution:{ model:'handoff-current', reasoningLevel:'medium' } } }] },
+  });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('Answer one');
+  fireEvent.click(slot.getAllByRole('button', { name:'Reply to message' })[1]!);
+  fireEvent.click(await slot.findByRole('button', { name:'handoff-current' }));
+  change(slot.getByRole('textbox', { name:'Send message' }), { target:{ value:'Carry on' } });
+  fireEvent.click(slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledWith(expect.objectContaining({
+    input:[expect.objectContaining({ type:'text', text:'Continue from @thread:thr_one\n\n> Answer one\n\nCarry on' })],
+  })));
+});
