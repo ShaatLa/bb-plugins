@@ -251,11 +251,31 @@ describe("Overview diff", () => {
     const folded = recap.getByRole("button", { name: /Show \d+ unchanged blocks/ });
     expect(folded.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(folded);
-    const hide = await recap.findByRole("button", { name: "Hide unchanged text" });
-    expect(hide.getAttribute("aria-expanded")).toBe("true");
-    fireEvent.click(hide);
+    expect(folded.textContent).toBe("Hide unchanged text");
+    expect(folded.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(folded);
     expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }).getAttribute("aria-expanded")).toBe("false");
   });
+
+  it.each([["the Plan card", card, 1], ["the Plan tab", tab, 2]] as const)(
+    "lets the owner hide short unchanged text on %s",
+    async (_name, open, blocks) => {
+      const context = blocks === 1 ? "Context one." : "Context one.\n\nContext two.";
+      const host = await strictHost({ recap: `Old text.\n\n${context}` });
+      host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+      host.plans.setRecap(host.task.id, `New text.\n\n${context}`, AGENT);
+      const recap = await block(open(host));
+      const toggle = await recap.findByRole("button", { name: "Hide unchanged text" });
+      expect(recap.getByText(/Context one\./)).toBeTruthy();
+      toggle.focus();
+      fireEvent.click(toggle);
+      expect(recap.queryByText(/Context one\./)).toBeNull();
+      expect(recap.getByRole("button", { name: blocks === 1 ? "Show 1 unchanged block" : "Show 2 unchanged blocks" })).toBe(toggle);
+      expect(document.activeElement).toBe(toggle);
+      fireEvent.click(toggle);
+      expect(recap.getByText(/Context one\./)).toBeTruthy();
+    },
+  );
 
   it("toggles to the full current text without changing what Approve sends", async () => {
     const host = await changed();
@@ -325,12 +345,13 @@ describe("Overview diff", () => {
     const host = await changed();
     const slot = card(host);
     const recap = await block(slot);
-    fireEvent.click(await recap.findByRole("button", { name: /Show \d+ unchanged blocks/ }));
-    await recap.findByText("Hide unchanged text");
+    const folded = await recap.findByRole("button", { name: /Show \d+ unchanged blocks/ });
+    fireEvent.click(folded);
+    expect(folded.getAttribute("aria-expanded")).toBe("true");
     host.plans.setRecap(host.task.id, SECOND.replace("two", "four"), AGENT);
     await refresh(slot, host);
     await recap.findByText(/four tables/);
-    expect(recap.queryByText("Hide unchanged text")).toBeNull();
+    expect(recap.getAllByRole("button", { name: "Hide unchanged text" })).toHaveLength(1);
     expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }).getAttribute("aria-expanded")).toBe("false");
   });
 

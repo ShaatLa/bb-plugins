@@ -331,7 +331,7 @@ describe("notes on the Overview diff", () => {
     expect(items[0]!.getByText("Really?")).toBeTruthy();
     expect(items[1]!.getByText("Unanchored")).toBeTruthy();
     // The part stays open while the note is: it cannot be hidden.
-    expect((recap.getByRole("button", { name: "Hide unchanged text" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(recap.getAllByRole<HTMLButtonElement>("button", { name: "Hide unchanged text" }).filter((button) => button.disabled)).toHaveLength(1);
     // Resolving the note lets the part fold again.
     const resolvedId = stored(host)[0]!.id;
     host.db.prepare("UPDATE task_recap_notes SET state = 'resolved', sent_in_revision = 3, sent_at = '2026-01-01T00:00:00.000Z' WHERE id = ?").run(resolvedId);
@@ -362,7 +362,7 @@ describe("notes on the Overview diff", () => {
     expect(items[1]!.getByText("Unanchored")).toBeTruthy();
     // The anchored note's passage lives in the unchanged part, which is open for it; the ambiguous note paints nowhere.
     await recap.findByText(/Risk: none known; see the glossary/);
-    expect((recap.getByRole("button", { name: "Hide unchanged text" }) as HTMLButtonElement).disabled).toBe(true);
+    expect(recap.getAllByRole<HTMLButtonElement>("button", { name: "Hide unchanged text" }).filter((button) => button.disabled)).toHaveLength(1);
   });
 
   it("refuses a selection that repeats a collapsed passage without its own context, before calling the store", async () => {

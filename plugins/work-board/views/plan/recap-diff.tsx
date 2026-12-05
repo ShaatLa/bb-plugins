@@ -30,23 +30,18 @@ function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
 }
 
 function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index: number; /** A note's passage is in this part: it stays open while the note is. */ forceOpen: boolean }) {
-  const [opened, setOpen] = useState(false);
+  const [opened, setOpen] = useState(() => part.blocks <= CONTEXT_BLOCKS);
   const open = opened || forceOpen;
-  if (part.blocks <= CONTEXT_BLOCKS || open)
-    return (
-      <div {...{ [PART_ATTR]: index }} data-testid="recap-same" className="px-2 text-muted-foreground">
-        <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
-        {open && part.blocks > CONTEXT_BLOCKS ? <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" aria-expanded disabled={forceOpen} className="h-6 px-2 text-xs" onClick={() => setOpen(false)}>
-          <Icon name="ChevronUp" aria-hidden className="size-3" />
-          Hide unchanged text
-        </Button> : null}
-      </div>
-    );
   return (
-    <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" data-testid="recap-collapsed" aria-expanded={false} className="h-6 px-2 text-xs" onClick={() => setOpen(true)}>
-      <Icon name="ChevronDown" aria-hidden className="size-3" />
-      {`Show ${part.blocks} unchanged blocks`}
-    </Button>
+    <div className={open ? "px-2 text-muted-foreground" : undefined}>
+      {open ? <div {...{ [PART_ATTR]: index }} data-testid="recap-same">
+        <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
+      </div> : null}
+      <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" data-testid={open ? undefined : "recap-collapsed"} aria-expanded={open} disabled={forceOpen} className="h-6 px-2 text-xs" onClick={() => setOpen(!open)}>
+        <Icon name={open ? "ChevronUp" : "ChevronDown"} aria-hidden className="size-3" />
+        {open ? "Hide unchanged text" : `Show ${part.blocks} unchanged block${part.blocks === 1 ? "" : "s"}`}
+      </Button>
+    </div>
   );
 }
 
