@@ -293,7 +293,7 @@ function mergeableQueueRows(rows: QueueRow[]) {
     // Sending from Chats stamps owner-authored input with Agent Hub's own origin.
     (row.originPluginId === 'agent-hub' || (!row.originPluginId && row.origin !== 'plugin')) &&
     !row.senderThreadId && !row.systemNotice && row.payload.kind === 'inline' &&
-    !row.groupWithNext && !rows[index - 1]?.groupWithNext && row.waitingOn?.kind !== 'plugin' &&
+    !row.groupWithNext && !rows[index - 1]?.groupWithNext && (row.waitingOn?.kind !== 'plugin' || row.waitingOn.pluginId === 'concurrency-limit') &&
     !row.failureReason && ['queued', 'waiting', 'scheduled'].includes(row.state) &&
     row.content.every(part => part.type === 'text' && !part.visibility) && visibleQueueText(row).trim()
   ).map(row => row.id));
@@ -325,7 +325,7 @@ const span = (minutes: number) => minutes < 60 ? `${minutes} min` : `${Math.floo
 // How far the message's own send time moves (or, unscheduled, how soon it will go), not the step from its new neighbour.
 const shift = (row: QueueRow, at: number) => { if (!isScheduled(row)) return `in ${span(Math.max(1, Math.round((at - Date.now()) / 60000)))}`; const minutes = Math.round((at - row.sendAt!) / 60000); return `${minutes < 0 ? '−' : '+'}${span(Math.abs(minutes))}`; };
 const clock = (at: number) => new Date(at).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
-const QueueCard = memo(function QueueCard({ rows, briefRowId, mergeable, onMerge, merging, pending = [], sourceName, sourceBrand, waitReason, projectId, edit, onEdit, onFinish, onSend, onDelete, onSchedule, onReorder }: { rows: QueueRow[]; briefRowId?: string; mergeable: Set<string>; onMerge: (earlier: QueueRow, later: QueueRow) => void; merging: boolean; pending?: string[]; sourceName: (row: QueueRow) => string | null; sourceBrand: (row: QueueRow) => { id: string; name: string; icon: string | null } | null; waitReason: (row: QueueRow) => { icon: ReactNode; text: string } | null; projectId?: string | null; edit: QueueEdit | null; onEdit: (row: QueueRow, update?: Partial<QueueEdit>) => void; onFinish: (row: QueueRow, save: boolean) => void; onSend: (row: QueueRow) => void; onDelete: (row: QueueRow) => void; onSchedule: (row: QueueRow, sendAt: number) => void; onReorder: (row: QueueRow, previousQueuedMessageId: string | null, nextQueuedMessageId: string | null) => void }) {
+const QueueCard = memo(function QueueCard({ rows, briefRowId, mergeable, onMerge, merging, pending = [], sourceName, sourceBrand, waitReason, projectId, edit, onEdit, onFinish, onSend, onDelete, onSchedule, onReorder, reorderEpoch, scheduleEpoch }: { reorderEpoch: number; scheduleEpoch: number; rows: QueueRow[]; briefRowId?: string; mergeable: Set<string>; onMerge: (earlier: QueueRow, later: QueueRow) => void; merging: boolean; pending?: string[]; sourceName: (row: QueueRow) => string | null; sourceBrand: (row: QueueRow) => { id: string; name: string; icon: string | null } | null; waitReason: (row: QueueRow) => { icon: ReactNode; text: string } | null; projectId?: string | null; edit: QueueEdit | null; onEdit: (row: QueueRow, update?: Partial<QueueEdit>) => void; onFinish: (row: QueueRow, save: boolean) => void; onSend: (row: QueueRow) => void; onDelete: (row: QueueRow) => void; onSchedule: (row: QueueRow, sendAt: number) => void; onReorder: (row: QueueRow, previousQueuedMessageId: string | null, nextQueuedMessageId: string | null) => void }) {
   // The bottom fade only hints at rows hidden below; with nothing to scroll it would just shade the last row.
   const list = useRef<HTMLDivElement>(null), [more, setMore] = useState(false);
   const rowNode = (id: string) => list.current?.querySelector<HTMLElement>(`[data-queue-row="${id}"]`) ?? null;
@@ -335,7 +335,7 @@ const QueueCard = memo(function QueueCard({ rows, briefRowId, mergeable, onMerge
   const [later, setLater] = useState<string | null>(null), [date, setDate] = useState(''), [dateError, setDateError] = useState('');
   // The dropped order shows at once instead of snapping back until the reordered queue arrives.
   const [order, setOrder] = useState<string[] | null>(null), ids = rows.map(row => row.id).join(' ');
-  useEffect(() => setOrder(null), [ids]);
+  useEffect(() => setOrder(null), [ids, reorderEpoch]);
   if (order) rows = [...rows].sort((a, b) => order.indexOf(a.id) - order.indexOf(b.id));
   // Scheduled messages line up by send time after the ones that go as soon as the thread is free.
   rows = displayQueueOrder(rows);
@@ -360,6 +360,7 @@ const QueueCard = memo(function QueueCard({ rows, briefRowId, mergeable, onMerge
     const timer = setTimeout(release, 8000); // the new time never came (the update failed): let the row go back
     return () => clearTimeout(timer);
   }, [held, retime, heldRow, heldSince]);
+  useEffect(() => { if (!retime) setHeld(null); }, [scheduleEpoch]);
   const [mergeSource, setMergeSource] = useState<string | null>(null);
   const cancelMerge = () => setMergeSource(null);
   const activeMergeSource = rows.find(row => row.id === mergeSource && mergeable.has(row.id));
@@ -1040,7 +1041,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // Every action rereads the queue. An already-gone row satisfies Delete and Send now.
   const alreadyBeingSent = (e: unknown) => ((e as { status?: number }).status === 409 || /\b409\b/.test(errorText(e))) && /already being sent/i.test(errorText(e));
   const gone = (e: unknown) => (e as { status?: number }).status === 404 || alreadyBeingSent(e);
-  const ignoreDispatching = (e: unknown) => { if (!alreadyBeingSent(e)) throw e; };
+  const [reorderEpoch, setReorderEpoch] = useState(0), [scheduleEpoch, setScheduleEpoch] = useState(0);
   async function queueAction(action: () => Promise<unknown>, goneIsDone = false) {
     setQueueError(''); setQueueNotice('');
     try { await action(); }
@@ -1101,6 +1102,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
           await messages.delete(second);
         } catch (error) {
           if (saved) throw new Error(`The earlier message was updated. The later message could not be removed: ${errorText(error)}`);
+          if (alreadyBeingSent(error)) { setQueueNotice('Already sent — messages were not merged.'); return; }
           throw error;
         } finally {
           await Promise.allSettled(holds.map(async ({ target }) => messages.experimental_releaseEditHold(target)));
@@ -1144,7 +1146,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       if ((status === 404 || status === 409 || alreadyBeingSent(e)) && editHold.current === target) {
         editHold.current = null;
         setQueueEdit(null);
-        if (alreadyBeingSent(e)) { setQueueError(''); setQueueVersion(n => n + 1); }
+        if (alreadyBeingSent(e)) { setQueueError(''); setQueueNotice('Already sent — your edit was not applied.'); setQueueVersion(n => n + 1); }
         else setQueueError(errorText(e));
       }
     }), editLease.current / 4);
@@ -1181,7 +1183,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
         reasoningLevel: row.reasoningLevel as QueueEdit['reasoningLevel'], serviceTier: row.serviceTier as QueueEdit['serviceTier'],
         permissionMode: row.permissionMode });
     } catch (e) {
-      if (alreadyBeingSent(e)) { setQueueError(''); setQueueVersion(n => n + 1); }
+      if (alreadyBeingSent(e)) { setQueueError(''); setQueueNotice('Already sent — cannot edit.'); setQueueVersion(n => n + 1); }
       else setQueueError(errorText(e));
     }
     finally { editOpening.current = false; }
@@ -1533,7 +1535,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const mobileHeader = selected && (mergedHeader ? <>{createPortal(headerTitle, toolbarTargets!.title!)}{createPortal(searchControls, toolbarTargets!.search!)}</> : <div ref={headerRef} className="sticky top-0 z-[2] flex items-center gap-2.5 border-b border-border-seam bg-background px-4 py-2"><Button size="sm" variant="ghost" className="min-[640px]:hidden" aria-label="Back" onClick={() => setSelected(undefined)}><Icon name="ArrowLeft" aria-hidden /></Button>{headerTitle}</div>);
   // The poll tick still refreshes scheduled labels even when the queue snapshot is identical.
   const scheduledLabelTick = scheduledQueue ? queueVersion : 0;
-  const queueCard = useMemo(() => (<QueueCard briefRowId={briefRowId} rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }).catch(ignoreDispatching))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }).catch(ignoreDispatching))} />), [briefRowId, scheduledLabelTick, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
+  const queueCard = useMemo(() => (<QueueCard reorderEpoch={reorderEpoch} scheduleEpoch={scheduleEpoch} briefRowId={briefRowId} rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }).catch(e => { setScheduleEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — send time did not change.'); else throw e; }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }).catch(e => { setReorderEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — order did not change.'); else throw e; }))} />), [reorderEpoch, scheduleEpoch, briefRowId, scheduledLabelTick, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
   // Activity uses display:none, so restore the offset before the first visible paint.
   const keptTop = useRef<number | null>(null);
   useLayoutEffect(() => {

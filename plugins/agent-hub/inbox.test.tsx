@@ -1261,6 +1261,26 @@ it('shows the scheduled time and changes it through the SDK', async () => {
   change(slot.getByLabelText('Send at'), { target:{ value:local } }); fireEvent.click(slot.getByRole('button', { name:'Schedule' }));
   await waitFor(() => expect(update).toHaveBeenCalledWith({ threadId:'thr_one', queuedMessageId:'q1', expectedUpdatedAt:7, sendAt:at.getTime() }));
 });
+it('reports when opening a queue edit races dispatch', async () => {
+  const row = { id:'q1', threadId:'thr_one', content:[{ type:'text', text:'Queued', mentions:[] }], updatedAt:7 };
+  const hold = vi.fn(async () => { throw Object.assign(new Error('HTTP 409: already being sent'), { status:409 }); });
+  const { slot, recipients } = setup({ queuedMessages:{ list: async () => [row], experimental_holdForEdit: hold } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'Edit queued message 1' }));
+  expect((await slot.findByText('Already sent — cannot edit.')).getAttribute('role')).toBe('status');
+});
+
+it('releases a scheduled row when its new time races dispatch', async () => {
+  const rows = [30, 60].map((minutes, i) => ({ id:`q${i}`, threadId:'thr_one', content:[{ type:'text', text:`row${i}`, mentions:[] }], updatedAt:7, state:'scheduled', sendAt:Date.now() + minutes * 60000 }));
+  const update = vi.fn(async () => { throw Object.assign(new Error('HTTP 409: already being sent'), { status:409 }); });
+  const { slot, recipients } = setup({ queuedMessages:{ list: async () => rows, update } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.keyDown(await slot.findByRole('button', { name:'Reorder queued message 2' }), { key:'ArrowUp' });
+  fireEvent.click(within(await slot.findByRole('dialog', { name:'Change send time' })).getByRole('button', { name:/^Yes/ }));
+  expect((await slot.findByText('Already sent — send time did not change.')).getAttribute('role')).toBe('status');
+  await waitFor(() => expect(slot.container.querySelector('[data-lifted]')).toBeNull());
+});
+
 it('reorders queued messages with keyboard neighbours', async () => {
   const rows = ['q1','q2','q3'].map(id => ({ id, threadId:'thr_one', content:[{ type:'text', text:id, mentions:[] }], updatedAt:7 }));
   const reorder = vi.fn(() => Promise.resolve(rows));
@@ -1269,6 +1289,82 @@ it('reorders queued messages with keyboard neighbours', async () => {
   await waitFor(() => expect(reorder).toHaveBeenCalledWith({ threadId:'thr_one', queuedMessageId:'q2', previousQueuedMessageId:null, nextQueuedMessageId:'q1' }));
   fireEvent.keyDown(slot.getByRole('button', { name:'Reorder queued message 2' }), { key:'ArrowDown' });
   await waitFor(() => expect(reorder).toHaveBeenCalledWith({ threadId:'thr_one', queuedMessageId:'q2', previousQueuedMessageId:'q3', nextQueuedMessageId:null }));
+});
+it('keeps pointer-dragged order through mid-flight polls and snaps back on 409 or error', async () => {
+  const makeRows = (ids: string[]) => ids.map(id => ({ id, threadId:'thr_one', content:[{ type:'text', text:id, mentions:[] }], updatedAt:7 }));
+  let serverRows = makeRows(['q1', 'q2']);
+  let resolveReorder!: (value: unknown) => void;
+  const list = vi.fn(() => Promise.resolve(serverRows));
+  const reorder = vi.fn(() => new Promise(resolve => { resolveReorder = resolve; }));
+  const { slot, recipients } = setup({ queuedMessages:{ list, reorder } });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('q1');
+  const order = () => Array.from(slot.container.querySelectorAll('[data-queue-row]')).map(el => el.getAttribute('data-queue-row'));
+  const dragDown = async () => {
+    const first = slot.container.querySelector('[data-queue-row="q1"]') as HTMLElement;
+    const second = slot.container.querySelector('[data-queue-row="q2"]') as HTMLElement;
+    const scrollBox = first.closest('.overflow-y-auto') as HTMLElement;
+    scrollBox.style.overflowY = 'auto';
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === second) return { top:40, bottom:80, left:0, right:200, width:200, height:40, x:0, y:40, toJSON() {} } as DOMRect;
+      if (this === scrollBox || this === document.documentElement) return { top:0, bottom:200, left:0, right:200, width:200, height:200, x:0, y:0, toJSON() {} } as DOMRect;
+      return { top:0, bottom:40, left:0, right:200, width:200, height:40, x:0, y:0, toJSON() {} } as DOMRect;
+    });
+    const handle = within(first).getByRole('button', { name:/^Reorder queued message/ });
+    try {
+      await act(async () => { fireEvent.pointerDown(handle, { pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 20 }); });
+      await act(async () => { fireEvent.pointerMove(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 26 }); await new Promise(r => setTimeout(r, 50)); });
+      await act(async () => { fireEvent.pointerMove(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 65 }); await new Promise(r => setTimeout(r, 50)); });
+      await act(async () => { fireEvent.pointerUp(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 65 }); await new Promise(r => setTimeout(r, 70)); });
+    } finally { rectSpy.mockRestore(); }
+  };
+
+  // (a) Mid-flight poll and stale first tick after successful reorder keep the dropped order.
+  await dragDown();
+  await waitFor(() => expect(order()).toEqual(['q2', 'q1']));
+  await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+  expect(order()).toEqual(['q2', 'q1']);
+  await act(async () => { resolveReorder(makeRows(['q2', 'q1'])); });
+  expect(order()).toEqual(['q2', 'q1']);
+});
+it('snaps pointer-dragged order back on 409 already-being-sent and on other reorder errors', async () => {
+  const rows = ['q1', 'q2'].map(id => ({ id, threadId:'thr_one', content:[{ type:'text', text:id, mentions:[] }], updatedAt:7 }));
+  const reorder = vi.fn()
+    .mockRejectedValueOnce(Object.assign(new Error('HTTP 409: Queued message is already being sent'), { status:409 }))
+    .mockRejectedValueOnce(new Error('HTTP 500: Internal error'));
+  const { slot, recipients } = setup({ queuedMessages:{ list: () => Promise.resolve(rows), reorder } });
+  fireEvent.click(await recipients.findByRole('option'));
+  await slot.findByText('q1');
+  const order = () => Array.from(slot.container.querySelectorAll('[data-queue-row]')).map(el => el.getAttribute('data-queue-row'));
+  const dragDown = async () => {
+    const first = slot.container.querySelector('[data-queue-row="q1"]') as HTMLElement;
+    const second = slot.container.querySelector('[data-queue-row="q2"]') as HTMLElement;
+    const scrollBox = first.closest('.overflow-y-auto') as HTMLElement;
+    scrollBox.style.overflowY = 'auto';
+    const rectSpy = vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      if (this === second) return { top:40, bottom:80, left:0, right:200, width:200, height:40, x:0, y:40, toJSON() {} } as DOMRect;
+      if (this === scrollBox || this === document.documentElement) return { top:0, bottom:200, left:0, right:200, width:200, height:200, x:0, y:0, toJSON() {} } as DOMRect;
+      return { top:0, bottom:40, left:0, right:200, width:200, height:40, x:0, y:0, toJSON() {} } as DOMRect;
+    });
+    const handle = within(first).getByRole('button', { name:/^Reorder queued message/ });
+    try {
+      await act(async () => { fireEvent.pointerDown(handle, { pointerId: 1, isPrimary: true, button: 0, clientX: 10, clientY: 20 }); });
+      await act(async () => { fireEvent.pointerMove(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 26 }); await new Promise(r => setTimeout(r, 50)); });
+      await act(async () => { fireEvent.pointerMove(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 65 }); await new Promise(r => setTimeout(r, 50)); });
+      await act(async () => { fireEvent.pointerUp(document, { pointerId: 1, isPrimary: true, clientX: 10, clientY: 65 }); await new Promise(r => setTimeout(r, 70)); });
+    } finally { rectSpy.mockRestore(); }
+  };
+
+  // (b) 409 "already being sent" with identical server ids reverts order and shows neutral status.
+  await dragDown();
+  await waitFor(() => expect(order()).toEqual(['q1', 'q2']));
+  expect((await slot.findByText('Already sent — order did not change.')).getAttribute('role')).toBe('status');
+  expect(slot.queryByRole('alert')).toBeNull();
+
+  // (c) Non-409 error also reverts order and shows alert.
+  await dragDown();
+  await waitFor(() => expect(order()).toEqual(['q1', 'q2']));
+  expect((await slot.findByRole('alert')).textContent).toContain('HTTP 500: Internal error');
 });
 it('lines scheduled messages up by send time and asks before moving one in time', async () => {
   const at = (minutes: number) => { const d = new Date(Date.now() + minutes * 60000); d.setSeconds(0, 0); return d.getTime(); };
@@ -2731,6 +2827,43 @@ describe('merging queued messages', () => {
     if (outcome === 'later-changed') {
       await waitFor(() => expect(slot.container.querySelector('[data-queue-row="late"]')?.textContent).toContain('Concurrent edit'));
     }
+  });
+
+  it('merges capacity-held messages including a quoted reply', async () => {
+    const waitingOn = { kind: 'plugin', pluginId: 'concurrency-limit', reason: 'Capacity' };
+    let rows = [{ ...earlier, waitingOn, content: [{ type: 'text', text: '> quoted\n\nReply', mentions: [] }] }, { ...later, waitingOn }];
+    const hold = vi.fn(async () => ({ leaseMs: 120_000 }));
+    const release = vi.fn(async () => ({}));
+    const update = vi.fn(async ({ input }: any) => { rows = rows.map(row => row.id === 'early' ? { ...row, content: input, updatedAt: 3 } : row); return rows[0]; });
+    const remove = vi.fn(async () => { rows = rows.filter(row => row.id !== 'late'); return {}; });
+    const { slot, recipients } = setup({ queuedMessages: { list: async () => rows, experimental_holdForEdit: hold, experimental_releaseEditHold: release, update, delete: remove } });
+    fireEvent.click(await recipients.findByRole('option'));
+    await merge(slot);
+    await waitFor(() => expect(remove).toHaveBeenCalledOnce());
+    expect(update).toHaveBeenCalledWith(expect.objectContaining({ expectedUpdatedAt: 1, input: [expect.objectContaining({ text: expect.stringContaining('> quoted\n\nReply') })] }));
+    expect(hold).toHaveBeenCalledTimes(2);
+  });
+
+  it('reports dispatch during merge and releases acquired holds without deleting', async () => {
+    const { slot, hold, release, update, remove } = await openQueue();
+    hold.mockRejectedValueOnce(Object.assign(new Error('HTTP 409: already being sent'), { status: 409 }));
+    await merge(slot);
+    expect((await slot.findByText('Already sent — messages were not merged.')).getAttribute('role')).toBe('status');
+    expect(update).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled(); expect(release).not.toHaveBeenCalled();
+
+    hold.mockResolvedValueOnce({ leaseMs: 120_000 }).mockRejectedValueOnce(Object.assign(new Error('HTTP 409: already being sent'), { status: 409 }));
+    await merge(slot);
+    expect((await slot.findByText('Already sent — messages were not merged.')).getAttribute('role')).toBe('status');
+    expect(release).toHaveBeenCalledExactlyOnceWith(first);
+    expect(update).not.toHaveBeenCalled(); expect(remove).not.toHaveBeenCalled();
+
+    release.mockClear();
+    hold.mockResolvedValue({ leaseMs: 120_000 });
+    update.mockRejectedValueOnce(Object.assign(new Error('HTTP 409: already being sent'), { status: 409 }));
+    await merge(slot);
+    expect((await slot.findByText('Already sent — messages were not merged.')).getAttribute('role')).toBe('status');
+    expect(release).toHaveBeenCalledTimes(2);
+    expect(remove).not.toHaveBeenCalled();
   });
 
   it('cannot merge while the inline editor is acquiring a hold', async () => {
