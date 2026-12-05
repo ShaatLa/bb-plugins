@@ -42,9 +42,27 @@ import { startManualPause } from "../pause/store";
 import { pausedBody, resumedBody } from "../pause/auto-comments";
 import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
 import { captureProject } from "./storage";
+import { saveTypePreparation } from "../active-limit/preparation";
+import { writeLimit } from "../active-limit/store";
 
 const harnesses: FakePluginHarness[] = [];
 const directories: string[] = [];
+
+it("keeps default archive bytes identical after local type preparation", async () => {
+  const source = await seed();
+  const out = join(await directory(), "archive");
+  const db = source.bb.storage.database();
+  writeLimit(db, source.project.id, 5, 0);
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const snapshot = async () => {
+    const files = ["project.json", ...(await readdir(join(out, "tasks"))).map((name) => `tasks/${name}`)];
+    return Promise.all(files.sort().map(async (name) => [name, await readFile(join(out, name), "utf8")]));
+  };
+  const before = await snapshot();
+  saveTypePreparation(db, { projectId: source.project.id, name: "Work", expectedLegacyRevision: 1, expectedPreparationRevision: 0 });
+  await exportProject(source.bb, source.store, source.project.id, out);
+  expect(await snapshot()).toEqual(before);
+});
 afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((h) => h.dispose()));
   await Promise.all(
@@ -3484,7 +3502,7 @@ describe("compact export of automatic pause comments", () => {
     comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
     // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
     db.exec("DROP TABLE auto_pause_comment_proof");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
     initializeTasksSchema(db);
     return { ...source, db, proven };
   }

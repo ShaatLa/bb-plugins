@@ -11,6 +11,7 @@ import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
 import { searchAttentionMarker } from "../steer";
+import { readTypePreparation, saveTypePreparation } from "./preparation";
 import { bindReservation, expireReservation, getLimit, listAudit, listProcessCards, recordAudit, resolveUnknown, setOverage, setProcessCard, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -40,6 +41,24 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
     if (!store.tasks.getProject(projectId)) throw new Error(`Project not found: ${projectId}`);
   };
   return {
+    getTypePreparation({ projectId }: { projectId: string }) {
+      requireProject(projectId);
+      const receipts = db.prepare<[string, string, string, string], { kind: string; id: string; taskId: string; state: string }>(`
+        SELECT 'reservation' AS kind, id, task_id AS taskId, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')
+        UNION ALL SELECT 'spawn gate', reservation_id, task_id, state FROM active_card_gate_attempts WHERE project_id=? AND state IN ('reserved','unknown','attachment_pending')
+        UNION ALL SELECT 'scheduled', id, task_id, state FROM scheduled_starts WHERE project_id=? AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
+        UNION ALL SELECT 'queue', id, task_id, state FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')
+        ORDER BY kind, id`).all(projectId, projectId, projectId, projectId);
+      return { preparation: readTypePreparation(db, projectId), receipts };
+    },
+    saveTypePreparation(input: { projectId: string; name: string; expectedLegacyRevision: number; expectedPreparationRevision: number; confirmSoleDefault: true }, context?: { experimental_caller: { kind: "client" } | { kind: "plugin"; pluginId: string } }) {
+      if (context?.experimental_caller.kind === "plugin") throw new Error("Type preparation is changed by the owner in project settings");
+      requireProject(input.projectId);
+      const before = readTypePreparation(db, input.projectId);
+      const saved = saveTypePreparation(db, input);
+      if (saved.revision !== before?.revision) publishProjectsChanged(bb, input.projectId);
+      return saved;
+    },
     async getActiveCardLimit({ projectId }: { projectId: string }) {
       requireProject(projectId);
       const { facts, verified } = await readWorkFacts(bb, store, projectId);

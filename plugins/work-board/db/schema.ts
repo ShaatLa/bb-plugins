@@ -1898,6 +1898,17 @@ export const MIGRATIONS = [
     )`);
     seedAutoPauseProof(db);
   },
+  // Local preparation only. Admission continues to read the legacy limit until a later cutover.
+  `CREATE TABLE card_type_preparations (
+     project_id TEXT PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+     type_id TEXT NOT NULL UNIQUE,
+     name TEXT NOT NULL,
+     legacy_limit INTEGER,
+     legacy_revision INTEGER NOT NULL,
+     revision INTEGER NOT NULL,
+     exemptions TEXT NOT NULL CHECK (exemptions = 'none'),
+     updated_at TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

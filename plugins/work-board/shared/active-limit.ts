@@ -14,7 +14,18 @@ const holderSchema = z.object({
   reservation: z.enum(["reserved", "unknown"]).optional(), reservationId: z.string().optional(),
 }).strict();
 
+const preparationSchema = z.object({ projectId: ulid, typeId: z.string().uuid(), name: z.string(), legacyLimit: activeCardLimitSchema,
+  legacyRevision: z.number().int().min(0), revision: z.number().int().min(1), exemptions: z.literal("none"), updatedAt: z.string() }).strict();
+
 export const activeLimitMethods = {
+  getTypePreparation: {
+    input: z.object({ projectId: ulid }).strict(),
+    output: z.object({ preparation: preparationSchema.nullable(), receipts: z.array(z.object({ kind: z.string(), id: z.string(), taskId: z.string(), state: z.string() }).strict()) }).strict(),
+  },
+  saveTypePreparation: {
+    input: z.object({ projectId: ulid, name: z.string(), expectedLegacyRevision: z.number().int().min(0), expectedPreparationRevision: z.number().int().min(0), confirmSoleDefault: z.literal(true) }).strict(),
+    output: preparationSchema,
+  },
   getActiveCardLimit: {
     input: z.object({ projectId: ulid }).strict(),
     output: z.object({
