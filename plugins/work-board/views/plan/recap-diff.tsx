@@ -2,6 +2,8 @@ import { useState } from "react";
 import type { RecapDiffPart } from "../../shared/recap-diff.js";
 import { NO_ANCHOR_ATTR } from "./anchors.js";
 import { WorkBoardMarkdown } from "../../components/markdown-links";
+import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 
 /** Content that is on screen but not text of the current Recap: removed passages, labels, glyphs and controls. Never quoted, matched or highlighted. */
@@ -34,13 +36,17 @@ function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index:
     return (
       <div {...{ [PART_ATTR]: index }} data-testid="recap-same" className="px-2 text-muted-foreground">
         <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
-        {open && part.blocks > CONTEXT_BLOCKS ? <button {...NO_ANCHOR} type="button" aria-expanded disabled={forceOpen} className="text-xs underline" onClick={() => setOpen(false)}>Hide unchanged text</button> : null}
+        {open && part.blocks > CONTEXT_BLOCKS ? <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" aria-expanded disabled={forceOpen} className="h-6 px-2 text-xs" onClick={() => setOpen(false)}>
+          <Icon name="ChevronUp" aria-hidden className="size-3" />
+          Hide unchanged text
+        </Button> : null}
       </div>
     );
   return (
-    <button {...NO_ANCHOR} type="button" data-testid="recap-collapsed" aria-expanded={false} className="w-full rounded-sm border border-dashed border-border px-2 py-1 text-left text-xs text-muted-foreground hover:bg-muted/50" onClick={() => setOpen(true)}>
+    <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" data-testid="recap-collapsed" aria-expanded={false} className="h-6 px-2 text-xs" onClick={() => setOpen(true)}>
+      <Icon name="ChevronDown" aria-hidden className="size-3" />
       {`Show ${part.blocks} unchanged blocks`}
-    </button>
+    </Button>
   );
 }
 

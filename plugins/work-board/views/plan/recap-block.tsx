@@ -24,15 +24,15 @@ export function undeliveredMessage(delivery: SendDelivery): string | null {
   return null;
 }
 
-/** The states of the owner's decision on the current Recap revision; `Changed since you approved it` covers a Recap that was set again after he approved an earlier one. */
+/** The states of the owner's decision on the current Overview revision. */
 export function recapStateLabel(recap: PlanRecap): string {
   const current = recap.changesRequested?.revision === recap.revision;
   if (current) return `Changes needed${recap.changesRequested?.at ? ` · ${formatRelativeTime(recap.changesRequested.at, Date.now())}` : ""}`;
   if (recap.refreshRequired) return "Being refreshed after a scope change";
   if (recap.approved) return `${recap.approvalRequired ? "Approved" : "Read"} by ${recap.acknowledgedBy} · ${recap.acknowledgedAt ? formatRelativeTime(recap.acknowledgedAt, Date.now()) : ""}`;
   return recap.approvalRequired
-    ? (recap.acknowledgedAt ? "Changed since you approved it" : "Not approved yet")
-    : (recap.acknowledgedAt ? "Changed since you read it" : "Not read yet");
+    ? (recap.acknowledgedAt ? "Updated after approval" : "Not approved yet")
+    : (recap.acknowledgedAt ? "Updated after review" : "Not read yet");
 }
 
 /**
@@ -116,8 +116,8 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   ) : null;
   const toggle = changed ? (
     <div className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
-      <span data-testid="recap-diff-label">{full ? `Full text of r${recap.revision}` : `Changes since r${recap.baselineRevision}`}</span>
-      <button type="button" aria-pressed={full} className="underline" onClick={() => setFull((value) => !value)}>{full ? "Show changes" : "Show full text"}</button>
+      <span data-testid="recap-diff-label">{full ? `Full text of r${recap.revision}` : `Compared with r${recap.baselineRevision}`}</span>
+      <Button type="button" size="sm" variant="outline" className="h-6 px-2 text-xs" onClick={() => setFull((value) => !value)}>{full ? "Show comparison" : "Show full text"}</Button>
     </div>
   ) : null;
   const objection = recap.changesRequested?.revision === recap.revision ? recap.changesRequested : null;

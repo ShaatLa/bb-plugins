@@ -120,7 +120,7 @@ describe("Overview block", () => {
     expect((await block(other)).getByTestId("recap-badge").textContent).toBe("Read");
   });
 
-  it("says Changed since you read it when the Overview is set again, and stays open with the button", async () => {
+  it("shows that the updated Overview is awaiting review, and stays open with the button", async () => {
     const host = await strictHost();
     expect(host.plans.acknowledgeRecap(host.task.id, 1, { kind: "person", threadId: null, name: "You" })).toMatchObject({ changed: true });
     const slot = card(host);
@@ -131,7 +131,7 @@ describe("Overview block", () => {
     await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toMatch(/^Read by You · /));
     host.plans.setRecap(host.task.id, "You get two tables.", AGENT);
     await refresh(slot, host);
-    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toBe("Changed since you read it"));
+    await waitFor(async () => expect((await block(slot)).getByTestId("recap-state").textContent).toBe("Updated after review"));
     const recap = await block(slot);
     await recap.findByText("You get two tables.");
     expect(recap.queryByTestId("recap-badge")).toBeNull();
@@ -236,7 +236,7 @@ describe("Overview diff", () => {
     const host = await changed();
     const recap = await block(open(host));
     await recap.findByTestId("recap-diff");
-    expect(recap.getByTestId("recap-diff-label").textContent).toBe("Changes since r1");
+    expect(recap.getByTestId("recap-diff-label").textContent).toBe("Compared with r1");
     const removed = recap.getByTestId("recap-removed");
     const added = recap.getByTestId("recap-added");
     expect(removed.tagName).toBe("DEL");
@@ -251,7 +251,10 @@ describe("Overview diff", () => {
     const folded = recap.getByRole("button", { name: /Show \d+ unchanged blocks/ });
     expect(folded.getAttribute("aria-expanded")).toBe("false");
     fireEvent.click(folded);
-    await recap.findByText("Hide unchanged text");
+    const hide = await recap.findByRole("button", { name: "Hide unchanged text" });
+    expect(hide.getAttribute("aria-expanded")).toBe("true");
+    fireEvent.click(hide);
+    expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ }).getAttribute("aria-expanded")).toBe("false");
   });
 
   it("toggles to the full current text without changing what Approve sends", async () => {
