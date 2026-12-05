@@ -10,7 +10,12 @@ import { ANCHOR_CONTEXT, buildAnchor, fold, type TextAnchor, type TextSpan } fro
  * plain text, so it is never quoted, never matched and never highlighted, and a selection that reaches into it makes no note.
  */
 export const NO_ANCHOR_ATTR = "data-wb-no-anchor";
-const noAnchor = (node: Node) => node.parentElement?.closest(`[${NO_ANCHOR_ATTR}]`) != null;
+/** Inside a word-diffed block: a deleted run, and the label of an added run. A selection of current text may span them; its endpoints may not be in them. */
+export const INLINE_REMOVED_ATTR = "data-recap-inline-removed";
+export const INLINE_LABEL_ATTR = "data-recap-inline-label";
+const INLINE = `[${INLINE_REMOVED_ATTR}],[${INLINE_LABEL_ATTR}]`;
+/** Whether a node is, or is inside, no-anchor content. An element endpoint of a range (a container with an offset) is its own start of the lookup. */
+const noAnchor = (node: Node) => (node.nodeType === Node.ELEMENT_NODE ? (node as Element) : node.parentElement)?.closest(`[${NO_ANCHOR_ATTR}]`) != null;
 
 /** The text nodes of `root` in document order; their concatenation is the plain text of the body. */
 export function textNodesOf(root: Node): Text[] {
@@ -21,8 +26,11 @@ export function textNodesOf(root: Node): Text[] {
 }
 
 /** Whether a range reaches into content that is not document text (see `NO_ANCHOR_ATTR`). */
-export function rangeTouchesNoAnchor(root: Element, range: Range): boolean {
-  for (const element of root.querySelectorAll(`[${NO_ANCHOR_ATTR}]`)) if (range.intersectsNode(element)) return true;
+export function rangeTouchesNoAnchor(root: Element, range: Range, allowInlineRemoved = false): boolean {
+  for (const element of root.querySelectorAll(`[${NO_ANCHOR_ATTR}]`)) {
+    if (allowInlineRemoved && element.closest(INLINE)) continue;
+    if (range.intersectsNode(element)) return true;
+  }
   return noAnchor(range.startContainer) || noAnchor(range.endContainer);
 }
 
@@ -66,9 +74,9 @@ export interface SelectionAnchor {
 }
 
 /** The anchor of a selection made inside `root`; null when it reaches outside, is collapsed or blank. */
-export function anchorOfRange(root: Element, range: Range, elements: readonly (Element | null)[], headings: readonly PlanHeading[]): SelectionAnchor | null {
+export function anchorOfRange(root: Element, range: Range, elements: readonly (Element | null)[], headings: readonly PlanHeading[], allowInlineRemoved = false): SelectionAnchor | null {
   if (range.collapsed || !root.contains(range.startContainer) || !root.contains(range.endContainer)) return null;
-  if (rangeTouchesNoAnchor(root, range)) return null;
+  if (rangeTouchesNoAnchor(root, range, allowInlineRemoved)) return null;
   const start = textOffsetOf(root, range.startContainer, range.startOffset);
   const end = textOffsetOf(root, range.endContainer, range.endOffset);
   if (start === null || end === null) return null;

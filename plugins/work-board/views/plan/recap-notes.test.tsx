@@ -7,6 +7,7 @@ import type { RecapNote } from "../../shared/contract";
 import { createPlanStore } from "../../plans/store";
 import { createRecapNoteStore } from "../../plans/recap-notes";
 import { orderRecapNotes } from "../../shared/recap-notes";
+import { textNodesOf } from "./anchors";
 import { AGENT, setupPlanHost } from "./test-setup";
 
 window.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
@@ -436,11 +437,100 @@ describe("notes on the Overview diff", () => {
     const recap = await recapOf(slot);
     await recap.findByTestId("recap-diff");
     // Twice in the Recap, once on screen: the context of its own sentence tells it apart, and that context is what is kept.
-    select(slot, "see the glossary", '[data-testid="recap-added"]');
+    select(slot, "see the glossary", '[data-testid="recap-mixed"]');
     fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(stored(host)).toHaveLength(1));
     expect(stored(host)[0]).toMatchObject({ exact: "see the glossary", prefix: "You get two tables; ", suffix: expect.stringMatching(/^\.\s*Out of scope: the UI/) });
     expect(orderRecapNotes(stored(host), first.replace("one table", "two tables"))[0]!.placement).toBe("anchored");
+  });
+});
+
+describe("notes on a word-diffed Overview block", () => {
+  const OWNER = { kind: "person" as const, threadId: null, name: "You" };
+  const REST = "\n\nOut of scope: the UI.\n\nAssumption: the data is small.\n\nLater: more tables.\n\nRisk: none known.";
+  const FIRST = `Nightly jobs rebuild the search index once the queue is empty.${REST}`;
+  const SECOND = FIRST.replace("empty", "drained");
+  const painted = new Map<string, Range[]>();
+  const normal = () => [...painted].find(([name]) => name.startsWith("wb-recap-note-") && !name.startsWith("wb-recap-note-active-"))?.[1].map((range) => range.toString());
+
+  async function changed(first = FIRST, second = SECOND) {
+    painted.clear();
+    vi.stubGlobal("Highlight", class { ranges: Range[]; constructor(...ranges: Range[]) { this.ranges = ranges; } });
+    vi.stubGlobal("CSS", { highlights: { set: (name: string, value: { ranges: Range[] }) => painted.set(name, value.ranges), delete: (name: string) => painted.delete(name) } });
+    const host = await strictHost();
+    host.plans.setRecap(host.task.id, first, AGENT);
+    host.plans.acknowledgeRecap(host.task.id, 2, OWNER);
+    host.plans.setRecap(host.task.id, second, AGENT);
+    return host;
+  }
+  const rangeFrom = (slot: { container: HTMLElement }, from: [string, number], to: [string, number]) => {
+    const root = slot.container.querySelector('[data-testid="recap-block"]')!;
+    const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
+    const nodes: Text[] = [];
+    for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) nodes.push(node);
+    const start = nodes.find((node) => node.data.includes(from[0]))!, end = nodes.find((node) => node.data.includes(to[0]))!;
+    const range = document.createRange();
+    range.setStart(start, start.data.indexOf(from[0]) + from[1]);
+    range.setEnd(end, end.data.indexOf(to[0]) + to[1]);
+    window.getSelection()!.removeAllRanges();
+    window.getSelection()!.addRange(range);
+    act(() => void document.dispatchEvent(new Event("selectionchange")));
+  };
+  const toolbar = (slot: ReturnType<typeof card>) => slot.queryByRole("toolbar", { name: "Note on selection" });
+
+  it("quotes the current text across a deleted word, and refuses a selection that starts or ends inside it", async () => {
+    const host = await changed();
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    const mixed = await recap.findByTestId("recap-mixed");
+    expect(mixed.querySelector("del")!.textContent).toBe("Removed: empty");
+    // Inside the deleted word, at either end.
+    select(slot, "empty");
+    expect(toolbar(slot)).toBeNull();
+    rangeFrom(slot, ["once the queue is ", 0], ["empty", 3]);
+    expect(toolbar(slot)).toBeNull();
+    rangeFrom(slot, ["empty", 1], ["drained", 3]);
+    expect(toolbar(slot)).toBeNull();
+    // The old block's label and a rest of the page are not text either.
+    rangeFrom(slot, ["once the queue is ", 0], ["Out of scope", 0]);
+    expect(toolbar(slot)).toBeNull();
+    // Current text on both ends, the deleted word between them.
+    rangeFrom(slot, ["once the queue is ", 0], ["drained", 7]);
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Comment" }));
+    const dialog = await slot.findByRole("dialog", { name: "Add note" });
+    expect(within(dialog).getByText("“once the queue is drained”")).toBeTruthy();
+    fireEvent.change(within(dialog).getByRole("textbox", { name: "Note" }), { target: { value: "Why drained?" } });
+    fireEvent.click(within(dialog).getByRole("button", { name: "Add note" }));
+    await waitFor(() => expect(stored(host)).toHaveLength(1));
+    expect(stored(host)[0]).toMatchObject({ exact: "once the queue is drained", madeOnRevision: 3, state: "draft" });
+    expect(orderRecapNotes(stored(host), SECOND)[0]!.placement).toBe("anchored");
+  });
+
+  it("quotes the current text with single spaces across a deleted word and its surrounding whitespace", async () => {
+    const current = `Nightly jobs rebuild the search index once the queue is empty.${REST}`;
+    const host = await changed(current.replace("the search", "the old search"), current);
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    const mixed = await recap.findByTestId("recap-mixed");
+    expect(mixed.querySelector("del")!.textContent).toMatch(/old/);
+    expect(textNodesOf(mixed).map((node) => node.data).join("")).toBe("Nightly jobs rebuild the search index once the queue is empty.");
+    rangeFrom(slot, ["rebuild the", 8], ["search index", 12]);
+    fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
+    await waitFor(() => expect(stored(host)).toHaveLength(1));
+    expect(stored(host)[0]).toMatchObject({ exact: "the search index", kind: "remove" });
+  });
+
+  it("highlights an existing note on the current words only, around the deleted one, and again on the full text", async () => {
+    const host = await changed();
+    host.notes.create({ taskId: host.task.id, kind: "comment", exact: "once the queue is drained", prefix: "index ", suffix: ".", revision: 3, body: "Why?", authorName: "You" });
+    const slot = card(host);
+    const recap = await recapOf(slot);
+    await recap.findByTestId("recap-mixed");
+    await waitFor(() => expect(normal()).toEqual(["once the queue is ", "drained"]));
+    fireEvent.click(await recap.findByRole("button", { name: "Show full text" }));
+    await waitFor(() => expect(normal()).toEqual(["once the queue is drained"]));
+    fireEvent.click(await recap.findByRole("button", { name: "Show comparison" }));
+    await waitFor(() => expect(normal()).toEqual(["once the queue is ", "drained"]));
   });
 });
 

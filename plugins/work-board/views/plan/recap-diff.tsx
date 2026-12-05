@@ -1,6 +1,6 @@
 import { useState } from "react";
-import type { RecapDiffPart } from "../../shared/recap-diff.js";
-import { NO_ANCHOR_ATTR } from "./anchors.js";
+import { recapRenderText, type RecapDiffPart } from "../../shared/recap-diff.js";
+import { INLINE_LABEL_ATTR, INLINE_REMOVED_ATTR, NO_ANCHOR_ATTR } from "./anchors.js";
 import { WorkBoardMarkdown } from "../../components/markdown-links";
 import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
@@ -12,6 +12,18 @@ const NO_ANCHOR = { [NO_ANCHOR_ATTR]: "" };
 export const PART_ATTR = "data-recap-part";
 const MARKDOWN = "text-sm [overflow-wrap:anywhere] [&_:is(h1,h2,h3,h4,h5,h6)]:text-sm";
 
+/** A rewritten block shown once: removed words struck through, added words underlined, the rest plain. Its element holds the current block's text. */
+function MixedPart({ part, index }: { part: RecapDiffPart; index: number }) {
+  const content = part.runs?.map((run, i) => run.kind === "same" ? <span key={i}>{run.text}</span> : run.kind === "removed"
+    ? <del key={i} {...NO_ANCHOR} {...{ [INLINE_REMOVED_ATTR]: "" }} className="line-through decoration-destructive/70"><span {...NO_ANCHOR} {...{ [INLINE_LABEL_ATTR]: "" }} className="sr-only">Removed: </span>{run.text}</del>
+    : <ins key={i} className="underline decoration-success/70 underline-offset-2"><span {...NO_ANCHOR} {...{ [INLINE_LABEL_ATTR]: "" }} className="sr-only">Added: </span>{run.text}</ins>);
+  const syntax = part.syntax!;
+  const block = syntax.kind === "heading" ? (() => { const Tag = `h${syntax.level}` as "h1"; return <Tag className="font-semibold">{content}</Tag>; })()
+    : syntax.kind === "unordered" ? <ul className="list-disc pl-5"><li>{content}</li></ul>
+    : syntax.kind === "ordered" ? <ol start={syntax.start} className="list-decimal pl-5"><li>{content}</li></ol> : <p>{content}</p>;
+  return <div {...{ [PART_ATTR]: index }} data-testid="recap-mixed" className={cn(MARKDOWN, "rounded-sm border-l-2 border-primary/40 px-2 py-1")}>{block}</div>;
+}
+
 /** One changed part. Marked by a glyph, a text label for assistive technology and the strike-through or underline of its element, never by color alone. */
 function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
   const added = part.kind === "added";
@@ -21,7 +33,7 @@ function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
       <span {...NO_ANCHOR} aria-hidden className="shrink-0 select-none font-mono text-xs font-semibold">{added ? "+" : "−"}</span>
       <span {...NO_ANCHOR} className="sr-only">{added ? "Added:" : "Removed:"}</span>
       <div {...{ [PART_ATTR]: index }} className={cn("min-w-0 flex-1", added ? "[&_*]:underline [&_*]:decoration-success/60 [&_*]:underline-offset-2" : "[&_*]:line-through")}>
-        <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
+        <WorkBoardMarkdown content={recapRenderText(part)} className={MARKDOWN} />
       </div>
     </Tag>
   );
@@ -47,7 +59,7 @@ function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index:
         </Button>
         {/* Size the text at the open width throughout the transition. A closing passage is immediately unavailable to notes and selection. */}
         <div {...(open ? { [PART_ATTR]: index } : NO_ANCHOR)} data-testid={open ? "recap-same" : undefined} aria-hidden={!open || undefined} inert={!open} className="min-h-0 overflow-hidden [contain:inline-size]">
-          <WorkBoardMarkdown content={part.text} className={cn(MARKDOWN, "w-[calc(100cqw-2px)] px-2 pb-2 pt-2 text-muted-foreground")} />
+          <WorkBoardMarkdown content={recapRenderText(part)} className={cn(MARKDOWN, "w-[calc(100cqw-2px)] px-2 pb-2 pt-2 text-muted-foreground")} />
         </div>
       </div>
     </div>
@@ -61,7 +73,7 @@ function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index:
 export function RecapDiff({ parts, openParts }: { parts: readonly RecapDiffPart[]; openParts?: ReadonlySet<number> }) {
   return (
     <div data-testid="recap-diff" className="flex flex-col [&>*+*]:mt-1 [&>*+[data-recap-fold]]:mt-4 [&>[data-recap-fold]+*]:mt-4">
-      {parts.map((part, index) => (part.kind === "same" ? <UnchangedPart key={index} part={part} index={index} forceOpen={openParts?.has(index) ?? false} /> : <ChangedPart key={index} part={part} index={index} />))}
+      {parts.map((part, index) => (part.kind === "same" ? <UnchangedPart key={index} part={part} index={index} forceOpen={openParts?.has(index) ?? false} /> : part.kind === "mixed" ? <MixedPart key={index} part={part} index={index} /> : <ChangedPart key={index} part={part} index={index} />))}
     </div>
   );
 }

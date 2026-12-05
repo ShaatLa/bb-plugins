@@ -16,11 +16,11 @@ export interface Selected extends SelectionAnchor {
 const emptyRect = { left: 0, top: 0, width: 0, bottom: 0 };
 
 /** The anchor of the current document selection when it lies inside `root`. */
-function currentSelection(root: Element, elements: readonly (Element | null)[], headings: readonly PlanHeading[]): Selected | null {
+function currentSelection(root: Element, elements: readonly (Element | null)[], headings: readonly PlanHeading[], allowInlineRemoved: boolean): Selected | null {
   const selection = root.ownerDocument.getSelection();
   if (!selection || selection.rangeCount === 0 || selection.isCollapsed) return null;
   const range = selection.getRangeAt(0);
-  const found = anchorOfRange(root, range, elements, headings);
+  const found = anchorOfRange(root, range, elements, headings, allowInlineRemoved);
   if (!found) return null;
   // jsdom has no layout; a range there reports no rectangle.
   const rect = typeof range.getBoundingClientRect === "function" ? range.getBoundingClientRect() : emptyRect;
@@ -31,7 +31,7 @@ function currentSelection(root: Element, elements: readonly (Element | null)[], 
  * Follows the text selection inside the plan body. While the pointer is down (a drag in progress) nothing is reported,
  * so the toolbar appears when the selection is complete.
  */
-export function useBodySelection(root: RefObject<HTMLElement | null>, enabled: boolean, elements: readonly (Element | null)[], headings: readonly PlanHeading[]): [Selected | null, () => void] {
+export function useBodySelection(root: RefObject<HTMLElement | null>, enabled: boolean, elements: readonly (Element | null)[], headings: readonly PlanHeading[], allowInlineRemoved = false): [Selected | null, () => void] {
   const [selected, setSelected] = useState<Selected | null>(null);
   const latest = useRef({ elements, headings });
   latest.current = { elements, headings };
@@ -43,7 +43,7 @@ export function useBodySelection(root: RefObject<HTMLElement | null>, enabled: b
     let dragging = false;
     const update = () => {
       const element = root.current;
-      setSelected(element && !dragging ? currentSelection(element, latest.current.elements, latest.current.headings) : null);
+      setSelected(element && !dragging ? currentSelection(element, latest.current.elements, latest.current.headings, allowInlineRemoved) : null);
     };
     const down = (event: Event) => {
       if (root.current?.contains(event.target as Node)) dragging = true;
@@ -65,7 +65,7 @@ export function useBodySelection(root: RefObject<HTMLElement | null>, enabled: b
       window.removeEventListener("scroll", update, true);
       window.removeEventListener("resize", update);
     };
-  }, [root, enabled]);
+  }, [root, enabled, allowInlineRemoved]);
   return [selected, () => setSelected(null)];
 }
 

@@ -298,6 +298,80 @@ describe("Overview diff", () => {
     },
   );
 
+  it("pairs five reworded paragraphs old then new", async () => {
+    const old = ["The team ships the report every Monday morning after review.", "Our server stores each upload in the shared archive for thirty days.", "Nightly jobs rebuild the search index once the queue is empty.", "Support answers the most common questions within one business day.", "Owners approve every budget change before the quarter starts."];
+    const current = ["Every Monday the report goes out once the team finishes review.", "Each upload stays for thirty days in the archive our server shares.", "Once the queue is empty the search index gets rebuilt by nightly jobs.", "Within one business day support replies to the questions people ask most.", "Before the quarter starts every budget change needs approval from owners."];
+    const host = await strictHost({ recap: old.join("\n\n") });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, current.join("\n\n"), AGENT);
+    const recap = await block(card(host));
+    await recap.findByTestId("recap-diff");
+    const shown = [...recap.getByTestId("recap-diff").children].map((element) => `${element.tagName}:${element.textContent}`);
+    expect(shown).toHaveLength(10);
+    shown.forEach((text, i) => {
+      expect(text.startsWith(i % 2 ? "INS:" : "DEL:")).toBe(true);
+      expect(text).toContain((i % 2 ? current : old)[i >> 1]!);
+    });
+    expect(recap.queryByTestId("recap-mixed")).toBeNull();
+  });
+
+  it("shows a light edit as one block with struck and underlined words", async () => {
+    const text = "Nightly jobs rebuild the search index once the queue is empty.";
+    const host = await strictHost({ recap: text });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, text.replace("empty", "drained"), AGENT);
+    const recap = await block(card(host));
+    const light = await recap.findByTestId("recap-mixed");
+    expect(light.querySelector("del")!.textContent).toBe("Removed: empty");
+    expect(light.querySelector("ins")!.textContent).toBe("Added: drained");
+    expect(light.textContent).toBe("Nightly jobs rebuild the search index once the queue is Removed: emptyAdded: drained.");
+    expect(light.querySelector("del")!.className).toContain("line-through");
+    expect(light.querySelector("ins")!.className).toContain("underline");
+  });
+
+  it("renders a light edit of a heading or list item with its own element", async () => {
+    const host = await strictHost({ recap: "# Overview\n\n- Check the release notes today\n\n## Release notes for week one" });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, "# Overview\n\n- Check the release notes tomorrow\n\n## Release notes for week two", AGENT);
+    const recap = await block(card(host));
+    const mixed = await recap.findAllByTestId("recap-mixed");
+    expect(mixed.map((element) => element.firstElementChild!.tagName)).toEqual(["UL", "H2"]);
+    expect(mixed[0]!.querySelector("li ins")!.textContent).toBe("Added: tomorrow");
+  });
+
+  it("numbers rewritten items of a Markdown list written with 1. each by their place in the list", async () => {
+    const item = (word: string) => `1. Check the release notes ${word} before the meeting starts`;
+    const host = await strictHost({ recap: ["one", "two", "three"].map(item).join("\n") });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, ["uno", "dos", "tres"].map(item).join("\n"), AGENT);
+    const recap = await block(card(host));
+    const lists = (await recap.findAllByTestId("recap-mixed")).map((element) => element.querySelector("ol")!);
+    expect(lists.map((list) => list.start)).toEqual([1, 2, 3]);
+    expect(lists.map((list) => list.querySelector("li ins")!.textContent)).toEqual(["Added: uno", "Added: dos", "Added: tres"]);
+  });
+
+  it("keeps the list number of a fragment revealed from a fold, and of an added or heavily rewritten item", async () => {
+    const item = (word: string) => `1. Check the release notes ${word} before the meeting starts`;
+    const host = await strictHost({ recap: [item("one"), item("two"), item("three")].join("\n") });
+    host.plans.acknowledgeRecap(host.task.id, 1, OWNER);
+    host.plans.setRecap(host.task.id, [item("one"), item("twice"), item("three")].join("\n"), AGENT);
+    const slot = card(host);
+    const recap = await block(slot);
+    await recap.findByTestId("recap-mixed");
+    const toggles = recap.getAllByRole("button", { name: /Show 1 unchanged block/ });
+    toggles.forEach((toggle) => fireEvent.click(toggle));
+    // The test Markdown is a stub that shows the source it is given: each fragment is handed the number of its own place in the list.
+    const shown = () => recap.getAllByTestId("bb-markdown").map((element) => /^\d+/.exec(element.textContent!)![0]);
+    expect(shown()).toEqual(["1", "3"]);
+    expect([...recap.getByTestId("recap-diff").querySelectorAll("ol")].map((list) => list.start)).toEqual([2]);
+    // The same for an old/new pair and an added item.
+    host.plans.setRecap(host.task.id, [item("one"), "1. Quick brown foxes jump over lazy dogs", item("three"), item("four")].join("\n"), AGENT);
+    await refresh(slot, host);
+    await waitFor(() => expect(recap.queryByTestId("recap-mixed")).toBeNull());
+    recap.getAllByRole("button", { name: /Show \d+ unchanged blocks?/ }).forEach((toggle) => fireEvent.click(toggle));
+    expect(shown()).toEqual(["1", "2", "2", "3", "4"]);
+  });
+
   it("toggles to the full current text without changing what Approve sends", async () => {
     const host = await changed();
     const slot = card(host);

@@ -15,6 +15,31 @@ const headings = parseHeadings("# Plan\n\nIntro text.\n\n## Steps\n\n- first\n\n
 const elementsOf = (root: Element) => [...root.querySelectorAll("h1,h2,h3")];
 
 describe("DOM anchoring", () => {
+  it("quotes current text across an inline deletion but refuses endpoints inside it", () => {
+    const root = render('<p>Keep <del data-wb-no-anchor data-recap-inline-removed>old </del><ins>new </ins>words.</p>');
+    const p = root.querySelector("p")!, deleted = root.querySelector("del")!.firstChild!;
+    const range = document.createRange();
+    range.setStart(p.firstChild!, 0); range.setEnd(p.lastChild!, 6);
+    expect(anchorOfRange(root, range, [], [], true)?.anchor.exact).toBe("Keep new words.");
+    expect(anchorOfRange(root, range, [], [])).toBeNull();
+    range.setStart(deleted, 0);
+    expect(anchorOfRange(root, range, [], [], true)).toBeNull();
+    range.setStart(p.firstChild!, 0); range.setEnd(deleted, 2);
+    expect(anchorOfRange(root, range, [], [], true)).toBeNull();
+  });
+  it("refuses an element-node endpoint that is, or lies in, a deleted run or a label, yet still spans one between current text", () => {
+    const root = render('<p>Keep <del data-wb-no-anchor data-recap-inline-removed><span data-wb-no-anchor data-recap-inline-label>Removed: </span>old </del><ins><span data-wb-no-anchor data-recap-inline-label>Added: </span>new </ins>words.</p>');
+    const p = root.querySelector("p")!, del = root.querySelector("del")!, label = del.querySelector("span")!;
+    const quote = (setup: (range: Range) => void, allow = true) => { const range = document.createRange(); setup(range); return anchorOfRange(root, range, [], [], allow); };
+    const current = quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(p.lastChild!, 6); });
+    expect(current?.anchor.exact).toBe("Keep new words.");
+    expect(quote((range) => { range.setStart(del, 0); range.setEnd(p.lastChild!, 6); })).toBeNull();
+    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(del, 1); })).toBeNull();
+    expect(quote((range) => { range.setStart(label, 0); range.setEnd(p.lastChild!, 6); })).toBeNull();
+    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(label, 1); })).toBeNull();
+    expect(quote((range) => { range.setStart(p, 1); range.setEnd(p, 2); })).toBeNull();
+    expect(quote((range) => { range.setStart(p.firstChild!, 0); range.setEnd(del, 1); }, false)).toBeNull();
+  });
   it("measures offsets in the plain text, for text points and for points between elements", () => {
     const root = render(HTML);
     expect(textOf(root)).toBe("PlanIntro text.Stepsfirst bold stepsecond stepRollbackDrop the table.");
