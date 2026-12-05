@@ -66,7 +66,7 @@ const stored = (host: Host) => host.notes.list(host.task.id).notes as RecapNote[
 
 describe("notes on the Overview", () => {
   for (const [name, open] of [["Plan card", card], ["Plan tab", tab]] as const) {
-    it(`leaves a comment on a selection in the ${name} and blocks Approve until the draft is gone`, async () => {
+    it(`leaves a comment on a selection in the ${name} and hides Approve until the draft is gone`, async () => {
       const host = await strictHost();
       const slot = open(host);
       const recap = await recapOf(slot);
@@ -87,7 +87,8 @@ describe("notes on the Overview", () => {
       expect(within(item).queryByText("Unanchored")).toBeNull();
       expect(stored(host)[0]).toMatchObject({ kind: "comment", exact: "one table", madeOnRevision: 1, state: "draft", body: "Why only one?" });
       // Approving is refused while a draft is unsent, in the UI and (see the store tests) in the RPC.
-      await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
+      expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
+      expect(recap.getByRole("button", { name: "Changes needed · 1 note" })).toHaveProperty("disabled", false);
       expect(recap.getByText(/1 draft note not sent yet/).textContent).toMatch(/send it with Changes needed or delete it before approving/);
       fireEvent.click(within(item).getByRole("button", { name: "Delete note on “one table”" }));
       await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));
@@ -124,6 +125,8 @@ describe("notes on the Overview", () => {
     await waitFor(() => expect(within(recap.getAllByRole("listitem")[0]!).getByText("Unanchored")).toBeTruthy());
     [present, gone] = await items();
     expect(present!.getByText("Unanchored")).toBeTruthy();
+    expect(await recap.findByRole("button", { name: "Changes needed · 2 notes" })).toHaveProperty("disabled", false);
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
     expect(stored(host)[0]).toMatchObject({ madeOnRevision: 1, exact: "one table" });
   });
 
@@ -146,6 +149,8 @@ describe("notes on the Overview", () => {
     fireEvent.click(block.getByRole("button", { expanded: false }));
     select(archived, "one table");
     expect(archived.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
+    expect(block.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(block.queryByRole("button", { name: "Changes needed" })).toBeNull();
   });
 
   it("shows sent and addressed notes with the session's reply and lets the owner reopen one as a draft", async () => {
@@ -161,7 +166,8 @@ describe("notes on the Overview", () => {
     fireEvent.click(within(item).getByRole("button", { name: "Reopen note on “one table”" }));
     await recap.findByRole("heading", { name: "Notes · 1 draft" });
     expect(stored(host)[0]).toMatchObject({ state: "draft", number: 1, madeOnRevision: 1, sentInRevision: null });
-    await waitFor(() => expect((recap.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(true));
+    expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
+    expect(recap.getByRole("button", { name: "Changes needed · 1 note" })).toHaveProperty("disabled", false);
   });
   it("sends the drafts with Changes needed in the order shown, with or without a comment, and a repeat sends nothing more", async () => {
     const host = await strictHost();

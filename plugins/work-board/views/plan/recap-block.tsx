@@ -1,4 +1,4 @@
-import { useId, useMemo, useState } from "react";
+import { useMemo, useState } from "react";
 import type { PlanRecap } from "../../shared/contract.js";
 import type { PlanState } from "../../shared/plan.js";
 import { errorMessage } from "../../shared/errors.js";
@@ -42,12 +42,11 @@ export function recapStateLabel(recap: PlanRecap): string {
  */
 export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false }: { taskId: string; recap: PlanRecap | null | undefined; planState: PlanState; /** Reloads the plan head: the Overview changed after it was loaded. */ onStale: () => void; readOnly?: boolean }) {
   const rpc = useTasksRpc();
-  const approvalHintId = useId();
   const [busy, setBusy] = useState(false);
   const [message, setMessage] = useState<{ tone: "ok" | "error"; text: string } | null>(null);
   const [foldChoice, setFoldChoice] = useState<{ key: string; open: boolean } | null>(null);
   const objection = recap?.changesRequested?.revision === recap?.revision ? recap?.changesRequested : null;
-  const noteQuery = useRecapNotes(taskId, Boolean(recap?.body));
+  const noteQuery = useRecapNotes(taskId, recap?.body ? recap.revision : undefined);
   const comments = useTasksQuery(
     (rpc) => rpc.call("listComments", { taskId, resolveMetadata: false }),
     ["comments:changed"], [taskId], { enabled: Boolean(objection?.at), relevantTaskIds: [taskId] },
@@ -101,6 +100,9 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
   const approvalHold = draftHold ?? (!recap.approvalRequired ? null : planState !== "approved"
     ? { reason: "plan_not_approved", message: "Approve is available after the critic approves the current plan." }
     : recap.refreshRequired ? { reason: "recap_refresh_required", message: "Approve is available after the lead refreshes the Overview for the scope change." } : null);
+  // The server checks all drafts at the current revision. Do not treat a pending read as an empty list.
+  const canDecide = open && !busy && !readOnly && noteQuery.data?.revision === recap.revision;
+  const canApprove = canDecide && !recap.approved && approvalHold === null;
   const approve = () => decide(() => rpc.call("acknowledgePlanRecap", { taskId, revision: recap.revision, baselineRevision: recap.baselineRevision, author: PERSON_AUTHOR }), () => { setAsking(false); setFoldChoice(null); });
   // The drafts go with the request exactly as the owner sees them: the token of that set and their ids in the order shown. Comment-only stays a plain request.
   const sendChanges = () =>
@@ -170,10 +172,10 @@ export function RecapBlock({ taskId, recap, planState, onStale, readOnly = false
         <div className={cn(foldable && "min-h-0 overflow-hidden")}>
           <div className="space-y-2 px-3 pb-3">
             {toggle}{unchangedNote}{body}{annotations.notesPanel}
-            {open && approvalHold ? <p id={approvalHintId} data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
+            {open && approvalHold ? <p data-reason={approvalHold.reason} className="text-xs text-muted-foreground">{approvalHold.message}</p> : null}
             <div className="flex flex-wrap justify-end gap-2 empty:hidden">
-              {!asking ? <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" disabled={busy || readOnly} onClick={askForChanges}>Changes needed{drafts.count ? ` · ${draftLabel}` : ""}</Button> : null}
-              {open ? <Button type="button" size="sm" className="h-7 px-2.5 text-xs" disabled={busy || readOnly || approvalHold !== null} aria-describedby={approvalHold ? approvalHintId : undefined} onClick={() => void approve()}>Approve</Button> : null}
+              {canDecide && !asking ? <Button type="button" size="sm" variant="outline" className="h-7 px-2.5 text-xs" onClick={askForChanges}>Changes needed{drafts.count ? ` · ${draftLabel}` : ""}</Button> : null}
+              {canApprove ? <Button type="button" size="sm" className="h-7 px-2.5 text-xs" onClick={() => void approve()}>Approve</Button> : null}
             </div>
             {notes}
           </div>

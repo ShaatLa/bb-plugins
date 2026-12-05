@@ -44,8 +44,8 @@ export const asListNote = (note: RecapNote): PlanNote => ({
 });
 
 /** The Recap notes of a task and the token of its drafts, live on `tasks:changed`. */
-export function useRecapNotes(taskId: string, enabled: boolean) {
-  return useTasksQuery(async (rpc) => await rpc.call("listRecapNotes", { taskId }), ["tasks:changed"], [taskId], { enabled, relevantTaskIds: [taskId] });
+export function useRecapNotes(taskId: string, revision: number | undefined) {
+  return useTasksQuery(async (rpc) => await rpc.call("listRecapNotes", { taskId }), ["tasks:changed"], [taskId, revision], { enabled: revision !== undefined, relevantTaskIds: [taskId] });
 }
 
 /** The owner's calls on Recap notes; refusals and failures come back as a message instead of throwing. */
