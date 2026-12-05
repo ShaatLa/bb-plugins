@@ -267,14 +267,20 @@ describe("Overview diff", () => {
       const recap = await block(open(host));
       const label = blocks === 1 ? "Show 1 unchanged block" : "Show 2 unchanged blocks";
       const toggle = await recap.findByRole("button", { name: label });
-      expect(recap.queryByText(/Context one\./)).toBeNull();
+      const contextText = recap.getByText(/Context one\./);
+      expect(contextText.closest('[inert][aria-hidden="true"][data-wb-no-anchor]')).toBeTruthy();
+      expect(recap.queryByTestId("recap-same")).toBeNull();
       toggle.focus();
       fireEvent.click(toggle);
-      expect(recap.getByText(/Context one\./)).toBeTruthy();
+      const passage = recap.getByTestId("recap-same");
+      expect(passage.contains(contextText)).toBe(true);
+      expect(passage.previousElementSibling).toBe(toggle);
+      expect(contextText.closest('[inert], [aria-hidden="true"], [data-wb-no-anchor]')).toBeNull();
       expect(recap.getByRole("button", { name: "Hide unchanged text" })).toBe(toggle);
       expect(document.activeElement).toBe(toggle);
       fireEvent.click(toggle);
-      expect(recap.queryByText(/Context one\./)).toBeNull();
+      expect(recap.queryByTestId("recap-same")).toBeNull();
+      expect(contextText.closest('[inert][aria-hidden="true"][data-wb-no-anchor]')).toBeTruthy();
       expect(recap.getByRole("button", { name: label })).toBe(toggle);
       expect(document.activeElement).toBe(toggle);
     },

@@ -30,15 +30,26 @@ function ChangedPart({ part, index }: { part: RecapDiffPart; index: number }) {
 function UnchangedPart({ part, index, forceOpen }: { part: RecapDiffPart; index: number; /** A note's passage is in this part: it stays open while the note is. */ forceOpen: boolean }) {
   const [opened, setOpen] = useState(false);
   const open = opened || forceOpen;
+  const showLabel = `Show ${part.blocks} unchanged block${part.blocks === 1 ? "" : "s"}`;
+  const hideLabel = "Hide unchanged text";
+  const label = open ? hideLabel : showLabel;
   return (
-    <div data-recap-fold="" className={cn("flex flex-col items-start gap-2", open && "px-2 text-muted-foreground")}>
-      {open ? <div {...{ [PART_ATTR]: index }} data-testid="recap-same">
-        <WorkBoardMarkdown content={part.text} className={MARKDOWN} />
-      </div> : null}
-      <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" data-testid={open ? undefined : "recap-collapsed"} aria-expanded={open} disabled={forceOpen} className="h-6 px-2 text-xs" onClick={() => setOpen(!open)}>
-        <Icon name={open ? "ChevronUp" : "ChevronDown"} aria-hidden className="size-3" />
-        {open ? "Hide unchanged text" : `Show ${part.blocks} unchanged block${part.blocks === 1 ? "" : "s"}`}
-      </Button>
+    <div data-recap-fold="" className="@container">
+      <div className={cn(
+        "inline-grid max-w-full grid-cols-1 rounded-md border border-input align-top [interpolate-size:allow-keywords] transition-[width,grid-template-rows] duration-200 ease-out motion-reduce:transition-none",
+        open ? "w-full grid-rows-[max-content_1fr]" : "w-fit grid-rows-[max-content_0fr]",
+      )}>
+        <Button {...NO_ANCHOR} type="button" size="sm" variant="outline" data-testid={open ? undefined : "recap-collapsed"} aria-label={label} aria-expanded={open} disabled={forceOpen} className="h-[22px] justify-self-start border-0 px-2 text-xs" onClick={() => setOpen(!open)}>
+          <Icon name={open ? "ChevronUp" : "ChevronDown"} aria-hidden className="size-3" />
+          <span data-other-label={open ? showLabel : hideLabel} className="grid text-left after:invisible after:col-start-1 after:row-start-1 after:content-[attr(data-other-label)]">
+            <span className="col-start-1 row-start-1">{label}</span>
+          </span>
+        </Button>
+        {/* Size the text at the open width throughout the transition. A closing passage is immediately unavailable to notes and selection. */}
+        <div {...(open ? { [PART_ATTR]: index } : NO_ANCHOR)} data-testid={open ? "recap-same" : undefined} aria-hidden={!open || undefined} inert={!open} className="min-h-0 overflow-hidden [contain:inline-size]">
+          <WorkBoardMarkdown content={part.text} className={cn(MARKDOWN, "w-[calc(100cqw-2px)] px-2 pb-2 pt-2 text-muted-foreground")} />
+        </div>
+      </div>
     </div>
   );
 }
