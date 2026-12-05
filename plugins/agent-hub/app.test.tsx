@@ -56,7 +56,10 @@ describe('Answers app', () => {
     expect(slot.queryByRole('link', { name: 'Open in chat' })).toBeNull();
     fireEvent.click(slot.getByRole('button', { name: 'More' }));
     expect(slot.queryByRole('menuitem', { name: 'Won’t reply' })).toBeNull();
-    expect(slot.getByRole('button', { name: 'Won’t reply' })).toBeTruthy();
+    const decline = slot.getByRole('button', { name: 'Won’t reply' });
+    expect(decline).toBeTruthy();
+    expect(decline.className).toContain('border-input');
+    expect(decline.className).toContain('text-muted-foreground');
   });
 
   it('offers yes and no in the question\'s language when the agent gave no choices', async () => {
@@ -605,7 +608,10 @@ it('marks a question filed from the agent\'s reply text as asked in chat, closed
   fireEvent.click(slot.getByRole('button', { name: 'More' }));
   await slot.findByRole('menuitem', { name: 'Save' });
   expect(slot.queryByRole('menuitem', { name: 'Not a question' })).toBeNull();
-  fireEvent.click(slot.getByRole('button', { name: 'Not a question' }));
+  const decline = slot.getByRole('button', { name: 'Not a question' });
+  expect(decline.className).toContain('border-input');
+  expect(decline.className).toContain('text-muted-foreground');
+  fireEvent.click(decline);
   await waitFor(() => expect(setDismissed).toHaveBeenCalledWith({ id: 'ans_ask', dismissed: true }));
 });
 it('answers a composite question with checkboxes in one reply', async () => {

@@ -396,9 +396,9 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     // A question filed from the agent's plain text may be rhetorical: the owner dismisses it as not a question.
     : item.kind === 'for_me' && item.status === 'open' ? [item.chatAsked ? 'Not a question' : 'Won’t reply', 'X']
     : item.kind === 'saved' ? ['Remove from Saved', 'Trash2'] : null;
-  // Closing an open question without an answer sits with its choices, quiet, so it is not mistaken for one of them.
+  // Closing an open question without an answer sits with its choices, muted so it reads quieter than them and is not mistaken for one.
   const declinedOpen = item.status === 'open' && item.dismissedAt === null && item.declinedAt !== null;
-  const decline = askable && dismiss && <Button size="sm" variant="ghost" className="h-auto min-h-8 py-1 text-muted-foreground" disabled={pending} onClick={() => void act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); })}>{dismiss[0]}</Button>;
+  const decline = askable && dismiss && <Button size="sm" variant="outline" className="h-auto min-h-8 py-1 text-muted-foreground" disabled={pending} onClick={() => void act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); })}>{dismiss[0]}</Button>;
   // In the chat the robot stands for a pending answer (waiting, or deferred with an interim) and carries Stop waiting.
   // Only the chat's last card carries a robot (live = false further up); a pending card above keeps Stop waiting in More.
   const interimShown = part !== 'answer' && !!item.interim, answeredHere = interimShown && part !== 'question' && !!item.answer;
