@@ -33,6 +33,18 @@ export async function callStart(bb: BbPluginApi, input: { projectId: string; par
   return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "start", input, outputSchema: startOutput });
 }
 
+const startV2Output = z.union([
+  z.object({ outcome: z.literal("success"), result: startOutput }).passthrough(),
+  z.object({ outcome: z.literal("refused"), reasonCode: z.string(), retryable: z.boolean(), message: z.string() }).passthrough(),
+]);
+/**
+ * Spawn Gate's `start.v2` for a start of a project with an active-card limit: the same input as `start`, plus the id of the Work Board launch row it was claimed under, so
+ * Spawn Gate maps one launch to one attempt. A refusal is confirmed before anything minted; anything thrown may have started a session.
+ */
+export async function callStartV2(bb: BbPluginApi, input: { projectId: string; parentThreadId: string; args: string[]; dryRun: false; workBoardLaunchId: string }) {
+  return bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN_ID, method: "start.v2", input, outputSchema: startV2Output });
+}
+
 /** The code a builder wrote on the first line of its stderr, which Spawn Gate's error message carries. */
 export const reasonCodeOf = (message: string) => /"reasonCode"\s*:\s*"([a-z][a-z0-9_]{0,39})"/.exec(message)?.[1] ?? null;
 

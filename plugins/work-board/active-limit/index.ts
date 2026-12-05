@@ -6,19 +6,23 @@ import { PolicyReadError, resolveMode } from "../schedule/policy";
 import { sweepScheduledStarts } from "../schedule/service";
 import { errorMessage } from "../shared/errors";
 import { holdText } from "./admission";
+import { readGateCapability } from "./gate";
+import { listUnresolvedGateAttempts } from "./gate-store";
+import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
 import { searchAttentionMarker } from "../steer";
 import { bindReservation, expireReservation, getLimit, listAudit, listProcessCards, recordAudit, resolveUnknown, setOverage, setProcessCard, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-/** Whether the owner may turn the limit on for this project. Spawn Gate's own card starts cannot reserve a slot yet, so a project that launches through it stays refused: there is no unchecked fallback. */
+/** Whether the owner may turn the limit on for this project. A project that launches through Spawn Gate needs Spawn Gate's fresh, authenticated capability read: without it the answer is no, and there is no unchecked fallback. */
 export async function enablement(bb: BbPluginApi, store: TasksApiStore, projectId: string): Promise<{ allowed: boolean; reason?: string }> {
   const linked = store.tasks.getProject(projectId)?.linkedBbProjectId;
   if (!linked) return { allowed: true };
   try {
     if ((await resolveMode(bb, linked)) !== "spawn_gate") return { allowed: true };
-    return { allowed: false, reason: "Spawn Gate starts this project's cards, and its card admission cannot reserve a slot yet, so the limit cannot be turned on or raised here until that integration ships." };
+    const capability = await readGateCapability(bb);
+    return capability.ok ? { allowed: true } : { allowed: false, reason: `Spawn Gate starts this project's cards, and ${capability.reason}, so the limit cannot be turned on or raised here.` };
   } catch (error) {
     return { allowed: false, reason: error instanceof PolicyReadError ? error.message : `could not check how this project starts cards: ${errorMessage(error)}` };
   }
@@ -45,6 +49,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt,
         holders: occupancy.holders.map((holder) => ({ ...holder, ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: await enablement(bb, store, projectId),
+        gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         processCards: listProcessCards(db, projectId),
         audit: listAudit(db, projectId, 20),
       };
@@ -57,9 +62,12 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const stricter = limit === null || limit === now || (now !== null && limit < now);
       const { facts, verified } = await readWorkFacts(bb, store, projectId);
       // The launch policy is read last, after the host read, so the answer is the latest one before the write.
+      const linkedAtCheck = store.tasks.getProject(projectId)?.linkedBbProjectId ?? null;
       const gate = !stricter ? await enablement(bb, store, projectId) : { allowed: true as boolean, reason: undefined as string | undefined };
       if (!gate.allowed) { const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message: gate.reason! }; }
       const result = store.transaction(() => {
+        // The capability was read for this link; if the project's link moved meanwhile, the read does not cover it.
+        if (!stricter && (store.tasks.getProject(projectId)?.linkedBbProjectId ?? null) !== linkedAtCheck) return { status: "relinked" as const };
         const written = writeLimit(db, projectId, limit, expectedRevision);
         if (written.status === "saved" && written.changed) {
           const count = computeOccupancy(db, projectId, facts, verified).count;
@@ -69,6 +77,7 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         }
         return written;
       });
+      if (result.status === "relinked") { const current = getLimit(db, projectId); return { status: "refused" as const, limit: current.limit, revision: current.revision, message: "The project's bb link changed while Spawn Gate was checked; try again." }; }
       if (result.status === "conflict") return { status: "conflict" as const, limit: result.limit, revision: result.revision, message: "The limit changed since it was read; the current value is shown." };
       if (result.changed) {
         publishProjectsChanged(bb, projectId);
@@ -87,6 +96,24 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         if (process) wakeQueues(bb, store);
       }
       return { process };
+    },
+    /**
+     * The owner's request to reconcile one Spawn Gate attempt, by its exact reservation. It records the reason and asks Spawn Gate (which holds the launch ledger and the host
+     * evidence) to settle the attempt; nothing is freed here. Only Spawn Gate's own authenticated settlement of a verified outcome releases the slot.
+     */
+    async requestGateReconciliation({ projectId, taskId, reservationId, reason }: { projectId: string; taskId: string; reservationId: string; reason: string }) {
+      requireProject(projectId);
+      const attempt = listUnresolvedGateAttempts(db, projectId).find((row) => row.reservationId === reservationId);
+      if (!attempt || attempt.taskId !== taskId) throw new Error("That Spawn Gate launch is not an unresolved one on this card");
+      recordAudit(db, { projectId, taskId, taskKey: attempt.taskKey, path: "owner app", actor: "owner", outcome: "held", occupancy: null, limit: getLimit(db, projectId).limit, cause: `the owner asked Spawn Gate to reconcile ${reservationId}: ${reason.trim().slice(0, 300)}` });
+      publishProjectsChanged(bb, projectId);
+      try {
+        const answer = await bb.sdk.plugins.callRpc({ pluginId: GATE_PLUGIN, method: "activeCards.reconcile.v1", input: { attemptId: attempt.attemptId, reservationId }, outputSchema: gateReconcileOutput, signal: AbortSignal.timeout(30_000) });
+        const parsed = gateReconcileOutput.parse(answer);
+        return { requested: true, state: parsed.status === "held" ? "held" : parsed.status, message: parsed.status === "held" ? parsed.message : parsed.status === "released" ? "The launch was settled as released." : `Spawn Gate reports the launch as ${parsed.status}.` };
+      } catch (error) {
+        return { requested: false, state: null, message: `Spawn Gate could not reconcile it now (${errorMessage(error)}); the slot stays held.` };
+      }
     },
     /**
      * The owner's release of one launch whose outcome stayed unknown, by its exact id. A launch still in flight (`reserved`), an already resolved one, or an id of
@@ -152,9 +179,10 @@ function trackOverage(db: Database, projectId: string, count: number): void {
   const over = state.limit !== null && count > state.limit;
   if (over && !state.overageSince) {
     const last = db.prepare<[string], { outcome: string; cause: string }>("SELECT outcome, cause FROM active_card_audit WHERE project_id=? AND outcome IN ('limit_changed','admitted','overage_cleared') ORDER BY id DESC LIMIT 1").get(projectId);
-    const unknownLaunch = Boolean(db.prepare<[string, string, string], { one: number }>(
+    const unknownLaunch = Boolean(db.prepare<[string, string, string, string], { one: number }>(
       `SELECT 1 AS one FROM active_card_reservations WHERE project_id=? AND state='unknown'
-       UNION SELECT 1 FROM scheduled_starts WHERE project_id=? AND state='unknown' UNION SELECT 1 FROM queue_starts WHERE project_id=? AND state='unknown'`).get(projectId, projectId, projectId));
+       UNION SELECT 1 FROM scheduled_starts WHERE project_id=? AND state='unknown' UNION SELECT 1 FROM queue_starts WHERE project_id=? AND state='unknown'
+       UNION SELECT 1 FROM active_card_gate_attempts WHERE project_id=? AND state IN ('unknown','attachment_pending')`).get(projectId, projectId, projectId, projectId));
     const cause = last?.outcome === "limit_changed" && last.cause.includes("nothing is stopped") ? "lowered" : unknownLaunch ? "unknown_launch" : "external_host_work";
     setOverage(db, projectId, { since: new Date().toISOString(), cause });
     recordAudit(db, { projectId, path: "sweep", actor: "Work Board", outcome: "overage", occupancy: count, limit: state.limit, cause: `${cause}: ${holdText(count, state.limit!)}; later starts are held, nothing is stopped` });

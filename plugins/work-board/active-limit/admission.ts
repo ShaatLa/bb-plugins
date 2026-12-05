@@ -2,6 +2,7 @@ import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import { computeOccupancy, readWorkFacts, type Occupancy, type WorkFacts } from "./occupancy";
+import { openGateAttemptOf } from "./gate-store";
 import { getLimit, insertReservation, openReservationOf, recordAudit, settleAttempt, type Reservation } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -21,13 +22,13 @@ export class ProjectLimitRefusal extends PluginCliError {
 
 /** A fresh launch while the card has a launch whose outcome is not settled: nothing was started, and the earlier launch keeps its reservation. */
 export class LaunchUnresolvedRefusal extends PluginCliError {
-  constructor(readonly key: string, readonly state: "reserved" | "unknown") {
-    super(`project_active_card_launch_unresolved: ${key} has a launch that is ${state === "reserved" ? "still in flight" : "of unknown outcome"}, so a new launch was not started. ${state === "reserved" ? "Wait for it to finish" : "Check the session it may have started; the owner releases it from the project settings once it is known not to have started"}`, { code: "project_active_card_launch_unresolved" });
+  constructor(readonly key: string, readonly state: "reserved" | "unknown" | "attachment_pending") {
+    super(`project_active_card_launch_unresolved: ${key} has a launch that is ${state === "reserved" ? "still in flight" : state === "unknown" ? "of unknown outcome" : "waiting for its session to be attached"}, so a new launch was not started. ${state === "reserved" ? "Wait for it to finish" : "Check the session it may have started; the owner resolves it from the project settings once its outcome is known"}`, { code: "project_active_card_launch_unresolved" });
   }
 }
 
-/** Starts that Work Board cannot reserve for while Spawn Gate starts the project's cards: refused, not guessed at, until the integration ships. */
-export const SPAWN_GATE_HOLD = `${LIMIT_CODE}: this project has an active-card limit, and starts through Spawn Gate cannot reserve a slot yet, so they are held. Turn the limit off in the project settings, or use a start Work Board can admit`;
+/** A Spawn Gate start of a project with a limit waits while Spawn Gate does not advertise the slot-reservation protocol: held, never started unmediated. */
+export const SPAWN_GATE_HOLD = `${LIMIT_CODE}: this project has an active-card limit, and Spawn Gate does not currently advertise slot reservation, so starts through it are held. Update Spawn Gate, turn the limit off in the project settings, or use a start Work Board can admit`;
 
 /** The text a held start or queue head shows; the machine's thread capacity is a different limit and has its own line. */
 export const holdText = (occupied: number, limit: number) => `project active-card limit: ${occupied} of ${limit} slots in use`;
@@ -46,7 +47,7 @@ export type Admission =
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
  * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card, an epic and a process card are not admitted work.
  */
-export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: { paused?: ReadonlySet<string> } = {}): Admission {
+export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Admission {
   const card = cardOf(db, taskId);
   if (!card) return { kind: "off" };
   const { limit } = getLimit(db, card.project_id);
@@ -67,10 +68,14 @@ export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts
 export function admit(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; threadId?: string; facts?: WorkFacts | undefined; verified?: boolean | undefined; reserve?: boolean; tolerate?: boolean }): Admission {
   const card = cardOf(db, input.taskId)!;
   // A fresh launch never reuses or settles another launch's reservation: no call carries a durable attempt id, so the same card, path or session proves nothing.
-  const unresolved = input.reserve ? openReservationOf(db, input.taskId) : undefined;
+  // Both hold stores are checked: a Work Board start never begins beside an unresolved Spawn Gate attempt of the card, and the reverse holds in the gate's own admission.
+  const launching = input.reserve || input.path === "manual start" || input.path === "scheduled start" || input.path === "queue start";
+  const local = input.reserve ? openReservationOf(db, input.taskId) : undefined;
+  const gate = launching ? openGateAttemptOf(db, input.taskId) : undefined;
+  const unresolved = local ? { id: local.id, state: local.state as "reserved" | "unknown" } : gate ? { id: gate.reservationId, state: gate.state as "reserved" | "unknown" | "attachment_pending" } : undefined;
   if (unresolved) {
     queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "refused", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: `a launch of this card is ${unresolved.state} (${unresolved.id}); the new launch was refused`, dedupe: `unresolved:${unresolved.id}:${unresolved.state}` }); } catch { /* the database may be closed */ } });
-    throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown");
+    throw new LaunchUnresolvedRefusal(card.key, unresolved.state);
   }
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
   if (result.kind === "full") {
@@ -125,6 +130,12 @@ export function projectHold(db: Database, taskId: string, facts?: WorkFacts, ver
  */
 export function automatedHold(db: Database, input: { taskId: string; path: AdmissionPath; actor: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): string | null {
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
+  const gate = openGateAttemptOf(db, input.taskId);
+  if (gate) {
+    const card = cardOf(db, input.taskId);
+    if (card) recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "held", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: `a Spawn Gate launch of this card is ${gate.state} (${gate.reservationId}); the start waits`, dedupe: `gate:${gate.reservationId}:${gate.state}` });
+    return `project_active_card_launch_unresolved: a Spawn Gate launch of this card is ${gate.state}, so this start waits`;
+  }
   if (result.kind === "off" || result.kind === "exempt" || result.kind === "holds") return null;
   const card = cardOf(db, input.taskId)!;
   const base = { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor };
@@ -176,4 +187,17 @@ export function noteResume(db: Database, taskId: string, hold: { occupied: numbe
   if (hold) { recordAudit(db, { ...base, outcome: "held", occupancy: hold.occupied, limit: hold.limit, cause: `${holdText(hold.occupied, hold.limit)}; the card stays paused until a slot frees`, dedupe: `resume:${hold.limit}` }); return; }
   const last = db.prepare<[string], { outcome: string; path: string }>("SELECT outcome, path FROM active_card_audit WHERE task_id=? ORDER BY id DESC LIMIT 1").get(taskId);
   if (last?.outcome === "held" && last.path === "resume") recordAudit(db, { ...base, outcome: "resumed", occupancy: null, limit: getLimit(db, card.project_id).limit, cause: "a slot freed: the paused card resumed" });
+}
+
+/**
+ * The read-only look before a Work Board start that Spawn Gate will admit (the slot is Spawn Gate's to reserve, never Work Board's): the card has no unresolved launch and a new
+ * slot is free. Throws what `admit` would, but writes and audits nothing; the gate's own reserve arbitrates the race.
+ */
+export function precheckGateStart(db: Database, input: { taskId: string; facts?: WorkFacts | undefined; verified?: boolean | undefined }): void {
+  const card = cardOf(db, input.taskId);
+  if (!card) return;
+  const unresolved = openGateAttemptOf(db, input.taskId) ?? openReservationOf(db, input.taskId);
+  if (unresolved) throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown" | "attachment_pending");
+  const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
+  if (result.kind === "full") throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
 }

@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { unresolvedAttemptSchema } from "./active-gate";
 
 const ulid = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 
@@ -20,6 +21,7 @@ export const activeLimitMethods = {
       limit: activeCardLimitSchema, revision: z.number().int().min(0), count: z.number().int().min(0), pending: z.number().int().min(0),
       overLimit: z.boolean(), verified: z.boolean(), readAt: z.string(), holders: z.array(holderSchema),
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
+      gateAttempts: z.array(unresolvedAttemptSchema),
       processCards: z.array(z.object({ taskId: ulid, key: z.string(), title: z.string() }).strict()),
       audit: z.array(z.object({ id: z.number(), at: z.string(), path: z.string(), actor: z.string(), outcome: z.string(), taskKey: z.string().nullable(), occupancy: z.number().nullable(), limit: z.number().nullable(), cause: z.string() }).strict()),
     }).strict(),
@@ -33,6 +35,11 @@ export const activeLimitMethods = {
   updateProcessCard: {
     input: z.object({ projectId: ulid, taskId: ulid, process: z.boolean() }).strict(),
     output: z.object({ process: z.boolean() }).strict(),
+  },
+  // The owner's request to reconcile one Spawn Gate attempt (exact reservation, with a reason): Spawn Gate settles it from its own evidence, nothing is released here.
+  requestGateReconciliation: {
+    input: z.object({ projectId: ulid, taskId: ulid, reservationId: z.string().min(1).max(64), reason: z.string().trim().min(1).max(300) }).strict(),
+    output: z.object({ requested: z.boolean(), state: z.string().nullable(), message: z.string() }).strict(),
   },
   releaseActiveCardReservation: {
     input: z.object({ projectId: ulid, taskId: ulid, reservationId: z.string().min(1) }).strict(),

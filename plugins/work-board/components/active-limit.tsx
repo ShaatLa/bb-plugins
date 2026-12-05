@@ -87,7 +87,7 @@ export function ActiveLimitMenu({ projectId }: { projectId: string }) {
         <p className="text-muted-foreground">{summary(data)}{data.limit === null ? ": no limit is set." : data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : "."}{data.verified ? "" : " The host could not be read for some cards; the count keeps what it cannot disprove."}</p>
         <Holders data={data} />
         <LimitEditor data={data} busy={busy} save={save} />
-        {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Work Board starts through Spawn Gate are held while the limit is on.</p> : null}
+        {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
       </PopoverContent>
     </Popover>
@@ -100,6 +100,17 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
   const saving = useSaveStatus();
   const [key, setKey] = useState("");
   const [processError, setProcessError] = useState<string | null>(null);
+  const [reason, setReason] = useState("");
+  const [reconcileNote, setReconcileNote] = useState<string | null>(null);
+  /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
+  const reconcile = async (taskId: string, reservationId: string) => {
+    setReconcileNote(null);
+    try {
+      const answer = await rpc.call("requestGateReconciliation", { projectId, taskId, reservationId, reason });
+      setReconcileNote(answer.message);
+      await query.refresh();
+    } catch (error) { setReconcileNote(errorMessage(error)); }
+  };
   const addProcess = async () => {
     setProcessError(null);
     try {
@@ -116,7 +127,7 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">{summary(data)}{data.overLimit ? " — above the limit" : ""}</p>
           <LimitEditor data={data} busy={busy} save={save} label="Project active card limit" />
-          {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Work Board starts through Spawn Gate are held while the limit is on.</p> : null}
+          {data.limit !== null && !data.enablement.allowed ? <p className="text-xs text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
           {message ? <p role="alert" className="text-xs text-destructive">{message}</p> : null}
           <Holders data={data} />
           {data.holders.filter((holder) => holder.reservation === "unknown" && holder.reservationId).map((holder) => (
@@ -125,6 +136,22 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
               <Button size="sm" variant="outline" className="h-6" onClick={() => void rpc.call("releaseActiveCardReservation", { projectId, taskId: holder.taskId, reservationId: holder.reservationId! }).then(() => query.refresh())}>Release {holder.key}</Button>
             </div>
           ))}
+          {data.gateAttempts.length ? (
+            <div className="space-y-1">
+              <p className="text-xs font-medium">Spawn Gate launches not yet settled</p>
+              <ul aria-label="Unsettled Spawn Gate launches" className="space-y-1 text-xs">
+                {data.gateAttempts.map((attempt) => (
+                  <li key={attempt.reservationId} className="flex items-center justify-between gap-2">
+                    <span className="min-w-0 truncate"><span className="font-medium">{attempt.key}</span> <span className="text-muted-foreground">{attempt.state.replace("_", " ")}{attempt.pendingReason ? `: ${attempt.pendingReason}` : ""}</span></span>
+                    <Button size="sm" variant="outline" className="h-6" disabled={!reason.trim()} onClick={() => void reconcile(attempt.taskId, attempt.reservationId)}>Ask Spawn Gate to reconcile</Button>
+                  </li>
+                ))}
+              </ul>
+              <Input aria-label="Reconciliation reason" placeholder="Why (recorded in the log)" className="h-7 text-xs" maxLength={300} value={reason} onChange={(event) => setReason(event.target.value)} />
+              <p className="text-muted-foreground">The slot stays held until Spawn Gate settles the launch from its own evidence; this request frees nothing by itself.</p>
+              {reconcileNote ? <p role="status" className="text-muted-foreground">{reconcileNote}</p> : null}
+            </div>
+          ) : null}
           <div className="space-y-1">
             <p className="text-xs font-medium">Process cards (hold no slot)</p>
             <ul aria-label="Process cards" className="space-y-1 text-xs">

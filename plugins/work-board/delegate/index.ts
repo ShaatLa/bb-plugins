@@ -352,6 +352,26 @@ export function publishThreadsChanged(bb: BbPluginApi, taskId: string): void {
 
 type SdkThread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["get"]>>;
 
+/**
+ * The write of an attach that may ask for a role, inside the caller's transaction (a refusal throws before anything is written): the role checks, the slot check, the link
+ * (an existing link, a title-discovered one included, is reused and promoted to a manual link) and the role. Used by the attach RPC and by Spawn Gate's settlement of an attempt.
+ */
+export function writeAttach(bb: BbPluginApi, store: TasksApiStore, input: { task: Task; thread: SdkThread; role: string | undefined; authorization?: string | undefined; caller?: ExperimentalPluginRpcHandlerContext["experimental_caller"] | undefined; path?: RolePath | undefined; host?: Awaited<ReturnType<typeof readFactsIfLimited>> | undefined }): { transfer: LeadTransfer | null; existing: boolean } {
+  const { task, thread, role } = input;
+  const db = bb.storage.database();
+  const existing = Boolean(store.tasks.getTaskThreadByThreadId(task.id, thread.id));
+  const title = truncateToWidth(thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task), MAX_DELEGATED_THREAD_TITLE_WIDTH);
+  // A role the attach asks for is checked before anything is written; a refusal leaves no link and no role, and a retry never needs a roleless attach.
+  const authorized = role !== undefined && checkRoleOnAttach(db, { task, threadId: thread.id, role, authorization: input.authorization as string, caller: input.caller });
+  const path = authorized && authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : input.path ?? "manager RPC";
+  // Before the link is written: a roleless link of a working session would already count as the card's hold.
+  if (authorized && role !== undefined) admitRole(db, { taskId: task.id, role, path, actor: authorized.actor, host: input.host });
+  store.tasks.upsertTaskThread({ taskId: task.id, threadId: thread.id, presetName: MANUAL_PRESET_NAME, title, liveStatus: taskThreadLiveStatus(thread), linkOrigin: "manual" });
+  const transfer = authorized && role !== undefined ? applyRoleOnAttach(db, task, thread.id, role, { store: store.tasks, actor: authorized.actor, host: input.host, path }) : null;
+  if (!existing) recordThreadLink(store.tasks, task.id, thread.id, `Thread attached: @thread:${thread.id}`);
+  return { transfer, existing };
+}
+
 export function taskThreadLiveStatus(thread: SdkThread): TaskThreadLiveStatus {
   if (thread.deletedAt != null) return "completed";
   switch (thread.status) {
@@ -715,41 +735,11 @@ export function handlers(
         throw new Error(
           "Choose a thread that is not archived, deleted, or stopping",
         );
-      const existing = store.tasks.getTaskThreadByThreadId(task.id, thread.id);
-      const title = truncateToWidth(
-        thread.title ?? thread.titleFallback ?? delegatedThreadTitle(task),
-        MAX_DELEGATED_THREAD_TITLE_WIDTH,
-      );
-
       let transfer: LeadTransfer | null = null;
+      let existing = false;
       const host = input.role !== undefined ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
       store.transaction(() => {
-        // A role the attach asks for is checked before anything is written; a refusal leaves no link and no role, and a retry never needs a roleless attach.
-        const authorized = input.role !== undefined && checkRoleOnAttach(bb.storage.database(), { task, threadId: thread.id, role: input.role, authorization: input.authorization, caller: context?.experimental_caller });
-        // Before the link is written: a roleless link of a working session would already count as the card's hold.
-        if (authorized && input.role !== undefined) admitRole(bb.storage.database(), { taskId: task.id, role: input.role, path: authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : context?.path ?? "manager RPC", actor: authorized.actor, host });
-        store.tasks.upsertTaskThread({
-          taskId: task.id,
-          threadId: thread.id,
-          presetName: MANUAL_PRESET_NAME,
-          title,
-          liveStatus: taskThreadLiveStatus(thread),
-          linkOrigin: "manual",
-        });
-        if (authorized && input.role !== undefined)
-          transfer = applyRoleOnAttach(bb.storage.database(), task, thread.id, input.role, {
-            store: store.tasks, actor: authorized.actor, host,
-            path: authorized.actor === "spawn-gate" ? "Spawn Gate RPC" : context?.path ?? "manager RPC",
-          });
-
-        if (!existing) {
-          recordThreadLink(
-            store.tasks,
-            task.id,
-            thread.id,
-            `Thread attached: @thread:${thread.id}`,
-          );
-        }
+        ({ transfer, existing } = writeAttach(bb, store, { task, thread, role: input.role, authorization: input.authorization, caller: context?.experimental_caller, path: context?.path, host }));
       });
       if (!existing || transfer) publishCommentsChanged(bb, task.id);
       publishThreadsChanged(bb, task.id);

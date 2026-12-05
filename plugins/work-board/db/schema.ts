@@ -1722,6 +1722,30 @@ export const MIGRATIONS = [
    WHEN OLD.project_id IS NOT NEW.project_id BEGIN
      UPDATE card_provenance SET voided_at = COALESCE(voided_at, strftime('%Y-%m-%dT%H:%M:%fZ','now')) WHERE source_id = NEW.id OR target_id = NEW.id;
    END;`,
+  // One compact row per card start that Spawn Gate admitted (an attempt of its own durable ledger): the immutable binding it was admitted under, its state, and the
+  // exact session it settled with. Local to this machine and never exported. Card, tracker and project ids are snapshots with no foreign keys, so deleting or moving
+  // a card or tracker neither cascades nor frees the hold; there is no time-based deletion, a row stays for the life of the ledger.
+  `CREATE TABLE active_card_gate_attempts (
+     attempt_id TEXT PRIMARY KEY CHECK (length(attempt_id) BETWEEN 1 AND 128),
+     reservation_id TEXT NOT NULL UNIQUE,
+     task_id TEXT NOT NULL,
+     task_key TEXT NOT NULL,
+     project_id TEXT NOT NULL,
+     bb_project_id TEXT NOT NULL,
+     parent_thread_id TEXT NOT NULL,
+     role TEXT NOT NULL,
+     launch_id TEXT,
+     slot TEXT NOT NULL CHECK (slot IN ('new', 'existing', 'exempt')),
+     state TEXT NOT NULL CHECK (state IN ('reserved', 'unknown', 'attachment_pending', 'attached', 'released')),
+     thread_id TEXT,
+     pending_reason TEXT,
+     outcome_cause TEXT,
+     created_at TEXT NOT NULL,
+     updated_at TEXT NOT NULL
+   );
+   CREATE UNIQUE INDEX idx_gate_attempt_open_card ON active_card_gate_attempts(task_id) WHERE state IN ('reserved', 'unknown', 'attachment_pending');
+   CREATE UNIQUE INDEX idx_gate_attempt_launch ON active_card_gate_attempts(launch_id) WHERE launch_id IS NOT NULL;
+   CREATE INDEX idx_gate_attempt_project ON active_card_gate_attempts(project_id, state);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -71,7 +71,7 @@ const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick)
  * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, cards the owner designated as process cards, manager-only
  * or inherited parent attachments, historical leads, and a card that only waits on the owner.
  */
-export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: { paused?: ReadonlySet<string> } = {}): Occupancy {
+export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Occupancy {
   const now = new Date(nowMs).toISOString();
   const cards = db.prepare<[string], { id: string; key: string; title: string; status: string }>(
     `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status FROM tasks t JOIN projects p ON p.id=t.project_id
@@ -81,9 +81,13 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   const leads = new Map(db.prepare<[string], { task_id: string; thread_id: string }>(`SELECT task_id, thread_id FROM task_threads WHERE role='lead' AND historical_lead=0 AND ${inProject}`).all(projectId).map((row) => [row.task_id, row.thread_id]));
   const localWork = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId), (row) => row.task_id);
   const reserved = idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId), (row) => row.task_id);
-  const inFlight = idSet(db.prepare<[string, string], { task_id: string }>(
-    `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
-     UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, projectId), (row) => row.task_id);
+  // Spawn Gate's unresolved attempts hold the slot they were admitted under, in the tracker they were admitted in: by the snapshot, not by where the card is now.
+  const gateHeld = new Map(db.prepare<[string], { task_id: string; task_key: string }>("SELECT task_id, task_key FROM active_card_gate_attempts WHERE project_id=? AND state IN ('reserved','unknown','attachment_pending') AND slot<>'exempt'").all(projectId).map((row) => [row.task_id, row.task_key] as const));
+  // `ignoreLaunchId`: the start row a Spawn Gate attempt is being admitted for. It is that attempt's own pre-reserve record, not a slot already held.
+  // A row with no launch id (one a legacy start left) is never the row being ignored.
+  const inFlight = idSet(db.prepare<[string, string | null, string | null, string], { task_id: string }>(
+    `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (? IS NULL OR launch_id IS NOT ?) AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
+     UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
   const paused = idSet(db.prepare<[string, string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_pauses WHERE applied=1 AND (until IS NULL OR until>?) AND signal<>'held' AND ${inProject}`).all(now, projectId), (row) => row.task_id);
   const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
   const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND ${WAITING_ON_OWNER}`).all(projectId), (row) => row.id);
@@ -97,7 +101,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   const holders: SlotHolder[] = [];
   for (const card of cards) {
     const reasons: SlotReason[] = [];
-    if (reserved.has(card.id)) reasons.push("reservation");
+    if (reserved.has(card.id) || gateHeld.has(card.id)) reasons.push("reservation");
     if (inFlight.has(card.id)) reasons.push("delivery");
     const seen = facts?.get(card.id);
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
@@ -114,6 +118,14 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
       if (index >= 0) reasons.splice(index, 1);
     }
     if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
+  }
+  // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic or a process card is exempt and holds none).
+  const listed = new Set(cards.map((card) => card.id));
+  for (const [taskId, key] of gateHeld) {
+    if (listed.has(taskId)) continue;
+    const now = db.prepare<[string], { project_id: string; type: string; process: number }>("SELECT t.project_id, t.type, EXISTS (SELECT 1 FROM task_process_cards x WHERE x.task_id=t.id) AS process FROM tasks t WHERE t.id=?").get(taskId);
+    if (now?.project_id === projectId && (now.type === "epic" || now.process)) continue;
+    holders.push({ taskId, key, title: key, status: "closed", reasons: ["reservation"] });
   }
   const { limit, revision } = getLimit(db, projectId);
   return {

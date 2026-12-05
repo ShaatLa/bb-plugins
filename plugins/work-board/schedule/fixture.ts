@@ -6,7 +6,7 @@ import { sweepScheduledStarts } from "./service";
 export const MINUTE = 60_000;
 export const fixtures: { dispose: () => unknown }[] = [];
 
-type StartInput = { projectId: string; parentThreadId: string; args: string[]; dryRun: boolean };
+type StartInput = { projectId: string; parentThreadId: string; args: string[]; dryRun: boolean; workBoardLaunchId?: string };
 export const rpcError = (code: string, message: string) => Object.assign(new Error(message), { code });
 
 export function fixture() {
@@ -18,6 +18,13 @@ export function fixture() {
     installed: true, method: "script", enabled: true,
     listFail: false, configFail: false,
     starts: [] as StartInput[],
+    /** Spawn Gate's `activeCards.capabilities.v1`: absent (a build without it), present, or failing. */
+    capability: "absent" as "absent" | "present" | "fail",
+    /** `start.v2` answers (when set) instead of wrapping `start`'s. */
+    startV2: undefined as ((input: StartInput) => Promise<unknown>) | undefined,
+    reconciles: [] as { attemptId: string; reservationId: string }[],
+    /** Spawn Gate's `activeCards.reconcile.v1` answer; throws to simulate a failure. */
+    reconcile: undefined as ((input: { attemptId: string; reservationId: string }) => Promise<unknown>) | undefined,
     /** Replaces Spawn Gate's start answer; throws to simulate a failure. */
     start: undefined as ((input: StartInput) => Promise<unknown>) | undefined,
     spawned: [] as ({ prompt: string; parentThreadId?: string } & Record<string, unknown>)[],
@@ -42,8 +49,22 @@ export function fixture() {
       if (world.configFail) throw rpcError("handler_error", "config unavailable");
       return args.outputSchema.parse({ enabled: world.enabled, method: world.method });
     }
+    if (args.method === "activeCards.capabilities.v1") {
+      if (world.capability === "absent") throw rpcError("unknown_method", "unknown method");
+      if (world.capability === "fail") throw rpcError("transport_error", "socket closed");
+      return args.outputSchema.parse({ protocol: 1, cardStarts: "required" });
+    }
+    if (args.method === "activeCards.reconcile.v1") {
+      world.reconciles.push(args.input as never);
+      return args.outputSchema.parse(await world.reconcile!(args.input as never));
+    }
     const input = args.input as StartInput;
     world.starts.push(input);
+    if (args.method === "start.v2") {
+      if (world.startV2) return args.outputSchema.parse(await world.startV2(input));
+      const result = world.start ? await world.start(input) : { dryRun: false, threadId: "thr_launched" };
+      return args.outputSchema.parse({ outcome: "success", result });
+    }
     if (world.start) return args.outputSchema.parse(await world.start(input));
     return args.outputSchema.parse(input.dryRun ? { dryRun: true } : { dryRun: false, threadId: "thr_launched" });
   });
