@@ -431,6 +431,7 @@ type ProjectChanges = {
   planFreeze?: Project["planFreeze"];
   overview?: Project["overview"];
   maxPlanIterations?: Project["maxPlanIterations"];
+  ownerLanguage?: Project["ownerLanguage"];
   planning?: z.infer<typeof planningSchema>;
   planExemptionPolicy?: z.infer<typeof planExemptionPolicySchema>;
   requireRecapApproval?: z.infer<typeof archiveSettingSchema>;
@@ -685,6 +686,10 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
           </p>
         </div>
       ) : null}
+      <SelectRow label="Owner card text language" value={project.ownerLanguage ?? "en"} disabled={busy}
+        options={[["en", "English"], ["ru", "Русский"]] as const}
+        onChange={(ownerLanguage) => void update({ ownerLanguage })}
+        hint="Language for Work Board’s generated questions and decisions on cards." />
       {planning !== "off" ? (
         <>
           <SwitchRow label="Plan freeze" checked={project.planFreeze === "on"} disabled={busy}

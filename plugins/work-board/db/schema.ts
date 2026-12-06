@@ -3,6 +3,7 @@ import { DEFAULT_TASK_STATUSES, taskStatusesSchema } from "../shared/statuses.js
 import { ensurePlanningStatus, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
 import type { PlanState } from "../shared/plan";
 import { hasPlanDebt } from "../shared/plan-debt";
+import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { legacyRecap } from "../plans/recap";
 import { CREATE_HOLDS_TABLE, rebuildCheckFlow } from "./check-flow";
 import { seedAutoPauseProof } from "../pause/auto-comments";
@@ -1953,6 +1954,10 @@ export const MIGRATIONS = [
      notice_delivered INTEGER NOT NULL DEFAULT 0, notice_attempts INTEGER NOT NULL DEFAULT 0,
      UNIQUE (tracker_id, revision)
    );`,
+  (db: PluginDatabase) => {
+    db.exec("ALTER TABLE projects ADD COLUMN owner_language TEXT NOT NULL DEFAULT 'en' CHECK (owner_language IN ('en','ru'))");
+    refreshIterationQuestionCopy(db);
+  },
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -15,7 +15,7 @@ import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { staffingSettingSchema, staffingViewSchema } from "./staffing";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -376,6 +376,7 @@ export const projectSchema = z
     planFreeze: archiveSettingSchema.optional(),
     overview: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
+    ownerLanguage: ownerLanguageSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -714,6 +715,7 @@ const updateProjectInputSchema = z
     planFreeze: archiveSettingSchema.optional(),
     overview: archiveSettingSchema.optional(),
     maxPlanIterations: maxPlanIterationsSchema.optional(),
+    ownerLanguage: ownerLanguageSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -746,6 +748,7 @@ const updateProjectInputSchema = z
       input.planFreeze !== undefined ||
       input.overview !== undefined ||
       input.maxPlanIterations !== undefined ||
+      input.ownerLanguage !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||

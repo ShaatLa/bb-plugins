@@ -3509,7 +3509,7 @@ describe("compact export of automatic pause comments", () => {
     comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
     // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
     db.exec("DROP TABLE auto_pause_comment_proof");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 4);
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 5);
     initializeTasksSchema(db);
     return { ...source, db, proven };
   }

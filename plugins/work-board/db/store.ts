@@ -18,7 +18,7 @@ import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, Revie
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
 import { exemptionViews, exemptStatuses, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -112,6 +112,7 @@ interface ProjectRow {
   strict_planning: string;
   overview: string;
   max_plan_iterations: number | null;
+  owner_language: string;
   archive_reviewer_on_approval: string;
   notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
@@ -439,6 +440,7 @@ function projectFromRow(row: ProjectRow): Project {
     planFreeze: archiveSettingSchema.parse(row.strict_planning),
     overview: archiveSettingSchema.parse(row.overview),
     maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
+    ownerLanguage: ownerLanguageSchema.parse(row.owner_language),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
@@ -1022,6 +1024,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         db.prepare<[string | null, string]>("UPDATE projects SET session_role_instructions = ? WHERE id = ?").run(instructions, id);
       }
       if (input.overview !== undefined || input.strictPlanning !== undefined) db.prepare<[string, string]>("UPDATE projects SET overview = ? WHERE id = ?").run(archiveSettingSchema.parse(input.overview ?? input.strictPlanning), id);
+      if (input.ownerLanguage !== undefined) db.prepare<[string, string]>("UPDATE projects SET owner_language = ? WHERE id = ?").run(ownerLanguageSchema.parse(input.ownerLanguage), id);
       if (input.maxPlanIterations !== undefined) db.prepare<[number | null, string]>("UPDATE projects SET max_plan_iterations = ? WHERE id = ?").run(maxPlanIterationsSchema.parse(input.maxPlanIterations), id);
       if (input.requireRecapApproval !== undefined) db.prepare<[string, string]>("UPDATE projects SET require_recap_approval = ? WHERE id = ?").run(archiveSettingSchema.parse(input.requireRecapApproval), id);
 

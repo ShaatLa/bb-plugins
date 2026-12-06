@@ -46,6 +46,7 @@ export interface Project {
   planFreeze?: ProjectContract["planFreeze"];
   overview?: ProjectContract["overview"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
+  ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
@@ -211,6 +212,7 @@ export interface UpdateProjectInput {
   planFreeze?: ProjectContract["planFreeze"];
   overview?: ProjectContract["overview"];
   maxPlanIterations?: ProjectContract["maxPlanIterations"];
+  ownerLanguage?: ProjectContract["ownerLanguage"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];

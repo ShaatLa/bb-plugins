@@ -580,6 +580,9 @@ it("lets the owner turn Plan freeze on and off independently of Overview", async
     await waitFor(() => expect(strict().getAttribute("aria-checked")).toBe("true"));
     const planning = within(settings.getByRole("region", { name: "Planning" }));
     expect(planning.getByRole("switch", { name: "Overview" }).getAttribute("aria-checked")).toBe("false");
+    fireEvent.click(planning.getByRole("combobox", { name: "Owner card text language" }));
+    fireEvent.click(await settings.findByRole("option", { name: "Русский" }));
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.ownerLanguage).toBe("ru"));
     const limit = await planning.findByRole("spinbutton", { name: "Max plan iterations" });
     expect(limit).toHaveProperty("value", "3");
     expect(planning.queryByRole("button", { name: "Save limit" })).toBeNull();

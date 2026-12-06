@@ -5,6 +5,7 @@ import { recordAudit } from "../active-limit/store";
 import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
+import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { allowPlanVersions, drainIterationNotices, projectIterationHolds } from "../plans/iteration-limit";
 import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
@@ -1462,12 +1463,14 @@ export function registerHandlers(
       const { projectId, baseStatuses, ...changes } = input;
       const canonical = (statuses: unknown) => JSON.stringify(taskStatusesSchema.parse(statuses));
       const moving = cardsInStatuses(bb, projectId, Object.keys(changes.statusMoves ?? {}));
-      const { before, project, registration } = store.transaction(() => {
+      const { before, project, registration, questions } = store.transaction(() => {
         const before = store.tasks.getProject(projectId);
         if (baseStatuses && canonical(before?.statuses ?? DEFAULT_TASK_STATUSES) !== canonical(baseStatuses)) throw new Error(STALE_STATUSES);
         const registration = changes.checkReceipt && registeredValidator(changes.checkReceipt.validatorId);
         const project = store.tasks.updateProject(projectId, changes);
-        return { before, project, registration };
+        const questions = project.ownerLanguage !== before?.ownerLanguage || project.maxPlanIterations !== before?.maxPlanIterations
+          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }) : [];
+        return { before, project, registration, questions };
       });
       // shortcut: raw RPC can change readiness or withdraw an answer, enforce owner identity when the platform authenticates app calls.
       // shortcut: raw clients can change the selection, omit caller identity or import open checks, and local agents
@@ -1482,6 +1485,7 @@ export function registerHandlers(
       if ((project.planning ?? "off") !== (before?.planning ?? "off")) bb.log.info(`planning for ${project.prefix}: ${before?.planning ?? "off"} → ${project.planning}`);
       publishProjectsChanged(bb, project.id);
       publishStatusMoves(bb, project.id, moving);
+      for (const taskId of questions) bb.realtime.publish("tasks:changed", { taskId, projectId });
       return { project };
     },
     statusCardCounts(input) {

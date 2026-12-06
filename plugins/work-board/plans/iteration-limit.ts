@@ -1,5 +1,6 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
+import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
@@ -37,7 +38,7 @@ function budget(db: Database, tasks: TasksStore, task: Task, plan: Plan) {
   const allowance = db.prepare<[string, string, number, number], { value: number | null }>(
     "SELECT MAX(allowance) AS value FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND first_approved_version=? AND blocked_version<=?",
   ).get(task.id, task.projectId, plan.first_approved_version, plan.version)?.value ?? 0;
-  return { ceiling, hold, used: plan.version - plan.first_approved_version, limit: Math.max(ceiling, allowance) };
+  return { language: project.ownerLanguage ?? ("en" as const), ceiling, hold, used: plan.version - plan.first_approved_version, limit: Math.max(ceiling, allowance) };
 }
 
 const readPlan = (db: Database, taskId: string) =>
@@ -73,15 +74,15 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     if (earlier?.choice === null) {
       const previous = readQuestion(db, earlier.question_id);
       writeQuestion(db, questionSchema.parse({
-        ...previous, withdrawnAt: now, withdrawnBy: "Work Board", withdrawReason: "A later plan iteration limit was reached.",
+        ...previous, withdrawnAt: now, withdrawnBy: "Work Board", withdrawReason: current.language === "ru" ? "Достигнут новый предел правок." : "A later plan iteration limit was reached.",
         revision: previous.revision + 1, updatedAt: now,
       }));
       db.prepare("UPDATE plan_iteration_holds SET choice='withdrawn' WHERE id=?").run(earlier.id);
       db.prepare("UPDATE plan_iteration_notices SET state='canceled', next_at=NULL WHERE notice_id=?").run(earlier.id);
     }
     const question = questionSchema.parse({
-      id: questionId, taskId: task.id, kind: "decision", prompt: "The plan iteration limit was reached. Cut the scope or split the card?",
-      mode: "single", options: [{ id: cut, label: "Cut scope" }, { id: split, label: "Split card" }],
+      id: questionId, taskId: task.id, kind: "decision", mode: "single",
+      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split }),
       selectedOptionIds: [], answeredBy: null, revision: 1, createdAt: now, updatedAt: now,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
@@ -111,8 +112,7 @@ function resolveHold(db: Database, tasks: TasksStore, current: NonNullable<Retur
   writeQuestion(db, question);
   const comment = tasks.createComment({
     taskId: current.hold.task_id, kind: "system", authorName: "Owner app",
-    body: choice === "split" ? "Plan iteration limit: split the card." :
-      `Plan iteration limit: ${choice === "cut" ? "cut the scope; " : ""}allowed ${additional} more plan versions (up to ${allowance} after first approval).`,
+    body: iterationDecisionCopy(current.language, choice, additional, allowance),
   });
   return { commentId: comment.id, limit: allowance ?? current.limit };
 }
@@ -135,7 +135,7 @@ export function allowPlanVersions(db: Database, tasks: TasksStore, taskId: strin
   const question = readQuestion(db, current.hold.question_id);
   const now = new Date().toISOString();
   const next = current.hold.choice === null ? questionSchema.parse({
-    ...question, withdrawnAt: now, withdrawnBy: "Owner app", withdrawReason: "The owner allowed more versions from the Plan card.",
+    ...question, withdrawnAt: now, withdrawnBy: "Owner app", withdrawReason: current.language === "ru" ? "Владелец разрешил дополнительные правки из блока плана." : "The owner allowed more versions from the Plan card.",
     revision: question.revision + 1, updatedAt: now,
   }) : question;
   return { limit: resolveHold(db, tasks, current, "grant", additional, next).limit };

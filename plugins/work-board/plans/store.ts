@@ -10,6 +10,7 @@ import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
+import { refreshIterationQuestionCopy } from "./iteration-question-copy";
 import { PLAN_MECHANICAL_HINT, refusePlanIteration } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
 import { supersedeForScope } from "../staffing/store";
@@ -419,6 +420,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);
     }
     syncPlanDebt(db, input.taskId);
+    if (current?.first_approved_version != null) refreshIterationQuestionCopy(db, { taskId: input.taskId });
 
     closePendingReview(db, input.taskId, "superseded", by.name);
     const kind = {

@@ -20,13 +20,14 @@ import { CHECK_FIELDS, CHECKS_CONFIG_KEYS, CHECKS_ENABLED_OWNER_ONLY, CHECKS_PRE
 import { checksService } from "../checks/service";
 import { WNS_MODE_KEY, setWnsMode, wnsMode } from "../working-not-started/settings";
 import { EXECUTOR_HOLDER_ROLES, executorHolderRoles, setExecutorHolderRoles } from "./executor-holder-roles";
+import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
 import { getLimit } from "../active-limit/store";
 import { ACTIVE_LIMIT_OWNER_ONLY } from "../shared/active-limit";
 import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -45,6 +46,7 @@ const PROJECT_KEYS = {
   planFreeze: archiveSettingSchema,
   overview: archiveSettingSchema,
   maxPlanIterations: maxPlanIterationsSchema,
+  ownerLanguage: ownerLanguageSchema,
   planning: planningSchema,
   planExemptionPolicy: planExemptionPolicySchema,
   requireRecapApproval: archiveSettingSchema,
@@ -233,9 +235,16 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       // Project settings are string enums; "45" parsed as JSON arrives as a number.
       const parsed = PROJECT_KEYS[key as ProjectKey].parse(typeof value === "number" ? String(value) : value);
       const before = key === "strictPlanning" ? requireProject(projectId).strictPlanning : undefined;
-      const project = store.transaction(() => store.tasks.updateProject(projectId, { [key]: parsed }));
+      const { project, questions } = store.transaction(() => {
+        const previous = key === "ownerLanguage" ? requireProject(projectId).ownerLanguage : undefined;
+        const project = store.tasks.updateProject(projectId, { [key]: parsed });
+        const questions = key === "ownerLanguage" && project.ownerLanguage !== previous
+          ? refreshIterationQuestionCopy(bb.storage.database(), { projectId }) : [];
+        return { project, questions };
+      });
       if (key === "strictPlanning" && project.strictPlanning !== before) bb.log.info(`strict planning for ${project.prefix}: ${before ?? "off"} → ${project.strictPlanning}`);
       publishProjectsChanged(bb, projectId);
+      for (const taskId of questions) bb.realtime.publish("tasks:changed", { taskId, projectId });
       return { projectId, key, value: project[key as ProjectKey] };
     },
   };
