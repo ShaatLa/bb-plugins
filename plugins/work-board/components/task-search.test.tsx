@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import {
   createFakePluginHost,
   makeThreadResponse,
@@ -21,6 +21,7 @@ const app = await loadPluginApp(() => import("../app"));
 const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
   cleanup();
+  vi.useRealTimers();
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
@@ -288,24 +289,33 @@ describe("task search", () => {
   });
 
   describe("description reads", () => {
+    beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
     const fullCalls = (slot: { rpcCalls: Array<{ method: string; input: unknown }> }) =>
       slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).archive === "active" && rpcInput(call.input).omitBodies !== true);
-    const settle = () => new Promise((resolve) => setTimeout(resolve, 450));
+    const settle = async () => { await act(async () => { await vi.advanceTimersByTimeAsync(450); }); };
+    const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+      let lastError: unknown;
+      for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+        try { return check(); } catch (error) { lastError = error; }
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      }
+      throw lastError;
+    };
     const openMain = (project: { id: string }, rpc: Record<string, (input: unknown) => Promise<unknown>>) =>
       renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc });
 
     it("makes no body read on mount or for an exact key, and exactly one for a description term", async () => {
       const { project, rpc } = setup();
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       await settle();
       expect(fullCalls(slot)).toHaveLength(0);
       fireEvent.change(input, { target: { value: "8" } });
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       await settle();
       expect(fullCalls(slot)).toHaveLength(0);
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       fireEvent.change(input, { target: { value: "Acceptance criteria nested" } });
       await settle();
       expect(fullCalls(slot)).toHaveLength(1);
@@ -316,7 +326,7 @@ describe("task search", () => {
       await settle();
       expect(fullCalls(slot)).toHaveLength(1);
       fireEvent.change(input, { target: { value: "Acceptance" } });
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       expect(fullCalls(slot)).toHaveLength(2);
     });
 
@@ -327,8 +337,8 @@ describe("task search", () => {
       const listProjects = rpc.listProjects!;
       rpc.listProjects = async (input) => { await gate; return listProjects(input); };
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
-      await waitFor(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks")).toBe(true));
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
+      await waitUntil(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks")).toBe(true));
       await settle();
       fireEvent.change(input, { target: { value: "8" } });
       await settle();
@@ -341,8 +351,8 @@ describe("task search", () => {
       const { store, project, rpc } = setup();
       store.tasks.createTask({ projectId: project.id, title: "Localized card", description: "Привет Мир" });
       const slot = openMain(project, rpc);
-      fireEvent.change(await slot.findByRole("combobox", { name: "Search tasks" }), { target: { value: "привет мир" } });
-      await slot.findByRole("option", { name: /Localized card/ });
+      fireEvent.change(await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" })), { target: { value: "привет мир" } });
+      await waitUntil(() => slot.getByRole("option", { name: /Localized card/ }));
     });
 
     it("keeps light rows searchable while a held second page of the body read loads", async () => {
@@ -360,21 +370,21 @@ describe("task search", () => {
         return listTasks(input);
       };
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       // The complete light index (both pages) is loaded before the body read starts.
-      await waitFor(() => expect(slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).omitBodies === true && rpcInput(call.input).cursor)).toHaveLength(1));
+      await waitUntil(() => expect(slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).omitBodies === true && rpcInput(call.input).cursor)).toHaveLength(1));
       await settle();
       fireEvent.change(input, { target: { value: "zebra" } });
-      await waitFor(() => expect(secondFullPage).toBe(1));
+      await waitUntil(() => expect(secondFullPage).toBe(1));
       // Page two of the body read is held: a key that exists only on light page two still resolves, with no alias lookup.
       fireEvent.change(input, { target: { value: lastKey } });
-      await slot.findByRole("option", { name: new RegExp(lastKey) });
+      await waitUntil(() => slot.getByRole("option", { name: new RegExp(lastKey) }));
       expect(slot.rpcCalls.filter((call) => call.method === "getTaskByKey")).toHaveLength(0);
       fireEvent.change(input, { target: { value: "zebra" } });
-      await slot.findByText("Searching descriptions…");
+      await waitUntil(() => slot.getByText("Searching descriptions…"));
       expect(slot.queryByText("No matching tasks.")).toBeNull();
       release();
-      await slot.findByRole("option", { name: /Bulk 3/ });
+      await waitUntil(() => slot.getByRole("option", { name: /Bulk 3/ }));
     });
 
     it("waits for a held light page before reading bodies for a key on that page", async () => {
@@ -389,14 +399,14 @@ describe("task search", () => {
         return listTasks(input);
       };
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
-      await waitFor(() => expect(slot.rpcCalls.filter((call) => call.method === "listTasks").length).toBeGreaterThan(0));
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
+      await waitUntil(() => expect(slot.rpcCalls.filter((call) => call.method === "listTasks").length).toBeGreaterThan(0));
       const lastKey = keys[keys.length - 1]!;
       fireEvent.change(input, { target: { value: lastKey } });
       await settle();
       expect(fullCalls(slot)).toHaveLength(0);
       release();
-      await slot.findByRole("option", { name: new RegExp(lastKey) });
+      await waitUntil(() => slot.getByRole("option", { name: new RegExp(lastKey) }));
       await settle();
       expect(fullCalls(slot)).toHaveLength(0);
     });
@@ -405,25 +415,25 @@ describe("task search", () => {
       const { store, project, rpc } = setup();
       store.tasks.createTask({ projectId: project.id, title: "Mentions", description: "see ZZZ-999 for context" });
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
-      await waitFor(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks")).toBe(true));
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
+      await waitUntil(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks")).toBe(true));
       await settle();
       fireEvent.change(input, { target: { value: "ZZZ-999" } });
-      await waitFor(() => expect(slot.rpcCalls.some((call) => call.method === "getTaskByKey")).toBe(true));
+      await waitUntil(() => expect(slot.rpcCalls.some((call) => call.method === "getTaskByKey")).toBe(true));
       // The alias miss is fast; the scheduled body read keeps the result pending instead of an empty one.
       expect(slot.queryByText("No matching tasks.")).toBeNull();
       expect(slot.queryByText("Searching tasks…")).not.toBeNull();
-      await slot.findByRole("option", { name: /Mentions/ });
+      await waitUntil(() => slot.getByRole("option", { name: /Mentions/ }));
       expect(fullCalls(slot)).toHaveLength(1);
     });
 
     it("types a key character by character without a body read", async () => {
       const { project, rpc } = setup();
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       await settle();
       for (const value of ["E", "EX", "EXA", "EXA-", "EXA-8"]) fireEvent.change(input, { target: { value } });
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       await settle();
       expect(fullCalls(slot)).toHaveLength(0);
     });
@@ -437,20 +447,20 @@ describe("task search", () => {
         return listTasks(input);
       };
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await slot.findByText("body read failed");
+      await waitUntil(() => slot.getByText("body read failed"));
       expect(slot.queryByText("No matching tasks.")).toBeNull();
       fireEvent.change(input, { target: { value: "" } });
       fireEvent.change(input, { target: { value: "EXA-8" } });
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       expect(slot.queryByText("body read failed")).toBeNull();
       expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await slot.findByText("body read failed");
+      await waitUntil(() => slot.getByText("body read failed"));
       failing = false;
       fireEvent.click(slot.getByRole("button", { name: "Retry" }));
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
     });
 
     it("starts its own body read after the box was cleared and ignores the abandoned read's failure", async () => {
@@ -460,15 +470,15 @@ describe("task search", () => {
       rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
         : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await waitFor(() => expect(held).toHaveLength(1));
+      await waitUntil(() => expect(held).toHaveLength(1));
       fireEvent.change(input, { target: { value: "" } });
       fireEvent.change(input, { target: { value: "Acceptance" } });
       // The new lookup must not join the abandoned read.
-      await waitFor(() => expect(held).toHaveLength(2));
+      await waitUntil(() => expect(held).toHaveLength(2));
       held[1]!.resolve();
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       held[0]!.reject(new Error("stale failure"));
       await settle();
       expect(slot.queryByText("stale failure")).toBeNull();
@@ -483,24 +493,24 @@ describe("task search", () => {
       rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
         : new Promise((resolve, reject) => { held.push({ cursor: rpcInput(input).cursor, resolve: () => void listTasks(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
-      await waitFor(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks" && rpcInput(call.input).cursor)).toBe(true));
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
+      await waitUntil(() => expect(slot.rpcCalls.some((call) => call.method === "listTasks" && rpcInput(call.input).cursor)).toBe(true));
       await settle();
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await waitFor(() => expect(held).toHaveLength(1));              // A page 1
+      await waitUntil(() => expect(held).toHaveLength(1));              // A page 1
       fireEvent.change(input, { target: { value: "" } });
       fireEvent.change(input, { target: { value: "Acceptance" } });
-      await waitFor(() => expect(held).toHaveLength(2));              // B page 1 is its own request
+      await waitUntil(() => expect(held).toHaveLength(2));              // B page 1 is its own request
       held[0]!.resolve();
-      await waitFor(() => expect(held).toHaveLength(3));              // A page 2
+      await waitUntil(() => expect(held).toHaveLength(3));              // A page 2
       held[1]!.resolve();
-      await waitFor(() => expect(held).toHaveLength(4));              // B page 2 does not join A's page 2
+      await waitUntil(() => expect(held).toHaveLength(4));              // B page 2 does not join A's page 2
       held[2]!.reject(new Error("abandoned failure"));
       await settle();
       expect(slot.queryByText("abandoned failure")).toBeNull();
       expect(slot.queryByText("Searching descriptions…") ?? slot.queryByText("Searching tasks…")).not.toBeNull();
       held[3]!.resolve();
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
     });
 
     it("never shows an abandoned read's failure that arrived while the search was cleared", async () => {
@@ -510,7 +520,7 @@ describe("task search", () => {
       rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
         : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       // Record every node the page ever renders: a stale error can flash between a render and its effects.
       let leaked = false;
       const observer = new MutationObserver((records) => {
@@ -518,17 +528,17 @@ describe("task search", () => {
       });
       observer.observe(document.body, { subtree: true, childList: true, characterData: true });
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await waitFor(() => expect(held).toHaveLength(1));
+      await waitUntil(() => expect(held).toHaveLength(1));
       fireEvent.change(input, { target: { value: "" } });
       held[0]!.reject(new Error("stale failure"));
       await settle();
       fireEvent.change(input, { target: { value: "Acceptance" } });
-      await waitFor(() => expect(held).toHaveLength(2));
+      await waitUntil(() => expect(held).toHaveLength(2));
       expect(slot.queryByText("stale failure")).toBeNull();
       expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
       expect(slot.queryByText("Searching descriptions…") ?? slot.queryByText("Searching tasks…")).not.toBeNull();
       held[1]!.resolve();
-      await slot.findByRole("option", { name: /EXA-8/ });
+      await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
       observer.takeRecords().forEach((record) => record.addedNodes.forEach((node) => { if (node.textContent?.includes("stale failure")) leaked = true; }));
       observer.disconnect();
       expect(leaked).toBe(false);
@@ -541,22 +551,22 @@ describe("task search", () => {
       rpc.listTasks = (input) => rpcInput(input).omitBodies === true ? listTasks(input)
         : new Promise((resolve, reject) => { held.push({ resolve: () => void listTasks(input).then(resolve), reject }); });
       const slot = openMain(project, rpc);
-      const input = await slot.findByRole("combobox", { name: "Search tasks" });
+      const input = await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" }));
       fireEvent.change(input, { target: { value: "Acceptance criteria" } });
-      await waitFor(() => expect(held).toHaveLength(1));
+      await waitUntil(() => expect(held).toHaveLength(1));
       // The topbar Refresh drops existing flights (shell/refresh.tsx), so the second read is a new request.
       fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
-      await waitFor(() => expect(held).toHaveLength(2));
+      await waitUntil(() => expect(held).toHaveLength(2));
       if (order === "A rejects after B resolved") {
         held[1]!.resolve();
-        await slot.findByRole("option", { name: /EXA-8/ });
+        await waitUntil(() => slot.getByRole("option", { name: /EXA-8/ }));
         held[0]!.reject(new Error("older failure"));
         await settle();
         expect(slot.queryByText("older failure")).toBeNull();
         expect(slot.getByRole("option", { name: /EXA-8/ })).toBeDefined();
       } else {
         held[1]!.reject(new Error("latest failure"));
-        await slot.findByText("latest failure");
+        await waitUntil(() => slot.getByText("latest failure"));
         held[0]!.resolve();
         await settle();
         expect(slot.getByText("latest failure")).toBeDefined();
@@ -574,11 +584,11 @@ describe("task search", () => {
         return getTaskByKey(input);
       };
       const slot = renderSlot(app.navPanels[0]!, { subPath: "all" }, { rpc });
-      fireEvent.change(await slot.findByRole("combobox", { name: "Search tasks" }), { target: { value: "EXA-8" } });
-      await slot.findByText("key lookup failed");
+      fireEvent.change(await waitUntil(() => slot.getByRole("combobox", { name: "Search tasks" })), { target: { value: "EXA-8" } });
+      await waitUntil(() => slot.getByText("key lookup failed"));
       failing = false;
       fireEvent.click(slot.getByRole("button", { name: "Retry" }));
-      await slot.findByRole("option", { name: /OTH-1/ });
+      await waitUntil(() => slot.getByRole("option", { name: /OTH-1/ }));
     });
   });
 });

@@ -1,4 +1,4 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { MANAGER } from "../attention/fixtures";
 import { bbCli, resetCapacityCache } from "../queue/capacity";
@@ -12,7 +12,7 @@ import { computeOccupancy, type CardWork } from "./occupancy";
 import { getLimit, listAudit } from "./store";
 import { sweepActiveLimits } from "./index";
 
-afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
+afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
 type F = ReturnType<typeof baseFixture>;
 /** The host answers every thread read with an idle, available session. */
@@ -222,6 +222,7 @@ describe("Spawn Gate and the latest gate checks", () => {
   });
 
   it("reads the Overview gate again after the host read and leaves no reservation behind when it refuses", async () => {
+    vi.useFakeTimers({ toFake: ["Date"] });
     const f = fixture();
     const owner = { kind: "person" as const, threadId: null, name: "Owner" };
     const agent = { kind: "agent" as const, threadId: "thr_author", name: "agent (thr_author)" };
@@ -232,8 +233,8 @@ describe("Spawn Gate and the latest gate checks", () => {
     await f.call("setPlanRecap", { taskId: card.id, body: "You get one table.", author: agent });
     f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_reader", presetName: "Attached", title: "r", liveStatus: "idle", linkOrigin: "manual" });
     await setLimit(f, 2);
-    // The activity reads are shared for a second: let the setting's own read expire so the next one reaches the host.
-    await new Promise((resolve) => setTimeout(resolve, 1100));
+    // The activity reads are shared for a second: advance the clock past the cache TTL so the next one reaches the host.
+    vi.advanceTimersByTime(1100);
     // The gate closes while the host is being read.
     f.harness.sdk.stub("threads.list", async () => { f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" }); return []; });
     f.threads.threads.set("thr_target", {});

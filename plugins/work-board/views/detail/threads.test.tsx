@@ -24,7 +24,17 @@ if (!window.matchMedia) {
 const app = await loadPluginApp(() => import("../../app"));
 
 stubDetailWidth(1000);
-afterEach(cleanup);
+afterEach(() => { cleanup(); vi.useRealTimers(); });
+
+const tick = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
 
 const PROJECT_ID = "01HZZZZZZZZZZZZZZZZZZZZZP1";
 const TASK_ID = "01HZZZZZZZZZZZZZZZZZZZZZT5";
@@ -334,33 +344,35 @@ describe("task detail pull request pills", () => {
   });
 
   it("coalesces a burst of focus events behind one stale revalidation", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let lookups = 0;
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
       rpc: detailRpc({ listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; } }),
     });
-    await waitFor(() => expect(lookups).toBe(1));
+    await waitUntil(() => expect(lookups).toBe(1));
     // Inside the window after mount: no lookups.
     for (let i = 0; i < 3; i++) window.dispatchEvent(new Event("focus"));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await tick(100);
     expect(lookups).toBe(1);
     // Stale focus: one lookup, resolved at once; the following burst inside 15 s adds nothing.
     const realNow = Date.now.bind(Date);
     let skew = PR_FOCUS_STALE_MS + 1;
     vi.spyOn(Date, "now").mockImplementation(() => realNow() + skew);
     window.dispatchEvent(new Event("focus"));
-    await waitFor(() => expect(lookups).toBe(2));
+    await waitUntil(() => expect(lookups).toBe(2));
     for (let i = 0; i < 3; i++) window.dispatchEvent(new Event("focus"));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await tick(100);
     expect(lookups).toBe(2);
     // Another full window later it revalidates again.
     skew += PR_FOCUS_STALE_MS + 1;
     window.dispatchEvent(new Event("focus"));
-    await waitFor(() => expect(lookups).toBe(3));
+    await waitUntil(() => expect(lookups).toBe(3));
     vi.restoreAllMocks();
     void slot;
   });
 
   it("does not look up pull requests for a task without attached threads, on mount or focus", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let lookups = 0;
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
       rpc: detailRpc({
@@ -368,13 +380,14 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await slot.findByRole("textbox", { name: "Task title" });
+    await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
     window.dispatchEvent(new Event("focus"));
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await tick(150);
     expect(lookups).toBe(0);
   });
 
   it("does not look up pull requests when the last thread is detached", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let detached = false;
     let lookups = 0;
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
@@ -387,17 +400,18 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await slot.findByRole("button", { name: "Open thread Worker" });
-    await waitFor(() => expect(lookups).toBe(1));
+    await waitUntil(() => slot.getByRole("button", { name: "Open thread Worker" }));
+    await waitUntil(() => expect(lookups).toBe(1));
     // The thread leaves the card the way an agent's `detach` does: the list changes and a realtime event follows.
     detached = true;
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-    await waitFor(() => expect(slot.queryByRole("button", { name: "Open thread Worker" })).toBeNull());
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitUntil(() => expect(slot.queryByRole("button", { name: "Open thread Worker" })).toBeNull());
+    await tick(200);
     expect(lookups).toBe(1);
   });
 
   it("attaching the first thread costs one pull-request lookup, not one per thread-list phase", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let attached = false;
     let lookups = 0;
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
@@ -410,17 +424,18 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await slot.findByRole("textbox", { name: "Task title" });
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
+    await tick(100);
     expect(lookups).toBe(0);
     attached = true;
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-    await waitFor(() => expect(lookups).toBe(1));
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    await waitUntil(() => expect(lookups).toBe(1));
+    await tick(450);
     expect(lookups).toBe(1);
   });
 
   it("one global Refresh tasks click costs one pull-request lookup on a task with a thread", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let slow = false;
     let lookups = 0;
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
@@ -432,16 +447,17 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await waitFor(() => expect(lookups).toBe(1));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await waitUntil(() => expect(lookups).toBe(1));
+    await tick(100);
     slow = true;
-    fireEvent.click(await slot.findByRole("button", { name: "Refresh tasks" }));
-    await waitFor(() => expect(lookups).toBe(2));
-    await new Promise((resolve) => setTimeout(resolve, 450));
+    fireEvent.click(await waitUntil(() => slot.getByRole("button", { name: "Refresh tasks" })));
+    await waitUntil(() => expect(lookups).toBe(2));
+    await tick(450);
     expect(lookups).toBe(2);
   });
 
   it("one Refresh tasks click costs one lookup even while an older thread read is pending", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let holds: Promise<void>[] = [];
     let calls = 0;
     const gates: (() => void)[] = [];
@@ -455,23 +471,24 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await waitFor(() => expect(lookups).toBe(1));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await waitUntil(() => expect(lookups).toBe(1));
+    await tick(100);
     holds = [0, 1].map(() => new Promise<void>((resolve) => { gates.push(resolve); }));
     // An older thread read (event-driven) is pending when the global refresh starts its own read.
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-    await waitFor(() => expect(calls).toBe(1));
-    fireEvent.click(await slot.findByRole("button", { name: "Refresh tasks" }));
-    await waitFor(() => expect(calls).toBe(2));
+    await waitUntil(() => expect(calls).toBe(1));
+    fireEvent.click(await waitUntil(() => slot.getByRole("button", { name: "Refresh tasks" })));
+    await waitUntil(() => expect(calls).toBe(2));
     gates[0]!();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     gates[1]!();
-    await waitFor(() => expect(lookups).toBe(2));
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitUntil(() => expect(lookups).toBe(2));
+    await tick(300);
     expect(lookups).toBe(2);
   });
 
   it("a thread reload that finishes after the view is closed starts no pull-request lookup", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let hold: Promise<void> | null = null;
     let release!: () => void;
     let lookups = 0;
@@ -484,13 +501,13 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => { lookups += 1; return { pullRequests: [], unavailableThreadIds: [] }; },
       }),
     });
-    await waitFor(() => expect(lookups).toBe(1));
+    await waitUntil(() => expect(lookups).toBe(1));
     hold = new Promise<void>((resolve) => { release = resolve; });
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await tick(150);
     slot.unmount();
     release();
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await tick(150);
     expect(lookups).toBe(1);
   });
 
@@ -505,6 +522,7 @@ describe("task detail pull request pills", () => {
   });
 
   it("does not start a stale-focus lookup while any earlier lookup is still pending", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     let detached = false;
     const pending: (() => void)[] = [];
     const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, {
@@ -513,22 +531,22 @@ describe("task detail pull request pills", () => {
         listTaskPullRequests: () => new Promise((resolve) => { pending.push(() => resolve({ pullRequests: [], unavailableThreadIds: [] })); }),
       }),
     });
-    await slot.findByRole("button", { name: "Open thread Offline worker" });
-    await waitFor(() => expect(pending).toHaveLength(1));
+    await waitUntil(() => slot.getByRole("button", { name: "Open thread Offline worker" }));
+    await waitUntil(() => expect(pending).toHaveLength(1));
     // A realtime event drops the shared RPC flight, so the refresh after one of two threads leaves
     // starts a second lookup while the first is still pending: two overlap.
     await slot.behavior.emitRealtime("projects:changed", {});
     detached = true;
     await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
-    await waitFor(() => expect(pending).toHaveLength(2));
+    await waitUntil(() => expect(pending).toHaveLength(2));
     pending[0]!();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     // Another event clears the shared flight again, so only the outstanding count can hold the focus back.
     await slot.behavior.emitRealtime("projects:changed", {});
     const realNow = Date.now.bind(Date);
     vi.spyOn(Date, "now").mockImplementation(() => realNow() + PR_FOCUS_STALE_MS + 1);
     window.dispatchEvent(new Event("focus"));
-    await new Promise((resolve) => setTimeout(resolve, 100));
+    await tick(100);
     expect(pending).toHaveLength(2);
     pending[1]!();
     vi.restoreAllMocks();
@@ -705,18 +723,18 @@ it.each(["main", "side"])("renders an EXA-71-sized card within 2 s while Git and
 });
 
 it.each(["main", "side"])("keeps editors and navigation usable during a background refresh (%s)", async (surface) => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   let refreshing = false;
   let finishRefresh!: () => void;
   const pending = new Promise<void>((resolve) => { finishRefresh = resolve; });
-  let lookupStarted!: () => void;
-  const started = new Promise<void>((resolve) => { lookupStarted = resolve; });
+  let lookupStarted = false;
   const options = { rpc: detailRpc({
     getTaskByKey: async () => {
       if (refreshing) await pending;
       return { task: { ...task, title: refreshing ? "Updated by another worker" : task.title } };
     },
     listTaskPullRequests: async () => {
-      if (refreshing) { lookupStarted(); await pending; }
+      if (refreshing) { lookupStarted = true; await pending; }
       return { pullRequests: [], unavailableThreadIds: [] };
     },
     listPrLinks: () => ({ links: [] }),
@@ -724,7 +742,7 @@ it.each(["main", "side"])("keeps editors and navigation usable during a backgrou
   const slot = surface === "main"
     ? renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, options)
     : renderSlot(taskTab(app), { threadId: "thr_parent", environment: null }, { ...options, experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-5" } } });
-  const title = await slot.findByRole("textbox", { name: "Task title" });
+  const title = await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
   const activity = slot.getByRole("region", { name: "Activity" });
   const composer = activity.querySelector(".tiptap")!;
   title.focus();
@@ -734,16 +752,16 @@ it.each(["main", "side"])("keeps editors and navigation usable during a backgrou
   await slot.behavior.emitRealtime("threads:changed", { taskId: TASK_ID });
   const syncButton = slot.getByRole("button", { name: "Sync PRs" });
   // Wait on the pending lookup itself; the PR-link query is idle, so the Sync PRs spinner stays off.
-  await started;
+  await waitUntil(() => expect(lookupStarted).toBe(true));
   // Commit the refresh render while the lookup is still pending, then the PR-link spinner must be idle.
-  await act(async () => { await new Promise((resolve) => setTimeout(resolve, 50)); });
+  await tick(50);
   expect(syncButton.getAttribute("aria-busy")).toBe("false");
   expect(slot.getByRole("textbox", { name: "Task title" })).toBe(title);
   expect(document.activeElement).toBe(title);
   expect(title.textContent).toBe("Unsaved title draft");
   expect(slot.getByRole("button", { name: "Copy task link" }).hasAttribute("disabled")).toBe(false);
   finishRefresh();
-  await waitFor(() => expect(syncButton.getAttribute("aria-busy")).toBe("false"));
+  await waitUntil(() => expect(syncButton.getAttribute("aria-busy")).toBe("false"));
   expect(slot.getByRole("textbox", { name: "Task title" })).toBe(title);
   expect(title.textContent).toBe("Unsaved title draft");
   expect(activity.querySelector(".tiptap")).toBe(composer);

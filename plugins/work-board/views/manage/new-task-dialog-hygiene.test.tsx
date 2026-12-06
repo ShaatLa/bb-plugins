@@ -1,13 +1,22 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
-import { afterEach, describe, expect, it } from "vitest";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeTask, rpcInput } from "../../test-fixtures.js";
 import { NEW_TASK_DRAFT_STORAGE_KEY } from "./new-task-draft.js";
 
 globalThis.ResizeObserver ??= class { observe() {} unobserve() {} disconnect() {} };
 const app = await loadPluginApp(() => import("../../app"));
-afterEach(() => { cleanup(); window.localStorage.clear(); });
+afterEach(() => { cleanup(); vi.useRealTimers(); window.localStorage.clear(); });
+
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
 
 const Panel = app.navPanels[0]!.component;
 const ID_A = "01HZZZZZZZZZZZZZZZZZZZZZP1";
@@ -35,18 +44,20 @@ const created = (input: Record<string, unknown>) => makeTask({ id: "01HZZZZZZZZZ
 
 describe("closed New task / New project dialogs", () => {
   it("fire no dialog-only reads until opened", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const calls: string[] = [];
     const slot = renderSlot(app.navPanels[0]!, { subPath: ID_A }, { rpc: rpcWith({}, calls) });
-    await slot.findAllByRole("button", { name: /New task/ });
-    await new Promise((resolve) => setTimeout(resolve, 150));
+    await waitUntil(() => expect(slot.getAllByRole("button", { name: /New task/ }).length).toBeGreaterThan(0));
+    await act(async () => { await vi.advanceTimersByTimeAsync(150); });
     expect(calls).not.toContain("listBbProjects");
     const labelReads = calls.filter((call) => call === "listLabels").length;
-    fireEvent.click((await slot.findAllByRole("button", { name: /New task/ }))[0]!);
-    await slot.findByRole("button", { name: /^Task\b/ });
-    await waitFor(() => expect(calls.filter((call) => call === "listLabels").length).toBeGreaterThan(labelReads));
+    fireEvent.click(slot.getAllByRole("button", { name: /New task/ })[0]!);
+    await waitUntil(() => slot.getByRole("button", { name: /^Task\b/ }));
+    await waitUntil(() => expect(calls.filter((call) => call === "listLabels").length).toBeGreaterThan(labelReads));
   });
 
   it("a dialog mounted late adds no project or label reads on projects:changed while closed, and opens on the renamed project", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
     const calls: string[] = [];
     let listed = [projectA];
     const task = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT9", projectId: ID_A, key: "EXA-9", title: "A task", number: 9 });
@@ -54,27 +65,27 @@ describe("closed New task / New project dialogs", () => {
       listProjects: () => ({ projects: listed }),
       listTasks: () => ({ tasks: [task] }),
     }, calls) });
-    await slot.findByText("A task");
+    await waitUntil(() => slot.getByText("A task"));
     // The list view (and its own New task dialog) mounts only now, after the shell has settled.
     slot.lifecycle.rerender(<Panel subPath={`${ID_A}?view=list`} />);
-    await slot.findByText("1 task");
-    await new Promise((resolve) => setTimeout(resolve, 200));
+    await waitUntil(() => slot.getByText("1 task"));
+    await act(async () => { await vi.advanceTimersByTimeAsync(200); });
     const reads = () => ({ projects: calls.filter((call) => call === "listProjects").length, labels: calls.filter((call) => call === "listLabels").length });
     const before = reads();
     listed = [{ ...projectA, name: "Renamed while closed" }];
     await slot.behavior.emitRealtime("projects:changed", {});
     // The refresh's reads arrive (awaited, not timed); the quiet period then shows the closed dialogs add none.
-    await waitFor(() => expect({ projects: reads().projects - before.projects, labels: reads().labels - before.labels }).toEqual(EXPECTED_DELTA), { timeout: 5000 });
-    await new Promise((resolve) => setTimeout(resolve, 300));
+    await waitUntil(() => expect({ projects: reads().projects - before.projects, labels: reads().labels - before.labels }).toEqual(EXPECTED_DELTA), 5000);
+    await act(async () => { await vi.advanceTimersByTimeAsync(300); });
     const after = reads();
     // Reads by the shell, top bar and list themselves; the closed dialogs add none (calibrated on the fixed code).
     expect({ projects: after.projects - before.projects, labels: after.labels - before.labels }).toEqual(EXPECTED_DELTA);
-    fireEvent.click((await slot.findAllByRole("button", { name: /New task/ }))[0]!);
-    fireEvent.click(await slot.findByRole("button", { name: /^Task\b/ }));
+    fireEvent.click(slot.getAllByRole("button", { name: /New task/ })[0]!);
+    fireEvent.click(await waitUntil(() => slot.getByRole("button", { name: /^Task\b/ })));
     // The dialog header names the project the draft will be created in.
-    const dialog = await slot.findByRole("dialog");
+    const dialog = await waitUntil(() => slot.getByRole("dialog"));
     expect(within(dialog).getAllByText(/Renamed while closed/).length).toBeGreaterThan(0);
-    await waitFor(() => expect(reads().labels).toBeGreaterThan(after.labels));
+    await waitUntil(() => expect(reads().labels).toBeGreaterThan(after.labels));
   });
 
   it("keeps Create more across dismiss and reopen of the same dialog, and still submits", async () => {

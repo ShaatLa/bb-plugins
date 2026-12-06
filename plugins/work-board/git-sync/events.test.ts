@@ -1104,6 +1104,7 @@ describe("fencing and recovery", () => {
     f.db.transaction(() => recordPrEvents(f.db, f.store.tasks, { projectId: f.tracker.id, config: createGitSyncStore(f.db).config(f.tracker.id), snapshot: snap(value) }))();
 
   it("keeps a second, independent drainer off a live attempt past the lease, so its definite rejection is still retried", async () => {
+    vi.useFakeTimers({ toFake: ["Date", "setTimeout", "clearTimeout", "setInterval", "clearInterval"] });
     Object.assign(claimLease, { ms: 300, renewMs: 50 });
     const f = setup();
     f.card();
@@ -1113,9 +1114,11 @@ describe("fencing and recovery", () => {
     let release!: () => void;
     f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });
     const first = f.events.drain();
-    await vi.waitFor(() => expect(f.threads.sends).toBe(1));
+    await Promise.resolve();
+    for (let i = 0; i < 20 && f.threads.sends < 1; i++) await vi.advanceTimersByTimeAsync(1);
+    expect(f.threads.sends).toBe(1);
     // Twice the lease passes while the send is held; the renewed claim keeps the other drainer away.
-    await new Promise((resolve) => setTimeout(resolve, 700));
+    await vi.advanceTimersByTimeAsync(700);
     await other.drain();
     expect(f.deliveries()).toMatchObject([{ state: "sending", attempts: 1 }]);
     // Even a provisional unknown, as a reconciler would leave it, yields to this attempt's own definite result.
@@ -1130,6 +1133,7 @@ describe("fencing and recovery", () => {
     await other.drain();
     expect(f.deliveries()).toMatchObject([{ state: "sent", attempts: 2 }]);
     expect(f.threads.sends).toBe(2);
+    vi.useRealTimers();
   });
 
   it("searches unproven sends least recently searched first, so a busy batch cannot starve the last one", async () => {

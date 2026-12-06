@@ -2,7 +2,7 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import os from "node:os";
 import { join } from "node:path";
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
@@ -32,8 +32,21 @@ window.PointerEvent ??= window.MouseEvent as typeof PointerEvent;
 Element.prototype.setPointerCapture ??= () => {};
 
 const app = await loadPluginApp(() => import("../app"));
+const waitUntil = async <T,>(check: () => Promise<T> | T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return await check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
+const wait = <T,>(check: () => Promise<T> | T, timeout = 8_000): Promise<T> =>
+  vi.isFakeTimers() ? waitUntil(check, timeout) : waitFor(check, { timeout });
+const tick = async (ms: number) => {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+};
 const editStatuses = async (settings: ReturnType<typeof renderSlot>) => {
-  fireEvent.click(await settings.findByRole("button", { name: "Edit statuses" }));
+  fireEvent.click(await wait(() => settings.getByRole("button", { name: "Edit statuses" })));
 };
 it("loads shared storage statistics in General without maintenance, and performs maintenance on request", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -58,6 +71,7 @@ it("loads shared storage statistics in General without maintenance, and performs
 });
 afterEach(() => {
   cleanup();
+  vi.useRealTimers();
   window.localStorage.clear();
 });
 
@@ -380,6 +394,7 @@ it("saves a project workflow in compact settings and uses it in the list, board 
 });
 
 it("saves a name when its field is left, adds a status only on Enter, writes removals at once, hides system removal, and keeps rejected drafts editable", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -402,9 +417,9 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
       },
     );
     await editStatuses(settings);
-    const backlog = await settings.findByRole("textbox", {
+    const backlog = await wait(() => settings.getByRole("textbox", {
       name: "Status name backlog",
-    });
+    }));
     // No status is special: even Backlog can be removed.
     expect(
       settings.queryByRole("button", { name: "Remove Backlog" }),
@@ -424,7 +439,7 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
     fireEvent.keyDown(moveBacklog, { key: " " });
     fireEvent.keyDown(moveBacklog, { key: "ArrowDown" });
     fireEvent.keyDown(moveBacklog, { key: "Enter" });
-    await waitFor(() =>
+    await wait(() =>
       expect(store.tasks.getProject(project.id)?.statuses?.[0]?.id).toBe(
         "todo",
       ),
@@ -436,7 +451,7 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
     fireEvent.change(renamedBacklog, { target: { value: "Incoming" } });
     // Leaving the field saves the name; nothing else is asked for.
     fireEvent.blur(renamedBacklog);
-    await waitFor(() =>
+    await wait(() =>
       expect(
         store.tasks
           .getProject(project.id)
@@ -454,11 +469,11 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
     );
     // Leaving the field does not add the status: the row stays, marked "Not added".
     fireEvent.blur(settings.getByRole("textbox", { name: "New status name" }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     expect(store.tasks.getProject(project.id)?.statuses?.some((s) => s.id === "status")).toBe(false);
     expect(settings.getByText("Not added")).toBeTruthy();
     fireEvent.keyDown(settings.getByRole("textbox", { name: "New status name" }), { key: "Enter" });
-    await waitFor(() =>
+    await wait(() =>
       expect(
         store.tasks
           .getProject(project.id)
@@ -474,17 +489,17 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
       status: "status",
     });
     fireEvent.click(
-      await settings.findByRole("button", { name: "Remove Проверка" }),
+      await wait(() => settings.getByRole("button", { name: "Remove Проверка" })),
     );
     // A status that still holds cards opens the dialog; Delete waits for the target.
-    fireEvent.click(await settings.findByRole("combobox", { name: "Move cards to" }));
-    fireEvent.click(await settings.findByRole("option", { name: "Todo" }));
+    fireEvent.click(await wait(() => settings.getByRole("combobox", { name: "Move cards to" })));
+    fireEvent.click(await wait(() => settings.getByRole("option", { name: "Todo" })));
     fireEvent.click(settings.getByRole("button", { name: "Delete" }));
-    await waitFor(() => expect(store.tasks.getTask(task.id)?.status).toBe("todo"));
-    await waitFor(() =>
+    await wait(() => expect(store.tasks.getTask(task.id)?.status).toBe("todo"));
+    await wait(() =>
       expect(store.tasks.getProject(project.id)?.statuses).toHaveLength(6),
     );
-    await waitFor(() =>
+    await wait(() =>
       expect(
         settings.queryByRole("textbox", { name: "Status name status" }),
       ).toBeNull(),
@@ -496,7 +511,7 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
       { target: { value: "Todo" } },
     );
     fireEvent.click(settings.getByRole("button", { name: "Add new status" }));
-    await settings.findByRole("alert");
+    await wait(() => settings.getByRole("alert"));
     expect(store.tasks.getProject(project.id)?.statuses).toHaveLength(6);
     expect(
       (
@@ -678,6 +693,7 @@ it("lets the owner switch the two thread-archive settings, each in its own secti
 });
 
 it("refuses an empty status name inline without writing, saves the corrected name on blur, and Done drops a blank draft", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -685,18 +701,18 @@ it("refuses an empty status name inline without writing, saves the corrected nam
     registerTasksApi(bb, store);
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
     await editStatuses(settings);
-    const name = await settings.findByRole("textbox", { name: "Status name backlog" }) as HTMLInputElement;
+    const name = await wait(() => settings.getByRole("textbox", { name: "Status name backlog" })) as HTMLInputElement;
     fireEvent.change(name, { target: { value: "" } });
     fireEvent.blur(name);
-    expect((await settings.findByRole("alert")).textContent).toMatch(/Enter a name/);
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    expect((await wait(() => settings.getByRole("alert"))).textContent).toMatch(/Enter a name/);
+    await tick(50);
     expect(settings.rpcCalls.filter((call) => call.method === "updateProject")).toHaveLength(0);
     expect(store.tasks.getProject(alpha.id)?.statuses?.[0]?.name ?? "Backlog").toBe("Backlog");
     // Correcting the name saves it and clears the error.
     fireEvent.change(settings.getByRole("textbox", { name: "Status name backlog" }), { target: { value: "Incoming" } });
     fireEvent.blur(settings.getByRole("textbox", { name: "Status name backlog" }));
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.statuses?.[0]?.name).toBe("Incoming"));
-    await waitFor(() => expect(settings.queryByRole("alert")).toBeNull());
+    await wait(() => expect(store.tasks.getProject(alpha.id)?.statuses?.[0]?.name).toBe("Incoming"));
+    await wait(() => expect(settings.queryByRole("alert")).toBeNull());
     // A blank name left behind holds nothing: Done closes the editor and drops it.
     fireEvent.change(settings.getByRole("textbox", { name: "Status name backlog" }), { target: { value: "" } });
     fireEvent.click(settings.getByRole("button", { name: "Done editing statuses" }));
@@ -913,6 +929,7 @@ it("saves notification modes independently for each selected project", async () 
 });
 
 it("refreshes only the checks and attention getters on a settings signal, whichever tracker it names, and the wider set on projects:changed", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -922,16 +939,16 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
       rpc: Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)])),
       sdk: { threads: { list: async () => [] } },
     });
-    await settings.findByTestId("attention-sender");
-    await settings.findByTestId("checks-status");
+    await wait(() => settings.getByTestId("attention-sender"));
+    await wait(() => settings.getByTestId("checks-status"));
     // The refreshes the signal must cause arrive (awaited, not timed), then a quiet period shows nothing more follows.
     const burst = async (channel: "settings:changed" | "projects:changed", projectId: string | null, expected: string[]) => {
-      await new Promise((resolve) => setTimeout(resolve, 300));
+      await tick(300);
       const from = settings.rpcCalls.length;
       const methods = () => settings.rpcCalls.slice(from).map((call) => call.method).sort();
       await settings.behavior.emitRealtime(channel, { projectId });
-      await waitFor(() => expect(methods()).toEqual(expected), { timeout: 5000 });
-      await new Promise((resolve) => setTimeout(resolve, 600));
+      await wait(() => expect(methods()).toEqual(expected), 5000);
+      await tick(600);
       return methods();
     };
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
@@ -1165,6 +1182,7 @@ const unloadGuarded = () => {
 };
 
 it("saves a status name on Enter, reverts it on Escape, and has no Save button", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -1173,7 +1191,7 @@ it("saves a status name on Enter, reverts it on Escape, and has no Save button",
     const settings = renderSlot(app.settingsSections[0]!, {}, rpcOf(harness));
     await editStatuses(settings);
     const name = () => settings.getByRole("textbox", { name: "Status name todo" }) as HTMLInputElement;
-    await settings.findByRole("textbox", { name: "Status name todo" });
+    await wait(() => settings.getByRole("textbox", { name: "Status name todo" }));
     expect(within(settings.getByRole("region", { name: "Statuses" })).queryByRole("button", { name: /^(Save|Discard)/ })).toBeNull();
     fireEvent.change(name(), { target: { value: "Ready" } });
     expect(unloadGuarded()).toBe(true);
@@ -1181,12 +1199,12 @@ it("saves a status name on Enter, reverts it on Escape, and has no Save button",
     expect(name().value).toBe("Todo");
     expect(unloadGuarded()).toBe(false);
     fireEvent.blur(name());
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     expect(settings.rpcCalls.filter((call) => call.method === "updateProject")).toHaveLength(0);
     fireEvent.change(name(), { target: { value: "Ready" } });
     fireEvent.keyDown(name(), { key: "Enter" });
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.statuses?.find((status) => status.id === "todo")?.name).toBe("Ready"));
-    await waitFor(() => expect(unloadGuarded()).toBe(false));
+    await wait(() => expect(store.tasks.getProject(alpha.id)?.statuses?.find((status) => status.id === "todo")?.name).toBe("Ready"));
+    await wait(() => expect(unloadGuarded()).toBe(false));
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1212,6 +1230,7 @@ it("serializes two quick renames: the second is built on the first's result", as
 });
 
 it("adds a new status by its ✓ button or Enter only, and cancels an unadded row", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -1219,12 +1238,12 @@ it("adds a new status by its ✓ button or Enter only, and cancels an unadded ro
     registerTasksApi(bb, store);
     const settings = renderSlot(app.settingsSections[0]!, {}, rpcOf(harness));
     await editStatuses(settings);
-    fireEvent.click(await settings.findByRole("button", { name: "Add status" }));
+    fireEvent.click(await wait(() => settings.getByRole("button", { name: "Add status" })));
     const add = () => settings.getByRole("button", { name: "Add new status" });
     expect(add().hasAttribute("disabled")).toBe(true);
     fireEvent.change(settings.getByRole("textbox", { name: "New status name" }), { target: { value: "Review later" } });
     fireEvent.blur(settings.getByRole("textbox", { name: "New status name" }));
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     expect(store.tasks.getProject(alpha.id)?.statuses?.some((status) => status.name === "Review later")).toBe(false);
     expect(unloadGuarded()).toBe(true);
     fireEvent.click(settings.getByRole("button", { name: "Cancel new status" }));
@@ -1233,8 +1252,8 @@ it("adds a new status by its ✓ button or Enter only, and cancels an unadded ro
     fireEvent.click(settings.getByRole("button", { name: "Add status" }));
     fireEvent.change(settings.getByRole("textbox", { name: "New status name" }), { target: { value: "Review later" } });
     fireEvent.click(add());
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.statuses?.some((status) => status.name === "Review later")).toBe(true));
-    await waitFor(() => expect(settings.queryByRole("textbox", { name: "New status name" })).toBeNull());
+    await wait(() => expect(store.tasks.getProject(alpha.id)?.statuses?.some((status) => status.name === "Review later")).toBe(true));
+    await wait(() => expect(settings.queryByRole("textbox", { name: "New status name" })).toBeNull());
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -1352,6 +1371,7 @@ it("sends a status name reverted to its old stored value while a write of anothe
 });
 
 it("sends a status name reverted while a write is in flight even when the settings tree is gone before the write settles, and shows it saved on return", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -1363,20 +1383,20 @@ it("sends a status name reverted while a write is in flight even when the settin
     rpc.updateProject = (input) => new Promise((resolve) => { writes.push({ input: input as never, release: () => resolve(real(input)) }); });
     let settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
     await editStatuses(settings);
-    const name = async () => await settings.findByRole("textbox", { name: "Status name todo" }) as HTMLInputElement;
+    const name = async () => await wait(() => settings.getByRole("textbox", { name: "Status name todo" })) as HTMLInputElement;
     fireEvent.change(await name(), { target: { value: "Ready" } });
     fireEvent.blur(await name());
-    await waitFor(() => expect(writes).toHaveLength(1));
+    await wait(() => expect(writes).toHaveLength(1));
     fireEvent.change(await name(), { target: { value: "Todo" } });
     cleanup();
-    await new Promise((resolve) => setTimeout(resolve, 50));
+    await tick(50);
     expect(writes).toHaveLength(1);
     writes[0]!.release();
-    await waitFor(() => expect(writes).toHaveLength(2));
+    await wait(() => expect(writes).toHaveLength(2));
     expect(writes[1]!.input.statuses.find((status) => status.id === "todo")?.name).toBe("Todo");
     writes[1]!.release();
-    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.statuses?.find((status) => status.id === "todo")?.name).toBe("Todo"));
-    await waitFor(() => expect(unloadGuarded()).toBe(false));
+    await wait(() => expect(store.tasks.getProject(alpha.id)?.statuses?.find((status) => status.id === "todo")?.name).toBe("Todo"));
+    await wait(() => expect(unloadGuarded()).toBe(false));
     settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
     await editStatuses(settings);
     expect((await name()).value).toBe("Todo");

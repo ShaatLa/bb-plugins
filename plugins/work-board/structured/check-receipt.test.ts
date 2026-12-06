@@ -224,6 +224,12 @@ it("ignores whitespace-only lines and binds each verdict with its original paddi
 
 it.each(["reject","missing","never-read","empty","long","overflow","whitespace","invalid-utf8","signal"])("refuses %s without recording a check or comment", async mode => {
   const f=setup(); f.register(mode); await f.set(setting);
+  if (mode === "never-read") {
+    const realCommand = runner.command;
+    vi.spyOn(runner, "command").mockImplementationOnce((cmd, args, cwd, signal, options) =>
+      realCommand(cmd, args, cwd, signal, { ...options, timeoutMs: 100, killGraceMs: 50 }),
+    );
+  }
   const before = f.comments();
   const reasons: Record<string, RegExp> = {
     reject: /exit 1.*validator diagnostic/s, "never-read": /timed out/, "invalid-utf8": /not valid UTF-8/,

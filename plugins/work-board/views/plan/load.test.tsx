@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
-import { afterEach, expect, it } from "vitest";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { afterEach, expect, it, vi } from "vitest";
 import type { FakePluginHarness } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { BODY, setupPlanHost } from "./test-setup";
@@ -10,10 +10,19 @@ const app = await loadPluginApp(() => import("../../app"));
 const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
   cleanup();
+  vi.useRealTimers();
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
-const sleep = (ms: number) => new Promise((resolve) => setTimeout(resolve, ms));
+const sleep = async (ms: number) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
 
 function counted(host: ReturnType<typeof setupPlanHost>, getTaskByKey?: (real: () => unknown) => unknown) {
   const calls = { getTaskByKey: 0 };
@@ -28,13 +37,14 @@ function counted(host: ReturnType<typeof setupPlanHost>, getTaskByKey?: (real: (
 }
 
 it("reads the task once and refetches only for its own id or an unscoped change", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = setupPlanHost(harnesses);
   await host.save({ baseVersion: 0, body: BODY });
   const other = host.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
   const elsewhere = host.store.tasks.createTask({ projectId: other.id, title: "Elsewhere" });
   const { calls, rpc } = counted(host);
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc });
-  await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitUntil(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
   await sleep(300);
   expect(calls.getTaskByKey).toBe(1);
   const lookupsAfter = async (payload: Record<string, unknown>) => {
@@ -62,12 +72,13 @@ it("shows the error with a Retry that recovers into the plan", async () => {
 });
 
 it("keeps the loaded plan when a later refetch fails", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = setupPlanHost(harnesses);
   await host.save({ baseVersion: 0, body: BODY });
   let failing = false;
   const { rpc } = counted(host, (real) => (failing ? Promise.reject(new Error("later failure")) : real()));
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc });
-  await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitUntil(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
   failing = true;
   await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
   await sleep(300);

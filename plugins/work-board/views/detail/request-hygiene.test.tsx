@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent } from "@testing-library/react";
+import { act, cleanup, fireEvent } from "@testing-library/react";
 import { readdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
@@ -12,17 +12,28 @@ const app = await loadPluginApp(() => import("../../app"));
 const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
   cleanup();
+  vi.useRealTimers();
   await Promise.all(harnesses.splice(0).map((harness) => harness.dispose()));
 });
 
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
+
 it("a task without an epic or attached threads fires no epic, bb-project or pull-request reads while idle", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = setupPlanHost(harnesses);
   const calls: { method: string; input: unknown }[] = [];
   const rpc = Object.fromEntries(Object.entries(host.rpc).map(([method, fn]) => [method, (input: unknown) => { calls.push({ method, input }); return fn(input); }]));
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1" }, { rpc });
-  await slot.findByRole("textbox", { name: "Task title" });
+  await waitUntil(() => slot.getByRole("textbox", { name: "Task title" }));
   window.dispatchEvent(new Event("focus"));
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await act(async () => { await vi.advanceTimersByTimeAsync(300); });
   const methods = calls.map((call) => call.method);
   expect(methods).not.toContain("listBbProjects");
   expect(methods).not.toContain("listTaskPullRequests");
@@ -42,6 +53,7 @@ it("every data-bb-plugin-root selector in components names the plugin next to it
 });
 
 it("discards an older pause read when the task changes during loading", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const host = setupPlanHost(harnesses);
   const { startManualPause } = await import("../../pause/store");
   startManualPause(host.db, host.task.id, "Waiting", 3600000, "owner");
@@ -54,12 +66,12 @@ it("discards an older pause read when the task changes during loading", async ()
     return current;
   } };
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1" }, { rpc });
-  await slot.findByText("Waiting");
+  await waitUntil(() => slot.getByText("Waiting"));
   await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
-  await slot.findByText(/paused by the owner/);
+  await waitUntil(() => slot.getByText(/paused by the owner/));
   const current = await host.harness.callRpc("listPauses", { taskId: host.task.id }) as { pauses: Array<Record<string, unknown>>; automatic: string };
   release({ ...current, pauses: current.pauses.map(row => ({ ...row, source: "auto" })) });
-  await new Promise(resolve => setTimeout(resolve, 100));
+  await act(async () => { await vi.advanceTimersByTimeAsync(100); });
   expect(slot.queryByText(/paused automatically/)).toBeNull();
 });
 

@@ -870,6 +870,15 @@ describe("tasks app shell", () => {
   });
 
   it("single-flights manual refresh against deferred RPCs and keeps geometry stable", async () => {
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+      let lastError: unknown;
+      for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+        try { return check(); } catch (error) { lastError = error; }
+        await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      }
+      throw lastError;
+    };
     let listTasksCalls = 0;
     let title = "Flight title A";
     let holdListTasks = false;
@@ -884,89 +893,93 @@ describe("tasks app shell", () => {
       description: "",
       labelIds: [],
     };
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: "all" },
-      {
-        rpc: seededRpc({
-          listTasks: () => {
-            listTasksCalls += 1;
-            if (!holdListTasks) {
-              return { tasks: [{ ...task, title }] };
-            }
-            return new Promise((resolve) => {
-              pendingResolvers.push(() =>
-                resolve({ tasks: [{ ...task, title }] }),
-              );
-            });
-          },
-          listLabels: () => ({ labels: [] }),
-          listAttachments: () => ({ attachments: [] }),
-          listTaskThreads: () => ({ taskThreads: [] }),
-          listQuestions: () => ({ questions: [] }),
-          listComments: () => ({ comments: [] }),
-        }),
-      },
-    );
-    await slot.findByText("Flight title A");
-    const baselineCalls = listTasksCalls;
-    expect(baselineCalls).toBeGreaterThan(0);
+    try {
+      const slot = renderSlot(
+        app.navPanels[0]!,
+        { subPath: "all" },
+        {
+          rpc: seededRpc({
+            listTasks: () => {
+              listTasksCalls += 1;
+              if (!holdListTasks) {
+                return { tasks: [{ ...task, title }] };
+              }
+              return new Promise((resolve) => {
+                pendingResolvers.push(() =>
+                  resolve({ tasks: [{ ...task, title }] }),
+                );
+              });
+            },
+            listLabels: () => ({ labels: [] }),
+            listAttachments: () => ({ attachments: [] }),
+            listTaskThreads: () => ({ taskThreads: [] }),
+            listQuestions: () => ({ questions: [] }),
+            listComments: () => ({ comments: [] }),
+          }),
+        },
+      );
+      await waitUntil(() => slot.getByText("Flight title A"));
+      const baselineCalls = listTasksCalls;
+      expect(baselineCalls).toBeGreaterThan(0);
 
-    const refresh = slot.getByRole("button", {
-      name: "Refresh tasks",
-    }) as HTMLButtonElement;
-    const idleClassName = refresh.className;
-    expect(idleClassName).toMatch(/size-7/);
-    expect(refresh.getAttribute("aria-busy")).not.toBe("true");
-    expect(refresh.disabled).toBe(false);
-    expect(idleClassName).toMatch(/active:bg-state-active/);
-
-    holdListTasks = true;
-    title = "Flight title B";
-    fireEvent.click(refresh);
-    await waitFor(() => expect(listTasksCalls).toBeGreaterThan(baselineCalls));
-    expect(refresh.disabled).toBe(true);
-    expect(refresh.getAttribute("aria-busy")).toBe("true");
-    expect(refresh.className).toBe(idleClassName);
-
-    const callsWhilePending = listTasksCalls;
-    fireEvent.click(refresh);
-    fireEvent.click(refresh);
-    refresh.focus();
-    fireEvent.click(refresh);
-    await new Promise((resolve) => setTimeout(resolve, 50));
-    expect(listTasksCalls).toBe(callsWhilePending);
-
-    await new Promise((resolve) => setTimeout(resolve, 600));
-    expect(refresh.disabled).toBe(true);
-    expect(listTasksCalls).toBe(callsWhilePending);
-
-    releaseAllPending();
-    await slot.findByText("Flight title B");
-    await waitFor(() => {
-      expect(
-        (
-          slot.getByRole("button", {
-            name: "Refresh tasks",
-          }) as HTMLButtonElement
-        ).disabled,
-      ).toBe(false);
-    });
-
-    title = "Flight title C";
-    fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
-    await waitFor(() =>
-      expect(listTasksCalls).toBeGreaterThan(callsWhilePending),
-    );
-    releaseAllPending();
-    await slot.findByText("Flight title C");
-    await waitFor(() => {
-      const button = slot.getByRole("button", {
+      const refresh = slot.getByRole("button", {
         name: "Refresh tasks",
       }) as HTMLButtonElement;
-      expect(button.disabled).toBe(false);
-      expect(button.getAttribute("aria-busy")).not.toBe("true");
-    });
+      const idleClassName = refresh.className;
+      expect(idleClassName).toMatch(/size-7/);
+      expect(refresh.getAttribute("aria-busy")).not.toBe("true");
+      expect(refresh.disabled).toBe(false);
+      expect(idleClassName).toMatch(/active:bg-state-active/);
+
+      holdListTasks = true;
+      title = "Flight title B";
+      fireEvent.click(refresh);
+      await waitUntil(() => expect(listTasksCalls).toBeGreaterThan(baselineCalls));
+      expect(refresh.disabled).toBe(true);
+      expect(refresh.getAttribute("aria-busy")).toBe("true");
+      expect(refresh.className).toBe(idleClassName);
+
+      const callsWhilePending = listTasksCalls;
+      fireEvent.click(refresh);
+      fireEvent.click(refresh);
+      refresh.focus();
+      fireEvent.click(refresh);
+      await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+      expect(listTasksCalls).toBe(callsWhilePending);
+
+      await act(async () => { await vi.advanceTimersByTimeAsync(600); });
+      expect(refresh.disabled).toBe(true);
+      expect(listTasksCalls).toBe(callsWhilePending);
+
+      releaseAllPending();
+      await waitUntil(() => slot.getByText("Flight title B"));
+      await waitUntil(() => {
+        expect(
+          (
+            slot.getByRole("button", {
+              name: "Refresh tasks",
+            }) as HTMLButtonElement
+          ).disabled,
+        ).toBe(false);
+      });
+
+      title = "Flight title C";
+      fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
+      await waitUntil(() =>
+        expect(listTasksCalls).toBeGreaterThan(callsWhilePending),
+      );
+      releaseAllPending();
+      await waitUntil(() => slot.getByText("Flight title C"));
+      await waitUntil(() => {
+        const button = slot.getByRole("button", {
+          name: "Refresh tasks",
+        }) as HTMLButtonElement;
+        expect(button.disabled).toBe(false);
+        expect(button.getAttribute("aria-busy")).not.toBe("true");
+      });
+    } finally {
+      vi.useRealTimers();
+    }
   });
 
   it("retains stale list data when a manual refresh fails, then recovers", async () => {
@@ -1578,20 +1591,26 @@ describe("tasks app shell", () => {
 
   it("reloads an open project board on projects:changed but not on a settings-only signal", async () => {
     let listTaskCalls = 0;
-    const slot = renderSlot(
-      app.navPanels[0]!,
-      { subPath: `${PROJECT_ID}?view=board` },
-      { rpc: seededRpc({ listLabels: () => ({ labels: [] }), listTasks: () => { listTaskCalls += 1; return { tasks: [] }; } }) },
-    );
-    await waitFor(() => expect(listTaskCalls).toBeGreaterThan(0));
-    const settle = () => act(async () => { await new Promise((resolve) => setTimeout(resolve, 400)); });
-    await settle();
-    const settled = listTaskCalls;
-    await slot.emitRealtime("settings:changed", { projectId: PROJECT_ID });
-    await settle();
-    expect(listTaskCalls).toBe(settled);
-    await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
-    await waitFor(() => expect(listTaskCalls).toBeGreaterThan(settled));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const slot = renderSlot(
+        app.navPanels[0]!,
+        { subPath: `${PROJECT_ID}?view=board` },
+        { rpc: seededRpc({ listLabels: () => ({ labels: [] }), listTasks: () => { listTaskCalls += 1; return { tasks: [] }; } }) },
+      );
+      const settle = () => act(async () => { await vi.advanceTimersByTimeAsync(400); });
+      await settle();
+      expect(listTaskCalls).toBeGreaterThan(0);
+      const settled = listTaskCalls;
+      await slot.emitRealtime("settings:changed", { projectId: PROJECT_ID });
+      await settle();
+      expect(listTaskCalls).toBe(settled);
+      await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+      await settle();
+      expect(listTaskCalls).toBeGreaterThan(settled);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });
 

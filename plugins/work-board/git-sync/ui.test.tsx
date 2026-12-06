@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from "vitest";
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { createStore, registerTasksApi } from "../api";
@@ -27,11 +27,26 @@ window.ResizeObserver ??= class {
   disconnect() {}
 };
 Element.prototype.scrollIntoView ??= () => {};
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
+const wait = <T,>(check: () => T, timeout = 8_000): Promise<T> =>
+  vi.isFakeTimers() ? waitUntil(check, timeout) : waitFor(check, { timeout });
+const tick = async (ms: number) => {
+  await act(async () => { await vi.advanceTimersByTimeAsync(ms); });
+};
+
 const app = await loadPluginApp(() => import("../app"));
 stubDetailWidth(1000);
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
   cleanup();
+  vi.useRealTimers();
   localStorage.clear();
   await Promise.all(hosts.splice(0).map((host) => host.harness.dispose()));
 });
@@ -141,19 +156,19 @@ it.each(["main", "side"])("orders PRs newest first by merge date in the %s task 
 
 // The Git card of the settings page, once its stored configuration has loaded.
 async function openGit(slot: ReturnType<typeof renderSlot>) {
-  const card = await slot.findByRole("region", { name: "Git and pull requests" });
-  const interval = await within(card).findByRole("spinbutton", { name: "Interval (minutes)" });
-  await waitFor(() => expect((interval.closest("fieldset") as HTMLFieldSetElement).disabled).toBe(false));
+  const card = await wait(() => slot.getByRole("region", { name: "Git and pull requests" }));
+  const interval = await wait(() => within(card).getByRole("spinbutton", { name: "Interval (minutes)" }));
+  await wait(() => expect((interval.closest("fieldset") as HTMLFieldSetElement).disabled).toBe(false));
   return within(card);
 }
 const advanced = (git: ReturnType<typeof within>) => fireEvent.click(git.getByText("Advanced settings"));
 // Autosave has written the form and the read after it is applied: the card shows Saved and nothing unsaved.
 const saved = async (git: ReturnType<typeof within>) => {
-  await waitFor(() => {
+  await wait(() => {
     expect(git.getByTestId("save-status").textContent).toBe("Saved");
     expect(git.queryByTestId("git-verifying")).toBeNull();
     expect(git.getByTestId("git-summary").textContent).not.toMatch(/unsaved/);
-  }, { timeout: 3000 });
+  }, 3000);
 };
 // Typing and leaving a field as a person can: a disabled field, or one under a disabled fieldset, takes neither.
 const type = (field: HTMLElement, value: string) => {
@@ -177,11 +192,12 @@ function hold(f: ReturnType<typeof setup>, method: "setGitSyncConfig") {
 const writes = (slot: ReturnType<typeof renderSlot>) => slot.rpcCalls.filter((call) => call.method === "setGitSyncConfig" || call.method === "config.set");
 // An immediate control once the form is clean and verified.
 async function waitForEnabled(git: ReturnType<typeof within>, name: string, role: "switch" | "combobox" = "switch") {
-  await waitFor(() => expect(git.getByRole(role, { name }).hasAttribute("disabled")).toBe(false));
+  await wait(() => expect(git.getByRole(role, { name }).hasAttribute("disabled")).toBe(false));
   return git.getByRole(role, { name });
 }
 
 it("saves switches, repository membership and rule matches at once, and tags, other repositories and rules by themselves", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   f.harness.sdk.stub("projects.list", async () => [
     { id: "proj_service", gitRemoteUrl: "https://github.com/example/service.git" },
@@ -192,26 +208,26 @@ it("saves switches, repository membership and rule matches at once, and tags, ot
   // The section is its own card, open, with a heading; the status line shows the sync state and the repository count.
   const git = await openGit(slot);
   expect(git.getByRole("heading", { level: 3, name: "Git and pull requests" })).toBeTruthy();
-  await waitFor(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 0 repositories"));
+  await wait(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 0 repositories"));
   // Each BB repository is a named switch that saves at once.
-  fireEvent.click(await git.findByRole("switch", { name: "example/service" }));
-  await waitFor(() => expect(data.config(f.project.id).repositories).toEqual(["example/service"]));
-  await waitFor(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 1 repository"));
+  fireEvent.click(await wait(() => git.getByRole("switch", { name: "example/service" })));
+  await wait(() => expect(data.config(f.project.id).repositories).toEqual(["example/service"]));
+  await wait(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 1 repository"));
   fireEvent.click(await waitForEnabled(git, "Periodic synchronization"));
-  await waitFor(() => expect(data.config(f.project.id).enabled).toBe(true));
+  await wait(() => expect(data.config(f.project.id).enabled).toBe(true));
   advanced(git);
   fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await waitFor(() => expect(data.config(f.project.id).overlapEnabled).toBe(true));
+  await wait(() => expect(data.config(f.project.id).overlapEnabled).toBe(true));
   // A manual repository saves as it is added or removed.
   await saved(git);
   fireEvent.click(git.getByText("Other repositories"));
   const input = git.getByRole("textbox", { name: "Git repositories" });
   fireEvent.change(input, { target: { value: "example/infra" } });
   fireEvent.click(git.getByRole("button", { name: /^Add$/ }));
-  await waitFor(() => expect(data.config(f.project.id).repositories).toEqual(["example/service", "example/infra"]));
+  await wait(() => expect(data.config(f.project.id).repositories).toEqual(["example/service", "example/infra"]));
   await saved(git);
   fireEvent.click(git.getByRole("button", { name: "Remove repository example/infra" }));
-  await waitFor(() => expect(data.config(f.project.id).repositories).toEqual(["example/service"]));
+  await wait(() => expect(data.config(f.project.id).repositories).toEqual(["example/service"]));
   await saved(git);
   fireEvent.change(input, { target: { value: "example/tools" } });
   fireEvent.keyDown(input, { key: "Enter" });
@@ -230,21 +246,21 @@ it("saves switches, repository membership and rule matches at once, and tags, ot
   await saved(git);
   // A rule saves once it has a pattern; an empty row holds every save until it gets one or is removed.
   fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  const rule1 = await git.findByRole("textbox", { name: "Rule 1 pattern" });
+  const rule1 = await wait(() => git.getByRole("textbox", { name: "Rule 1 pattern" }));
   fireEvent.change(rule1, { target: { value: "migrations/**" } });
   fireEvent.blur(rule1);
   await saved(git);
   fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  const rule2 = await git.findByRole("textbox", { name: "Rule 2 pattern" });
+  const rule2 = await wait(() => git.getByRole("textbox", { name: "Rule 2 pattern" }));
   fireEvent.change(rule2, { target: { value: "docs/*.json" } });
   fireEvent.click(git.getByRole("button", { name: "Add rule" }));
-  await git.findByRole("button", { name: "Remove rule 3" });
+  await wait(() => git.getByRole("button", { name: "Remove rule 3" }));
   expect(git.getByTestId("git-dirty")).toBeTruthy();
-  fireEvent.blur(git.getByRole("textbox", { name: "Rule 2 pattern" }));
   const before = writes(slot).length;
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  fireEvent.blur(git.getByRole("textbox", { name: "Rule 2 pattern" }));
+  await tick(1000);
   expect(writes(slot)).toHaveLength(before);
-  fireEvent.click(await git.findByRole("button", { name: "Remove rule 3" }));
+  fireEvent.click(await wait(() => git.getByRole("button", { name: "Remove rule 3" })));
   await saved(git);
   const rules = [{ pattern: "migrations/**", match: "changed" }, { pattern: "docs/*.json", match: "changed" }];
   expect(data.config(f.project.id)).toMatchObject({
@@ -253,20 +269,21 @@ it("saves switches, repository membership and rule matches at once, and tags, ot
   });
   expect(git.getByRole("button", { name: "Sync now" }).hasAttribute("disabled")).toBe(false);
   // On the clean form a stored rule's match is written at once.
-  await waitFor(() => expect(git.getByRole("combobox", { name: "Rule 2 match" }).hasAttribute("disabled")).toBe(false));
+  await wait(() => expect(git.getByRole("combobox", { name: "Rule 2 match" }).hasAttribute("disabled")).toBe(false));
   fireEvent.click(git.getByRole("combobox", { name: "Rule 2 match" }));
-  fireEvent.click(await slot.findByRole("option", { name: "Added" }));
-  await waitFor(() => expect(data.config(f.project.id).overlapRules).toEqual([rules[0], { pattern: "docs/*.json", match: "added" }]));
+  fireEvent.click(await wait(() => slot.getByRole("option", { name: "Added" })));
+  await wait(() => expect(data.config(f.project.id).overlapRules).toEqual([rules[0], { pattern: "docs/*.json", match: "added" }]));
   // Off is written at once and keeps the rules; on again shows them.
   fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await waitFor(() => expect(data.config(f.project.id).overlapEnabled).toBe(false));
-  await waitFor(() => expect(git.queryByRole("list", { name: "Overlap rules" })).toBeNull());
+  await wait(() => expect(data.config(f.project.id).overlapEnabled).toBe(false));
+  await wait(() => expect(git.queryByRole("list", { name: "Overlap rules" })).toBeNull());
   fireEvent.click(await waitForEnabled(git, "Highlight shared files"));
-  await waitFor(() => expect((git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("migrations/**"));
-  expect(((await git.findByRole("textbox", { name: "Rule 2 pattern" })) as HTMLInputElement).value).toBe("docs/*.json");
+  await wait(() => expect((git.getByRole("textbox", { name: "Rule 1 pattern" }) as HTMLInputElement).value).toBe("migrations/**"));
+  expect(((await wait(() => git.getByRole("textbox", { name: "Rule 2 pattern" }))) as HTMLInputElement).value).toBe("docs/*.json");
 });
 
 it("never sends an invalid value, not even with a switch flipped meanwhile, and Discard restores the stored values", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   f.harness.sdk.stub("projects.list", async () => [{ id: "proj_service", gitRemoteUrl: "https://github.com/example/service.git" }]);
   const data = createGitSyncStore(f.bb.storage.database());
@@ -277,7 +294,7 @@ it("never sends an invalid value, not even with a switch flipped meanwhile, and 
   expect(git.getByTestId("git-invalid").textContent).toMatch(/^Not saved: Refresh interval: /);
   leave(interval);
   fireEvent.click(git.getByRole("switch", { name: "Periodic synchronization" }));
-  await new Promise((resolve) => setTimeout(resolve, 500));
+  await tick(500);
   expect(writes(slot)).toHaveLength(0);
   expect(data.config(f.project.id)).toMatchObject({ pollMinutes: 5, enabled: false });
   fireEvent.click(git.getByRole("button", { name: "Discard" }));
@@ -288,6 +305,7 @@ it("never sends an invalid value, not even with a switch flipped meanwhile, and 
 });
 
 it("saves a typed number only on blur or Enter, never while typing", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -295,9 +313,9 @@ it("saves a typed number only on blur or Enter, never while typing", async () =>
   const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" });
   // A valid prefix typed during a pause is never written.
   fireEvent.change(interval, { target: { value: "1" } });
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await tick(1000);
   fireEvent.change(interval, { target: { value: "12" } });
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await tick(1000);
   expect(writes(slot)).toHaveLength(0);
   expect(git.queryByTestId("save-status")).toBeNull();
   fireEvent.blur(interval);
@@ -307,7 +325,7 @@ it("saves a typed number only on blur or Enter, never while typing", async () =>
   fireEvent.change(interval, { target: { value: "20" } });
   fireEvent.keyDown(interval, { key: "Enter" });
   // The write is awaited itself: a "Saved" left over from the save before would pass `saved` early.
-  await waitFor(() => expect(data.config(f.project.id).pollMinutes).toBe(20));
+  await wait(() => expect(data.config(f.project.id).pollMinutes).toBe(20));
   await saved(git);
   expect(writes(slot)).toHaveLength(2);
 });
@@ -366,6 +384,7 @@ it("saves an edited interval with the switch clicked next: one write stores both
 });
 
 it("discards an edited interval when Discard is clicked next: no write, and the stored value is shown", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -373,7 +392,7 @@ it("discards an edited interval when Discard is clicked next: no write, and the 
   const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
   type(interval, "9");
   clickFrom(interval, git.getByRole("button", { name: "Discard" }));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   expect(interval.value).toBe("5");
   expect(data.config(f.project.id).pollMinutes).toBe(5);
@@ -381,6 +400,7 @@ it("discards an edited interval when Discard is clicked next: no write, and the 
 });
 
 it("adds a blank rule row when Add rule is clicked after an edit, and writes nothing", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
@@ -391,13 +411,14 @@ it("adds a blank rule row when Add rule is clicked after an edit, and writes not
   type(interval, "9");
   clickFrom(interval, git.getByRole("button", { name: "Add rule" }));
   expect((git.getByRole("textbox", { name: "Rule 2 pattern" }) as HTMLInputElement).value).toBe("");
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   expect(interval.value).toBe("9");
   expect(git.getByTestId("git-dirty")).toBeTruthy();
 });
 
 it("saves an edit once focus leaves the card, also from another control it moved to first", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -409,7 +430,7 @@ it("saves an edit once focus leaves the card, also from another control it moved
   // Focus moves to the Advanced settings summary, inside the card: nothing is written.
   summary.focus();
   expect(document.activeElement).toBe(summary);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   // Then focus leaves the card from the summary: the edit is written once.
   slot.getByRole("combobox", { name: "Settings project" }).focus();
@@ -419,6 +440,7 @@ it("saves an edit once focus leaves the card, also from another control it moved
 });
 
 it("saves an unfinished check name kept on the blur that leaves the card, and only keeps it in the draft inside the card", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -428,7 +450,7 @@ it("saves an unfinished check name kept on the blur that leaves the card, and on
   checks.focus();
   type(checks, "build");
   git.getByRole("spinbutton", { name: "Interval (minutes)" }).focus();
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   expect(git.getByRole("list", { name: "Required GitHub checks: added" }).textContent).toContain("build");
   checks.focus();
@@ -440,6 +462,7 @@ it("saves an unfinished check name kept on the blur that leaves the card, and on
 });
 
 it("saves an edit once when a click on the card heading leaves focus on the page, before another project is chosen", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "red" });
@@ -461,13 +484,14 @@ it("saves an edit once when a click on the card heading leaves focus on the page
   expect(writes(slot)[0]!.method).toBe("setGitSyncConfig");
   expect(writes(slot)[0]!.input).toMatchObject({ config: { pollMinutes: 9 }, baseConfig: { pollMinutes: 5 } });
   fireEvent.click(slot.getByRole("combobox", { name: "Settings project" }));
-  fireEvent.click(await slot.findByRole("option", { name: "Other" }));
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  fireEvent.click(await wait(() => slot.getByRole("option", { name: "Other" })));
+  await tick(200);
   expect(writes(slot)).toHaveLength(1);
   expect(data.config(f.project.id).pollMinutes).toBe(9);
 });
 
 it("keeps focus in the card while the match menu (rendered outside it) is open, and saves both edits when Added is picked", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
@@ -481,11 +505,11 @@ it("keeps focus in the card while the match menu (rendered outside it) is open, 
   const match = git.getByRole("combobox", { name: "Rule 1 match" });
   match.focus();
   fireEvent.click(match);
-  const added = await slot.findByRole("option", { name: "Added" });
+  const added = await wait(() => slot.getByRole("option", { name: "Added" }));
   expect(slot.getByRole("region", { name: "Git and pull requests", hidden: true }).contains(added)).toBe(false);
   added.focus();
   expect(document.activeElement).toBe(added);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   fireEvent.click(added);
   await saved(git);
@@ -494,6 +518,7 @@ it("keeps focus in the card while the match menu (rendered outside it) is open, 
 });
 
 it("keeps a Discard click in Safari, where the clicked button takes no focus: no write, and the stored value shown", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -508,7 +533,7 @@ it("keeps a Discard click in Safari, where the clicked button takes no focus: no
   expect(discard.matches(":disabled")).toBe(false);
   fireEvent.pointerUp(discard);
   fireEvent.click(discard);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(0);
   expect(interval.value).toBe("5");
   expect(data.config(f.project.id).pollMinutes).toBe(5);
@@ -521,13 +546,13 @@ it("keeps a Discard click in Safari, where the clicked button takes no focus: no
   fireEvent.pointerUp(sync);
   fireEvent.click(sync);
   await saved(git);
-  await new Promise((resolve) => setTimeout(resolve, 200));
+  await tick(200);
   expect(writes(slot)).toHaveLength(1);
   expect(data.config(f.project.id)).toMatchObject({ pollMinutes: 9, enabled: true });
   // With no pointer in the card, a blur to nowhere (a click outside, or the window losing focus) writes.
   type(interval, "7");
   fireEvent.blur(interval, { relatedTarget: null });
-  await waitFor(() => expect(data.config(f.project.id).pollMinutes).toBe(7));
+  await wait(() => expect(data.config(f.project.id).pollMinutes).toBe(7));
   await saved(git);
   expect(writes(slot)).toHaveLength(2);
 });
@@ -684,6 +709,7 @@ it("forgets a failed value once another save succeeds: returning to it saves aga
 });
 
 it("keeps a value whose save failed and offers Retry, which writes it", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   let fail = true;
@@ -694,16 +720,16 @@ it("keeps a value whose save failed and offers Retry, which writes it", async ()
   const interval = git.getByRole("spinbutton", { name: "Interval (minutes)" }) as HTMLInputElement;
   fireEvent.change(interval, { target: { value: "9" } });
   fireEvent.blur(interval);
-  const status = await git.findByRole("alert", {}, { timeout: 3000 });
-  await waitFor(() => expect(git.getByTestId("save-status").textContent).toMatch(/^Failed: Storage is busy/));
+  const status = await wait(() => git.getByRole("alert"), 3000);
+  await wait(() => expect(git.getByTestId("save-status").textContent).toMatch(/^Failed: Storage is busy/));
   expect(status).toBeTruthy();
   expect(interval.value).toBe("9");
   // A failed save is not repeated by itself.
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await tick(1000);
   expect(writes(slot)).toHaveLength(1);
   fail = false;
   fireEvent.click(within(git.getByTestId("save-status")).getByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(data.config(f.project.id).pollMinutes).toBe(9));
+  await wait(() => expect(data.config(f.project.id).pollMinutes).toBe(9));
   await saved(git);
   expect(interval.value).toBe("9");
 });
@@ -771,6 +797,7 @@ it("never lets a read taken before a switch write replace the form", async () =>
 });
 
 it("refuses an autosave built on settings another editor changed, keeps the draft without retrying, and Reload shows the stored settings", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   const slot = renderSlot(app.settingsSections[0]!, {}, { rpc: f.rpc });
@@ -780,24 +807,24 @@ it("refuses an autosave built on settings another editor changed, keeps the draf
   // Another editor adds a repository while the interval draft is open; the dirty form keeps its snapshot.
   await f.harness.callRpc("config.set", { projectId: f.project.id, key: "git.repositories", value: ["example/service"] });
   await slot.behavior.emitRealtime("projects:changed", { projectId: f.project.id });
-  await waitFor(() => expect(slot.rpcCalls.filter((call) => call.method === "getGitSyncConfig")).toHaveLength(2));
+  await wait(() => expect(slot.rpcCalls.filter((call) => call.method === "getGitSyncConfig")).toHaveLength(2));
   fireEvent.blur(interval());
-  const conflict = await git.findByTestId("git-conflict");
+  const conflict = await wait(() => git.getByTestId("git-conflict"));
   expect(conflict.textContent).toMatch(/^Settings changed elsewhere/);
   expect(data.config(f.project.id)).toMatchObject({ repositories: ["example/service"], pollMinutes: 5 });
   expect(interval().value).toBe("9");
   // The conflict is not a failed save, and autosave waits for Reload.
   expect(git.queryByTestId("save-status")).toBeNull();
   const attempts = writes(slot).length;
-  await new Promise((resolve) => setTimeout(resolve, 1000));
+  await tick(1000);
   expect(writes(slot)).toHaveLength(attempts);
   fireEvent.click(within(conflict).getByRole("button", { name: "Reload" }));
-  await waitFor(() => expect(git.queryByTestId("git-conflict")).toBeNull());
-  await waitFor(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 1 repository"));
+  await wait(() => expect(git.queryByTestId("git-conflict")).toBeNull());
+  await wait(() => expect(git.getByTestId("git-summary").textContent).toBe("Sync off · 1 repository"));
   expect(interval().value).toBe("5");
   fireEvent.change(interval(), { target: { value: "9" } });
   fireEvent.blur(interval());
-  await waitFor(() => expect(data.config(f.project.id)).toMatchObject({ repositories: ["example/service"], pollMinutes: 9 }));
+  await wait(() => expect(data.config(f.project.id)).toMatchObject({ repositories: ["example/service"], pollMinutes: 9 }));
   await saved(git);
 });
 
@@ -823,6 +850,7 @@ it("takes the latest read when an edit is undone by hand, before any immediate c
 });
 
 it("treats a new blank rule row as a draft: nothing saves until it has a pattern, and Discard removes it", async () => {
+  vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
   const f = setup();
   const data = createGitSyncStore(f.bb.storage.database());
   data.setConfig(f.project.id, gitSyncConfigSchema.parse({ overlapEnabled: true, overlapRules: [{ pattern: "docs/**", match: "changed" }] }));
@@ -832,7 +860,7 @@ it("treats a new blank rule row as a draft: nothing saves until it has a pattern
   fireEvent.click(git.getByRole("button", { name: "Add rule" }));
   expect(git.getByTestId("git-dirty")).toBeTruthy();
   fireEvent.click(git.getByRole("switch", { name: "Periodic synchronization" }));
-  await new Promise((resolve) => setTimeout(resolve, 300));
+  await tick(300);
   expect(writes(slot)).toHaveLength(0);
   fireEvent.click(git.getByRole("button", { name: "Discard" }));
   expect(git.queryByRole("textbox", { name: "Rule 2 pattern" })).toBeNull();

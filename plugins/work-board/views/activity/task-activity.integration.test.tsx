@@ -1,10 +1,10 @@
 // @vitest-environment jsdom
 // The real detail view and real useTasksQuery over the real API on a fake plugin host: what the activity feed costs
 // and shows after realtime events.
-import { cleanup } from "@testing-library/react";
+import { act, cleanup } from "@testing-library/react";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../../api/index.js";
 import { publishAttachmentChanged } from "../../attachments/index.js";
 import { tasksRpcContract } from "../../shared/contract.js";
@@ -19,8 +19,17 @@ if (!globalThis.ResizeObserver) globalThis.ResizeObserver = class { observe() {}
 if (!Element.prototype.scrollIntoView) Element.prototype.scrollIntoView = () => {};
 
 const app = await loadPluginApp(() => import("../../app"));
-afterEach(cleanup);
-const settle = (ms = 400) => new Promise((resolve) => setTimeout(resolve, ms));
+beforeEach(() => { vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }); });
+afterEach(() => { cleanup(); vi.useRealTimers(); });
+const settle = async (ms = 400) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+const waitUntil = async <T,>(check: () => T, maxMs = 8_000): Promise<T> => {
+  let lastError: unknown;
+  for (let elapsed = 0; elapsed <= maxMs; elapsed += 50) {
+    try { return check(); } catch (error) { lastError = error; }
+    await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  }
+  throw lastError;
+};
 const FEED_METHODS = ["listComments", "commentsRevision", "listCommentThreads"];
 
 async function mount(options: { block?: string } = {}) {
@@ -89,15 +98,15 @@ async function mount(options: { block?: string } = {}) {
 describe("activity feed over realtime events", () => {
   it("opens with one comments read, then resolves thread titles", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
-    await t.slot.findAllByText(/Worker thr_a/);
+    await waitUntil(() => t.slot.getByText("Progress 5"));
+    await waitUntil(() => expect(t.slot.getAllByText(/Worker thr_a/).length).toBeGreaterThan(0));
     expect(t.feedCalls().map((entry) => entry.method)).toEqual(["listComments", "listAttachments", "listCommentThreads"]);
     await t.dispose();
   });
 
   it("an unrelated task edit costs one revision call and leaves the feed alone", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     const calls = await t.replay(() => t.harness.callRpc("updateTask", { taskId: t.task.id, title: "Renamed card" } as never));
     expect(calls).toEqual(["commentsRevision"]);
@@ -107,52 +116,52 @@ describe("activity feed over realtime events", () => {
 
   it("a new comment reloads and renders", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     const calls = await t.replay(() => t.harness.callRpc("createComment", { taskId: t.task.id, body: "Fresh owner note", notify: false } as never));
     expect(calls).toContain("listComments");
-    await t.slot.findByText("Fresh owner note");
+    await waitUntil(() => t.slot.getByText("Fresh owner note"));
     await t.dispose();
   });
 
   it("a comment attachment (tasks:changed only) shows up through the changed token", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     await t.replay(() => {
       const attachment = t.store.tasks.createAttachment({ commentId: t.comments[5]!.id, fileName: "report.txt", mime: "text/plain", sizeBytes: 10, blobPath: "x/report.txt", isImage: false });
       publishAttachmentChanged(t.bb, t.store.tasks, attachment);
     });
-    await t.slot.findByText("report.txt");
+    await waitUntil(() => t.slot.getByText("report.txt"));
     await t.dispose();
   });
 
   it("an overwrite under the same ids, batched with tasks:changed, replaces the shown body", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     t.bb.storage.database().prepare("UPDATE comments SET body = 'Overwritten body' WHERE id = ?").run(t.comments[5]!.id);
     await t.emit("tasks:changed", "comments:changed");
-    await t.slot.findByText("Overwritten body");
+    await waitUntil(() => t.slot.getByText("Overwritten body"));
     await t.dispose();
   });
 
   it("a reconnect after a missed overwrite reloads the feed without a replayed event", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     // The overwrite happens while the view is disconnected: no event reaches it.
     await t.slot.behavior.setRealtimeConnectionState("reconnecting");
     t.bb.storage.database().prepare("UPDATE comments SET body = 'Overwritten body' WHERE id = ?").run(t.comments[5]!.id);
     await t.slot.behavior.setRealtimeConnectionState("connected");
     await settle();
-    await t.slot.findByText("Overwritten body");
+    await waitUntil(() => t.slot.getByText("Overwritten body"));
     await t.dispose();
   });
 
   it("a reconnect reloads the feed even while a read from before the disconnect is held", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     let release: () => void = () => {};
     t.hold.gate = new Promise<void>((resolve) => (release = resolve));
@@ -165,44 +174,44 @@ describe("activity feed over realtime events", () => {
     await settle();
         release();
     await settle();
-    await t.slot.findByText("Overwritten body");
+    await waitUntil(() => t.slot.getByText("Overwritten body"));
     await t.dispose();
   });
 
   it("a failed forced reload leaves no stale snapshot for the next ordinary refresh", async () => {
     const t = await mount();
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     t.bb.storage.database().prepare("UPDATE comments SET body = 'Overwritten body' WHERE id = ?").run(t.comments[5]!.id);
     t.failNext.add("listAttachments");
     await t.emit("comments:changed");
     expect(t.slot.queryByText("Overwritten body")).toBeNull();
     await t.emit("tasks:changed");
-    await t.slot.findByText("Overwritten body");
+    await waitUntil(() => t.slot.getByText("Overwritten body"));
     await t.dispose();
   });
 
   it("retries only the thread metadata after a failed lookup, on the same revision", async () => {
     const t = await mount();
     t.setThreadsDown(true);
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     await settle();
     expect(t.slot.queryAllByText(/Worker thr_a/)).toHaveLength(0);
     t.setThreadsDown(false);
     const before = t.feedCalls().length;
     await t.emit("tasks:changed");
-    await t.slot.findAllByText(/Worker thr_a/);
+    await waitUntil(() => expect(t.slot.getAllByText(/Worker thr_a/).length).toBeGreaterThan(0));
     expect(t.feedCalls().slice(before).map((entry) => entry.method)).toEqual(["commentsRevision", "listCommentThreads"]);
     await t.dispose();
   });
 
   it("shows the bodies without waiting for thread metadata and without a serial revision call", async () => {
     const t = await mount({ block: "listCommentThreads" });
-    await t.slot.findByText("Progress 5");
+    await waitUntil(() => t.slot.getByText("Progress 5"));
     expect(t.slot.queryAllByText(/Worker thr_a/)).toHaveLength(0);
     expect(t.feedCalls().map((entry) => entry.method)).toEqual(["listComments", "listAttachments", "listCommentThreads"]);
     t.release();
-    await t.slot.findAllByText(/Worker thr_a/);
+    await waitUntil(() => expect(t.slot.getAllByText(/Worker thr_a/).length).toBeGreaterThan(0));
     await t.dispose();
   });
 });
@@ -239,7 +248,7 @@ describe("shared reads across a refresh generation", () => {
 
   it("a reconnect does not join a read that began before the disconnect", async () => {
     const { slot, state } = mountProbe();
-    await slot.findByText("shown: old");
+    await waitUntil(() => slot.getByText("shown: old"));
     await settle();
     state.holdNext = true;
     await slot.behavior.emitRealtime("tasks:changed", { taskId: "T1", projectId: "P1" });
@@ -250,14 +259,14 @@ describe("shared reads across a refresh generation", () => {
     await settle();
     state.release();
     await settle();
-    await slot.findByText("shown: new");
+    await waitUntil(() => slot.getByText("shown: new"));
     expect(state.calls).toEqual(["old", "old", "new"]);
     cleanup();
   });
 
   it("a second reconnect during a running refresh still reads fresh rows", async () => {
     const { slot, state, reconnect } = mountProbe();
-    await slot.findByText("shown: old");
+    await waitUntil(() => slot.getByText("shown: old"));
     await settle();
     state.holdNext = true;
     await reconnect(); // the refresh it starts stays held on its response
@@ -265,7 +274,7 @@ describe("shared reads across a refresh generation", () => {
     await reconnect();
     state.release();
     await settle();
-    await slot.findByText("shown: new");
+    await waitUntil(() => slot.getByText("shown: new"));
     expect(state.calls).toEqual(["old", "old", "new"]);
     cleanup();
   });
