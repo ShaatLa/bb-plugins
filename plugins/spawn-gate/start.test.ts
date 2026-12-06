@@ -480,7 +480,39 @@ fi
   await expect(launch("review")).rejects.toThrow('{"reasonCode": "missing_parent_environment"}');
   await writeFile(configPath, JSON.stringify({ ...config, environment: "other" }));
   await expect(launch("review")).rejects.toThrow('{"reasonCode": "invalid_config"}');
-}, 15_000);
+
+  await writeFile(configPath, JSON.stringify({ owners: config.owners, roles: config.roles }));
+  for (const scope of ["Scope: plugins/example", "Scope: plugins/example/ \t\r", "No explicit scope"]) {
+    task.description = scope; await saveCard();
+    expect(await launch("impl")).toMatchObject({ build: { brief: expect.stringContaining("Keep work within `plugins/example/`.") } });
+  }
+  for (const scope of ["Scope: plugins/EXAMPLE/", "Scope: plugins/example/\nScope: plugins/other/"]) {
+    task.description = scope; await saveCard();
+    await expect(launch("impl")).rejects.toThrow("Add one card line");
+  }
+  task.description = "No explicit scope"; await saveCard();
+  await writeFile(configPath, JSON.stringify({ owners: { example: parent, other: parent }, roles: config.roles }));
+  await expect(launch("impl")).rejects.toThrow("Add one card line");
+
+  task.description = "Scope: plugins/example/"; await saveCard();
+  await writeFile(configPath, JSON.stringify({ owners: config.owners, roles: config.roles }));
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+    makeThreadResponse({ id: threadId, projectId: f.request.projectId, environmentId: "env_example",
+      archivedAt: threadId === parent ? Date.now() : null }));
+  const managerLaunch = await f.start({ ...f.request, parentThreadId: config.managerThreadId,
+    args: ["--card", task.key, "--role", "impl"], dryRun: true });
+  expect(managerLaunch).toMatchObject({ build: { brief: expect.stringContaining(
+    "The registered plugin owner is archived. Work Board manager: @thread:thr_manager.",
+  ) } });
+  expect(managerLaunch).not.toMatchObject({ build: { brief: expect.stringContaining(`@thread:${parent}`) } });
+
+  // A pre-upgrade server sends the same basic input without workBoard authority.
+  // Running outside the configured canonical path reproduces that older envelope.
+  await writeFile(join(f.repo, "builder.py"), await readFile(script));
+  f.git("add", "builder.py"); f.git("commit", "-m", "Exercise missing authority envelope");
+  f.policy.script = "builder.py";
+  await expect(launch("impl")).rejects.toThrow("compatible Spawn Gate server with verified Work Board builder authority");
+}, 25_000);
 
 it("fetches an orphan builder branch and refuses a tag with the same name as a missing branch", async () => {
   const f = await fixture();

@@ -1,7 +1,10 @@
 # Work Board builder
 
 This Script-mode builder takes a task key and role. It assembles a brief from
-the Work Board task and plan. The caller supplies no brief text.
+the Work Board task and plan supplied by Spawn Gate. The server verifies the
+manager and registered owner and passes the canonical scope and card snapshot
+with its authority context. A server without that context cannot run this
+version of the builder. The caller supplies no brief text.
 
 Put the configuration on the BB server at
 `$HOME/.bb/spawn-gate/work-board/<projectId>.json`. Keep it outside Git.
@@ -11,7 +14,6 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 
 ```json
 {
-  "managerThreadId": "thr_manager",
   "environment": "managed-worktree",
   "owners": { "example": "thr_owner" },
   "roles": {

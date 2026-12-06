@@ -17,7 +17,8 @@ ROLE_RULES = {
     "plan-review": "Wait for the Work Board review assignment, then review the submitted plan version and record your decision on the card.",
 }
 TASK_KEY = re.compile(r"[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}")
-SCOPE = re.compile(r"Scope: plugins/([a-z0-9][a-z0-9_-]*)/?")
+THREAD_ID = re.compile(r"thr_[a-z0-9]+")
+PLUGIN = re.compile(r"[a-z0-9][a-z0-9_-]*")
 REVIEW_RANGE = re.compile(r"Review range: ([0-9a-f]{40})\.\.([0-9a-f]{40})(?=\s|$)")
 
 
@@ -57,30 +58,51 @@ def read_config(project_id):
         raise Refusal("config_missing", "Install a readable server-local Work Board builder config.") from None
     except ValueError:
         raise Refusal("invalid_config", "Repair the server-local Work Board builder JSON.") from None
-    if not isinstance(data, dict) or not re.fullmatch(r"thr_[a-z0-9]+", str(data.get("managerThreadId"))) or not all(
-        isinstance(data.get(field), dict) for field in ("owners", "roles")
-    ):
-        raise Refusal("invalid_config", "Configure managerThreadId, owners and roles in the server-local file.")
+    if not isinstance(data, dict) or not isinstance(data.get("roles"), dict):
+        raise Refusal("invalid_config", "Configure roles in the server-local file.")
     if data.get("environment", "managed-worktree") not in ("managed-worktree", "reuse-parent"):
         raise Refusal("invalid_config", "Set environment to managed-worktree or reuse-parent.")
     return data
 
 
-def plugin_scope(description, config, parent):
-    lines = [line.rstrip() for line in description.splitlines() if line.startswith("Scope:")]
-    owner_scopes = [plugin for plugin, thread in config["owners"].items() if thread == parent]
-    if not lines and len(owner_scopes) == 1:
-        lines = [f"Scope: plugins/{owner_scopes[0]}/"]
-    match = SCOPE.fullmatch(lines[0]) if len(lines) == 1 else None
-    if not match:
-        raise Refusal("invalid_scope", "Add one card line such as Scope: plugins/example/.")
-    plugin = match[1]
-    owner = config["owners"].get(plugin)
-    if not isinstance(owner, str) or not re.fullmatch(r"thr_[a-z0-9]+", owner):
-        raise Refusal("scope_not_allowed", "Register the card's plugin and its owner in the local config.")
-    if parent not in (owner, config["managerThreadId"]):
-        raise Refusal("scope_not_allowed", "Have the plugin owner or manager launch this card.")
-    return f"plugins/{plugin}/", owner
+def verified_card(request, requested_card, role):
+    def invalid():
+        return Refusal("invalid_request", "Run through a compatible Spawn Gate server with verified Work Board builder authority.")
+
+    bundle = request.get("workBoard")
+    if not isinstance(bundle, dict):
+        raise invalid()
+    card, authority = bundle.get("card"), bundle.get("authority")
+    if not isinstance(card, dict) or not isinstance(authority, dict):
+        raise invalid()
+    task, project = card.get("task"), card.get("project")
+    if not isinstance(task, dict) or not isinstance(project, dict):
+        raise invalid()
+    if type(authority.get("version")) is not int or authority["version"] != 1:
+        raise invalid()
+    for field, expected in {
+        "projectId": request["projectId"], "parentThreadId": request["parentThreadId"],
+        "requestedCard": requested_card, "role": role, "cardKey": task.get("key"),
+        "taskId": task.get("id"), "trackerId": project.get("id"),
+    }.items():
+        if not isinstance(expected, str) or not expected or authority.get(field) != expected:
+            raise invalid()
+    if project.get("linkedBbProjectId") != request["projectId"]:
+        raise invalid()
+    plugin, manager, owner = (authority.get(field) for field in ("plugin", "managerThreadId", "ownerThreadId"))
+    if not isinstance(plugin, str) or not PLUGIN.fullmatch(plugin) or authority.get("scope") != f"plugins/{plugin}/":
+        raise invalid()
+    if not all(isinstance(thread, str) and THREAD_ID.fullmatch(thread) for thread in (manager, owner)):
+        raise invalid()
+    state, parent = authority.get("ownerState"), request["parentThreadId"]
+    if state not in ("live", "archived", "deleted", "in a different project"):
+        raise invalid()
+    if parent != manager and not (state == "live" and parent == owner):
+        raise invalid()
+    contact = f"Plugin owner: @thread:{owner}." if state == "live" else (
+        f"The registered plugin owner is {state}. Work Board manager: @thread:{manager}."
+    )
+    return card, authority["scope"], contact
 
 
 def role_route(config, role, excluded, provider, model, reason):
@@ -115,7 +137,7 @@ def quote(text):
     return "\n".join(f"> {line}" for line in text.splitlines())
 
 
-def assemble(card, config, request, role, provider, model, reason):
+def assemble(card, config, request, role, provider, model, reason, scope, contact):
     task, plan = card["task"], card.get("plan")
     parent = request["parentThreadId"]
     if card["project"]["linkedBbProjectId"] != request["projectId"]:
@@ -131,7 +153,6 @@ def assemble(card, config, request, role, provider, model, reason):
         raise Refusal("missing_plan", "Save the plan before launching its reviewer.")
     if role != "plan-review" and (not plan or plan["state"] != "approved"):
         raise Refusal("no_approved_plan", "Get the current plan version approved before launching this role.")
-    scope, owner = plugin_scope(task.get("description") or "", config, parent)
     excluded, review = None, ""
     if role == "review":
         comments = sorted(card["comments"], key=lambda comment: (comment["createdAt"], comment["id"]), reverse=True)
@@ -164,7 +185,7 @@ def assemble(card, config, request, role, provider, model, reason):
     brief = (
         f"{key} · {role} · {title}\n\n"
         f"{ROLE_RULES[role]}\n"
-        f"Keep work within `{scope}`. Plugin owner: @thread:{owner}.\n"
+        f"Keep work within `{scope}`. {contact}\n"
         f"When done or blocked, notify @thread:{parent} with `bb thread tell {parent} '<result or blocker>'`.\n"
         "Send this message even if your final reply already contains the result.\n"
         f"{review}\n## Card ({task['status']})\n{quote(task.get('description') or '')}\n\n"
@@ -215,9 +236,9 @@ def main():
         for key, pattern in (("projectId", r"proj_[a-z0-9]+"), ("parentThreadId", r"thr_[a-z0-9]+"))
     ):
         raise Refusal("invalid_request", "Run through Spawn Gate with a project and parent thread.")
+    card, scope, contact = verified_card(request, args.card[0], role)
     config = read_config(request["projectId"])
-    card = bb("work-board", "show", args.card[0], "--with-plan")
-    print(json.dumps(assemble(card, config, request, role, provider, model, reason)))
+    print(json.dumps(assemble(card, config, request, role, provider, model, reason, scope, contact)))
 
 
 if __name__ == "__main__":
