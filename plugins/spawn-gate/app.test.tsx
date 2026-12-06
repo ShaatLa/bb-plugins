@@ -1,10 +1,16 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 const app = await loadPluginApp(() => import("./app"));
 afterEach(cleanup);
 HTMLElement.prototype.scrollIntoView = vi.fn();
+const settingsSlot = (rpc: Record<string, (input: any) => unknown>, sdk = {}) =>
+  renderSlot(app.settingsSections[0], {}, {
+    rpc: { "config.get": () => ({}), "profiles.settings.read": () => ({ profiles: [] }), ...rpc },
+    sdk: { threads: { list: async () => [] }, providers: { list: async () => [] }, ...sdk },
+  });
+
 it("renders one project form and saves only the selected project", async () => {
   const defaults = { enabled: false, method: "instruction", instruction: "Review the task.", instructionFile: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10 };
   const projects = [
@@ -13,7 +19,7 @@ it("renders one project form and saves only the selected project", async () => {
     { id: "proj_third", name: "Third", values: { ...defaults } },
   ];
   const write = vi.fn(async ({ projectId, values }) => { const project = projects.find(p => p.id === projectId)!; project.values = { ...project.values, ...values }; return project.values; });
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": () => ({ projects }), "settings.write": write } });
+  const slot = settingsSlot({ "settings.read": () => ({ projects }), "settings.write": write });
   const projectSelect = await slot.findByRole("combobox", { name: "Project" });
   expect(projectSelect.closest("section")?.getAttribute("data-settings-anchor")).toBe("Project");
   expect(slot.getByRole("switch").closest("section")?.getAttribute("data-settings-anchor")).toBe("Session launches");
@@ -53,7 +59,7 @@ it("serializes autosaves without replacing controls, losing focus or overwriting
   const write = vi.fn(async ({ values }) => values);
   write.mockImplementationOnce(() => new Promise(resolve => { finish = resolve; }));
   const read = vi.fn(() => ({ projects: [{ id: "proj_sample", name: "Sample", values }] }));
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": read, "settings.write": write } });
+  const slot = settingsSlot({ "settings.read": read, "settings.write": write });
   const input = await slot.findByLabelText("Launch script") as HTMLInputElement;
   input.focus();
   await act(async () => { fireEvent.change(input, { target: { value: "first.py" } }); });
@@ -74,7 +80,7 @@ it("serializes autosaves without replacing controls, losing focus or overwriting
 it("keeps invalid drafts editable and reports failed autosaves without blocking a retry", async () => {
   const values = { enabled: false, method: "script", instruction: "", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10 };
   const write = vi.fn(async ({ values }) => values).mockRejectedValueOnce(new Error("Offline"));
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values }] }), "settings.write": write } });
+  const slot = settingsSlot({ "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values }] }), "settings.write": write });
   const input = await slot.findByLabelText("Admission lifetime, minutes") as HTMLInputElement;
   await act(async () => { fireEvent.change(input, { target: { value: "" } }); });
   expect(input.value).toBe("");
@@ -169,7 +175,7 @@ it("leaves separately managed settings out of autosaves", async () => {
     enabled: false, method: "card", instruction: "", instructionFile: "", templateFile: ".bb/brief.md", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: { example: "codex/model-example" }, planPartExperimentRole: "executor",
   } }];
   const write = vi.fn(async ({ values }) => ({ ...projects[0].values, ...values }));
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": () => ({ projects }), "settings.write": write } });
+  const slot = settingsSlot({ "settings.read": () => ({ projects }), "settings.write": write });
   const template = await slot.findByLabelText("Brief template file");
   await act(async () => { fireEvent.change(template, { target: { value: ".bb/new-brief.md" } }); });
   expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ templateFile: ".bb/new-brief.md" }) });
@@ -182,10 +188,59 @@ it("shows the brief template field in Card mode and saves it", async () => {
     enabled: false, method: "card", instruction: "", instructionFile: "", templateFile: ".bb/brief.md", script: "spawn.py", remote: "", branch: "", machine: "", ttlMinutes: 10, modelTiers: {},
   } }];
   const write = vi.fn(async ({ values }) => ({ ...projects[0].values, ...values }));
-  const slot = renderSlot(app.settingsSections[0], {}, { rpc: { "settings.read": () => ({ projects }), "settings.write": write } });
+  const slot = settingsSlot({ "settings.read": () => ({ projects }), "settings.write": write });
   const template = await slot.findByLabelText("Brief template file");
   expect(slot.queryByLabelText("Launch script")).toBeNull();
   expect(slot.queryByLabelText("Launch instructions")).toBeNull();
   await act(async () => { fireEvent.change(template, { target: { value: "process/brief.md" } }); });
   expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", values: expect.objectContaining({ templateFile: "process/brief.md" }) });
+});
+
+it("autosaves a complete profile once, separate from the manager and explicit removal", async () => {
+  const values = { enabled: false, method: "instruction", instruction: "", ttlMinutes: 10 };
+  const write = vi.fn(async (_input: unknown) => ({ status: "saved" }));
+  const manager = vi.fn(async (_input: unknown) => ({}));
+  const models = vi.fn(async () => ({
+    models: [{ id: "model-example", displayName: "Example model", reasoningDiscovery: "known",
+      supportedReasoningEfforts: [{ reasoningEffort: "medium", label: "Medium" }] }],
+  }));
+  const slot = settingsSlot({
+    "settings.read": () => ({ projects: [{ id: "proj_sample", name: "Sample", values }] }),
+    "profiles.settings.write": write,
+    "config.set": manager,
+  }, {
+    threads: { list: async () => [{ id: "thr_example", title: "Example manager" }] },
+    providers: { list: async () => [{ id: "example", displayName: "Example provider", available: true }], models },
+  });
+  async function choose(label: string, name: string) {
+    const trigger = await slot.findByRole("combobox", { name: label });
+    await waitFor(() => expect((trigger as HTMLButtonElement).disabled).toBe(false));
+    fireEvent.keyDown(trigger, { key: "Enter" });
+    const option = await slot.findByRole("option", { name });
+    await act(async () => { fireEvent.keyDown(option, { key: "Enter" }); });
+  }
+  await choose("Project catalog manager", "Example manager");
+  expect(manager).toHaveBeenCalledExactlyOnceWith({ projectId: "proj_sample", key: "catalogManagerThreadId", value: "thr_example" });
+  await choose("Catalog scope", "Project override");
+  await choose("Profile key", "Add profile…");
+  fireEvent.change(slot.getByLabelText("New profile key"), { target: { value: "standard" } });
+  fireEvent.change(slot.getByLabelText("Profile label"), { target: { value: "Draft" } });
+  await choose("Primary provider", "Example provider");
+  await choose("Primary model", "Example model");
+  expect(models).toHaveBeenCalledWith(expect.objectContaining({ providerId: "example", projectId: "proj_sample" }));
+  expect(write).not.toHaveBeenCalled();
+  await choose("Primary effort", "Medium");
+  const label = slot.getByLabelText("Profile label");
+  fireEvent.change(label, { target: { value: "St" } });
+  fireEvent.change(label, { target: { value: "Standard" } });
+  fireEvent.click(slot.getByRole("switch", { name: "Heavy profile" }));
+  expect(write).not.toHaveBeenCalled();
+
+  await slot.findByText("Profile saved.", {}, { timeout: 2000 });
+  expect(write).toHaveBeenCalledExactlyOnceWith({ projectId: "proj_sample", key: "standard", value: {
+    label: "Standard", heavy: true, primary: { providerId: "example", modelId: "model-example", effort: "medium" }, equivalents: [],
+  } });
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove entry" })); });
+  expect(write).toHaveBeenCalledTimes(2);
+  expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "standard", value: null });
 });

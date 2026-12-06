@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
+import { ProfileSettings } from "./profile-settings";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
 import { Icon } from "./components/ui/icon";
@@ -28,6 +29,7 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
   useEffect(() => {
     if (lastChange.current === value) return;
     lastChange.current = value;
+    lastChange.current = value;
     const valid = (form.current?.checkValidity() ?? false) && isBuilderRemote(value.remote) && isBuilderBranch(value.branch);
     setInvalid(!valid);
     if (valid) onSave(project.id, value);
@@ -35,40 +37,40 @@ function ProjectForm({ project, onSave }: { project: Project; onSave: (projectId
   return <form ref={form} onSubmit={event => event.preventDefault()} className="space-y-5">
       <SettingsWithControl label="Launch method">
         <Select value={value.method} onValueChange={method => update({ method: method as Values["method"] })}>
-          <SelectTrigger aria-label="Launch method" className="@min-[36rem]/settings:w-36"><SelectValue /></SelectTrigger>
+          <SelectTrigger aria-label="Launch method" className="h-8 text-xs @min-[36rem]/settings:w-56"><SelectValue /></SelectTrigger>
           <SelectContent><SelectItem value="script">Script</SelectItem><SelectItem value="card">Card</SelectItem><SelectItem value="instruction">Instruction</SelectItem></SelectContent>
         </Select>
       </SettingsWithControl>
       {value.method === "card" ? <>
         <SettingsWithControl label="Brief template file" description="Path relative to the Project Instructions clone. Card mode also needs model tiers (bb agent-spawn-gate config set modelTiers.<tier>)." controlPlacement="below">
-          <Input aria-label="Brief template file" maxLength={500} value={value.templateFile ?? ""} onChange={e => update({ templateFile: e.target.value })} />
+          <Input className="h-8" aria-label="Brief template file" maxLength={500} value={value.templateFile ?? ""} onChange={e => update({ templateFile: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Execution machine" description="Machine ID or name for child sessions. Leave blank to use normal placement." controlPlacement="below">
-          <Input aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
+          <Input className="h-8" aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
         </SettingsWithControl>
       </> : value.method === "script" ? <>
         <SettingsWithControl label="Builder repository" description="For projects without enabled Project Instructions. Leave blank to use the project's Git remote." controlPlacement="below">
-          <Input aria-label="Builder repository" value={value.remote} maxLength={2000} onChange={e => update({ remote: e.target.value })} />
+          <Input className="h-8" aria-label="Builder repository" value={value.remote} maxLength={2000} onChange={e => update({ remote: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Builder branch" description="For projects without enabled Project Instructions. Leave blank to use the remote default branch." controlPlacement="below">
-          <Input aria-label="Builder branch" value={value.branch} maxLength={1024} onChange={e => update({ branch: e.target.value })} />
+          <Input className="h-8" aria-label="Builder branch" value={value.branch} maxLength={1024} onChange={e => update({ branch: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Execution machine" description="Machine ID or name for child sessions. Leave blank to use normal placement." controlPlacement="below">
-          <Input aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
+          <Input className="h-8" aria-label="Execution machine" value={value.machine} maxLength={200} onChange={e => update({ machine: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Launch script" description="Path to the JSON builder in the selected Git source." controlPlacement="below">
-          <Input aria-label="Launch script" value={value.script} required maxLength={500} onChange={e => update({ script: e.target.value })} />
+          <Input className="h-8" aria-label="Launch script" value={value.script} required maxLength={500} onChange={e => update({ script: e.target.value })} />
         </SettingsWithControl>
       </> : <>
         <SettingsWithControl label="Launch instruction file" description="Path relative to the process clone when Project Instructions is enabled." controlPlacement="below">
-          <Input aria-label="Launch instruction file" maxLength={500} value={value.instructionFile ?? ""} onChange={e => update({ instructionFile: e.target.value })} />
+          <Input className="h-8" aria-label="Launch instruction file" maxLength={500} value={value.instructionFile ?? ""} onChange={e => update({ instructionFile: e.target.value })} />
         </SettingsWithControl>
         <SettingsWithControl label="Launch instructions" description="Instruction text for projects without enabled Project Instructions." controlPlacement="below">
           <Textarea aria-label="Launch instructions" rows={6} maxLength={20_000} required={enabled && !value.instructionFile?.trim()} value={value.instruction} onChange={e => update({ instruction: e.target.value, method: "instruction" })} />
         </SettingsWithControl>
       </>}
       <SettingsWithControl label="Admission lifetime, minutes" description="Time to use a newly issued one-use admission before it expires (1–60 minutes).">
-        <Input aria-label="Admission lifetime, minutes" className="w-24" type="number" min={1} max={60} required value={Number.isNaN(value.ttlMinutes) ? "" : value.ttlMinutes} onChange={e => update({ ttlMinutes: e.target.valueAsNumber })} />
+        <Input aria-label="Admission lifetime, minutes" className="h-8 w-24" type="number" min={1} max={60} required value={Number.isNaN(value.ttlMinutes) ? "" : value.ttlMinutes} onChange={e => update({ ttlMinutes: e.target.valueAsNumber })} />
       </SettingsWithControl>
       <p role="status" className="min-h-4 text-xs text-muted-foreground">{!isBuilderRemote(value.remote) ? invalidRemote
         : !isBuilderBranch(value.branch) ? invalidBranch
@@ -84,6 +86,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   const [error, setError] = useState("");
   const [saveError, setSaveError] = useState("");
   const [savingGate, setSavingGate] = useState(false);
+  const [savingProfile, setSavingProfile] = useState(false);
   const writes = useRef(Promise.resolve());
   const save = useCallback((projectId: string, values: Partial<Values>) => {
     const update = () => setProjects(current => current!.map(p => p.id === projectId ? { ...p, values: { ...p.values, ...values } } : p));
@@ -108,8 +111,8 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
   }, [rpc]);
   const project = projects?.find(p => p.id === selected);
   const projectSelect = project && projects && (
-    <Select value={selected} onValueChange={setSelected} disabled={projects.length === 1}>
-      <SelectTrigger aria-label="Project" className="w-36 max-w-full">
+    <Select value={selected} onValueChange={setSelected} disabled={savingProfile || projects.length === 1}>
+      <SelectTrigger aria-label="Project" className="h-8 w-56 max-w-full text-xs">
         <SelectValue />
       </SelectTrigger>
       <SelectContent>{projects.map(p => <SelectItem key={p.id} value={p.id}>{p.name}</SelectItem>)}</SelectContent>
@@ -151,7 +154,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       {showActivity && <SettingsWithControl label="Enable Spawn Gate">{gateSwitch}</SettingsWithControl>}
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
-    {!showActivity && <ProfileSettings key={selected} projectId={selected} />}
+    {!showActivity && <ProfileSettings key={selected} projectId={selected} onBusyChange={setSavingProfile} />}
     {showActivity ? <>
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />
       <details className="group">
@@ -170,77 +173,6 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       <ProjectForm key={selected} project={project} onSave={save} />
     </SettingsSection>}
   </div>;
-}
-
-function ProfileSettings({ projectId }: { projectId: string }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const [scope, setScope] = useState<"host" | "project">("host");
-  const [key, setKey] = useState("");
-  const [value, setValue] = useState("");
-  const [manager, setManager] = useState("");
-  const [notice, setNotice] = useState("");
-  const [saved, setSaved] = useState(false);
-  const [busy, setBusy] = useState(false);
-  const target = scope === "project" ? projectId : undefined;
-  const read = useCallback(async () => {
-    const result = await rpc.call("profiles.settings.read", { projectId: target });
-    const row = result.profiles.find(row => row.key === key);
-    setValue(row ? JSON.stringify(row.value, null, 2) : "");
-    setNotice(row ? (row.scope ? "Project override loaded." : "Host entry loaded.") : "No entry with this key.");
-    setSaved(false);
-  }, [rpc, target, key]);
-
-  useEffect(() => {
-    let current = true;
-    rpc.call("config.get", { projectId, key: "catalogManagerThreadId" }).then(
-      result => { if (current) setManager(result.catalogManagerThreadId ?? ""); },
-      () => {},
-    );
-    return () => { current = false; };
-  }, [rpc, projectId]);
-
-  function run(action: () => Promise<void>) {
-    setBusy(true);
-    setNotice("");
-    void action().catch(error => {
-      setSaved(false);
-      setNotice(error instanceof Error ? error.message : String(error));
-    }).finally(() => setBusy(false));
-  }
-  async function write(remove: boolean) {
-    await rpc.call("profiles.settings.write", { projectId: target, key, value: remove ? null : JSON.parse(value) });
-    if (remove) setValue("");
-    setSaved(true);
-    setNotice(remove ? "Entry removed." : "Entry saved.");
-  }
-  return <SettingsSection title="Staffing profiles" bodyClassName="space-y-4">
-    <p className="text-sm text-muted-foreground">Only the owner should change these settings. BB cannot verify the settings caller. Each catalog change is recorded and sent to the owner.</p>
-    <SettingsWithControl label="Project catalog manager">
-      <Input aria-label="Project catalog manager thread ID" value={manager} onChange={event => setManager(event.target.value)} />
-      <Button disabled={busy} onClick={() => run(async () => {
-        await rpc.call("config.set", { projectId, key: "catalogManagerThreadId", value: manager });
-        setSaved(true);
-        setNotice("Project catalog manager saved.");
-      })}>Save manager</Button>
-    </SettingsWithControl>
-    <SettingsWithControl label="Catalog scope">
-      <Select value={scope} onValueChange={next => { setScope(next === "project" ? "project" : "host"); setValue(""); setNotice(""); }}>
-        <SelectTrigger aria-label="Catalog scope"><SelectValue /></SelectTrigger>
-        <SelectContent><SelectItem value="host">Host catalog</SelectItem><SelectItem value="project">Project override</SelectItem></SelectContent>
-      </Select>
-    </SettingsWithControl>
-    <SettingsWithControl label="Profile key">
-      <Input aria-label="Profile key" value={key} onChange={event => { setKey(event.target.value); setValue(""); }} />
-      <Button variant="outline" disabled={busy || !key} onClick={() => run(read)}>Load</Button>
-    </SettingsWithControl>
-    <Textarea aria-label="Profile JSON" rows={8} value={value} onChange={event => setValue(event.target.value)}
-      placeholder='{"label":"Standard","heavy":false,"primary":{"providerId":"example","modelId":"model-example","effort":"medium"},"equivalents":[]}' />
-    <div className="flex gap-2">
-      <Button disabled={busy || !key || !value} onClick={() => run(() => write(false))}>Save profile</Button>
-      <Button variant="outline" disabled={busy || !key} onClick={() => run(() => write(true))}>Remove entry</Button>
-    </div>
-    {notice && <p role={saved ? "status" : "alert"} className="text-sm">{notice}</p>}
-  </SettingsSection>;
 }
 
 export function GateSettings() {
