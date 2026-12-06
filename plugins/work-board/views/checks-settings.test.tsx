@@ -169,6 +169,28 @@ it("restores the stored switch state when enabling is refused by another owner",
   } finally { cleanup(); await harness.dispose(); }
 });
 
+it("collapses the last-run report and keeps errors outside the disclosure", async () => {
+  const { harness, project, rpc } = await setup();
+  try {
+    const status = await rpc.getChecksStatus!({ projectId: project.id }) as Record<string, unknown>;
+    const at = Date.now() - 60_000;
+    rpc.getChecksStatus = async () => ({
+      ...status, lastRun: at, exitCode: 2, error: "Repository refresh failed",
+      alerts: [{ key: "OPEN EXA-1", at, state: "sent" }],
+      findings: { at, exit: 0, body: "ANSWER EXA-2 The owner accepted." },
+    });
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const summary = await settings.findByText(/Last run .* · 1 alert/);
+    const report = summary.closest("details")!;
+    expect(report.open).toBe(false);
+    expect(report.contains(settings.getByText("Repository refresh failed"))).toBe(false);
+    expect(report.contains(settings.getByTestId("checks-alerts"))).toBe(true);
+    fireEvent.click(summary);
+    expect(report.open).toBe(true);
+    expect(within(report).getByTestId("checks-findings").textContent).toBe("ANSWER EXA-2 The owner accepted.");
+  } finally { cleanup(); await harness.dispose(); }
+});
+
 it("shows the manager thread's title, not its id, as the recipient of the last report", async () => {
   const { harness, project, rpc } = await setup();
   try {

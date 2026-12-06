@@ -148,9 +148,18 @@ export function ChecksSettings({ projectId }: { projectId: string }) {
             </div>
           </div>
           <div className="space-y-1 text-xs" data-testid="checks-status">
-            <p>Last run {when(status.lastRun)} · next run {when(status.nextRun)} · exit {status.exitCode ?? "–"}{status.failureStage ? ` · ${status.failureStage} failure` : ""}</p>
-            {status.alerts.length ? <div data-testid="checks-alerts" className="text-amber-600 dark:text-amber-400"><p className="font-medium">Alerts</p><ul className="list-disc pl-4">{status.alerts.map((alert) => <li key={`${alert.at}-${alert.key}`}>{alert.state}: {alert.key}</li>)}</ul></div> : null}
-            {status.findings ? <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-xs" data-testid="checks-findings" aria-label="Findings of the last run">{status.findings.body.trimEnd()}</pre> : null}
+            {status.alerts.length || status.findings ? (
+              <details className="rounded-md border border-border">
+                <DisclosureSummary className="px-3 py-2">
+                  <span>Last run {when(status.lastRun)} · {status.alerts.length} {status.alerts.length === 1 ? "alert" : "alerts"}</span>
+                </DisclosureSummary>
+                <div className="space-y-2 border-t border-border px-3 py-2">
+                  {status.alerts.length ? <div data-testid="checks-alerts" className="text-amber-600 dark:text-amber-400"><p className="font-medium">Alerts</p><ul className="list-disc pl-4">{status.alerts.map((alert) => <li key={`${alert.at}-${alert.key}`}>{alert.state}: {alert.key}</li>)}</ul></div> : null}
+                  {status.findings ? <pre className="max-h-40 overflow-auto whitespace-pre-wrap text-xs" data-testid="checks-findings" aria-label="Findings of the last run">{status.findings.body.trimEnd()}</pre> : null}
+                </div>
+              </details>
+            ) : null}
+            <p>{!status.alerts.length && !status.findings ? <>Last run {when(status.lastRun)} · </> : null}Next run {when(status.nextRun)} · exit {status.exitCode ?? "–"}{status.failureStage ? ` · ${status.failureStage} failure` : ""}</p>
             {status.error ? <p className="text-destructive">{status.error}</p> : null}
             {status.deliveryError && !status.blocked ? <p className="text-destructive">{status.deliveryError}</p> : null}
             {status.lastDelivery ? <p>Last report {when(status.lastDelivery.at)} to {deliveredTo ? names.get(deliveredTo) ?? deliveredTo : "no manager"} ({status.lastDelivery.receipt?.mode ?? "recorded"})</p> : null}
