@@ -11,11 +11,11 @@ vi.mock('@get-bb/plugin-sdk/app', async importOriginal => ({ ...await importOrig
 afterEach(() => { cleanup(); localStorage.clear(); vi.clearAllMocks(); });
 const parent = 'thr_example', child = 'thr_example_child', stored = 'bb-plugin-answers:page:open-subs';
 const idle = { projectId: null, parentThreadId: null, parentNotifications: 'all', archivedAt: null, pinnedAt: null, sectionId: null, isUnread: false, status: 'idle', runtimeStatus: 'idle', queuedWork: 'none', hasPendingInteraction: false, indicator: 'none', activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: false }, environment: null };
-function setup(open = false, sidebar = false, selected = parent, asking: string[] = [], childFields: object = {}, subUnread: Record<string, number> = {}, extra: object[] = [], active = child) {
+function setup(open = false, sidebar = false, selected = parent, asking: string[] = [], childFields: object = {}, subUnread: Record<string, number> = {}, extra: object[] = [], active = child, parentUnread = 1) {
   if (open) localStorage.setItem(stored, JSON.stringify([parent]));
   const onSelect = vi.fn(), onNavigate = vi.fn(), markThreadRead = vi.fn(() => ({ batch: null, count: 1 }));
   function Contacts() { return <ContactsList model={useContacts(selected)} selected={selected} onSelect={onSelect} onNavigate={onNavigate} />; }
-  const slot = renderSlot({ component: sidebar ? AgentHubContacts : Contacts }, { activeThreadId: active, activeProjectId: null, isCompactViewport: false, searchQuery: '', onNavigate }, { rpc: { recipients: () => ({ asking, subUnread, recipients: [{ threadId: parent, threadTitle: 'Parent', projectId: null, projectName: null, unread: 1, lastAt: 1, preview: '' }] }), markThreadRead }, sidebarThreads: { threads: [{ ...idle, id: parent, title: 'Parent' }, { ...idle, id: child, title: 'Child', parentThreadId: parent, ...childFields }, { ...idle, id: 'thr_example_quiet', title: 'Quiet', parentThreadId: parent }, ...extra], projects: [] } } as any);
+  const slot = renderSlot({ component: sidebar ? AgentHubContacts : Contacts }, { activeThreadId: active, activeProjectId: null, isCompactViewport: false, searchQuery: '', onNavigate }, { rpc: { recipients: () => ({ asking, subUnread, recipients: [{ threadId: parent, threadTitle: 'Parent', projectId: null, projectName: null, unread: parentUnread, lastAt: 1, preview: '' }] }), markThreadRead }, sidebarThreads: { threads: [{ ...idle, id: parent, title: 'Parent' }, { ...idle, id: child, title: 'Child', parentThreadId: parent, ...childFields }, { ...idle, id: 'thr_example_quiet', title: 'Quiet', parentThreadId: parent }, ...extra], projects: [] } } as any);
   return { slot, onSelect, onNavigate, markThreadRead };
 }
 it('toggles and stores sub-sessions only through a separate chevron button', async () => {
@@ -225,4 +225,26 @@ it('does not select the contact while bb shows a sub-session hidden in a collaps
   await slot.findByText('Child');
   expect(slot.queryByText('Deep')).toBeNull();
   expect(slot.getByRole('option', { name: /Parent/ }).getAttribute('aria-selected')).toBe('false');
+});
+it('highlights an idle contact and idle sub-session with working descendants without adding a working loader', async () => {
+  const workingDeep = { ...idle, id: deep, title: 'Deep', parentThreadId: nested, status: 'active', runtimeStatus: 'active', indicator: 'runtime' };
+  const { slot } = setup(true, false, parent, [], {}, {}, [
+    { ...idle, id: nested, title: 'Nested', parentThreadId: child },
+    workingDeep,
+  ], child, 0);
+  const subs = within(await slot.findByRole('list', { name: 'Sub-sessions of Parent' }));
+  const parentOption = slot.getByRole('option', { name: /Parent/ });
+  const childBtn = subs.getByText('Child').closest('button')!;
+  const nestedBtn = subs.getByText('Nested').closest('button')!;
+  const deepBtn = subs.getByText('Deep').closest('button')!;
+  const quietBtn = subs.getByText('Quiet').closest('button')!;
+  expect(parentOption.className.split(' ')).toContain('opacity-80');
+  expect(within(parentOption).queryByRole('img', { name: 'Working' })).toBeNull();
+  expect(childBtn.className.split(' ')).toContain('opacity-80');
+  expect(within(childBtn).queryByRole('img', { name: 'Working' })).toBeNull();
+  expect(nestedBtn.className.split(' ')).toContain('opacity-80');
+  expect(within(nestedBtn).queryByRole('img', { name: 'Working' })).toBeNull();
+  expect(deepBtn.className.split(' ')).toContain('opacity-80');
+  expect(within(deepBtn).getByRole('img', { name: 'Working' })).toBeTruthy();
+  expect(quietBtn.className.split(' ')).toContain('opacity-50');
 });
