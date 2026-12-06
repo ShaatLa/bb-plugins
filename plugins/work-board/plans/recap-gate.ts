@@ -33,9 +33,9 @@ export function evaluateRecapGate(db: Database, tasks: TasksStore, taskId: strin
   const hasRecap = Boolean(row?.recap_body?.trim());
   const recapRevision = row && hasRecap ? row.recap_revision : null;
   const approvedRecapRevision = row?.recap_gate_approved_revision ?? null;
-  const gate = (reason: RecapGateReason, blocked: boolean): RecapGate => ({ enabled: project?.requireRecapApproval === "on", blocked, reason, recapRevision, approvedRecapRevision });
-  if (!task || !project || project.requireRecapApproval !== "on") return gate("off", false);
-  if (project.strictPlanning !== "on" || !planningOn(project) || task.type === "epic") return gate("planning_not_required", false);
+  const gate = (reason: RecapGateReason, blocked: boolean): RecapGate => ({ enabled: project?.overview === "on" && project.requireRecapApproval === "on", blocked, reason, recapRevision, approvedRecapRevision });
+  if (!task || !project || project.overview !== "on" || project.requireRecapApproval !== "on") return gate("off", false);
+  if (!planningOn(project) || task.type === "epic") return gate("planning_not_required", false);
   if (!row) {
     if (!planningRequired(project)) return gate("planning_not_required", false);
     return planExemptionActive(db, task, project) ? gate("fast_path", false) : gate("plan_not_approved", true);

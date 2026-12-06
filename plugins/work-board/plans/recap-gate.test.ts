@@ -1,5 +1,5 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerDelegation } from "../delegate";
 import { writeExemption } from "../plan-exemption/record";
@@ -77,6 +77,27 @@ function setup(options: Options = {}) {
 }
 
 describe("Overview gate state (getTaskPlan.recapGate)", () => {
+  it("holds an Overview-only edit until a new Overview and owner approval, without an expiry", async () => {
+    const f = setup({ strict: false });
+    f.setProject({ overview: "on" });
+    await f.ready();
+    await f.approve(1);
+    expect(f.gate()).toMatchObject({ blocked: false, reason: "approved" });
+    expect(await f.save(f.task.id, `${PLAN}Expanded scope.\n`, 1)).toMatchObject({ ok: true });
+    f.approvePlan();
+    expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_refresh_required" });
+    try {
+      vi.setSystemTime(new Date(Date.now() + 30 * 86400_000));
+      for (let retry = 0; retry < 2; retry++) {
+        await expect(f.call("delegateToThread", { taskId: f.task.id, threadId: ID(1) })).rejects.toThrow(/Overview/);
+      }
+      await f.recap("The work now includes a second table.");
+      expect(f.gate()).toMatchObject({ blocked: true, reason: "recap_not_approved" });
+      await f.approve(2);
+      expect(f.gate()).toMatchObject({ blocked: false, reason: "approved" });
+    } finally { vi.useRealTimers(); }
+  });
+
   it("is off by default: nothing changes for a project that never turned it on", async () => {
     const f = setup({ on: false });
     expect(f.store.tasks.getProject(f.project.id)!.requireRecapApproval).toBe("off");
@@ -103,9 +124,9 @@ describe("Overview gate state (getTaskPlan.recapGate)", () => {
     await expect(f.call("getTaskPlan", { taskId: f.task.id })).rejects.toThrow(/planning is off/);
   });
 
-  it("is not required without strict planning, for an epic and for a card with no plan under optional planning", async () => {
+  it("is off without Overview and does not apply to an epic or a card without an optional plan", async () => {
     const f = setup({ strict: false });
-    expect(f.gate()).toMatchObject({ enabled: true, blocked: false, reason: "planning_not_required" });
+    expect(f.gate()).toMatchObject({ enabled: false, blocked: false, reason: "off" });
     f.setProject({ strictPlanning: "on" });
     const epic = f.store.tasks.createTask({ projectId: f.project.id, title: "Epic", type: "epic", status: "todo" });
     expect(f.gate(epic.id)).toMatchObject({ blocked: false, reason: "planning_not_required" });

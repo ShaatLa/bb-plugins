@@ -672,6 +672,7 @@ describe("scope change on an approved plan", () => {
   it("tells the manager by default, and with the project switch off logs the change without a lookup or a delivery, until it is turned on again", async () => {
     const { ok, run, approved, plan, comments, db, projectId, sentTo, harness } = await setup();
     await approved();
+    await harness.callRpc("updateProject", { projectId, maxPlanIterations: null });
     db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(projectId, MANAGER);
     const setting = async () => JSON.parse(await ok(["config", "get", "notifyManagerOnPlanScopeChange", "--project", "EXA", "--json"])).values.notifyManagerOnPlanScopeChange;
     // Absent configuration reads as on; an explicit on behaves alike.

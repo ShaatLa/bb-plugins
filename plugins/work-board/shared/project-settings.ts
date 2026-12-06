@@ -29,6 +29,7 @@ export const RECAP_APPROVAL_OWNER_ONLY = "requiring the owner's Approve on the O
 export const STRICT_PLANNING_OWNER_ONLY = "strict planning is turned off by the owner in the project settings";
 export const PLANNING_OWNER_ONLY = "planning is changed by the owner in the project settings";
 /** Automation switches of the closed-card thread handling; both default to on. */
+export const maxPlanIterationsSchema = z.number().int().min(1).max(100).nullable();
 export const archiveSettingSchema = z.enum(["on", "off"]);
 export const boardPreferencesSchema = z.object({
   defaultScreen: z.enum(["last-project-board", "last-project-list", "all", "active"]),

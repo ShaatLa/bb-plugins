@@ -73,9 +73,9 @@ export function captureProject(
       .listTasks({ projectId })
       .sort((a, b) => a.id.localeCompare(b.id));
     // A local validator and the notice and delivery switches stay on this machine: none is part of the snapshot.
-    const { checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
+    const { planFreeze: _localFreezeAlias, overview: _localOverview, maxPlanIterations: _localIterations, checkReceipt: _localValidator, notifyManagerOnPlanScopeChange: _localNotice, steerReviewerVerdicts: _localSteer, planExemptionPolicy: _localPolicy, requireRecapApproval: _localRecapGate, sessionRoleInstructions: _localRoleInstructions, ...archiveProject } = project;
     // A check replaced across cards needs both ends in the archive and the v31 format; every other snapshot stays on v30.
-    const questionsByTask = structured.listQuestionsForProject(projectId);
+    const questionsByTask = structured.listQuestionsForProject(projectId, { archive: true });
     const owner = new Map([...questionsByTask].flatMap(([taskId, list]) => list.map((question) => [question.id, taskId] as const)));
     let crossCard = false;
     for (const [taskId, list] of questionsByTask)
@@ -540,7 +540,7 @@ export function restoreProject(
       : settlePlanFlags({ statuses: incomingStatuses, previous: null, planning: "off", initialized: true }).statuses;
     const project = {
       ...manifestProject,
-      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
+      ...(currentProject ? {} : { ...snapshotArchiveSettings, strictPlanning: strictPlanning ?? "off", overview: strictPlanning ?? "off", doneRequiresReview: doneRequiresReview ?? "off", checkReadiness: checkReadiness ?? "off", planning: snapshotPlanning ?? (records.some((record) => record.plan) ? "optional" : "off"), ...(planningChangedAt === undefined ? {} : { planningChangedAt, planningPrevious }), planFlagsInitialized: planFlagsInitialized ?? false }),
       // Done-from statuses are the owner's too: an existing project keeps its own, a new one takes the snapshot's; both are filtered below to the open statuses the project ends with.
       doneFromStatuses: currentProject ? (currentProject.doneFromStatuses ?? []) : (doneFromStatuses ?? []),
       statuses: settledStatuses,
@@ -636,7 +636,9 @@ export function restoreProject(
           ["id"],
           ["task_id"],
         );
-      for (const question of record.questions)
+      for (const question of record.questions) {
+        if (db.prepare<[string]>("SELECT 1 FROM plan_iteration_holds WHERE question_id=?").get(question.id))
+          throw new Error("Import conflicts with a local plan iteration decision");
         plan(
           "task_questions",
           {
@@ -647,6 +649,7 @@ export function restoreProject(
           ["id"],
           ["task_id"],
         );
+      }
       for (const thread of record.threads)
         // Before v32 the snapshot says nothing about roles, so the local one stays; v32 carries the role, null included.
         plan("task_threads", dbRow(thread.role === undefined ? (({ role: _none, historicalLead: _kept, ...rest }) => rest)(thread) : { ...thread, historicalLead: thread.historicalLead ?? false }), ["id"], ["task_id"]);

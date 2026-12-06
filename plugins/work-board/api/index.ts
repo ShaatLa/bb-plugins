@@ -5,6 +5,7 @@ import { recordAudit } from "../active-limit/store";
 import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
+import { allowPlanVersions, drainIterationNotices, projectIterationHolds } from "../plans/iteration-limit";
 import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
@@ -13,6 +14,7 @@ import { registeredValidator } from "../checks/receipt-registry";
 import { createHash } from "node:crypto";
 import { UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
+import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedIn } from "../db/status-sql";
@@ -445,7 +447,7 @@ function assertNoOpenOwnerQuestions(
   const project = store.tasks.getProject(task.projectId);
   if (!agentThreadId || !targetStatus || !project || !isClosedStatus(project, targetStatus) || isClosedStatus(project, task.status)) return;
   const open = bb.storage.database().prepare<[string], { payload: string }>(
-    `SELECT q.payload FROM task_questions q WHERE q.task_id = ? AND ${OPEN_QUESTION_SQL} ORDER BY q.id`,
+    `SELECT q.payload FROM task_questions q WHERE q.task_id = ? AND ${NOT_ITERATION_QUESTION} AND ${OPEN_QUESTION_SQL} ORDER BY q.id`,
   ).all(task.id).map((row) => JSON.parse(row.payload) as { id: string; revision: number; kind?: string; prompt: string });
   if (!open.length) return;
   const list = open.map((q) => `${q.id} rev ${q.revision} (${q.kind ?? "decision"}) "${q.prompt.length > 60 ? `${q.prompt.slice(0, 60)}…` : q.prompt}"`).join("; ");
@@ -965,7 +967,7 @@ async function listTaskPullRequests(
 /** In a project with strict planning the approval message asks the lead for the Recap; after a scope change, for its update. */
 function recapAsk(store: TasksApiStore, taskId: string, scopeChanged: boolean): { recap?: { afterScopeChange: boolean } } {
   const task = store.tasks.getTask(taskId);
-  return task && store.tasks.getProject(task.projectId)?.strictPlanning === "on" ? { recap: { afterScopeChange: scopeChanged } } : {};
+  return task && store.tasks.getProject(task.projectId)?.overview === "on" ? { recap: { afterScopeChange: scopeChanged } } : {};
 }
 
 /** Runs a note write; refusals come back as results, and a success refreshes the task feeds. */
@@ -1084,9 +1086,9 @@ export function registerHandlers(
   const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
   // Plan writes report refusals as results; every success logs a system comment, so both feeds refresh.
-  function planWrite<T extends { plan: { taskId: string } }>(write: () => T) {
+  function planWrite<T extends { plan: { taskId: string } }>(write: () => T, transactional = true) {
     try {
-      const result = store.transaction(write);
+      const result = transactional ? store.transaction(write) : write();
       const task = store.tasks.getTask(result.plan.taskId)!;
       publishTasksChanged(bb, task.id, task.projectId);
       publishCommentsChanged(bb, task.id);
@@ -1221,9 +1223,27 @@ export function registerHandlers(
     approvePlan: ({ taskId, author, note }) => review.approve(taskId, author, note),
     listPlanReviews: ({ taskId }) => ({ reviews: plans.listReviews(taskId), paused: plans.paused(taskId) }),
     diffTaskPlan: ({ taskId, from, to }) => plans.diff(taskId, from, to),
+    getPlanIterationHolds: ({ projectId }) => ({ holds: projectIterationHolds(bb.storage.database(), store.tasks, projectId) }),
+    allowPlanVersions: (input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => {
+      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can allow more plan versions");
+      const result = store.transaction(() => allowPlanVersions(bb.storage.database(), store.tasks, input.taskId, input.expectedVersion, input.additionalVersions));
+      const task = store.tasks.getTask(input.taskId)!;
+      publishTasksChanged(bb, task.id, task.projectId);
+      publishCommentsChanged(bb, task.id);
+      void drainIterationNotices(bb);
+      return result;
+    },
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
-      const result = planWrite(() => plans.save(input));
+      const result = planWrite(() => {
+        const saved = store.transaction(() => plans.saveAttempt(input));
+        if (saved.iterationError !== undefined) {
+          const task = store.tasks.getTask(saved.taskId)!;
+          publishTasksChanged(bb, task.id, task.projectId);
+          throw new PlanError("plan_iteration_limit", saved.iterationError);
+        }
+        return saved;
+      }, false);
       if (!result.ok) return result;
       const { scopeFrom, ...saved } = result;
       if (before === "approved")

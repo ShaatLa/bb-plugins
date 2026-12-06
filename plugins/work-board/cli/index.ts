@@ -100,6 +100,7 @@ import { rolelessLabel, rolelessSummary } from "../session-roles/guidance";
 import { planningOn, planningRequired, READINESS_HINT, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY } from "../shared/project-settings";
 import { planGatedStatuses } from "../shared/workflow-policy";
 import { createPlanStore } from "../plans/store";
+import { iterationQuestion } from "../plans/iteration-limit";
 
 const TASK_KEY_PATTERN = /^([A-Z][A-Z0-9]{0,9})-(\d+)$/;
 const BB_PROJECT_ID_PATTERN = /^proj_[A-Za-z0-9_-]+$/;
@@ -1179,7 +1180,7 @@ export function registerTasksCli(
               const project = await requiredProject(domain, ctx, input.options.project);
               const result = await domain["config.get"]({ projectId: project.id, key: input.positionals.key });
               if (input.options.json) return JSON.stringify(result);
-              return Object.entries(result.values).map(([key, value]) => `${key}=${typeof value === "string" ? value : JSON.stringify(value)}`).join("\n");
+              return Object.entries(result.values).map(([key, value]) => `${key}=${key === "maxPlanIterations" && value === null ? "none" : typeof value === "string" ? value : JSON.stringify(value)}`).join("\n");
             });
           },
         }),
@@ -1605,6 +1606,7 @@ export function registerTasksCli(
               );
               const question = (await domain.listQuestions({ taskId: task.id })).questions.find(q => q.id === input.options.question);
               if (!question) throw new CliError("Question does not belong to this task");
+              if (iterationQuestion(bb.storage.database(), question.id)) throw new CliError("Only the owner app answers a plan iteration decision");
               if (
                 Boolean(input.options.clear) ===
                 (input.options.answer.length > 0 ||

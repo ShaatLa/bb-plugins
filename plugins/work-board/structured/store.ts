@@ -1,4 +1,5 @@
 import { checkOwnerRequest } from "./owner-answer";
+import { answerIterationQuestion, drainIterationNotices, iterationQuestion } from "../plans/iteration-limit";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
@@ -6,8 +7,9 @@ import { receiptInScope } from "../shared/check-receipt";
 import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, supersededRefusal } from "../shared/questions";
 import { UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
+import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
 import { checkFlow, verdictOf } from "../shared/check-flow";
-import type { BbPluginApi, PluginRpcHandlers } from "@get-bb/plugin-sdk";
+import type { BbPluginApi, ExperimentalPluginRpcHandlerContext, PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { createUlid } from "../db/store";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
@@ -242,7 +244,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   const listQuestions = (taskId: string): TaskQuestion[] =>
     db
       .prepare<[string], { payload: string }>(
-        "SELECT payload FROM task_questions WHERE task_id = ? ORDER BY id",
+        `SELECT q.payload FROM task_questions q WHERE q.task_id=? AND ${VISIBLE_ITERATION_QUESTION} ORDER BY q.id`,
       )
       .all(taskId)
       .map((row) => questionSchema.parse(JSON.parse(row.payload)));
@@ -280,12 +282,12 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     }
   };
   // One project-wide read grouped by task, in the same per-task order (id) as listQuestions.
-  const listQuestionsForProject = (projectId: string) => {
+  const listQuestionsForProject = (projectId: string, { archive = false } = {}) => {
     const byTask = new Map<string, TaskQuestion[]>();
     for (const row of db
       .prepare<[string], { task_id: string; payload: string }>(
         `SELECT q.task_id, q.payload FROM task_questions q JOIN tasks t ON t.id = q.task_id
-         WHERE t.project_id = ? ORDER BY q.task_id, q.id`,
+         WHERE t.project_id = ? ${archive ? 'AND NOT EXISTS (SELECT 1 FROM plan_iteration_holds h WHERE h.question_id=q.id)' : ''} ORDER BY q.task_id, q.id`,
       )
       .all(projectId)) {
       const list = byTask.get(row.task_id) ?? [];
@@ -344,7 +346,20 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       ? `${matches[0].body}${description.trim() ? `\n\n${description}` : ""}`
       : description;
   };
-  async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }): Promise<Awaited<ReturnType<AnswerHandler>>> {
+  async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }, peer = false): Promise<Awaited<ReturnType<AnswerHandler>>> {
+    const iteration = iterationQuestion(db, input.questionId);
+    if (iteration) {
+      if (delegation || input.agentAnswer || peer) throw new Error("Only the owner app answers a plan iteration decision");
+      const [option] = input.selectedOptionIds;
+      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error("Choose Cut scope or Split card");
+      const result = store.transaction(() => answerIterationQuestion(db, store.tasks, iteration, input.revision, option));
+      if (result.commentId) {
+        changed(result.question.taskId);
+        bb.realtime.publish("comments:changed", { taskId: result.question.taskId });
+        void drainIterationNotices(bb);
+      }
+      return { ...result, attachmentIds: [] };
+    }
     if (!delegation && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
     const authorName = delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
     const attribution = delegation ? `Answered by @thread:${delegation.threadId} for the owner` : null;
@@ -504,6 +519,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
   async function answerQuestionFromSession(input: AnswerInput, threadId: string, ownerRequest: string | undefined, signal?: AbortSignal) {
     const question = getQuestion(input.questionId);
     if (question.spec) throw new Error("Only the owner answers an understanding question");
+    if (iterationQuestion(db, question.id)) throw new Error("Only the owner app answers a plan iteration decision");
     const task = store.tasks.getTask(question.taskId)!;
     if (configuredManager(db, task.projectId) !== threadId)
       throw new Error("Only the card project's configured manager may answer for the owner");
@@ -636,9 +652,10 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       const planWake = await announce(wake);
       return { question, ...(planWake ? { planWake } : {}), ...(warnings.length ? { warnings } : {}) };
     },
-    answerQuestion: input => answerQuestion(input),
+    answerQuestion: (input, context?: ExperimentalPluginRpcHandlerContext) => answerQuestion(input, undefined, context?.experimental_caller.kind === "plugin"),
     async updateQuestion(input) {
       const previous = getQuestion(input.questionId);
+      if (iterationQuestion(db, previous.id)) throw new Error("This plan iteration decision cannot be edited or reopened");
       const check = { ...previous, prompt: input.prompt.trim(), steps: input.steps?.map(step => step.trim()) ?? previous.steps };
       const changedContent = check.prompt !== previous.prompt || JSON.stringify(check.steps) !== JSON.stringify(previous.steps);
       const receipt = await prepareReceipt(input.reopen ? "reopen" : changedContent ? "update" : null, check, input, previous);
@@ -724,6 +741,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { question, ...(planWake ? { planWake } : {}), ...(receipt.warnings.length ? { warnings: receipt.warnings } : {}) };
     },
     async withdrawQuestion(input) {
+      if (iterationQuestion(db, input.questionId)) throw new Error("This plan iteration decision is managed by the Plan card");
       let wake: Wake = null;
       const question = store.transaction(() => {
         const current = getQuestion(input.questionId);
@@ -774,6 +792,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { question, ...(planWake ? { planWake } : {}) };
     },
     async deleteQuestion(input) {
+      if (iterationQuestion(db, input.questionId)) throw new Error("This plan iteration decision is managed by the Plan card");
       let wake: Wake = null;
       let question!: TaskQuestion;
       const deleted = store.transaction(() => {

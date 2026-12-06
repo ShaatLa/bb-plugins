@@ -1,12 +1,13 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
+import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 /** The open owner decisions of a card: open questions whose kind is decision, or missing (read as decision). Oldest first. */
 export function openDecisionIds(db: Database, taskId: string): string[] {
   return db
-    .prepare<[string], { id: string }>(`SELECT q.id FROM task_questions q WHERE q.task_id = ? AND ${OPEN_QUESTION_SQL} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision') = 'decision' ORDER BY q.id`)
+    .prepare<[string], { id: string }>(`SELECT q.id FROM task_questions q WHERE q.task_id = ? AND ${NOT_ITERATION_QUESTION} AND ${OPEN_QUESTION_SQL} AND COALESCE(json_extract(q.payload, '$.kind'), 'decision') = 'decision' ORDER BY q.id`)
     .all(taskId)
     .map((row) => row.id);
 }

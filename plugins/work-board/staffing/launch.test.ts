@@ -181,7 +181,7 @@ describe("emergency start", () => {
     const result = await f.act(LEAD, { ...emergency, key: f.task.key, profile: "light" });
     expect(result.text).toMatch(/plan_not_approved/);
     f.plan();
-    f.db.prepare("UPDATE projects SET strict_planning='on', require_recap_approval='on' WHERE id=?").run(f.project.id);
+    f.db.prepare("UPDATE projects SET strict_planning='on', overview='on', require_recap_approval='on' WHERE id=?").run(f.project.id);
     expect((await f.act(LEAD, { ...emergency, key: f.task.key, profile: "light" })).text).toMatch(/recap_not_approved/);
     expect(f.attempts()).toHaveLength(1);
   });

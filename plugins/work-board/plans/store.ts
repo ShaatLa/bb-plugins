@@ -10,6 +10,7 @@ import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { statusLabel } from "../shared/statuses.js";
 import { planningOffMessage, planningOn, planningRequired } from "../shared/project-settings";
 import { isPaused, submitRefusal } from "./pause";
+import { PLAN_MECHANICAL_HINT, refusePlanIteration } from "./iteration-limit";
 import { syncPlanDebt } from "../plan-debt/store";
 import { supersedeForScope } from "../staffing/store";
 import { countPlanChanges, diffPlanBodies, type PlanDiff } from "../shared/plan-diff";
@@ -27,7 +28,7 @@ import {
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "stale_recap";
+export type PlanErrorCode = "planning_off" | "plan_conflict" | "plan_no_change" | "plan_invalid" | "plan_archived" | "plan_state" | "secret_detected" | "plan_frozen" | "plan_iteration_limit" | "stale_recap";
 
 /** The last check of a review entry, run inside its transaction on the stored plan; it throws a PlanError to refuse. */
 export type ReviewGuard = (plan: { version: number; state: PlanState }, task: { projectId: string; key: string }) => void;
@@ -289,7 +290,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   function recapState(row: PlanRow): PlanRecap | null {
     const task = tasks.getTask(row.task_id);
     const project = task && tasks.getProject(task.projectId);
-    return project?.strictPlanning === "on" ? recapOf(row, project.requireRecapApproval === "on") : null;
+    return project?.overview === "on" ? recapOf(row, project.requireRecapApproval === "on") : null;
   }
   const headOf = (row: PlanRow): TaskPlanHead => baseHead(row, recapState(row));
   const versionRow = (taskId: string, version: number) =>
@@ -324,15 +325,16 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     return { plan: head(taskId), versions: rows.map(versionOf) };
   }
 
-  const save = db.transaction((input: SaveTaskPlanInput) => {
+  const saveAttempt = db.transaction((input: SaveTaskPlanInput) => {
     const task = requireEditable(input.taskId);
     const current = planRow(input.taskId);
     const by = input.author;
     // A plan approved in a project with strict planning is frozen for agents, which declare each change as a defect fix or a scope change.
     const approvedFrom = current?.approved_version ?? null;
-    const frozen = approvedFrom !== null && by.kind === "agent" && tasks.getProject(task.projectId)?.strictPlanning === "on";
+    const projectSettings = tasks.getProject(task.projectId);
+    const frozen = approvedFrom !== null && by.kind === "agent" && projectSettings?.planFreeze === "on";
     if (frozen && !input.editKind)
-      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review and an updated Overview).`);
+      throw new PlanError("plan_frozen", `${task.key} plan is frozen since the approval of v${approvedFrom}. Declare the change: --kind defect (a fix inside the approved scope; it goes back to review as the diff from v${approvedFrom}) or --kind scope (a new or changed part; it gets a full review and an updated Overview). ${PLAN_MECHANICAL_HINT}`);
     // A scope change is saved: the next review is a full one, and the lead updates the Recap after the approval.
     const scopeChange = frozen && input.editKind === "scope";
     const defectOf = frozen && !scopeChange ? approvedFrom : null;
@@ -382,6 +384,10 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     assertNoSecrets(target ?? undefined, "plan target");
     if (current && body === current.body) throw new PlanError("plan_no_change", "No change: the plan already has exactly this content");
 
+    if (frozen && current) {
+      const iterationError = refusePlanIteration(db, tasks, task, current);
+      if (iterationError) return { iterationError, taskId: task.id };
+    }
     const summary = input.summary.trim();
     const { added, removed } = countPlanChanges(current?.body ?? "", body);
     const version = (current?.version ?? 0) + 1;
@@ -408,6 +414,9 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       db.prepare("UPDATE task_plans SET scope_changed_at = ?, recap_refresh_required = 1 WHERE task_id = ?").run(createdAt, input.taskId);
       // A changed scope ends the staffing round of the old scope (a defect fix does not).
       supersedeForScope(db, input.taskId);
+    }
+    if (approvedFrom !== null && projectSettings?.overview === "on" && projectSettings.planFreeze !== "on") {
+      db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);
     }
     syncPlanDebt(db, input.taskId);
 
@@ -436,6 +445,12 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     }
     return { plan: headOf(planRow(input.taskId)!), version: versionOf(versionRow(input.taskId, version)!), movedTo, defectFixOf: defectOf, scopeFrom: scopeChange ? { approved: approvedFrom! } : null };
   });
+
+  function save(input: SaveTaskPlanInput) {
+    const result = saveAttempt(input);
+    if (result.iterationError !== undefined) throw new PlanError("plan_iteration_limit", result.iterationError);
+    return result;
+  }
 
   function changeState(taskId: string, state: PlanState, by: PlanAuthor, text: string) {
     const row = planRow(taskId)!;
@@ -588,7 +603,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   /** The Recap gate's switch for a task's project, with the strict-planning requirement the Recap itself has. */
   const gateOnFor = (projectId: string) => {
     const project = tasks.getProject(projectId);
-    return project?.strictPlanning === "on" && project.requireRecapApproval === "on";
+    return project?.overview === "on" && project.requireRecapApproval === "on";
   };
   /** The checks both owner actions on a Recap make: a person, an existing plan, and exactly the current non-empty revision (`stale_recap` otherwise). */
   function ownerRecapRow(taskId: string, revision: number, by: PlanAuthor, verb: string) {
@@ -829,7 +844,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
   /** Whether the plan's review is paused on an open owner decision; derived from the live decisions. */
   const paused = (taskId: string): boolean => isPaused(db, taskId);
 
-  return { head, get, paused, listVersions, save, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, requestRecapChanges, gateOnFor, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
+  return { head, get, paused, listVersions, save, saveAttempt, submit, submitPreflight, setState, setStatePreflight, entersReview, setRecap, acknowledgeRecap, requestRecapChanges, gateOnFor, listReviews, captureReviews, advisoryFor, resultRecipients, lastDecidedVersion, diff, latestAgentThread, capture, captureProject, restore, captureReviewsProject, restoreReviews };
 }
 
 export type PlanStore = ReturnType<typeof createPlanStore>;

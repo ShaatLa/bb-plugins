@@ -43,6 +43,9 @@ export interface Project {
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
   strictPlanning?: ProjectContract["strictPlanning"];
+  planFreeze?: ProjectContract["planFreeze"];
+  overview?: ProjectContract["overview"];
+  maxPlanIterations?: ProjectContract["maxPlanIterations"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
@@ -205,6 +208,9 @@ export interface UpdateProjectInput {
   doneRequiresReview?: ProjectContract["doneRequiresReview"];
   doneFromStatuses?: ProjectContract["doneFromStatuses"];
   strictPlanning?: ProjectContract["strictPlanning"];
+  planFreeze?: ProjectContract["planFreeze"];
+  overview?: ProjectContract["overview"];
+  maxPlanIterations?: ProjectContract["maxPlanIterations"];
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];

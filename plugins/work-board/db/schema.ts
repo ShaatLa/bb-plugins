@@ -1922,6 +1922,28 @@ export const MIGRATIONS = [
      decided_at TEXT NOT NULL,
      PRIMARY KEY (task_id, kind, role)
    );`,
+  `ALTER TABLE projects ADD COLUMN overview TEXT NOT NULL DEFAULT 'off' CHECK (overview IN ('off','on'));
+   ALTER TABLE projects ADD COLUMN max_plan_iterations INTEGER DEFAULT 3 CHECK (max_plan_iterations IS NULL OR max_plan_iterations BETWEEN 1 AND 100);
+   UPDATE projects SET overview = strict_planning, max_plan_iterations = CASE strict_planning WHEN 'on' THEN NULL ELSE 3 END;
+   CREATE TABLE plan_iteration_holds (
+     id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES tasks(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     first_approved_version INTEGER NOT NULL, blocked_version INTEGER NOT NULL, plan_limit INTEGER NOT NULL,
+     question_id TEXT NOT NULL UNIQUE, cut_option_id TEXT NOT NULL, split_option_id TEXT NOT NULL,
+     choice TEXT CHECK (choice IN ('cut','split','grant','withdrawn')),
+     allowance INTEGER, created_at TEXT NOT NULL
+   );
+   CREATE INDEX idx_plan_iteration_holds_task ON plan_iteration_holds(task_id, created_at, id);
+   CREATE INDEX idx_plan_iteration_holds_project ON plan_iteration_holds(project_id);
+   CREATE TRIGGER delete_plan_iteration_question AFTER DELETE ON plan_iteration_holds BEGIN
+     DELETE FROM task_questions WHERE id=OLD.question_id;
+   END;
+   CREATE TABLE plan_iteration_notices (
+     notice_id TEXT PRIMARY KEY REFERENCES plan_iteration_holds(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL, task_id TEXT NOT NULL, task_key TEXT NOT NULL, setter TEXT NOT NULL DEFAULT 'owner',
+     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
+     attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT, decision TEXT, created_at TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

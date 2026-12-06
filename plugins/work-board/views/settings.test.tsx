@@ -557,7 +557,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner turn strict planning on and off in the Planning section", async () => {
+it("lets the owner turn Plan freeze on and off independently of Overview", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -566,18 +566,25 @@ it("lets the owner turn strict planning on and off in the Planning section", asy
     registerTasksApi(bb, store);
     const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
     const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
-    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze and Overview" });
+    const strict = () => within(settings.getByRole("region", { name: "Planning" })).getByRole("switch", { name: "Plan freeze" });
     await settings.findByRole("combobox", { name: "Mode" });
     expect(strict().getAttribute("aria-checked")).toBe("false");
     fireEvent.click(strict());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("on"));
     await waitFor(() => expect(strict().getAttribute("aria-checked")).toBe("true"));
+    const planning = within(settings.getByRole("region", { name: "Planning" }));
+    expect(planning.getByRole("switch", { name: "Overview" }).getAttribute("aria-checked")).toBe("false");
+    const limit = await planning.findByRole("spinbutton", { name: "Max plan iterations" });
+    expect(limit).toHaveProperty("value", "3");
+    fireEvent.change(limit, { target: { value: "" } });
+    fireEvent.click(planning.getByRole("button", { name: "Save limit" }));
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.maxPlanIterations).toBeNull());
     fireEvent.click(strict());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("off"));
   } finally { cleanup(); await harness.dispose(); }
 });
 
-it("lets the owner require his Approve on the Overview, off by default and only offered with plan freeze and Overview on", async () => {
+it("lets the owner require Approve only when Overview is on", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
@@ -589,7 +596,7 @@ it("lets the owner require his Approve on the Overview, off by default and only 
     const region = () => within(settings.getByRole("region", { name: "Planning" }));
     await settings.findByRole("combobox", { name: "Mode" });
     expect(region().queryByRole("switch", { name: "Work waits for my Approve on the Overview" })).toBeNull();
-    fireEvent.click(region().getByRole("switch", { name: "Plan freeze and Overview" }));
+    fireEvent.click(region().getByRole("switch", { name: "Overview" }));
     const gate = async () => region().findByRole("switch", { name: "Work waits for my Approve on the Overview" });
     expect((await gate()).getAttribute("aria-checked")).toBe("false");
     expect(store.tasks.getProject(alpha.id)?.requireRecapApproval).toBe("off");

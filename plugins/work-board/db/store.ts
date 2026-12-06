@@ -1,6 +1,7 @@
 import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
+import { NOT_ITERATION_QUESTION } from "./iteration-questions";
 import { WAITING_ON_OWNER, NEWEST_UNANSWERED } from "./waiting-on-owner";
 import { ARRAY_ROLES, isNotStarted, resolveRoles, SINGLE_ROLES } from "../shared/status-roles.js";
 import { roleIsNullable, rolesPointingTo } from "../shared/status-delete.js";
@@ -17,7 +18,7 @@ import { evaluateReviewGate, evaluateStatusGate, recordReviewGateDecision, Revie
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { assertChecksDeleteAllowed } from "../checks/ownership";
 import { exemptionViews, exemptStatuses, planExemptionActive, removeExemption, type PlanExemptionView } from "../plan-exemption/record.js";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 import { taskDateFiltersSchema } from "../shared/task-dates.js";
 import {
   DEFAULT_TASK_STATUSES,
@@ -109,6 +110,8 @@ interface ProjectRow {
   done_requires_review: string;
   done_from_statuses: string;
   strict_planning: string;
+  overview: string;
+  max_plan_iterations: number | null;
   archive_reviewer_on_approval: string;
   notify_manager_on_plan_scope_change: string;
   steer_reviewer_verdicts: string;
@@ -433,6 +436,9 @@ function projectFromRow(row: ProjectRow): Project {
     doneRequiresReview: archiveSettingSchema.parse(row.done_requires_review),
     doneFromStatuses: doneFromStatusesSchema.parse(JSON.parse(row.done_from_statuses)),
     strictPlanning: archiveSettingSchema.parse(row.strict_planning),
+    planFreeze: archiveSettingSchema.parse(row.strict_planning),
+    overview: archiveSettingSchema.parse(row.overview),
+    maxPlanIterations: maxPlanIterationsSchema.parse(row.max_plan_iterations),
     archiveReviewerOnApproval: archiveSettingSchema.parse(row.archive_reviewer_on_approval),
     notifyManagerOnPlanScopeChange: archiveSettingSchema.parse(row.notify_manager_on_plan_scope_change),
     steerReviewerVerdicts: archiveSettingSchema.parse(row.steer_reviewer_verdicts),
@@ -1002,7 +1008,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         archiveSettingSchema.parse(input.checkReadiness ?? current.checkReadiness ?? "off"),
         archiveSettingSchema.parse(input.doneRequiresReview ?? current.doneRequiresReview ?? "off"),
         JSON.stringify(doneFrom),
-        archiveSettingSchema.parse(input.strictPlanning ?? current.strictPlanning ?? "off"),
+        archiveSettingSchema.parse(input.planFreeze ?? input.strictPlanning ?? current.strictPlanning ?? "off"),
         nextPlanning,
         settled.initialized ? 1 : 0,
         planningChanged ? nowIso() : (current.planningChangedAt ?? null),
@@ -1015,6 +1021,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         assertNoSecrets(instructions ?? undefined, "session role instructions");
         db.prepare<[string | null, string]>("UPDATE projects SET session_role_instructions = ? WHERE id = ?").run(instructions, id);
       }
+      if (input.overview !== undefined || input.strictPlanning !== undefined) db.prepare<[string, string]>("UPDATE projects SET overview = ? WHERE id = ?").run(archiveSettingSchema.parse(input.overview ?? input.strictPlanning), id);
+      if (input.maxPlanIterations !== undefined) db.prepare<[number | null, string]>("UPDATE projects SET max_plan_iterations = ? WHERE id = ?").run(maxPlanIterationsSchema.parse(input.maxPlanIterations), id);
       if (input.requireRecapApproval !== undefined) db.prepare<[string, string]>("UPDATE projects SET require_recap_approval = ? WHERE id = ?").run(archiveSettingSchema.parse(input.requireRecapApproval), id);
 
       const ids = new Set(statuses.map((status) => status.id));
@@ -2160,7 +2168,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
             OR EXISTS (SELECT 1 FROM attachments a LEFT JOIN comments c ON c.id = a.comment_id
               WHERE (a.task_id = @taskId OR c.task_id = @taskId) AND a.created_at > @cutoff)
             OR EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id = @taskId AND
-              ((${OPEN_QUESTION_SQL}) OR json_extract(q.payload, '$.updatedAt') > @cutoff))
+              ${NOT_ITERATION_QUESTION} AND ((${OPEN_QUESTION_SQL}) OR json_extract(q.payload, '$.updatedAt') > @cutoff))
             OR EXISTS (SELECT 1 FROM task_threads WHERE task_id = @taskId AND live_status IN ('starting', 'working'))
         `).get({ taskId: member.id, cutoff: inactiveBefore })
       ))) continue;

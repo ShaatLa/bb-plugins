@@ -3,6 +3,7 @@ import type { createPlanReviewFlow, registerHandlers } from "../api";
 import { PLAN_BATCH_MAX_BYTES, PLAN_EDIT_KINDS, planBatchEditsSchema, planReviewerInputSchema, tasksRpcContract, type PlanAuthor, type PlanRecap, type SaveTaskPlanInput, type Task } from "../shared/contract";
 import { getSection, recapAdvisory } from "../shared/plan";
 import { noticeSentence } from "../plans/scope-notice";
+import { PLAN_MECHANICAL_HINT } from "../plans/iteration-limit";
 import { buildRecapNotesBlock, orderRecapNotes, parseRecapNoteNumber, recapNoteLabel, recapNotesHandoffLines } from "../shared/recap-notes";
 import { buildFeedbackBody, noteLabel, orderNotes, parseNoteNumber, PLAN_NOTE_KINDS, renderNote } from "../shared/plan-notes";
 import { oneLine, table } from "./format";
@@ -49,7 +50,7 @@ export function planCommands(deps: PlanCliDeps) {
   const writeOptions = {
     "base-version": { type: "integer" as const, min: 0, max: MAX_VERSION, required: true as const, placeholder: "N", description: "Plan version you edited from (0 for the first version); `plan show` prints it" },
     summary: { type: "string" as const, required: true as const, description: "What changed, up to 300 characters" },
-    kind: { type: "enum" as const, values: PLAN_EDIT_KINDS, description: "Required on an approved plan in a project with strict planning: `defect` is a fix inside the approved scope (it goes back to review as the diff from the approved version), `scope` is a new or changed part (saved; it gets a full review and an updated Overview). Ignored otherwise" },
+    kind: { type: "enum" as const, values: PLAN_EDIT_KINDS, description: `Required after approval when Plan freeze is on: defect is a fix within the approved scope (review the diff), scope is a new or changed part (review the whole plan). ${PLAN_MECHANICAL_HINT} Ignored when Plan freeze is off.` },
     json: deps.jsonOption,
   };
   // A call from a bb thread is an agent's even when the context carries no thread id but the environment does, like the other commands.
@@ -119,7 +120,8 @@ export function planCommands(deps: PlanCliDeps) {
     // A defect fix of a frozen plan goes back to review as the diff from its approved version.
     const defect = result.defectFixOf === null ? "" : `\nSubmit it for review of the diff from v${result.defectFixOf}: bb work-board plan submit ${task.key} [--reviewer <thread>]`;
     // A scope change is saved; the review is a full one, and the lead updates the Recap after the approval.
-    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]; after the approval, update the Overview for the owner. ${noticeSentence(result.scopeChange.notice)}` : "";
+    const scopeOverview = result.plan.recap !== null;
+    const scope = result.scopeChange ? `\nScope change of approved v${result.plan.approvedVersion} saved. It needs a full review: bb work-board plan submit ${task.key} [--reviewer <thread>]${scopeOverview ? "; after the approval, update the Overview for the owner" : ""}. ${noticeSentence(result.scopeChange.notice)}` : "";
     return input.options.json ? JSON.stringify({ plan: result.plan, version, movedTo: result.movedTo, approvedVersion: result.plan.approvedVersion, ...(result.scopeChange ? { notice: result.scopeChange.notice } : {}) }) : `${result.movedTo ? `${summary}\n${task.key} moved to ${result.movedTo.label}` : summary}${defect}${scope}`;
   }
 

@@ -26,7 +26,7 @@ import { SESSION_ROLES_KEY } from "../shared/session-roles";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { replaceCatalog } from "../session-roles/service";
 import { PR_EVENT_KEYS, prEventSettings, setPrEventSetting } from "../git-sync/events";
-import { archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
+import { archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, READINESS_OWNER_ONLY, DONE_REVIEW_OWNER_ONLY, PLANNING_OWNER_ONLY, PLAN_EXEMPTION_POLICY_OWNER_ONLY, RECAP_APPROVAL_OWNER_ONLY, STRICT_PLANNING_OWNER_ONLY, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema } from "../shared/project-settings";
 
 // Per-project settings addressable one key at a time; Git settings carry a "git." prefix.
 const PROJECT_KEYS = {
@@ -42,6 +42,9 @@ const PROJECT_KEYS = {
   doneRequiresReview: archiveSettingSchema,
   doneFromStatuses: doneFromStatusesSchema,
   strictPlanning: archiveSettingSchema,
+  planFreeze: archiveSettingSchema,
+  overview: archiveSettingSchema,
+  maxPlanIterations: maxPlanIterationsSchema,
   planning: planningSchema,
   planExemptionPolicy: planExemptionPolicySchema,
   requireRecapApproval: archiveSettingSchema,
@@ -78,6 +81,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
       ...checksService(bb).configValues(projectId),
+      requireRecapApproval: project.overview === "on" ? project.requireRecapApproval : "off",
       attentionMode: kindState(bb.storage.database(), projectId).effective.mode,
       autoPause: pauseMode(bb.storage.database(), projectId),
       queueMode: queueMode(bb.storage.database(), projectId),
@@ -147,7 +151,8 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "sessionRoleInstructions") throw new PluginCliError("Session role instructions are changed by the owner in project settings", { code: "owner_only" });
       if (key === "requireRecapApproval") throw new PluginCliError(RECAP_APPROVAL_OWNER_ONLY, { code: "owner_only" });
       // Agents turn strict planning on (the project manager does); turning it off is the owner's.
-      if (key === "strictPlanning" && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });
+      if (key === "maxPlanIterations") throw new PluginCliError("The plan iteration limit is changed by the owner in project settings", { code: "owner_only" });
+      if ((key === "strictPlanning" || key === "planFreeze" || key === "overview") && value === "off") throw new PluginCliError(STRICT_PLANNING_OWNER_ONLY, { code: "owner_only" });
       if (key === "autoPause" && value === "ab") throw new Error("the A/B trial was ended; choose on or off");
       if (key === "autoPause" && value === "off") {
         requireProject(projectId);

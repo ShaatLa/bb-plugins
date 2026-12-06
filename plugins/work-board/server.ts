@@ -7,6 +7,7 @@ import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 
 import { createStore, publishProjectsChanged, registerTasksApi } from "./api";
+import { drainIterationNotices } from "./plans/iteration-limit";
 import { registerAttachments } from "./attachments";
 import { registerAttention } from "./attention/rpc";
 import { registerQueue } from "./queue";
@@ -59,6 +60,7 @@ export default async function plugin(bb: BbPluginApi) {
     publishProjectsChanged(bb, null);
   });
   registerTasksApi(bb, store);
+  bb.background.schedule("plan-iteration-notices", "* * * * *", () => drainIterationNotices(bb));
   registerAttention(bb);
   registerDispatchGate(bb);
   registerQueue(bb, store);

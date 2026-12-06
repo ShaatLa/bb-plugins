@@ -6,6 +6,7 @@ import { createOnceNotices, type NoticeRow } from "../notices/once";
 import { historyLimits } from "../steer";
 import { errorMessage } from "../shared/errors";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
+import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import type { TaskActivity } from "../shared/task-activity";
 import { taskMarkdownLink } from "../shared/task-link";
 import { hostCapacity } from "./capacity";
@@ -34,7 +35,7 @@ const stores = new WeakMap<BbPluginApi, TasksApiStore>();
 /** A card held on purpose stays quiet: an applied pause that has not run out, or an open question for the owner (scheduled and blocked cards are held by the queue itself). */
 const isHeld = (db: Database, taskId: string, nowIso: string) => Boolean(db.prepare<[string, string, string], { held: number }>(
   `SELECT 1 AS held FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?)
-   UNION ALL SELECT 1 FROM task_questions q WHERE q.task_id=? AND ${OPEN_QUESTION_SQL} LIMIT 1`).get(taskId, nowIso, taskId));
+   UNION ALL SELECT 1 FROM task_questions q WHERE q.task_id=? AND ${NOT_ITERATION_QUESTION} AND ${OPEN_QUESTION_SQL} LIMIT 1`).get(taskId, nowIso, taskId));
 
 /** The cards that could be ready, from the database alone: the first card of each executor queue, and the first start-queue card nothing holds. */
 function candidates(db: Database, projectId: string, nowIso: string): { executors: Head[]; start?: StartQueueCard } {

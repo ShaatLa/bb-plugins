@@ -15,7 +15,7 @@ import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { staffingSettingSchema, staffingViewSchema } from "./staffing";
-import { sessionRoleInstructionsSchema, archiveSettingSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
+import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
   TASKS_PAGE_DEFAULT_LIMIT,
@@ -373,6 +373,9 @@ export const projectSchema = z
     doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
+    planFreeze: archiveSettingSchema.optional(),
+    overview: archiveSettingSchema.optional(),
+    maxPlanIterations: maxPlanIterationsSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -708,6 +711,9 @@ const updateProjectInputSchema = z
     doneFromStatuses: doneFromStatusesSchema.optional(),
     /** v28: the spec-confirmation gate and the approved-plan freeze (default off). */
     strictPlanning: archiveSettingSchema.optional(),
+    planFreeze: archiveSettingSchema.optional(),
+    overview: archiveSettingSchema.optional(),
+    maxPlanIterations: maxPlanIterationsSchema.optional(),
     archiveReviewerOnApproval: archiveSettingSchema.optional(),
     /** Tell the project manager about a saved scope change of an approved plan (absent means on). */
     notifyManagerOnPlanScopeChange: archiveSettingSchema.optional(),
@@ -737,6 +743,9 @@ const updateProjectInputSchema = z
       input.doneRequiresReview !== undefined ||
       input.doneFromStatuses !== undefined ||
       input.strictPlanning !== undefined ||
+      input.planFreeze !== undefined ||
+      input.overview !== undefined ||
+      input.maxPlanIterations !== undefined ||
       input.archiveReviewerOnApproval !== undefined ||
       input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||
@@ -749,7 +758,9 @@ const updateProjectInputSchema = z
       input.folderId !== undefined ||
       input.linkedBbProjectId !== undefined,
     { message: "at least one project field must be updated" },
-  );
+  )
+  .refine((input) => input.strictPlanning === undefined || (input.planFreeze === undefined && input.overview === undefined),
+    { message: "Update strictPlanning or the independent switches, not both" });
 
 const updateLabelInputSchema = z
   .object({
@@ -934,7 +945,7 @@ export const planReviewSchema = z
     decidedBy: z.string().nullable(),
   })
   .strict();
-const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "stale_recap"] as const;
+const planErrorCodes = ["planning_off", "plan_conflict", "plan_no_change", "plan_invalid", "plan_archived", "plan_state", "secret_detected", "plan_frozen", "plan_iteration_limit", "stale_recap"] as const;
 /** What happened to the notice of a saved scope change: told, failed (with the reason), or no live manager (`gone`: it is archived or deleted; `none`: the project has none), or `disabled` (the project turned these notices off: no manager was looked up and nothing was sent). */
 export const scopeNoticeSchema = z
   .object({ recipient: z.string().nullable(), outcome: z.enum(["told", "failed", "gone", "none", "disabled"]), reason: z.string().optional() })
@@ -1818,6 +1829,14 @@ export const tasksRpcContract = {
   submitTaskPlan: {
     input: z.object({ taskId: idSchema, author: planAuthorSchema, reviewer: planReviewerInputSchema.optional(), dedicatedReviewer: z.boolean().optional() }).strict(),
     output: planSubmitResultSchema,
+  },
+  getPlanIterationHolds: {
+    input: z.object({ projectId: idSchema }).strict(),
+    output: z.object({ holds: z.array(z.object({ taskId: idSchema, used: z.number().int().min(0), limit: z.number().int().positive() }).strict()) }).strict(),
+  },
+  allowPlanVersions: {
+    input: z.object({ taskId: idSchema, expectedVersion: z.number().int().positive(), additionalVersions: z.number().int().min(1).max(100) }).strict(),
+    output: z.object({ limit: z.number().int().positive() }).strict(),
   },
   listPlanReviews: {
     input: z.object({ taskId: idSchema }).strict(),

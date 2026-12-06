@@ -49,7 +49,7 @@ export interface OnceNotices<Row extends NoticeRow> {
   /** Asked right before a `pending` or failed row is claimed, with no wait in between: true cancels the row, which is then never sent. */
   stale?(db: Database, row: Row): boolean;
   /** Resolve additional send evidence. Null needs no guard; undefined asks for a later retry. */
-  ready?(bb: BbPluginApi, row: Row): Promise<(() => boolean) | null | undefined>;
+  ready?(bb: BbPluginApi, row: Row, recipient?: string): Promise<(() => boolean) | null | undefined>;
   /**
    * A notice that never touches a card: with no live recipient it waits and is asked again, a failure is retried with a growing wait,
    * and one still unconfirmed after an hour is canceled. Nothing is written on the card.
@@ -104,7 +104,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       return;
     }
     if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
-    const ready = config.ready ? await config.ready(bb, row) : null;
+    const ready = config.ready ? await config.ready(bb, row, recipient?.threadId) : null;
     if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
     const retryAt = () => new Date(Date.now() + BACKOFF_START_MS).toISOString();
     if (ready !== null && !ready?.()) { update(db, row, { next_at: retryAt() }); return; }

@@ -1,7 +1,8 @@
 
 // What the owner is waited on for: open, minus the checks held back by an earlier failed check.
-export { WAITING_ON_OWNER_SQL as UNANSWERED_QUESTION } from "../shared/questions";
-import { WAITING_ON_OWNER_SQL as UNANSWERED_QUESTION } from "../shared/questions";
+import { WAITING_ON_OWNER_SQL } from "../shared/questions";
+import { VISIBLE_ITERATION_QUESTION } from "./iteration-questions";
+export const UNANSWERED_QUESTION = `${WAITING_ON_OWNER_SQL} AND ${VISIBLE_ITERATION_QUESTION}`;
 import { isClosedIn } from "./status-sql";
 /**
  * The plan is approved, has a Recap, and the owner has not decided on its current revision, in a project with strict planning: the owner is waited on.
@@ -9,7 +10,7 @@ import { isClosedIn } from "./status-sql";
  * not waited on while the plan is back in review or the Recap is owed a refresh. A standing request for changes to the current revision is the lead's turn, not his.
  * The same rule as `recapOf` in plans/store.ts.
  */
-export const RECAP_WAITING = `EXISTS (SELECT 1 FROM task_plans rp JOIN projects rpr ON rpr.id = t.project_id WHERE rp.task_id = t.id AND rp.approved_version IS NOT NULL AND TRIM(COALESCE(rp.recap_body, '')) <> '' AND rpr.strict_planning = 'on' AND rp.recap_changes_revision IS NOT rp.recap_revision AND (CASE WHEN rpr.require_recap_approval = 'on' THEN rp.recap_gate_approved_revision IS NOT rp.recap_revision AND rp.state = 'approved' AND rp.recap_refresh_required = 0 ELSE rp.recap_ack_revision IS NOT rp.recap_revision END))`;
+export const RECAP_WAITING = `EXISTS (SELECT 1 FROM task_plans rp JOIN projects rpr ON rpr.id = t.project_id WHERE rp.task_id = t.id AND rp.approved_version IS NOT NULL AND TRIM(COALESCE(rp.recap_body, '')) <> '' AND rpr.overview = 'on' AND rp.recap_changes_revision IS NOT rp.recap_revision AND (CASE WHEN rpr.require_recap_approval = 'on' THEN rp.recap_gate_approved_revision IS NOT rp.recap_revision AND rp.state = 'approved' AND rp.recap_refresh_required = 0 ELSE rp.recap_ack_revision IS NOT rp.recap_revision END))`;
 export const NEWEST_UNANSWERED = `(SELECT MAX(at) FROM (
   SELECT json_extract(q.payload, '$.createdAt') AS at FROM task_questions q WHERE q.task_id = t.id AND ${UNANSWERED_QUESTION}
   UNION ALL SELECT COALESCE(rp.recap_updated_at, rp.updated_at) AS at FROM task_plans rp WHERE rp.task_id = t.id AND ${RECAP_WAITING}))`;

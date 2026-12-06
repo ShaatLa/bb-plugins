@@ -134,11 +134,11 @@ describe("gates", () => {
     expect(f.attempts()).toHaveLength(0);
     expect((await f.call("getStaffing", { taskId: f.task.id })).rounds[0].roles[0].hold).toMatchObject({ code: "dependency_blocked" });
     f.db.prepare("DELETE FROM task_dependencies").run();
-    f.db.prepare("UPDATE projects SET strict_planning='on', require_recap_approval='on' WHERE id=?").run(f.project.id);
+    f.db.prepare("UPDATE projects SET strict_planning='on', overview='on', require_recap_approval='on' WHERE id=?").run(f.project.id);
     await f.sweep();
     expect(f.attempts()).toHaveLength(0);
     expect((await f.call("getStaffing", { taskId: f.task.id })).rounds[0].roles[0].hold).toMatchObject({ code: "recap_not_approved" });
-    f.db.prepare("UPDATE projects SET strict_planning='off', require_recap_approval='off' WHERE id=?").run(f.project.id);
+    f.db.prepare("UPDATE projects SET strict_planning='off', overview='off', require_recap_approval='off' WHERE id=?").run(f.project.id);
     await f.sweep();
     expect(f.attempts().map((attempt) => attempt.state)).toEqual(["started"]);
   });
@@ -280,7 +280,7 @@ describe("a claim read while the host confirms the parent", () => {
 
   it("does not return ready after the owner's Approve was required during the check", async () => {
     const { f, during } = await held();
-    expect(await during(() => f.db.prepare("UPDATE projects SET strict_planning='on', require_recap_approval='on' WHERE id=?").run(f.project.id))).toMatchObject({ status: "held", reasonCode: "recap_not_approved" });
+    expect(await during(() => f.db.prepare("UPDATE projects SET strict_planning='on', overview='on', require_recap_approval='on' WHERE id=?").run(f.project.id))).toMatchObject({ status: "held", reasonCode: "recap_not_approved" });
   });
 
   it("does not return ready after a scope change or a new choice during the check", async () => {

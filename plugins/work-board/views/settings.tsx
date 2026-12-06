@@ -427,7 +427,9 @@ type ProjectChanges = {
   doneRequiresReview?: z.infer<typeof archiveSettingSchema>;
   doneFromStatuses?: string[];
   archiveReviewerOnApproval?: z.infer<typeof archiveSettingSchema>;
-  strictPlanning?: z.infer<typeof archiveSettingSchema>;
+  planFreeze?: Project["planFreeze"];
+  overview?: Project["overview"];
+  maxPlanIterations?: Project["maxPlanIterations"];
   planning?: z.infer<typeof planningSchema>;
   planExemptionPolicy?: z.infer<typeof planExemptionPolicySchema>;
   requireRecapApproval?: z.infer<typeof archiveSettingSchema>;
@@ -634,6 +636,23 @@ function DoneFromPicker({ project, updater }: { project: Project; updater: Proje
   );
 }
 
+function IterationLimitSetting({ value, busy, save }: {
+  value: number | null; busy: boolean; save: (value: number | null) => Promise<unknown>;
+}) {
+  const [draft, setDraft] = useState(value === null ? "" : String(value));
+  const number = draft === "" ? null : Number(draft);
+  const valid = number === null || (Number.isInteger(number) && number >= 1 && number <= 100);
+  return <div className="space-y-1">
+    <label className="text-sm font-medium" htmlFor="plan-iteration-limit">Max plan iterations</label>
+    <div className="flex items-center gap-2">
+      <Input id="plan-iteration-limit" className="h-7 w-24" type="number" min={1} max={100} value={draft} placeholder="No limit" disabled={busy}
+        onChange={(event) => setDraft(event.target.value)} />
+      <Button size="sm" variant="outline" disabled={busy || !valid || number === value} onClick={() => void save(number)}>Save limit</Button>
+    </div>
+    <p className="text-xs text-muted-foreground">Saved versions after first approval count, including earlier edits.</p>
+  </div>;
+}
+
 function PlanningBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
   const { busy, update, run, rpc } = updater;
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
@@ -683,17 +702,25 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
         </div>
       ) : null}
       {planning !== "off" ? (
-        <SwitchRow label="Plan freeze and Overview" checked={project.strictPlanning === "on"} disabled={busy}
-          onChange={(on) => void update({ strictPlanning: on ? "on" : "off" })}
-          hint="The lead writes an Overview for you after approval; approved plans freeze." details="With this on, once a plan is approved the lead writes its Overview (what you get and see, what is out of scope, the assumptions) as a field of the plan, and the card waits on you to read it; work does not wait. After approval, a change to the plan is declared as a defect fix (back to review as a diff) or a scope change (saved; a full review, and an updated Overview)." />
+        <>
+          <SwitchRow label="Plan freeze" checked={project.planFreeze === "on"} disabled={busy}
+            onChange={(on) => void update({ planFreeze: on ? "on" : "off" })}
+            hint="Agents label edits to approved plans." />
+          {project.planFreeze === "on" ? (
+            <IterationLimitSetting key={`${project.id}:${project.maxPlanIterations}`} value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
+          ) : null}
+          <SwitchRow label="Overview" checked={project.overview === "on"} disabled={busy}
+            onChange={(on) => void update({ overview: on ? "on" : "off" })}
+            hint="After plan approval, the lead writes an Overview for you to read." />
+        </>
       ) : null}
-      {planning !== "off" && (project.strictPlanning === "on" || project.requireRecapApproval === "on") ? (
+      {planning !== "off" && project.overview === "on" ? (
         <SwitchRow label="Work waits for my Approve on the Overview" checked={project.requireRecapApproval === "on"} disabled={busy}
           onChange={(on) => void update({ requireRecapApproval: on ? "on" : "off" })}
           hint="Executor, designer and QA starts wait until you press Approve on the current Overview."
           details={<>
             <p>With this on, a card with an approved plan starts executor, designer and QA sessions only after you press Approve on its current Overview. Planning, review and scout sessions are not held, so they can prepare the Overview.</p>
-            <p>A scope change needs a new Overview and a new Approve; a defect fix keeps your Approve. Changes needed sends your comment to the card's lead. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
+            <p>A scope change or an edit without Plan freeze needs a new Overview and a new Approve. A frozen-plan defect fix keeps your Approve. The wait has no expiry. Cards on the plan exemption fast path are not held. Off by default; only you change it.</p>
           </>} />
       ) : null}
       {planning === "required" ? (

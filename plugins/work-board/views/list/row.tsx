@@ -103,6 +103,7 @@ interface TaskRowProps {
   pending: boolean;
   /** Longest visible key length, so the wide-layout key column fits every key. */
   keyChars?: number;
+  planIterationHold?: { used: number; limit: number };
 }
 
 export const TaskRow = memo(function TaskRow({
@@ -122,6 +123,7 @@ export const TaskRow = memo(function TaskRow({
   onOpen,
   pending,
   keyChars,
+  planIterationHold,
 }: TaskRowProps) {
   const waitingOnOwner = useWaitingOnOwner();
   const [openMenu, setOpenMenu] = useState<"status" | "priority" | null>(null);
@@ -191,6 +193,7 @@ export const TaskRow = memo(function TaskRow({
               Epic
             </span>
           ) : null}
+          {planIterationHold ? <span className="text-warning" title={`${planIterationHold.used}/${planIterationHold.limit} versions after approval`}>Split or cut scope</span> : null}
           <TaskActivityIndicator activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} failureMarker={!!meta?.threadHealth.failed.length} />
           <PausedChip activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} />
           <QueueChip queue={meta?.queue} total={queueTotal} compactOpen={() => onOpen(task.key)} />

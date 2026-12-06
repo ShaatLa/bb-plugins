@@ -123,7 +123,7 @@ export function createRecapNoteStore(db: Database, tasks: TasksStore) {
   const create = db.transaction((input: CreateRecapNoteInput & { authorName: string }): RecapNote => {
     const task = requireEditable(input.taskId);
     if (!(RECAP_NOTE_KINDS as readonly string[]).includes(input.kind)) throw new PlanError("plan_invalid", "A Overview note is a comment or a removal");
-    if (tasks.getProject(task.projectId)?.strictPlanning !== "on") throw new PlanError("plan_state", `${task.key}: the project does not use strict planning, so there is no Overview to annotate`);
+    if (tasks.getProject(task.projectId)?.overview !== "on") throw new PlanError("plan_state", `${task.key}: the project has Overview turned off, so there is no Overview to annotate`);
     const recap = recapRow(input.taskId);
     if (!recap?.recap_body?.trim() || recap.recap_revision !== input.revision)
       throw new PlanError("stale_recap", `The Overview of ${task.key} changed: ${recap?.recap_body?.trim() ? `it is r${recap.recap_revision} now, not r${input.revision}` : "it has none now"}. Select the passage again.`);

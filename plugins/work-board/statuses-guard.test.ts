@@ -40,6 +40,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "cli/index.ts": [[/status-notifications/, "the notification mode value"]],
   "plans/store.ts": [[/in_review|state/, "plan states"]],
   "plans/pause.ts": [[/in_review/, "plan states"]],
+  "plans/iteration-limit.ts": [[/UPDATE plan_iteration_notices SET state='canceled'/, "a notice-row state"]],
   "plans/notes.ts": [[/in_review/, "plan states"]],
   "attention/service.ts": [[/withdrawals/, "withdrawal states"]],
   "attention/dispatch-gate.ts": [[/withdrawals/, "withdrawal states"]],

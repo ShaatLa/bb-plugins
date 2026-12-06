@@ -73,7 +73,7 @@ describe("Tasks plugin scaffold", () => {
     expect(queued).toHaveBeenCalledWith(expect.objectContaining({ waitHolder: "plugin:work-board" }));
 
     const { schedules, cli, rpcMethods } = harness.registrations;
-    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "checks", "git-pr-sync", "held-check-answers", "pause-samples", "pause-signals", "plan-debt", "queue-scan", "scheduled-starts", "staffing", "start-queue", "storage-maintenance", "working-not-started"]);
+    expect(schedules.map(job => job.name).sort()).toEqual(["active-card-limits", "attention-reconcile", "auto-archive-tasks", "capacity-waits", "checks", "git-pr-sync", "held-check-answers", "pause-samples", "pause-signals", "plan-debt", "plan-iteration-notices", "queue-scan", "scheduled-starts", "staffing", "start-queue", "storage-maintenance", "working-not-started"]);
     // Recurring cards moved to Automations; the only schedule surface is a card's scheduled start (schedule/).
     expect(cli!.commands.filter(cmd => /^schedule(?: |$)/.test(cmd.name)).map(cmd => cmd.name).sort()).toEqual(["schedule"]);
     expect(rpcMethods.filter(method => /schedule/i.test(method)).sort()).toEqual(["cancelScheduledStart", "changeScheduledStart", "checkScheduledStart", "getScheduledStart", "listScheduledStartLog", "resolveScheduledStart", "scheduleOptions", "scheduleStart"]);

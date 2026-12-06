@@ -46,10 +46,25 @@ export function usePlanBody(taskId: string | null, version: number | null): { bo
   return { body: bodies.get(key), error: fetched?.key === key ? fetched.error : null };
 }
 
+export function usePlanningProject(projectId: string | null) {
+  const projects = useTasksQuery(async (rpc) => (await rpc.call("listProjects", {})).projects, ["projects:changed"], [], { enabled: projectId !== null });
+  return projects.data?.find((project) => project.id === projectId);
+}
+
 /** The planning mode of a project; undefined while it loads. With `off` nothing of the plan is shown or read. */
 export function usePlanning(projectId: string | null): "off" | "optional" | "required" | undefined {
-  const projects = useTasksQuery(async (rpc) => (await rpc.call("listProjects", {})).projects, ["projects:changed"], [], { enabled: projectId !== null });
-  return projectId === null ? undefined : projects.data?.find((project) => project.id === projectId) ? (projects.data.find((project) => project.id === projectId)!.planning ?? "off") : undefined;
+  const project = usePlanningProject(projectId);
+  return project ? project.planning ?? "off" : undefined;
+}
+
+export function usePlanIterationHolds(projectIds: string[]) {
+  return useTasksQuery(
+    async (rpc) => {
+      const results = await Promise.all(projectIds.map(projectId => rpc.call("getPlanIterationHolds", { projectId })));
+      return new Map(results.flatMap(result => result.holds.map(hold => [hold.taskId, hold] as const)));
+    },
+    ["projects:changed", "tasks:changed"], [projectIds.join(",")], { enabled: projectIds.length > 0 },
+  );
 }
 
 /** The plan head and the metadata of every version, live on `tasks:changed` for that task. */

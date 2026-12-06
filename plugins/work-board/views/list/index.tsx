@@ -1,5 +1,6 @@
 import { waitingOrder } from "../../shared/waiting-on-owner";
 import { usePrSummaries } from "../../components/pr-summary";
+import { usePlanIterationHolds } from "../plan/data.js";
 import { useTaskStatuses, useWaitingOnOwner } from "../../shell/task-statuses.js";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { Label, Task } from "../../shared/contract.js";
@@ -136,6 +137,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   });
   const meta = useTaskListMeta(projectId, tasksQuery.data ?? []);
   const questionCounts = useQuestionCounts(tasksQuery.data ?? []);
+  const iterations = usePlanIterationHolds((projects.data ?? []).filter(project => (projectId === null || projectId === project.id) && project.planning !== "off" && project.planFreeze === "on" && project.maxPlanIterations != null).map(project => project.id).sort());
   const prSummaries = usePrSummaries(tasksQuery.data ?? []);
   const edits = useListTaskEdits(tasksQuery.data, (message) => push(message));
 
@@ -326,6 +328,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
               queueTotal={queues.data?.find((q) => q.threadId === meta.data?.get(task.id)?.queue?.threadId)?.entries.length}
               prSummary={prSummaries.data?.get(task.id)}
               questionKinds={questionCounts.details?.get(task.id)}
+              planIterationHold={iterations.data?.get(task.id)}
               unansweredQuestions={questionCounts.data?.get(task.id)}
               project={projectsById.get(task.projectId)}
               showProject={showProject}
