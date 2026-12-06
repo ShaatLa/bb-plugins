@@ -1,0 +1,183 @@
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import { afterEach, expect, it, vi } from "vitest";
+import { createStore, registerTasksApi } from "../api";
+import { captureProject } from "../archive/storage";
+import { registerAttention } from "./rpc";
+
+const PROJECT = "proj_example";
+const OLD = "thr_previous";
+const NEW = "thr_successor";
+
+const disposers: (() => Promise<void>)[] = [];
+afterEach(async () => { await Promise.all(disposers.splice(0).map((dispose) => dispose())); });
+
+function fixture(old: string | null = OLD) {
+  const thread = (id: string, fields: Parameters<typeof makeThreadResponse>[0] = {}) =>
+    makeThreadResponse({ id, projectId: PROJECT, ...fields });
+  const read = vi.fn(async ({ threadId }: { threadId: string }) => thread(threadId));
+  const notice = vi.fn(async (_: unknown) => ({ id: "notice_example", created: true }));
+  const { bb, harness } = createFakePluginHost({
+    pluginId: "work-board",
+    sdk: { threads: { get: read }, plugins: { callRpc: notice } } as never,
+  });
+  const store = createStore(bb);
+  registerTasksApi(bb, store);
+  const tracker = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue", linkedBbProjectId: PROJECT });
+  const db = bb.storage.database();
+  const setManager = (manager: string | null) => harness.callRpc("updateAttentionManager", { projectId: tracker.id, manager });
+  if (old) db.prepare("INSERT INTO attention_manager(tracker_id, manager) VALUES (?, ?)").run(tracker.id, old);
+  registerAttention(bb);
+  disposers.push(() => harness.dispose());
+  const tool = harness.inspection.registrations.agentTools.find(({ name }) => name === "work_board_claim_manager")!;
+  const claim = (threadId = NEW, signal = new AbortController().signal) => tool.execute({}, { threadId, projectId: PROJECT, signal });
+  const config = () => harness.callRpc("config.get", { projectId: tracker.id, key: "manager" }, { experimental_caller: { kind: "plugin", pluginId: "spawn-gate" } });
+  const audit = () => db.prepare("SELECT * FROM attention_manager_claims ORDER BY revision").all();
+  const settings = () => harness.callRpc("getAttentionSettings", { projectId: tracker.id });
+  const revert = (claimId: unknown) => harness.callRpc("revertAttentionManagerClaim", { projectId: tracker.id, claimId });
+  return { bb, harness, db, tracker, store, thread, read, notice, setManager, tool, claim, config, audit, settings, revert };
+}
+
+const refused = { isError: true };
+const assigned = /now the Work Board manager/;
+
+it.each(["idle", "stopped", "error", "stopping"])("keeps an existing %s manager", async (status) => {
+  const f = fixture();
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, { status: status as never }));
+  expect(await f.claim()).toMatchObject(refused);
+  expect(f.audit()).toEqual([]);
+  expect(f.notice).not.toHaveBeenCalled();
+});
+
+it.each(["none", "archived", "deleted", "not_found"] as const)("claims a vacancy with host evidence: %s", async (cause) => {
+  const f = fixture(cause === "none" ? null : OLD);
+  f.read.mockImplementation(async ({ threadId }) => {
+    if (threadId !== OLD) return f.thread(threadId);
+    if (cause === "not_found") throw Object.assign(new Error("Missing session"), { code: "thread_not_found" });
+    return f.thread(threadId, cause === "archived" ? { archivedAt: 1 } : { deletedAt: 1 });
+  });
+  expect(await f.claim()).toMatch(assigned);
+  expect(await f.config()).toMatchObject({ projectId: f.tracker.id, values: { manager: NEW } });
+  expect(f.audit()).toMatchObject([{ actor: NEW, manager: NEW, previous_manager: cause === "none" ? null : OLD, cause, revision: 1 }]);
+  expect(await f.claim()).toMatchObject(refused);
+  expect(f.audit()).toHaveLength(1);
+});
+
+it("checks verified context, the exact caller read, and a unique project link", async () => {
+  const f = fixture(null);
+  expect(f.tool.parse({ threadId: NEW })).toMatchObject({ ok: false });
+  expect(await f.tool.execute({}, undefined as never)).toMatchObject(refused);
+  expect(await f.tool.execute({}, { projectId: "proj_missing", threadId: NEW, signal: new AbortController().signal })).toMatchObject(refused);
+  for (const fields of [
+    { projectId: "proj_other" }, { id: "thr_other" }, { archivedAt: 1 }, { deletedAt: 1 },
+    { status: "stopping" as const }, { originKind: "fork" as const, originPluginId: "side-chat", visibility: "hidden" as const },
+  ]) {
+    f.read.mockResolvedValueOnce(f.thread(NEW, fields));
+    expect(await f.claim()).toMatchObject(refused);
+  }
+  f.read.mockResolvedValueOnce({ id: NEW, projectId: PROJECT } as never);
+  expect(await f.claim()).toMatchObject(refused);
+  f.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue", linkedBbProjectId: PROJECT });
+  expect(await f.claim()).toMatchObject(refused);
+  expect(f.audit()).toEqual([]);
+});
+
+it("fails closed on a transient host error or a mismatched archived manager response", async () => {
+  const f = fixture();
+  f.read.mockRejectedValueOnce(new Error("Timed out"));
+  expect(await f.claim()).toMatchObject(refused);
+  f.read.mockResolvedValueOnce(f.thread("thr_unrelated", { archivedAt: 1 }));
+  expect(await f.claim()).toMatchObject(refused);
+  expect(f.audit()).toEqual([]);
+});
+
+it("commits exactly one simultaneous claim for an absent assignment row", async () => {
+  const f = fixture(null);
+  const both = await Promise.all([f.claim(), f.claim("thr_other")]);
+  expect(both.filter((result) => typeof result === "string")).toHaveLength(1);
+  expect(both.filter((result) => typeof result !== "string")).toEqual([expect.objectContaining(refused)]);
+  expect(f.audit()).toHaveLength(1);
+});
+
+it.each(["owner-reassigns", "relinks", "unarchives", "cancels-tool"] as const)("does not write when the world changes during verification: %s", async (change) => {
+  const f = fixture();
+  const cancellation = new AbortController();
+  let archived = true;
+  f.read.mockImplementation(async ({ threadId }) => {
+    if (threadId === OLD) return f.thread(OLD, { archivedAt: archived ? 1 : null });
+    if (change === "owner-reassigns") { await f.setManager("thr_owner_pick"); await f.setManager(OLD); }
+    if (change === "relinks") f.store.tasks.updateProject(f.tracker.id, { linkedBbProjectId: "proj_relinked" });
+    if (change === "unarchives") {
+      archived = false;
+      await f.harness.emitThreadEvent("thread.unarchived", { thread: f.thread(OLD) as never });
+    }
+    if (change === "cancels-tool") cancellation.abort();
+    return f.thread(NEW);
+  });
+  expect(await f.claim(NEW, cancellation.signal)).toMatchObject(refused);
+  expect(f.audit()).toEqual([]);
+});
+
+it("queues the owner notice atomically and retries an ambiguous delivery with the same stable identity", async () => {
+  const f = fixture(null);
+  const published = new Set<string>();
+  f.notice.mockImplementation(async (request) => {
+    const { input } = request as { input: { tickId: string } };
+    const seen = published.has(input.tickId);
+    published.add(input.tickId);
+    if (!seen) throw new Error("Response lost after delivery");
+    return { id: "notice_example", created: false };
+  });
+  expect(await f.claim()).toMatch(assigned);
+  await f.harness.runSchedule("manager-claim-notices");
+  expect(f.audit()).toMatchObject([{ notice_delivered: 0, notice_attempts: 1 }]);
+  await f.harness.runSchedule("manager-claim-notices");
+  await f.harness.runSchedule("manager-claim-notices");
+  expect(f.notice).toHaveBeenCalledTimes(2);
+  expect(published.size).toBe(1);
+  expect(f.audit()).toMatchObject([{ notice_delivered: 1 }]);
+  const { input } = f.notice.mock.calls[0]![0] as { input: Record<string, unknown> };
+  expect(input).toMatchObject({ source: "work-board", projectId: PROJECT, markdown: expect.stringContaining(NEW) });
+  expect(input).not.toHaveProperty("threadId");
+  expect(input).not.toHaveProperty("cardId");
+});
+
+it("restores even an archived manager, rejects peers and supplied actor fields, and leaves archives unchanged", async () => {
+  const f = fixture();
+  f.read.mockImplementation(async ({ threadId }) => f.thread(threadId, { archivedAt: threadId === OLD ? 1 : null }));
+  const snapshot = () => captureProject(f.bb, f.store, f.tracker.id);
+  const before = snapshot();
+  expect(await f.claim()).toMatch(assigned);
+  const { managerClaimId } = await f.settings() as { managerClaimId: string };
+  expect(managerClaimId).toBeTruthy();
+  const input = { projectId: f.tracker.id, claimId: managerClaimId };
+  await expect(f.harness.callRpc("revertAttentionManagerClaim", input, { experimental_caller: { kind: "plugin", pluginId: "example" } })).rejects.toThrow(/owner app/i);
+  await expect(f.harness.callRpc("revertAttentionManagerClaim", { ...input, actor: OLD })).rejects.toThrow();
+  expect(snapshot()).toEqual(before);
+  expect(await f.revert(managerClaimId)).toEqual({ manager: OLD });
+  expect(f.audit()).toMatchObject([{ revision: 1, revert_revision: 2, reverted_at: expect.any(String) }]);
+  expect(await f.settings()).toMatchObject({ managerClaimId: null });
+  await expect(f.revert(managerClaimId)).rejects.toThrow(/assignment has changed/i);
+  expect(snapshot()).toEqual(before);
+});
+
+it("cannot use an earlier claim to undo a later manual appointment of the same session", async () => {
+  const f = fixture(null);
+  expect(await f.claim()).toMatch(assigned);
+  const { managerClaimId } = await f.settings() as { managerClaimId: string };
+  await f.setManager("thr_interim");
+  await f.setManager(NEW);
+  await expect(f.revert(managerClaimId)).rejects.toThrow(/assignment has changed/i);
+  expect(await f.config()).toMatchObject({ values: { manager: NEW } });
+  expect(await f.settings()).toMatchObject({ managerClaimId: null });
+});
+
+it("rolls back the assignment if the claim audit cannot be saved", async () => {
+  const f = fixture(null);
+  f.db.exec(`CREATE TRIGGER reject_claim BEFORE INSERT ON attention_manager_claims BEGIN
+    SELECT RAISE(ABORT, 'Claim audit unavailable');
+  END;`);
+  await expect(f.claim()).rejects.toThrow("Claim audit unavailable");
+  expect(await f.config()).toMatchObject({ values: { manager: null } });
+  expect(f.audit()).toEqual([]);
+  expect(f.notice).not.toHaveBeenCalled();
+});

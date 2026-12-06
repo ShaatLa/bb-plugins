@@ -1944,6 +1944,15 @@ export const MIGRATIONS = [
      state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
      attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT, decision TEXT, created_at TEXT NOT NULL
    );`,
+  `ALTER TABLE attention_manager ADD COLUMN revision INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE attention_manager_claims (
+     id TEXT PRIMARY KEY, tracker_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     bb_project_id TEXT NOT NULL, actor TEXT NOT NULL, previous_manager TEXT, manager TEXT NOT NULL,
+     cause TEXT NOT NULL, claimed_at TEXT NOT NULL, revision INTEGER NOT NULL,
+     reverted_at TEXT, revert_revision INTEGER,
+     notice_delivered INTEGER NOT NULL DEFAULT 0, notice_attempts INTEGER NOT NULL DEFAULT 0,
+     UNIQUE (tracker_id, revision)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

@@ -53,6 +53,7 @@ const settingsSchema = z.object({
   manager: z.string().nullable(),
   managerChangedAt: z.string().nullable(),
   managerPrevious: z.string().nullable(),
+  managerClaimId: z.string().nullable().optional(),
   /** What a lookup of the saved manager returned just now. */
   managerLookup: z.union([
     z.object({ status: z.literal("usable") }).strict(),
@@ -76,6 +77,10 @@ export const attentionUiMethods = {
   },
   updateAttentionManager: {
     input: z.object({ projectId: trackerProjectId, manager: z.string().regex(/^thr_[A-Za-z0-9_-]+$/).nullable() }).strict(),
+    output: z.object({ manager: z.string().nullable() }).strict(),
+  },
+  revertAttentionManagerClaim: {
+    input: z.object({ projectId: trackerProjectId, claimId: z.string().uuid() }).strict(),
     output: z.object({ manager: z.string().nullable() }).strict(),
   },
   resolveAttentionAttempt: {

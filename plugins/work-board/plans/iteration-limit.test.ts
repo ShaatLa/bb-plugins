@@ -118,7 +118,7 @@ it("migrates freeze-on projects without a cap and freeze-off projects with a sto
   const f = setup();
   const off = f.store.tasks.createProject({ prefix: "OFF", name: "Other", color: "blue" });
   f.db.exec("DROP TABLE plan_iteration_notices; DROP TABLE plan_iteration_holds; ALTER TABLE projects DROP COLUMN overview; ALTER TABLE projects DROP COLUMN max_plan_iterations;");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
   initializeTasksSchema(f.db);
   expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ planFreeze: "on", overview: "on", maxPlanIterations: null });
   expect(f.store.tasks.getProject(off.id)).toMatchObject({ planFreeze: "off", overview: "off", maxPlanIterations: 3 });

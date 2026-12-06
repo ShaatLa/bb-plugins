@@ -222,7 +222,7 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
   const { status: save, busy, track } = saving;
   const switchHint = useId();
   // A replacement or removal of a set manager waits here for the owner's confirmation.
-  const [confirming, setConfirming] = useState<{ id: string; title: string } | null>(null);
+  const [confirming, setConfirming] = useState<{ id: string; title: string; claimId?: string } | null>(null);
   const settings = query.data;
   // The controls stay locked until the refreshed settings land, so a second pick sees the manager just set.
   const run = (key: string, action: () => Promise<unknown>) => track(async () => { await action(); await query.refresh(); }, undefined, key);
@@ -245,6 +245,11 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
     if (current) setConfirming({ id, title });
     else void saveManager(id);
   };
+  const claimId = current === settings?.manager ? settings.managerClaimId : null;
+  const revertClaim = (id: string) => run("manager", async () => {
+    const result = await rpc.call("revertAttentionManagerClaim", { projectId, claimId: id });
+    setManagerAck({ manager: result.manager, at: stamp() });
+  });
   const retryOffered = settings?.unresolvedAttempts.some((attempt) => attempt.canRetry) ?? false;
   // One hint at a time: the link first, then the manager; a second project on the link is the server's refusal on turning on.
   const onHint = mode !== "off" || switching || !settings ? null
@@ -269,11 +274,22 @@ export function AttentionSettings({ projectId }: { projectId: string }) {
               </p> : null}
             </div>
             <div className="flex min-w-0 items-center gap-2">
+              {claimId ? (
+                <Button size="sm" variant="outline" disabled={busy} onClick={() => setConfirming({
+                  id: previousManager ?? "",
+                  title: previousManager ? previousNames.get(previousManager) ?? previousManager : NO_MANAGER,
+                  claimId,
+                })}>Restore previous manager</Button>
+              ) : null}
               <ManagerPicker key={settings.linkedBbProjectId} projectId={settings.linkedBbProjectId} value={current} disabled={busy} onChange={pick} />
             </div>
           </div>
           <ManagerChangeDialog change={confirming} from={currentNames.get(current) ?? current} onCancel={() => setConfirming(null)}
-            onConfirm={(next) => { setConfirming(null); void saveManager(next); }} />
+            onConfirm={(next) => {
+              setConfirming(null);
+              if (confirming?.claimId) void revertClaim(confirming.claimId);
+              else void saveManager(next);
+            }} />
           {/* The switch sits on the summary row but outside the summary, so it never toggles the disclosure and is not
               nested in the summary's button. */}
           <div className="relative">

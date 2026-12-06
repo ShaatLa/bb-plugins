@@ -149,7 +149,7 @@ function createService(bb: BbPluginApi) {
     if (deletedAt.has(manager)) return unusable("deleted", deletedAt.get(manager));
     try {
       const thread = await bb.sdk.threads.get({ threadId: manager });
-      if (!thread) return { status: "unavailable", error: "The thread read returned nothing" };
+      if (!thread || thread.id !== manager) return { status: "unavailable", error: "The thread read did not return the configured manager" };
       if (thread.deletedAt != null) {
         // The deletion is recorded like an event's, once, so a later failed read keeps it and its time.
         recordDeletion(manager);
@@ -596,5 +596,5 @@ function createService(bb: BbPluginApi) {
     void reconcileAll().catch(warn);
   }
 
-  return { register, drain, drainTracker, nextEligibleDelay, recoverLate, reconcileAll, settleSwitchOff, setMode, resolveAttempt, canRetry, scheduleDrain, recover, lookupManager, invalidateLookups };
+  return { register, drain, drainTracker, nextEligibleDelay, recoverLate, reconcileAll, settleSwitchOff, setMode, resolveAttempt, canRetry, scheduleDrain, recover, lookupManager, invalidateLookups, lookupGeneration: () => epoch };
 }

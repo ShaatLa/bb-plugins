@@ -410,3 +410,29 @@ it("keeps an acknowledged manager and PR value when the read after the write fai
     expect(lifecycle().getAttribute("aria-checked")).toBe("false");
   } finally { cleanup(); await harness.dispose(); }
 });
+
+it("offers restoration for the current self-appointment and applies it only after confirmation", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  try {
+    const store = createStore(bb);
+    registerTasksApi(bb, store);
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) =>
+      makeThreadResponse({ id: threadId, projectId: "proj_example" }));
+    registerAttention(bb);
+    const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue", linkedBbProjectId: "proj_example" });
+    const tool = harness.inspection.registrations.agentTools.find(({ name }) => name === "work_board_claim_manager")!;
+    expect(await tool.execute({}, { threadId: "thr_successor", projectId: "proj_example", signal: new AbortController().signal })).toMatch(/now the Work Board manager/);
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc, sdk: { threads: { list: async () => [] } } });
+    const section = await settings.findByRole("region", { name: "Manager" });
+    const restore = await within(section).findByRole("button", { name: "Restore previous manager" });
+    fireEvent.click(restore);
+    const dialog = within(await settings.findByRole("dialog", { name: "Restore the previous manager assignment?" }));
+    fireEvent.click(dialog.getByRole("button", { name: "Cancel" }));
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "manager" })).toMatchObject({ values: { manager: "thr_successor" } });
+    fireEvent.click(restore);
+    fireEvent.click(within(await settings.findByRole("dialog")).getByRole("button", { name: "Restore manager" }));
+    await waitFor(() => expect(within(section).queryByRole("button", { name: "Restore previous manager" })).toBeNull());
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "manager" })).toMatchObject({ values: { manager: null } });
+  } finally { await harness.dispose(); }
+});
