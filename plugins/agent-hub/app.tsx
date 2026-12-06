@@ -230,12 +230,13 @@ const openGroups = (): string[] => { try { const ids = JSON.parse(localStorage.g
 const incomingBody = (item: Item) => unlabel(item.trigger?.kind === 'plugin' && item.trigger.sourceId === 'spawn-gate'
   ? spawnGateMessageBody(item.question) : item.question);
 const groupPreview = (item: Item) => item.answer?.trim() ? item.answer : item.trigger ? incomingBody(item) : '';
-export function UpdateGroup({ items, reveal, children }: { items: Item[]; reveal?: string | null; children: (item: Item) => ReactNode }) {
+export function UpdateGroup({ items, reveal, autoOpen, children }: { items: Item[]; reveal?: string | null; autoOpen?: boolean; children: (item: Item) => ReactNode }) {
   // A group is known by its first update, which a newer update joining it does not change; an opened group stays open
   // across chats, screens and reloads (the last 200 are remembered).
-  const key = items[0]!.id, [open, setOpenState] = useState(() => openGroups().includes(key)), row = useRef<HTMLLIElement>(null), last = items.at(-1)!;
+  const key = items[0]!.id, [open, setOpenState] = useState(() => !!autoOpen || openGroups().includes(key)), row = useRef<HTMLLIElement>(null), last = items.at(-1)!;
   const setOpen = (value: boolean) => { setOpenState(value); try { localStorage.setItem(OPEN_GROUPS, JSON.stringify([...openGroups().filter(id => id !== key), ...(value ? [key] : [])].slice(-200))); } catch { /* storage unavailable */ } };
   useEffect(() => { if (reveal && items.some(item => item.id === reveal)) setOpen(true); }, [reveal]);
+  useEffect(() => { if (autoOpen) setOpen(true); }, [autoOpen]);
   const at = activityAt(last), age = ago(at), previewText = groupPreview(last).replace(/\*\*|`|^#+\s*/gm, '').replace(/\s+/g, ' ').trim();
   // The stack-card look of "Active child threads", so the group stands out from the caption rows around it; the earlier
   // updates open above the latest, like older messages in a chat.
@@ -418,7 +419,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {item.status === 'deferred' && robot ? <>{agentBody(item.interim, item.interimSeq)}<span className="flex w-fit px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100"><button {...robotProps} title="Interim reply: the agent is still working and will report back"><RobotLoader className="h-8" label="Interim reply, work in progress" /></button></span></> : <>{/* Under "Answered below" that line already says this reply was not the answer, so the clock would only repeat it; once the
         question is settled (the owner marked it answered) the reply is the last word and nothing is owed. */}{part !== 'question' && !answeredHere && item.status !== 'answered' && <span title="Interim reply" className="flex w-fit px-2 text-muted-foreground"><Icon name="Clock" aria-label="Interim reply" className="size-3.5" /></span>}{agentBody(item.interim, item.interimSeq)}</>}</div>;
   if (chat && !compact && part !== 'answer' && closedQuestion(item)) return <ClosedQuestion item={item} time={time} />;
-  return <li ref={card} data-pending-title={item.kind === 'for_me' && item.status === 'open' ? item.question : undefined} data-history-ids={part && group.map(member => part === 'answer' ? `${member.id}:answer` : member.id).join(' ')} className={compact ? 'group space-y-1.5 py-2' : chat ? 'group space-y-3 py-5' : 'group space-y-3 rounded-xl border border-border-seam p-4'}>
+  return <li ref={card} data-item-id={item.id} data-pending-title={item.kind === 'for_me' && item.status === 'open' ? item.question : undefined} data-history-ids={part && group.map(member => part === 'answer' ? `${member.id}:answer` : member.id).join(' ')} className={compact ? 'group space-y-1.5 py-2' : chat ? 'group space-y-3 py-5' : 'group space-y-3 rounded-xl border border-border-seam p-4'}>
     {!chat && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-2 text-xs text-muted-foreground">
       <h2 className="min-w-0 truncate text-sm font-medium text-foreground">{item.notice ? item.question : item.threadTitle ?? 'Untitled thread'}</h2>
       {item.projectName && <span>{item.projectName}</span>}

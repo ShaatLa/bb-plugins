@@ -135,10 +135,10 @@ it.each([
     await waitFor(() => expect(tops.get(document.querySelector('[aria-label=History]')!.closest('.overflow-auto')!)).toBe(expected));
   } finally { spies.forEach(spy => spy.mockRestore()); localStorage.removeItem('bb-plugin-answers:page:scroll'); }
 });
-it('counts a reader a few lines short of the bottom as left at the end (13px off reopened an hour back)', () => {
+it('counts only a reader at the exact bottom (within 2px) as at the end', () => {
   const view = (top: number) => ({ scrollHeight: 2000, clientHeight: 800, scrollTop: top }) as HTMLElement;
-  expect(atEnd(view(1200))).toBe(true); expect(atEnd(view(1187))).toBe(true); expect(atEnd(view(1000))).toBe(true);
-  expect(atEnd(view(900))).toBe(false);
+  expect(atEnd(view(1200))).toBe(true); expect(atEnd(view(1198))).toBe(true);
+  expect(atEnd(view(1195))).toBe(false); expect(atEnd(view(1187))).toBe(false); expect(atEnd(view(1000))).toBe(false);
 });
 it('reopens a chat the reader left scrolled up at their place, not at a New divider below it', async () => {
   localStorage.setItem('bb-plugin-answers:page:scroll', JSON.stringify({ thr_one: { top:5, depth:1, anchor:'ans_old', offset:0 } }));
@@ -3217,4 +3217,110 @@ it('includes whole-message quote in handoff spawn input', async () => {
   await waitFor(() => expect(spawn).toHaveBeenCalledWith(expect.objectContaining({
     input:[expect.objectContaining({ type:'text', text:'Continue from @thread:thr_one\n\n> Answer one\n\nCarry on' })],
   })));
+});
+
+it('keeps the top offset of a message in view unchanged when new content arrives while scrolled up 5px, and follows at exact bottom', async () => {
+  const observers: (() => void)[] = [];
+  vi.stubGlobal('ResizeObserver', class { constructor(private callback: () => void) { observers.push(() => this.callback()); } observe() {} disconnect() {} });
+  const tops = new WeakMap<Element, number>();
+  let totalHeight = 2000;
+  let items: any[] = [{ ...base, id: 'ans_two', question: 'Second', answer: 'Answer two', readAt: 1, createdAt: 2, answeredAt: 2 }, { ...base, readAt: 1 }];
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500),
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => totalHeight),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const top = this.dataset.historyIds === 'ans_two' ? 120 : 0;
+      return { top, bottom: this.dataset.historyIds === 'ans_two' ? top + 100 : 500, left: 0, right: 400, width: 400, height: 100 } as DOMRect;
+    }),
+  ];
+  try {
+    const { slot, recipients } = setup({ list: () => ({ items, nextCursor: null }) });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('Answer two');
+    const view = document.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+    const anchor = () => document.querySelector('[data-history-ids="ans_two"]')!.getBoundingClientRect().top - view.getBoundingClientRect().top;
+    // Scrolled up 5px from bottom (2000 - 500 - 5 = 1495): new content arrives below, offset does not change.
+    fireEvent.wheel(view);
+    tops.set(view, 1495);
+    fireEvent.scroll(view);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const beforeOffset = anchor();
+    items = [{ ...base, id: 'ans_three', question: 'Third', answer: 'Answer three', readAt: 1, createdAt: 3, answeredAt: 3 }, ...items];
+    totalHeight = 2150;
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    await slot.findByText('Answer three');
+    act(() => observers.forEach(run => run()));
+    expect(tops.get(view)).toBe(1495);
+    expect(anchor()).toBe(beforeOffset);
+
+    // At the exact bottom (2150 - 500 = 1650): new content arrives, view follows to 2300 - 500 = 1800.
+    tops.set(view, 1650);
+    fireEvent.scroll(view);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    items = [{ ...base, id: 'ans_four', question: 'Fourth', answer: 'Answer four', readAt: 1, createdAt: 4, answeredAt: 4 }, ...items];
+    totalHeight = 2300;
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    await slot.findByText('Answer four');
+    act(() => observers.forEach(run => run()));
+    expect(tops.get(view)).toBe(1800);
+  } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); }
+});
+
+it('keeps Background updates open and the grouped message offset unchanged when regrouped in view', async () => {
+  const observers: (() => void)[] = [];
+  vi.stubGlobal('ResizeObserver', class { constructor(private callback: () => void) { observers.push(() => this.callback()); } observe() {} disconnect() {} });
+  const tops = new WeakMap<Element, number>();
+  let headerAdded = false;
+  let items: any[] = [
+    { ...base, id: 'upd_one', kind: 'update', question: '', questionSeq: null, answer: 'First update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 2, updatedAt: 2 },
+    { ...base, readAt: 1, createdAt: 1, updatedAt: 1 },
+  ];
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500),
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(2000),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const scroll = tops.get(document.querySelector('[aria-label=History]')?.closest('.overflow-auto')!) ?? 0;
+      if (this.classList?.contains('overflow-auto')) return { top: 0, bottom: 500, left: 0, right: 400, width: 400, height: 500 } as DOMRect;
+      if (this.dataset.itemId === 'upd_one' || this.dataset.historyIds === 'upd_one') {
+        const top = 100 + (headerAdded ? 48 : 0) - scroll;
+        return { top, bottom: top + 80, left: 0, right: 400, width: 400, height: 80 } as DOMRect;
+      }
+      if (this.dataset.historyIds?.includes('upd_one')) {
+        const top = 100 - scroll;
+        return { top, bottom: top + 200, left: 0, right: 400, width: 400, height: 200 } as DOMRect;
+      }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 } as DOMRect;
+    }),
+  ];
+  try {
+    const { slot, recipients } = setup({ list: () => ({ items, nextCursor: null }) });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('First update');
+    const view = document.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+    fireEvent.wheel(view);
+    tops.set(view, 0);
+    fireEvent.scroll(view);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const beforeOffset = document.querySelector('[data-item-id="upd_one"]')!.getBoundingClientRect().top - view.getBoundingClientRect().top;
+
+    // New updates arrive, folding upd_one and upd_two into a Background updates group with a 48px header above it.
+    headerAdded = true;
+    items = [
+      { ...base, id: 'upd_three', kind: 'update', question: '', questionSeq: null, answer: 'Third update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 4, updatedAt: 4 },
+      { ...base, id: 'upd_two', kind: 'update', question: '', questionSeq: null, answer: 'Second update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 3, updatedAt: 3 },
+      ...items,
+    ];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    const toggle = await slot.findByRole('button', { name: '2 background updates' });
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    act(() => observers.forEach(run => run()));
+    const afterOffset = document.querySelector('[data-item-id="upd_one"]')!.getBoundingClientRect().top - view.getBoundingClientRect().top;
+    expect(afterOffset).toBe(beforeOffset);
+  } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); localStorage.removeItem('bb-plugin-answers:open-groups'); }
 });
