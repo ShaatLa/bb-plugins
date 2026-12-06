@@ -4,7 +4,6 @@ import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from ".
 import { SETTINGS_MARKER, useHideNativeSettings } from "./native-settings";
 import { AttentionSettings } from "./attention-settings";
 import { ActiveLimitSettings } from "../components/active-limit";
-import { TypePreparationSettings } from "./type-preparation";
 import { SessionRolesSettings } from "./session-roles-settings";
 import { StaffingSettings } from "./staffing-settings";
 import { ChecksSettings } from "./checks-settings";
@@ -792,7 +791,6 @@ function ReviewSection({ project, onSaved }: SectionProps) {
 /** The project sections in page order. Add a section by adding one entry; it receives the selected project. */
 const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] = [
   { id: "statuses", Section: ({ project }) => <StatusesBlock project={project} /> },
-  { id: "card-type-preparation", Section: ({ project }) => <TypePreparationSettings key={project.id} projectId={project.id} /> },
   { id: "planning", Section: PlanningSection },
   { id: "review", Section: ReviewSection },
   { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },

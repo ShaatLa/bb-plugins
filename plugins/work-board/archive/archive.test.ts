@@ -42,13 +42,13 @@ import { startManualPause } from "../pause/store";
 import { pausedBody, resumedBody } from "../pause/auto-comments";
 import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
 import { captureProject } from "./storage";
-import { saveTypePreparation } from "../active-limit/preparation";
-import { writeLimit } from "../active-limit/store";
+import { inspectAdmission } from "../active-limit/admission";
+import { getLimit, writeLimit } from "../active-limit/store";
 
 const harnesses: FakePluginHarness[] = [];
 const directories: string[] = [];
 
-it("keeps default archive bytes identical after local type preparation", async () => {
+it("preserves the project-wide limit and export when a legacy type preparation exists", async () => {
   const source = await seed();
   const out = join(await directory(), "archive");
   const db = source.bb.storage.database();
@@ -59,7 +59,14 @@ it("keeps default archive bytes identical after local type preparation", async (
     return Promise.all(files.sort().map(async (name) => [name, await readFile(join(out, name), "utf8")]));
   };
   const before = await snapshot();
-  saveTypePreparation(db, { projectId: source.project.id, name: "Work", expectedLegacyRevision: 1, expectedPreparationRevision: 0 });
+  const admission = inspectAdmission(db, source.task.id).kind;
+  db.prepare(`INSERT INTO card_type_preparations
+    (project_id,type_id,name,legacy_limit,legacy_revision,revision,exemptions,updated_at)
+    VALUES (?, 'type_example', 'Work', 5, 1, 1, 'none', '2026-01-01T00:00:00.000Z')`).run(source.project.id);
+  initializeTasksSchema(db);
+  expect(db.prepare("SELECT name FROM card_type_preparations WHERE project_id=?").get(source.project.id)).toEqual({ name: "Work" });
+  expect(getLimit(db, source.project.id)).toMatchObject({ limit: 5, revision: 1 });
+  expect(inspectAdmission(db, source.task.id).kind).toBe(admission);
   await exportProject(source.bb, source.store, source.project.id, out);
   expect(await snapshot()).toEqual(before);
 });

@@ -61,21 +61,36 @@ afterEach(() => {
   window.localStorage.clear();
 });
 
-it("prepares the first card type from project settings without changing the limit", async () => {
+it("edits the project-wide limit from settings and from the board top bar", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   try {
     const store = createStore(bb);
     registerTasksApi(bb, store);
     const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
     await harness.callRpc("updateActiveCardLimit", { projectId: project.id, limit: 5, expectedRevision: 0 });
-    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc: Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)])) });
-    const section = await settings.findByRole("region", { name: "Card types — preparation" });
-    await within(section).findByText(/Current limit: 5/);
-    fireEvent.change(within(section).getByLabelText("First card type name"), { target: { value: "Work" } });
-    fireEvent.click(within(section).getByRole("checkbox"));
-    fireEvent.click(within(section).getByRole("button", { name: "Save preparation" }));
-    await within(section).findByText(/Prepared: Work/);
-    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 5, revision: 1 });
+    const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
+    const settings = renderSlot(app.settingsSections[0]!, {}, { rpc });
+    const section = within(await settings.findByRole("region", { name: "Active cards" }));
+    const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Project active card limit" });
+    expect(settingsLimit.value).toBe("5");
+    expect(settings.queryByRole("region", { name: "Card types — preparation" })).toBeNull();
+    fireEvent.change(settingsLimit, { target: { value: "4" } });
+    fireEvent.click(section.getByRole("button", { name: "Save limit" }));
+    await waitFor(async () => expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 4, revision: 2 }));
+    settings.lifecycle.unmount();
+
+    const board = renderSlot(app.navPanels[0]!, { subPath: project.id }, { rpc, sdk: { threads: { list: async () => [] } } });
+    fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 4 active" }));
+    const boardLimit = await board.findByRole("spinbutton", { name: "Active card limit" });
+    expect(boardLimit).toHaveProperty("value", "4");
+    fireEvent.change(boardLimit, { target: { value: "3" } });
+    fireEvent.click(board.getByRole("button", { name: "Save limit" }));
+    await board.findByRole("button", { name: "Active cards: 0 of 3 active" });
+    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 3, revision: 3 });
+    for (const method of ["getTypePreparation", "saveTypePreparation"]) {
+      expect(tasksRpcContract).not.toHaveProperty(method);
+      await expect(harness.callRpc(method, { projectId: project.id })).rejects.toMatchObject({ code: "unknown_method" });
+    }
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -508,7 +523,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     await settings.findByRole("combobox", { name: "Mode" });
     // The project cards come in this order, inside the Project group.
     const cards = (group: string) => within(settings.getByRole("region", { name: group })).getAllByRole("heading", { level: 3 }).map(node => node.textContent);
-    expect(cards("Project")).toEqual(["Statuses", "Card types — preparation", "Planning", "Checks and review", "Repository checks", "Git and pull requests", "Manager", "Session roles", "Staffing", "Active cards", "Archiving", "Activity and notifications"]);
+    expect(cards("Project")).toEqual(["Statuses", "Planning", "Checks and review", "Repository checks", "Git and pull requests", "Manager", "Session roles", "Staffing", "Active cards", "Archiving", "Activity and notifications"]);
     expect(region().getByRole("heading", { name: "Planning" })).toBeTruthy();
     // The owner-only line covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
     fireEvent.click(region().getByRole("button", { name: "About Mode" }));
@@ -757,7 +772,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 12 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 11 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     if (sections) expect(sections.className).not.toMatch(/\b(bg-|border|p-|px-|py-|rounded)/);
     fireEvent.click(manage);
@@ -894,7 +909,7 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "getActiveCardLimit", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "getTypePreparation", "listProjects"])).toEqual(["config.get", "config.get", "getActiveCardLimit", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "getTypePreparation", "listProjects"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 
