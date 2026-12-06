@@ -29,7 +29,7 @@ it("shows count, limit and pending starts, and opens an active card like the que
   fireEvent.click(trigger);
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByRole("spinbutton", { name: "Active card limit" })).toBeTruthy();
-  expect(within(dialog).getByRole("button", { name: "Turn off" })).toBeTruthy();
+  expect(within(dialog).queryByRole("button", { name: "Turn off" })).toBeNull();
   fireEvent.click(within(dialog).getByRole("button", { name: /EXA-1 Example card/ }));
   expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
   await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());

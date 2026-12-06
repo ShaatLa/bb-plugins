@@ -74,8 +74,13 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
     const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Project active card limit" });
     expect(settingsLimit.value).toBe("5");
     expect(settings.queryByRole("region", { name: "Card types — preparation" })).toBeNull();
+    expect(section.queryByRole("button", { name: "Save limit" })).toBeNull();
+    fireEvent.change(settingsLimit, { target: { value: "0" } });
+    fireEvent.blur(settingsLimit);
+    expect(section.getByRole("alert").textContent).toContain("Use a whole number");
+    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 5, revision: 1 });
     fireEvent.change(settingsLimit, { target: { value: "4" } });
-    fireEvent.click(section.getByRole("button", { name: "Save limit" }));
+    fireEvent.blur(settingsLimit);
     await waitFor(async () => expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 4, revision: 2 }));
     settings.lifecycle.unmount();
 
@@ -83,10 +88,11 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
     fireEvent.click(await board.findByRole("button", { name: "Active cards: 0 of 4 active" }));
     const boardLimit = await board.findByRole("spinbutton", { name: "Active card limit" });
     expect(boardLimit).toHaveProperty("value", "4");
-    fireEvent.change(boardLimit, { target: { value: "3" } });
-    fireEvent.click(board.getByRole("button", { name: "Save limit" }));
-    await board.findByRole("button", { name: "Active cards: 0 of 3 active" });
-    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: 3, revision: 3 });
+    fireEvent.change(boardLimit, { target: { value: "" } });
+    fireEvent.keyDown(boardLimit, { key: "Enter" });
+    fireEvent.blur(boardLimit);
+    await board.findByRole("button", { name: "Active cards: 0 active" });
+    expect(await harness.callRpc("getActiveCardLimit", { projectId: project.id })).toMatchObject({ limit: null, revision: 3 });
     for (const method of ["getTypePreparation", "saveTypePreparation"]) {
       expect(tasksRpcContract).not.toHaveProperty(method);
       await expect(harness.callRpc(method, { projectId: project.id })).rejects.toMatchObject({ code: "unknown_method" });
@@ -576,9 +582,19 @@ it("lets the owner turn Plan freeze on and off independently of Overview", async
     expect(planning.getByRole("switch", { name: "Overview" }).getAttribute("aria-checked")).toBe("false");
     const limit = await planning.findByRole("spinbutton", { name: "Max plan iterations" });
     expect(limit).toHaveProperty("value", "3");
-    fireEvent.change(limit, { target: { value: "" } });
-    fireEvent.click(planning.getByRole("button", { name: "Save limit" }));
+    expect(planning.queryByRole("button", { name: "Save limit" })).toBeNull();
+    fireEvent.change(limit, { target: { value: "2.5" } });
+    fireEvent.keyDown(limit, { key: "Enter" });
+    expect(planning.getByRole("alert").textContent).toContain("Use a whole number");
+    expect(store.tasks.getProject(alpha.id)?.maxPlanIterations).toBe(3);
+    fireEvent.change(limit, { target: { value: "4" } });
+    fireEvent.keyDown(limit, { key: "Enter" });
+    await waitFor(() => expect(store.tasks.getProject(alpha.id)?.maxPlanIterations).toBe(4));
+    await waitFor(() => expect(planning.getByRole("spinbutton", { name: "Max plan iterations" })).toHaveProperty("value", "4"));
+    fireEvent.change(planning.getByRole("spinbutton", { name: "Max plan iterations" }), { target: { value: "" } });
+    fireEvent.blur(planning.getByRole("spinbutton", { name: "Max plan iterations" }));
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.maxPlanIterations).toBeNull());
+    expect(planning.getByPlaceholderText("No limit")).toHaveProperty("value", "");
     fireEvent.click(strict());
     await waitFor(() => expect(store.tasks.getProject(alpha.id)?.strictPlanning).toBe("off"));
   } finally { cleanup(); await harness.dispose(); }

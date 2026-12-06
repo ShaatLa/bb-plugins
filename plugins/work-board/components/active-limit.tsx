@@ -9,6 +9,7 @@ import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
 import { SettingsCard, useSaveStatus } from "../views/settings-card.js";
+import { LimitInputRow } from "./limit-input-row";
 
 const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR" } as const;
 
@@ -39,21 +40,8 @@ function useActiveLimit(projectId: string) {
 type Data = NonNullable<ReturnType<typeof useActiveLimit>["data"]>;
 
 function LimitEditor({ data, busy, save, label = "Active card limit" }: { data: Data; busy: boolean; save: (limit: number | null) => Promise<boolean>; label?: string }) {
-  const [draft, setDraft] = useState<{ text: string; revision: number } | null>(null);
-  // A draft belongs to the revision it was typed against; a newer stored value replaces it.
-  const text = draft && draft.revision === data.revision ? draft.text : data.limit === null ? "" : String(data.limit);
-  const parsed = text.trim() === "" ? null : Number(text);
-  const valid = parsed === null || (Number.isInteger(parsed) && parsed >= 1 && parsed <= ACTIVE_CARD_LIMIT_MAX);
-  const changed = parsed !== data.limit;
-  return (
-    <div className="flex flex-wrap items-center gap-2">
-      <Input aria-label={label} type="number" inputMode="numeric" min={1} max={ACTIVE_CARD_LIMIT_MAX} placeholder="Off" className="h-7 w-20 text-xs" disabled={busy}
-        value={text} onChange={(event) => setDraft({ text: event.target.value, revision: data.revision })} />
-      <Button size="sm" className="h-7" disabled={busy || !valid || !changed} onClick={() => void save(parsed).then(() => setDraft(null))}>Save limit</Button>
-      <Button size="sm" variant="outline" className="h-7" disabled={busy || data.limit === null} onClick={() => void save(null).then(() => setDraft(null))}>Turn off</Button>
-      {!valid ? <span role="alert" className="text-xs text-destructive">Use a whole number from 1 to {ACTIVE_CARD_LIMIT_MAX}, or leave it empty for Off.</span> : null}
-    </div>
-  );
+  return <LimitInputRow key={data.revision} value={data.limit} busy={busy} save={save} label={label}
+    hint="Leave empty to turn off the limit." placeholder="Off" max={ACTIVE_CARD_LIMIT_MAX} />;
 }
 
 function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {

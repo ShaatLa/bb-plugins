@@ -4,6 +4,7 @@ import { InfoButton, SelectRow, SettingsCard, SwitchRow, useSaveStatus } from ".
 import { SETTINGS_MARKER, useHideNativeSettings } from "./native-settings";
 import { AttentionSettings } from "./attention-settings";
 import { ActiveLimitSettings } from "../components/active-limit";
+import { LimitInputRow } from "../components/limit-input-row";
 import { SessionRolesSettings } from "./session-roles-settings";
 import { StaffingSettings } from "./staffing-settings";
 import { ChecksSettings } from "./checks-settings";
@@ -636,23 +637,6 @@ function DoneFromPicker({ project, updater }: { project: Project; updater: Proje
   );
 }
 
-function IterationLimitSetting({ value, busy, save }: {
-  value: number | null; busy: boolean; save: (value: number | null) => Promise<unknown>;
-}) {
-  const [draft, setDraft] = useState(value === null ? "" : String(value));
-  const number = draft === "" ? null : Number(draft);
-  const valid = number === null || (Number.isInteger(number) && number >= 1 && number <= 100);
-  return <div className="space-y-1">
-    <label className="text-sm font-medium" htmlFor="plan-iteration-limit">Max plan iterations</label>
-    <div className="flex items-center gap-2">
-      <Input id="plan-iteration-limit" className="h-7 w-24" type="number" min={1} max={100} value={draft} placeholder="No limit" disabled={busy}
-        onChange={(event) => setDraft(event.target.value)} />
-      <Button size="sm" variant="outline" disabled={busy || !valid || number === value} onClick={() => void save(number)}>Save limit</Button>
-    </div>
-    <p className="text-xs text-muted-foreground">Saved versions after first approval count, including earlier edits.</p>
-  </div>;
-}
-
 function PlanningBlock({ project, updater }: { project: Project; updater: ProjectUpdate }) {
   const { busy, update, run, rpc } = updater;
   const statuses: TaskStatusDefinition[] = project.statuses ?? DEFAULT_TASK_STATUSES;
@@ -707,7 +691,9 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
             onChange={(on) => void update({ planFreeze: on ? "on" : "off" })}
             hint="Agents label edits to approved plans." />
           {project.planFreeze === "on" ? (
-            <IterationLimitSetting key={`${project.id}:${project.maxPlanIterations}`} value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
+            <LimitInputRow key={`${project.id}:${project.maxPlanIterations}`} label="Max plan iterations"
+              hint="Saved versions after first approval count, including earlier edits." placeholder="No limit" max={100}
+              value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
           ) : null}
           <SwitchRow label="Overview" checked={project.overview === "on"} disabled={busy}
             onChange={(on) => void update({ overview: on ? "on" : "off" })}
