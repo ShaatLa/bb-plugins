@@ -31,8 +31,21 @@ Builder execution:
 - No mint or bb thread spawn inside the builder.
 
 The [Work Board builder example](examples/work-board/README.md) documents the
-native `spawn_gate_owner` tool. It updates the example's server-local owner
-assignments outside the builder's stdin/stdout contract.
+native `spawn_gate_owner` tool. The example's canonical script path is the only
+one that receives the optional `workBoard` stdin field. It contains the
+authoritative card snapshot and `authority` v1, bound to project, tracker,
+task, requested card key, canonical card key, role, parent, scope, plugin,
+current manager, registered owner and owner state. Spawn Gate builds and
+rechecks that context before admission. The tool changes owner registrations
+through the verified current Work Board manager. It does not use a copy of
+that assignment in the server-local owner file.
+
+`work_board_manager_unverified` holds on an unavailable or unverified manager.
+`builder_owner_unverified` holds when the owner cannot be verified.
+`builder_owner_unavailable` identifies a confirmed archived, deleted or
+out-of-project owner. The current manager may start work while that owner is
+unavailable. The gate queues one notice per project, plugin and registered
+owner until the registration changes.
 
 Builder stdout (strict object; omit optional fields, do not emit null):
 {

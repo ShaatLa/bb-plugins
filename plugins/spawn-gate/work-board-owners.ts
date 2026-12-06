@@ -3,6 +3,8 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { readLinkedProjectManager } from "./work-board";
+import type { BuilderOwnerNotices } from "./work-board-owner-notices";
 
 const threadId = z.string().regex(/^thr_[a-z0-9]+$/);
 const projectId = z.string().regex(/^proj_[a-z0-9]+$/);
@@ -13,7 +15,6 @@ const parameters = z.object({
   ownerThreadId: threadId.optional(),
 }).strict();
 const localConfig = z.looseObject({
-  managerThreadId: threadId,
   owners: z.record(z.string(), threadId),
   roles: z.record(z.string(), z.unknown()),
   ownerAudit: z.array(z.unknown()).optional(),
@@ -25,6 +26,7 @@ function configPath(project: string) {
 }
 
 function readConfig(path: string) {
+  if (!isAbsolute(path)) throw new Error("Use an absolute path for the server-local builder config.");
   let value: unknown;
   try {
     value = JSON.parse(readFileSync(path, "utf8"));
@@ -34,6 +36,10 @@ function readConfig(path: string) {
   const parsed = localConfig.safeParse(value);
   if (!parsed.success) throw new Error("Have the owner repair the server-local Work Board builder config.");
   return parsed.data;
+}
+
+export function readWorkBoardBuilderConfig(project: string) {
+  return readConfig(configPath(project));
 }
 
 function replaceConfig(path: string, config: z.infer<typeof localConfig>) {
@@ -47,64 +53,81 @@ function replaceConfig(path: string, config: z.infer<typeof localConfig>) {
   }
 }
 
-export function registerWorkBoardOwnerTool(bb: BbPluginApi, otherTools: (projectId: string, threadId: string) => string[] = () => []) {
+export function registerWorkBoardOwnerTool(
+  bb: BbPluginApi,
+  otherTools: (projectId: string, threadId: string) => string[],
+  usesBuilder: (projectId: string) => boolean,
+  notices: BuilderOwnerNotices,
+) {
+  const writes = new Map<string, Promise<unknown>>();
   bb.agents.registerTool({
     name: toolName,
-    description: 'Manage one Work Board builder owner from the configured manager thread. Set or replace with {"operation":"set","plugin":"example-plugin","ownerThreadId":"thr_example"}. Remove with {"operation":"remove","plugin":"example-plugin"}.',
+    description: 'Manage one Work Board builder owner from the current Work Board manager thread. Set or replace with {"operation":"set","plugin":"example-plugin","ownerThreadId":"thr_example"}. Remove with {"operation":"remove","plugin":"example-plugin"}.',
     parameters,
     async execute({ operation, plugin, ownerThreadId }, ctx) {
       const project = projectId.safeParse(ctx.projectId);
       const actor = threadId.safeParse(ctx.threadId);
       const error = (text: string) => ({ isError: true, content: [{ type: "text" as const, text }] });
-      if (!project.success || !actor.success) return error("Run this tool from the configured manager thread in the target BB project.");
-      const path = configPath(project.data);
-      if (!isAbsolute(path)) return error("Use an absolute path for the server-local builder config.");
-      const readAuthorized = () => {
-        const config = readConfig(path);
-        if (config.managerThreadId !== actor.data) {
-          bb.log.warn(`Work Board owner change refused in ${project.data} for ${actor.data}`);
-          throw new Error("Only the configured manager thread can change Work Board builder owners.");
+      if (!project.success || !actor.success || !usesBuilder(project.data)) {
+        return error("Use the configured Work Board builder project from its current manager thread.");
+      }
+      const projectIdValue = project.data;
+      const path = configPath(projectIdValue);
+      const authorize = async () => {
+        const { target } = await readLinkedProjectManager(bb.sdk, projectIdValue, ctx.signal, "builder");
+        if (target.id !== actor.data) {
+          bb.log.warn(`Work Board owner change refused in ${projectIdValue} for ${actor.data}`);
+          throw new Error("Only the current Work Board manager thread can change builder owners.");
         }
-        return config;
       };
-      try {
-        let config = readAuthorized();
-        if (operation === "set") {
-          if (!ownerThreadId) return error("Supply ownerThreadId for set.");
-          const target = await bb.sdk.threads.get({ threadId: ownerThreadId }).catch(() => null);
-          if (!target || target.archivedAt != null || target.deletedAt != null || target.projectId !== project.data) {
+      const write = async () => {
+        if (operation === "set" && !ownerThreadId) return error("Supply ownerThreadId for set.");
+        if (operation === "remove" && ownerThreadId !== undefined) return error("Omit ownerThreadId for remove.");
+        await authorize();
+        if (ownerThreadId) {
+          const signal = AbortSignal.any([ctx.signal, AbortSignal.timeout(10_000)]);
+          const target = await bb.sdk.threads.get({ threadId: ownerThreadId, signal }).catch(() => null);
+          if (!target || target.id !== ownerThreadId || target.archivedAt != null || target.deletedAt != null || target.projectId !== projectIdValue) {
             return error("Choose an existing, unarchived owner thread in this BB project.");
           }
-          config = readAuthorized();
-        } else if (ownerThreadId !== undefined) {
-          return error("Omit ownerThreadId for remove.");
         }
-        if (ctx.signal.aborted) return error("The owner change was cancelled. Call the tool again to retry.");
-
+        await authorize();
+        ctx.signal.throwIfAborted();
+        if (!usesBuilder(projectIdValue)) return error("The Work Board builder configuration changed. Retry.");
+        const config = readConfig(path);
         const oldOwner = Object.hasOwn(config.owners, plugin) ? config.owners[plugin] : null;
         const newOwner = ownerThreadId ?? null;
         if (oldOwner === newOwner) return JSON.stringify({ changed: false, plugin, ownerThreadId: newOwner });
-        const change = { time: new Date().toISOString(), projectId: project.data, actorThreadId: actor.data, plugin, oldOwner, newOwner };
+        const change = { time: new Date().toISOString(), projectId: projectIdValue, actorThreadId: actor.data, plugin, oldOwner, newOwner };
         if (newOwner === null) delete config.owners[plugin];
-        else config.owners[plugin] = newOwner;
+        else Object.defineProperty(config.owners, plugin, { value: newOwner, enumerable: true, writable: true, configurable: true });
         (config.ownerAudit ??= []).push(change);
         replaceConfig(path, config);
+        if (oldOwner) {
+          try { notices.clear(projectIdValue, plugin, oldOwner); }
+          catch { bb.log.warn("Could not close the Spawn Gate builder owner notice"); }
+        }
         bb.log.info(`Work Board owner changed ${JSON.stringify(change)}`);
         return JSON.stringify({ changed: true, ...change });
+      };
+      const next = (writes.get(projectIdValue) ?? Promise.resolve()).catch(() => {}).then(write);
+      writes.set(projectIdValue, next);
+      try {
+        return await next;
       } catch (cause) {
         return error(cause instanceof Error ? cause.message : "Could not save the Work Board builder owner.");
+      } finally {
+        if (writes.get(projectIdValue) === next) writes.delete(projectIdValue);
       }
     },
   });
   bb.agents.configure(({ project, thread }) => {
     const tools = otherTools(project.id, thread.id);
     const selection = { skills: ["spawn-gate"], tools };
-    const id = projectId.safeParse(project.id);
-    if (!id.success) return selection;
-    const path = configPath(id.data);
-    if (!isAbsolute(path)) return selection;
+    if (!projectId.safeParse(project.id).success || !usesBuilder(project.id)) return selection;
     try {
-      if (readConfig(path).managerThreadId === thread.id) tools.push(toolName);
+      readWorkBoardBuilderConfig(project.id);
+      tools.push(toolName);
     } catch {
       // Builder configuration is optional for projects.
     }

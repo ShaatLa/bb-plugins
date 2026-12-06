@@ -18,8 +18,10 @@ import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
-import { readCard, readWorkBoard, requireCardParent, requireOpenCard, scriptCardSelectors, showWorkBoardCard, WorkBoardReadError, type WorkBoardCard } from "./work-board";
-import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
+import { readBuilderAuthority } from "./work-board-builder";
+import type { BuilderOwnerNotices } from "./work-board-owner-notices";
+import { readCard, readWorkBoard, requireCardParent, requireOpenCard, scriptCardSelectors, showWorkBoardCard, workBoardBuilderPath, WorkBoardReadError, type WorkBoardCard } from "./work-board";
+import { cardAdmissionRequired, isCardAdmissionRefusal, isCardParentRefusal, isWorkBoardBuilderRefusal, StartRefusal } from "./refusal";
 import { invalidRemote, isBuilderRemote } from "./remote";
 import { isProcessPath, type ProcessSource, type ResolveProcessSource } from "./process-source";
 import { applyTiers, tierName, type ModelTiers } from "./tiers";
@@ -168,7 +170,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>, builderOwnerNotices?: BuilderOwnerNotices) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -232,6 +234,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         }
       };
       let refreshParentRole: (() => Promise<void>) | undefined;
+      let refreshBuilderAuthority: (() => Promise<void>) | undefined;
       const checkCard = async (card: WorkBoardCard, role: string, env: Awaited<ReturnType<typeof builderEnvironment>>, requireParentRole = false) => {
         requireOpenCard(card);
         checkClaimCard(card);
@@ -383,6 +386,24 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           BB_SPAWN_GATE_ORDERED_FALLBACK: "1",
           ...(host ? { BB_SPAWN_HOST_ID: host.id } : {}),
         };
+        if (rules.script === workBoardBuilderPath && inside !== workBoardBuilderPath) {
+          throw new StartRefusal("invalid_builder_config", "The Work Board builder must be a regular file at its configured path.");
+        }
+        let verifiedBuilder: Awaited<ReturnType<typeof readBuilderAuthority>> | undefined;
+        if (inside === workBoardBuilderPath) {
+          const readAuthority = () => readBuilderAuthority(bb, request.projectId, request.parentThreadId, request.args, env, signal, builderOwnerNotices);
+          const initial = await readAuthority().catch(error => {
+            if (error instanceof StartRefusal) reason = error.reasonCode;
+            throw error;
+          });
+          verifiedBuilder = initial;
+          refreshBuilderAuthority = async () => {
+            const latest = await readAuthority();
+            if (JSON.stringify(latest.authority) !== JSON.stringify(initial.authority)) {
+              throw new StartRefusal("builder_owner_unverified", "The Work Board builder authority changed during preparation. Retry the launch.");
+            }
+          };
+        }
         const python = script.endsWith(".py") ? await executable("python3", env) : undefined;
         bb.log.info(`Builder runtime: BB_CLI=${env.BB_CLI}; python3=${python ?? "not used"}`);
         const args = [...(python ? [script] : []), ...request.args];
@@ -396,7 +417,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             args.push(`--brief-file=${briefFile}`);
           }
           stdout = await run(python ?? script, args, root, signal,
-            JSON.stringify({ version: 1, projectId: request.projectId, parentThreadId: request.parentThreadId }) + "\n", env, diagnostics);
+            JSON.stringify({ version: 1, projectId: request.projectId, parentThreadId: request.parentThreadId,
+              ...(verifiedBuilder ? { workBoard: verifiedBuilder } : {}),
+            }) + "\n", env, diagnostics);
         } finally {
           if (staging) await rm(staging, { recursive: true, force: true });
         }
@@ -412,7 +435,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         try {
           const selectedCard = scriptCardSelectors(request.args);
           if (selectedCard && !scriptParentGuard) {
-            const card = readCard(await showWorkBoardCard(env, selectedCard.key, signal), selectedCard.key, request.projectId);
+            const card = verifiedBuilder?.card ?? readCard(await showWorkBoardCard(env, selectedCard.key, signal), selectedCard.key, request.projectId);
             await checkCard(card, selectedCard.role, env);
           }
         } catch (error) {
@@ -559,6 +582,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       };
       if (request.dryRun) {
         if (cardScope && refreshCard) await activeCards.inspect(cardScope, signal, refreshCard);
+        await refreshBuilderAuthority?.();
         recordMissingRoleGrants();
         return { dryRun: true as const, ...common, build };
       }
@@ -613,6 +637,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           await refreshCard?.();
           await refreshParentRole();
         }
+        await refreshBuilderAuthority?.();
         if (staffed) await staffed.hooks.beforeAdmission({
         actual: { tier: actualTier!, providerId: build.spawn.providerId!, modelId: build.spawn.model!, effort: build.spawn.reasoningLevel! },
         catalogRevision: staffed.selected.revision,
@@ -689,8 +714,8 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     } catch (failure) {
       const error = ledger && failure instanceof WorkBoardReadError ? admissionUnavailable() : failure;
       if (error instanceof StartRefusal && error.reasonCode.startsWith("project_active_card_")) reason = error.reasonCode;
-      const parentRoleRefusal = error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error));
-      if (parentRoleRefusal) reason = error.reasonCode;
+      const authorityRefusal = error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error));
+      if (authorityRefusal) reason = error.reasonCode;
       if (tracked) {
         const firstCode = readBuilderRefusal(diagnostics.stderr.split("\n", 1)[0] ?? "")?.reasonCode;
         if (reason === "builder_error" && diagnostics.exitCode) {
@@ -704,7 +729,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           ...(experiment && !request.dryRun ? { experiment } : {}),
         });
       }
-      if (parentRoleRefusal && !enteredMint && !signal.aborted) {
+      if (authorityRefusal && !enteredMint && !signal.aborted) {
         if (staffed) throw new StaffingRefusal("gate_refused", `${error.reasonCode}: ${error.message}`);
         throw error;
       }

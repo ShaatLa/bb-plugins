@@ -32,9 +32,11 @@ builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 }
 ```
 
-BB offers the native `spawn_gate_owner` tool only to the project's configured
-manager thread.
-The configured manager can set or replace an owner from its session with
+BB offers the native `spawn_gate_owner` tool in projects with the configured
+builder and a readable owner file. Only the current Work Board manager can
+execute it successfully. Work Board must be enabled, version 0.169.0 or later,
+with a unique linked tracker and a live manager session in the BB project.
+The current manager can set or replace an owner from its session with
 `{"operation":"set","plugin":"example","ownerThreadId":"thr_owner"}`.
 Remove the entry with `{"operation":"remove","plugin":"example"}`. The plugin
 name is the directory basename, and the target thread must be unarchived in
@@ -42,11 +44,20 @@ the same project.
 
 Each change appends the UTC time, project, actor, plugin and old and new
 owners to `ownerAudit` in the config and appears in `bb plugin logs spawn-gate`.
-The command leaves the configured manager and roles intact. The audit grows
+The command leaves saved legacy fields and roles intact. The audit grows
 with each change and has no retention limit. Finish any direct edits before
 calling the tool, since a concurrent edit can be overwritten.
 Authorization uses BB's native tool context from the trusted host daemon.
 Direct filesystem access remains subject to the server's permissions.
+
+Install the compatible Spawn Gate server before publishing a builder source
+that requires its verified context. During that interval the previous
+builder still checks its local `managerThreadId`, after the new server has
+checked current Work Board authority. Keep the legacy field during rollout
+and rollback. Hold launches that depend on a newly rotated manager until the
+new builder source is available. If rolling back, restore the previous
+builder source first and verify the legacy manager field is current before
+downgrading the server.
 
 Set `method` to `script` and `script` to
 `plugins/spawn-gate/examples/work-board/build.py`. Leave `branch` blank when

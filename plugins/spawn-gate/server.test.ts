@@ -6,6 +6,7 @@ import { join } from "node:path";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeMessageDispatchHookContext, makePluginAgentConfigurationContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server";
+import { workBoardBuilderPath } from "./work-board";
 const PROJECT = "proj_sample";
 const TTL = 600_000;
 
@@ -60,6 +61,7 @@ it("defaults off and reacts to the enforcement switch", async () => {
 });
 it("lets only the Work Board manager change owners and records each effective change", async () => {
   const h = await setup(false);
+  await h.setSettings({ [`script_${PROJECT}`]: workBoardBuilderPath });
   const directory = await mkdtemp(join(tmpdir(), "spawn-owners-"));
   cleanups.push(() => rm(directory, { recursive: true, force: true }));
   const path = join(directory, "config.json");
@@ -80,8 +82,9 @@ it("lets only the Work Board manager change owners and records each effective ch
   expect(await agentConfig("thr_manager")).toMatchObject({
     skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }],
   });
-  expect(await agentConfig("thr_other")).toMatchObject(withoutTool);
+  expect(await agentConfig("thr_other")).toMatchObject({ tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }] });
   const checkTarget = vi.fn(async ({ threadId }: { threadId: string }) => {
+    if (reassignOnOwnerRead && threadId === "thr_first") manager = "thr_new";
     if (threadId === "thr_missing") throw new Error("Not found");
     return makeThreadResponse({
       id: threadId, projectId: threadId === "thr_foreign" ? "proj_other" : PROJECT,
@@ -89,15 +92,23 @@ it("lets only the Work Board manager change owners and records each effective ch
     });
   });
   h.harness.sdk.stub("threads.get", checkTarget);
+  let manager = "thr_manager";
+  let reassignOnOwnerRead = false;
+  h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.170.0" }] }));
+  h.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "listProjects") return { projects: [{ id: "tracker_sample", linkedBbProjectId: PROJECT }] };
+    if (method === "config.get") return { projectId: "tracker_sample", values: { manager } };
+    throw new Error("Unexpected Work Board method");
+  });
   const options = { operation: "set", plugin: "example", ownerThreadId: "thr_first" };
   const call = (input: unknown, threadId = "thr_manager") =>
     h.harness.behavior.callAgentTool("spawn_gate_owner", input, { threadId, projectId: PROJECT });
   const ineligible = { isError: true, content: [{ type: "text", text: expect.stringContaining("existing, unarchived") }] };
-  expect(await call(options, "thr_other")).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Only the configured manager thread") }] });
+  expect(await call(options, "thr_other")).toMatchObject({ isError: true, content: [{ type: "text", text: expect.stringContaining("Only the current Work Board manager thread") }] });
   expect(await call(options, "")).toMatchObject({ isError: true });
   await expect(call({ ...options, plugin: "../example" })).rejects.toThrow("directory name");
   await expect(call({ ...options, managerThreadId: "thr_other" })).rejects.toThrow("Unrecognized key");
-  expect(checkTarget).not.toHaveBeenCalled();
+  expect(checkTarget).not.toHaveBeenCalledWith(expect.objectContaining({ threadId: "thr_first" }));
   for (const ownerThreadId of ["thr_missing", "thr_archived", "thr_foreign"]) {
     expect(await call({ ...options, ownerThreadId })).toMatchObject(ineligible);
   }
@@ -116,9 +127,18 @@ it("lets only the Work Board manager change owners and records each effective ch
       actorThreadId: "thr_manager", plugin: "example", oldOwner, newOwner,
     })),
   });
+  reassignOnOwnerRead = true;
+  expect(await call(options)).toMatchObject({ isError: true });
+  const retained = JSON.parse(await readFile(path, "utf8"));
+  expect(retained.owners).toEqual({ retained: "thr_retained" });
+  delete retained.managerThreadId;
+  await writeFile(path, JSON.stringify(retained));
+  expect(await call(options)).toMatchObject({ isError: true });
+  expect(JSON.parse(await call(options, "thr_new") as string)).toMatchObject({ changed: true, actorThreadId: "thr_new" });
+  expect(JSON.parse(await readFile(path, "utf8"))).not.toHaveProperty("managerThreadId");
   expect((await stat(path)).mode & 0o777).toBe(0o600);
   const log = h.harness.inspection.logEntries.map(entry => entry.message);
-  expect(log.filter(message => message.startsWith("Work Board owner changed "))).toHaveLength(3);
+  expect(log.filter(message => message.startsWith("Work Board owner changed "))).toHaveLength(4);
   expect(log).toContain(`Work Board owner change refused in ${PROJECT} for thr_other`);
 });
 it.each(["claude-code", "codex", "antigravity"])("rejects direct %s starts, including parentless agents", async providerId => {

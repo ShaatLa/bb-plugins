@@ -1,4 +1,4 @@
-import { isCardAdmissionRefusal, isCardParentRefusal, StartRefusal } from "./refusal";
+import { isCardAdmissionRefusal, isCardParentRefusal, isWorkBoardBuilderRefusal, StartRefusal } from "./refusal";
 import { parseArgs } from "node:util";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Profiles } from "./profiles";
@@ -151,7 +151,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
         }, ctx.signal).catch(error => {
-          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || isCardParentRefusal(error) || isCardAdmissionRefusal(error))) {
+          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
             return { exitCode: 1 as const, stdout: JSON.stringify({ outcome: "refused", reasonCode: error.reasonCode,
               retryable: error.retryable, message: error.message }) };
           }

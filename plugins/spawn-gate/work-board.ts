@@ -4,6 +4,8 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { StartRefusal } from "./refusal";
 
+export const workBoardBuilderPath = "plugins/spawn-gate/examples/work-board/build.py";
+
 export const cardKey = z.string().regex(/^[A-Z][A-Z0-9]{0,9}-[0-9]{1,12}$/);
 const execFileAsync = promisify(execFile);
 
@@ -150,9 +152,10 @@ const trackerLinks = z.object({
 });
 const catalogWorkBoardVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
 
-export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
+export async function readLinkedProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal, purpose: "catalog" | "builder") {
+  const title = purpose === "catalog" ? "Catalog authority" : "Work Board builder authority";
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
-  const incompatible = () => new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
+  const incompatible = () => new Error(`Cannot verify ${title.toLowerCase()}. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.`);
   const plugins = await sdk.plugins.list({ signal: deadline }).catch(() => { throw incompatible(); });
   const peer = plugins.plugins.find(plugin => plugin.id === "work-board");
   const version = peer?.enabled && catalogWorkBoardVersion.exec(peer.version);
@@ -164,7 +167,7 @@ export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], project
       pluginId: "work-board", method: "listProjects", input: {}, outputSchema: trackerLinks, signal: deadline,
     }).then(value => trackerLinks.parse(value)).catch(() => { throw incompatible(); });
     const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
-    if (matches.length !== 1) throw new Error("Catalog authority requires exactly one Work Board tracker linked to this BB project.");
+    if (matches.length !== 1) throw new Error(`${title} requires exactly one Work Board tracker linked to this BB project.`);
     return matches[0].id;
   }
 
@@ -180,5 +183,9 @@ export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], project
   }
   if (await linkedTracker() !== trackerId) throw new Error("The Work Board tracker link changed. Retry with the current link.");
   deadline.throwIfAborted();
-  return target;
+  return { target, trackerId };
+}
+
+export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
+  return (await readLinkedProjectManager(sdk, projectId, signal, "catalog")).target;
 }

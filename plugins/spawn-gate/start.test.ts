@@ -1,7 +1,7 @@
 import { createActiveCardLedger } from "./active-card-ledger";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import { tmpdir } from "node:os";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
@@ -12,6 +12,8 @@ import { type ProcessSource, type ResolveProcessSource } from "./process-source"
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 import type { StaffedLaunch } from "./staffed-launch";
+import { workBoardBuilderPath } from "./work-board";
+import { createBuilderOwnerNotices } from "./work-board-owner-notices";
 
 const oldRoleCatalog = () => Object.assign(
   new Error("HTTP 500: Unknown setting sessionRoles; known: autoArchiveAfterDays, strictPlanning, planning"),
@@ -59,11 +61,12 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
-  const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
+  const builderNotices = createBuilderOwnerNotices(bb, bb.storage.database(), () => "thr_owner");
+  const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger, builderNotices);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
-  return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, report: metrics.report };
+  return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, builderNotices, report: metrics.report };
 }
 it("loads the verified commit from a real process clone even after its checkout moves", async () => {
   let source: ProcessSource | null = null;
@@ -222,6 +225,90 @@ it("refuses declared heavy work on a host without Slots support and reads new ho
   expect(await f.start({ ...request, dryRun: true })).toMatchObject({ hostId: f.host.id, build: { requiresHeavyLease: true } });
 });
 
+it("checks live Work Board manager and builder owner before preview and again before mint", async () => {
+  const f = await fixture();
+  f.policy.script = workBoardBuilderPath;
+  const configPath = join(f.root, "builder-owners.json");
+  vi.stubEnv("BB_SPAWN_GATE_WORK_BOARD_CONFIG", configPath);
+  const localConfig = { managerThreadId: "thr_previous", owners: { example: "thr_owner" }, roles: {} };
+  await writeFile(configPath, JSON.stringify(localConfig));
+  const card = { task: { id: "task_a", key: "EXA-1", status: "in_progress", archivedAt: null, description: "Scope: plugins/example/" },
+    project: { id: "tracker_example", linkedBbProjectId: f.request.projectId, statuses: [{ id: "in_progress" }] }, dependencies: { blockedBy: [] } };
+  await writeFile(join(f.root, "bin", "bb"), `#!/bin/sh\nprintf '%s' '${JSON.stringify(card)}'\n`, { mode: 0o755 });
+  const script = join(f.repo, workBoardBuilderPath);
+  await mkdir(dirname(script), { recursive: true });
+  await writeFile(script, `import json, sys
+request = json.load(sys.stdin)
+assert request["version"] == 1
+authority = request["workBoard"]["authority"]
+assert request["workBoard"]["card"]["task"]["id"] == authority["taskId"]
+print(json.dumps({"version":1,"brief":json.dumps(authority),"spawn":{"parentThreadId":request["parentThreadId"],"providerId":"codex"}}))
+`);
+  f.git("add", "."); f.git("commit", "-m", "Build against additive authority input");
+
+  let manager: string | null = "thr_manager";
+  let ownerHealth: "live" | "archived" | "deleted" | "foreign" | "unknown" = "live";
+  let offline = false, duplicate = false, failAfterFirstRead = false;
+  let reads = 0;
+  f.harness.sdk.stub("plugins.list", async () => ({
+    plugins: [{ id: "work-board", enabled: true, version: "0.170.0" }, { id: "agent-hub", enabled: true }],
+  }));
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    const owner = threadId === "thr_owner";
+    if (owner && ownerHealth === "deleted") throw Object.assign(new Error("Not found"), { code: "not_found" });
+    if (owner && ownerHealth === "unknown") throw new Error("Host timeout");
+    return makeThreadResponse({ id: threadId, projectId: owner && ownerHealth === "foreign" ? "proj_other" : f.request.projectId,
+      archivedAt: owner && ownerHealth === "archived" ? Date.now() : null });
+  });
+  const notify = vi.fn(async (_input: unknown) => ({ id: "notice_example", created: true }));
+  f.harness.sdk.stub("plugins.callRpc", async ({ method, input }: { method: string; input: { key?: string } }) => {
+    if (method === "notice") return notify(input);
+    if (method === "listProjects") {
+      if (offline) throw new Error("Work Board down");
+      const link = { id: "tracker_example", linkedBbProjectId: f.request.projectId };
+      return { projects: duplicate ? [link, { ...link, id: "tracker_other" }] : [link] };
+    }
+    if (method === "config.get" && input.key === "manager") {
+      return { projectId: "tracker_example", values: { manager: failAfterFirstRead && ++reads > 1 ? "thr_new" : manager } };
+    }
+    if (method === "config.get") throw oldRoleCatalog();
+    return { threadId: "thr_child" };
+  });
+  const builder = (parentThreadId: string, dryRun = true) => f.v2({ parentThreadId, dryRun, args: ["--card", "EXA-1", "--role", "check"] });
+  expect(await builder("thr_previous")).toMatchObject({ outcome: "refused", reasonCode: "builder:scope_not_allowed" });
+  expect(await builder("thr_manager")).toMatchObject({ outcome: "success", result: { build: { brief: expect.stringContaining('"managerThreadId": "thr_manager"') } } });
+  expect(await builder("thr_owner")).toMatchObject({ outcome: "success" });
+  ownerHealth = "archived";
+  for (let retry = 0; retry < 2; retry++) {
+    expect(await builder("thr_other")).toMatchObject({ reasonCode: "builder_owner_unavailable", message: expect.stringContaining("example: The registered plugin owner is archived") });
+  }
+  expect(await builder("thr_manager")).toMatchObject({ outcome: "success", result: { build: { brief: expect.stringContaining('"ownerState": "archived"') } } });
+  await f.builderNotices.drain();
+  expect(notify).toHaveBeenCalledOnce();
+  manager = "thr_new";
+  await f.builderNotices.drain();
+  expect(notify).toHaveBeenCalledOnce();
+  ownerHealth = "deleted";
+  expect(await builder("thr_other")).toMatchObject({ reasonCode: "builder_owner_unavailable", message: expect.stringContaining("deleted") });
+  ownerHealth = "foreign";
+  expect(await builder("thr_other")).toMatchObject({ reasonCode: "builder_owner_unavailable", message: expect.stringContaining("different project") });
+  ownerHealth = "unknown";
+  expect(await builder("thr_new")).toMatchObject({ reasonCode: "builder_owner_unverified" });
+  ownerHealth = "live";
+  await writeFile(configPath, JSON.stringify({ owners: localConfig.owners, roles: {} }));
+  expect(await builder("thr_new")).toMatchObject({ outcome: "success" });
+  offline = true;
+  expect(await builder("thr_new", false)).toMatchObject({ reasonCode: "work_board_manager_unverified", retryable: true });
+  offline = false; duplicate = true;
+  expect(await builder("thr_new")).toMatchObject({ reasonCode: "work_board_manager_unverified", message: expect.stringContaining("exactly one") });
+  duplicate = false; manager = null;
+  expect(await builder("thr_new")).toMatchObject({ reasonCode: "work_board_manager_unverified", message: expect.stringContaining("no project manager") });
+  manager = "thr_manager"; failAfterFirstRead = true;
+  expect(await builder("thr_manager", false)).toMatchObject({ reasonCode: "builder:scope_not_allowed" });
+  expect(f.mint).not.toHaveBeenCalled();
+  expect(f.spawn).not.toHaveBeenCalled();
+});
+
 it("runs the Work Board builder and counts successes and fixed refusals through start", async () => {
   const f = await fixture();
   const configPath = join(f.root, "builder-config.json");
@@ -245,15 +332,21 @@ else
   cat "$EXAMPLE_CARD_JSON"
 fi
 `, { mode: 0o755 });
-  await writeFile(join(f.repo, "builder.py"), await readFile(new URL("./examples/work-board/build.py", import.meta.url)));
-  f.git("add", "builder.py"); f.git("commit", "-m", "Use the card builder");
+  f.policy.script = workBoardBuilderPath;
+  const script = join(f.repo, workBoardBuilderPath);
+  await mkdir(dirname(script), { recursive: true });
+  await writeFile(script, await readFile(new URL("./examples/work-board/build.py", import.meta.url)));
+  f.git("add", workBoardBuilderPath); f.git("commit", "-m", "Use the card builder");
   f.harness.sdk.stub("projects.get", async () => ({
     gitRemoteUrl: f.repo, sources: [{ isDefault: true, hostId: "host_example" }],
   }));
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: f.request.projectId, environmentId: "env_example" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId }: { pluginId: string }) => {
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }] }));
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
+    if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
+    if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager: config.managerThreadId } };
     if (pluginId === "work-board") throw oldRoleCatalog();
     throw new Error("Account Pooler not installed");
   });
@@ -278,8 +371,8 @@ fi
   const launch = (role: string, dryRun = true, ...options: string[]) =>
     f.start({ ...f.request, args: ["--card", task.key, "--role", role, ...options], dryRun });
   await saveCard();
-  await expect(launch("impl")).rejects.toThrow('{"reasonCode": "scope_not_allowed"}');
-  registerWorkBoardOwnerTool(f.bb);
+  await expect(launch("impl")).rejects.toThrow(/Register the owner|Have the live plugin owner/);
+  registerWorkBoardOwnerTool(f.bb, () => [], () => true, { note: vi.fn(), clear: vi.fn() });
   const registration = await f.harness.behavior.callAgentTool("spawn_gate_owner", {
     operation: "set", plugin: "example", ownerThreadId: parent,
   }, { threadId: config.managerThreadId, projectId: f.request.projectId });
@@ -305,7 +398,7 @@ fi
   plan.state = "draft"; await saveCard();
   expect(await launch("plan-review")).toMatchObject({ build: { spawn: { providerId: "claude-code" } } });
   await expect(launch("impl")).rejects.toThrow('{"reasonCode": "no_approved_plan"}');
-  await expect(launch("unrecognized")).rejects.toThrow('{"reasonCode": "unknown_role"}');
+  await expect(launch("unrecognized")).rejects.toThrow('Choose impl, review, check or plan-review.');
   task.status = "done"; await saveCard();
   await expect(launch("check")).rejects.toThrow('{"reasonCode": "card_closed"}');
   task.status = "in_progress"; task.type = "epic"; await saveCard();
@@ -330,7 +423,7 @@ fi
   }));
   for (const predecessor of card.dependencies.blockedBy) predecessor.status = "done";
   card.project.linkedBbProjectId = "proj_other"; await saveCard();
-  await expect(launch("impl")).rejects.toThrow('{"reasonCode": "wrong_project"}');
+  await expect(launch("impl")).rejects.toThrow('belongs to a Work Board project');
   card.project.linkedBbProjectId = f.request.projectId;
   const comments = card.comments.splice(0); await saveCard();
   await expect(launch("review")).rejects.toThrow('{"reasonCode": "missing_review_range"}');
@@ -338,7 +431,7 @@ fi
   await writeFile(configPath, JSON.stringify({ ...config, roles: { ...config.roles, review: [models[0]] } }));
   await expect(launch("review")).rejects.toThrow('{"reasonCode": "no_eligible_provider"}');
   task.description = "Scope: plugins/other/"; await saveCard();
-  await expect(launch("impl")).rejects.toThrow('{"reasonCode": "scope_not_allowed"}');
+  await expect(launch("impl")).rejects.toThrow(/Register the owner|Have the live plugin owner/);
   expect(f.spawn).toHaveBeenCalledTimes(2);
   const report = await f.report({ events: true });
   expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 3, blockedStarts: 0 });
@@ -346,7 +439,7 @@ fi
     "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan", "builder:no_eligible_provider",
     "builder:open_dependency", "builder:open_dependency", "builder:open_dependency",
     "builder:scope_not_allowed", "builder:scope_not_allowed", "builder:unknown_role", "builder:unsupported_card_type",
-    "builder:wrong_project",
+    "wrong_project",
   ]);
 
   task.description = "Scope: plugins/example/\nFix the test."; await saveCard();
