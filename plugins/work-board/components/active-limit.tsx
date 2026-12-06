@@ -1,11 +1,13 @@
 import { useState } from "react";
 import { Button } from "@/components/ui/button";
+import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import { ACTIVE_CARD_LIMIT_MAX } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
+import { useTasksNavigation } from "../shell/routes.js";
 import { SettingsCard, useSaveStatus } from "../views/settings-card.js";
 
 const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR" } as const;
@@ -54,16 +56,21 @@ function LimitEditor({ data, busy, save, label = "Active card limit" }: { data: 
   );
 }
 
-function Holders({ data }: { data: Data }) {
+function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {
   if (!data.holders.length) return <p className="text-xs text-muted-foreground">No card holds a slot.</p>;
+  const row = "flex items-center justify-between gap-2 px-2 py-1";
   return (
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
-      {data.holders.map((holder) => (
-        <li key={holder.taskId} className="flex items-center justify-between gap-2 px-2 py-1">
+      {data.holders.map((holder) => {
+        const content = <>
           <span className="min-w-0 truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
           <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
-        </li>
-      ))}
+        </>;
+        return <li key={holder.taskId}>
+          {onOpenCard ? <button type="button" className={cn(row, "w-full cursor-pointer text-left hover:bg-state-hover focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring")} onClick={() => onOpenCard(holder.key)}>{content}</button>
+            : <div className={row}>{content}</div>}
+        </li>;
+      })}
     </ul>
   );
 }
@@ -73,19 +80,29 @@ const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
 export function ActiveLimitMenu({ projectId }: { projectId: string }) {
   const { data, save, busy, message } = useActiveLimit(projectId);
+  const navigation = useTasksNavigation();
+  const [open, setOpen] = useState(false);
   if (!data) return null;
+  const pending = data.pending ? ` (${data.pending} starting)` : "";
   return (
-    <Popover>
-      <PopoverTrigger asChild>
-        <button type="button" aria-label={`Active cards: ${summary(data)}`}
-          className={cn("ml-2 shrink-0 whitespace-nowrap rounded-md border px-2 py-0.5 text-xs", data.overLimit ? "border-warning text-warning" : "border-border text-muted-foreground hover:text-foreground")}>
-          Active {data.count}{data.limit === null ? "" : `/${data.limit}`}{data.pending ? ` (${data.pending} starting)` : ""}
-        </button>
-      </PopoverTrigger>
+    <Popover open={open} onOpenChange={setOpen}>
+      <span className="ml-2 flex shrink-0 items-center gap-1.5">
+        <span className="whitespace-nowrap text-xs text-muted-foreground">Active cards</span>
+        <PopoverTrigger asChild>
+          <Button type="button" size="sm" variant="outline" aria-label={`Active cards: ${summary(data)}${pending}`}
+            className={cn("h-6 min-w-11 gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data.overLimit && "border-warning text-warning hover:text-warning")}>
+            <span>{data.count}{data.limit === null ? "" : ` of ${data.limit}`}{pending}</span>
+            <Icon name="ChevronDown" className={cn("size-3 shrink-0", !data.overLimit && "text-muted-foreground")} />
+          </Button>
+        </PopoverTrigger>
+      </span>
       <PopoverContent align="start" className="w-96 space-y-2 p-3 text-xs">
         <p className="text-sm font-medium">Active cards</p>
         <p className="text-muted-foreground">{summary(data)}{data.limit === null ? ": no limit is set." : data.overLimit ? ": above the limit, nothing is stopped; new starts wait." : "."}{data.verified ? "" : " The host could not be read for some cards; the count keeps what it cannot disprove."}</p>
-        <Holders data={data} />
+        <Holders data={data} onOpenCard={(taskKey) => {
+          setOpen(false);
+          navigation.go({ kind: "task", taskKey });
+        }} />
         <LimitEditor data={data} busy={busy} save={save} />
         {data.limit !== null && !data.enablement.allowed ? <p className="text-muted-foreground">Starts through Spawn Gate are held while Spawn Gate does not support slot reservation.</p> : null}
         {message ? <p role="alert" className="text-destructive">{message}</p> : null}
