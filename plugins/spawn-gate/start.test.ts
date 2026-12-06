@@ -59,7 +59,7 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
   const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
-  const start = createStart(scoped, mint, () => policy, revoke, metrics.record, resolveSource, undefined, ledger);
+  const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
@@ -1238,7 +1238,7 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
   } });
 });
 
-async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false) {
+async function recapFixture(mode: "script" | "card", templateRules: Record<string, unknown> = {}, enforceActiveCards = false, cardAdmissionRequired = false, templateBody = "{task}\n") {
   let source: ProcessSource | null = null;
   const f = await fixture(async () => source, enforceActiveCards);
   const card = {
@@ -1263,7 +1263,7 @@ printf '%s' '${JSON.stringify(result)}'
 
   if (mode === "card") {
     f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, archivedAt: Date.now() }));
-    await writeFile(join(f.repo, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{role} {card}", ...templateRules })}\n---\n{task}\n`);
+    await writeFile(join(f.repo, "brief.md"), `---\n${JSON.stringify({ version: 1, title: "{role} {card}", ...templateRules })}\n---\n${templateBody}`);
     f.git("add", "brief.md");
     f.git("commit", "-m", "Add launch template");
     source = { clonePath: f.repo, branch: "main", commit: f.git("rev-parse", "HEAD"), cardAdmissionRequired };
@@ -1276,6 +1276,53 @@ printf '%s' '${JSON.stringify(result)}'
   ];
   return { ...f, card, setCard, argsFor };
 }
+
+it.each([
+  { grants: "Review {card}.", usePlaceholder: true, missing: false },
+  { grants: undefined, usePlaceholder: true, missing: true },
+  { grants: "", usePlaceholder: true, missing: true },
+  { grants: "  \t", usePlaceholder: true, missing: true },
+  { grants: undefined, usePlaceholder: false, missing: false },
+  { grants: undefined, usePlaceholder: false, missing: false, escaped: true },
+])("reports missing role grants only for opted-in launches ($grants, $usePlaceholder, $escaped)", async ({ grants, usePlaceholder, missing, escaped }) => {
+  const body = "{task}" + (usePlaceholder ? "\n\n## Grants\n{roleGrants}" : escaped ? "\n\n{{roleGrants}}" : "");
+  const f = await recapFixture("card", { roles: { executor: { grants } } }, false, false, body);
+  f.harness.sdk.stub("projects.list", async () => [
+    { id: f.request.projectId, name: "Example" }, { id: "proj_other", name: "Other" },
+  ]);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "getTaskPlan") {
+      return { recapGate: { enabled: false, blocked: false, reason: "off", recapRevision: null, approvedRecapRevision: null } };
+    }
+    if (method === "config.get") throw oldRoleCatalog();
+    return { threadId: "thr_child" };
+  });
+  const request = { ...f.request, args: f.argsFor("executor") };
+  const preview = await f.start({ ...request, dryRun: true });
+  const started = await f.start(request);
+  expect(preview.dryRun).toBe(true);
+  if (!preview.dryRun) throw new Error("Expected a dry run");
+  expect(preview.build.brief.includes("## Grants")).toBe(usePlaceholder && !missing);
+  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({ brief: preview.build.brief }));
+  const cli = await f.harness.behavior.runCli(["report", "--project", f.request.projectId, "--events"]);
+  expect(cli.exitCode).toBe(0);
+  const report = JSON.parse(cli.stdout!);
+  expect(report.events).toEqual([]);
+  if (missing) {
+    const fields = {
+      timestamp: expect.any(String), reasonCode: "role_grants_missing", projectId: f.request.projectId,
+      card: "EXA-1", role: "executor", tier: "standard",
+    };
+    expect(report.roleGrantEvents).toEqual([
+      { ...fields, operation: "start", sourceCommit: started.sourceCommit },
+      { ...fields, operation: "dry-run", sourceCommit: preview.sourceCommit },
+    ]);
+  } else {
+    expect(report).not.toHaveProperty("roleGrantEvents");
+  }
+  expect(await f.report({ projectId: "proj_other", events: true })).not.toHaveProperty("roleGrantEvents");
+  expect(await f.report({ projectId: f.request.projectId })).not.toHaveProperty("roleGrantEvents");
+});
 
 it("starts a staffed Card launch from its bound brief and records the child before attachment", async () => {
   const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true }, true, true);
@@ -1344,7 +1391,7 @@ it("starts a staffed Card launch from its bound brief and records the child befo
 });
 
 it("uses the pace engine only for verified same-ceiling and same-effort profile equivalents", async () => {
-  const f = await recapFixture("card", { roles: { executor: { tiers: ["standard", "alternate"] } } });
+  const f = await recapFixture("card", { roles: { executor: { tiers: ["standard", "alternate"] } } }, false, false, "{task}\n\n{roleGrants}");
   f.policy.modelTiers.alternate = "claude-code/model-alternate";
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
@@ -1383,11 +1430,15 @@ it("uses the pace engine only for verified same-ceiling and same-effort profile 
   };
   await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ code: "no_valid_equivalent" });
   expect(f.mint).not.toHaveBeenCalled();
+  expect(await f.report({ events: true })).not.toHaveProperty("roleGrantEvents");
   staffed.selected.equivalents = [equivalent];
   await expect(f.start(f.request, undefined, true, staffed)).resolves.toMatchObject({
     providerPace: { fallback: { fromProviderId: "codex", toProviderId: "claude-code" } },
   });
   expect(hook).toHaveBeenCalledWith(expect.objectContaining({ actual: { ...equivalent, tier: "alternate" } }));
+  expect((await f.report({ events: true })).roleGrantEvents).toMatchObject([
+    { reasonCode: "role_grants_missing", operation: "start", tier: "alternate" },
+  ]);
 });
 
 const pendingRecap = {
@@ -1763,7 +1814,7 @@ it.each([
 });
 
 it("replays a correlated child after a lost capped settlement without minting a second time", async () => {
-  const f = await recapFixture("card", { requireCardParentRole: true }, true, true);
+  const f = await recapFixture("card", { requireCardParentRole: true }, true, true, "{task}\n\n{roleGrants}");
   let parentRole = "lead";
   f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
     id: f.request.parentThreadId, projectId: f.request.projectId, parentThreadId: "thr_ancestor", environmentId: "env_example",
@@ -1792,6 +1843,7 @@ it("replays a correlated child after a lost capped settlement without minting a 
   expect(call.mock.calls).toHaveLength(readsBeforeReplay);
   expect(f.mint).toHaveBeenCalledTimes(1);
   expect(f.spawn).toHaveBeenCalledTimes(1);
+  expect((await f.report({ events: true })).roleGrantEvents).toHaveLength(1);
   expect(call.mock.calls.filter(([call]) => call.method === "activeCards.reserve.v1")).toHaveLength(1);
   expect(call).not.toHaveBeenCalledWith(expect.objectContaining({ method: "taskThreadsAttach" }));
 });

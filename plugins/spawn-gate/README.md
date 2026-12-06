@@ -196,7 +196,10 @@ bb agent-spawn-gate start --dry-run -- --card EXA-1 --role reviewer --tier stand
 
 See [START-CONTRACT.md](START-CONTRACT.md#card-mode) for the arguments,
 placeholders, rules and refusal codes, and [examples/card/brief.md](examples/card/brief.md)
-for a template.
+for a template. Set `roles.<role>.grants` and use the body-only
+`{roleGrants}` placeholder to include grant text for just the launching role.
+Use `report --project <id> --events` to find successful previews and launches
+whose opted-in template omitted the grants block.
 
 Use `--plan-part "Build > Checks"` to select a section of the current
 approved Work Board plan. Spawn Gate validates it and pins the version in the

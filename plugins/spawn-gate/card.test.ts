@@ -59,6 +59,41 @@ it("renders the template in one pass and drops blocks with empty optional placeh
   expect(build.brief).not.toContain("mid-current");
 });
 
+it("renders only the chosen role's grants with one expansion of fixed fields", async () => {
+  const grant = "Review {card} as {role} under {parent}. Read [the role]({roleFile}) and {processRoot}/guide. Literal {{task}}.";
+  const front = { ...rules, roles: { ...rules.roles, reader: { ...rules.roles.reader, grants: grant }, lead: { grants: "Lead-only grant" } } };
+  const options = { processRoot: "/srv/{card}", readTemplate: async () => template(front, "{task}\n\n## Grants\n{roleGrants}") };
+  const expected = "Read the change\n\n## Grants\nReview EXA-1 as reader under thr_parent. Read [the role](/srv/{card}/docs/roles/reader.md) and /srv/{card}/guide. Literal {task}.\n";
+  const reader = await buildFromCard(context(base, options));
+  expect(reader.build.brief).toBe(expected);
+  expect(reader.missingRoleGrants).toBeUndefined();
+  const alternate = await buildFromCard(context(base, { ...options, tiers: { mid: "claude-code/example-model" } }));
+  expect(alternate.build.brief).toBe(expected);
+  const lead = await buildFromCard(context(["--card", "EXA-1", "--role", "lead", "--tier", "mid", "--effort", "medium", "--task", "Lead it"], options));
+  expect(lead.build.brief).toBe("Lead it\n\n## Grants\nLead-only grant\n");
+});
+
+it.each(["task", "consumers", "boundary", "reason", "dependencies", "tier", "roleGrants", "cardd"])(
+  "refuses an unescaped disallowed grant placeholder %s",
+  name => {
+    expect(() => parseTemplate(template({ ...rules, roles: { reader: { grants: `Do {${name}}` } } }), "t.md"))
+      .toThrow(expect.objectContaining({ reasonCode: "invalid_template", message: expect.stringContaining(`t.md: roles.reader.grants: unknown placeholder {${name}}`) }));
+  },
+);
+
+it("validates the grant type, length, exact role and body-only placeholder", () => {
+  for (const [front, field] of [
+    [{ ...rules, roles: { reader: { grants: 42 } } }, "roles.reader.grants"],
+    [{ ...rules, roles: { reader: { grants: "x".repeat(2001) } } }, "roles.reader.grants"],
+    [{ ...rules, roles: { "*": { grants: "" } } }, "roles.*.grants"],
+    [{ ...rules, title: "{roleGrants}" }, "brief body"],
+  ] as const) {
+    expect(() => parseTemplate(template(front), "t.md"))
+      .toThrow(expect.objectContaining({ reasonCode: "invalid_template", message: expect.stringContaining(field) }));
+  }
+  expect(() => parseTemplate(template({ ...rules, roles: { reader: { grants: "x".repeat(2000) } } }), "t.md")).not.toThrow();
+});
+
 it("applies role, provider, environment and task rules", async () => {
   const lead = ["--card", "EXA-1", "--role", "lead", "--effort", "high", "--task", "Lead it"];
   const reasoned = await buildFromCard(context(["--card", "EXA-1", "--role", "scout", "--tier", "high", "--effort", "high", "--task", "Scout\nmore", "--reason", "Hard case"]));
@@ -201,6 +236,14 @@ it("assigns by canonical task ID and applies B routing only for opted-in plan-pa
   ));
   expect(b.build.brief).toContain("bb work-board plan show EXA-1 --version 3 --section 'Build'\n\n## Routing\nRead the change");
   expect(b.build.brief).not.toContain("Unused boundary");
+  const grantRules = { ...rules, roles: { ...rules.roles, reader: { ...rules.roles.reader, grants: "Review {card}." } } };
+  for (const taskId of ["task_a", "task_b"]) {
+    const { build } = await buildFromCard(context([...base, "--plan-part", "Build"], {
+      ...options, onAssignment: undefined, showCard: async () => planCard(taskId),
+      readTemplate: async () => template(grantRules, "{task}\n\n{roleGrants}"),
+    }));
+    expect(build.brief).toContain("Review EXA-1.");
+  }
   expect(assignments).toEqual([
     { arm: "B", card: "EXA-1", planPartRequested: false },
     { arm: "A", card: "EXA-1", planPartRequested: true },

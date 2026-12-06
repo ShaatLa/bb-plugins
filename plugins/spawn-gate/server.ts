@@ -260,7 +260,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };
-  const start = createStart(bb, mint, policy, revoke, metrics.record, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger);
+  const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger);
   registerWorkBoardOwnerTool(bb, profiles.managerTools);
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.

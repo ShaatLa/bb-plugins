@@ -45,6 +45,11 @@ const experimentEvent = z.object({
   timestamp: z.iso.datetime(), projectId, arm: experimentArm, card: z.string(),
   planPartRequested: z.boolean(), reason: z.string(), childThreadId: z.string().nullable(),
 });
+const roleGrantEvent = z.object({
+  timestamp: z.iso.datetime(), reasonCode: z.literal("role_grants_missing"), projectId,
+  card: z.string(), role: z.string(), tier: z.string(),
+  operation: z.enum(["dry-run", "start"]), sourceCommit: z.string(),
+});
 const reportOutput = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
@@ -56,11 +61,12 @@ const reportOutput = z.object({
   paceNotices: z.array(noticeEvent).optional(),
   overrides: z.array(overrideEvent).optional(),
   paceReadings: z.array(paceReadingEvent).optional(),
+  roleGrantEvents: z.array(roleGrantEvent).optional(),
 });
 
 const reportTag = (projectId?: string) => projectId ? `report:${projectId}` : "report";
 export const reportContract = defineRpcContract({
-  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides and pace notices, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
+  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides, pace notices and missing role grants, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
 });
 
 type ProjectReport = z.infer<typeof projectReport>;
@@ -76,6 +82,7 @@ type MetricDetails = Partial<Pick<RefusalEvent, "parentThreadId" | "card" | "sou
   paceNotice?: z.infer<typeof paceNotice> & { childThreadId: string };
   override?: z.infer<typeof paceOverride>;
 };
+type RoleGrantEvent = z.infer<typeof roleGrantEvent>;
 export type RecordMetric = (projectId: string, operation: Operation, reason: string, details?: MetricDetails) => void;
 
 export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi["storage"]["database"]>) {
@@ -109,7 +116,12 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     timestamp TEXT NOT NULL, projectId TEXT NOT NULL, parentThreadId TEXT, card TEXT, sourceCommit TEXT,
     providers TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS gate_pace_readings_timestamp ON gate_pace_readings(timestamp);`);
+  CREATE INDEX IF NOT EXISTS gate_pace_readings_timestamp ON gate_pace_readings(timestamp);
+  CREATE TABLE IF NOT EXISTS gate_role_grant_events (
+    timestamp TEXT NOT NULL, projectId TEXT NOT NULL, card TEXT NOT NULL, role TEXT NOT NULL,
+    tier TEXT NOT NULL, operation TEXT NOT NULL, sourceCommit TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS gate_role_grant_events_timestamp ON gate_role_grant_events(timestamp);`);
   const key = "metrics-coverage-start";
   let coverageStartedAt = await bb.storage.kv.get<string>(key);
   if (!coverageStartedAt) {
@@ -167,6 +179,12 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     SELECT timestamp, projectId, parentThreadId, card, sourceCommit, providers
     FROM gate_pace_readings WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
     ORDER BY timestamp DESC, rowid DESC`);
+  const insertRoleGrantEvent = db.prepare(`INSERT INTO gate_role_grant_events
+    (timestamp, projectId, card, role, tier, operation, sourceCommit) VALUES (?, ?, ?, ?, ?, ?, ?)`);
+  const selectRoleGrantEvents = db.prepare<[string, string, string | null, string | null], RoleGrantEvent>(`
+    SELECT timestamp, 'role_grants_missing' AS reasonCode, projectId, card, role, tier, operation, sourceCommit
+    FROM gate_role_grant_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    ORDER BY timestamp DESC, rowid DESC`);
   const recordMetric = db.transaction((projectId: string, operation: Operation, reason: string, {
     parentThreadId = null, card = null, sourceCommit = null, stderr = null,
     fallback, override, paceNotice, paceReadings, experiment, childThreadId,
@@ -196,6 +214,14 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       return;
     }
     bb.rpc.experimental_invalidate([reportTag(projectId), reportTag()]);
+  };
+  const recordRoleGrantEvent = ({ projectId, card, role, tier, operation, sourceCommit }: Omit<RoleGrantEvent, "timestamp" | "reasonCode">) => {
+    try {
+      insertRoleGrantEvent.run(new Date().toISOString(), projectId, card, role, tier, operation, sourceCommit);
+      bb.rpc.experimental_invalidate([reportTag(projectId), reportTag()]);
+    } catch {
+      bb.log.warn("Could not record a missing role grants event");
+    }
   };
   const report = async (raw: z.input<typeof reportInput>) => {
     const { projectId, from: requestedFrom, to = new Date().toISOString().slice(0, 10), events } = reportInput.parse(raw);
@@ -232,6 +258,7 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     const overrides = events ? overrideEvents.all(...eventRange) : [];
     const paceReadings = events ? readingEvents.all(...eventRange).map(({ providers, ...event }) =>
       paceReadingEvent.parse({ ...event, providers: JSON.parse(providers) })) : [];
+    const roleGrantEvents = events ? selectRoleGrantEvents.all(...eventRange) : [];
     return {
       from, to, coverageStartedAt, projects: [...projects.values()],
       ...(events ? { events: refusalEvents.all(...eventRange) } : {}),
@@ -240,7 +267,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       ...(paceNotices.length ? { paceNotices } : {}),
       ...(overrides.length ? { overrides } : {}),
       ...(paceReadings.length ? { paceReadings } : {}),
+      ...(roleGrantEvents.length ? { roleGrantEvents } : {}),
     };
   };
-  return { record, report };
+  return { record, recordRoleGrantEvent, report };
 }

@@ -281,7 +281,7 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | `title` | Title template, with the brief placeholders. Whitespace collapses; at most 200 characters. |
 | `roleFile` | Optional clone-relative path with `{role}`. |
 | `parentNotifications` | `auto`, `stuck` (default) or `off`. |
-| `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. |
+| `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
 | `providers.<providerId>` | `roles` that may start it and a forced `permissionMode`. |
 | `taskRoles` | Up to 16 `{pattern, role}`: a case-insensitive JavaScript regular expression on `--task` and the brief file that requires the role. |
 | `quotaLimits.<providerId>` | Percent 1–100. A confirmed weekly reading at or above it refuses the start; unknown readings proceed. |
@@ -301,6 +301,7 @@ own line or below, before the next Markdown heading or configured heading.
 | `{dependencies}` | `- KEY: status` per predecessor, with ` (not done: this work waits on it)` unless Done, or `none` |
 | `{roleFile}` | Absolute path of the role file in the process clone, empty if unset or absent |
 | `{processRoot}` | Absolute path of the process clone |
+| `{roleGrants}` | Body only. Grant text defined on the exact launching role. |
 
 Rendering is a single pass, so argument text is never expanded again. `{{` and
 `}}` are literal braces. Any other `{name}` (a letter or `_`, then letters,
@@ -308,8 +309,23 @@ digits, `_` or `-`) is refused. `{roleFile}` and `{processRoot}` point into the
 live process clone: start reads it only when Project Instructions reports it
 clean at the verified commit, and it can move on afterwards like any process
 document. A blank-line block whose
-`{consumers}`, `{boundary}`, `{reason}` or `{roleFile}` is empty is dropped. No
+`{consumers}`, `{boundary}`, `{reason}`, `{roleFile}` or `{roleGrants}` is empty is dropped. No
 placeholder carries a model ID.
+
+Set `roles.<role>.grants` to a string of up to 2,000 UTF-16 code units.
+Missing, empty or whitespace-only grants drop a block containing `{roleGrants}`.
+The wildcard role cannot define grants, and `{roleGrants}` is invalid in the title.
+Within grants, Spawn Gate expands only `{card}`, `{role}`, `{parent}`,
+`{processRoot}` and `{roleFile}`, once, before inserting the result in the brief.
+Other unescaped placeholder names cause `invalid_template` with the template
+path and role field. Escape literal braces with `{{` and `}}`. Links and
+substituted values are inserted as text.
+
+For a successful preview or newly confirmed Card start using `{roleGrants}`,
+an absent or blank grant records `role_grants_missing`. Find it in
+`roleGrantEvents` with `bb agent-spawn-gate report --project proj_example --events`.
+The event includes the project, card, role, tier, operation and template source
+commit. The preview or launch proceeds and the event carries no brief content.
 
 The build sets `spawn.tier`, `reasoningLevel`, `title`, `parentNotifications`,
 `permissionMode` (the argument or the provider's forced mode) and the

@@ -17,6 +17,7 @@ const role = z.object({
   worktree: z.boolean().optional(),
   tiers: z.array(z.string().regex(/^[a-z][a-z0-9-]{0,31}(?::[a-z0-9_-]{1,32})?$/, "Use <tier> or <tier>:<effort>")).max(64).optional(),
   aboveTiers: z.array(tierName).max(64).optional(),
+  grants: z.string().max(2_000).optional(),
   requiredSections: z.array(z.string().trim().min(1).max(200)).max(16).optional(),
 }).strict();
 const frontMatter = z.object({
@@ -33,8 +34,9 @@ const frontMatter = z.object({
 // Own keys only: a role or provider may be named like an Object.prototype member.
 const own = <T>(record: Record<string, T> | undefined, key: string) => record && Object.hasOwn(record, key) ? record[key] : undefined;
 
-const placeholders = new Set(["card", "role", "tier", "Tier", "tierLevel", "effort", "parent", "task", "consumers", "boundary", "reason", "dependencies", "roleFile", "processRoot"]);
-const optional = new Set(["consumers", "boundary", "reason", "roleFile"]);
+const placeholders = new Set(["card", "role", "tier", "Tier", "tierLevel", "effort", "parent", "task", "consumers", "boundary", "reason", "dependencies", "roleFile", "processRoot", "roleGrants"]);
+const optional = new Set(["consumers", "boundary", "reason", "roleFile", "roleGrants"]);
+const grantPlaceholders = new Set(["card", "role", "parent", "processRoot", "roleFile"]);
 // Any identifier-shaped name is a placeholder, so a misspelt one is refused rather than left literal.
 const token = /\{\{|\}\}|\{([A-Za-z_][A-Za-z0-9_-]*)\}/g;
 
@@ -47,9 +49,17 @@ export function parseTemplate(text: string, path: string) {
   try { json = JSON.parse(lines.slice(1, end).join("\n")); } catch (error) { throw invalid(`the front matter is not JSON (${(error as Error).message})`); }
   const parsed = frontMatter.safeParse(json);
   if (!parsed.success) throw invalid(parsed.error.issues.map(issue => `${issue.path.join(".") || "front matter"}: ${issue.message}`).join("; "));
+  for (const [role, { grants }] of Object.entries(parsed.data.roles ?? {})) {
+    if (grants === undefined) continue;
+    if (role === "*") throw invalid('roles.*.grants: grants require an exact role');
+    const unknown = [...grants.matchAll(token)].find(([, name]) => name && !grantPlaceholders.has(name));
+    if (unknown) throw invalid(`roles.${role}.grants: unknown placeholder ${unknown[0]}; write {{ and }} for literal braces`);
+  }
   const body = lines.slice(end + 1).join("\n");
   for (const [field, template] of [["title", parsed.data.title], ["template", body]]) {
-    const unknown = [...template.matchAll(token)].map(match => match[1]).find(name => name && !placeholders.has(name));
+    const names = [...template.matchAll(token)].map(match => match[1]);
+    if (field === "title" && names.includes("roleGrants")) throw invalid("{roleGrants} is only allowed in the brief body");
+    const unknown = names.find(name => name && !placeholders.has(name));
     if (unknown) throw invalid(`unknown placeholder {${unknown}} in the ${field}; write {{ and }} for literal braces`);
   }
   if (!body.trim()) throw invalid("the brief template after the front matter is empty");
@@ -237,6 +247,10 @@ export async function buildFromCard(context: CardContext) {
     dependencies: blockers.length ? blockers.map(item => `- ${item.key}: ${item.status}${item.status === "done" ? "" : " (not done: this work waits on it)"}`).join("\n") : "none",
     roleFile, processRoot: context.processRoot,
   };
+  const grants = own(rules.roles, args.role)?.grants;
+  values.roleGrants = grants?.trim() ? fill(grants, values) : "";
+  const missingRoleGrants = !grants?.trim() && [...body.matchAll(token)].some(([, name]) => name === "roleGrants")
+    ? { card: card.task.key, role: args.role, tier: args.tier } : undefined;
   const title = fill(rules.title, { ...values, task: args.task.split("\n", 1)[0] }).replace(/\s+/g, " ").trim().slice(0, 200);
   const rendered = renderBrief(body, values);
   const extra = planTask ?? reference;
@@ -248,6 +262,7 @@ export async function buildFromCard(context: CardContext) {
     aboveDefault: above,
     tierExplicitlyAllowed: !!roleRules.tiers,
     quotaLimit: own(rules.quotaLimits, providerId),
+    missingRoleGrants,
     build: {
       version: 1 as const,
       brief,

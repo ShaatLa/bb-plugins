@@ -13,7 +13,7 @@ import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { approvedVersion, buildFromCard, parseTemplate, referenceForPart } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
-import type { RecordMetric } from "./metrics";
+import type { createMetrics } from "./metrics";
 import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
@@ -168,7 +168,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, record: RecordMetric, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -274,6 +274,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         request.args = staffingArgs(binding, card.task.key, staffedTier, staffed.selected.primary.effort);
       }
       let sourceBranch: string, build: Build, quotaLimit: number | undefined;
+      let missingRoleGrants: Awaited<ReturnType<typeof buildFromCard>>["missingRoleGrants"];
       if (rules.method === "card") {
         if (!source || !rules.templateFile) throw new StartRefusal("invalid_builder_config", "Card mode reads templateFile from the Project Instructions clone. Enable Project Instructions for this project and set templateFile.");
         if (!Object.keys(rules.modelTiers).length) throw new StartRefusal("invalid_builder_config", "Card mode needs model tiers. Set them with bb agent-spawn-gate config set modelTiers.<tier> <providerId>/<modelId>.");
@@ -317,6 +318,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (!validated.success) throw new StartRefusal("invalid_builder_output", validated.error.message);
         build = validated.data;
         quotaLimit = card.quotaLimit;
+        missingRoleGrants = card.missingRoleGrants;
       } else {
         const separator = request.args.indexOf("--");
         const explicitCard = request.args.slice(0, separator < 0 ? undefined : separator)
@@ -528,6 +530,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           if (staffed && alternate) {
             actualTier = alternate.tier;
             quotaLimit = alternate.card.quotaLimit;
+            missingRoleGrants = alternate.card.missingRoleGrants;
             build.brief = alternate.card.build.brief;
             build.spawn.title = alternate.card.build.spawn.title;
             build.spawn.permissionMode = buildSchema.parse(alternate.card.build).spawn.permissionMode;
@@ -549,8 +552,14 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,
         ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
         ...(experiment ? { experimentArm: experiment.arm } : {}) };
+      const recordMissingRoleGrants = () => {
+        if (missingRoleGrants) recordRoleGrantEvent({
+          ...missingRoleGrants, projectId: request.projectId, operation: mode, sourceCommit: common.sourceCommit,
+        });
+      };
       if (request.dryRun) {
         if (cardScope && refreshCard) await activeCards.inspect(cardScope, signal, refreshCard);
+        recordMissingRoleGrants();
         return { dryRun: true as const, ...common, build };
       }
       try {
@@ -643,6 +652,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         } else revoke(admission.token);
         throw error;
       }
+      recordMissingRoleGrants();
       if (attemptId && !ledger?.recordChild(attemptId, threadId)) throw new Error("Could not save active card child");
       if (staffed) staffed.hooks.child(threadId);
       let result: z.infer<typeof attachmentResult> | undefined;
