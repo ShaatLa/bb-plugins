@@ -3,6 +3,8 @@ import { useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import type { rpcContract } from "./server";
 import { Button } from "./components/ui/button";
+import { Icon } from "./components/ui/icon";
+import { ManagerThreadChooser, managerThreadTitle } from "./manager-thread-chooser";
 import { Input } from "./components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
@@ -15,7 +17,6 @@ type SDK = ReturnType<typeof useSdk>;
 type Models = Awaited<ReturnType<SDK["providers"]["models"]>>["models"];
 type Option = { value: string; label: string };
 const ADD = ":add";
-const NONE = ":none";
 const emptyTuple: Tuple = { providerId: "", modelId: "", effort: "" };
 const emptyProfile: Profile = { label: "", heavy: false, primary: emptyTuple, equivalents: [] };
 const errorText = (error: unknown) => error instanceof Error ? error.message : String(error);
@@ -39,40 +40,37 @@ function ManagerSetting({ projectId }: { projectId: string }) {
   const rpc = useRpc<typeof rpcContract>();
   const sdk = useSdk();
   const [value, setValue] = useState("");
-  const [threads, setThreads] = useState<Option[]>();
+  const [named, setNamed] = useState<{ id: string; title: string }>();
+  const [open, setOpen] = useState(false);
   const [busy, setBusy] = useState(true);
   const [notice, setNotice] = useState("");
   const [error, setError] = useState("");
   useEffect(() => {
-    const abort = new AbortController();
-    async function listThreads() {
-      const options = new Map<string, Option>();
-      const limit = 100;
-      for (let offset = 0; !abort.signal.aborted; offset += limit) {
-        const page = await sdk.threads.list({ projectId, archived: false, offset, limit, signal: abort.signal });
-        for (const thread of page) {
-          if (thread.archivedAt == null && thread.deletedAt == null && thread.visibility !== "hidden" && thread.status !== "stopping") {
-            options.set(thread.id, { value: thread.id, label: thread.title || thread.titleFallback || thread.id });
-          }
-        }
-        if (page.length < limit) return [...options.values()];
-      }
-      return [];
-    }
-    void Promise.all([rpc.call("config.get", { projectId, key: "catalogManagerThreadId" }), listThreads()]).then(
-      ([result, options]) => {
-        if (abort.signal.aborted) return;
+    let current = true;
+    void rpc.call("config.get", { projectId, key: "catalogManagerThreadId" }).then(
+      result => {
+        if (!current) return;
         setValue(result.catalogManagerThreadId ?? "");
-        setThreads(options);
         setBusy(false);
       },
-      error => { if (!abort.signal.aborted) setError(errorText(error)); },
+      error => { if (current) setError(errorText(error)); },
     );
-    return () => abort.abort();
-  }, [projectId, rpc, sdk]);
+    return () => { current = false; };
+  }, [projectId, rpc]);
 
-  async function change(choice: string) {
-    const next = choice === NONE ? "" : choice;
+  const namedId = named?.id;
+  useEffect(() => {
+    if (!value || namedId === value) return;
+    const abort = new AbortController();
+    void sdk.threads.list({ projectId, threadIds: [value], limit: 1, signal: abort.signal }).then(threads => {
+      const thread = threads.find(thread => thread.id === value && thread.projectId === projectId);
+      if (thread && !abort.signal.aborted) setNamed({ id: value, title: managerThreadTitle(thread) });
+    }, () => {});
+    return () => abort.abort();
+  }, [namedId, projectId, sdk, value]);
+
+  async function change(next: string, title: string) {
+    setOpen(false);
     if (busy || next === value) return;
     setBusy(true);
     setError("");
@@ -80,6 +78,7 @@ function ManagerSetting({ projectId }: { projectId: string }) {
     try {
       await rpc.call("config.set", { projectId, key: "catalogManagerThreadId", value: next });
       setValue(next);
+      setNamed(next ? { id: next, title } : undefined);
       setNotice("Manager saved.");
     } catch (error) {
       setError(errorText(error));
@@ -89,11 +88,18 @@ function ManagerSetting({ projectId }: { projectId: string }) {
     }
   }
 
+  const title = value ? (named?.id === value ? named.title : value) : "No manager";
   return <>
     <SettingsWithControl label="Project catalog manager">
-      <Picker label="Project catalog manager" value={value || NONE} options={[{ value: NONE, label: "No manager" }, ...(threads ?? [])]}
-        disabled={busy} onChange={choice => void change(choice)} />
+      <Button type="button" size="sm" variant="outline" aria-label="Project catalog manager" aria-haspopup="dialog"
+        disabled={busy} onClick={() => setOpen(true)}
+        className="h-8 min-w-0 max-w-56 justify-between gap-2 overflow-hidden border-input px-2.5 font-normal">
+        <span title={title} className="min-w-0 truncate">{title}</span>
+        <Icon name="ChevronDown" className="size-4 shrink-0 text-muted-foreground" />
+      </Button>
     </SettingsWithControl>
+    {open && <ManagerThreadChooser projectId={projectId} current={value}
+      onClose={() => setOpen(false)} onPick={(id, name) => void change(id, name)} />}
     {error ? <p role="alert" className="text-xs text-destructive">{error}</p>
       : notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
   </>;
