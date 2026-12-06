@@ -10,7 +10,7 @@ import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
 import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, capacityFor, deviceList, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
+import { apply, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
 import { inputs, parseObserverEvents, parseRemoteHosts, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
@@ -456,6 +456,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         if (asked && asked !== own) return invalid(`hostId ${String(asked)} is not where this ${method} runs (${own}); omit hostId${method === "acquire" ? ", or pass spill to allow another machine" : ""}`);
         p.hostId = own;
       }
+      // Only this server's own queue serves local-model leases: any other host id is a typed answer, not an error.
+      if (method === "localModelReadiness") return p.hostId !== localHostId ? { ok: true, data: { state: "not_ready", reasonCode: "unknown_host" } } : localModelReadiness(state, { now: runtime.now(), settings }, p.hostId, p.device);
       if (p.hostId && p.hostId !== localHostId && !Object.hasOwn(settings.hosts, p.hostId)) return invalid(`Slots leases only on the BB server host (${localHostId}) and machines listed in the remoteHosts setting`);
       // The startup host list is bounded by deadline(); the first settings read waits for it.
       if (method === "settingsRead" || method === "config") await hostsReady;
@@ -611,7 +613,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),

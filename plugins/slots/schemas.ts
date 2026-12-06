@@ -38,6 +38,8 @@ const clockRecord = z.object({ result: z.enum(CLOCK_RESULTS), stepState: z.enum(
 const needs = z.array(z.string().regex(/^[a-z0-9-]+$/).max(64)).max(64);
 export const parseObserverEvents = (value: string): ObserverEvent[] => [...new Set(observerEventsSchema.parse(value).split(",").map(name => name.trim()).filter(Boolean))] as ObserverEvent[];
 export const inputs = {
+  // Exact, case-sensitive acquire values: no trimming, no default host.
+  localModelReadiness: z.object({ hostId: z.string().min(1).max(200), device: z.string().min(1).max(200) }).strict(),
   settingsRead: z.object({}).strict(),
   settingsWrite: z.object({ values: z.partialRecord(z.enum(SETTING_KEYS), z.union([z.number(), z.string()])).optional(), unset: z.array(z.enum(SETTING_KEYS)).optional() }).strict(),
   config: z.object({ operation: z.enum(["show", "get", "set", "unset"]).default("show"), key: z.enum(SETTING_KEYS).optional(), value: z.union([z.number(), z.string()]).optional() }).strict(),
@@ -74,7 +76,7 @@ export const rpcContract = defineRpcContract({
   "config.set": { input: z.object({ projectId: id, key: z.literal("placement"), value: z.enum(["auto", "local"]) }).strict(), output: z.object({ placement: z.enum(["auto", "local"]) }) },
   config: method("config"), settingsRead: method("settingsRead"), settingsWrite: method("settingsWrite"),
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
-  gate: method("gate"), status: method("status"), transfer: method("transfer"), port: method("port"),
+  gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
   prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"),
   clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"),
 });

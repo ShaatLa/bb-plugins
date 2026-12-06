@@ -84,7 +84,7 @@ local-models registers (for example `M1`, the prefix of an `M1/...` model id)
 has its own local-model slot. Without `--device` the first free registered
 device is granted, then this Mac; `--device M1` pins that device and
 `--device local` pins this Mac. The grant prints the device (`local-model M1`,
-no name = this Mac): run your model there, or pin the device you need. A holder may reuse its lease for
+no name = this Mac): run your model there, or pin the device you need. To only check whether a device would be granted now, without queueing, run `bb slots local-model-readiness --host <server-host-id> --device <name|local>`; it prints `ready` or `not_ready: <reason>` (`queued_ahead`, `capacity`, `gate_closed`, `heavy_drain`, `manual_grant`, `unknown_device`, `unknown_host`) and exits 0 for both. It books nothing and is a hint: the real lease is still taken by `request` or `acquire`. A holder may reuse its lease for
 nested, sequential or concurrent runs without another gate check. Signal the
 process group to cancel. `bb slots request --wait` timeout exits 75 and keeps
 the request queued until canceled or the thread ends; rerun the same command

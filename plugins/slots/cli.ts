@@ -5,7 +5,7 @@ import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type Pl
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
-import type { PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
+import type { LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
 import { LOCAL_OVERRIDE_REASONS, presenceText, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
@@ -28,6 +28,10 @@ function humanOutput(method: string, data: unknown): string {
     case "observer": {
       const view = data as ObserverView;
       return `Observer ${view.threadId ? `${view.threadId} · ${line(view.title ?? view.threadId)}` : "none"} · events: ${view.events.join(", ") || "none"}`;
+    }
+    case "localModelReadiness": {
+      const { state, reasonCode } = data as LocalModelReadiness;
+      return state === "ready" ? "ready" : `not_ready: ${reasonCode}`;
     }
     case "gate": {
       const { passed, gate, thresholds } = data as GateOutcome & { thresholds: Record<string, HostSettings> };
@@ -397,6 +401,9 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         if (until !== undefined && (!/^\d{4}-\d\d-\d\dT/.test(i.options.until!) || !Number.isFinite(until))) return renderResult("placement", { ok: false, error: { code: "invalid-input", message: "until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z" } }, !!i.options.json);
         return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}) }, c, false), !!i.options.json);
       } }),
+    "local-model-readiness": cliCommand({ summary: "Read-only check: would Slots grant a new local-model lease on this exact device now? Prints ready or not_ready with a reason; both exit 0", options: { json,
+        host: { type: "string", required: true, description: "BB server host id that serves the local-model queue" }, device: { type: "string", required: true, description: "Registered device name or `local`, exactly as acquire takes it" } },
+      async run(i, c) { return renderResult("localModelReadiness", await call("localModelReadiness", { hostId: i.options.host, device: i.options.device }, c, false), !!i.options.json); } }),
     log: cliCommand({ summary: "Read audit JSONL (retained 14 days)", options: { json, since: { type: "string", description: "Duration (2h) or ISO UTC time" }, limit: { type: "integer", min: 1, max: 1000, description: "Maximum events (1–1000, default 100)" } },
       async run(i,c) { return renderResult("log", await call("log", { ...(i.options.since ? { since: parseSince(i.options.since, Date.now()) } : {}), ...(i.options.limit !== undefined ? { limit: i.options.limit } : {}) },c,false), !!i.options.json); } }),
   } }));

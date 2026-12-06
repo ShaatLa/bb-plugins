@@ -82,6 +82,7 @@ bb slots done <use-id>
 bb slots request --pool heavy --job "full test suite" --est 35m --wait --timeout 30m
 bb slots request --pool local-model --device M1 --job "summarize logs" --est 5m --wait
 bb slots gate
+bb slots local-model-readiness --host <server-host-id> --device <device|local> [--json]
 bb slots heartbeat
 bb slots config [show | set <key> <value> | unset <key>] [--json]
 bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest] [--json]
@@ -340,7 +341,26 @@ this Mac, because its command runs here. An
 unregistered name is refused. Unregistering keeps that device's live leases;
 requests pinned to it wait until it returns. Queue order is per device: an
 earlier unpinned request can take `M1` while a later `M1`-pinned one waits even
-though this Mac is free. `status` lists one local-model entry per device. The RPC is not an agent tool or CLI command:
+though this Mac is free. `status` lists one local-model entry per device.
+
+**Local-model readiness.** `localModelReadiness` (RPC, for other plugins) and
+`bb slots local-model-readiness --host <id> --device <device>` answer, read-only,
+whether Slots would grant a new `local-model` lease on exactly that device right
+now. The input is `{hostId, device}`, both required and exact: `hostId` is the
+BB server host that serves the queue and `device` is a registered name or `local`,
+as `acquire` takes it. The answer is the usual envelope with
+`{state: "ready", reasonCode: null}` or `{state: "not_ready", reasonCode}`; both
+exit 0 in the CLI. Reason codes: `unknown_host` (not the server host, including
+a remote machine), `unknown_device`, `manual_grant`, `queued_ahead` (waiting
+requests, including ones without a device, would take the slot first),
+`capacity`, `gate_closed` and `heavy_drain` (heavy jobs on the model's machine
+must finish first). It runs the same grant pass as a real request on a throwaway copy
+of the queue, so it books nothing, queues nothing and writes no audit or
+notification. It is a hint only: the model's provider still takes the real lease
+when it starts, and the answer can change before then. Malformed input is an
+error. The RPC is not an agent tool.
+
+The `devices` RPC is not an agent tool or CLI command:
 
 ```json
 {"devices": [{"name": "M1", "capacity": 1}]}

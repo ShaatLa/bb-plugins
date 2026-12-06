@@ -1491,3 +1491,38 @@ it("serves the service pool on this Mac only: no machine check, a port, capacity
   expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("Queued request dropped") })] }));
   expect(await service("b")).toMatchObject({ ok: false, error: { code: "capacity" } });
 });
+
+it("answers local-model readiness over RPC and CLI without touching state, and is not an agent tool", async () => {
+  const h = await setup();
+  const rpc = (params: unknown) => h.harness.behavior.callRpc("localModelReadiness", params);
+  const ready = { ok: true, data: { state: "ready", reasonCode: null } };
+  const not = (reasonCode: string) => ({ ok: true, data: { state: "not_ready", reasonCode } });
+  await h.harness.behavior.callRpc("devices", { devices: [{ name: "M1" }] });
+  await h.configure({ remoteHosts: "host_example=1" });
+  // strict, exact input: both fields required, nothing extra, no trimming or defaults
+  for (const bad of [{}, { hostId: "local" }, { device: "M1" }, { hostId: "", device: "M1" }, { hostId: "local", device: "" }, { hostId: "local", device: "M1", threadId: "a" }, { hostId: "local", device: 1 }])
+    await expect(rpc(bad)).rejects.toThrow();
+  const before = { state: await readFile(join(h.path, "state.json"), "utf8"), view: await h.view(), files: await readdir(h.path), notices: h.send.mock.calls.length };
+  expect(await rpc({ hostId: "local", device: "M1" })).toStrictEqual(ready); // free registered device, simulated grant included
+  expect(await rpc({ hostId: "local", device: "M9" })).toStrictEqual(not("unknown_device"));
+  expect(await rpc({ hostId: "local", device: " M1" })).toStrictEqual(not("unknown_device"));
+  expect(await rpc({ hostId: "local", device: "local" })).toStrictEqual(not("gate_closed")); // no machine reading yet
+  expect(await rpc({ hostId: "host_example", device: "M1" })).toStrictEqual(not("unknown_host")); // a machine in remoteHosts does not serve this queue
+  expect(await rpc({ hostId: "host_unlisted", device: "M1" })).toStrictEqual(not("unknown_host"));
+  expect(await rpc({ hostId: "host_unlisted", device: "M9" })).toStrictEqual(not("unknown_host")); // host precedes device
+  expect({ state: await readFile(join(h.path, "state.json"), "utf8"), view: await h.view(), files: await readdir(h.path), notices: h.send.mock.calls.length }).toEqual(before);
+  // CLI: both flags required, both answers exit 0, JSON is the usual envelope
+  const cli = (...args: string[]) => h.harness.behavior.runCli(["local-model-readiness", ...args]);
+  const json = await cli("--host", "local", "--device", "M1", "--json");
+  expect(json.exitCode).toBe(0); expect(JSON.parse(json.stdout)).toStrictEqual(ready);
+  expect(await cli("--host", "local", "--device", "M1")).toMatchObject({ exitCode: 0, stdout: "ready" });
+  expect(await cli("--host", "local", "--device", "M9")).toMatchObject({ exitCode: 0, stdout: "not_ready: unknown_device" });
+  const missing = await cli("--host", "local").then(r => r.exitCode, () => "rejected");
+  expect(missing).not.toBe(0);
+  // manual mode and an agent tool that does not exist
+  await h.configure({ grantMode: "manual" });
+  expect(await rpc({ hostId: "local", device: "M1" })).toStrictEqual(not("manual_grant"));
+  expect(await rpc({ hostId: "local", device: "M9" })).toStrictEqual(not("unknown_device")); // device precedes mode
+  await expect(h.harness.behavior.callAgentTool("slots_localModelReadiness", {})).rejects.toThrow();
+  const admin = await h.invoke("settingsRead", {}); expect(admin.ok).toBe(true);
+});

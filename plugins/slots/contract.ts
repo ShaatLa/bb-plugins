@@ -308,7 +308,15 @@ export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
 export interface SettingsFormView { values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
 export interface SettingView { key: SettingKey; value: number | string; default: number | string; max?: number; set: boolean }
+/** Why Slots would not grant a new local-model lease on the device now. */
+export const NOT_READY_REASONS = ["unknown_host", "unknown_device", "manual_grant", "queued_ahead", "capacity", "gate_closed", "heavy_drain"] as const;
+export type NotReadyReason = (typeof NOT_READY_REASONS)[number];
+export type LocalModelReadiness = { state: "ready"; reasonCode: null } | { state: "not_ready"; reasonCode: NotReadyReason };
+/** Internal reason of a refused grant; the public error keeps its code and message. */
+export type DenyReason = "capacity" | "heavy_drain" | "gate_closed";
+export type ProbeOutcome = { ready: true } | { ready: false; reason: DenyReason | "unknown_device" | "manual_grant" };
 export interface RpcMethods {
+  localModelReadiness: { input: { hostId: string; device: string }; output: Result<LocalModelReadiness> };
   settingsRead: { input: Record<string, never>; output: Result<SettingsFormView> };
   config: { input: { operation?: "show" | "get" | "set" | "unset"; key?: SettingKey; value?: number | string }; output: Result<SettingsFormView | SettingView> };
   settingsWrite: { input: { values?: Partial<SettingValues>; unset?: SettingKey[] }; output: Result<SettingsFormView> };
@@ -367,12 +375,13 @@ export type Input =
   | ({ type: "clockConfirm" } & RpcMethods["clockConfirm"]["input"])
   | ({ type: "clockRelease" } & RpcMethods["clockRelease"]["input"])
   | { type: "digest"; hostId: string; events: AuditEvent[] }
+  | { type: "localModelProbe"; hostId: string; device: string }
   | { type: "tick" } | { type: "restored" };
 export type NotificationMessage = { title: string; lines: { label?: string; value: string }[]; hint?: string };
 export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string } } & NotificationMessage) |
   { type: "audit"; event: AuditEvent };
 export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | RequestOutcome | ReleaseOutcome | HeartbeatOutcome | GateOutcome |
-  Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | ClockBeginOutcome | { kind: "stepping" } | { kind: "refused"; reason: string } | null;
+  Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | ClockBeginOutcome | { kind: "stepping" } | { kind: "refused"; reason: string } | ProbeOutcome | null;
 /**
  * `away`: machines whose presence probe in this sampler tick read away, with the probe's start on `clock`
  * (monotonic). Only a `tick` grants above the base heavy capacity, one slot per machine, on a sample at most 5 s old.

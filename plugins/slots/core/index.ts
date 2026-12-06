@@ -6,7 +6,7 @@ import {
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
-  type StatusSnapshot, type Transition,
+  type StatusSnapshot, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
 } from "../contract.js";
 
 const SERVICE_OFF = "The service pool is off (serviceCapacity 0); ask the manager to turn it on";
@@ -243,6 +243,24 @@ export function statusSnapshot(state: State, ctx: Context, hostId?: string | str
   });
 }
 
+/** Whether Slots would grant a new local-model lease on exactly this device now. Never persists or notifies: callers use only the result. */
+export function localModelReadiness(state: State, ctx: Context, hostId: string, device: string): Result<LocalModelReadiness> {
+  const probe = (from: State) => apply(from, { type: "localModelProbe", hostId, device }, ctx).result;
+  const first = probe(state);
+  if (!first.ok) return first;
+  const ready: LocalModelReadiness = { state: "ready", reasonCode: null };
+  const outcome = first.data as ProbeOutcome;
+  if (outcome.ready) return { ok: true, data: ready };
+  if (outcome.reason !== "unknown_device" && outcome.reason !== "manual_grant") {
+    // Same pass without the queue: a grant now means requests ahead would take the slot first.
+    const alone = probe({ ...state, requests: [] });
+    if (!alone.ok) return alone;
+    const next = alone.data as ProbeOutcome;
+    return { ok: true, data: next.ready ? { state: "not_ready", reasonCode: "queued_ahead" } : { state: "not_ready", reasonCode: next.reason as DenyReason } };
+  }
+  return { ok: true, data: { state: "not_ready", reasonCode: outcome.reason } };
+}
+
 const ownedOrHeld = (lease: Lease, threadId: string) => lease.ownerThreadId === threadId || lease.holderThreadId === threadId;
 const optedIn = (lease: Lease) => lease.explicitHost || lease.uses?.some(use => use.job !== undefined);
 
@@ -387,40 +405,41 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     clockAudit(hostId, hold.threadId, hold.useId, { result: "unconfirmed", token: hold.token, detail },
       `New heavy work skips \`${hostId}\` until a \`slots-run --check-docker-clock\` run closes token \`${hold.token}\` in its VM. If that VM is gone, check by hand, then \`bb slots clock release --host ${hostId} --reason "…"\`.`);
   };
-  const grant = (requestId: string, manual: boolean): Result<Lease> => {
+  const grant = (requestId: string, manual: boolean): Result<Lease> | { ok: false; error: SlotsError; reason: DenyReason } => {
     const request = state.requests.find(r => r.id === requestId);
     if (!request) return { ok: false, error: { code: "not-found", message: "Request not found" } };
     const { pool } = request;
-    let failure: SlotsError | null = null;
+    let failure: SlotsError | null = null, why: DenyReason = "capacity";
+    const deny = (reason: DenyReason, code: SlotsError["code"], message: string, readings?: SlotsError["readings"]) => { failure = { code, message, ...(readings ? { readings } : {}) }; why = reason; };
     let hostId = request.hostId, device: string | undefined, index = 0;
     // An unpinned local-model request takes the first free registered device, then this Mac; a spilled heavy one its own host, then other machines.
     for ({ hostId, device } of candidates(request)) {
       if (request.targetOriginHostId && (!targetAvailable(hostId) || !supportsTools(hostId, request.needs))) {
-        failure = { code: "capacity", message: "Selected host is unavailable or lacks the required tools" };
+        deny("capacity", "capacity", "Selected host is unavailable or lacks the required tools");
         continue;
       }
       if (pool === "heavy" && state.leases.some(lease => same(lease, hostId, pool, device) &&
         ownedOrHeld(lease, request.threadId) && (request.targetOriginHostId || optedIn(lease)))) {
-        failure = { code: "capacity", message: "Thread already has a heavy slot on this host" };
+        deny("capacity", "capacity", "Thread already has a heavy slot on this host");
         continue;
       }
       const machine = pool === "local-model" ? modelHost(hostId, device, ctx.settings) : hostId;
-      if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { failure = { code: "capacity", message: "Local model queued on this machine" }; continue; }
-      if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { failure = { code: "capacity", message: "Waiting for heavy jobs to finish" }; continue; }
-      if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { failure = { code: "capacity", message: "Docker health hold" }; continue; }
+      if (pool === "heavy" && blockedDevice(state, hostId, ctx.settings)) { deny("capacity", "capacity", "Local model queued on this machine"); continue; }
+      if (pool === "local-model" && machine && state.leases.filter(l => l.pool === "heavy" && l.hostId === machine).length > (settingsFor(ctx.settings, machine).withModel ?? settingsFor(ctx.settings, machine).capacities.heavy)) { deny("heavy_drain", "capacity", "Waiting for heavy jobs to finish"); continue; }
+      if (pool === "heavy" && dockerHeld(state.hosts[hostId])) { deny("capacity", "capacity", "Docker health hold"); continue; }
       const hold = pool === "heavy" ? state.hosts[hostId]?.clockHold : undefined;
       // A caller targeting its own host skips the remote probe and cannot clear an unconfirmed hold.
       const checksRemoteClock = request.clockCheck && request.targetOriginHostId !== hostId;
-      if (hold && !(hold.state === "unconfirmed" && checksRemoteClock)) { failure = { code: "capacity", message: "Docker clock check in progress" }; continue; }
+      if (hold && !(hold.state === "unconfirmed" && checksRemoteClock)) { deny("capacity", "capacity", "Docker clock check in progress"); continue; }
       const gate = host(hostId).gate;
       if (request.targetOriginHostId && hostId !== ctx.settings.primaryHostId &&
         (!gate.latest || ctx.now - gate.latest.at > REMOTE_READING_MS)) {
-        failure = { code: "gate-closed", message: "Selected host is waiting for a fresh machine check" };
+        deny("gate_closed", "gate-closed", "Selected host is waiting for a fresh machine check");
         continue;
       }
       // This Mac's readings say nothing about another device, so a registered device has no machine check.
       if (device === undefined && !poolGateOpen(gate, settingsFor(ctx.settings, hostId), pool, manual, ctx.now, freshAway(hostId))) {
-        failure = { code: "gate-closed", message: "Host gate is closed", ...(gate.latest ? { readings: gate.latest } : {}) }; continue;
+        deny("gate_closed", "gate-closed", "Host gate is closed", gate.latest ?? undefined); continue;
       }
       const capacity = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now);
       const leases = state.leases.filter(l => same(l, hostId, pool, device));
@@ -432,9 +451,9 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         const away = capacityFor(state, hostId, pool, ctx.settings, device, ctx.now, true);
         if (leases.length < away) { extra.add(hostId); failure = null; break; }
       }
-      failure = { code: "capacity", message: "Pool is at capacity" };
+      deny("capacity", "capacity", "Pool is at capacity");
     }
-    if (failure) return { ok: false, error: failure };
+    if (failure) return { ok: false, error: failure, reason: why };
     const originHostId = request.targetOriginHostId ?? request.hostId;
     const lease: Lease = { id: `lease-${state.nextId++}`, requestId, hostId, pool, slotIndex: index,
       ownerThreadId: request.threadId, holderThreadId: request.threadId, job: request.job, estMs: request.estMs,
@@ -789,6 +808,19 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         delete h.clockHold;
         clockAudit(hostId, input.threadId, input.useId, { result: "confirmed", token: input.token, detail: `closed in the VM by ${input.useId}` });
       }
+      break;
+    }
+    // Read-only readiness: a hypothetical normal-priority acquire on this device runs through the same pass as a real one; the caller discards the state and effects.
+    case "localModelProbe": {
+      const { hostId, device } = input;
+      if (device !== THIS_MAC && !registered(hostId).includes(device)) { data = { ready: false, reason: "unknown_device" }; break; }
+      if (settingsFor(ctx.settings, hostId).grantMode !== "auto") { data = { ready: false, reason: "manual_grant" }; break; }
+      const id = `req-${state.nextId++}`;
+      state.requests.push({ id, hostId, pool: "local-model", threadId: "\0readiness-probe", job: "readiness probe", estMs: 1, priority: "normal", createdAt: ctx.now, device });
+      schedule();
+      if (state.leases.some(l => l.requestId === id)) { data = { ready: true }; break; }
+      const denied = grant(id, false);
+      data = denied.ok ? { ready: true } : { ready: false, reason: "reason" in denied ? denied.reason : "capacity" };
       break;
     }
     case "digest": {
