@@ -11,7 +11,7 @@ import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
 import { computeOccupancy, readWorkFacts } from "./occupancy";
 import { searchAttentionMarker } from "../steer";
-import { bindReservation, expireReservation, getLimit, listAudit, listProcessCards, recordAudit, resolveUnknown, setOverage, setProcessCard, slotMarker, writeLimit } from "./store";
+import { bindReservation, expireReservation, getLimit, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -50,7 +50,6 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         holders: occupancy.holders.map((holder) => ({ ...holder, ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: await enablement(bb, store, projectId),
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
-        processCards: listProcessCards(db, projectId),
         audit: listAudit(db, projectId, 20),
       };
     },
@@ -84,18 +83,6 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
         if (limit === null || (result.before !== null && limit > result.before) || result.before === null) wakeQueues(bb, store);
       }
       return { status: "saved" as const, limit: result.limit, revision: result.revision };
-    },
-    /** The owner's designation of a card as a process card (never counted). The app route only: the CLI refuses it. */
-    updateProcessCard({ projectId, taskId, process }: { projectId: string; taskId: string; process: boolean }) {
-      requireProject(projectId);
-      const task = store.tasks.getTask(taskId);
-      if (!task || task.projectId !== projectId) throw new Error("Card not found in this project");
-      if (setProcessCard(db, taskId, process)) {
-        recordAudit(db, { projectId, taskId, taskKey: task.key, path: "owner app", actor: "owner", outcome: "limit_changed", occupancy: null, limit: getLimit(db, projectId).limit, cause: process ? "designated a process card: it holds no slot" : "no longer a process card" });
-        publishProjectsChanged(bb, projectId);
-        if (process) wakeQueues(bb, store);
-      }
-      return { process };
     },
     /**
      * The owner's request to reconcile one Spawn Gate attempt, by its exact reservation. It records the reason and asks Spawn Gate (which holds the launch ledger and the host

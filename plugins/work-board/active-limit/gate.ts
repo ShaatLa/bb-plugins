@@ -163,7 +163,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         if (limit === null) return { answer: { status: "off", attemptId: input.attemptId, taskId: input.taskId, workBoardProjectId: projectId, bbProjectId: input.bbProjectId, revision } };
         const admission = inspectAdmission(db, input.taskId, host.facts, host.verified, input.workBoardLaunchId === undefined ? {} : { ignoreLaunchId: input.workBoardLaunchId });
         if (admission.kind === "full") return { answer: held("project_active_card_limit", `project active-card limit: ${admission.occupancy.count} of ${admission.limit} slots in use`, true, { occupied: admission.occupancy.count, limit: admission.limit }), refusedAt: { occupied: admission.occupancy.count, limit: admission.limit, key: now.task.key } };
-        // Decided at card level: a card that already holds its slot still gets an attempt of its own, and a card the owner exempts gets the fence without a slot. The role does not change it.
+        // Decided at card level: a card that already holds its slot still gets an attempt of its own, and an epic gets the fence without a slot. The role does not change it.
         const slot = admission.kind === "exempt" ? "exempt" as const : admission.kind === "holds" ? "existing" as const : "new" as const;
         const attempt = insertAttempt(db, { attemptId: input.attemptId, taskId: input.taskId, taskKey: now.task.key, projectId, bbProjectId: input.bbProjectId, parentThreadId: input.parentThreadId, role: input.role, launchId: input.workBoardLaunchId ?? null, slot });
         const count = computeOccupancy(db, projectId, host.facts, host.verified ?? true).count;

@@ -68,15 +68,14 @@ const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick)
 
 /**
  * The project's slot holders from Work Board's own records plus the host facts read before (never inside a transaction). Synchronous, so a start can
- * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, cards the owner designated as process cards, manager-only
+ * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, manager-only
  * or inherited parent attachments, historical leads, and a card that only waits on the owner.
  */
 export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Occupancy {
   const now = new Date(nowMs).toISOString();
   const cards = db.prepare<[string], { id: string; key: string; title: string; status: string }>(
     `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status FROM tasks t JOIN projects p ON p.id=t.project_id
-     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}
-       AND NOT EXISTS (SELECT 1 FROM task_process_cards x WHERE x.task_id=t.id) ORDER BY t.number`).all(projectId);
+     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} ORDER BY t.number`).all(projectId);
   const inProject = "task_id IN (SELECT id FROM tasks WHERE project_id=?)";
   const leads = new Map(db.prepare<[string], { task_id: string; thread_id: string }>(`SELECT task_id, thread_id FROM task_threads WHERE role='lead' AND historical_lead=0 AND ${inProject}`).all(projectId).map((row) => [row.task_id, row.thread_id]));
   const localWork = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId), (row) => row.task_id);
@@ -119,12 +118,12 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     }
     if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
   }
-  // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic or a process card is exempt and holds none).
+  // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic is exempt and holds none).
   const listed = new Set(cards.map((card) => card.id));
   for (const [taskId, key] of gateHeld) {
     if (listed.has(taskId)) continue;
-    const now = db.prepare<[string], { project_id: string; type: string; process: number }>("SELECT t.project_id, t.type, EXISTS (SELECT 1 FROM task_process_cards x WHERE x.task_id=t.id) AS process FROM tasks t WHERE t.id=?").get(taskId);
-    if (now?.project_id === projectId && (now.type === "epic" || now.process)) continue;
+    const now = db.prepare<[string], { project_id: string; type: string }>("SELECT project_id, type FROM tasks WHERE id=?").get(taskId);
+    if (now?.project_id === projectId && now.type === "epic") continue;
     holders.push({ taskId, key, title: key, status: "closed", reasons: ["reservation"] });
   }
   const { limit, revision } = getLimit(db, projectId);

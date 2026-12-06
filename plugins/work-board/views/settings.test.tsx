@@ -74,6 +74,8 @@ it("edits the project-wide limit from settings and from the board top bar", asyn
     const settingsLimit = await section.findByRole<HTMLInputElement>("spinbutton", { name: "Project active card limit" });
     expect(settingsLimit.value).toBe("5");
     expect(settings.queryByRole("region", { name: "Card types — preparation" })).toBeNull();
+    expect(section.queryByText("Process cards (hold no slot)")).toBeNull();
+    expect(section.queryByRole("button", { name: "Add process card" })).toBeNull();
     expect(section.queryByRole("button", { name: "Save limit" })).toBeNull();
     fireEvent.change(settingsLimit, { target: { value: "0" } });
     fireEvent.blur(settingsLimit);

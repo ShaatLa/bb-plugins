@@ -59,16 +59,6 @@ export function listAudit(db: Database, projectId: string, limit = 50): AuditRow
     .all(projectId, limit).map((row) => ({ id: row.id, at: row.at, path: row.path, actor: row.actor, outcome: row.outcome, taskKey: row.task_key, occupancy: row.occupancy, limit: row.card_limit, cause: row.cause }));
 }
 
-// --- The process designation (the owner's, per card) ---
-
-export const isProcessCard = (db: Database, taskId: string) => Boolean(db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_process_cards WHERE task_id=?").get(taskId));
-export function setProcessCard(db: Database, taskId: string, process: boolean): boolean {
-  if (process) return db.prepare<[string, string]>("INSERT OR IGNORE INTO task_process_cards(task_id, set_at) VALUES (?,?)").run(taskId, new Date().toISOString()).changes > 0;
-  return db.prepare<[string]>("DELETE FROM task_process_cards WHERE task_id=?").run(taskId).changes > 0;
-}
-export const listProcessCards = (db: Database, projectId: string) =>
-  db.prepare<[string], { taskId: string; key: string; title: string }>("SELECT t.id AS taskId, p.prefix || '-' || t.number AS key, t.title FROM task_process_cards x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id WHERE t.project_id=? ORDER BY t.number").all(projectId);
-
 // --- Reservations ---
 
 /** A launch that takes longer than this wakes reconciliation: it becomes `unknown`, which still holds the slot and is never read as a confirmed no-start. */

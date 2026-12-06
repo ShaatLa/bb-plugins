@@ -45,14 +45,14 @@ export type Admission =
 
 /**
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
- * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card, an epic and a process card are not admitted work.
+ * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card and an epic are not admitted work.
  */
 export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Admission {
   const card = cardOf(db, taskId);
   if (!card) return { kind: "off" };
   const { limit } = getLimit(db, card.project_id);
   if (limit === null) return { kind: "off" };
-  if (card.type === "epic" || db.prepare<[string], { one: number }>("SELECT 1 AS one FROM task_process_cards WHERE task_id=?").get(taskId)) return { kind: "exempt" };
+  if (card.type === "epic") return { kind: "exempt" };
   const occupancy = computeOccupancy(db, card.project_id, facts, verified, Date.now(), options);
   if (occupancy.holders.some((holder) => holder.taskId === taskId)) return { kind: "holds", occupancy };
   if (occupancy.count >= limit) return { kind: "full", occupancy, limit };

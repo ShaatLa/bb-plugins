@@ -8,7 +8,7 @@ import { ACTIVE_CARD_LIMIT_MAX } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
-import { SettingsCard, useSaveStatus } from "../views/settings-card.js";
+import { SettingsCard } from "../views/settings-card.js";
 import { LimitInputRow } from "./limit-input-row";
 
 const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR" } as const;
@@ -99,12 +99,9 @@ export function ActiveLimitMenu({ projectId }: { projectId: string }) {
   );
 }
 
-/** The project settings section: the same limit, the cards holding slots, the owner's process cards and the latest admission decisions. */
+/** The project settings section: the same limit, the cards holding slots, and the latest admission decisions. */
 export function ActiveLimitSettings({ projectId }: { projectId: string }) {
   const { data, save, busy, message, query, rpc } = useActiveLimit(projectId);
-  const saving = useSaveStatus();
-  const [key, setKey] = useState("");
-  const [processError, setProcessError] = useState<string | null>(null);
   const [reason, setReason] = useState("");
   const [reconcileNote, setReconcileNote] = useState<string | null>(null);
   /** The owner's request, with its reason, that Spawn Gate settle one launch from its own evidence. Nothing is released from here. */
@@ -116,18 +113,9 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
       await query.refresh();
     } catch (error) { setReconcileNote(errorMessage(error)); }
   };
-  const addProcess = async () => {
-    setProcessError(null);
-    try {
-      const { task } = await rpc.call("getTaskByKey", { taskKey: key.trim() });
-      if (!task || task.projectId !== projectId) { setProcessError(`${key.trim()} is not a card of this project`); return; }
-      await saving.track(async () => { await rpc.call("updateProcessCard", { projectId, taskId: task.id, process: true }); await query.refresh(); }, undefined, "process");
-      setKey("");
-    } catch (error) { setProcessError(errorMessage(error)); }
-  };
   return (
-    <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once." save={saving.status}
-      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, process cards, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. The machine's thread capacity is a separate limit.</p>}>
+    <SettingsCard title="Active cards" description="Cap how many cards hold a slot at once."
+      details={<p>A card holds a slot while it has an available current lead (even idle in Planning, In Review or In Testing), a working session, a start in flight, or a paused state with an open delivery PR. Epics, closed cards and cards that only wait on you hold none. A new start, attach or promotion that needs a slot is refused at the limit; the start queue starts or reminds when one frees. Lowering the limit never stops anything. The machine's thread capacity is a separate limit.</p>}>
       {!data ? <p className="text-xs text-muted-foreground">{query.error ?? "Loading…"}</p> : (
         <div className="space-y-3">
           <p className="text-xs text-muted-foreground">{summary(data)}{data.overLimit ? " — above the limit" : ""}</p>
@@ -157,23 +145,6 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
               {reconcileNote ? <p role="status" className="text-muted-foreground">{reconcileNote}</p> : null}
             </div>
           ) : null}
-          <div className="space-y-1">
-            <p className="text-xs font-medium">Process cards (hold no slot)</p>
-            <ul aria-label="Process cards" className="space-y-1 text-xs">
-              {data.processCards.length === 0 ? <li className="text-muted-foreground">None.</li> : null}
-              {data.processCards.map((card) => (
-                <li key={card.taskId} className="flex items-center justify-between gap-2">
-                  <span className="min-w-0 truncate"><span className="font-medium">{card.key}</span> <span className="text-muted-foreground">{card.title}</span></span>
-                  <Button size="sm" variant="ghost" className="h-6" onClick={() => void saving.track(async () => { await rpc.call("updateProcessCard", { projectId, taskId: card.taskId, process: false }); await query.refresh(); }, undefined, "process")}>Remove {card.key}</Button>
-                </li>
-              ))}
-            </ul>
-            <div className="flex items-center gap-2">
-              <Input aria-label="Process card key" placeholder="Card key" className="h-7 w-32 text-xs" value={key} onChange={(event) => setKey(event.target.value)} />
-              <Button size="sm" variant="outline" className="h-7" disabled={!key.trim()} onClick={() => void addProcess()}>Add process card</Button>
-            </div>
-            {processError ? <p role="alert" className="text-xs text-destructive">{processError}</p> : null}
-          </div>
           {data.audit.length ? (
             <div className="space-y-1">
               <p className="text-xs font-medium">Latest decisions</p>

@@ -44,13 +44,13 @@ describe("what holds a slot", () => {
     expect(keys(f, new Map([[task.id, idle()]]))).toEqual([task.key]);
   });
 
-  it("does not count epics, process cards, closed cards, historical leads, manager-only links or a card nobody works on", async () => {
+  it("counts a historically flagged card with a lead and keeps the ordinary exclusions", () => {
     const f = fixture();
     const epic = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Epic", status: "in_progress", type: "epic" });
     f.store.tasks.upsertTaskThread({ taskId: epic.id, threadId: "thr_epic_lead", presetName: "Attached", title: "x", liveStatus: "idle", linkOrigin: "manual" });
     f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(epic.id);
-    const process = withLead(f, "Process").task;
-    await f.call("updateProcessCard", { projectId: f.tracker.id, taskId: process.id, process: true });
+    const flagged = withLead(f, "Historically flagged").task;
+    f.db.prepare("INSERT INTO task_process_cards(task_id, set_at) VALUES (?,?)").run(flagged.id, new Date().toISOString());
     const closed = withLead(f, "Closed").task;
     f.store.tasks.updateTask(closed.id, { status: "done" });
     const former = withLead(f, "Former", "in_progress", "thr_former");
@@ -59,7 +59,7 @@ describe("what holds a slot", () => {
     f.store.tasks.upsertTaskThread({ taskId: managerOnly.id, threadId: MANAGER, presetName: "Attached", title: "m", liveStatus: "working", linkOrigin: "manual" });
     f.db.prepare("UPDATE task_threads SET role='manager' WHERE task_id=?").run(managerOnly.id);
     f.card("Nobody", "in_progress");
-    expect(keys(f)).toEqual([]);
+    expect(keys(f)).toEqual([flagged.key]);
   });
 
   it("releases an idle lead only when owner input is the sole blocker, from a question or from a complete host interaction signal", () => {

@@ -22,7 +22,6 @@ export const activeLimitMethods = {
       overLimit: z.boolean(), verified: z.boolean(), readAt: z.string(), holders: z.array(holderSchema),
       enablement: z.object({ allowed: z.boolean(), reason: z.string().optional() }).strict(),
       gateAttempts: z.array(unresolvedAttemptSchema),
-      processCards: z.array(z.object({ taskId: ulid, key: z.string(), title: z.string() }).strict()),
       audit: z.array(z.object({ id: z.number(), at: z.string(), path: z.string(), actor: z.string(), outcome: z.string(), taskKey: z.string().nullable(), occupancy: z.number().nullable(), limit: z.number().nullable(), cause: z.string() }).strict()),
     }).strict(),
   },
@@ -30,11 +29,6 @@ export const activeLimitMethods = {
   updateActiveCardLimit: {
     input: z.object({ projectId: ulid, limit: activeCardLimitSchema, expectedRevision: z.number().int().min(0) }).strict(),
     output: z.object({ status: z.enum(["saved", "conflict", "refused"]), limit: activeCardLimitSchema, revision: z.number().int().min(0), message: z.string().optional() }).strict(),
-  },
-  // The owner designates a card as a process card, which holds no slot. The app route only; the CLI has no such command.
-  updateProcessCard: {
-    input: z.object({ projectId: ulid, taskId: ulid, process: z.boolean() }).strict(),
-    output: z.object({ process: z.boolean() }).strict(),
   },
   // The owner's request to reconcile one Spawn Gate attempt (exact reservation, with a reason): Spawn Gate settles it from its own evidence, nothing is released here.
   requestGateReconciliation: {

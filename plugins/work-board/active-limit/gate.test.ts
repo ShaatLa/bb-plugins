@@ -3,7 +3,7 @@ import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { BB_PROJECT } from "../attention/fixtures";
 import { registerDelegation } from "../delegate";
 import { fixture as baseFixture, fixtures, rpcError } from "../schedule/fixture";
-import { listUnresolvedGateAttempts } from "./gate-store";
+import { insertAttempt, listUnresolvedGateAttempts } from "./gate-store";
 import { registerActiveCardGate } from "./gate-rpc";
 import { computeOccupancy } from "./occupancy";
 import { getLimit, listAudit } from "./store";
@@ -171,29 +171,36 @@ describe("reserve", () => {
     const again = await f.reserve(holder.id);
     expect(again).toMatchObject({ status: "reserved", slot: "existing" });
     expect(f.keys()).toEqual([holder.key]);
-    const process = f.card("Process", "todo");
-    await f.call("updateProcessCard", { projectId: f.tracker.id, taskId: process.id, process: true });
-    const exempt = await f.reserve(process.id);
-    expect(exempt).toMatchObject({ status: "reserved", slot: "exempt" });
+    const epic = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Epic", type: "epic", status: "todo" });
+    expect(await f.reserve(epic.id)).toMatchObject({ status: "reserved", slot: "exempt" });
     expect(f.keys()).toEqual([holder.key]);
-    // The fence still stands for an exempt card.
-    expect(await f.reserve(process.id, { attemptId: "att_again" })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
+    // The fence still stands for an epic.
+    expect(await f.reserve(epic.id, { attemptId: "att_again" })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
   });
 
-  it("decides new, existing and exempt at card level: a non-holder role on a new card is refused when full, an owner-exempt card still gets its fence", async () => {
+  it("preserves old exempt receipts and applies the ordinary admission rules to later attempts on a historically flagged card", async () => {
     const f = fixture();
     await f.limit(1);
     const holder = f.card("Holder", "in_progress");
     f.store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_lead", presetName: "Attached", title: "lead", liveStatus: "idle", linkOrigin: "manual" });
     f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(holder.id);
-    const fresh = f.card("Fresh", "todo");
-    expect(await f.reserve(fresh.id, { role: "reader" })).toMatchObject({ status: "held", reasonCode: "project_active_card_limit", occupied: 1, limit: 1 });
-    const process = f.card("Process", "todo");
-    await f.call("updateProcessCard", { projectId: f.tracker.id, taskId: process.id, process: true });
-    expect(await f.reserve(process.id, { role: "reader" })).toMatchObject({ status: "reserved", slot: "exempt" });
-    expect(await f.reserve(holder.id, { role: "reader" })).toMatchObject({ status: "reserved", slot: "existing" });
-    expect(f.rows().map((row) => row.slot)).toEqual(["exempt", "existing"]);
-    expect(f.keys()).toEqual([holder.key]);
+    const flagged = f.card("Historically flagged", "todo");
+    f.db.prepare("INSERT INTO task_process_cards(task_id, set_at) VALUES (?,?)").run(flagged.id, new Date().toISOString());
+    const legacy = insertAttempt(f.db, {
+      attemptId: "att_legacy", taskId: flagged.id, taskKey: flagged.key, projectId: f.tracker.id,
+      bbProjectId: BB_PROJECT, parentThreadId: PARENT, role: "reader", launchId: null, slot: "exempt",
+    });
+    const retry = { attemptId: legacy.attemptId, role: "reader" };
+    expect(await f.reserve(flagged.id, retry)).toMatchObject({ status: "reserved", slot: "exempt", reservationId: legacy.reservationId });
+    expect(await f.settle(legacy.attemptId, legacy.reservationId, "no_start")).toMatchObject({ status: "released", slot: "exempt" });
+    expect(await f.reserve(flagged.id, retry)).toMatchObject({ status: "released", slot: "exempt", reservationId: legacy.reservationId });
+    expect(await f.reserve(flagged.id, { role: "reader" })).toMatchObject({ status: "held", reasonCode: "project_active_card_limit", occupied: 1, limit: 1 });
+    await f.limit(2);
+    expect(await f.reserve(flagged.id, { role: "reader" })).toMatchObject({ status: "reserved", slot: "new" });
+    expect(f.keys()).toEqual([holder.key, flagged.key]);
+    expect(await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).not.toHaveProperty("processCards");
+    await expect(f.call("updateProcessCard", { projectId: f.tracker.id, taskId: flagged.id, process: true }, null))
+      .rejects.toMatchObject({ code: "unknown_method" });
   });
 
   it("counts a legacy in-flight start with no launch id as a blocker, with or without a correlated launch", async () => {
