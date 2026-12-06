@@ -6,7 +6,7 @@ import { logReceiptChange } from "../checks/receipt-log";
 import { activeLeadOf, sessionAvailable, setPlanExemption } from "../plan-exemption/service";
 import { evaluateRecapGate } from "../plans/recap-gate";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
-import { allowPlanVersions, drainIterationNotices, projectIterationHolds } from "../plans/iteration-limit";
+import { planIterationDecision, projectIterationHolds } from "../plans/iteration-limit";
 import { noticeRecapDecision } from "../plans/recap-notice";
 import { endPauses, pauseMode, setPauseMode, startManualPause, type PauseRow } from "../pause/store";
 import { pauseTargets } from "../pause/targets";
@@ -1225,15 +1225,7 @@ export function registerHandlers(
     listPlanReviews: ({ taskId }) => ({ reviews: plans.listReviews(taskId), paused: plans.paused(taskId) }),
     diffTaskPlan: ({ taskId, from, to }) => plans.diff(taskId, from, to),
     getPlanIterationHolds: ({ projectId }) => ({ holds: projectIterationHolds(bb.storage.database(), store.tasks, projectId) }),
-    allowPlanVersions: (input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => {
-      if (context?.experimental_caller.kind === "plugin") throw new Error("Only the owner app can allow more plan versions");
-      const result = store.transaction(() => allowPlanVersions(bb.storage.database(), store.tasks, input.taskId, input.expectedVersion, input.additionalVersions));
-      const task = store.tasks.getTask(input.taskId)!;
-      publishTasksChanged(bb, task.id, task.projectId);
-      publishCommentsChanged(bb, task.id);
-      void drainIterationNotices(bb);
-      return result;
-    },
+    getPlanIterationDecision: ({ taskId }) => planIterationDecision(bb.storage.database(), store.tasks, taskId),
     saveTaskPlan: async (input) => {
       const before = plans.head(input.taskId)?.state;
       const result = planWrite(() => {

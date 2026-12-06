@@ -67,6 +67,38 @@ async function changeAnswer(slot: ReturnType<typeof renderSlot>) {
   fireEvent.click(await slot.findByRole("button", { name: "Change answer" }));
 }
 
+it("links the Plan status to the single decision and lets the owner change the answer there", async () => {
+  const { task, project, rpc, store } = setup();
+  store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+  const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
+  const write = (baseVersion: number) => rpc.saveTaskPlan!({
+    taskId: task.id, op: "replace", baseVersion, author, summary: "Plan", body: `Plan ${baseVersion}`, editKind: "defect",
+  });
+  await write(0);
+  await rpc.setTaskPlanState!({ taskId: task.id, state: "approved", author: { kind: "person", name: "You", threadId: null } });
+  await write(1);
+  expect(await write(2)).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+  const link = await slot.findByRole("link", { name: "Waiting for your decision" });
+  const questions = await slot.findByRole("region", { name: "Questions" });
+  const target = slot.container.querySelector(link.getAttribute("href")!);
+  expect(target?.contains(within(questions).getByRole("radio", { name: /cut the scope/i }))).toBe(true);
+  const scroll = vi.fn();
+  Object.defineProperty(target, "scrollIntoView", { value: scroll });
+  fireEvent.click(link);
+  expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
+  expect(slot.queryByRole("spinbutton", { name: "Additional plan versions" })).toBeNull();
+  expect(slot.queryByRole("button", { name: "Allow more versions" })).toBeNull();
+  fireEvent.click(within(questions).getByRole("radio", { name: /split/i }));
+  fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
+  await slot.findByRole("link", { name: "Splitting · plan frozen" });
+  fireEvent.click(within(questions).getByRole("radio", { name: /cut the scope/i }));
+  expect(within(questions).getByText("Current project limit: 1 additional version.")).toBeTruthy();
+  fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
+  expect((await slot.findByRole("link", { name: "Allowed up to 2 versions" })).getAttribute("href")).toBe(link.getAttribute("href"));
+  expect(within(questions).queryByRole("button", { name: "Edit question" })).toBeNull();
+});
+
 describe("question and evidence UI", () => {
   it("shows the manager's attribution on a completed check in Earlier", async () => {
     const { bb, project, task, rpc, structured } = setup();

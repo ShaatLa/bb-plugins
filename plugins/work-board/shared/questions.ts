@@ -1,6 +1,12 @@
 import { verdictOf } from "./check-flow";
 import type { TaskQuestion } from "./contract";
 
+/** A revision snapshot carries the question's own state, with links kept on the question. */
+export function questionSnapshot(question: TaskQuestion) {
+  const { id: _id, taskId: _taskId, createdAt: _createdAt, history: _history, supersedes: _supersedes, supersededBy: _supersededBy, supersededAt: _supersededAt, ...snapshot } = question;
+  return snapshot;
+}
+
 /** A superseded check is closed whatever its answer: its successor is the one the owner answers. */
 export function isQuestionOpen(question: Pick<TaskQuestion, "selectedOptionIds"> & { answerText?: string | null; supersededBy?: string; withdrawnAt?: string }): boolean {
   return !question.selectedOptionIds.length && !question.answerText && !question.supersededBy && !question.withdrawnAt;

@@ -1958,6 +1958,21 @@ export const MIGRATIONS = [
     db.exec("ALTER TABLE projects ADD COLUMN owner_language TEXT NOT NULL DEFAULT 'en' CHECK (owner_language IN ('en','ru'))");
     refreshIterationQuestionCopy(db);
   },
+  `ALTER TABLE plan_iteration_notices RENAME TO plan_iteration_notices_legacy;
+   CREATE TABLE plan_iteration_notices (
+     notice_id TEXT PRIMARY KEY,
+     hold_id TEXT NOT NULL REFERENCES plan_iteration_holds(id) ON DELETE CASCADE,
+     project_id TEXT NOT NULL, task_id TEXT NOT NULL, task_key TEXT NOT NULL, setter TEXT NOT NULL DEFAULT 'owner',
+     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
+     attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT, decision TEXT, created_at TEXT NOT NULL,
+     question_revision INTEGER, changed_answer INTEGER NOT NULL DEFAULT 0, additional_versions INTEGER,
+     UNIQUE (hold_id, question_revision)
+   );
+   INSERT INTO plan_iteration_notices
+     (notice_id, hold_id, project_id, task_id, task_key, setter, state, attempts, recipient, attempted_at, next_at, cursor, last_error, decision, created_at)
+   SELECT notice_id, notice_id, project_id, task_id, task_key, setter, state, attempts, recipient, attempted_at, next_at, cursor, last_error, decision, created_at
+   FROM plan_iteration_notices_legacy;
+   DROP TABLE plan_iteration_notices_legacy;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

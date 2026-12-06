@@ -1837,9 +1837,16 @@ export const tasksRpcContract = {
     input: z.object({ projectId: idSchema }).strict(),
     output: z.object({ holds: z.array(z.object({ taskId: idSchema, used: z.number().int().min(0), limit: z.number().int().positive() }).strict()) }).strict(),
   },
-  allowPlanVersions: {
-    input: z.object({ taskId: idSchema, expectedVersion: z.number().int().positive(), additionalVersions: z.number().int().min(1).max(100) }).strict(),
-    output: z.object({ limit: z.number().int().positive() }).strict(),
+  getPlanIterationDecision: {
+    input: z.object({ taskId: idSchema }).strict(),
+    output: z.object({
+      questionIds: z.array(idSchema),
+      decision: z.object({
+        questionId: idSchema, cutOptionId: idSchema, choice: z.enum(["cut", "split", "grant"]).nullable(),
+        additionalVersions: z.number().int().positive(), allowance: z.number().int().positive().nullable(),
+        used: z.number().int().min(0), limit: z.number().int().positive(), held: z.boolean(),
+      }).strict().nullable(),
+    }).strict(),
   },
   listPlanReviews: {
     input: z.object({ taskId: idSchema }).strict(),
@@ -2169,6 +2176,7 @@ export const tasksRpcContract = {
   },
 } as const satisfies PluginRpcContract;
 
+export type PlanIterationDecision = z.output<typeof tasksRpcContract.getPlanIterationDecision.output>;
 export type TasksRpcContract = typeof tasksRpcContract;
 export type Folder = z.infer<typeof folderSchema>;
 export type Project = z.infer<typeof projectSchema>;

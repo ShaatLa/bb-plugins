@@ -1,10 +1,10 @@
 import { useEffect, useState } from "react";
 import { experimental_copyToClipboard } from "@get-bb/plugin-sdk/app";
-import type { Task } from "../../shared/contract.js";
+import type { PlanIterationDecision, Task } from "../../shared/contract.js";
 import { taskPlanMarkdownLink } from "../../shared/task-link.js";
 import { formatRelativeTime } from "../activity/time.js";
 import { ActorLabel, ThreadChip } from "../../components/thread-chip.js";
-import { usePlanIterationHolds, usePlanningProject, usePlanOverview } from "./data.js";
+import { usePlanningProject, usePlanOverview } from "./data.js";
 import { RecapBlock } from "./recap-block.js";
 import { useOpenPlan } from "./open.js";
 import { PlanStateChip } from "./state-chip.js";
@@ -12,22 +12,14 @@ import { Button } from "@/components/ui/button";
 import { Icon } from "@/components/ui/icon";
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 import { cn } from "@/lib/utils";
-import { useTasksRpc } from "../../shell/data.js";
-import { Input } from "@/components/ui/input";
-import { errorMessage } from "../../shared/errors.js";
+import { QuestionLink } from "../detail/paused.js";
 
 /** The "Plan" card of the task detail: version, state and meta; the whole card opens the plan tab. */
-export function PlanCard({ task }: { task: Task }) {
+export function PlanCard({ task, iteration }: { task: Task; iteration?: PlanIterationDecision["decision"] }) {
   const project = usePlanningProject(task.projectId);
   const planning = project ? project.planning ?? "off" : undefined;
   // With planning off the card has no Plan section, and nothing of the plan is read.
   const overview = usePlanOverview(planning === undefined || planning === "off" ? null : task.id);
-  const holds = usePlanIterationHolds(planning && planning !== "off" && project?.planFreeze === "on" && project?.maxPlanIterations != null ? [task.projectId] : []);
-  const hold = holds.data?.get(task.id);
-  const rpc = useTasksRpc();
-  const [more, setMore] = useState("1");
-  const [granting, setGranting] = useState(false);
-  const [grantError, setGrantError] = useState<string | null>(null);
   const openPlan = useOpenPlan();
   const [copied, setCopied] = useState<"done" | "failed" | null>(null);
   useEffect(() => {
@@ -111,22 +103,14 @@ export function PlanCard({ task }: { task: Task }) {
           <p className="mt-1 text-xs text-muted-foreground" data-testid="plan-reviewer">
             Reviewer: {plan.reviewer.kind === "thread" && plan.reviewer.threadId ? <ThreadChip threadId={plan.reviewer.threadId} /> : "owner"}
           </p>
-          {hold ? <div className="relative z-10 mt-2 space-y-1 text-xs">
-            <p className="text-warning">Split the task or cut its scope · {hold.used}/{hold.limit} versions after approval</p>
-            <div className="flex items-center gap-2">
-              <Input aria-label="Additional plan versions" className="h-7 w-20" type="number" min={1} max={100} value={more} disabled={granting} onChange={(event) => setMore(event.target.value)} />
-              <Button size="sm" variant="outline" disabled={granting || !Number.isInteger(Number(more)) || Number(more) < 1 || Number(more) > 100} onClick={async () => {
-                setGranting(true);
-                setGrantError(null);
-                try {
-                  await rpc.call("allowPlanVersions", { taskId: task.id, expectedVersion: plan.version, additionalVersions: Number(more) });
-                  await holds.refresh();
-                } catch (error) { setGrantError(errorMessage(error)); }
-                finally { setGranting(false); }
-              }}>Allow more versions</Button>
-            </div>
-            {grantError ? <p role="alert" className="text-destructive">{grantError}</p> : null}
-          </div> : null}
+          {iteration ? <p className={cn("relative z-10 mt-2 text-xs", iteration.held ? "text-warning" : "text-muted-foreground")}>
+            {iteration.used}/{iteration.limit} versions after approval · {iteration.choice === "grant" ? (
+              <>Allowed up to {iteration.allowance} versions</>
+            ) : <QuestionLink className="underline" questionId={iteration.questionId}>
+              {iteration.choice === "cut" ? `Allowed up to ${iteration.allowance} versions` :
+                iteration.choice === "split" ? (iteration.held ? "Splitting · plan frozen" : "Splitting") : "Waiting for your decision"}
+            </QuestionLink>}
+          </p> : null}
           {/* Above the stretched button, so its Acknowledge button and text stay usable. */}
           {plan.recap?.body ? (
             <div className="relative z-10 mt-3">

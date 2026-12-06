@@ -335,6 +335,8 @@ function TaskDetail({
   const { ref: layoutRef, wide } = useWideDetail();
   const questionsRef = useRef<HTMLDivElement>(null);
   const questions = useTasksQuery(async client => (await client.call("listQuestions", { taskId: task.id })).questions, ["tasks:changed"], [task.id], { relevantTaskIds: [task.id] });
+  const iteration = useTasksQuery(async client => client.call("getPlanIterationDecision", { taskId: task.id }),
+    ["tasks:changed", "projects:changed"], [task.id], { enabled: Boolean(questions.data?.length), relevantTaskIds: [task.id] });
   const navigation = useTasksNavigation();
   const { toasts, push, dismiss } = useDetailToasts();
   const fileInputRef = useRef<HTMLInputElement>(null);
@@ -735,7 +737,7 @@ function TaskDetail({
             onOpenTask={(taskKey) => navigation.go({ kind: "task", taskKey })}
           />
 
-          <PlanCard key={`plan-${task.id}`} task={task} />
+          <PlanCard key={`plan-${task.id}`} task={task} iteration={iteration.data?.decision} />
 
           <CurrentState key={task.id} task={task} />
 
@@ -800,6 +802,8 @@ function TaskDetail({
               taskId={task.id}
               checkReadiness={project?.checkReadiness === "on"}
               query={questions}
+              iteration={iteration.data}
+              onIterationChanged={iteration.refresh}
               adding={addingQuestion === task.id}
               onAddingChange={(adding) =>
                 setAddingQuestion(adding ? task.id : null)

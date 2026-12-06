@@ -4,7 +4,7 @@ import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
 import { receiptInScope } from "../shared/check-receipt";
-import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, supersededRefusal } from "../shared/questions";
+import { assertNotPlanApproval, assertQuestionShape, assertReopenKeepsScope, assertStepsAtomic, assertStepsSingleAction, checkGuidance, isQuestionOpen, isWaitingOnOwner, normalizedPrompt, questionSnapshot, supersededRefusal } from "../shared/questions";
 import { UNANSWERED_QUESTION, WAITING_ON_OWNER, NEWEST_UNANSWERED, RECAP_WAITING } from "../db/waiting-on-owner";
 import { refreshCheckFlow } from "../db/check-flow";
 import { VISIBLE_ITERATION_QUESTION } from "../db/iteration-questions";
@@ -236,11 +236,6 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     const task = other && other.task_id !== question.taskId ? store.tasks.getTask(other.task_id) : undefined;
     return task ? { taskId: task.id, key: task.key, archived: Boolean(task.archivedAt) } : undefined;
   };
-  /** A revision snapshot carries only the question's own state; the supersession links stay on the question. */
-  const snapshotOf = (question: TaskQuestion) => {
-    const { id: _id, taskId: _taskId, createdAt: _createdAt, history: _history, supersedes: _supersedes, supersededBy: _supersededBy, supersededAt: _supersededAt, ...snapshot } = question;
-    return snapshot;
-  };
   const listQuestions = (taskId: string): TaskQuestion[] =>
     db
       .prepare<[string], { payload: string }>(
@@ -420,7 +415,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       // Attachments make a save a change, but only options and text make it a new answer.
       sameAnswer = JSON.stringify([...current.selectedOptionIds].sort()) === JSON.stringify([...next.selectedOptionIds].sort()) && current.answerText === next.answerText;
       if (sameAnswer && !attachmentIds.length) return current;
-      next.history = [...current.history, snapshotOf(current)];
+      next.history = [...current.history, questionSnapshot(current)];
       db.prepare<[string, string]>(
         "UPDATE task_questions SET payload = ? WHERE id = ?",
       ).run(JSON.stringify(next), next.id);
@@ -715,7 +710,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
           answeredBy: null,
           revision: current.revision + 1,
           updatedAt: new Date().toISOString(),
-          history: [...current.history, snapshotOf(current)],
+          history: [...current.history, questionSnapshot(current)],
         });
         assertNoSecretsInValue(next, "question");
         receipt.record?.(next);
@@ -741,7 +736,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { question, ...(planWake ? { planWake } : {}), ...(receipt.warnings.length ? { warnings: receipt.warnings } : {}) };
     },
     async withdrawQuestion(input) {
-      if (iterationQuestion(db, input.questionId)) throw new Error("This plan iteration decision is managed by the Plan card");
+      if (iterationQuestion(db, input.questionId)) throw new Error("Use the card question to change this plan iteration decision");
       let wake: Wake = null;
       const question = store.transaction(() => {
         const current = getQuestion(input.questionId);
@@ -792,7 +787,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { question, ...(planWake ? { planWake } : {}) };
     },
     async deleteQuestion(input) {
-      if (iterationQuestion(db, input.questionId)) throw new Error("This plan iteration decision is managed by the Plan card");
+      if (iterationQuestion(db, input.questionId)) throw new Error("Use the card question to change this plan iteration decision");
       let wake: Wake = null;
       let question!: TaskQuestion;
       const deleted = store.transaction(() => {

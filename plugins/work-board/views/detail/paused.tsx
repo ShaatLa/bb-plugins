@@ -14,16 +14,20 @@ export const questionAnchor = (questionId: string) => `wb-question-${questionId}
 const LINK = "text-primary underline underline-offset-2";
 export type PauseDetails = { signal: string; reason: string; until: string | null; startedAt: string; threadId: string; source: string };
 
-function Target({ target }: { target: PauseTarget }) {
-  if (target.kind === "task") return <a href={taskHref(target.taskKey)} className={LINK}>{target.taskKey}</a>;
-  const id = questionAnchor(target.questionId);
-  return <a href={`#${id}`} className={LINK} onClick={(event) => {
+export function QuestionLink({ questionId, className = LINK, children }: { questionId: string; className?: string; children: React.ReactNode }) {
+  const id = questionAnchor(questionId);
+  return <a href={`#${id}`} className={className} onClick={(event) => {
     const element = event.currentTarget.ownerDocument.getElementById(id);
     if (!element) return;
     event.preventDefault();
     for (let details = element.closest("details"); details; details = details.parentElement?.closest("details") ?? null) details.open = true;
     element.scrollIntoView?.({ block: "nearest" });
-  }}>{target.label}</a>;
+  }}>{children}</a>;
+}
+
+function Target({ target }: { target: PauseTarget }) {
+  if (target.kind === "task") return <a href={taskHref(target.taskKey)} className={LINK}>{target.taskKey}</a>;
+  return <QuestionLink questionId={target.questionId}>{target.label}</QuestionLink>;
 }
 
 function Reason({ pause, questions }: { pause: CardPause; questions: TaskQuestion[] }) {

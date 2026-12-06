@@ -86,20 +86,143 @@ it("holds an agent save with one durable decision and grants three more versions
   expect(captureProject(f.bb, f.store, f.project.id).records[0]!.questions).toEqual([]);
 });
 
-it("keeps the hold after Split and lets the owner save or grant from the card", async () => {
+it("commits just one of two different choices against the same revision", async () => {
   const f = setup();
   await exhaust(f);
-  const q = f.questions()[0]!;
-  await f.call("answerQuestion", { questionId: q.id, revision: 1, selectedOptionIds: [q.options[1]!.id] });
-  expect(await f.write(5, "Refused after Split")).toMatchObject({ error: { code: "plan_iteration_limit" } });
-  expect(await f.write(5, "Owner narrows the plan", owner)).toMatchObject({ ok: true, plan: { version: 6 } });
-  const grant = { taskId: f.task.id, expectedVersion: 6, additionalVersions: 1 };
-  await expect(f.call("allowPlanVersions", { ...grant, actor: "owner" })).rejects.toThrow();
-  await expect(f.harness.callRpc("allowPlanVersions", grant, { experimental_caller: { kind: "plugin", pluginId: "example" } })).rejects.toThrow(/only the owner/i);
-  expect(await f.call("allowPlanVersions", grant)).toEqual({ limit: 5 });
+  const question = f.questions()[0]!;
+  const results = await Promise.allSettled(question.options.map(option => f.call("answerQuestion", {
+    questionId: question.id, revision: question.revision, selectedOptionIds: [option.id],
+  })));
+  expect(results.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
+  expect(f.questions()[0]!.revision).toBe(question.revision + 1);
   expect(f.noticeRows()).toHaveLength(1);
-  expect(f.noticeRows()[0]!.decision).toBe("split");
-  expect(await f.write(6, "One more")).toMatchObject({ ok: true });
+});
+
+it("preserves the sweep-facing CLI fields and sends each change to the current manager", async () => {
+  const f = setup();
+  await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
+  await exhaust(f);
+  const original = f.questions()[0]!;
+  const cut = original.options[0]!.id, split = original.options[1]!.id;
+  const answer = (option: string, revision: number) => f.call("answerQuestion", {
+    questionId: original.id, revision, selectedOptionIds: [option],
+  });
+  const list = async () => {
+    const result = await f.harness.runCli(["question", "list", f.task.key, "--json"]);
+    expect(result.exitCode).toBe(0);
+    return JSON.parse(result.stdout).questions[0] as TaskQuestion;
+  };
+  expect(await list()).toMatchObject({ revision: 1, selectedOptionIds: [], answeredBy: null, answerText: null, options: original.options });
+  // Exercise several answers in the same millisecond.
+  const instant = Date.parse(original.updatedAt);
+  const clock = vi.spyOn(Date, "now").mockReturnValue(instant);
+  const first = (await answer(cut, 1)).question as TaskQuestion;
+  expect(await f.write(5, "Use one granted version")).toMatchObject({ ok: true });
+  const second = (await answer(split, 2)).question as TaskQuestion;
+  expect(await f.holds()).toEqual({ holds: [{ taskId: f.task.id, used: 4, limit: 3 }] });
+  expect(await f.write(6, "Refused while splitting")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  await expect(answer(cut, 2)).rejects.toThrow(/changed; reload/);
+  expect((await answer(split, 2)).commentId).toBeNull();
+  clock.mockRestore();
+  await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "sent" }, { decision: "split", state: "sent" }]));
+  await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_successor" });
+  const third = (await answer(cut, 3)).question as TaskQuestion;
+  expect((await answer(cut, 3)).commentId).toBeNull();
+  expect(await f.holds()).toEqual({ holds: [] });
+  expect(await f.call("getPlanIterationDecision", { taskId: f.task.id })).toMatchObject({
+    decision: { questionId: original.id, choice: "cut", used: 4, limit: 7, allowance: 7 },
+  });
+  for (const [prior, next] of [[original, first], [first, second], [second, third]] as const) {
+    expect(next.answeredBy).toBe("Owner app");
+    expect(Date.parse(next.updatedAt)).toBeGreaterThan(Date.parse(prior.updatedAt));
+    expect(next.options).toEqual(original.options);
+    expect(next.revision).toBe(prior.revision + 1);
+  }
+  expect(await list()).toMatchObject({
+    id: original.id, options: original.options, selectedOptionIds: [cut], answerText: null,
+    answeredBy: "Owner app", revision: 4, updatedAt: third.updatedAt,
+  });
+  expect(await list()).not.toHaveProperty("supersededBy");
+  expect(await list()).not.toHaveProperty("withdrawnAt");
+  expect(third.history.map(({ selectedOptionIds }) => selectedOptionIds)).toEqual([[], [cut], [split]]);
+  await vi.waitFor(() => expect(f.noticeRows()).toEqual([
+    { decision: "cut", state: "sent" }, { decision: "split", state: "sent" }, { decision: "cut", state: "sent" },
+  ]));
+  await drainIterationNotices(f.bb);
+  const sends = f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>;
+  const notices = sends.flatMap(([request]) => request.input.filter(block => block.text.includes("work-board-plan-iteration:"))
+    .map(block => [request.threadId, block.text.match(/work-board-plan-iteration:([^ ]+)/)?.[1]]));
+  expect(notices.map(([recipient]) => recipient)).toEqual(["thr_manager", "thr_manager", "thr_successor"]);
+  expect(new Set(notices.map(([, marker]) => marker)).size).toBe(3);
+  expect(f.store.tasks.listComments(f.task.id).filter(comment => comment.authorName === "Owner app")).toHaveLength(3);
+  for (const version of [6, 7, 8]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true });
+  expect(await f.write(9, "Beyond the renewed grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  expect(f.questions()).toHaveLength(2);
+  await expect(answer(split, third.revision)).rejects.toThrow(/changed; reload/);
+});
+
+it("does not deliver a changed decision ahead of an earlier notice waiting to retry", async () => {
+  const f = setup();
+  await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
+  await exhaust(f);
+  const old = f.questions()[0]!;
+  let unreadable = true;
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    if (threadId === "thr_manager" && unreadable) throw new Error("Temporary manager lookup failure");
+    return makeThreadResponse({ id: threadId, status: "idle" });
+  });
+  const reply = (revision: number, option: number) => f.call("answerQuestion", {
+    questionId: old.id, revision, selectedOptionIds: [old.options[option]!.id],
+  });
+  await reply(1, 0);
+  await drainIterationNotices(f.bb);
+  unreadable = false;
+  await reply(2, 1);
+  await drainIterationNotices(f.bb);
+  expect(f.noticeRows()).toEqual([{ decision: "cut", state: "pending" }, { decision: "split", state: "pending" }]);
+  const sendTexts = () => (f.harness.sdk.callsTo("threads.send") as Array<[{ input: Array<{ text: string }> }]>)
+    .flatMap(([request]) => request.input.map(item => item.text)).filter(text => text.includes("work-board-plan-iteration:"));
+  expect(sendTexts()).toEqual([]);
+  f.db.prepare("UPDATE plan_iteration_notices SET next_at=NULL").run();
+  await drainIterationNotices(f.bb);
+  await drainIterationNotices(f.bb);
+  expect(sendTexts()).toEqual([
+    expect.stringContaining("The owner allowed 3 more plan versions."),
+    expect.stringContaining("The grant from the previous answer was withdrawn."),
+  ]);
+});
+
+it("grants the current project limit after Split while keeping the published option labels", async () => {
+  const f = setup();
+  await exhaust(f);
+  const old = f.questions()[0]!;
+  await f.call("answerQuestion", { questionId: old.id, revision: 1, selectedOptionIds: [old.options[1]!.id] });
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 4 });
+  expect(await f.call("getPlanIterationDecision", { taskId: f.task.id })).toMatchObject({
+    decision: { additionalVersions: 4, choice: "split", held: false },
+  });
+  const result = await f.call("answerQuestion", { questionId: old.id, revision: 2, selectedOptionIds: [old.options[0]!.id] });
+  expect(result.question.options).toEqual(old.options);
+  expect(await f.call("getPlanIterationDecision", { taskId: f.task.id })).toMatchObject({
+    decision: { used: 3, allowance: 7 },
+  });
+});
+
+it("keeps a legacy direct grant and its withdrawn question in CLI history", async () => {
+  const f = setup();
+  await exhaust(f);
+  const old = f.questions()[0]!;
+  const withdrawnAt = new Date().toISOString();
+  f.db.prepare("UPDATE plan_iteration_holds SET choice='grant',allowance=5 WHERE question_id=?").run(old.id);
+  f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify({
+    ...old, revision: 2, withdrawnAt, withdrawnBy: "Owner app", withdrawReason: "Direct grant before upgrade.",
+  }), old.id);
+  expect(await f.call("getPlanIterationDecision", { taskId: f.task.id })).toMatchObject({ decision: { choice: "grant", allowance: 5 } });
+  expect(await f.write(5, "Use the old grant")).toMatchObject({ ok: true });
+  await expect(f.call("answerQuestion", { questionId: old.id, revision: 2, selectedOptionIds: [old.options[0]!.id] })).rejects.toThrow(/changed; reload/);
+  const result = await f.harness.runCli(["question", "list", f.task.key, "--json"]);
+  expect(JSON.parse(result.stdout).questions[0]).toMatchObject({ id: old.id, withdrawnAt, revision: 2, answeredBy: null, answerText: null, selectedOptionIds: [] });
+  await expect(f.call("allowPlanVersions", {})).rejects.toThrow();
 });
 
 it("opens a new decision when a raised limit is used after Split and does not obstruct cancellation", async () => {
@@ -117,11 +240,56 @@ it("opens a new decision when a raised limit is used after Split and does not ob
   expect(await f.holds()).toEqual({ holds: [] });
 });
 
+it.each(["close", "archive", "move", "disable limit"] as const)("keeps past decisions read-only after %s", async (action) => {
+  const f = setup();
+  await exhaust(f);
+  const old = f.questions()[0]!;
+  await f.call("answerQuestion", { questionId: old.id, revision: 1, selectedOptionIds: [old.options[0]!.id] });
+  const taskId = f.task.id;
+  if (action === "close" || action === "archive") await f.call("updateTask", { taskId, status: "canceled" });
+  if (action === "archive") await f.call("archiveTask", { taskId, archived: true });
+  if (action === "move") {
+    const target = f.store.tasks.createProject({ prefix: "DST", name: "Destination", color: "blue" });
+    f.store.tasks.updateProject(target.id, { planning: "optional", planFreeze: "on" });
+    await f.call("moveTaskToProject", { taskId, projectId: target.id });
+  }
+  if (action === "disable limit") await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: null });
+  expect(await f.call("getPlanIterationDecision", { taskId })).toMatchObject({ decision: null });
+  await expect(f.call("answerQuestion", { questionId: old.id, revision: 2, selectedOptionIds: [old.options[1]!.id] }))
+    .rejects.toThrow(/changed; reload/);
+});
+
+it("migrates the legacy delivery row with its receipt fields and lets the same question send again", async () => {
+  const f = setup();
+  await exhaust(f);
+  const question = f.questions()[0]!;
+  await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] });
+  await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "on_card" }]));
+  const columns = "notice_id,project_id,task_id,task_key,setter,state,attempts,recipient,attempted_at,next_at,cursor,last_error,decision,created_at";
+  const oldMigration = MIGRATIONS[MIGRATIONS.length - 4] as string;
+  f.db.exec(`
+    ALTER TABLE plan_iteration_notices RENAME TO plan_iteration_notices_test;
+    ${oldMigration.slice(oldMigration.indexOf("CREATE TABLE plan_iteration_notices ("))}
+    INSERT INTO plan_iteration_notices (${columns}) SELECT ${columns} FROM plan_iteration_notices_test;
+    DROP TABLE plan_iteration_notices_test;
+  `);
+  f.db.prepare(`UPDATE plan_iteration_notices SET state='unknown', attempts=1, recipient='thr_previous',
+    attempted_at='2026-01-01T10:00:00.000Z', next_at='9999-12-31T00:00:00.000Z', cursor='{}', last_error='unconfirmed'`).run();
+  const saved = () => f.db.prepare(`SELECT ${columns} FROM plan_iteration_notices ORDER BY rowid`).all();
+  const before = saved();
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+  initializeTasksSchema(f.db);
+  expect(saved()).toEqual(before);
+  await f.call("answerQuestion", { questionId: question.id, revision: 2, selectedOptionIds: [question.options[1]!.id] });
+  expect(f.noticeRows().map(({ decision }) => decision)).toEqual(["cut", "split"]);
+  expect(saved()[0]).toEqual(before[0]);
+});
+
 it("migrates freeze-on projects without a cap and freeze-off projects with a stored three", () => {
   const f = setup();
   const off = f.store.tasks.createProject({ prefix: "OFF", name: "Other", color: "blue" });
   f.db.exec("DROP TABLE plan_iteration_notices; DROP TABLE plan_iteration_holds; ALTER TABLE projects DROP COLUMN overview; ALTER TABLE projects DROP COLUMN max_plan_iterations;");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 2);
+  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(MIGRATIONS.length - 3, MIGRATIONS.length);
   initializeTasksSchema(f.db);
   expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ planFreeze: "on", overview: "on", maxPlanIterations: null });
   expect(f.store.tasks.getProject(off.id)).toMatchObject({ planFreeze: "off", overview: "off", maxPlanIterations: 3 });
@@ -193,7 +361,7 @@ it("upgrades the pending question in a pre-language database once", async () => 
     options: original.options.map(({ id }, index) => ({ id, label: index === 0 ? "Cut scope" : "Split card" })) };
   f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(legacy), legacy.id);
   f.db.exec("ALTER TABLE projects DROP COLUMN owner_language");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
   const holds = f.db.prepare("SELECT * FROM plan_iteration_holds").all();
   initializeTasksSchema(f.db);
   const upgraded = f.questions()[0]!;

@@ -11,7 +11,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
 import { useTasksQuery, useTasksRpc } from "../../shell/data";
-import type { QuestionLinkedTask, TaskQuestion } from "../../shared/contract";
+import type { PlanIterationDecision, QuestionLinkedTask, TaskQuestion } from "../../shared/contract";
 import { taskHref } from "../../shared/task-link";
 import { errorMessage } from "../../shared/errors";
 import { LinkedText } from "../../components/linked-text";
@@ -495,9 +495,44 @@ function QuestionAnswer({
   );
 }
 
+function IterationAnswer({ question, decision, onSave, onError }: {
+  question: TaskQuestion;
+  decision: PlanIterationDecision["decision"];
+  onSave: (option: string) => Promise<void>;
+  onError: (message: string) => void;
+}) {
+  const [selected, setSelected] = useState(question.selectedOptionIds[0]);
+  const [saving, setSaving] = useState(false);
+  return (
+    <fieldset className="space-y-2 rounded-md border border-border p-3" aria-label={question.prompt} disabled={saving}>
+      <p className="text-sm font-medium"><LinkedText text={question.prompt} /></p>
+      {!decision ? <p className="text-sm">{answerOf(question) || "Decision unavailable"}</p> : <>
+        {question.options.map(option => (
+          <label key={option.id} className="flex items-start gap-2 text-sm">
+            <input type="radio" name={question.id} checked={selected === option.id} onChange={() => setSelected(option.id)} />
+            <OptionText option={option} />
+          </label>
+        ))}
+        {selected === decision.cutOptionId && selected !== question.selectedOptionIds[0] ? (
+          <p className="text-xs text-muted-foreground">Current project limit: {decision.additionalVersions} additional {decision.additionalVersions === 1 ? "version" : "versions"}.</p>
+        ) : null}
+        <Button size="sm" disabled={!selected || selected === question.selectedOptionIds[0]} onClick={async () => {
+          if (!selected) return;
+          setSaving(true);
+          try { await onSave(selected); } catch (error) { onError(errorMessage(error)); }
+          finally { setSaving(false); }
+        }}>Save answer</Button>
+      </>}
+      <QuestionHistory question={question} />
+    </fieldset>
+  );
+}
+
 export function QuestionsSection({
   taskId,
   checkReadiness,
+  iteration,
+  onIterationChanged,
   query,
   adding,
   onAddingChange,
@@ -505,6 +540,8 @@ export function QuestionsSection({
 }: {
   taskId: string;
   checkReadiness?: boolean;
+  iteration?: PlanIterationDecision;
+  onIterationChanged?: () => void;
   query: ReturnType<typeof useTasksQuery<ListedQuestion[]>>;
   adding: boolean;
   onAddingChange: (adding: boolean) => void;
@@ -570,6 +607,20 @@ export function QuestionsSection({
   );
   /** `compact` shows a check as a read-only card; `form` is the usual answer form it opens on "Change answer". */
   const renderQuestion = (question: ListedQuestion, compact?: (form: ReactNode) => ReactNode) => {
+    if (iteration?.questionIds.includes(question.id) && !question.withdrawnAt && !question.supersededBy) {
+      const current = iteration.decision;
+      return <div key={question.id} id={questionAnchor(question.id)}>
+        <IterationAnswer key={question.revision} question={question}
+          decision={current?.questionId === question.id && current.choice !== "grant" ? current : null}
+          onError={onError} onSave={async option => {
+            await rpc.call("answerQuestion", {
+              questionId: question.id, revision: question.revision, selectedOptionIds: [option], authorName: "You",
+            });
+            query.refresh();
+            onIterationChanged?.();
+          }} />
+      </div>;
+    }
     const chain = predecessors(question);
     const decision = question.withdrawnByDecision;
     const body = question.supersededBy ? renderSuperseded(question) : <>
@@ -646,7 +697,9 @@ export function QuestionsSection({
   };
   const flow = checkFlow(all);
   const decisions = all.filter((question) => question.kind !== "check").sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const openDecisions = decisions.filter(isQuestionOpen);
+  const liveDecision = (question: TaskQuestion) => isQuestionOpen(question) ||
+    (question.id === iteration?.decision?.questionId && iteration.decision.choice !== "grant" && !question.withdrawnAt && !question.supersededBy);
+  const openDecisions = decisions.filter(liveDecision);
   const heads = (chain: CheckChain) => byId.get(chain.headId)!;
   // The live list holds the checks that wait for the owner or for a fix: open, held and failed ones, in the visible rounds.
   // Numbers are never recounted, so the list shows gaps where checks moved to Earlier.
@@ -655,7 +708,7 @@ export function QuestionsSection({
     .filter((round) => round.chains.length);
   const shown = new Set(shownRounds.flatMap((round) => round.chains.map((chain) => chain.headId)));
   const earlierChains = flow.chains.filter((chain) => !shown.has(chain.headId));
-  const earlierDecisions = decisions.filter((question) => !isQuestionOpen(question) && !nested(question));
+  const earlierDecisions = decisions.filter((question) => !liveDecision(question) && !nested(question));
   const earlierCount = earlierChains.length + earlierDecisions.length;
   const stateLabel = (chain: CheckChain) =>
     chain.state === "confirmed" ? "Approved" : chain.state === "problem" ? "Rejected" : chain.state === "answered" ? "Answered" : chain.state === "held" ? `On hold until check ${chain.heldBy!.number} is fixed` : chain.state === "withdrawn" ? "Withdrawn" : chain.state === "superseded" ? "Replaced on another card" : "Waiting";
