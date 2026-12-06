@@ -307,6 +307,18 @@ it("reads and writes individual project settings over RPC and CLI with identical
   expect(await rpc("config.get", { projectId: "proj_other", key: "ttlMinutes" })).toEqual({ ttlMinutes: 10 });
 });
 
+it("omits an unset catalog manager from the config.get RPC result", async () => {
+  const { harness } = await setup();
+  const selector = { projectId: PROJECT, key: "catalogManagerThreadId" };
+  const get = () => harness.behavior.callRpc("config.get", selector);
+
+  expect(await get()).toStrictEqual({});
+  await harness.behavior.callRpc("config.set", { ...selector, value: "thr_example" });
+  expect(await get()).toStrictEqual({ catalogManagerThreadId: "thr_example" });
+  await harness.behavior.callRpc("config.set", { ...selector, value: "" });
+  expect(await get()).toStrictEqual({ catalogManagerThreadId: "" });
+});
+
 it("validates the builder remote and keeps it scoped to the selected project", async () => {
   const h = await setup();
   const get = (projectId: string) => h.harness.behavior.callRpc("config.get", { projectId, key: "remote" });

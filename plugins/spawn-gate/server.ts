@@ -249,7 +249,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const { projectId, key } = configGetInput.parse(input);
     await requireProject(projectId);
     const values = view(projectId);
-    return key ? { [key]: values[key] } : values;
+    if (!key) return values;
+    const value = values[key];
+    return value === undefined ? {} : { [key]: value };
   };
   const configSet = async (input: unknown) => {
     const parsed = configSetInput.parse(input);
