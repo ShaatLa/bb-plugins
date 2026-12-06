@@ -697,9 +697,7 @@ export function QuestionsSection({
   };
   const flow = checkFlow(all);
   const decisions = all.filter((question) => question.kind !== "check").sort((a, b) => a.createdAt.localeCompare(b.createdAt) || a.id.localeCompare(b.id));
-  const liveDecision = (question: TaskQuestion) => isQuestionOpen(question) ||
-    (question.id === iteration?.decision?.questionId && iteration.decision.choice !== "grant" && !question.withdrawnAt && !question.supersededBy);
-  const openDecisions = decisions.filter(liveDecision);
+  const openDecisions = decisions.filter(isQuestionOpen);
   const heads = (chain: CheckChain) => byId.get(chain.headId)!;
   // The live list holds the checks that wait for the owner or for a fix: open, held and failed ones, in the visible rounds.
   // Numbers are never recounted, so the list shows gaps where checks moved to Earlier.
@@ -708,7 +706,7 @@ export function QuestionsSection({
     .filter((round) => round.chains.length);
   const shown = new Set(shownRounds.flatMap((round) => round.chains.map((chain) => chain.headId)));
   const earlierChains = flow.chains.filter((chain) => !shown.has(chain.headId));
-  const earlierDecisions = decisions.filter((question) => !liveDecision(question) && !nested(question));
+  const earlierDecisions = decisions.filter((question) => !isQuestionOpen(question) && !nested(question));
   const earlierCount = earlierChains.length + earlierDecisions.length;
   const stateLabel = (chain: CheckChain) =>
     chain.state === "confirmed" ? "Approved" : chain.state === "problem" ? "Rejected" : chain.state === "answered" ? "Answered" : chain.state === "held" ? `On hold until check ${chain.heldBy!.number} is fixed` : chain.state === "withdrawn" ? "Withdrawn" : chain.state === "superseded" ? "Replaced on another card" : "Waiting";

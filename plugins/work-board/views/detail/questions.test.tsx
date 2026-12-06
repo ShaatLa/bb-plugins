@@ -67,7 +67,7 @@ async function changeAnswer(slot: ReturnType<typeof renderSlot>) {
   fireEvent.click(await slot.findByRole("button", { name: "Change answer" }));
 }
 
-it("links the Plan status to the single decision and lets the owner change the answer there", async () => {
+it("moves an answered iteration decision into Earlier and opens it from the Plan status to change the answer", async () => {
   const { task, project, rpc, store } = setup();
   store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
   const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
@@ -81,7 +81,9 @@ it("links the Plan status to the single decision and lets the owner change the a
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   const link = await slot.findByRole("link", { name: "Waiting for your decision" });
   const questions = await slot.findByRole("region", { name: "Questions" });
+  const { questions: [initial] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
   const target = slot.container.querySelector(link.getAttribute("href")!);
+  expect(target?.closest("details")).toBeNull();
   expect(target?.contains(within(questions).getByRole("radio", { name: /cut the scope/i }))).toBe(true);
   const scroll = vi.fn();
   Object.defineProperty(target, "scrollIntoView", { value: scroll });
@@ -91,11 +93,19 @@ it("links the Plan status to the single decision and lets the owner change the a
   expect(slot.queryByRole("button", { name: "Allow more versions" })).toBeNull();
   fireEvent.click(within(questions).getByRole("radio", { name: /split/i }));
   fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
-  await slot.findByRole("link", { name: "Splitting · plan frozen" });
+  const splitLink = await slot.findByRole("link", { name: "Splitting · plan frozen" });
+  const earlier = (await within(questions).findByText("Earlier (1)")).closest("details");
+  expect(earlier?.open).toBe(false);
+  expect(earlier?.contains(slot.container.querySelector(splitLink.getAttribute("href")!))).toBe(true);
+  expect(earlier?.contains(within(questions).getByRole("button", { name: "Save answer" }))).toBe(true);
+  fireEvent.click(splitLink);
+  expect(earlier?.open).toBe(true);
   fireEvent.click(within(questions).getByRole("radio", { name: /cut the scope/i }));
   expect(within(questions).getByText("Current project limit: 1 additional version.")).toBeTruthy();
   fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
   expect((await slot.findByRole("link", { name: "Allowed up to 2 versions" })).getAttribute("href")).toBe(link.getAttribute("href"));
+  const { questions: [changed] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
+  expect(changed).toMatchObject({ id: initial!.id, revision: initial!.revision + 2, options: initial!.options });
   expect(within(questions).queryByRole("button", { name: "Edit question" })).toBeNull();
 });
 
