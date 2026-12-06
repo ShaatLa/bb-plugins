@@ -67,7 +67,7 @@ it("lets only the Work Board manager change owners and records each effective ch
   const agentConfig = (id: string) => h.harness.behavior.resolveAgentConfiguration(
     makePluginAgentConfigurationContext({ project: { id: PROJECT }, thread: { id } }),
   );
-  const withoutTool = { skills: ["spawn-gate"], tools: [] };
+  const withoutTool = { skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }] };
   expect(await agentConfig("thr_manager")).toMatchObject(withoutTool);
   await writeFile(path, "{}", { mode: 0o600 });
   expect(await agentConfig("thr_manager")).toMatchObject(withoutTool);
@@ -78,7 +78,7 @@ it("lets only the Work Board manager change owners and records each effective ch
   const original = JSON.stringify(config);
   await writeFile(path, original, { mode: 0o600 });
   expect(await agentConfig("thr_manager")).toMatchObject({
-    skills: ["spawn-gate"], tools: [{ name: "spawn_gate_owner" }],
+    skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }],
   });
   expect(await agentConfig("thr_other")).toMatchObject(withoutTool);
   const checkTarget = vi.fn(async ({ threadId }: { threadId: string }) => {
@@ -307,16 +307,29 @@ it("reads and writes individual project settings over RPC and CLI with identical
   expect(await rpc("config.get", { projectId: "proj_other", key: "ttlMinutes" })).toEqual({ ttlMinutes: 10 });
 });
 
-it("omits an unset catalog manager from the config.get RPC result", async () => {
-  const { harness } = await setup();
+it("keeps the legacy project catalog manager readable for rollback checks but refuses writes", async () => {
+  const { bb, harness } = createFakePluginHost({ pluginId: "spawn-gate", sdk: {
+    projects: { list: async () => [{ id: PROJECT }, { id: "proj_other" }] },
+  } });
+  cleanups.push(() => harness.lifecycle.dispose());
+  await bb.storage.kv.set("project-settings-v1", { [`catalogManagerThreadId_${PROJECT}`]: "thr_legacy" });
+  harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }] }));
+  harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => method === "listProjects"
+    ? { projects: [{ id: "tracker_example", linkedBbProjectId: PROJECT }] }
+    : { projectId: "tracker_example", values: { manager: "thr_current" } });
+  harness.sdk.stub("threads.get", async () => makeThreadResponse({ id: "thr_current", projectId: PROJECT }));
+  await plugin(bb);
   const selector = { projectId: PROJECT, key: "catalogManagerThreadId" };
   const get = () => harness.behavior.callRpc("config.get", selector);
 
-  expect(await get()).toStrictEqual({});
-  await harness.behavior.callRpc("config.set", { ...selector, value: "thr_example" });
-  expect(await get()).toStrictEqual({ catalogManagerThreadId: "thr_example" });
-  await harness.behavior.callRpc("config.set", { ...selector, value: "" });
-  expect(await get()).toStrictEqual({ catalogManagerThreadId: "" });
+  expect(await harness.behavior.callRpc("config.get", { ...selector, projectId: "proj_other" })).toStrictEqual({});
+  expect(await get()).toStrictEqual({ catalogManagerThreadId: "thr_legacy" });
+  await expect(harness.behavior.callRpc("config.set", { ...selector, value: "thr_example" })).rejects.toThrow();
+  await expect(harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { catalogManagerThreadId: "" } })).rejects.toThrow();
+  expect(await get()).toStrictEqual({ catalogManagerThreadId: "thr_legacy" });
+  await expect(harness.behavior.callAgentTool("spawn_gate_profile_write",
+    { projectId: PROJECT, key: "sample", value: null, expectedRevision: "a".repeat(64) },
+    { projectId: PROJECT, threadId: "thr_legacy" })).rejects.toThrow(/Only the current Work Board manager/);
 });
 
 it("validates the builder remote and keeps it scoped to the selected project", async () => {
@@ -517,7 +530,7 @@ it("consumes tokens from the existing schema and transfers new arm data atomical
   expect(db.prepare("SELECT * FROM gate_token_arms").all()).toEqual([]);
 });
 
-it("queues the same owner notice for effective host and project catalog manager changes", async () => {
+it("queues one owner notice for an effective host catalog manager change", async () => {
   vi.useFakeTimers();
   const { harness } = await setup(false);
   const notices = vi.fn(async () => ({ id: "ans_example", created: true }));
@@ -525,30 +538,16 @@ it("queues the same owner notice for effective host and project catalog manager 
 
   await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
   await harness.behavior.setSettings({ catalogManagerThreadId: "thr_hostmanager" });
-  const project = { projectId: PROJECT, key: "catalogManagerThreadId" };
-  await harness.behavior.callRpc("config.set", { ...project, value: "thr_projectmanager" });
-  await harness.behavior.callRpc("config.set", { ...project, value: "thr_projectmanager" });
-  await expect(harness.behavior.callRpc("config.set", { ...project, value: "invalid" })).rejects.toThrow();
-  await harness.behavior.callRpc("settings.write", { projectId: PROJECT, values: { catalogManagerThreadId: "" } });
-
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledTimes(3);
-  const bodies = ["Scope: host", `Scope: ${PROJECT}`];
-  for (const [scope, from, to] of [
-    [bodies[0], "Absent", "thr_hostmanager"],
-    [bodies[1], "Absent", "thr_projectmanager"],
-    [bodies[1], "thr_projectmanager", "Absent"],
-  ]) {
-    expect(notices).toHaveBeenCalledWith(expect.objectContaining({
-      pluginId: "agent-hub", method: "notice",
-      input: expect.objectContaining({
-        title: "Spawn Gate catalog manager changed",
-        markdown: `${scope}\nActor: settings (identity unverified)\n\nBefore\n\n${from}\n\nAfter\n\n${to}`,
-      }),
-    }));
-  }
+  expect(notices).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    pluginId: "agent-hub", method: "notice",
+    input: expect.objectContaining({
+      title: "Spawn Gate catalog manager changed",
+      markdown: "Scope: host\nActor: settings (identity unverified)\n\nBefore\n\nAbsent\n\nAfter\n\nthr_hostmanager",
+    }),
+  }));
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledTimes(3);
+  expect(notices).toHaveBeenCalledTimes(1);
 });
 
 it("blocks bare and old admissions for a verified card policy and persists its clone across restart", async () => {

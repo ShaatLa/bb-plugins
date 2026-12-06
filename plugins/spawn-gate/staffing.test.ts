@@ -1,11 +1,11 @@
 import { afterEach, expect, it, vi } from "vitest";
-import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { createProfiles } from "./profiles";
 import { StartRefusal } from "./refusal";
 import { createStaffing, type StaffingBinding } from "./staffing";
 
 const disposals: (() => Promise<void>)[] = [];
-afterEach(async () => { for (const dispose of disposals.splice(0)) await dispose(); });
+afterEach(async () => { vi.useRealTimers(); for (const dispose of disposals.splice(0)) await dispose(); });
 const projectId = "proj_example";
 const attemptId = "attempt_example";
 const actor = "thr_manager";
@@ -82,15 +82,52 @@ it("reconciles an ambiguous post-admission response without launching twice", as
   expect(launch).toHaveBeenCalledOnce();
 });
 
-it("rejects a stale manager revision after an intervening settings write", async () => {
+const trackerId = "tracker_example";
+const projectLink = { id: trackerId, linkedBbProjectId: projectId };
+const configManager = (manager: string | null, id = trackerId) => ({ projectId: id, values: { manager } });
+
+function catalogFixture() {
   const { bb, harness } = setup();
   const db = bb.storage.database();
+  const hostManager = "thr_hostmanager";
+  const state = {
+    plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }],
+    manager: actor as string | null,
+    trackerReads: (): unknown => ({ projects: [projectLink] }),
+    managerRead: (): unknown => configManager(state.manager),
+    hostThread: (threadId: string) => makeThreadResponse({ id: threadId, projectId, status: "idle" }),
+  };
   harness.sdk.stub("projects.list", async () => [{ id: projectId }]);
+  harness.sdk.stub("plugins.list", async () => ({ plugins: state.plugins }));
+  harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => state.hostThread(threadId));
+  const notices = vi.fn(async (_input: unknown) => ({ id: "ans_example", created: true }));
+  const rpc = vi.fn(async (request: { pluginId: string; method: string; input: unknown }) => {
+    if (request.pluginId === "agent-hub") return notices(request.input);
+    if (request.pluginId !== "work-board") throw new Error("Unexpected peer");
+    if (request.method === "listProjects") {
+      expect(request.input).toEqual({});
+      return state.trackerReads();
+    }
+    expect(request.method).toBe("config.get");
+    expect(request.input).toEqual({ projectId: trackerId, key: "manager" });
+    return state.managerRead();
+  });
+  harness.sdk.stub("plugins.callRpc", rpc);
   harness.sdk.stub("providers.models", async () => ({
-    models: [{ id: tuple.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+    models: [{ id: tuple.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: tuple.effort }] }],
   }));
-  const profiles = createProfiles(bb, db, { host: () => actor, project: () => actor });
+  const profiles = createProfiles(bb, db, () => hostManager);
   const value = { label: "Standard", heavy: false, primary: tuple, equivalents: [] };
+  const write = (threadId: string, contextProject = projectId, scope: string | null = projectId) =>
+    harness.behavior.callAgentTool("spawn_gate_profile_write", {
+      ...(scope ? { projectId: scope } : {}), key: "standard", value,
+      expectedRevision: profiles.snapshot(scope ?? undefined).revision,
+    }, { threadId, projectId: contextProject });
+  return { harness, db, state, profiles, value, write, notices, rpc, hostManager };
+}
+
+it("rejects a stale manager revision after an intervening settings write", async () => {
+  const { harness, db, profiles, value } = catalogFixture();
   const revision = profiles.snapshot(projectId).revision;
   await profiles.writeFromSettings({ projectId, key: "standard", value });
   const result = await harness.behavior.callAgentTool("spawn_gate_profile_write", {
@@ -106,9 +143,7 @@ it("rejects a stale manager revision after an intervening settings write", async
 });
 
 it("rechecks the manager revision after live validation and before writing", async () => {
-  const { bb, harness } = setup();
-  const db = bb.storage.database();
-  harness.sdk.stub("projects.list", async () => [{ id: projectId }]);
+  const { harness, db, profiles, value } = catalogFixture();
   let unblock!: () => void;
   const paused = new Promise<void>(resolve => { unblock = resolve; });
   let calls = 0;
@@ -116,8 +151,6 @@ it("rechecks the manager revision after live validation and before writing", asy
     if (++calls === 1) await paused;
     return { models: [{ id: tuple.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: tuple.effort }] }] };
   });
-  const profiles = createProfiles(bb, db, { host: () => actor, project: () => actor });
-  const value = { label: "Manager proposal", heavy: false, primary: tuple, equivalents: [] };
   const inFlight = harness.behavior.callAgentTool("spawn_gate_profile_write", {
     projectId, key: "standard", value, expectedRevision: profiles.snapshot(projectId).revision,
   }, { threadId: actor, projectId });
@@ -204,4 +237,116 @@ it("uses the active-card ledger's confirmed no-start after a post-hook mint fail
   expect(staff.outcome(input, trusted())).toEqual(failed);
   expect(await staff.start("automatic", input, trusted())).toEqual(failed);
   expect(launch).toHaveBeenCalledOnce();
+});
+
+it("authorizes only the live current manager of the same project and preserves host authorization", async () => {
+  const { write, state, db, rpc, hostManager, profiles } = catalogFixture();
+  const next = "thr_next";
+  expect(profiles.managerTools(projectId, actor)).toEqual(["spawn_gate_profile_write"]);
+  expect(profiles.managerTools(projectId, next)).toEqual(["spawn_gate_profile_write"]);
+  expect(profiles.managerTools("", next)).toEqual([]);
+  expect(rpc).not.toHaveBeenCalled();
+  await expect(write(next)).rejects.toThrow(/Only the current Work Board manager/);
+  await expect(write(actor, "proj_other")).rejects.toThrow(/target BB project/);
+  expect(JSON.parse(await write(actor) as string)).toMatchObject({ status: "saved", changed: true });
+  state.manager = next;
+  expect(profiles.managerTools(projectId, actor)).toEqual(["spawn_gate_profile_write"]);
+  await expect(write(actor)).rejects.toThrow(/Only the current Work Board manager/);
+  expect(JSON.parse(await write(next) as string)).toMatchObject({ status: "saved", changed: false });
+  expect(db.prepare("SELECT actor, scope FROM staffing_profile_audit_v1").all()).toEqual([{ actor, scope: projectId }]);
+
+  const hostReadCount = rpc.mock.calls.length;
+  await expect(write(next, projectId, null)).rejects.toThrow(/host catalog manager/);
+  expect(JSON.parse(await write(hostManager, projectId, null) as string)).toMatchObject({ status: "saved", changed: true });
+  expect(rpc).toHaveBeenCalledTimes(hostReadCount);
+});
+
+it.each([
+  ["missing", []],
+  ["disabled", [{ id: "work-board", enabled: false, version: "0.169.0" }]],
+  ["below the minimum", [{ id: "work-board", enabled: true, version: "0.168.9" }]],
+  ["a prerelease below the minimum", [{ id: "work-board", enabled: true, version: "0.169.0-rc.1" }]],
+  ["unreadable", [{ id: "work-board", enabled: true, version: "unknown" }]],
+])("refuses project catalog writes when Work Board is %s", async (_name, plugins) => {
+  const { write, state, rpc, db } = catalogFixture();
+  state.plugins = plugins;
+  await expect(write(actor)).rejects.toThrow(/Enable Work Board 0.169.0 or later/);
+  expect(rpc).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT actor FROM staffing_profile_audit_v1").all()).toEqual([]);
+});
+
+it("accepts a newer peer series and still rejects incompatible response shapes", async () => {
+  const { write, state, db } = catalogFixture();
+  state.plugins[0].version = "0.170.0";
+  state.trackerReads = () => ({ projects: [{ id: trackerId }] });
+  await expect(write(actor)).rejects.toThrow(/compatible project and manager reads/);
+  state.trackerReads = () => ({ projects: [projectLink] });
+  state.managerRead = () => ({ projectId: trackerId, values: {} });
+  await expect(write(actor)).rejects.toThrow(/compatible project and manager reads/);
+  state.managerRead = () => configManager(actor, "tracker_other");
+  await expect(write(actor)).rejects.toThrow(/compatible project and manager reads/);
+  expect(db.prepare("SELECT actor FROM staffing_profile_audit_v1").all()).toEqual([]);
+  state.managerRead = () => configManager(actor);
+  expect(JSON.parse(await write(actor) as string)).toMatchObject({ status: "saved", changed: true });
+});
+
+it("refuses missing, ambiguous or changed links and unavailable or retired managers", async () => {
+  const { write, state, db } = catalogFixture();
+  state.trackerReads = () => ({ projects: [] });
+  await expect(write(actor)).rejects.toThrow(/exactly one/);
+  state.trackerReads = () => ({ projects: [projectLink, { ...projectLink, id: "tracker_other" }] });
+  await expect(write(actor)).rejects.toThrow(/exactly one/);
+  let linkReads = 0;
+  state.trackerReads = () => ({ projects: [{ ...projectLink, id: linkReads++ ? "tracker_other" : trackerId }] });
+  await expect(write(actor)).rejects.toThrow(/tracker link changed/);
+  state.trackerReads = () => ({ projects: [projectLink] });
+  state.manager = null;
+  await expect(write(actor)).rejects.toThrow(/no project manager/);
+  state.manager = actor;
+  state.managerRead = () => { throw new Error("transport failed"); };
+  await expect(write(actor)).rejects.toThrow(/compatible project and manager reads/);
+  state.managerRead = () => configManager(actor);
+
+  for (const overrides of [{ archivedAt: 1 }, { deletedAt: 1 }, { projectId: "proj_other" }]) {
+    state.hostThread = threadId => makeThreadResponse({ id: threadId, projectId, ...overrides });
+    await expect(write(actor)).rejects.toThrow(/live thread in this BB project/);
+  }
+  expect(db.prepare("SELECT actor FROM staffing_profile_audit_v1").all()).toEqual([]);
+});
+
+it("rechecks the current manager after provider validation", async () => {
+  const { harness, write, state, db } = catalogFixture();
+  harness.sdk.stub("providers.models", async () => {
+    state.manager = "thr_next";
+    return { models: [{ id: tuple.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: tuple.effort }] }] };
+  });
+  await expect(write(actor)).rejects.toThrow(/Only the current Work Board manager/);
+  expect(db.prepare("SELECT actor FROM staffing_profile_audit_v1").all()).toEqual([]);
+});
+
+it("rotates pending model notices and delivers to the current manager after recovery", async () => {
+  vi.useFakeTimers();
+  const { write, state, db, notices } = catalogFixture();
+  await write(actor);
+  const next = "thr_next";
+  const save = db.prepare("INSERT INTO staffing_profile_notices_v1 (id, scope, message) VALUES (?, ?, ?)");
+  for (let index = 0; index < 12; index++) save.run(`blocked-${index}`, "proj_unlinked", "Auth unavailable");
+  save.run("target", projectId, "A new model is available");
+  state.manager = null;
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
+    title: "Spawn Gate profile changed · standard",
+    markdown: expect.stringContaining(`Actor: ${actor}`),
+  }));
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toHaveBeenCalledTimes(1);
+  expect(db.prepare("SELECT delivered FROM staffing_profile_notices_v1 WHERE id='target'").get()).toEqual({ delivered: 0 });
+
+  state.manager = next;
+  await vi.advanceTimersByTimeAsync(120_000);
+  expect(notices).toHaveBeenCalledTimes(2);
+  expect(notices).toHaveBeenLastCalledWith(expect.objectContaining({
+    tickId: "target", projectId, threadId: next, title: "Spawn Gate profile model change",
+  }));
+  expect(db.prepare("SELECT delivered FROM staffing_profile_notices_v1 WHERE id='target'").get()).toEqual({ delivered: 1 });
 });

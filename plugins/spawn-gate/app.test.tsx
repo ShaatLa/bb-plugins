@@ -4,15 +4,11 @@ import { afterEach, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 const app = await loadPluginApp(() => import("./app"));
 afterEach(cleanup);
-Object.defineProperties(HTMLDialogElement.prototype, {
-  showModal: { configurable: true, value: function (this: HTMLDialogElement) { this.open = true; } },
-  close: { configurable: true, value: function (this: HTMLDialogElement) { this.open = false; } },
-});
 HTMLElement.prototype.scrollIntoView = vi.fn();
 const settingsSlot = (rpc: Record<string, (input: any) => unknown>, sdk = {}) =>
   renderSlot(app.settingsSections[0], {}, {
-    rpc: { "config.get": () => ({}), "profiles.settings.read": () => ({ profiles: [] }), ...rpc },
-    sdk: { threads: { list: async () => [] }, providers: { list: async () => [] }, ...sdk },
+    rpc: { "profiles.settings.read": () => ({ profiles: [] }), ...rpc },
+    sdk: { providers: { list: async () => [] }, ...sdk },
   });
 
 it("renders one project form and saves only the selected project", async () => {
@@ -220,6 +216,7 @@ it("autosaves a complete profile once and removes the entry explicitly", async (
     const option = await slot.findByRole("option", { name });
     await act(async () => { fireEvent.keyDown(option, { key: "Enter" }); });
   }
+  expect(slot.queryByRole("combobox", { name: "Project catalog manager" })).toBeNull();
   await choose("Catalog scope", "Project override");
   await choose("Profile key", "Add profile…");
   fireEvent.change(slot.getByLabelText("New profile key"), { target: { value: "standard" } });
@@ -242,39 +239,4 @@ it("autosaves a complete profile once and removes the entry explicitly", async (
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove entry" })); });
   expect(write).toHaveBeenCalledTimes(2);
   expect(write).toHaveBeenLastCalledWith({ projectId: "proj_sample", key: "standard", value: null });
-});
-
-it("offers a bounded manager chooser with top-level threads first, search, and clearing", async () => {
-  const projectId = "proj_sample";
-  const values = { enabled: false, method: "instruction", instruction: "", ttlMinutes: 10 };
-  const write = vi.fn(async (_input: unknown) => ({}));
-  const childTitle = "Example nested session with a very long title ".repeat(8).trim();
-  const list = vi.fn(async () => [
-    { id: "thr_child", projectId, title: childTitle, parentThreadId: "thr_example" },
-    { id: "thr_example", projectId, title: "Example manager", parentThreadId: null },
-  ]);
-  const slot = settingsSlot({
-    "settings.read": () => ({ projects: [{ id: projectId, name: "Sample", values }] }),
-    "config.set": write,
-  }, { threads: { list } });
-  const trigger = await slot.findByRole("button", { name: "Project catalog manager" });
-  expect(trigger.textContent).toBe("No manager");
-  expect(trigger.classList.contains("max-w-56")).toBe(true);
-  expect(list).not.toHaveBeenCalled();
-  fireEvent.click(trigger);
-  const chooser = slot.getByRole("dialog", { name: "Choose the catalog manager" });
-  const root = await slot.findByRole("button", { name: "Example manager" });
-  const child = slot.getByRole("button", { name: childTitle });
-  expect(chooser.classList.contains("max-w-lg")).toBe(true);
-  expect(root.compareDocumentPosition(child) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-  expect(child.querySelector(".truncate")?.textContent).toBe(childTitle);
-  fireEvent.change(slot.getByRole("textbox", { name: "Search project threads" }), { target: { value: "thr_child" } });
-  expect(slot.queryByRole("button", { name: "Example manager" })).toBeNull();
-  await act(async () => { fireEvent.click(child); });
-  expect(write).toHaveBeenCalledExactlyOnceWith({ projectId, key: "catalogManagerThreadId", value: "thr_child" });
-  expect(trigger.querySelector(".truncate")?.textContent).toBe(childTitle);
-  fireEvent.click(trigger);
-  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "No manager" })); });
-  expect(write).toHaveBeenCalledTimes(2);
-  expect(write).toHaveBeenLastCalledWith({ projectId, key: "catalogManagerThreadId", value: "" });
 });

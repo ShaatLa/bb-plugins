@@ -35,6 +35,8 @@ const projectValues = z.object({
   catalogManagerThreadId: z.string().regex(/^(?:thr_[a-z0-9]+)?$/).optional(),
 }).strict();
 type ProjectValues = z.infer<typeof projectValues>;
+const writableProjectValues = projectValues.omit({ catalogManagerThreadId: true }).partial().strict();
+type WritableProjectValues = z.infer<typeof writableProjectValues>;
 const configGetInput = z.object({ projectId: z.string(), key: projectValues.keyof().optional() }).strict();
 const fieldInput = <K extends keyof ProjectValues>(key: K) =>
   z.object({ projectId: z.string(), key: z.literal(key), value: projectValues.shape[key] }).strict();
@@ -42,14 +44,13 @@ const configSetInput = z.union([z.discriminatedUnion("key", [
   fieldInput("enabled"), fieldInput("method"), fieldInput("instruction"), fieldInput("script"),
   fieldInput("instructionFile"), fieldInput("templateFile"), fieldInput("planPartExperimentRole"),
   fieldInput("remote"), fieldInput("branch"), fieldInput("machine"), fieldInput("ttlMinutes"),
-  z.object({ projectId: z.string(), key: z.literal("catalogManagerThreadId"), value: z.string().regex(/^(?:thr_[a-z0-9]+)?$/) }).strict(),
 ]), z.object({
   projectId: z.string(), key: z.string().regex(/^modelTiers\.[a-z][a-z0-9-]{0,31}$/, "Use modelTiers.<tier>, for example modelTiers.example"),
   value: z.union([tierTarget, z.literal("")]),
 }).strict()]);
 export const rpcContract = defineRpcContract({
   "settings.read": { experimental_description: "Legacy settings read for all projects. To read one field, call config.get with projectId and key.", input: z.null(), output: z.object({ projects: z.array(z.object({ id: z.string(), name: z.string(), values: projectValues })) }) },
-  "settings.write": { experimental_description: "Legacy partial settings write for one project. For one field, call config.set with projectId, key and value.", input: z.object({ projectId: z.string(), values: projectValues.partial() }).strict(), output: projectValues },
+  "settings.write": { experimental_description: "Legacy partial settings write for one project. For one field, call config.set with projectId, key and value.", input: z.object({ projectId: z.string(), values: writableProjectValues }).strict(), output: projectValues },
   "config.get": { experimental_description: 'Read a project setting, e.g. {"projectId":"proj_example","key":"enabled"}. Omit key to read all fields for that project.', input: configGetInput, output: projectValues.partial() },
   "config.set": { experimental_description: 'Change one project setting, e.g. {"projectId":"proj_example","key":"ttlMinutes","value":15}. Set or remove one model tier with {"projectId":"proj_example","key":"modelTiers.example","value":"codex/model-example"} or value "".', input: configSetInput, output: projectValues.partial() },
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
@@ -214,18 +215,14 @@ Use the configured workflow. Changing gate settings to get a child started chang
     if (!catalog.models.some(entry => entry.id === model)) throw new Error(`${model} is not in ${providerId}'s model list. Run bb provider models ${providerId} and use a listed ID.`);
   };
   let catalogManager = (await settings.get()).catalogManagerThreadId;
-  const profiles = createProfiles(bb, db, {
-    host: () => catalogManager,
-    project: projectId => policy(projectId).catalogManagerThreadId ?? "",
-  });
+  const profiles = createProfiles(bb, db, () => catalogManager);
   settings.onChange(next => {
-    profiles.recordManagerChange("", catalogManager, next.catalogManagerThreadId);
+    profiles.recordHostManagerChange(catalogManager, next.catalogManagerThreadId);
     catalogManager = next.catalogManagerThreadId;
   });
-  const writeProject = async (projectId: string, update: Partial<ProjectValues> | ((current: ProjectValues) => Partial<ProjectValues>)) => {
+  const writeProject = async (projectId: string, update: WritableProjectValues | ((current: ProjectValues) => WritableProjectValues)) => {
     await requireProject(projectId);
     const write = writes.then(async () => {
-      const currentManager = policy(projectId).catalogManagerThreadId ?? "";
       const values = typeof update === "function" ? update(view(projectId)) : update;
       if (values.modelTiers) {
         const current = policy(projectId).modelTiers;
@@ -239,7 +236,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
       }
       await bb.storage.kv.set("project-settings-v1", next);
       config = next;
-      profiles.recordManagerChange(projectId, currentManager, policy(projectId).catalogManagerThreadId ?? "");
       return view(projectId);
     });
     writes = write.then(() => {}, () => {});
@@ -260,7 +256,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       const values = await writeProject(parsed.projectId, ({ modelTiers: { [tier]: _, ...rest } }) => ({ modelTiers: value ? { ...rest, [tier]: value } : rest }));
       return { modelTiers: values.modelTiers };
     }
-    const { projectId, key, value } = parsed as z.infer<typeof configSetInput> & { key: Exclude<keyof ProjectValues, "modelTiers"> };
+    const { projectId, key, value } = parsed as z.infer<typeof configSetInput> & { key: Exclude<keyof WritableProjectValues, "modelTiers"> };
     const values = await writeProject(projectId, { [key]: value });
     return { [key]: values[key] };
   };

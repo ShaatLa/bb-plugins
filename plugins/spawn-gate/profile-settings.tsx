@@ -3,8 +3,6 @@ import { useRpc, useSdk } from "@get-bb/plugin-sdk/app";
 import type { z } from "zod";
 import type { rpcContract } from "./server";
 import { Button } from "./components/ui/button";
-import { Icon } from "./components/ui/icon";
-import { ManagerThreadChooser, managerThreadTitle } from "./manager-thread-chooser";
 import { Input } from "./components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "./components/ui/select";
 import { SettingsSection, SettingsWithControl } from "./components/ui/settings-section";
@@ -34,75 +32,6 @@ function Picker({ label, value, options, onChange, disabled, placeholder = "Sele
       {options.map(option => <SelectItem key={option.value} value={option.value}>{option.label}</SelectItem>)}
     </SelectContent>
   </Select>;
-}
-
-function ManagerSetting({ projectId }: { projectId: string }) {
-  const rpc = useRpc<typeof rpcContract>();
-  const sdk = useSdk();
-  const [value, setValue] = useState("");
-  const [named, setNamed] = useState<{ id: string; title: string }>();
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(true);
-  const [notice, setNotice] = useState("");
-  const [error, setError] = useState("");
-  useEffect(() => {
-    let current = true;
-    void rpc.call("config.get", { projectId, key: "catalogManagerThreadId" }).then(
-      result => {
-        if (!current) return;
-        setValue(result.catalogManagerThreadId ?? "");
-        setBusy(false);
-      },
-      error => { if (current) setError(errorText(error)); },
-    );
-    return () => { current = false; };
-  }, [projectId, rpc]);
-
-  const namedId = named?.id;
-  useEffect(() => {
-    if (!value || namedId === value) return;
-    const abort = new AbortController();
-    void sdk.threads.list({ projectId, threadIds: [value], limit: 1, signal: abort.signal }).then(threads => {
-      const thread = threads.find(thread => thread.id === value && thread.projectId === projectId);
-      if (thread && !abort.signal.aborted) setNamed({ id: value, title: managerThreadTitle(thread) });
-    }, () => {});
-    return () => abort.abort();
-  }, [namedId, projectId, sdk, value]);
-
-  async function change(next: string, title: string) {
-    setOpen(false);
-    if (busy || next === value) return;
-    setBusy(true);
-    setError("");
-    setNotice("Saving…");
-    try {
-      await rpc.call("config.set", { projectId, key: "catalogManagerThreadId", value: next });
-      setValue(next);
-      setNamed(next ? { id: next, title } : undefined);
-      setNotice("Manager saved.");
-    } catch (error) {
-      setError(errorText(error));
-      setNotice("");
-    } finally {
-      setBusy(false);
-    }
-  }
-
-  const title = value ? (named?.id === value ? named.title : value) : "No manager";
-  return <>
-    <SettingsWithControl label="Project catalog manager">
-      <Button type="button" size="sm" variant="outline" aria-label="Project catalog manager" aria-haspopup="dialog"
-        disabled={busy} onClick={() => setOpen(true)}
-        className="h-8 min-w-0 max-w-56 justify-between gap-2 overflow-hidden border-input px-2.5 font-normal">
-        <span title={title} className="min-w-0 truncate">{title}</span>
-        <Icon name="ChevronDown" className="size-4 shrink-0 text-muted-foreground" />
-      </Button>
-    </SettingsWithControl>
-    {open && <ManagerThreadChooser projectId={projectId} current={value}
-      onClose={() => setOpen(false)} onPick={(id, name) => void change(id, name)} />}
-    {error ? <p role="alert" className="text-xs text-destructive">{error}</p>
-      : notice && <p role="status" className="text-xs text-muted-foreground">{notice}</p>}
-  </>;
 }
 
 function TupleFields({ title, tuple, providers, models, onChange }: {
@@ -136,7 +65,7 @@ export function ProfileSettings({ projectId, onBusyChange }: { projectId: string
   const [scope, setScope] = useState("host");
   return <SettingsSection title="Staffing profiles" bodyClassName="space-y-4">
     <p className="text-xs text-muted-foreground">Only the owner should change these settings. BB cannot verify the settings caller. Each catalog change is recorded and sent to the owner.</p>
-    <ManagerSetting projectId={projectId} />
+    <p className="text-xs text-muted-foreground">Project catalog write access follows the linked Work Board project manager.</p>
     <CatalogEditor key={scope} target={scope === "project" ? projectId : undefined}
       scope={scope} onScope={setScope} onBusyChange={onBusyChange} />
   </SettingsSection>;

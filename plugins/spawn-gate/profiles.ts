@@ -4,6 +4,7 @@ import { z } from "zod";
 import { assertNoSecretsInValue } from "./secret-guard";
 import { profileTuple, staffingDigest, type ProfileTuple } from "./staffing";
 import { tierName } from "./tiers";
+import { readCatalogProjectManager } from "./work-board";
 
 const projectId = z.string().regex(/^proj_[a-z0-9]+$/);
 const threadId = z.string().regex(/^thr_[a-z0-9]+$/);
@@ -81,7 +82,7 @@ function compareVersion(a: number[], b: number[]) {
 const notification = z.object({ id: z.string(), created: z.boolean() });
 
 export function createProfiles(bb: BbPluginApi, db: Database,
-  managers: { host(): string; project(projectId: string): string }) {
+  hostManager: () => string) {
   db.exec(`CREATE TABLE IF NOT EXISTS staffing_profiles_v1 (
     scope TEXT NOT NULL, key TEXT NOT NULL, value TEXT NOT NULL, PRIMARY KEY (scope, key)
   );
@@ -141,21 +142,28 @@ export function createProfiles(bb: BbPluginApi, db: Database,
     const statuses = await Promise.all(choices.map(tuple => validateTuple(bb, tuple, { projectId: input.projectId }, signal)));
     if (statuses.some(status => status !== "available")) throw new Error("A profile tuple's model or effort is invalid or could not be verified against live discovery.");
   }
-  function authorizeManager(scope: string | undefined, actor: string | undefined, contextProject: string | undefined) {
-    const configured = scope ? managers.project(scope) : managers.host();
-    return !!actor && configured === actor && (!scope || scope === contextProject);
+  async function authorizeManager(scope: string | undefined, actor: string, contextProject: string | undefined, signal: AbortSignal) {
+    if (!scope) {
+      if (hostManager() !== actor) throw new Error("Only the configured host catalog manager can write this scope.");
+      return;
+    }
+    if (scope !== contextProject) throw new Error("Use this tool from the target BB project.");
+    const manager = await readCatalogProjectManager(bb.sdk, scope, signal);
+    if (manager.id !== actor) throw new Error("Only the current Work Board manager can write this project's catalog.");
   }
   bb.agents.registerTool({
     name: "spawn_gate_profile_write",
-    description: "Save or remove one Spawn Gate catalog entry as its configured manager. Supply the catalog revision from the current profiles read.",
+    description: "Save or remove one Spawn Gate catalog entry as the current Work Board project manager or configured host catalog manager. Supply the catalog revision from the current profiles read.",
     parameters: managerWrite,
     async execute(input, ctx) {
-      if (!authorizeManager(input.projectId, ctx.threadId, ctx.projectId)) throw new Error("Only the configured catalog manager can write this scope.");
+      const actor = threadId.safeParse(ctx.threadId);
+      if (!actor.success) throw new Error("Use this tool from a verified BB session.");
+      await authorizeManager(input.projectId, actor.data, ctx.projectId, ctx.signal);
       if (snapshot(input.projectId).revision !== input.expectedRevision) return JSON.stringify({ status: "refused", reasonCode: "stale_catalog_revision" });
       await validateWrite(input, ctx.signal);
-      if (!authorizeManager(input.projectId, ctx.threadId, ctx.projectId)) throw new Error("The catalog manager changed.");
+      await authorizeManager(input.projectId, actor.data, ctx.projectId, ctx.signal);
       ctx.signal.throwIfAborted();
-      return JSON.stringify(commit(input, ctx.threadId!, input.expectedRevision));
+      return JSON.stringify(commit(input, actor.data, input.expectedRevision));
     },
   });
   const stop = new AbortController();
@@ -177,6 +185,9 @@ export function createProfiles(bb: BbPluginApi, db: Database,
   }
 
   let scanCursor = 0;
+  let noticeCursor = 0;
+  const pendingNotices = db.prepare(`SELECT rowid, id, scope, message FROM staffing_profile_notices_v1
+    WHERE delivered=0 ORDER BY rowid <= ?, rowid LIMIT 12`);
   async function scan() {
     const rows = db.prepare("SELECT scope,key,value FROM staffing_profiles_v1 ORDER BY scope,key").all() as Stored[];
     if (scanCursor >= rows.length) scanCursor = 0;
@@ -200,16 +211,18 @@ export function createProfiles(bb: BbPluginApi, db: Database,
         if (successor) notice.run(staffingDigest([row.scope, row.key, tuple.providerId, tuple.modelId, successor]), row.scope, `${detail} has a newer family member: ${successor}.`);
       }));
     }
-    const pending = db.prepare("SELECT id,scope,message FROM staffing_profile_notices_v1 WHERE delivered=0 LIMIT 12").all() as { id: string; scope: string; message: string }[];
+    const pending = pendingNotices.all(noticeCursor) as { rowid: number; id: string; scope: string; message: string }[];
     for (const item of pending) {
-      const manager = threadId.safeParse(item.scope ? managers.project(item.scope) : managers.host());
-      if (!manager.success) continue;
-      const target = await bb.sdk.threads.get({ threadId: manager.data }).catch(() => undefined);
-      if (!target || target.archivedAt != null || target.deletedAt != null || (item.scope && item.scope !== target.projectId)) continue;
+      noticeCursor = item.rowid;
+      const manager = item.scope ? undefined : threadId.safeParse(hostManager()).data;
+      const target = item.scope
+        ? await readCatalogProjectManager(bb.sdk, item.scope, stop.signal).catch(() => undefined)
+        : manager && await bb.sdk.threads.get({ threadId: manager }).catch(() => undefined);
+      if (!target || target.archivedAt != null || target.deletedAt != null || (!item.scope && target.id !== manager)) continue;
       // Agent Hub deduplicates deliveries by source and tick ID, including uncertain responses.
       const sent = await bb.sdk.plugins.callRpc({
         pluginId: "agent-hub", method: "notice", outputSchema: notification,
-        input: { source: "spawn-gate", tickId: item.id, projectId: target.projectId, threadId: manager.data,
+        input: { source: "spawn-gate", tickId: item.id, projectId: target.projectId, threadId: target.id,
           title: "Spawn Gate profile model change", markdown: item.message },
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
       }).catch(() => undefined);
@@ -231,12 +244,12 @@ export function createProfiles(bb: BbPluginApi, db: Database,
   bb.onDispose(() => { stop.abort(); clearInterval(timer); });
   return {
     snapshot,
-    recordManagerChange(scope: string, previous: string, next: string) {
+    recordHostManagerChange(previous: string, next: string) {
       if (previous === next) return;
-      audit.run(randomUUID(), Date.now(), scope, "catalogManagerThreadId", "settings (identity unverified)", previous || null, next || null);
+      audit.run(randomUUID(), Date.now(), "", "catalogManagerThreadId", "settings (identity unverified)", previous || null, next || null);
     },
     managerTools(project: string, actor: string) {
-      return authorizeManager(undefined, actor, project) || authorizeManager(project, actor, project)
+      return projectId.safeParse(project).success || (actor && actor === hostManager())
         ? ["spawn_gate_profile_write"] : [];
     },
     settings: ({ projectId }: z.infer<typeof profileListInput>) => snapshot(projectId),

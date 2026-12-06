@@ -492,16 +492,39 @@ through the plugin RPC CLI. If a settings path is exposed through
 `modelTiers`. The owner notice is the only signal the owner receives to detect
 such a write. There is no separate catalog CLI write command.
 
-The verified `spawn_gate_profile_write` tool can write only the caller's
-configured scope. Set the host manager thread in Spawn Gate plugin settings.
-For project overrides, set that project's catalog manager thread in Spawn Gate
-settings. The tool takes the effective `expectedRevision` and returns
-`stale_catalog_revision` when a newer edit changed it. Re-read the catalog
-before explicitly retrying. Profile changes and effective changes to either
-catalog manager setting create an audit record and an owner notice. Manager
-notices include the scope and the previous and new thread IDs. A validated tuple matches the provider's live model ID and effort.
-An explicitly configured `familyPrefix` enables newer-version notices when the
-IDs share that prefix and have numeric version suffixes.
+The native `spawn_gate_profile_write` tool uses the host-verified session.
+It appears in BB project sessions. For project writes, it checks that the
+session is live in that project and is the current Work Board manager of its
+sole linked tracker. It checks again after live model validation and before
+committing. Work Board must be enabled and at least 0.169.0. Spawn Gate checks
+the response shapes, the exact tracker and manager IDs, and the same unique
+tracker link on a fresh read. If any check fails, the write is refused. A
+Work Board manager change takes effect on the next verified write. There is
+no cross-plugin transaction with the final authority read. BB verifies the
+calling session. Work Board's manager assignment follows its owner-app
+convention.
+
+Host writes still require the separate host catalog manager configured in
+Spawn Gate plugin settings. The tool takes the effective `expectedRevision`
+and returns `stale_catalog_revision` when a newer edit changed it. Re-read the
+catalog before explicitly retrying. Profile changes and effective changes to
+the host manager setting create an audit record and an owner notice. A
+validated tuple matches the provider's live model ID and effort.
+
+Newer-version notices use an explicitly configured `familyPrefix` when the IDs
+share that prefix and have numeric version suffixes. A project model change
+notice is sent to the current verified Work Board manager. If the manager or
+verified reads are unavailable, delivery waits and is retried. Host model
+notices continue going to the configured host catalog manager.
+
+The former project `catalogManagerThreadId` is read-only legacy data and grants
+no rights on this version. The UI field is removed with the authorization
+change. An older server uses stored IDs again. Before rolling back, confirm
+that each stored project ID is empty or matches the current verified live
+Work Board manager, and restore the old server and its UI together. If the
+check fails, keep the compatible version unless the owner explicitly approves
+restoring the former policy and clearing or reassigning the differing values
+before resuming catalog writes.
 
 Only authenticated Work Board can call `staffing.start.v1`,
 `staffing.emergency.start.v1`, or `staffing.outcome.v1`. Each takes only

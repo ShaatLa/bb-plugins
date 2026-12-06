@@ -430,7 +430,10 @@ without replacing focused controls. See UPSTREAM.md for vendored UI provenance.
 Spawn Gate owns the host catalog and optional project overrides used by Work
 Board staffing. The catalog starts empty. Use the Spawn Gate settings to edit
 one entry or `bb agent-spawn-gate profiles list --project <id>` to inspect the
-effective entries. A configured manager can write with the current catalog
-revision through the verified manager tool. See
-[the staffing contract](START-CONTRACT.md#work-board-staffing-v1) for the
-settings attribution limitation, launch policy and durable receipts.
+effective entries. The current manager of the linked Work Board tracker can
+write project entries through `spawn_gate_profile_write` with the current
+catalog revision. Spawn Gate confirms that authority on each write against
+enabled Work Board 0.169.0 or later. Host catalog manager authority is
+configured separately in Spawn Gate plugin settings. See
+[the staffing contract](START-CONTRACT.md#work-board-staffing-v1) for authority
+checks, model-change notices, rollback and staffing receipts.

@@ -144,3 +144,41 @@ export async function requireCardParent(
   throw new StartRefusal("card_parent_role_forbidden",
     `${card.task.key}: The parent is ${role}. Only the current card lead or project manager may start from a nested session. Ask this card's lead to start the child.`);
 }
+
+const trackerLinks = z.object({
+  projects: z.array(z.object({ id: z.string().min(1), linkedBbProjectId: z.string().min(1).nullable() })),
+});
+const catalogWorkBoardVersion = /^(0|[1-9]\d*)\.(0|[1-9]\d*)\.(0|[1-9]\d*)(-[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?(?:\+[0-9A-Za-z-]+(?:\.[0-9A-Za-z-]+)*)?$/;
+
+export async function readCatalogProjectManager(sdk: BbPluginApi["sdk"], projectId: string, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(10_000)]);
+  const incompatible = () => new Error("Cannot verify catalog authority. Enable Work Board 0.169.0 or later with compatible project and manager reads, then retry.");
+  const plugins = await sdk.plugins.list({ signal: deadline }).catch(() => { throw incompatible(); });
+  const peer = plugins.plugins.find(plugin => plugin.id === "work-board");
+  const version = peer?.enabled && catalogWorkBoardVersion.exec(peer.version);
+  if (!version || !(Number(version[1]) > 0 || Number(version[2]) > 169
+    || (Number(version[2]) === 169 && (Number(version[3]) > 0 || !version[4])))) throw incompatible();
+
+  async function linkedTracker() {
+    const result = await sdk.plugins.callRpc({
+      pluginId: "work-board", method: "listProjects", input: {}, outputSchema: trackerLinks, signal: deadline,
+    }).then(value => trackerLinks.parse(value)).catch(() => { throw incompatible(); });
+    const matches = result.projects.filter(tracker => tracker.linkedBbProjectId === projectId);
+    if (matches.length !== 1) throw new Error("Catalog authority requires exactly one Work Board tracker linked to this BB project.");
+    return matches[0].id;
+  }
+
+  const trackerId = await linkedTracker();
+  const manager = await sdk.plugins.callRpc({
+    pluginId: "work-board", method: "config.get", input: { projectId: trackerId, key: "manager" }, outputSchema: projectManager, signal: deadline,
+  }).then(value => projectManager.parse(value)).catch(() => { throw incompatible(); });
+  if (manager.projectId !== trackerId) throw incompatible();
+  if (!manager.values.manager) throw new Error("The linked Work Board tracker has no project manager.");
+  const target = await sdk.threads.get({ threadId: manager.values.manager, signal: deadline }).catch(() => null);
+  if (!target || target.id !== manager.values.manager || target.projectId !== projectId || target.archivedAt != null || target.deletedAt != null) {
+    throw new Error("The Work Board manager must be a live thread in this BB project.");
+  }
+  if (await linkedTracker() !== trackerId) throw new Error("The Work Board tracker link changed. Retry with the current link.");
+  deadline.throwIfAborted();
+  return target;
+}
