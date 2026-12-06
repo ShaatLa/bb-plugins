@@ -202,19 +202,38 @@ describe('public limits.get', () => {
   type Win={ kind:string;id:string;label:string;usedPercent:number;resetsAt:string;model:string|null };
   const weekly=(usedPercent:number,resetsAt=RESET,label='Weekly limit'): Win => ({ kind:'weekly',id:label==='Weekly limit'?'secondary':label,label,usedPercent,resetsAt:new Date(resetsAt).toISOString(),model:null });
   const provider={ pluginId:'provider-claude-code',resourceId:'res-example' }, pool={ pluginId:'account-pool',resourceId:'pool-acct-example' };
-  type Opts={ windows?:(call:number) => Win[]; claudeAccounts?:number; codex?:boolean; observedAt?:number; outside?:boolean };
+  const direct = { providerId:'claude-code', modelId:'claude-sonnet-5-5', familyKey:'sonnet', route:'direct' as const };
+  const pooled = { ...direct, route:'pooled' as const };
+  const hostId = 'host_example';
+  const poolRow = (id = pool.resourceId, fields: Record<string, unknown> = {}) => ({
+    id, provider:'claude', kind:'oauth', enabled:true, status:'ready', heldUntil:null, usageRestriction:null, ...fields,
+  });
+  const routable = { accepting:true, routing:{ claude:true, codex:true }, parent:null };
+  type Opts={ windows?:(call:number) => Win[]; claudeAccounts?:number; codex?:boolean; observedAt?:number; outside?:boolean;
+    routing?:unknown; poolRows?:unknown; twoPoolAccounts?:boolean; alias?:boolean; foreignDirect?:boolean; secondObservedAt?:number };
   async function open(o:Opts={}) {
     vi.useFakeTimers({ toFake:['Date'] }); vi.setSystemTime(NOW);
     let calls=0;
+    const methods: string[] = [];
     const rpc=async ({ pluginId,method,input }: { pluginId:string;method:string;input:{ resourceId?:string } }) => {
-      if (method==='account.list') return [];
+      methods.push(method);
+      if (method==='status.get') {
+        if (o.routing instanceof Error) throw o.routing;
+        return o.routing ?? routable;
+      }
+      if (method==='account.list') return o.poolRows ?? [];
       if (method.endsWith('listResources')) return pluginId==='provider-claude-code'
-        ? { resources:Array.from({ length:o.claudeAccounts ?? 1 },(_,i) => ({ id:i ? `res-${i}` : 'res-example',providerId:'claude-code',label:'Claude Code',accountKey:i ? `acct-${i}` : 'acct-example' })) }
+        ? { resources:Array.from({ length:o.claudeAccounts ?? 1 },(_,i) => ({ id:i ? `res-${i}` : 'res-example',providerId:'claude-code',label:'Claude Code',accountKey:i ? `acct-${i}` : 'acct-example',
+          scope:o.foreignDirect ? {kind:'host',hostId:'host_other'} : {kind:'shared'} })) }
         : { resources:[{ id:'pool-acct-example',providerId:'claude-code',label:'Claude Code',accountKey:'acct-example' },
+          ...(o.twoPoolAccounts ? [{ id:'pool-secondary',providerId:'claude-code',label:'Second',accountKey:'pool-secondary' }] : []),
+          ...(o.alias ? [{ id:'pool-alias',providerId:'claude-code',label:'Alias',accountKey:'acct-example' }] : []),
           ...(o.codex ? [{ id:'pool-acct-example-2',providerId:'codex',label:'Codex',accountKey:'acct-example',scope:{ kind:'host',hostId:'host_example',hostName:'Example Mac' } }] : [])] };
       if (input.resourceId==='pool-acct-example-2') return { accountKey:'acct-example',observedAt:null,usage:{ status:'unauthenticated',message:'sign in again' } };
+      if (input.resourceId==='pool-secondary') return { accountKey:'pool-secondary',observedAt:o.secondObservedAt ?? NOW-3*M,
+        usage:{ status:'ok',windows:[weekly(85,NOW+L/2)] } };
       if (input.resourceId==='res-example') calls++;
-      const key=input.resourceId==='res-example' || input.resourceId==='pool-acct-example' ? 'acct-example' : `acct-${input.resourceId!.slice(4)}`;
+      const key=input.resourceId==='res-example' || input.resourceId==='pool-acct-example' || input.resourceId==='pool-alias' ? 'acct-example' : `acct-${input.resourceId!.slice(4)}`;
       return { accountKey:key,observedAt:o.observedAt ?? NOW-M,usage:{ status:'ok',planLabel:'Max 5x',windows:o.windows?.(calls) ?? [weekly(1)] } };
     };
     const { bb,harness }=createFakePluginHost({ pluginId:'tokenomos',sdk:{ projects:{ list: async () => [] },system:{ config: async () => ({ primaryHostId:'host_example' }) },
@@ -222,8 +241,8 @@ describe('public limits.get', () => {
     const db=bb.storage.database(); bb.storage.migrate(db,MIGRATIONS);
     const settings=bb.settings.define({ rawRetentionDays:{ type:'number',default:30,label:'Raw' },rollupRetentionDays:{ type:'number',default:200,label:'Rollups' },referenceModel:{ type:'string',default:'claude-sonnet-5-5',label:'Reference' },includeOutsideBb:{ type:'boolean',default:o.outside ?? false,label:'Outside' },priceOverrides:{ type:'string',default:'{}',label:'Overrides' } });
     registerRpc(bb,db,settings);
-    const get=async (input:{ hostId?:string }={}) => await harness.behavior.callRpc('limits.get',input,asPlugin) as z.infer<typeof limitsGetSchema>;
-    return { db,harness,get,settings,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
+    const get=async (input:{ hostId?:string; roomFor?: (typeof direct | typeof pooled)[] }={}) => await harness.behavior.callRpc('limits.get',input,asPlugin) as z.infer<typeof limitsGetSchema>;
+    return { db,harness,get,methods,settings,close: async () => { await harness.lifecycle.dispose(); vi.useRealTimers(); } };
   }
   const seedPrevious=(db:{ prepare(sql:string):{ run(...a:unknown[]):unknown } }) => db.prepare("INSERT INTO cursor(name,value) VALUES ('limits-windows',?)")
     .run(JSON.stringify({ 'claude-code\u0000acct-example\u0000Weekly limit':{ last:{ startsAt:START-L,resetsAt:START,observedAt:START-H,usedPercent:40 } } }));
@@ -247,6 +266,87 @@ describe('public limits.get', () => {
       expect(forecastPercent).toBeCloseTo(42.5,1);
       // Another machine's account is left out unless that machine is asked for; shared ones always come.
       expect((await t.get({ hostId:'host_other' })).accounts.map(a => a.providerId)).toEqual(['claude-code']);
+    } finally { await t.close(); }
+  });
+
+  it('adds room scores only on request, with no routing read for legacy or direct calls', async () => {
+    const t=await open({ windows:() => [weekly(75,NOW+L/2)] });
+    try {
+      expect(await t.get()).not.toHaveProperty('roomScores');
+      expect(t.methods.filter(m => m === 'account.list')).toHaveLength(1); // legacy plan labels
+      expect(t.methods).not.toContain('status.get');
+      const result = await t.get({ hostId, roomFor:[direct] });
+      expect(result.roomScores).toEqual([{ hostId,...direct,state:'known',score:0.5,reasonCode:null,
+        observedAt:NOW-M,validUntil:NOW+29*M,coverage:{ usable:1,measured:1,paidKeys:0 },
+        windows:[{ accountId:expect.stringMatching(/^[a-f0-9]{64}$/),key:'Weekly limit',usedPercent:75,
+          observedAt:NOW-M,resetsAt:NOW+L/2,lengthMs:L }] }]);
+      expect(result.roomScores?.[0].windows[0]).not.toHaveProperty('email');
+      expect(t.methods.filter(m => m === 'account.list')).toHaveLength(1);
+      expect(t.methods).not.toContain('status.get');
+      await expect(t.get({ roomFor:[direct] })).rejects.toThrow();
+      await expect(t.get({ hostId,roomFor:[direct,direct] })).rejects.toThrow();
+    } finally { await t.close(); }
+  });
+
+  it('measures all usable pooled subscription identities once and excludes paid keys from the mean', async () => {
+    const t=await open({ windows:() => [weekly(70,NOW+L/2)], twoPoolAccounts:true, alias:true,
+      poolRows:[poolRow(),poolRow('pool-alias'),poolRow('pool-secondary'),poolRow('paid',{kind:'api-key'}),
+        poolRow('error',{status:'error'}),poolRow('disabled',{enabled:false}),poolRow('exhausted',{status:'exhausted'}),
+        poolRow('held',{heldUntil:NOW+M}),poolRow('restricted',{usageRestriction:{reason:'spend_control_reached',resetAt:NOW+M}})] });
+    try {
+      const row = (await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0];
+      expect(row).toMatchObject({ state:'known',observedAt:NOW-3*M,validUntil:NOW+27*M,
+        coverage:{ usable:3,measured:2,paidKeys:1 } });
+      expect(row?.score).toBeCloseTo(0.45);
+      expect(row?.windows).toHaveLength(2);
+      expect(t.methods.filter(m => m === 'status.get')).toHaveLength(1);
+      expect(t.methods.filter(m => m === 'account.list')).toHaveLength(2);
+    } finally { await t.close(); }
+  });
+
+  it.each([
+    { poolRows:[poolRow('exhausted',{status:'exhausted'})], why:'no_usable_accounts' },
+    { poolRows:[poolRow('paid',{kind:'api-key'}),poolRow('exhausted',{status:'exhausted'})], why:'paid_keys_only' },
+    { poolRows:[poolRow('unmatched')], why:'account_unverified' },
+    { poolRows:[poolRow(),poolRow('pool-secondary')], twoPoolAccounts:true, secondObservedAt:NOW-31*M, why:'incomplete_windows' },
+    { poolRows:[poolRow('bad',{kind:null})], why:'routing_unverified' },
+    { routing:{...routable,routing:{claude:false,codex:true}}, why:'routing_unverified' },
+    { routing:{...routable,parent:{mode:'proxy',availability:{claude:false,codex:true}}}, why:'routing_unverified' },
+    { routing:new Error('timeout'), why:'routing_unverified' },
+  ])('returns $why when pooled evidence cannot score', async ({why,...options}) => {
+    const t=await open(options);
+    try {
+      expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({
+        state:'unknown',score:null,reasonCode:why,observedAt:null,validUntil:null,windows:[],
+      });
+    } finally { await t.close(); }
+  });
+
+  it('uses the observation scope of the direct source and never scores a remote pool', async () => {
+    const t=await open({ foreignDirect:true,poolRows:[poolRow()] });
+    try {
+      expect((await t.get({ hostId,roomFor:[direct] })).roomScores?.[0]).toMatchObject({reasonCode:'account_unverified'});
+      expect((await t.get({ hostId:'host_other',roomFor:[pooled] })).roomScores?.[0]).toMatchObject({reasonCode:'routing_unverified'});
+      expect(t.methods).not.toContain('status.get');
+    } finally { await t.close(); }
+  });
+
+  it('applies exact and family windows, excludes a different family, and expires at a nonlimiting reset', async () => {
+    const general = weekly(75,NOW+L/2);
+    const exact = { ...weekly(100,NOW+L/2,'Exact'),model:direct.modelId };
+    const fable = { ...weekly(100,NOW+L/2,'Fable'),model:'fable' };
+    const family = { ...weekly(95,NOW+L/2,'Family'),model:'SONNET' };
+    const short = { ...weekly(0,NOW+5*M,'5h'),kind:'five-hour' };
+    const t=await open({ windows:() => [general,exact,fable,family,short],poolRows:[poolRow()] });
+    try {
+      const row=(await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0];
+      expect(row).toMatchObject({ state:'known',score:0,validUntil:NOW+5*M,
+        windows:[{key:'weekly:claude-sonnet-5-5'}] });
+      const second=(await t.get({ hostId,roomFor:[{...pooled,modelId:'claude-sonnet-next'}] })).roomScores?.[0];
+      expect(second).toMatchObject({state:'known',windows:[{key:'weekly:sonnet'}]});
+      expect(second?.score).toBeCloseTo(0.1);
+      vi.setSystemTime(NOW+6*M);
+      expect((await t.get({ hostId,roomFor:[pooled] })).roomScores?.[0]).toMatchObject({reasonCode:'incomplete_windows'});
     } finally { await t.close(); }
   });
 

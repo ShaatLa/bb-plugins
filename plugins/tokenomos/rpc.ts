@@ -10,6 +10,7 @@ import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
 import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
 import { createLimitCollector, windowKey, type CollectorState, type LimitAccount } from './ingest/usage-limits.js';
+import { quotaRoom } from './ingest/quota-room.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -74,6 +75,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     save(TRACKED, t);
   };
   const refreshLimits = () => limitPending ??= Promise.all([collectLimitsNow(), refreshMachines()]).then(([accounts]) => {
+    if (!db.open) return; // A background refresh can finish after the plugin database closes.
     const had = limitCache !== undefined;
     limitCache = { at: Date.now(), accounts };
     trackReadings(accounts, limitCache.at);
@@ -148,7 +150,7 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
         return { ...w, asOf, lengthMs: length, ...windowPace(w.usedPercent, w.resetsAt, length, asOf, rate, method), spend, usage };
       }) };
     });
-    return { o, heavy, accounts };
+    return { o, heavy, accounts, all };
   };
   let watched: {at:number;key:string;value:ReturnType<typeof watchlist>}|undefined;
   const handlers: PluginRpcHandlers<typeof rpcContract> = {
@@ -161,12 +163,13 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
       const { o, heavy, accounts } = await computeLimits();
       const target = o.heavyTargetPercent ?? 50;
       return { heavyModels: heavy, heavyTarget: target > 0 ? target / 100 : null,
-        accounts: accounts.map(({ host: _h, accountId: _i, source: _s, sources: _ss, ...a }) => ({ ...a,
+        accounts: accounts.map(({ host: _h, accountId: _i, source: _s, sources: _ss, sourceScopes: _scopes, ...a }) => ({ ...a,
           windows: a.windows.map(({ asOf: _a, lengthMs: _l, method: _m, reason: _r, spend: _sp, ...w }) => w) })) };
     },
     'limits.get': async i => {
-      const { o, accounts } = await computeLimits(i.hostId);
-      return { version: 1 as const, now: o.now, accounts: accounts.map(a => ({
+      const { o, accounts, all } = await computeLimits(i.hostId);
+      const roomScores = i.roomFor && i.hostId ? await quotaRoom(sdk, i.hostId, selfHost, i.roomFor, all) : undefined;
+      return { version: 1 as const, now: o.now, ...(roomScores ? { roomScores } : {}), accounts: accounts.map(a => ({
         accountId: a.accountId ?? `${a.providerId}\0${a.label}`, providerId: a.providerId, label: a.label, plan: a.plan, host: a.host ?? null,
         source: a.source ?? null, sources: a.sources ?? [], status: a.status, message: a.message, observedAt: a.observedAt, stale: !!a.stale,
         windows: a.windows.map(w => {

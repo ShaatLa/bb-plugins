@@ -53,6 +53,7 @@ Cost shape everywhere: `{ usd: number | null, tokens: { freshIn, cacheRead, cach
 Other plugins must use only these three: Tokenomos refuses a plugin caller on any other method with code `forbidden`, and the refusal names them.
 
 - `limits.get` input `{ hostId?: string }` → `{ version: 1, now, accounts: [{ accountId, providerId, label, plan, host, source, sources, status, message, observedAt, stale, windows: [{ key, id, label, kind, model, usedPercent, resetsAt, startsAt, lengthMs, elapsedShare, forecastPercent, pace, runsOutAt, room, forecast: { method, reason, usdPerHour, usdPerPercent }, asOf, stale, seenAt }] }] }`: provider limit windows with pace (`forecastPercent / 100`) and forecast for routing work. `room` is null when the pace is unknown or the reading is stale, never true without evidence; `forecast.reason` says why a forecast is missing. Field semantics are in the plugin README.
+- For quota-aware selection, add explicit `hostId` and `roomFor: [{providerId, modelId, familyKey?, route: "direct" | "pooled"}]`. Read the exact echoed query from `roomScores`, use a known score only before `validUntil`, and treat unknown as missing evidence. The score compares remaining quota to remaining window time. Account Pooler still picks pooled accounts. See the quota room contract in the README.
 
 The two cost RPCs are tagged `usage` and accept 1 to 2000 thread IDs (2000 spans in the time-window form); one call dedupes shared threads and descendants, so send a whole set (an epic) in one call rather than summing per-item results.
 

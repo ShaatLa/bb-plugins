@@ -97,7 +97,7 @@ describe('collectLimits', () => {
     )).map(r => r.account);
     const source = { pluginId: 'provider-a', resourceId: 'x' };
     expect(accounts).toEqual([{ providerId: 'a', label: 'A', host: null, plan: null, status: 'error', message: 'offline', observedAt: null, windows: [],
-      accountId: 'a\0provider-a\0x', source, sources: [source] }]);
+      accountId: 'a\0provider-a\0x', source, sources: [source], sourceScopes: [{ ...source, scope: null }] }]);
   });
 
   it('takes a failed provider plugin\'s account from an aggregator, and shows the last good numbers when both fail', async () => {

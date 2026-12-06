@@ -143,9 +143,36 @@ export const limitsSchema = z.object({
 });
 
 const source = z.object({ pluginId: z.string(), resourceId: z.string() });
+export const roomQuerySchema = z.strictObject({
+  providerId: z.string().min(1), modelId: z.string().min(1), familyKey: z.string().min(1).optional(),
+  route: z.enum(['direct', 'pooled']),
+});
+export const roomQueryKey = ({ providerId, modelId, familyKey, route }: z.infer<typeof roomQuerySchema>) =>
+  JSON.stringify([providerId, modelId, familyKey ?? null, route]);
+export const limitsGetInput = z.object({
+  hostId: z.string().min(1).optional(),
+  roomFor: z.array(roomQuerySchema).max(32)
+    .refine(rows => new Set(rows.map(roomQueryKey)).size === rows.length, 'Duplicate roomFor query').optional(),
+}).refine(input => input.roomFor === undefined || input.hostId !== undefined, 'roomFor requires hostId');
+const roomIdentity = roomQuerySchema.extend({
+  hostId: z.string().min(1),
+  coverage: z.object({ usable: count.nullable(), measured: count.nullable(), paidKeys: count.nullable() }),
+});
+const roomReason = z.enum(['routing_unverified', 'no_usable_accounts', 'paid_keys_only', 'account_unverified', 'incomplete_windows']);
+const limitingWindow = z.object({ accountId: z.string(), key: z.string(), usedPercent: num, observedAt: num, resetsAt: num, lengthMs: num });
+export const roomScoreSchema = z.discriminatedUnion('state', [
+  roomIdentity.extend({
+    state: z.literal('known'), score: z.number().finite().nonnegative(), reasonCode: z.null(),
+    observedAt: num, validUntil: num, windows: z.array(limitingWindow).min(1),
+  }),
+  roomIdentity.extend({
+    state: z.literal('unknown'), score: z.null(), reasonCode: roomReason,
+    observedAt: z.null(), validUntil: z.null(), windows: z.tuple([]),
+  }),
+]);
 /** Public `limits.get` v1: fields are only ever added; a breaking change gets a new method name. Semantics in README. */
 export const limitsGetSchema = z.object({
-  version: z.literal(1), now: num,
+  version: z.literal(1), now: num, roomScores: z.array(roomScoreSchema).max(32).optional(),
   accounts: z.array(z.object({
     accountId: z.string(), providerId: z.string(), label: z.string(), plan: z.string().nullable(),
     host: z.object({ id: z.string(), name: z.string() }).nullable(), source: source.nullable(), sources: z.array(source),
@@ -166,7 +193,7 @@ export const limitsGetSchema = z.object({
 
 export const rpcContract = defineRpcContract({
   limits:{tags,input:z.object({}),output:limitsSchema},
-  'limits.get': { tags, input: z.object({ hostId: z.string().min(1).optional() }), output: limitsGetSchema },
+  'limits.get': { tags, input: limitsGetInput, output: limitsGetSchema },
   // One global setting at a time; the value is validated by that setting's own schema on the server.
   'config.get': { input: z.object({}), output: z.object({ values: z.record(z.string(), z.union([z.string(), z.number(), z.boolean()])) }) },
   'config.options': { input: z.object({}), output: z.object({ referenceModels: z.array(z.object({ model: z.string(), label: z.string(), provider: z.string().nullable() })) }) },

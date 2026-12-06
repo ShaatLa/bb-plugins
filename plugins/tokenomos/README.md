@@ -160,6 +160,16 @@ How the forecast is made:
 
 Treat a reading as unavailable when the account is missing, `status` is not `"ok"`, the account or the applicable window is `stale`, or `observedAt` is older than you accept. A fresh reading with `room: null` is usable; it has no forecast yet. Answers come from a cache refreshed in the background at most once a minute; only the first read after Tokenomos starts waits for the sources, so call it with a timeout (3 s) and fall back on an error.
 
+### Optional quota room scores
+
+Pass an explicit `hostId` and `roomFor: [{providerId, modelId, familyKey?, route}]` to get an additive `roomScores` array with one result per query. Supply at most 32 distinct queries. Use `route: "direct"` for a verified direct start and `"pooled"` for a verified Account Pooler route. Supply the verified model family when the provider publishes family-scoped windows. Omitting `roomFor` preserves the old response and adds no routing calls.
+
+Each entry echoes the host and query, and carries `state`, `score`, `reasonCode`, `observedAt`, `validUntil`, `coverage: {usable, measured, paidKeys}` and `windows`. Known scores are nonnegative. For each subscription, take the minimum across applicable windows of remaining quota fraction divided by remaining time fraction, with a one-minute time floor capped at the window length. For example, 25% of quota with half the window left scores 0.5. The pooled score averages the verified subscription scores equally. A zero score means verified exhaustion of the measured quota. The limiting windows include an opaque `accountId`, window `key`, `usedPercent`, `observedAt`, `resetsAt` and `lengthMs`. The score expires at the earliest applicable reset or 30 minutes from the oldest observation.
+
+Direct evidence must identify one account and match the actual direct observation's host or shared scope. Pooled evidence uses local Account Pooler routing and its enabled, ready accounts, excluding active holds and restrictions that prevent use. A proxy route without the authoritative upstream account inventory has unknown coverage. Subscription identities are deduplicated and all must have fresh, applicable evidence. API keys are counted in coverage without a score. Account Pooler still routes requests and chooses the account.
+
+Unknown reasons are `routing_unverified`, `no_usable_accounts`, `paid_keys_only`, `account_unverified` and `incomplete_windows`. An unknown result has null score and timestamps and no limiting windows. Coverage counts are null when unavailable. The score is advisory and does not reserve quota or predict which account Pooler will use.
+
 ## CLI
 
 ```sh

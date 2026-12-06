@@ -18,8 +18,11 @@ export type LimitAccount = {
   accountId?: string;
   /** The report the account's fresh windows come from, and every resource merged into it in that collection. */
   source?: Source | null; sources?: Source[];
+  /** Route evidence is private; the public account host remains the merged display scope. */
+  sourceScopes?: ScopedSource[];
 };
 export type Source = { pluginId: string; resourceId: string };
+type ScopedSource = Source & { scope: { kind: 'shared' } | { kind: 'host'; hostId: string } | null };
 export type CallRpc = (pluginId: string, method: string, input: unknown, signal: AbortSignal) => Promise<unknown>;
 export type Discover = (method: string) => Promise<{ pluginId: string }[]>;
 
@@ -79,6 +82,9 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
       const { resources } = listSchema.parse(await callRpc(pluginId, LIST, {}, AbortSignal.timeout(timeoutMs)));
       return await Promise.all(resources.map(async r => {
         // Resource ids are stable, so a key learned earlier still names the account when the source stops reporting it.
+        const source = { pluginId, resourceId: r.id };
+        const scope = resourceScope(r.scope);
+        const sourceScopes = [{ ...source, scope }];
         const resource = `${pluginId}\0${r.id}`, listed = r.accountKey ?? knownKeys.get(resource);
         if (r.accountKey) knownKeys.set(resource, r.accountKey);
         const fallbackId = `${r.providerId}\0${listed ?? resource}`, plan = pluginId === POOL ? poolPlans.get(r.id) : undefined;
@@ -88,9 +94,9 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
           if (key) knownKeys.set(resource, key);
           const id = key ? `${r.providerId}\0${key}` : fallbackId;
           if (plan) plans.set(id, plan);
-          return { id, account: { ...toAccount(r, got), source: { pluginId, resourceId: r.id } } };
+          return { id, account: { ...toAccount(r, got), source, sourceScopes } };
         } catch (error) {
-          return { id: fallbackId, account: { ...failed(r, error), source: { pluginId, resourceId: r.id } } };
+          return { id: fallbackId, account: { ...failed(r, error), source, sourceScopes } };
         }
       }));
     } catch { return []; }
@@ -100,8 +106,9 @@ export async function collectLimits(discover: Discover, callRpc: CallRpc, selfId
     const kept = out.get(id);
     if (!kept) { out.set(id, { ...account, accountId: id, sources: [account.source!] }); continue; }
     const sources = [...kept.sources!, account.source!];
+    const sourceScopes = [...kept.sourceScopes!, ...account.sourceScopes!];
     // An aggregator standing in for a failed provider plugin keeps the provider's own label.
-    const next = kept.status !== 'ok' && account.status === 'ok' ? { ...account, accountId: id, label: kept.label, sources } : { ...kept, sources };
+    const next = kept.status !== 'ok' && account.status === 'ok' ? { ...account, accountId: id, label: kept.label, sources, sourceScopes } : { ...kept, sources, sourceScopes };
     // An account several machines (or a shared source) report belongs to none of them.
     out.set(id, kept.host?.id === account.host?.id ? next : { ...next, host: null });
   }
@@ -174,6 +181,11 @@ function toAccount(r: z.infer<typeof listSchema>['resources'][number], got: z.in
     }),
   };
 }
+
+const resourceScope = (scope: z.infer<typeof scopeSchema>): ScopedSource['scope'] => {
+  if (scope?.kind === 'shared') return { kind: 'shared' };
+  return scope?.kind === 'host' && scope.hostId ? { kind: 'host', hostId: scope.hostId } : null;
+};
 
 const hostOf = ({ scope: s }: z.infer<typeof listSchema>['resources'][number]) =>
   s?.kind === 'host' && s.hostId ? { id: s.hostId, name: s.hostName || s.hostId } : null;
