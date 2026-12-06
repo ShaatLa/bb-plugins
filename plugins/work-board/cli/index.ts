@@ -1945,6 +1945,14 @@ export function registerTasksCli(
               description:
                 "Leave out the automatic pause and resume comments this machine proved it generated; nothing is deleted locally, the default export keeps every comment",
             },
+            "page-large-task-records": {
+              type: "boolean",
+              description: "Use archive v40 pages for task records that exceed the ordinary file limits",
+            },
+            "task-record-headroom": {
+              type: "boolean",
+              description: "Include task records over 50% of either size limit in the JSON report",
+            },
             machine: MACHINE_OPTION,
             json: JSON_OPTION,
           },
@@ -1969,7 +1977,11 @@ export function registerTasksCli(
                 project.id,
                 resolve(ctx.cwd ?? process.cwd(), input.options.out),
                 hostId,
-                { compactAutoPauseComments: input.options["compact-auto-pause-comments"] === true },
+                {
+                  compactAutoPauseComments: input.options["compact-auto-pause-comments"] === true,
+                  pageLargeTaskRecords: input.options["page-large-task-records"] === true,
+                  taskRecordHeadroom: input.options["task-record-headroom"] === true,
+                },
               );
               return input.options.json
                 ? JSON.stringify(result)

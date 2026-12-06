@@ -502,6 +502,10 @@ bb work-board import --from .bb/tasks/<project-id> --overwrite
 
 `export --compact-auto-pause-comments` is an opt-in, read-only projection for a snapshot whose cards outgrew a size limit because of the automatic pause and resume comments earlier versions wrote. It leaves out only comments that this machine proved it generated (a stored proof, seeded by a migration from the pause log while it still showed the event: exact body, time and one automatic event, no thread, evidence, attachment or other reference) and rechecked on each export; a comment of a copy or an import without that proof is always kept. It adds no comment or file and changes no archive version, local comments stay, and the JSON result lists per card the omitted count and the ordinary bytes before and after. Without the option the export keeps every comment, byte for byte as before.
 
+Use `export --page-large-task-records` to split records that exceed their existing size limits. If any record is split, the snapshot uses archive v40 and carries the original record version. Its task file is a pointer to consecutive UTF-8 parts in `task-pages/<task-id>/`. Existing readers and checks must support v40 before you enable this flag. Each pointer and part is at most 1 MiB. A record requiring more than 32 MiB or 33 parts aborts the export and leaves the previous snapshot in place. The flags for paging and pause-comment compaction are independent.
+
+Add `--task-record-headroom --json` to report records above half of either applicable limit, with ordinary and whole sizes and the physical page sizes where applicable. This report works with paging off.
+
 ```text
 .bb/tasks/<project-id>/
   project.json

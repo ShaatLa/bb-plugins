@@ -29,6 +29,20 @@ import {
   sha256,
 } from "./storage";
 
+import {
+  exceedsTaskLimits,
+  ordinaryBytes,
+  PAGE_DIRECTORY,
+  PAGED_ARCHIVE_VERSION,
+  pagedManifestSchema,
+  pageTask,
+  partPath,
+  PLAN_TASK_MAX_BYTES,
+  readPages,
+  recordSizes,
+  TASK_MAX_BYTES,
+} from "./paging";
+
 const exportsInProgress = new Set<string>();
 const missing = (error: unknown) =>
   /\bENOENT\b|does not exist|not found/i.test(errorMessage(error));
@@ -36,12 +50,15 @@ const missing = (error: unknown) =>
 function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
   const host = hostId ? { hostId } : {};
   return {
-    async read(path: string, rootPath: string) {
+    async read(path: string, rootPath: string, limit?: number) {
       const file = await bb.sdk.files.read({ ...host, path, rootPath });
-      return Buffer.from(
+      if (limit !== undefined && file.sizeBytes > limit) throw new Error(`Archive file exceeds ${limit} bytes: ${path}`);
+      const bytes = Buffer.from(
         file.content,
         file.contentEncoding === "base64" ? "base64" : "utf8",
       );
+      if (limit !== undefined && bytes.length > limit) throw new Error(`Archive file exceeds ${limit} bytes: ${path}`);
+      return bytes;
     },
     async write(path: string, bytes: Buffer) {
       const result = await bb.sdk.files.write({
@@ -89,12 +106,15 @@ async function mapJson<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R
   return results;
 }
 
-function parseArchiveJson(text: string, legacy = false): unknown {
-  const value = JSON.parse(rewriteLegacyAttachmentLinks(JSON.stringify(JSON.parse(text))));
-  if (legacy && value.task) {
-    delete value.task.executionTarget;
-    delete value.task.requesterThreadId;
-    for (const question of value.questions ?? []) {
+function normalizeLegacyTask(value: unknown, legacy: boolean): unknown {
+  if (!legacy || !value || typeof value !== "object" || !("task" in value) ||
+      !value.task || typeof value.task !== "object") return value;
+  const task = value.task as Record<string, unknown>;
+  delete task.executionTarget;
+  delete task.requesterThreadId;
+  if ("questions" in value && Array.isArray(value.questions)) {
+    for (const question of value.questions) {
+      if (!question || typeof question !== "object") continue;
       question.kind = "decision";
       question.askedByThread = null;
     }
@@ -102,39 +122,80 @@ function parseArchiveJson(text: string, legacy = false): unknown {
   return value;
 }
 
+function parseArchiveJson(text: string, legacy = false): unknown {
+  return normalizeLegacyTask(JSON.parse(rewriteLegacyAttachmentLinks(JSON.stringify(JSON.parse(text)))), legacy);
+}
+
+type ArchiveFiles = ReturnType<typeof clientFiles>;
+type PagePaths = Map<string, "file" | "directory">;
+
+async function readArchive(files: ArchiveFiles, root: string) {
+  const header = parseArchiveJson((await files.read(join(root, "project.json"), root)).toString("utf8"));
+  const paged = typeof header === "object" && header !== null && "version" in header && header.version === PAGED_ARCHIVE_VERSION;
+  let manifest: ProjectArchive["manifest"];
+  if (paged) {
+    const { recordVersion, ...wrapper } = pagedManifestSchema.parse(header);
+    manifest = { ...wrapper, version: recordVersion };
+  } else {
+    manifest = archiveProjectSchema.parse(header);
+  }
+  const pagePaths: PagePaths = new Map();
+  const readTask = async (id: string) => {
+    const bytes = await files.read(join(root, "tasks", `${id}.json`), root, paged ? PLAN_TASK_MAX_BYTES : undefined);
+    const text = bytes.toString("utf8");
+    let value = paged ? JSON.parse(text) as unknown : parseArchiveJson(text, manifest.version < 17);
+    if (paged && value !== null && typeof value === "object" && "layout" in value) {
+      const result = await readPages(id, text, value, async path => {
+        try {
+          return await files.read(join(root, path), root, TASK_MAX_BYTES);
+        } catch (error) {
+          if (missing(error)) throw new Error(`Missing archive page: ${path}`);
+          throw error;
+        }
+      });
+      pagePaths.set(PAGE_DIRECTORY, "directory");
+      pagePaths.set(`${PAGE_DIRECTORY}/${id}`, "directory");
+      for (let part = 1; part <= result.partCount; part++) pagePaths.set(partPath(id, part), "file");
+      // The serialized task is already canonical. Normalize legacy links without reserializing the record.
+      value = normalizeLegacyTask(JSON.parse(rewriteLegacyAttachmentLinks(result.text)), manifest.version < 17);
+    } else if (paged) {
+      const record = archiveTaskSchema.parse(value);
+      if (exceedsTaskLimits(recordSizes(record, bytes.length))) throw new Error(`Unpaged archive task exceeds its size limit: ${id}`);
+      value = parseArchiveJson(text, manifest.version < 17);
+    }
+    const record = archiveTaskSchema.parse(value);
+    if (record.task.id !== id) throw new Error(`Task ID does not match its filename: ${id}`);
+    return record;
+  };
+  // Only one paged record is assembled at a time; ordinary archives keep their existing parallelism.
+  let records: ArchiveTask[];
+  if (paged) {
+    records = [];
+    for (const id of manifest.taskIds) records.push(await readTask(id));
+    if (pagePaths.size === 0) throw new Error("Paged archive contains no paged records");
+    const listing = await files.list(root);
+    if (listing.truncated) throw new Error("Archive page listing was truncated");
+    const unseen = new Map(pagePaths);
+    for (const entry of listing.paths) {
+      const path = relative(root, resolve(root, entry.path)).split(sep).join("/");
+      if (path !== PAGE_DIRECTORY && !path.startsWith(`${PAGE_DIRECTORY}/`)) continue;
+      if (unseen.get(path) !== entry.kind || !unseen.delete(path)) throw new Error(`Unexpected archive page path: ${path}`);
+    }
+    if (unseen.size) throw new Error(`Missing archive page path: ${unseen.keys().next().value}`);
+  } else {
+    records = await mapJson(manifest.taskIds, readTask);
+  }
+  const archive = { manifest, records };
+  validateArchive(archive);
+  return { archive, pagePaths };
+}
+
 export async function readProjectArchive(
   bb: BbPluginApi,
   hostId: string | undefined,
   root: string,
 ): Promise<ProjectArchive> {
-  const files = clientFiles(bb, hostId);
-  const manifest = archiveProjectSchema.parse(
-    parseArchiveJson(
-      (await files.read(join(root, "project.json"), root)).toString("utf8"),
-    ),
-  );
-  const records = await mapJson(manifest.taskIds, async (id) => {
-    const record = archiveTaskSchema.parse(
-      parseArchiveJson(
-        (await files.read(join(root, "tasks", `${id}.json`), root)).toString(
-          "utf8",
-        ),
-        manifest.version < 17,
-      ),
-    );
-    if (record.task.id !== id)
-      throw new Error(`Task ID does not match its filename: ${id}`);
-    return record;
-  });
-  const archive = { manifest, records };
-  validateArchive(archive);
-  return archive;
-}
-
-/** What the board checker measures of a record: the file without the plan fields when it has a plan, else the whole file. */
-function ordinaryBytes(record: ArchiveTask): number {
-  const { plan, planNotes: _notes, planReviews: _reviews, ...rest } = record;
-  return Buffer.byteLength(jsonText(plan ? rest : record));
+  return (await readArchive(clientFiles(bb, hostId), root)).archive;
 }
 
 function compactionReport(records: ArchiveTask[], omitted: Map<string, Comment[]>) {
@@ -153,7 +214,7 @@ export async function exportProject(
   projectId: string,
   out: string,
   hostId?: string,
-  options: { compactAutoPauseComments?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; pageLargeTaskRecords?: boolean; taskRecordHeadroom?: boolean } = {},
 ) {
   const key = `${hostId ?? "server"}:${out}`;
   if (exportsInProgress.has(key))
@@ -166,13 +227,13 @@ export async function exportProject(
   let movedPrevious = false;
   let promoted = false;
   try {
-    let previous: ProjectArchive | null = null;
+    let previous: Awaited<ReturnType<typeof readArchive>> | null = null;
     try {
-      previous = await readProjectArchive(bb, hostId, out);
+      previous = await readArchive(files, out);
     } catch (error) {
       if (!missing(error)) throw error;
     }
-    if (previous && previous.manifest.project.id !== projectId) {
+    if (previous && previous.archive.manifest.project.id !== projectId) {
       throw new Error("Export directory belongs to another project");
     }
     // A snapshot owns its directory; refuse to replace unrelated files or a Git repository.
@@ -182,8 +243,9 @@ export async function exportProject(
             "project.json",
             "tasks",
             "attachments",
-            ...previous.manifest.taskIds.map((id) => `tasks/${id}.json`),
-            ...previous.records.flatMap((r) =>
+            ...previous.archive.manifest.taskIds.map((id) => `tasks/${id}.json`),
+            ...previous.pagePaths.keys(),
+            ...previous.archive.records.flatMap((r) =>
               r.attachments.map((a) => `attachments/${a.id}`),
             ),
           ]
@@ -217,16 +279,45 @@ export async function exportProject(
     );
     const archive = { manifest: capture.manifest, records };
     validateArchive(archive);
-    await mapJson(records, (record) =>
-      files.write(
-        join(staged, "tasks", `${record.task.id}.json`),
-        Buffer.from(jsonText(record)),
-      ),
-    );
-    await files.write(
-      join(staged, "project.json"),
-      Buffer.from(jsonText(archive.manifest)),
-    );
+    const headroom: Array<ReturnType<typeof recordSizes> & {
+      key: string; ordinaryRemaining: number; wholeRemaining: number;
+      pageCount: number; largestPageBytes: number | null; pageRemaining: number | null;
+    }> = [];
+    let paged = false;
+    const writeTask = async (record: ArchiveTask) => {
+      const id = record.task.id;
+      const path = join(staged, "tasks", `${id}.json`);
+      const bytes = Buffer.from(jsonText(record));
+      if (!options.pageLargeTaskRecords && !options.taskRecordHeadroom) return files.write(path, bytes);
+      const sizes = recordSizes(record, bytes.length);
+      const pages = options.pageLargeTaskRecords && exceedsTaskLimits(sizes) ? pageTask(id, bytes) : null;
+      if (pages) {
+        paged = true;
+        await files.write(path, Buffer.from(jsonText(pages.pointer)));
+        for (const [index, part] of pages.parts.entries()) {
+          await files.write(join(staged, partPath(id, index + 1)), part);
+        }
+      } else {
+        await files.write(path, bytes);
+      }
+      if (options.taskRecordHeadroom && (sizes.ordinaryBytes > sizes.ordinaryLimit / 2 || sizes.wholeBytes > sizes.wholeLimit / 2)) {
+        const largestPageBytes = pages ? Math.max(...pages.parts.map(part => part.length)) : null;
+        headroom.push({
+          key: record.task.key, ...sizes,
+          ordinaryRemaining: sizes.ordinaryLimit - sizes.ordinaryBytes,
+          wholeRemaining: sizes.wholeLimit - sizes.wholeBytes,
+          pageCount: pages?.parts.length ?? 0, largestPageBytes,
+          pageRemaining: largestPageBytes === null ? null : TASK_MAX_BYTES - largestPageBytes,
+        });
+      }
+    };
+    if (options.pageLargeTaskRecords) {
+      for (const record of records) await writeTask(record);
+    } else {
+      await mapJson(records, writeTask);
+    }
+    const outputManifest = paged ? { ...archive.manifest, version: PAGED_ARCHIVE_VERSION, recordVersion: archive.manifest.version } : archive.manifest;
+    await files.write(join(staged, "project.json"), Buffer.from(jsonText(outputManifest)));
     // The SDK lists missing directories as empty, so ensure even the first target exists.
     await files.mkdir(out);
     await checkDirectory();
@@ -243,12 +334,17 @@ export async function exportProject(
         );
       }
     }
+    const usedShare = (row: typeof headroom[number]) => Math.max(row.ordinaryBytes / row.ordinaryLimit, row.wholeBytes / row.wholeLimit);
     return {
       projectId,
       out,
       tasks: records.length,
       attachments: records.reduce((n, r) => n + r.attachments.length, 0),
       ...(options.compactAutoPauseComments ? { compactAutoPauseComments: compactionReport(records, capture.omittedByTask) } : {}),
+      ...(options.taskRecordHeadroom ? { taskRecordHeadroom: {
+        projection: options.compactAutoPauseComments ? "compacted" : "full",
+        cards: headroom.sort((a, b) => usedShare(b) - usedShare(a) || a.key.localeCompare(b.key)),
+      } } : {}),
     };
   } catch (error) {
     if (movedPrevious && !promoted) {

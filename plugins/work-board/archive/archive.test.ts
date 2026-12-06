@@ -28,6 +28,7 @@ import {
 } from "../attachments";
 import { exportProject, importProject, readProjectArchive } from ".";
 import { ANSWERED_WITHDRAWAL_ARCHIVE_VERSION, jsonText } from "./contract";
+import { partPath, TASK_MAX_BYTES } from "./paging";
 import { legacyBoard, scheduleHistory } from "../db/legacy-schedule-fixture";
 import { restoreProject } from "./storage";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition } from "../shared/statuses";
@@ -293,6 +294,157 @@ async function fileTree(root: string): Promise<Record<string, string>> {
   await walk(root);
   return files;
 }
+
+describe("opt-in paged archives", () => {
+  it("leaves default and opted-in small files identical, and reports headroom without paging", async () => {
+    const source = await seed();
+    const out = join(await directory(), "snapshot");
+    const { project, bb, store, task, harness } = source;
+    const cli = (extra: string[]) => harness.runCli(["export", "--out", out, "--project", project.prefix, "--json", ...extra]);
+    const initial = await cli([]);
+    expect(initial.exitCode).toBe(0);
+    const baseline = await fileTree(out);
+    expect((await cli(["--page-large-task-records"])).stdout).toBe(initial.stdout);
+    expect(await fileTree(out)).toEqual(baseline);
+
+    const taskFile = `tasks/${task.id}.json`;
+    const shell = JSON.parse((await readFile(join(out, taskFile))).toString("utf8"));
+    shell.task.description = "";
+    const overhead = Buffer.byteLength(jsonText(shell));
+    const setBodySize = (target: number) => bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?")
+      .run(" ".repeat(target - overhead), task.id);
+    for (const bytes of [TASK_MAX_BYTES / 2, TASK_MAX_BYTES / 2 + 1, TASK_MAX_BYTES]) {
+      setBodySize(bytes);
+      const withoutFlags = await cli([]);
+      const unchanged = await fileTree(out);
+      const report = await cli(["--task-record-headroom"]);
+      expect(report.exitCode).toBe(0);
+      expect(await fileTree(out)).toEqual(unchanged);
+      expect(Buffer.from(unchanged[taskFile]!, "base64")).toHaveLength(bytes);
+      expect(JSON.parse(withoutFlags.stdout)).not.toHaveProperty("taskRecordHeadroom");
+      expect(JSON.parse(report.stdout).taskRecordHeadroom).toEqual({ projection: "full", cards: bytes === TASK_MAX_BYTES / 2
+        ? []
+        : [{ key: task.key, ordinaryBytes: bytes, ordinaryLimit: TASK_MAX_BYTES, ordinaryRemaining: TASK_MAX_BYTES - bytes,
+          wholeBytes: bytes, wholeLimit: TASK_MAX_BYTES, wholeRemaining: TASK_MAX_BYTES - bytes,
+          pageCount: 0, largestPageBytes: null, pageRemaining: null }] });
+      expect((await cli(["--page-large-task-records"])).exitCode).toBe(0);
+      expect(await fileTree(out)).toEqual(unchanged);
+    }
+    setBodySize(TASK_MAX_BYTES + 1);
+    expect((await cli([])).exitCode).toBe(0);
+    expect((await readFile(join(out, taskFile))).length).toBe(TASK_MAX_BYTES + 1);
+    expect(await readdir(out)).not.toContain("task-pages");
+    expect((await cli(["--page-large-task-records"])).exitCode).toBe(0);
+    expect(JSON.parse(await readFile(join(out, taskFile), "utf8"))).toMatchObject({ layout: "paged-task.v1", bytes: TASK_MAX_BYTES + 1 });
+  });
+
+  it("exports the original bytes with a strict pointer, keeps old attachments and plans, and restores losslessly", async () => {
+    const source = await seed();
+    const db = source.bb.storage.database();
+    const plans = createPlanStore(db, source.store.tasks);
+    const author = { kind: "person", name: "Owner", threadId: null } as const;
+    plans.save({ taskId: source.task.id, op: "replace", baseVersion: 0, body: "# Original plan", summary: "Draft", author });
+    plans.save({ taskId: source.task.id, op: "replace", baseVersion: 1, body: "# Updated plan", summary: "Update", author });
+    plans.save({ taskId: source.child.id, op: "replace", baseVersion: 0, body: "# Plan-only material", summary: "Draft", author });
+    const planBody = "a".repeat(TASK_MAX_BYTES);
+    db.prepare("UPDATE task_plan_versions SET body=? WHERE task_id=?").run(planBody, source.child.id);
+    db.prepare("UPDATE task_plans SET body=? WHERE task_id=?").run(planBody, source.child.id);
+    db.prepare("UPDATE comments SET body=? WHERE id=?").run("An old entry. ".repeat(85_000) + " Конец.", source.comment.id);
+
+    const root = await directory();
+    const legacy = join(root, "legacy"), out = join(root, "paged");
+    await exportProject(source.bb, source.store, source.project.id, legacy);
+    const result = await exportProject(source.bb, source.store, source.project.id, out, undefined, { pageLargeTaskRecords: true, taskRecordHeadroom: true });
+    const name = `tasks/${source.task.id}.json`;
+    const original = await readFile(join(legacy, name));
+    const pointer = JSON.parse(await readFile(join(out, name), "utf8"));
+    expect(pointer).toEqual({ layout: "paged-task.v1", taskId: source.task.id, bytes: original.length,
+      sha256: createHash("sha256").update(original).digest("hex"), partCount: 2 });
+    const parts = await Promise.all([1, 2].map(n => readFile(join(out, partPath(source.task.id, n)))));
+    expect(parts.every(part => part.length <= TASK_MAX_BYTES)).toBe(true);
+    expect(Buffer.concat(parts).equals(original)).toBe(true);
+    const planHeavyPath = `tasks/${source.child.id}.json`;
+    const planHeavy = await readFile(join(legacy, planHeavyPath));
+    expect(planHeavy.length).toBeGreaterThan(TASK_MAX_BYTES);
+    expect(planHeavy.length).toBeLessThan(8 * TASK_MAX_BYTES);
+    expect((await readFile(join(out, planHeavyPath))).equals(planHeavy)).toBe(true);
+    const legacyManifest = JSON.parse(await readFile(join(legacy, "project.json"), "utf8"));
+    expect(JSON.parse(await readFile(join(out, "project.json"), "utf8")))
+      .toEqual({ ...legacyManifest, version: 40, recordVersion: legacyManifest.version });
+    expect(result.taskRecordHeadroom?.cards).toMatchObject([{ key: source.task.key, wholeBytes: original.length,
+      pageCount: 2, largestPageBytes: TASK_MAX_BYTES, pageRemaining: 0 }]);
+    expect(await readProjectArchive(source.bb, undefined, out)).toEqual(await readProjectArchive(source.bb, undefined, legacy));
+
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    const restored = join(root, "restored");
+    await exportProject(target.bb, target.store, source.project.id, restored);
+    expect((await readFile(join(restored, name))).equals(original)).toBe(true);
+    expect((await readFile(join(restored, "attachments", source.commentAttachment.id))).toString()).toBe("Comment artifact");
+
+    await exportProject(source.bb, source.store, source.project.id, out);
+    expect(await fileTree(out)).toEqual(await fileTree(legacy));
+    await exportProject(source.bb, source.store, source.project.id, out, undefined, { pageLargeTaskRecords: true });
+
+    const tree = await fileTree(out);
+    source.faults.promote = true;
+    await expect(exportProject(source.bb, source.store, source.project.id, out, undefined, { pageLargeTaskRecords: true })).rejects.toThrow(/Rename failed/);
+    expect(await fileTree(out)).toEqual(tree);
+    source.faults.promote = false;
+    await exportProject(source.bb, source.store, source.project.id, out, undefined, { pageLargeTaskRecords: true });
+    expect(await fileTree(out)).toEqual(tree);
+    db.prepare("UPDATE comments SET body=? WHERE id=?").run("Shortened.", source.comment.id);
+    await exportProject(source.bb, source.store, source.project.id, out, undefined, { pageLargeTaskRecords: true });
+    expect(await readdir(out)).not.toContain("task-pages");
+    expect(JSON.parse(await readFile(join(out, "project.json"), "utf8")).version).toBe(legacyManifest.version);
+  });
+
+  it("refuses extra, missing, renamed, oversized and modified pages, and malformed pointers", async () => {
+    const source = await seed();
+    const { bb, store, project, task } = source;
+    bb.storage.database().prepare("UPDATE tasks SET description=? WHERE id=?").run(" ".repeat(TASK_MAX_BYTES), task.id);
+    const out = join(await directory(), "snapshot");
+    await exportProject(bb, store, project.id, out, undefined, { pageLargeTaskRecords: true });
+    const path = (n: number) => join(out, partPath(task.id, n));
+    const read = () => readProjectArchive(bb, undefined, out);
+    const first = await readFile(path(1));
+    await writeFile(path(3), "unmanaged");
+    await expect(read()).rejects.toThrow(/Unexpected archive page path/);
+    await expect(exportProject(bb, store, project.id, out)).rejects.toThrow(/Unexpected archive page path/);
+    await rm(path(3));
+    await rename(path(2), path(3));
+    await expect(read()).rejects.toThrow(/Missing archive page/);
+    await rename(path(3), path(2));
+    await rm(path(1));
+    await expect(read()).rejects.toThrow(/Missing archive page/);
+    await writeFile(path(1), Buffer.alloc(TASK_MAX_BYTES + 1, " "));
+    await expect(read()).rejects.toThrow(/Archive file exceeds/);
+    const changed = Buffer.from(first);
+    changed[0] = 0x20;
+    await writeFile(path(1), changed);
+    await expect(read()).rejects.toThrow(/SHA-256 mismatch/);
+    await writeFile(path(1), first);
+    const pointerFile = join(out, "tasks", `${task.id}.json`);
+    const exact = await readFile(pointerFile, "utf8");
+    const { sha256, ...missing } = JSON.parse(exact);
+    for (const malformed of [jsonText(missing), jsonText({ ...missing, sha256, extra: true }),
+      exact.replace('"layout":', '"extra":null, "layout":'), exact.replace('"partCount":', '"partCount":2,"partCount":')]) {
+      await writeFile(pointerFile, malformed);
+      await expect(read()).rejects.toThrow(/Invalid page pointer/);
+    }
+    await writeFile(pointerFile, exact);
+    const projectFile = join(out, "project.json");
+    const manifest = JSON.parse(await readFile(projectFile, "utf8"));
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 41 }, { ...manifest, extra: true }]) {
+      await writeFile(projectFile, jsonText(invalid));
+      await expect(read()).rejects.toThrow();
+    }
+    await writeFile(projectFile, jsonText({ ...manifest, recordVersion: 38 }));
+    expect((await read()).manifest.version).toBe(38);
+    await writeFile(projectFile, jsonText(manifest));
+    expect((await read()).records).toHaveLength(3);
+  });
+});
 
 describe("project archives", () => {
   it("records project PR history from an imported link", async () => {
@@ -3542,6 +3694,21 @@ describe("compact export of automatic pause comments", () => {
     expect(full.result).not.toHaveProperty("compactAutoPauseComments");
     // Nothing is deleted locally.
     expect(s.db.prepare("SELECT count(*) AS n FROM comments WHERE task_id=?").get(s.task.id)).toEqual({ n: all.length });
+  });
+
+  it("pages the compacted projection and reports its headroom without changing default compaction", async () => {
+    const s = await withLegacyRows();
+    s.db.prepare("UPDATE tasks SET description=? WHERE id=?").run(" ".repeat(TASK_MAX_BYTES), s.task.id);
+    const ordinary = await exportOf(s, true);
+    const paged = join(await directory(), "paged");
+    const result = await exportProject(s.bb, s.store, s.project.id, paged, undefined, {
+      compactAutoPauseComments: true, pageLargeTaskRecords: true, taskRecordHeadroom: true,
+    });
+    expect(result.compactAutoPauseComments).toEqual(ordinary.result.compactAutoPauseComments);
+    expect(result.taskRecordHeadroom).toMatchObject({
+      projection: "compacted", cards: [{ key: s.task.key, pageCount: 2 }],
+    });
+    expect(await readProjectArchive(s.bb, undefined, paged)).toEqual(await readProjectArchive(s.bb, undefined, ordinary.out));
   });
 
   it("drops the proof of a changed comment and never lets a copy without proof qualify", async () => {
