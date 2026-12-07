@@ -3378,3 +3378,39 @@ it('keeps an open Background updates group open and the anchored card inside it 
     expect(tops.get(view)).toBe(1695);
   } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); localStorage.removeItem('bb-plugin-answers:open-groups'); }
 });
+
+it('cancels deferred restore.current when the reader scrolls during initial multi-page load', async () => {
+  localStorage.setItem('bb-plugin-answers:page:scroll', JSON.stringify({ thr_one: { top: 203, depth: 2 } }));
+  selectContact('thr_one');
+  const tops = new WeakMap<Element, number>();
+  let totalHeight = 1000;
+  let page2Ready = false;
+  const page1 = { items: [{ ...base, id: 'ans_p1', question: 'Page 1 Q', questionSeq: 3, answer: 'Page 1 A', answerSeq: 4, readAt: 1, createdAt: 2, answeredAt: 2 }], nextCursor: '1|ans_p1' };
+  const page2 = { items: [{ ...base, id: 'ans_p2', question: 'Page 2 Q', questionSeq: 1, answer: 'Page 2 A', answerSeq: 2, readAt: 1, createdAt: 1, answeredAt: 1 }], nextCursor: null };
+  let resolvePage2!: (value: typeof page2) => void;
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(500),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockImplementation(() => totalHeight),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+  ];
+  try {
+    const { slot } = setup({
+      list: (input: any) => input.cursor === '1|ans_p1' ? new Promise(resolve => { resolvePage2 = resolve; }) : page1,
+    });
+    await slot.findByText('Page 1 A');
+    await waitFor(() => expect(resolvePage2).toBeTypeOf('function'));
+    const view = document.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+    // Reader scrolls manually while page 2 is still loading.
+    fireEvent.wheel(view);
+    tops.set(view, 465);
+    fireEvent.scroll(view);
+    await new Promise(resolve => setTimeout(resolve, 30));
+
+    // Page 2 arrives and prepends 500px above; deferred restore (top: 203) must not override the reader's scroll.
+    totalHeight = 1500;
+    await act(async () => { resolvePage2(page2); });
+    await slot.findByText('Page 2 A');
+    expect(tops.get(view)).toBe(965);
+  } finally { selectContact(undefined); spies.forEach(spy => spy.mockRestore()); localStorage.removeItem('bb-plugin-answers:page:scroll'); }
+});

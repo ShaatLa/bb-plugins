@@ -731,8 +731,18 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // Hold the restored place on open or the selected message when it expands.
   const pin = useRef<{ target: HTMLElement | null; selector?: string; until: number; offset?: number; expansion?: true } | null>(null);
   // Reads count only once the open position settled: while messages above grow, the list briefly jumps past unread ones.
-  const [settled, setSettled] = useState(false), settle = useRef<ReturnType<typeof setTimeout>>(undefined);
-  const release = () => { clearTimeout(settle.current); pin.current = null; setSettled(true); };
+  const [settled, setSettled] = useState(false), settle = useRef<ReturnType<typeof setTimeout>>(undefined), shownRef = useRef(0);
+  shownRef.current = Math.min(pages.length, depth);
+  const release = () => {
+    clearTimeout(settle.current);
+    pin.current = null;
+    restore.current = null;
+    if (position.current.fresh && scroll.current) {
+      const node = scroll.current;
+      position.current = { height: node.scrollHeight, top: node.scrollTop, bottom: node.scrollHeight - node.scrollTop - node.clientHeight < AT_BOTTOM, fresh: false, prepend: false, shown: shownRef.current };
+    }
+    setSettled(true);
+  };
   function preserveMessageTop(event: React.MouseEvent<HTMLDivElement>) {
     const node = event.currentTarget;
     const control = (event.target as Element).closest?.('[data-preserve-message-top]');
