@@ -85,8 +85,12 @@ export function SessionRolesSettings({ projectId, instructions, onSaved }: { pro
       <ul ref={list} aria-label="Session roles" className="divide-y divide-border rounded-lg border border-border"
         onDragLeave={(event) => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setOver(null); }}>
         {roles.length === 0 ? <li className="px-3 py-2 text-xs text-muted-foreground">No roles: sessions cannot be given a role until you add one.</li> : null}
-        {roles.map((role, index) => (
-          <li key={role.key} className={cn("relative flex items-center gap-2 px-3 py-1.5 text-xs", drag === role.key && "opacity-50")}
+        {roles.map((role, index) => {
+          const isDragging = drag === role.key;
+          const dropEdge = over?.key === role.key && drag ? over.edge : null;
+          const dragState = isDragging ? "dragging" : dropEdge === "top" ? "drop-before" : dropEdge === "bottom" ? "drop-after" : undefined;
+          return (
+          <li key={role.key} data-state={dragState} className={cn("relative flex items-center gap-2 px-3 py-1.5 text-xs", isDragging && "opacity-50")}
             onDragOver={(event) => {
               if (!drag || drag === role.key) { setOver(null); return; }
               event.preventDefault();
@@ -98,7 +102,7 @@ export function SessionRolesSettings({ projectId, instructions, onSaved }: { pro
               if (drag && over?.key === role.key) moveTo(drag, index + (over.edge === "top" ? 0 : 1));
               setDrag(null); setOver(null);
             }}>
-            {over?.key === role.key && drag ? <span aria-hidden className={cn("pointer-events-none absolute inset-x-0 h-0.5 bg-primary", over.edge === "top" ? "-top-px" : "-bottom-px")} /> : null}
+            {dropEdge ? <span aria-hidden className={cn("pointer-events-none absolute inset-x-0 h-0.5 bg-primary", dropEdge === "top" ? "-top-px" : "-bottom-px")} /> : null}
             <button type="button" draggable data-role-handle={role.key} aria-label={`Move ${role.key} (Alt+Up or Alt+Down)`} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown"
               className="grid size-7 shrink-0 cursor-grab place-items-center rounded text-muted-foreground hover:bg-state-hover focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-ring active:cursor-grabbing"
               onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; event.dataTransfer.setData("text/plain", role.key); setDrag(role.key); }}
@@ -115,7 +119,8 @@ export function SessionRolesSettings({ projectId, instructions, onSaved }: { pro
               onChange={(event) => edit(roles.map((entry) => (entry.key === role.key ? { ...entry, label: event.target.value } : entry)))} />
             <Button size="icon" variant="ghost" className="size-7" aria-label={`Remove ${role.key}`} onClick={() => edit(roles.filter((entry) => entry.key !== role.key))}><Icon name="Trash2" className="size-3.5" /></Button>
           </li>
-        ))}
+          );
+        })}
       </ul>
       {roles.some((role) => !role.label.trim()) ? <p className="text-xs text-destructive">Every role needs a label.</p> : null}
       <div className="flex flex-wrap items-start gap-2 text-xs">

@@ -94,7 +94,7 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   const order = () => Array.from(slot.container.querySelectorAll("[data-role-handle]")).map((node) => (node as HTMLElement).dataset.roleHandle);
   const handle = (key: string) => slot.getByRole("button", { name: new RegExp(`^Move ${key} `) });
   const row = (key: string) => handle(key).closest("li")!;
-  const said = () => slot.container.querySelector("p.sr-only[role=status]")!.textContent;
+  const said = () => slot.getByRole("status").textContent;
   const dataTransfer = { effectAllowed: "", setData() {} };
   for (const li of slot.container.querySelectorAll("li")) li.getBoundingClientRect = () => ({ top: 0, height: 40 } as DOMRect);
   expect(slot.queryByRole("button", { name: "Move executor up" })).toBeNull();
@@ -103,7 +103,7 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   // Dropping on the lower half of the last row puts the role last; a drop at its own boundary changes nothing.
   fireEvent.dragStart(handle("lead"), { dataTransfer });
   fireEvent.dragOver(row("scout"), { clientY: 30, dataTransfer });
-  expect(row("scout").querySelector("[aria-hidden].bg-primary")).not.toBeNull();
+  expect(row("scout").getAttribute("data-state")).toBe("drop-after");
   fireEvent.drop(row("scout"), { dataTransfer });
   expect(order()).toEqual(["executor", "scout", "lead"]);
   fireEvent.dragStart(handle("lead"), { dataTransfer });
@@ -114,15 +114,15 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   fireEvent.dragOver(row("executor"), { clientY: 30, dataTransfer }); // the boundary right above lead itself
   fireEvent.drop(row("executor"), { dataTransfer });
   expect(order()).toEqual(["executor", "lead", "scout"]);
-  expect(slot.container.querySelector("[aria-hidden].bg-primary")).toBeNull();
+  expect(slot.container.querySelector('[data-state="drop-before"], [data-state="drop-after"]')).toBeNull();
   // Keyboard: Alt+Up moves, announces and keeps focus; at the top it is a no-op.
   fireEvent.keyDown(handle("lead"), { key: "ArrowUp", altKey: true });
   expect(order()).toEqual(["lead", "executor", "scout"]);
-  expect(said()).toBe("lead moved to position 1 of 3");
+  expect(said()).toMatch(/lead.*1 of 3/i);
   await waitFor(() => expect(document.activeElement).toBe(handle("lead")));
   fireEvent.keyDown(handle("lead"), { key: "ArrowUp", altKey: true });
   expect(order()).toEqual(["lead", "executor", "scout"]);
-  expect(said()).toBe("lead is already first");
+  expect(said()).toMatch(/lead.*first/i);
   fireEvent.keyDown(handle("lead"), { key: "ArrowDown" }); // without Alt nothing moves
   expect(order()).toEqual(["lead", "executor", "scout"]);
   fireEvent.keyDown(handle("scout"), { key: "ArrowUp", altKey: true });
@@ -138,7 +138,7 @@ it("lists a retired lead as a former lead with its reason, without a role picker
   });
   const row = await waitFor(() => { const found = slot.container.querySelector("[data-retired-lead]"); if (!found) throw new Error("no retired lead yet"); return found; });
   expect(row.getAttribute("data-retired-lead")).toBe("archived");
-  expect(slot.getByRole("group", { name: "Current lead" }).nextElementSibling).toBe(row);
+  expect(slot.getByRole("group", { name: "Current lead" }).compareDocumentPosition(row) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(slot.queryByText("None")).toBeNull();
   expect(row.textContent).toContain("Former lead");
   expect(row.textContent).toContain("Archived lead");
@@ -195,9 +195,9 @@ it("puts the lead first, keeps the remaining order, and puts PR metadata below t
   const name = slot.getByRole("button", { name: `Open thread ${title}` });
   const pr = slot.getByRole("link", { name: /Pull request #42/ });
   expect(slot.getAllByRole("button", { name: /^Open thread / }).map((node) => node.textContent)).toEqual(["Lead session", title, "Reader session"]);
-  expect(caption.nextElementSibling).toBe(name);
+  expect(caption.compareDocumentPosition(name) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(name.textContent).toBe(title);
-  expect(name.nextElementSibling?.contains(pr)).toBe(true);
+  expect(name.compareDocumentPosition(pr) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   caption.focus();
   expect(document.activeElement).toBe(caption);
   fireEvent.change(caption, { target: { value: "" } });

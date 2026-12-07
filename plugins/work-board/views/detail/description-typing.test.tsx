@@ -34,7 +34,7 @@ it("typing in the description does not rerender sibling sections and saves the e
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   await slot.findByRole("region", { name: "Task dependencies" });
-  const surface = slot.container.querySelector(".tiptap") as HTMLElement & { editor: import("@tiptap/core").Editor };
+  const surface = slot.container.querySelector('[data-variant] [contenteditable="true"]') as HTMLElement & { editor: import("@tiptap/core").Editor };
   await new Promise((resolve) => setTimeout(resolve, 200)); // let initial queries settle
   const before = renders.dependencies;
   const text = "TypedOneCharacterAtATime";

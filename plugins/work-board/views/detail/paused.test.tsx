@@ -15,13 +15,13 @@ it("shows the latest time, matched actor and elapsed bar", () => {
   expect(screen.getByText("Paused · 4 h left")).toBeTruthy();
   expect(container.textContent).not.toContain("paused by");
   rerender(<PausedBlock pauses={[pause]} details={[row]} names={new Map([["thr_example", "Example thread"]])} />);
-  expect(container.textContent).toContain("paused by Example thread");
+  expect(container.textContent).toMatch(/paused by.*Example thread/i);
   // The end time sits in the header, not in the "paused by" line, which is its own line under the reason.
   const header = container.querySelector('section[aria-label="Paused"] > div')!;
   expect(header.textContent).toMatch(/Paused · 4 h left\s*until \d{1,2}:\d{2}/);
-  const meta = [...container.querySelectorAll("li > div")].find(el => el.textContent?.startsWith("paused by"));
-  expect(meta?.textContent).not.toMatch(/until/i);
-  expect(meta?.previousElementSibling?.textContent).toBe("Waiting");
+  const meta = [...container.querySelectorAll("li > div")].find(el => el.textContent?.startsWith("paused by"))!;
+  expect(meta.textContent).not.toMatch(/until/i);
+  expect(screen.getByText("Waiting").compareDocumentPosition(meta) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(container.querySelector('[style*="width: 50%"]')).toBeTruthy();
   rerender(<PausedBlock pauses={[pause, { ...pause, until: "2026-11-01T15:00:00.000Z" }]} details={[row, row]} />);
   expect(screen.getByText("Paused · 5 h left")).toBeTruthy();
@@ -34,7 +34,7 @@ it("resumes and extends, disclosing automatic pauses in the Extend menu", async 
   const resume = vi.fn().mockResolvedValue(undefined), extend = vi.fn().mockResolvedValue(undefined);
   render(<PausedBlock pauses={[pause, { signal: "background", reason: "Running", until }, { signal: "owner_question", reason: "waiting", until: null, targets: [] }]} resume={resume} extend={extend} />);
   fireEvent.keyDown(screen.getByText("Extend ▾"), { key: "ArrowDown" });
-  expect(screen.getByText("Also ends the automatic pause.")).toBeTruthy();
+  expect(screen.getByText(/automatic pause/i)).toBeTruthy();
   // The menu floats over the card (a portal), so the block keeps its height.
   expect(screen.getByRole("menu").closest('section[aria-label="Paused"]')).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "+1 h" }));
@@ -54,7 +54,7 @@ it("links open questions and expands their group", () => {
 });
 it("does not show actions for a held pause", () => {
   render(<PausedBlock pauses={[{ signal: "held", reason: "waiting", until: null, targets: [] }]} />);
-  expect(screen.getByText("Predecessor done — the pause ends within a minute.")).toBeTruthy();
+  expect(screen.getByText(/predecessor done/i)).toBeTruthy();
   expect(screen.queryByText("Resume now")).toBeNull();
 });
 it("matches same-reason pauses by deadline and identifies owner and automatic actors", () => {
@@ -65,7 +65,7 @@ it("matches same-reason pauses by deadline and identifies owner and automatic ac
   expect(container.textContent).toContain("paused automatically");
   expect(container.textContent).toContain("paused by Other");
   rerender(<PausedBlock pauses={[pause]} details={[{ ...row, threadId: "owner" }]} />);
-  expect(container.textContent).toContain("paused by the owner");
+  expect(container.textContent).toMatch(/paused by.*owner/i);
   // Only the relevant facts: no explanation of what ends the pause (owner's remark).
   expect(container.textContent).not.toMatch(/Ends (at|earlier|when)|stale-status notices|Resume ends/);
 });

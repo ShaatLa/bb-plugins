@@ -21,7 +21,7 @@ it("renders current state and edits it through updateTask", async () => {
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map(method => [method, (input: unknown) => harness.callRpc(method, input)]));
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   const section = within(await slot.findByRole("region", { name: "Current state" }));
-  expect(section.getByText("No current state yet")).toBeTruthy();
+  expect(section.getByText(/no current state/i)).toBeTruthy();
   fireEvent.click(section.getByRole("button", { name: "Edit" }));
   fireEvent.change(section.getByRole("textbox", { name: "Current state note" }), { target: { value: "Ready for review" } });
   fireEvent.click(section.getByRole("button", { name: "Save" }));

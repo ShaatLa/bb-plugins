@@ -39,11 +39,13 @@ it("lets the owner add, inspect, open and remove dependencies inside the task", 
   expect(h.dependencies.list(h.b.id).blockedBy[0]?.id).toBe(h.a.id);
   const dependencyLink = within(section).getByRole("button", { name: `Ready for QA ${h.a.key} · Predecessor` });
   const status = within(dependencyLink).getByText("Ready for QA");
-  expect(status.previousElementSibling?.getAttribute("data-status-glyph")).toBe("testing");
-  expect(dependencyLink.firstElementChild).toBe(status.parentElement);
-  expect(dependencyLink.lastElementChild?.querySelector("[data-status-icon]")).toBeNull();
+  const icon = dependencyLink.querySelector('[data-status-glyph="testing"]')!;
+  expect(icon).toBeTruthy();
+  expect(icon.compareDocumentPosition(status) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(status.compareDocumentPosition(within(dependencyLink).getByText(new RegExp(h.a.key))) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(dependencyLink.querySelectorAll("[data-status-icon]")).toHaveLength(1);
   expect(within(section).queryByText("Waiting for Done")).toBeNull();
-  expect(within(section).getByText("Waiting for predecessors to reach Done. Work is still allowed.")).toBeTruthy();
+  expect(within(section).getByText(/predecessors.*Done/i)).toBeTruthy();
   fireEvent.click(within(section).getByRole("button", { name: `Remove dependency on ${h.a.key}` }));
   await waitFor(() => expect(h.dependencies.list(h.b.id).blockedBy).toHaveLength(0));
   await waitFor(() => expect(within(section).queryByText("Blocked")).toBeNull());

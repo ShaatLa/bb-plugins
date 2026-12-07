@@ -37,7 +37,7 @@ it("pastes an image into a comment and uploads it under the new comment", async 
     <CommentComposer taskId="task_paste" notificationTarget={{ kind: "none" }} />,
   );
   const image = new File(["png"], "screenshot.png", { type: "image/png" });
-  const surface = view.container.querySelector(".tiptap")!;
+  const surface = view.container.querySelector('[contenteditable="true"]')!;
   fireEvent.paste(surface, {
     clipboardData: { files: [image], getData: () => "" },
   });

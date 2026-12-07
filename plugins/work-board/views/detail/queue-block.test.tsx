@@ -37,7 +37,7 @@ it("shows the start-queue place and why the card waits, with the time the capaci
   render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 1, waiting: waitingHead }} />);
   const section = await screen.findByRole("region", { name: "Queue" });
   await waitFor(() => expect(section.textContent).toContain("Start queue · 1 of 2"));
-  expect(section.textContent).toContain("capacity full on Example Mac (8 of 8 active) · read ");
+  expect(section.textContent).toMatch(/capacity full.*Example Mac \(8 of 8 active\).*read /i);
   expect(section.textContent).not.toMatch(/thr_|Name of/);
 });
 
@@ -61,14 +61,14 @@ it("shows a refusal of the start queue inline", async () => {
   handlers.queueAdd = () => { throw new Error("t9 is in in_progress: only a card that has not started can wait in the start queue"); };
   render(<QueueBlock taskId="t9" projectId="proj_t" />);
   fireEvent.click(await screen.findByRole("button", { name: "Add to the start queue" }));
-  expect((await screen.findByRole("alert")).textContent).toContain("only a card that has not started");
+  expect((await screen.findByRole("alert")).textContent).toMatch(/not started/i);
 });
 
 it("offers Start now for the first card of an executor's queue that can start, and sends it to the session as the owner", async () => {
   handlers.queueList = () => ({ queues: [{ projectId: "proj_t", kind: "executor", threadId: "thr_exec", entries: [entry("t0", 1, { waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }), entry("t1", 2, { waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } })] }] });
   handlers.startNow = () => ({ queueStart: { id: "qs", taskId: "t0", threadId: "thr_exec", state: "sent" } });
   render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "executor", threadId: "thr_exec", position: 1, waiting: { reason: "ready", detail: "ready — start it with bb work-board start EXA-1" } }} />);
-  await waitFor(() => expect(screen.getByRole("region", { name: "Queue" }).textContent).toContain("ready — start it with bb work-board start EXA-1"));
+  await waitFor(() => expect(screen.getByRole("region", { name: "Queue" }).textContent).toMatch(/ready.*bb work-board start EXA-1/i));
   fireEvent.click(screen.getByRole("button", { name: "Start now" }));
   await waitFor(() => expect(calls).toContainEqual(["startNow", { taskId: "t0", launch: { kind: "thread" }, actor: "owner" }]));
 });

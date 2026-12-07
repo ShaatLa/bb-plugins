@@ -49,7 +49,7 @@ it("leaves a key in inline code and an unknown key as written", () => {
 
 it("sends a comment with task mentions through the editor", async () => {
   const view = show("Look at [EXA-5](bbtask://01HZZZZZZZZZZZZZZZZZZZZZT5)");
-  await waitFor(() => expect(view.container.querySelector(".tiptap")).toBeTruthy());
+  await waitFor(() => expect(view.container.querySelector('[data-variant="comment"] [contenteditable]')).toBeTruthy());
   expect(screen.queryByTestId("markdown")).toBeNull();
 });
 
