@@ -564,35 +564,29 @@ export function createGithubClient(options: {
     if (Date.now() - Date.parse(pr.merged_at) > config.postMergeDays * 86400000)
       return [];
     const repo = pr.base.repo.full_name;
-    const raw: unknown[] = [];
-    for (let page = 1; page <= 20; page++) {
-      const batch = z
-        .object({ workflow_runs: z.array(z.unknown()) })
-        .parse(
-          await branchPage(
-            `/repos/${repo}/actions/runs?event=push&branch=${encodeURIComponent(pr.base.ref)}&per_page=100&page=${page}`,
-          ),
-        ).workflow_runs;
-      raw.push(...batch);
-      if (
-        batch.length < 100 ||
-        batch.some(
-          (value) => workflowRun.parse(value).created_at < pr.merged_at!,
-        )
-      )
-        break;
-      if (page === 20)
-        throw new GithubError(422, "Post-merge run window exceeds 2000 rows");
+    const runs: WorkflowRun[] = [];
+    for (const event of ["push", "workflow_dispatch"]) {
+      for (let page = 1; page <= 20; page++) {
+        const batch = z
+          .object({ workflow_runs: z.array(workflowRun) })
+          .parse(
+            await branchPage(
+              `/repos/${repo}/actions/runs?event=${event}&branch=${encodeURIComponent(pr.base.ref)}&per_page=100&page=${page}`,
+            ),
+          ).workflow_runs;
+        runs.push(...batch.filter(
+          (value) =>
+            value.head_repository?.id === pr.base.repo.id &&
+            value.head_branch === pr.base.ref &&
+            value.event === event &&
+            value.created_at >= pr.merged_at!,
+        ));
+        if (batch.length < 100 || batch.some((value) => value.created_at < pr.merged_at!))
+          break;
+        if (page === 20)
+          throw new GithubError(422, "Post-merge run window exceeds 2000 rows");
+      }
     }
-    const runs = raw
-      .map((value) => workflowRun.parse(value))
-      .filter(
-        (value) =>
-          value.head_repository?.id === pr.base.repo.id &&
-          value.head_branch === pr.base.ref &&
-          value.event === "push" &&
-          value.created_at >= pr.merged_at!,
-      );
     const observations: PrSnapshot["coverage"] = [];
     for (const workflow of config.postMergeWorkflows)
       observations.push(

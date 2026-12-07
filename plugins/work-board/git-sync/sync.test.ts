@@ -294,6 +294,8 @@ function githubFixture(
     compare?: string;
     conclusion?: string;
     descendant?: boolean;
+    push?: boolean;
+    dispatchSha?: string;
     queued?: boolean;
     headSha?: string;
     baseSha?: string;
@@ -405,21 +407,28 @@ function githubFixture(
         run_attempt: 1,
         head_repository: { id: 123 },
       };
-      value = {
-        workflow_runs: [
-          { ...base, id: 1, head_sha: b, conclusion: "cancelled" },
-          ...(options.descendant === false
-            ? []
-            : [
-                {
-                  ...base,
-                  id: 2,
-                  head_sha: c,
-                  conclusion: options.conclusion ?? "success",
-                },
-              ]),
-        ],
-      };
+      const event = url.searchParams.get("event");
+      if (event === "workflow_dispatch") {
+        value = { workflow_runs: options.dispatchSha ? [{
+          ...base, event, id: 3, head_sha: options.dispatchSha, conclusion: "success",
+        }] : [] };
+      } else {
+        value = {
+          workflow_runs: options.push === false ? [] : [
+            { ...base, id: 1, head_sha: b, conclusion: "cancelled" },
+            ...(options.descendant === false
+              ? []
+              : [
+                  {
+                    ...base,
+                    id: 2,
+                    head_sha: c,
+                    conclusion: options.conclusion ?? "success",
+                  },
+                ]),
+          ],
+        };
+      }
     } else if (url.pathname.includes("/compare/"))
       value = { status: options.compare ?? "ahead" };
     return new Response(JSON.stringify(value), {
@@ -512,6 +521,26 @@ it.each(["success", "failure"])(
     });
   },
 );
+it.each([
+  { push: false, dispatchSha: b, state: "passed", runId: 3, superseded: false },
+  { push: false, dispatchSha: c, state: "passed", runId: 3, superseded: true },
+  { push: false, dispatchSha: c, compare: "diverged", state: "pending", runId: null, superseded: false },
+  { push: true, dispatchSha: c, state: "passed", runId: 3, superseded: true },
+])("evaluates post-merge manual runs alongside push runs: %j", async ({
+  push, dispatchSha, compare, state, runId, superseded,
+}) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-25T13:00:00Z"));
+  const f = githubFixture({ merged: true, push, dispatchSha, compare });
+  const value = await f.client.snapshot(
+    "example/service", 42, gitSyncConfigSchema.parse({ postMergeWorkflows: ["Publish"] }),
+  );
+  expect(value.coverage[0]).toMatchObject({ state, runId, superseded });
+  expect(f.requests).toContain(
+    "GET /repos/example/service/actions/runs?event=workflow_dispatch&branch=trunk&per_page=100&page=1",
+  );
+});
+
 it.each([
   { compare: "diverged" },
   { descendant: false },
@@ -1039,17 +1068,17 @@ it("shares post-merge pages within a run but isolates credentials and runs", asy
   expect(first.coverage[0]?.state).toBe("passed");
   expect(second.coverage[0]?.state).toBe("pending");
   const pages = () => f.requests.filter((path) => path.includes("/actions/runs?"));
-  expect(pages()).toHaveLength(1);
+  expect(pages()).toHaveLength(2);
   f.setMergedAt("2026-10-25T12:03:00.000Z");
   expect((await run.snapshot("example/service", 42, config)).coverage[0]?.state).toBe("pending");
-  expect(pages()).toHaveLength(1);
+  expect(pages()).toHaveLength(2);
   f.setToken("different");
   await run.snapshot("example/service", 42, config);
-  expect(pages()).toHaveLength(2);
+  expect(pages()).toHaveLength(4);
   controller.abort();
   await expect(run.snapshot("example/service", 42, config)).rejects.toThrow();
   await f.client.withSignal(new AbortController().signal).snapshot("example/service", 42, config);
-  expect(pages()).toHaveLength(3);
+  expect(pages()).toHaveLength(6);
 });
 
 it("loads unique attached threads in batches of at most 200", async () => {
