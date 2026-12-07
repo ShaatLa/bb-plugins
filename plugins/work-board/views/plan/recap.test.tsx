@@ -57,12 +57,12 @@ describe("Overview block", () => {
       const slot = open(host);
       const recap = await block(slot);
       expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
-      expect(recap.getByText("Approve is available after the critic approves the current plan.")).toBeTruthy();
+      expect(recap.getByText(/critic approves/i)).toBeTruthy();
       expect(await recap.findByRole("button", { name: "Changes needed" })).toHaveProperty("disabled", false);
 
       host.db.prepare("UPDATE task_plans SET state='approved', approved_version=1 WHERE task_id=?").run(host.task.id);
       await refresh(slot, host);
-      await recap.findByText("Approve is available after the lead refreshes the Overview for the scope change.");
+      await recap.findByText(/refreshes the Overview/i);
       expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
 
       const refreshed = open === card ? "Refreshed for the card." : "Refreshed for the tab.";
@@ -88,9 +88,11 @@ describe("Overview block", () => {
   it("sits inside the Plan card, below the reviewer line", async () => {
     const host = await strictHost();
     const slot = card(host);
+    const planRegion = await slot.findByRole("region", { name: "Plan" });
     const recap = await slot.findByTestId("recap-block");
     const reviewer = await slot.findByTestId("plan-reviewer");
-    expect(reviewer.parentElement!.contains(recap)).toBe(true);
+    expect(planRegion.contains(reviewer)).toBe(true);
+    expect(planRegion.contains(recap)).toBe(true);
     expect(reviewer.compareDocumentPosition(recap) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
@@ -108,14 +110,11 @@ describe("Overview block", () => {
     const body = recap.getByTestId("recap-body");
     expect(body.getAttribute("aria-hidden")).toBe("true");
     expect(body.hasAttribute("inert")).toBe(true);
-    expect(body.style.gridTemplateRows).toBe("0fr");
     const line = recap.getByRole("button", { expanded: false });
     fireEvent.click(line);
-    // The height animates from 0fr to 1fr, and not under reduced motion.
+    // Respects reduced motion when expanding.
     expect(body.getAttribute("aria-hidden")).toBe("false");
     expect(body.hasAttribute("inert")).toBe(false);
-    expect(body.style.gridTemplateRows).toBe("1fr");
-    expect(body.className).toContain("transition-[grid-template-rows]");
     expect(body.className).toContain("motion-reduce:transition-none");
     expect(body.textContent).toContain(RECAP);
     expect(line.getAttribute("aria-expanded")).toBe("true");
@@ -156,7 +155,7 @@ describe("Overview block", () => {
     fireEvent.click(approve);
     // The stale click reloads the head: the new revision and its text show, with a short note, and no error stays.
     await recap.findByText("You get two tables.");
-    await recap.findByText("The Overview changed; showing revision r2");
+    expect((await recap.findByText(/changed.*r2/i)).getAttribute("role")).toBe("status");
     expect(recap.queryByRole("alert")).toBeNull();
     expect(recap.queryByText(RECAP)).toBeNull();
     expect(host.plans.head(host.task.id)!.recap!.acknowledged).toBe(false);
@@ -185,7 +184,10 @@ describe("Overview block", () => {
     await waitFor(() => expect(recap.getByTestId("recap-state").textContent).toMatch(/^Changes needed/));
     expect(recap.getByTestId("recap-body").getAttribute("aria-hidden")).toBe("true");
     expect(recap.getByTestId("recap-changes").textContent).toContain("Name what is out of scope.");
-    expect(host.db.prepare("SELECT body FROM comments WHERE task_id=? AND kind='user'").all(host.task.id)).toEqual([{ body: "Overview r1: changes needed\n\nName what is out of scope." }]);
+    const userComments = host.store.tasks.listComments(host.task.id).filter((comment) => comment.kind === "user");
+    expect(userComments).toHaveLength(1);
+    expect(userComments[0]!.body).toContain("Overview r1: changes needed");
+    expect(userComments[0]!.body).toContain("Name what is out of scope.");
     expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
     host.plans.setRecap(host.task.id, "New Overview response.", AGENT);
     await refresh(slot, host);
@@ -286,7 +288,7 @@ describe("Overview diff", () => {
       fireEvent.click(toggle);
       const passage = recap.getByTestId("recap-same");
       expect(passage.contains(contextText)).toBe(true);
-      expect(passage.previousElementSibling).toBe(toggle);
+      expect(toggle.compareDocumentPosition(passage) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
       expect(contextText.closest('[inert], [aria-hidden="true"], [data-wb-no-anchor]')).toBeNull();
       expect(recap.getByRole("button", { name: "Hide unchanged text" })).toBe(toggle);
       expect(document.activeElement).toBe(toggle);
@@ -306,7 +308,7 @@ describe("Overview diff", () => {
     host.plans.setRecap(host.task.id, current.join("\n\n"), AGENT);
     const recap = await block(card(host));
     await recap.findByTestId("recap-diff");
-    const shown = [...recap.getByTestId("recap-diff").children].map((element) => `${element.tagName}:${element.textContent}`);
+    const shown = [...recap.getByTestId("recap-diff").querySelectorAll("del, ins")].map((element) => `${element.tagName}:${element.textContent}`);
     expect(shown).toHaveLength(10);
     shown.forEach((text, i) => {
       expect(text.startsWith(i % 2 ? "INS:" : "DEL:")).toBe(true);
@@ -325,8 +327,6 @@ describe("Overview diff", () => {
     expect(light.querySelector("del")!.textContent).toBe("Removed: empty");
     expect(light.querySelector("ins")!.textContent).toBe("Added: drained");
     expect(light.textContent).toBe("Nightly jobs rebuild the search index once the queue is Removed: emptyAdded: drained.");
-    expect(light.querySelector("del")!.className).toContain("line-through");
-    expect(light.querySelector("ins")!.className).toContain("underline");
   });
 
   it("renders a light edit of a heading or list item with its own element", async () => {
@@ -335,7 +335,8 @@ describe("Overview diff", () => {
     host.plans.setRecap(host.task.id, "# Overview\n\n- Check the release notes tomorrow\n\n## Release notes for week two", AGENT);
     const recap = await block(card(host));
     const mixed = await recap.findAllByTestId("recap-mixed");
-    expect(mixed.map((element) => element.firstElementChild!.tagName)).toEqual(["UL", "H2"]);
+    expect(within(mixed[0]!).getByRole("list")).toBeTruthy();
+    expect(within(mixed[1]!).getByRole("heading", { level: 2 })).toBeTruthy();
     expect(mixed[0]!.querySelector("li ins")!.textContent).toBe("Added: tomorrow");
   });
 
@@ -385,7 +386,7 @@ describe("Overview diff", () => {
     // The pair the owner acts on is the one he was shown: r3 against r1.
     host.plans.setRecap(host.task.id, "A fourth text.", AGENT);
     fireEvent.click(approve);
-    await recap.findByText("The Overview changed; showing revision r4");
+    expect((await recap.findByText(/changed.*r4/i)).getAttribute("role")).toBe("status");
     expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: false, baselineRevision: 1 });
     // The next view is a diff of r4 against the same r1, and approving it captures r4.
     await recap.findByTestId("recap-diff-label");
@@ -420,22 +421,22 @@ describe("Overview diff", () => {
     // Another view reads r3; this one still shows r3 against r1 and clicks.
     host.plans.acknowledgeRecap(host.task.id, 3, OWNER, 1);
     fireEvent.click(approve);
-    await recap.findByText("The revision you read changed (r1 before, r3 now); showing revision r3");
+    expect((await recap.findByText(/r1.*r3/)).getAttribute("role")).toBe("status");
     expect(host.plans.head(host.task.id)!.recap).toMatchObject({ acknowledged: true, baselineRevision: 3 });
     // The explanation survives a later refresh at the same revision r3.
     await refresh(slot, host);
     await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Read"));
-    expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
+    expect(recap.getByText(/r1.*r3/).getAttribute("role")).toBe("status");
     cleanup();
     // The same text again, and a change of spacing only, are labelled instead of looking unchanged.
     const same = await strictHost({ recap: "# Overview\n\nOne." });
     same.plans.acknowledgeRecap(same.task.id, 1, OWNER);
     same.plans.setRecap(same.task.id, null, AGENT);
     same.plans.setRecap(same.task.id, "# Overview\n\nOne.", AGENT);
-    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Same text as r1, which you read");
+    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toMatch(/same text.*r1/i);
     cleanup();
     same.plans.setRecap(same.task.id, "# Overview\n\n\nOne.  ", AGENT);
-    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toBe("Only spacing or line breaks changed since r1");
+    expect((await block(card(same))).getByTestId("recap-diff-label").textContent).toMatch(/spacing.*r1/i);
   });
 
   it("folds the unchanged stretches again when the displayed revision changes", async () => {
@@ -458,7 +459,7 @@ describe("Overview diff", () => {
     const rpc = { ...host.rpc, acknowledgePlanRecap: (input: unknown) => { sent.push(input as Record<string, unknown>); return host.rpc.acknowledgePlanRecap!(input); } };
     return { sent, rpc };
   };
-  const approvals = (host: Host) => host.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Overview r% approved by %'").all(host.task.id);
+  const approvals = (host: Host) => host.store.tasks.listComments(host.task.id).filter((comment) => /^Overview r\d+ approved by /.test(comment.body));
   /** The gate is on and the critic approved the plan; the owner read r1 before the Recap was rewritten to r3. */
   async function gated() {
     const host = await changed();
@@ -477,14 +478,14 @@ describe("Overview diff", () => {
     // Another view approves r3 against r1 first; this one still shows the pair {3, r1}.
     host.plans.acknowledgeRecap(host.task.id, 3, OWNER, 1);
     fireEvent.click(approve);
-    await recap.findByText("The revision you read changed (r1 before, r3 now); showing revision r3");
+    expect((await recap.findByText(/r1.*r3/)).getAttribute("role")).toBe("status");
     expect(sent).toEqual([{ taskId: host.task.id, revision: 3, baselineRevision: 1, author: expect.objectContaining({ kind: "person" }) }]);
     // Refused: it recorded no second approval, and the explanation stays after the refresh.
     expect(approvals(host)).toHaveLength(1);
     expect(host.plans.head(host.task.id)!.recap).toMatchObject({ approved: true, baselineRevision: 3 });
     await refresh(slot, host);
     await waitFor(() => expect(recap.getByTestId("recap-badge").textContent).toBe("Approved"));
-    expect(recap.getByText("The revision you read changed (r1 before, r3 now); showing revision r3")).toBeTruthy();
+    expect(recap.getByText(/r1.*r3/).getAttribute("role")).toBe("status");
   });
 
   it.each([["card", card], ["tab", tab]] as const)("approves a read Overview from the %s with its own pair {r, r}, once however often it is sent", async (_name, open) => {

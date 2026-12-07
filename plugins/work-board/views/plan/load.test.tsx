@@ -44,7 +44,7 @@ it("reads the task once and refetches only for its own id or an unscoped change"
   const elsewhere = host.store.tasks.createTask({ projectId: other.id, title: "Elsewhere" });
   const { calls, rpc } = counted(host);
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc });
-  await waitUntil(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitUntil(() => expect(slot.getByRole("heading", { level: 1, name: "Release plan" })).toBeTruthy());
   await sleep(300);
   expect(calls.getTaskByKey).toBe(1);
   const lookupsAfter = async (payload: Record<string, unknown>) => {
@@ -67,7 +67,7 @@ it("shows the error with a Retry that recovers into the plan", async () => {
   expect((await slot.findByRole("alert")).textContent).toContain("lookup failed");
   failing = false;
   fireEvent.click(slot.getByRole("button", { name: "Retry" }));
-  await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitFor(() => expect(slot.getByRole("heading", { level: 1, name: "Release plan" })).toBeTruthy());
   expect(slot.queryByRole("alert")).toBeNull();
 });
 
@@ -78,10 +78,10 @@ it("keeps the loaded plan when a later refetch fails", async () => {
   let failing = false;
   const { rpc } = counted(host, (real) => (failing ? Promise.reject(new Error("later failure")) : real()));
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc });
-  await waitUntil(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitUntil(() => expect(slot.getByRole("heading", { level: 1, name: "Release plan" })).toBeTruthy());
   failing = true;
   await slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
   await sleep(300);
-  expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan");
+  expect(slot.getByRole("heading", { level: 1, name: "Release plan" })).toBeTruthy();
   expect(slot.queryByText("later failure")).toBeNull();
 });

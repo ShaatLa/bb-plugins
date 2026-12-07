@@ -60,7 +60,7 @@ describe("Plan card in the task detail", () => {
     const region = await slot.findByRole("region", { name: "Plan" });
     const current = slot.getByRole("region", { name: "Current state" });
     expect(region.compareDocumentPosition(current) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(slot.container.querySelector(".tiptap")!.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(slot.container.querySelector('[data-variant] [contenteditable]')!.compareDocumentPosition(region) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("shows version, state, author and time without the version summary", async () => {
@@ -85,10 +85,10 @@ describe("Plan card in the task detail", () => {
     const title = await plan.findByRole("heading", { name: "Plan" });
     const badge = plan.getByText("Draft");
     const version = plan.getByText("v1");
-    expect(title.parentElement).toBe(badge.parentElement);
+    const updated = plan.getByText(/Updated by/);
     expect(title.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(badge.compareDocumentPosition(version) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(version.parentElement).toBe(title.parentElement);
+    expect(version.compareDocumentPosition(updated) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("refreshes when the task changes", async () => {
@@ -176,7 +176,12 @@ describe("Plan card in the task detail", () => {
     await call("createPlanNote", { kind: "general", body: "Four." });
     await call("replyPlanNote", { number: 1, body: "Done.", addressed: true, author: { kind: "agent", threadId: "thr_example", name: "agent (thr_example)" } });
     await host.slot.behavior.emitRealtime("tasks:changed", { taskId: host.task.id, projectId: host.project.id });
-    await waitFor(() => expect(plan.getByTestId("note-counts").textContent).toBe(" · 2 open notes · 1 draft · 1 addressed"));
+    await waitFor(() => {
+      const counts = plan.getByTestId("note-counts").textContent ?? "";
+      expect(counts).toMatch(/2 open/i);
+      expect(counts).toMatch(/1 draft/i);
+      expect(counts).toMatch(/1 addressed/i);
+    });
     expect(plan.getByText("Changes requested")).toBeTruthy();
   });
 });

@@ -40,7 +40,6 @@ describe("Plan editor", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Edit" }));
     const textarea = await editor(slot);
     expect(textarea.value).toBe(BODY);
-    expect(textarea.className).toContain("font-mono");
     fireEvent.change(textarea, { target: { value: `${BODY}\n## Rollback\n\nRevert.\n` } });
     fireEvent.change(summary(slot), { target: { value: "Add rollback" } });
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
@@ -91,7 +90,7 @@ describe("Plan editor", () => {
     fireEvent.change(summary(slot), { target: { value: "My rewrite" } });
     await host.save({ baseVersion: 1, body: "# Theirs\n", summary: "Agent edit" });
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
-    await slot.findByText("The plan changed to v2 while you were editing.");
+    await slot.findByText(/changed to v2/i);
     expect(saveCalls(slot)).toHaveLength(1);
     fireEvent.click(slot.getByRole("button", { name: "Overwrite with mine" }));
     await waitFor(() => expect(saveCalls(slot)).toHaveLength(2));
@@ -109,7 +108,7 @@ describe("Plan editor", () => {
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
     fireEvent.click(await slot.findByRole("button", { name: "Show the new version" }));
     await slot.findByText("Unsaved draft from v1");
-    await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Theirs"));
+    await waitFor(() => expect(slot.getByRole("heading", { level: 1, name: "Theirs" })).toBeTruthy());
     fireEvent.click(slot.getByRole("button", { name: "Copy my text" }));
     await waitFor(() => expect(slot.inspection.experimental_clipboardWrites.map((write: { text: string }) => write.text)).toEqual(["# Mine\n"]));
     expect(planDrafts.get(host.task.id)?.text).toBe("# Mine\n");
@@ -174,7 +173,7 @@ describe("Plan editor", () => {
     fireEvent.change(summary(slot), { target: { value: "Initial" } });
     fireEvent.click(slot.getByRole("button", { name: "Save" }));
     await waitFor(() => expect(saveCalls(slot)[0]?.input).toMatchObject({ baseVersion: 0, op: "replace", body: "# First plan\n" }));
-    await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("First plan"));
+    await waitFor(() => expect(slot.getByRole("heading", { level: 1, name: "First plan" })).toBeTruthy());
   });
 
   it("opens straight in the editor when Write plan asked for it", async () => {

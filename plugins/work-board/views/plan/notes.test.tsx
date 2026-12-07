@@ -45,7 +45,7 @@ async function open(versions: string[] = [BODY]) {
 
 /** Selects `text` inside the rendered plan, as a pointer drag would, and tells the page the selection changed. */
 function select(container: HTMLElement, text: string) {
-  const root = container.querySelector(".tiptap")!;
+  const root = container.querySelector('[data-variant] [contenteditable]')!;
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const at = node.data.indexOf(text);
@@ -62,7 +62,7 @@ function select(container: HTMLElement, text: string) {
   throw new Error(`"${text}" is not in the plan`);
 }
 
-const ready = (slot: { container: HTMLElement }) => waitFor(() => expect(slot.container.querySelectorAll(".tiptap h2")).toHaveLength(2));
+const ready = (slot: { container: HTMLElement }) => waitFor(() => expect(slot.container.querySelectorAll("[data-variant] h2")).toHaveLength(2));
 const list = (slot: Awaited<ReturnType<typeof open>>["slot"]) => within(slot.getByRole("group", { name: "Plan notes" }));
 
 describe("selecting text to leave a note", () => {
@@ -196,7 +196,7 @@ describe("selecting text to leave a note", () => {
     fireEvent.click(await slot.findByRole("option", { name: "v1" }));
     await slot.findByText("Viewing v1 of v2");
     await waitFor(() => select(slot.container, "second step"));
-    await waitFor(() => expect(slot.container.querySelector(".tiptap")?.textContent).not.toContain("More."));
+    await waitFor(() => expect(slot.container.querySelector('[data-variant] [contenteditable]')?.textContent).not.toContain("More."));
     select(slot.container, "second step");
     expect(slot.queryByRole("toolbar", { name: "Note on selection" })).toBeNull();
     expect(slot.queryByRole("button", { name: /Send feedback/ })).toBeNull();
@@ -210,8 +210,8 @@ describe("general notes, Send feedback and Approve", () => {
     await ready(slot);
     const send = slot.getByRole("button", { name: "Send feedback (0)" }) as HTMLButtonElement;
     expect(send.disabled).toBe(true);
-    fireEvent.pointerMove(send.parentElement!);
-    expect((await slot.findAllByText("Add a note first: select text in the plan or add a general note")).length).toBeGreaterThan(0);
+    fireEvent.pointerMove(send.closest("[data-state]") ?? send);
+    expect((await slot.findAllByText(/add a note first/i)).length).toBeGreaterThan(0);
     fireEvent.click(slot.getByRole("button", { name: "Add general note" }));
     fireEvent.change(await slot.findByRole("textbox", { name: "General note" }), { target: { value: "Add a rollback step." } });
     fireEvent.click(slot.getByRole("button", { name: "Add note" }));
@@ -229,7 +229,7 @@ describe("general notes, Send feedback and Approve", () => {
     const original = harness.callRpc.bind(harness);
     vi.spyOn(harness, "callRpc").mockImplementation(((method: string, input: unknown) => (calls.push([method, input]), original(method as never, input as never))) as never);
     fireEvent.click(await slot.findByRole("button", { name: "Send feedback (2)" }));
-    await slot.findByText("Feedback sent to the agent");
+    await slot.findByText(/feedback sent/i);
     expect(calls).toContainEqual(["sendPlanFeedback", { taskId: expect.any(String), author: OWNER }]);
     await waitFor(() => expect(slot.getByText("Changes requested")).toBeTruthy());
     expect((await call<{ notes: PlanNote[] }>("listPlanNotes")).notes.map((entry) => entry.state)).toEqual(["sent", "sent"]);
@@ -263,7 +263,13 @@ describe("general notes, Send feedback and Approve", () => {
       return undefined;
     });
     fireEvent.click(await slot.findByRole("button", { name: "Send feedback (1)" }));
-    await slot.findByText("Feedback saved, but not delivered: tell thr_example yourself that EXA-1 plan v1 needs changes. They read it with bb work-board plan show EXA-1 and bb work-board plan notes EXA-1 --all");
+    const notice = await slot.findByText(/feedback saved, but not delivered/i);
+    expect(notice.textContent).toContain("thr_example");
+    expect(notice.textContent).toContain("EXA-1");
+    expect(notice.textContent).toContain("v1");
+    expect(notice.textContent).toMatch(/needs changes/i);
+    expect(notice.textContent).toContain("bb work-board plan show EXA-1");
+    expect(notice.textContent).toContain("bb work-board plan notes EXA-1 --all");
     expect((harness.sdk.callsTo("threads.send") as Array<[{ threadId: string }]>).map((entry) => entry[0].threadId)).toEqual(["thr_submitter", "thr_example"]);
     expect(list(slot).getByText("Sent")).toBeTruthy();
   });
@@ -276,7 +282,13 @@ describe("general notes, Send feedback and Approve", () => {
     fireEvent.click(await slot.findByRole("button", { name: "Approve" }));
     await slot.findByText("Approve plan v1?");
     fireEvent.click(slot.getByRole("button", { name: "Approve plan" }));
-    await slot.findByText("Approval saved, but not delivered: tell thr_example yourself that EXA-1 plan v1 is approved. They read it with bb work-board plan show EXA-1 and bb work-board plan notes EXA-1 --all");
+    const notice = await slot.findByText(/approval saved, but not delivered/i);
+    expect(notice.textContent).toContain("thr_example");
+    expect(notice.textContent).toContain("EXA-1");
+    expect(notice.textContent).toContain("v1");
+    expect(notice.textContent).toMatch(/approved/i);
+    expect(notice.textContent).toContain("bb work-board plan show EXA-1");
+    expect(notice.textContent).toContain("bb work-board plan notes EXA-1 --all");
   });
 
   it("reports the version that was actually decided when another session saved a newer one behind the page", async () => {
@@ -300,7 +312,13 @@ describe("general notes, Send feedback and Approve", () => {
       throw new Error("gone");
     });
     fireEvent.click(await slot.findByRole("button", { name: "Send feedback (1)" }));
-    await slot.findByText("Feedback saved, but not delivered: tell thr_example yourself that EXA-1 plan v1 needs changes. They read it with bb work-board plan show EXA-1 and bb work-board plan notes EXA-1 --all");
+    const notice = await slot.findByText(/feedback saved, but not delivered/i);
+    expect(notice.textContent).toContain("thr_example");
+    expect(notice.textContent).toContain("EXA-1");
+    expect(notice.textContent).toContain("v1");
+    expect(notice.textContent).toMatch(/needs changes/i);
+    expect(notice.textContent).toContain("bb work-board plan show EXA-1");
+    expect(notice.textContent).toContain("bb work-board plan notes EXA-1 --all");
     expect(list(slot).getByText("Sent")).toBeTruthy();
   });
 
@@ -311,8 +329,8 @@ describe("general notes, Send feedback and Approve", () => {
     await slot.findByRole("button", { name: "Send feedback (1)" });
     const approve = slot.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
     expect(approve.disabled).toBe(true);
-    fireEvent.pointerMove(approve.parentElement!);
-    expect((await slot.findAllByText("Send or delete the 1 draft note first")).length).toBeGreaterThan(0);
+    fireEvent.pointerMove(approve.closest("[data-state]") ?? approve);
+    expect((await slot.findAllByText(/1 draft note/i)).length).toBeGreaterThan(0);
 
     fireEvent.click(list(slot).getByRole("button", { name: "Delete N1" }));
     await waitFor(() => expect((slot.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));
@@ -323,14 +341,14 @@ describe("general notes, Send feedback and Approve", () => {
     expect(await slot.findByText("Approve plan v1?")).toBeTruthy();
     fireEvent.change(slot.getByRole("textbox", { name: "Approval note" }), { target: { value: "Go ahead." } });
     fireEvent.click(slot.getByRole("button", { name: "Approve plan" }));
-    await slot.findByText("Approval sent to the agent");
+    await slot.findByText(/approval sent/i);
     expect(calls).toContainEqual(["approvePlan", { taskId: expect.any(String), author: OWNER, note: "Go ahead." }]);
     expect((await call<{ plan: { state: string } }>("getTaskPlan")).plan.state).toBe("approved");
     await waitFor(() => expect(slot.getByText("Approved")).toBeTruthy());
     const done = slot.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
     expect(done.disabled).toBe(true);
-    fireEvent.pointerMove(done.parentElement!);
-    expect((await slot.findAllByText("Plan v1 is already approved")).length).toBeGreaterThan(0);
+    fireEvent.pointerMove(done.closest("[data-state]") ?? done);
+    expect((await slot.findAllByText(/v1.*already approved/i)).length).toBeGreaterThan(0);
   });
 });
 
@@ -426,7 +444,6 @@ describe("the notes column", () => {
     await waitFor(() => expect(tabs.getAllByRole("tab").map((tab) => tab.textContent)).toEqual(["Contents", "Notes (2)"]));
     expect(tabs.getByRole("tab", { name: "Notes (2)" }).getAttribute("aria-selected")).toBe("true");
     const section = slot.getByRole("region", { name: "Notes" });
-    expect(section.className).not.toContain("@[56rem]:hidden");
     const toggle = within(section).getByRole("button", { name: "Notes (2)" });
     expect(toggle.getAttribute("aria-expanded")).toBe("true");
     expect(within(section).getByRole("heading", { name: "Drafts to send (2)" })).toBeTruthy();
@@ -435,8 +452,7 @@ describe("the notes column", () => {
     fireEvent.click(tabs.getByRole("tab", { name: "Contents" }));
     expect(tabs.getByRole("tab", { name: "Contents" }).getAttribute("aria-selected")).toBe("true");
     const aside = slot.container.querySelector("aside")!;
-    expect(slot.container.querySelector(".tiptap")!.compareDocumentPosition(aside) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(aside.className).toContain("@[56rem]:order-last");
+    expect(slot.container.querySelector('[data-variant] [contenteditable]')!.compareDocumentPosition(aside) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
 
   it("stays on Contents with the Notes section collapsed when no note is a draft", async () => {

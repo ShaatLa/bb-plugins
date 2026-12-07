@@ -17,7 +17,7 @@ it("renders the plan in the main area with a way back to the task", async () => 
   const host = setupPlanHost(harnesses);
   await host.save({ baseVersion: 0, body: BODY });
   const slot = renderSlot(app.navPanels[0]!, { subPath: "task/EXA-1/plan" }, { rpc: host.rpc });
-  await waitFor(() => expect(slot.container.querySelector(".tiptap h1")?.textContent).toBe("Release plan"));
+  await waitFor(() => expect(slot.getByRole("heading", { level: 1, name: "Release plan" })).toBeTruthy());
   fireEvent.click(slot.getByRole("button", { name: "Back to EXA-1" }));
   expect(slot.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "task/EXA-1" } });
 });

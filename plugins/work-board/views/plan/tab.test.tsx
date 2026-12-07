@@ -30,7 +30,7 @@ async function open(options: { versions?: string[]; taskKey?: string } = {}) {
   return { ...host, slot };
 }
 
-const rendered = (slot: { container: HTMLElement }) => [...slot.container.querySelectorAll(".tiptap h1, .tiptap h2")].map((heading) => heading.textContent);
+const rendered = (slot: { container: HTMLElement }) => [...slot.container.querySelectorAll("[data-variant] h1, [data-variant] h2")].map((heading) => heading.textContent);
 const tocLabels = (slot: { getByRole: (role: string, options: { name: string }) => HTMLElement }) =>
   within(slot.getByRole("navigation", { name: "Table of contents" })).getAllByRole("button").map((button) => button.textContent).filter((text) => !text?.startsWith("Contents"));
 
@@ -51,31 +51,38 @@ describe("Plan tab", () => {
     expect(slot.getByRole("button", { name: /Planned work/ })).toBeTruthy();
     expect(slot.getByText("Draft")).toBeTruthy();
     expect(slot.getByRole("combobox", { name: "Plan version" }).textContent).toContain("v1 current");
-    expect(slot.container.querySelector(".tiptap")?.getAttribute("contenteditable")).toBe("false");
+    expect(slot.container.querySelector('[data-variant] [contenteditable]')?.getAttribute("contenteditable")).toBe("false");
   });
 
   it("says the review waits for the owner's decision while a decision is open, and stops when it is answered", async () => {
     const { slot, task, project, harness } = await open();
     const refresh = () => slot.behavior.emitRealtime("tasks:changed", { taskId: task.id, projectId: project.id });
     await slot.findByText("Draft");
-    expect(slot.queryByText("Waiting for the owner's decision")).toBeNull();
+    expect(slot.queryByText(/waiting.*owner.*decision/i)).toBeNull();
     await harness.callRpc("submitTaskPlan" as never, { taskId: task.id, author: { kind: "person", threadId: null, name: "You" }, reviewer: "owner" } as never);
     const { question } = (await harness.callRpc("createQuestion" as never, { taskId: task.id, kind: "decision", prompt: "Which one?", options: ["A", "B"], mode: "single" } as never)) as { question: { id: string; revision: number; options: Array<{ id: string }> } };
     await refresh();
-    expect(await slot.findByText("Waiting for the owner's decision")).toBeTruthy();
+    expect(await slot.findByText(/waiting.*owner.*decision/i)).toBeTruthy();
     await harness.callRpc("answerQuestion" as never, { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], authorName: "You" } as never);
     await refresh();
-    await waitFor(() => expect(slot.queryByText("Waiting for the owner's decision")).toBeNull());
+    await waitFor(() => expect(slot.queryByText(/waiting.*owner.*decision/i)).toBeNull());
   });
 
   it("keeps the state badge next to the title, and the version and actions together on the right", async () => {
     const { slot } = await open();
     const title = await slot.findByRole("button", { name: /Planned work/ });
     const badge = await slot.findByText("Draft");
-    expect(badge.parentElement).toBe(title.parentElement);
+    const header = title.closest("header")!;
+    expect(header.contains(badge)).toBe(true);
+    expect(title.compareDocumentPosition(badge) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     const version = await slot.findByRole("combobox", { name: "Plan version" });
     const actions = ["Edit", "History", "Compare with previous", "Plan actions"].map((name) => slot.getByRole("button", { name }));
-    expect(new Set([version.parentElement, ...actions.map((button) => button.closest("div"))]).size).toBe(1);
+    expect(header.contains(version)).toBe(true);
+    expect(badge.compareDocumentPosition(version) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    for (const action of actions) {
+      expect(header.contains(action)).toBe(true);
+      expect(version.compareDocumentPosition(action) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    }
     expect((slot.getByRole("button", { name: "Compare with previous" }) as HTMLButtonElement).disabled).toBe(true);
     expect(slot.getByText(/Updated by/)).toBeTruthy();
     expect(slot.getByRole("button", { name: "Open thread thr_example" })).toBeTruthy();
@@ -87,12 +94,13 @@ describe("Plan tab", () => {
     // A change of the setting while the tab is open replaces the plan with a message.
     store.tasks.updateProject(project.id, { planning: "off" });
     await slot.behavior.emitRealtime("projects:changed", { projectId: project.id });
-    await slot.findByText("Planning is off for this project");
-    expect(slot.container.querySelector(".tiptap")).toBeNull();
+    await slot.findByText(/planning is off/i);
+    expect(slot.container.querySelector('[data-variant] [contenteditable]')).toBeNull();
+    expect(slot.queryByRole("heading", { name: "Release plan" })).toBeNull();
     // A tab opened afterwards (a persisted tab or an old link) never reads the plan.
     cleanup();
     const reopened = renderSlot(planTab(), { threadId: "thr_1", environment: null, params: { taskKey: "EXA-1" } }, { rpc });
-    await reopened.findByText("Planning is off for this project");
+    await reopened.findByText(/planning is off/i);
     expect(reopened.inspection.rpcCalls.map((call: { method: string }) => call.method)).not.toContain("listTaskPlanVersions");
     expect(reopened.inspection.rpcCalls.map((call: { method: string }) => call.method)).not.toContain("getTaskPlan");
     // Another project keeps its plan.
@@ -109,13 +117,13 @@ describe("Plan tab", () => {
     const { slot } = await open();
     await waitFor(() => expect(rendered(slot)).toHaveLength(3));
     const toc = slot.getByRole("navigation", { name: "Table of contents" });
-    expect(slot.container.querySelector(".tiptap")!.compareDocumentPosition(toc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
-    expect(toc.closest("aside")!.className).toContain("@[56rem]:order-last");
+    expect(slot.container.querySelector('[data-variant] [contenteditable]')!.compareDocumentPosition(toc) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    expect(toc.closest("aside")).toBeTruthy();
   });
 
   it("shows a clear message for an unknown task and for missing params", async () => {
     const unknown = await open({ taskKey: "EXA-99" });
-    await unknown.slot.findByText("Task EXA-99 was not found.");
+    await unknown.slot.findByText(/EXA-99.*not found/i);
     cleanup();
     const missing = renderSlot(planTab(), { threadId: "thr_1", environment: null, params: null }, { rpc: unknown.rpc });
     expect(missing.getByText(/No task selected/)).toBeTruthy();

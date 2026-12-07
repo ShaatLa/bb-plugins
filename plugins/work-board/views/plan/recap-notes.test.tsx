@@ -38,8 +38,8 @@ const refresh = (slot: ReturnType<typeof card>, host: Host) => slot.behavior.emi
 const recapOf = async (slot: ReturnType<typeof card>) => within(await slot.findByTestId("recap-block"));
 
 /** Selects `text` inside the rendered Recap, as a pointer drag would. */
-function select(slot: { container: HTMLElement }, text: string, scope = '[data-testid="recap-block"]') {
-  const root = slot.container.querySelector(scope)!;
+function select(slot: { container: HTMLElement }, text: string, testId = "recap-block") {
+  const root = within(slot.container).getByTestId(testId);
   const walker = document.createTreeWalker(root, NodeFilter.SHOW_TEXT);
   for (let node = walker.nextNode() as Text | null; node; node = walker.nextNode() as Text | null) {
     const at = node.data.indexOf(text);
@@ -57,7 +57,7 @@ function select(slot: { container: HTMLElement }, text: string, scope = '[data-t
 }
 /** A note whose passage is no longer on the Recap (the store refuses to create one): written as a note that was made earlier would be. */
 function seedLost(host: Host, note: { exact: string; prefix?: string; suffix?: string; revision: number; body: string }) {
-  const number = (host.db.prepare("SELECT COALESCE(MAX(number), 0) + 1 AS next FROM task_recap_notes WHERE task_id = ?").get(host.task.id) as { next: number }).next;
+  const number = stored(host).reduce((max, entry) => Math.max(max, entry.number), 0) + 1;
   const now = new Date().toISOString();
   host.db
     .prepare("INSERT INTO task_recap_notes (id, task_id, number, kind, exact, prefix, suffix, made_on_revision, body, state, author_name, created_at, updated_at) VALUES (?, ?, ?, 'comment', ?, ?, ?, ?, ?, 'draft', 'You', ?, ?)")
@@ -174,20 +174,29 @@ describe("notes on the Overview", () => {
     const host = await strictHost();
     host.notes.create({ taskId: host.task.id, kind: "comment", exact: "the data is small", prefix: "Assumption: ", suffix: ".", revision: 1, body: "Small how?", authorName: "You" });
     host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
+    const calls: Array<{ input: Record<string, unknown>; result: { sent?: { numbers: number[]; replayed: boolean; delivery: string } | null } }> = [];
+    const rpc = host.rpc as unknown as Record<string, (input: Record<string, unknown>) => Promise<{ sent?: { numbers: number[]; replayed: boolean; delivery: string } | null }>>;
+    const original = rpc.requestPlanRecapChanges!;
+    rpc.requestPlanRecapChanges = async (input) => {
+      const result = await original(input);
+      calls.push({ input, result });
+      return result;
+    };
     const slot = card(host);
     const recap = await recapOf(slot);
     await recap.findByText("Small how?");
     expect(recap.getByRole("button", { name: "Changes needed · 2 notes" })).toBeTruthy();
     fireEvent.click(recap.getByRole("button", { name: "Changes needed · 2 notes" }));
     // Notes alone are enough: no comment is needed, and the box says what goes with the request.
-    expect((await recap.findByTestId("recap-drafts-send")).textContent).toBe("2 draft notes will be sent with it");
+    expect((await recap.findByTestId("recap-drafts-send")).textContent).toMatch(/2 draft notes/i);
     const send = recap.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     await waitFor(() => expect(send.disabled).toBe(false));
     fireEvent.click(send);
     await waitFor(() => expect(stored(host).map((note) => note.state)).toEqual(["sent", "sent"]));
-    // R2 ("one table") comes first in the Recap, then R1: the receipt keeps the ids in the order sent.
-    const receipts = () => host.db.prepare("SELECT outcome FROM task_recap_send_receipts").all() as Array<{ outcome: string }>;
-    expect(receipts().map((receipt) => JSON.parse(receipt.outcome))).toEqual([{ ids: [stored(host)[1]!.id, stored(host)[0]!.id], comment: null }]);
+    // R2 ("one table") comes first in the Recap, then R1: the request and response carry them in the order shown.
+    expect(calls).toHaveLength(1);
+    expect(calls[0]!.input).toMatchObject({ comment: "", notes: { ids: [stored(host)[1]!.id, stored(host)[0]!.id] } });
+    expect(calls[0]!.result.sent).toMatchObject({ numbers: [2, 1], replayed: false });
     expect(stored(host)[0]).toMatchObject({ sentInRevision: 1 });
     await refresh(slot, host);
     await waitFor(() => expect(recap.queryByText(/draft notes? not sent yet/)).toBeNull());
@@ -203,8 +212,10 @@ describe("notes on the Overview", () => {
     expect((recap.getByRole("button", { name: "Send" }) as HTMLButtonElement).disabled).toBe(true);
     fireEvent.change(recap.getByRole("textbox", { name: "What has to change in the Overview" }), { target: { value: "And cut the UI." } });
     fireEvent.click(recap.getByRole("button", { name: "Send" }));
-    await waitFor(() => expect((host.db.prepare("SELECT recap_changes_comment AS comment FROM task_plans").get() as { comment: string }).comment).toBe("And cut the UI."));
-    expect(receipts()).toHaveLength(1);
+    await waitFor(() => expect(host.plans.head(host.task.id)?.recap?.changesRequested?.comment).toBe("And cut the UI."));
+    expect(calls).toHaveLength(2);
+    expect(calls[1]!.input.notes).toBeUndefined();
+    expect(calls[1]!.result.sent).toBeNull();
   });
 
   it.each(["note reply", "agent card comment"])("reopens with Approve after a later %s", async (answer) => {
@@ -253,32 +264,31 @@ describe("notes on the Overview", () => {
     async function sendOne(deliver?: (result: { sent?: { delivery: string } | null }) => void) {
       const host = await strictHost();
       host.notes.create({ taskId: host.task.id, kind: "comment", exact: "one table", prefix: "You get ", suffix: ".", revision: 1, body: "Why one?", authorName: "You" });
-      if (deliver) {
-        const rpc = host.rpc as unknown as Record<string, (input: unknown) => Promise<{ sent?: { delivery: string } | null }>>;
-        const original = rpc.requestPlanRecapChanges!;
-        rpc.requestPlanRecapChanges = async (input) => {
-          const result = await original(input);
-          deliver(result);
-          return result;
-        };
-      }
+      let delivery: string | null = null;
+      const rpc = host.rpc as unknown as Record<string, (input: unknown) => Promise<{ sent?: { delivery: string } | null }>>;
+      const original = rpc.requestPlanRecapChanges!;
+      rpc.requestPlanRecapChanges = async (input) => {
+        const result = await original(input);
+        delivery = result.sent?.delivery ?? null;
+        deliver?.(result);
+        return result;
+      };
       const slot = card(host);
       const recap = await recapOf(slot);
       await recap.findByText("Why one?");
       fireEvent.click(recap.getByRole("button", { name: "Changes needed · 1 note" }));
       fireEvent.click(recap.getByRole("button", { name: "Send" }));
       await waitFor(() => expect(stored(host)[0]).toMatchObject({ state: "sent", sentInRevision: 1 }));
-      return { host, slot, recap };
+      return { host, slot, recap, delivery };
     }
-    const receipts = (host: Host) => host.db.prepare("SELECT delivery FROM task_recap_send_receipts").all() as Array<{ delivery: string }>;
 
     it("says the changes are saved but no session was told, and keeps the notes sent without a retry", async () => {
-      const { host, recap } = await sendOne();
+      const { host, recap, delivery } = await sendOne();
       // The host has no lead, planner or manager session to tell.
       const status = await waitFor(() => recap.getByText(/^Changes saved, but no lead, planner or manager session is available to tell\./));
       expect(status.getAttribute("role")).toBe("status");
       expect(status.textContent).toContain("bb work-board plan recap-notes");
-      expect(receipts(host)).toEqual([{ delivery: "no_thread" }]);
+      expect(delivery).toBe("no_thread");
       expect(stored(host)[0]).toMatchObject({ state: "sent" });
       expect(recap.queryByRole("button", { name: /retry|resend|reopen/i })).toBeNull();
       expect(recap.queryByTestId("recap-drafts-send")).toBeNull();
@@ -421,7 +431,7 @@ describe("notes on the Overview diff", () => {
     await recap.findByTestId("recap-diff");
     // On screen the passage is alone and its context is empty; in the whole Recap it is there twice, and nothing tells which one is meant.
     expect(recap.getByRole("button", { name: /Show \d+ unchanged blocks/ })).toBeTruthy();
-    select(slot, "Alpha one", '[data-testid="recap-added"]');
+    select(slot, "Alpha one", "recap-added");
     fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
     expect((await slot.findByRole("alert")).textContent).toMatch(/more than once/);
     expect(stored(host)).toHaveLength(0);
@@ -437,7 +447,7 @@ describe("notes on the Overview diff", () => {
     const recap = await recapOf(slot);
     await recap.findByTestId("recap-diff");
     // Twice in the Recap, once on screen: the context of its own sentence tells it apart, and that context is what is kept.
-    select(slot, "see the glossary", '[data-testid="recap-mixed"]');
+    select(slot, "see the glossary", "recap-mixed");
     fireEvent.click(within(await slot.findByRole("toolbar", { name: "Note on selection" })).getByRole("button", { name: "Remove" }));
     await waitFor(() => expect(stored(host)).toHaveLength(1));
     expect(stored(host)[0]).toMatchObject({ exact: "see the glossary", prefix: "You get two tables; ", suffix: expect.stringMatching(/^\.\s*Out of scope: the UI/) });

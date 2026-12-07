@@ -27,7 +27,8 @@ describe("buildDiffRows", () => {
 describe("PlanDiffView", () => {
   it("says so when nothing differs", () => {
     const view = render(<PlanDiffView from="a\n" to="a\n" />);
-    expect(view.getByText("No differences between these versions.")).toBeTruthy();
+    expect(view.getByText(/no differences/i)).toBeTruthy();
+    expect(view.container.querySelectorAll("[data-diff]")).toHaveLength(0);
   });
 
   it("folds long unchanged runs and expands them on click", () => {
