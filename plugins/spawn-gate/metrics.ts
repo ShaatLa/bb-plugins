@@ -1,6 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { heldCodesV2 } from "./staffing-v2-wire";
+import { heldCodesV2 } from "./selection-values";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import { paceFallback, paceNotice, paceOverride, paceSource } from "./pace";
 

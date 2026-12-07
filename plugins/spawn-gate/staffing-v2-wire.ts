@@ -2,8 +2,8 @@ import { createHash } from "node:crypto";
 import { z } from "zod";
 import { profileTuple, staffingBindingFields } from "./staffing";
 import { tierName } from "./tiers";
-import { requestedEffort, strength } from "./selection-values";
-export { requestedEffort, strength } from "./selection-values";
+import { heldCodesV2, requestedEffort, strength } from "./selection-values";
+export { heldCodesV2, requestedEffort, strength } from "./selection-values";
 
 const id = z.string().min(1).max(200);
 export const pair = z.strictObject({ strength, effort: requestedEffort });
@@ -57,9 +57,6 @@ export const claimV2 = z.discriminatedUnion("status", [
 ]);
 
 const claimDigest = z.string().regex(/^[0-9a-f]{64}$/);
-export const heldCodesV2 = z.enum(["above_default_reason_required", "project_active_card_limit",
-  "catalog_empty", "catalog_unavailable", "no_eligible_selection", "quota_unavailable",
-  "quota_exhausted", "capacity_unavailable"]);
 export const refusedCodesV2 = z.enum(["unsupported", "stale_claim", "invalid_selection", "gate_refused"]);
 
 const started = z.strictObject({

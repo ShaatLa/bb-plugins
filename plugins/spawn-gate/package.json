@@ -1,6 +1,6 @@
 {
   "name": "bb-plugin-spawn-gate",
-  "version": "0.34.0",
+  "version": "0.34.1",
   "type": "module",
   "engines": {
     "bb": ">=0.49",
@@ -45,6 +45,7 @@
   "scripts": {
     "build": "bb plugin build",
     "typecheck": "tsc --noEmit",
-    "test": "vitest run"
+    "test": "vitest run",
+    "verify": "npm run typecheck && npm test -- --maxWorkers=2 && npm run build -- ."
   }
 }
