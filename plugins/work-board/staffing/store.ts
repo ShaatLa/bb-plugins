@@ -91,6 +91,21 @@ export const openAttempt = (db: Database, taskId: string, role: string): Attempt
   db.prepare<[string, string], AttemptRow>(`SELECT * FROM staffing_attempts WHERE task_id=? AND role=? AND state IN ${OPEN_ATTEMPT}`).get(taskId, role);
 export const latestAttempt = (db: Database, taskId: string, role: string, kind?: "automatic" | "emergency"): AttemptRow | undefined =>
   db.prepare<[string, string, string | null, string | null], AttemptRow>("SELECT * FROM staffing_attempts WHERE task_id=? AND role=? AND (? IS NULL OR kind=?) ORDER BY rowid DESC LIMIT 1").get(taskId, role, kind ?? null, kind ?? null);
+export interface LaunchRow { attempt_id: string; task_id: string; round_id: string; role: LaunchRole; thread_id: string; attachment: string; fence_released_at: string | null }
+/** The role's last confirmed launch in a round: the session that holds it now, or held it last. */
+export const lastLaunch = (db: Database, roundId: string, role: string): LaunchRow | undefined =>
+  // The chain's tail, not the newest row: an import may insert the launches in any order. A successor request counts only once its own launch is confirmed.
+  db.prepare<[string, string], LaunchRow>(`SELECT l.* FROM staffing_launches l WHERE l.round_id=? AND l.role=? AND NOT EXISTS (
+    SELECT 1 FROM staffing_events e WHERE e.kind='successor_requested' AND e.round_id=l.round_id AND e.role=l.role AND json_extract(e.data,'$.previousAttemptId')=l.attempt_id
+      AND EXISTS (SELECT 1 FROM staffing_launches s WHERE s.attempt_id=json_extract(e.data,'$.attemptId'))) ORDER BY l.rowid DESC LIMIT 1`).get(roundId, role);
+export interface SuccessorLink { previousAttemptId: string; previousThreadId: string; reason: string; roleRevision: number | null; staleAttachment: boolean; attachedRow: { id: string; attachedAt: string } | null }
+/** The successor request behind an attempt, else undefined. An imported event carries only the four exported fields, so the local ones read as absent. */
+export function successorLink(db: Database, attemptId: string): SuccessorLink | undefined {
+  const stored = db.prepare<[string], { data: string }>("SELECT data FROM staffing_events WHERE kind='successor_requested' AND json_extract(data,'$.attemptId')=? LIMIT 1").get(attemptId);
+  if (!stored) return undefined;
+  const data = JSON.parse(stored.data) as Partial<SuccessorLink>;
+  return { previousAttemptId: String(data.previousAttemptId), previousThreadId: String(data.previousThreadId), reason: String(data.reason ?? ""), roleRevision: typeof data.roleRevision === "number" ? data.roleRevision : null, staleAttachment: data.staleAttachment === true, attachedRow: data.attachedRow ?? null };
+}
 export const hasStaffingHistory = (db: Database, taskId: string): boolean => Boolean(db.prepare<[string], { x: number }>("SELECT 1 AS x FROM staffing_rounds WHERE task_id=? LIMIT 1").get(taskId));
 
 export function bumpRound(db: Database, roundId: string): void { db.prepare<[string]>("UPDATE staffing_rounds SET revision=revision+1 WHERE id=?").run(roundId); }
@@ -132,11 +147,12 @@ function proposal(row: RoleRow, side: "lead" | "planner") {
 export function roleView(db: Database, row: RoleRow, hold: StaffingRoleView["hold"]): StaffingRoleView {
   const task = (db.prepare<[string], { task_id: string }>("SELECT task_id FROM staffing_rounds WHERE id=?").get(row.round_id))!.task_id;
   const attempts = db.prepare<[string, string], AttemptRow>("SELECT * FROM staffing_attempts WHERE task_id=? AND role=? ORDER BY rowid").all(task, row.role).filter((attempt) => attempt.round_id === row.round_id);
-  const launchRow = db.prepare<[string, string], Record<string, string | null>>("SELECT * FROM staffing_launches WHERE round_id=? AND role=? ORDER BY rowid DESC LIMIT 1").get(row.round_id, row.role);
+  const launchRow = lastLaunch(db, row.round_id, row.role) as unknown as Record<string, string | null> | undefined;
   const agreed = roleChoice(row, "agreed");
   const launchedAttempt = attempts.find((attempt) => attempt.attempt_id === launchRow?.attempt_id);
   const receipt = launchedAttempt?.protocol === 2 ? parse<{ selectionReason: string }>(launchedAttempt.receipt) : null;
   const protocol = db.prepare<[string], { protocol: number }>("SELECT protocol FROM staffing_rounds WHERE id=?").get(row.round_id)?.protocol;
+  const link = launchRow ? successorLink(db, launchRow.attempt_id!) : undefined;
   return {
     role: row.role, revision: row.revision, state: row.state, reason: row.reason, hold,
     leadProposal: proposal(row, "lead"), plannerProposal: proposal(row, "planner"),
@@ -146,6 +162,7 @@ export function roleView(db: Database, row: RoleRow, hold: StaffingRoleView["hol
     launch: launchRow ? { attemptId: launchRow.attempt_id!, kind: launchRow.kind!, profileKey: launchRow.profile_key ?? null, threadId: launchRow.thread_id!, tier: launchRow.tier ?? null, providerId: launchRow.provider_id!, modelId: launchRow.model_id!, effort: launchRow.effort!, catalogRevision: launchRow.catalog_revision ?? null, fallbackReason: launchRow.fallback_reason ?? null, attachment: launchRow.attachment!, createdAt: launchRow.created_at!,
       ...(protocol === 2 ? { placement: { hostId: launchRow.host_id ?? null, environmentId: launchRow.environment_id ?? null, familyKey: launchRow.family_key ?? null } } : {}),
       ...(receipt ? { selectionReason: safeText(receipt.selectionReason) } : {}),
+      ...(link ? { successorOf: { previousAttemptId: link.previousAttemptId, previousThreadId: link.previousThreadId, reason: safeText(link.reason) } } : {}),
     } : null,
   };
 }

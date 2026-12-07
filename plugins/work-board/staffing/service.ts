@@ -26,7 +26,7 @@ import { cancelStaleNotices, drainStaffingNotices, noticeStatus, queueNotice, re
 import { childCost, heavyShareExceeded, isUnsupported, listProfiles, observeQuota, readOutcome, startAttempt, type StartMethod } from "./spawn";
 import {
   appendEvent, attemptById, bindingOf, bumpRole, bumpRound, eventsOf, hasStaffingHistory, inputsOf, isEnabled, latestAttempt, now, openAttempt, openRound, roleRow, roundViews, scopeEpoch,
-  boundPlannerOf, declareVerdict, participantsOf, roleChoice, staffingProtocol, supersedeUnclaimed, type AttemptRow, type Database, type Participants, type RoleRow, type RoundRow,
+  boundPlannerOf, declareVerdict, lastLaunch, participantsOf, roleChoice, staffingProtocol, successorLink, supersedeUnclaimed, type AttemptRow, type Database, type Participants, type RoleRow, type RoundRow,
 } from "./store";
 
 /** How long the host may take to confirm a parent before the claim holds as `parent_unavailable`; a test shortens it. */
@@ -76,7 +76,9 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   // --- The gates a start waits behind (the same ones for an automatic and an emergency start) ---
 
   const planOf = (taskId: string) => db.prepare<[string], { version: number; state: string }>("SELECT version, state FROM task_plans WHERE task_id=?").get(taskId);
-  function syncHold(task: Task, project: Project, role: LaunchRole): Hold | null {
+  /** A successor start may pass the stale attachment of the one session it replaces, and only that one, once the host showed it is gone. */
+  type Replaced = { previousThreadId: string; staleAttachment: boolean };
+  function syncHold(task: Task, project: Project, role: LaunchRole, replaced?: Replaced): Hold | null {
     if (task.archivedAt || isClosedStatus(project, task.status)) return { code: "stale_claim", message: "The card is archived, Done or canceled." };
     if (!isEnabled(db, project.id)) return { code: "staffing_disabled", message: "Staffing is off for this project." };
     const plan = planOf(task.id);
@@ -93,7 +95,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     if (activeStart(db, task.id)) return { code: "queue_blocked", message: "The card has a scheduled start or one in flight." };
     const conflict = db.prepare<[string, string]>("SELECT 1 FROM staffing_attempts WHERE task_id=? AND role=? AND reason_code='receipt_conflict' LIMIT 1").get(task.id, role);
     if (conflict) return { code: "role_filled", message: `Conflicting launch evidence for ${role} needs reconciliation.`, child: true };
-    const holder = db.prepare<[string, string], { thread_id: string }>(`SELECT thread_id FROM task_threads WHERE task_id=? AND role=? AND live_status IN ${CARD_ROLE_LIVE}`).get(task.id, role);
+    const passed = replaced?.staleAttachment ? replaced.previousThreadId : "";
+    const holder = db.prepare<[string, string, string], { thread_id: string }>(`SELECT thread_id FROM task_threads WHERE task_id=? AND role=? AND live_status IN ${CARD_ROLE_LIVE} AND thread_id<>?`).get(task.id, role, passed);
     if (holder) return { code: "role_filled", message: `${holder.thread_id} already holds the ${role} role on this card.` };
     // A child Spawn Gate confirmed for this role that is not attached yet (or whose attachment is unconfirmed) still fences it, in every round, until it is
     // resolved: attached, confirmed, or gone from the host. A second child must not start beside it.
@@ -388,18 +391,34 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     };
   }
 
-  async function emergency(caller: string, input: Extract<StaffingToolInput, { action: "emergency" }>) {
-    const { task, project, bbProjectId } = target(input.key);
-    const protocol = protocolOf(project.id);
+  /** The profile or pair a launch's claim asked for; null for an explicit provider, model and effort. */
+  function bindingChoice(binding: ClaimBinding | StaffingBindingV2): StaffingChoice | null {
+    if (binding.kind === "automatic") return "profileKey" in binding ? binding.profileKey : binding.selection;
+    const chosen = binding.selection;
+    return chosen.kind === "profile" ? chosen.profileKey : chosen.kind === "pair" ? { strength: chosen.strength, effort: chosen.effort } : null;
+  }
+
+  type ManualSelection = { kind: "profile"; profileKey: string } | ({ kind: "pair" } & StaffingPair) | { kind: "explicit"; providerId: string; modelId: string; effort: string };
+  /** The selection of a manual start: one profile (v1), one pair (v2) or one explicit provider, model and effort. Optional only where the role may already have an agreed one. */
+  function manualSelection(protocol: 1 | 2, input: { profile?: string | undefined; pair?: StaffingPair | undefined; providerId?: string | undefined; modelId?: string | undefined; effort?: string | undefined }, required: true): ManualSelection;
+  function manualSelection(protocol: 1 | 2, input: { profile?: string | undefined; pair?: StaffingPair | undefined; providerId?: string | undefined; modelId?: string | undefined; effort?: string | undefined }, required: false): ManualSelection | undefined;
+  function manualSelection(protocol: 1 | 2, input: { profile?: string | undefined; pair?: StaffingPair | undefined; providerId?: string | undefined; modelId?: string | undefined; effort?: string | undefined }, required: boolean): ManualSelection | undefined {
     const hasExplicit = input.providerId !== undefined || input.modelId !== undefined || input.effort !== undefined;
     if (input.profile && (input.pair || hasExplicit)) refuse("Choose a profile key or an explicit provider, model and effort, not both");
     if (input.pair && hasExplicit) refuse("Choose a strength and effort pair or an explicit provider, model and effort, not both");
-    if (protocol === 1 && input.pair || protocol === 2 && input.profile) refuse("The emergency selection must use the current staffing protocol");
+    if (protocol === 1 && input.pair || protocol === 2 && input.profile) refuse("The manual selection must use the current staffing protocol");
+    if (!input.profile && !input.pair && !hasExplicit && !required) return undefined;
     if (!input.profile && !input.pair && !(input.providerId && input.modelId && input.effort))
       refuse(protocol === 1 ? "Give a profile key, or all of providerId, modelId and effort" : "Give a strength and effort pair, or all of providerId, modelId and effort");
-    const selection = input.profile ? { kind: "profile" as const, profileKey: input.profile }
-      : input.pair ? { kind: "pair" as const, ...input.pair }
-      : { kind: "explicit" as const, providerId: input.providerId!, modelId: input.modelId!, effort: input.effort! };
+    return input.profile ? { kind: "profile", profileKey: input.profile }
+      : input.pair ? { kind: "pair", ...input.pair }
+      : { kind: "explicit", providerId: input.providerId!, modelId: input.modelId!, effort: input.effort! };
+  }
+
+  async function emergency(caller: string, input: Extract<StaffingToolInput, { action: "emergency" }>) {
+    const { task, project, bbProjectId } = target(input.key);
+    const protocol = protocolOf(project.id);
+    const selection = manualSelection(protocol, input, true);
     assertSafeText(input.reason, "emergency reason");
     const parentGate = await parentHold(parentOf(participants(task.id, project.id)));
     if (parentGate) refuse(`The manual start is refused: ${parentGate.message}`);
@@ -438,7 +457,98 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     return { task, text: describeOutcome(input.role, settled) };
   }
 
+  /** What the host says about a session: gone (archived, deleted or no such thread), live, or unknown. Any other failure proves nothing, so it never counts as gone. */
+  async function hostState(threadId: string): Promise<"gone" | "live" | "unknown"> {
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    try {
+      const timeout = new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new Error("timeout")), staffingTimeouts.parentMs); });
+      const thread = await Promise.race([bb.sdk.threads.get({ threadId }), timeout]);
+      return thread.archivedAt != null || thread.deletedAt != null ? "gone" : "live";
+    } catch (error) {
+      return typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found" ? "gone" : "unknown";
+    } finally { clearTimeout(timer); }
+  }
+
+  /**
+   * A logged replacement for a started role whose session is gone from the card or the host. It is stored as a manual attempt and goes through the same
+   * claim, gates and Spawn Gate admission as any start; only the `successor_requested` event, written in the same transaction, marks it. The role stays
+   * `started`, so the automatic pass never starts a second session beside it.
+   */
+  async function successor(caller: string, input: Extract<StaffingToolInput, { action: "successor" }>) {
+    const { task, project } = target(input.key);
+    const protocol = protocolOf(project.id);
+    const requested = manualSelection(protocol, input, false);
+    assertSafeText(input.reason, "successor reason");
+    // The host is read before the transaction; the transaction checks that the launch it was read for is still the role's last one.
+    const seenRound = openRound(db, task.id);
+    const seen = seenRound && lastLaunch(db, seenRound.id, input.role);
+    const host = seen ? await hostState(seen.thread_id) : "unknown";
+    const parentGate = await parentHold(parentOf(participants(task.id, project.id)));
+    if (parentGate) refuse(`The successor start is refused: ${parentGate.message}`);
+    const attempt = db.transaction(() => {
+      const p = participants(task.id, project.id);
+      if (!leadActor(caller, p)) return refuse("Only the current lead starts a successor; the manager only while the card has no lead");
+      const round = openRound(db, task.id) ?? refuse("There is no open staffing round");
+      assertRoundProtocol(project.id, round, protocol);
+      const row = declaredRole(round, input.role);
+      if (row.state !== "started") refuse(`The ${input.role} role is ${row.state}, not started: a successor replaces the session of a started role.${row.state === "waiting" || row.state === "agreed" ? " Use propose, override or emergency to start it." : ""}`);
+      if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with bb work-board staffing show`);
+      const last = lastLaunch(db, round.id, row.role) ?? refuse(`The ${input.role} role has no confirmed launch to replace`);
+      if (last.attempt_id !== input.previousAttemptId) refuse(`The last confirmed launch of ${input.role} is attempt ${last.attempt_id}, not ${input.previousAttemptId}; read it again with bb work-board staffing show`);
+      if (seen?.attempt_id !== last.attempt_id) refuse("The role's launch changed while the host was read; read it again with bb work-board staffing show and repeat");
+      if (attemptById(db, last.attempt_id)?.reason_code === "receipt_conflict") refuse(`Conflicting launch evidence for ${input.role} (attempt ${last.attempt_id}) needs reconciliation first; the barrier stays until it is resolved`);
+      const open = openAttempt(db, task.id, row.role);
+      if (open) refuse(open.state === "unknown" ? "An earlier launch of this role has an unknown outcome: reconcile it first (it may have started a session)"
+        : successorLink(db, open.attempt_id) ? `A successor start of this role is already in flight or held (attempt ${open.attempt_id}${open.reason_code ? `, ${open.reason_code}` : ""}); it goes on by itself under this attempt id when the barrier clears, so there is nothing to repeat`
+        : "A launch of this role is already in flight");
+      const attached = db.prepare<[string, string], { id: string; attached_at: string; live_status: string }>("SELECT id, attached_at, live_status FROM task_threads WHERE task_id=? AND thread_id=?").get(task.id, last.thread_id);
+      let staleAttachment = false;
+      if (attached) {
+        if (host === "unknown") refuse(`The host did not say whether ${last.thread_id} still exists, and it is attached to ${task.key}: nothing proves it is gone, so nothing was started; try again`);
+        if (host === "live") refuse(`${last.thread_id}, the session that started the ${input.role} role, is still attached to ${task.key} (${attached.live_status}) and exists on the host. A successor replaces a session that is detached, archived, deleted or missing: after it hands its work off, detach or archive it, then call successor again`);
+        staleAttachment = true;
+      } else if ((last.attachment === "pending" || last.attachment === "unconfirmed") && last.fence_released_at === null) {
+        refuse(`${last.thread_id} was started for the ${input.role} role, but its attachment to ${task.key} was never confirmed (${last.attachment}), so detaching it does not show it is gone. Archive it: once the host confirms it is archived or gone, the next reconciliation pass clears this barrier, and then you call successor again`);
+      }
+      const gate = syncHold(task, project, row.role, { previousThreadId: last.thread_id, staleAttachment });
+      if (gate) refuse(`The successor start is held by the same gates as any start (${gate.code}): ${gate.message}`);
+      // The role's agreed selection is the successor's only when the last launch actually used it; a launch started by hand with another one, or a role with
+      // no agreement, needs the same explicit choice as a manual start.
+      const agreed = roleChoice(row, "agreed");
+      const previous = attemptById(db, last.attempt_id);
+      const used = previous ? bindingChoice(previous.protocol === 2 ? staffingBindingV2.parse(JSON.parse(previous.binding)) : bindingOf(previous)) : null;
+      const reuse = agreed !== null && used !== null && choiceLabel(used) === choiceLabel(agreed);
+      if (reuse && requested) refuse(`The last launch of the ${input.role} role used its agreed selection (${choiceLabel(agreed)}) and the successor starts with it: give no selection`);
+      const selection = reuse ? (typeof agreed === "string" ? { kind: "profile" as const, profileKey: agreed } : { kind: "pair" as const, ...agreed })
+        : requested ?? refuse(`${agreed === null ? "The role has no agreed selection" : "The last launch of the role did not use its agreed selection"}, so the successor needs its own: ${protocol === 1
+          ? "give a profile key, or all of providerId, modelId and effort" : "give a strength and effort pair, or all of providerId, modelId and effort"}`);
+      const merged = mergeInputs(row, input.inputs, input.aboveDefaultReason);
+      const parent = parentOf(p) ?? refuse("There is no parent to own the session");
+      const created = claim(task, project, round, row, parent, { kind: "emergency", actorThreadId: caller, reason: input.reason, selection }, merged.inputs!, merged.aboveDefaultReason);
+      appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "successor_requested", actor: caller, data: {
+        attemptId: created.attempt_id, previousAttemptId: last.attempt_id, previousThreadId: last.thread_id, reason: input.reason, selection, acting: p.lead === null, roleRevision: row.revision, staleAttachment,
+        attachedRow: attached ? { id: attached.id, attachedAt: attached.attached_at } : null,
+      } });
+      return created;
+    })();
+    const settled = await dispatch(attempt);
+    return { task, text: describeOutcome(input.role, settled) };
+  }
+
   function describeOutcome(role: string, row: AttemptRow): string {
+    if (successorLink(db, row.attempt_id)) {
+      const again = "Fix the cause, then call work_board_staffing successor again with the current expectedRevision and previousAttemptId (bb work-board staffing show prints the role's revision and the launch attempt id; --json has both).";
+      switch (row.state) {
+        case "started": return `${role}: successor ${row.thread_id} started.`;
+        case "claimed": case "in_progress": return `${role}: the successor start is held pending a ready claim; it goes on under attempt ${row.attempt_id}, so do not call successor again.`;
+        case "cap_held": return `${role}: the successor start is held (${row.reason_code}): ${row.message}. It stays under attempt ${row.attempt_id} and is asked again when the barrier clears, so do not call successor again.`;
+        case "unknown": return `${role}: the successor outcome is unknown. A session may exist. Work Board reconciles attempt ${row.attempt_id} by that id and never starts a second one; do not call successor again.`;
+        case "superseded": return `${role}: the successor request ended before Spawn Gate read it: the card changed (the replaced session was attached again, the lead changed, or the role's launch moved on). Nothing was started. ${again}`;
+        case "offline_held": return `${role}: Spawn Gate is not reachable, so the successor start is held and the manager was told. Once it answers, call work_board_staffing successor again.`;
+        case "refused": case "reason_held": return `${role}: the successor start was refused before anything started (${row.reason_code}): ${row.message} ${again}`;
+        default: return `${role}: successor ${row.state}.`;
+      }
+    }
     switch (row.state) {
       case "started": return `${role}: started ${row.thread_id}.`;
       case "claimed": return `${role}: the launch is held pending a ready claim.`;
@@ -482,6 +592,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
           .run(state, fields.reason_code ?? null, fields.message ?? null, fields.receipt ?? row.receipt, fields.thread_id ?? row.thread_id, fields.attachment ?? row.attachment, now(), row.attempt_id);
       };
       const link = task.key;
+      const successorOf = successorLink(db, row.attempt_id);
+      const label = successorOf ? "successor" : row.kind;
       let out = response;
       if (protocol === 2) {
         const previous = row.receipt === null ? null : staffingOutcomeV2.parse(JSON.parse(row.receipt));
@@ -536,27 +648,35 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         db.prepare<[string, string]>("UPDATE staffing_roles SET state='started' WHERE round_id=? AND role=?").run(row.round_id, row.role);
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "started", actor: "Spawn Gate", data: { attemptId: row.attempt_id, kind: row.kind, profile, threadId: out.threadId, actual: out.actual, catalogRevision: out.catalogRevision, fallbackReason: fallback, attachment: out.attachment } });
         if (fallback) appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "fallback", actor: "Spawn Gate", data: { attemptId: row.attempt_id, profile, reason: fallback, actual: out.actual } });
-        comment(task.id, `Staffing: session @thread:${out.threadId} started as ${row.role}${profile ? ` (profile ${profile})` : ""}.`);
-        if (row.kind === "emergency") notify("emergency", p.manager, "manager", `Emergency start of the ${row.role} role on ${link}: Spawn Gate confirmed session ${out.threadId} (requested by ${binding.kind === "emergency" ? binding.actorThreadId : "?"}: ${binding.kind === "emergency" ? binding.reason : ""}). No action needed; the staffing log has the actual profile.`);
+        comment(task.id, successorOf
+          ? `Staffing: session @thread:${out.threadId} started as the successor for ${row.role}, replacing @thread:${successorOf.previousThreadId}.`
+          : `Staffing: session @thread:${out.threadId} started as ${row.role}${profile ? ` (profile ${profile})` : ""}.`);
+        if (successorOf) notify("successor", p.manager, "manager", `Successor start of the ${row.role} role on ${link}: Spawn Gate confirmed session ${out.threadId}, replacing ${successorOf.previousThreadId} (requested by ${binding.kind === "emergency" ? binding.actorThreadId : "?"}: ${successorOf.reason}). No action needed; the staffing log has the actual profile.`);
+        else if (row.kind === "emergency") notify("emergency", p.manager, "manager", `Emergency start of the ${row.role} role on ${link}: Spawn Gate confirmed session ${out.threadId} (requested by ${binding.kind === "emergency" ? binding.actorThreadId : "?"}: ${binding.kind === "emergency" ? binding.reason : ""}). No action needed; the staffing log has the actual profile.`);
       } else if (out.status === "refused") {
         if (!open && row.state !== "unknown") return;
         set("refused", { reason_code: out.reasonCode, message: out.message });
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "refusal", actor: "Spawn Gate", data: { attemptId: row.attempt_id, kind: row.kind, code: out.reasonCode, message: out.message } });
-        notify("refusal", toLead, "lead", `Spawn Gate refused the ${row.kind} start of the ${row.role} role on ${link} before anything started (${out.reasonCode}): ${out.message} Nothing is retried. After the cause is fixed, call work_board_staffing retry; if it cannot be fixed quickly, start it by hand with action emergency.`);
+        notify("refusal", toLead, "lead", successorOf
+          ? `Spawn Gate refused the successor start of the ${row.role} role on ${link} before anything started (${out.reasonCode}): ${out.message} Nothing is retried. Fix the cause, then call work_board_staffing successor again with the current expectedRevision and previousAttemptId (bb work-board staffing show prints the role's revision and the launch attempt id; --json has both).`
+          : `Spawn Gate refused the ${row.kind} start of the ${row.role} role on ${link} before anything started (${out.reasonCode}): ${out.message} Nothing is retried. After the cause is fixed, call work_board_staffing retry; if it cannot be fixed quickly, start it by hand with action emergency.`);
       } else if (out.status === "held" && out.reasonCode === "above_default_reason_required") {
         if (!open && !(protocol === 2 && row.state === "unknown")) return;
         set("reason_held", { reason_code: out.reasonCode, message: out.message });
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "hold", actor: "Spawn Gate", data: { attemptId: row.attempt_id, code: out.reasonCode, message: out.message } });
-        notify("refusal", toLead, "lead", `The ${row.role} start on ${link} was held: the ${protocol === 2 ? "selection" : "profile"} is above the role default and needs a reason (above_default_reason_required). Nothing was started or admitted. Add aboveDefaultReason with action override (same ${protocol === 2 ? "pair" : "profile"}) and the start follows.`);
+        notify("refusal", toLead, "lead", successorOf
+          ? `The ${row.role} successor start on ${link} was held: the ${protocol === 2 ? "selection" : "profile"} is above the role default and needs a reason (above_default_reason_required). Nothing was started or admitted. Call work_board_staffing successor again with aboveDefaultReason (same ${protocol === 2 ? "pair" : "profile"}), the current expectedRevision and previousAttemptId.`
+          : `The ${row.role} start on ${link} was held: the ${protocol === 2 ? "selection" : "profile"} is above the role default and needs a reason (above_default_reason_required). Nothing was started or admitted. Add aboveDefaultReason with action override (same ${protocol === 2 ? "pair" : "profile"}) and the start follows.`);
       } else if (out.status === "held") {
         if (!open && !(protocol === 2 && row.state === "unknown")) return;
         const logged = db.prepare<[string, string], { x: number }>("SELECT 1 AS x FROM staffing_events WHERE kind='hold' AND json_extract(data,'$.attemptId')=? AND json_extract(data,'$.code')=? LIMIT 1").get(row.attempt_id, out.reasonCode);
         if (!logged) appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "hold", actor: "Spawn Gate", data: { attemptId: row.attempt_id, code: out.reasonCode, message: out.message } });
+        if (successorOf && !logged) notify("hold", toLead, "lead", `The successor start of the ${row.role} role on ${link} is held (${out.reasonCode}): ${out.message} Attempt ${row.attempt_id} keeps its place and is asked again when the barrier clears; do not call successor again (bb work-board staffing show has the state).`, out.reasonCode);
         set("cap_held", { reason_code: out.reasonCode, message: out.message });
       } else if (out.status === "unknown") {
         if (!open) return;
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "unknown", actor: "Spawn Gate", data: { attemptId: row.attempt_id, kind: row.kind, message: out.message } });
-        notify("unknown", p.manager, "manager", `The ${row.kind} start of the ${row.role} role on ${link} has an unknown outcome: ${out.message} A session may exist. It is reconciled by attempt ${row.attempt_id} and never started again; check the card's attachments before acting.`, "outcome");
+        notify("unknown", p.manager, "manager", `The ${label} start of the ${row.role} role on ${link} has an unknown outcome: ${out.message} A session may exist. It is reconciled by attempt ${row.attempt_id} and never started again; check the card's attachments before acting.`, "outcome");
         set("unknown", { reason_code: "unknown", message: out.message });
       } else if (out.status === "in_progress") {
         if (row.state === "claimed" || row.state === "in_progress") set("in_progress");
@@ -634,7 +754,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       notifyAttempt(task, project, row, { kind: "refusal", key: "offline", to, none: row.kind === "automatic" ? "lead" : "manager", step: "",
         text: row.kind === "automatic"
           ? `The staffed start of the ${row.role} role on ${task.key} could not reach Spawn Gate (${detail}). Nothing started and nothing is retried. Start it by hand with work_board_staffing action emergency once Spawn Gate answers; a project that requires Spawn Gate admission cannot launch without it.`
-          : `The manual start of the ${row.role} role on ${task.key} is held: Spawn Gate is not reachable (${detail}). A project that requires Spawn Gate admission cannot launch without it, and Work Board does not bypass it. Restore Spawn Gate, then repeat the request; the log keeps this attempt.` });
+          : `The ${successorLink(db, row.attempt_id) ? "successor" : "manual"} start of the ${row.role} role on ${task.key} is held: Spawn Gate is not reachable (${detail}). A project that requires Spawn Gate admission cannot launch without it, and Work Board does not bypass it. Restore Spawn Gate, then repeat the request; the log keeps this attempt.` });
     })();
     publish(task);
     return attemptById(db, attemptId);
@@ -660,7 +780,17 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       const current = db.prepare<[string], { protocol: number }>("SELECT protocol FROM staffing_projects WHERE project_id=?").get(project.id);
       if (current?.protocol !== 2 || round.protocol !== 2) return held("stale_claim", "Staffing v2 is not active for this round.");
     }
-    const gate = syncHold(task, project, row.role);
+    // A successor is read against the launch it replaces: another launch since, or the replaced session attached again, ends or holds it. Only that one
+    // session's stale attachment is passed, and only when the host had shown it gone at the request.
+    const link = row.kind === "emergency" ? successorLink(db, row.attempt_id) : undefined;
+    if (link) {
+      if (lastLaunch(db, round.id, row.role)?.attempt_id !== link.previousAttemptId) return held("stale_claim", "The role's last launch changed after the successor was requested.");
+      // An attachment that is not the one the request saw (none, or another one) is a re-attachment: the request is stale and ends, so detaching it again never revives it.
+      const now = db.prepare<[string, string], { id: string; attached_at: string }>("SELECT id, attached_at FROM task_threads WHERE task_id=? AND thread_id=?").get(task.id, link.previousThreadId);
+      if (now && (link.attachedRow?.id !== now.id || link.attachedRow.attachedAt !== now.attached_at))
+        return held("stale_claim", `${link.previousThreadId} was attached to the card again after the successor was requested.`);
+    }
+    const gate = syncHold(task, project, row.role, link && { previousThreadId: link.previousThreadId, staleAttachment: link.staleAttachment });
     if (gate) return held(gate.code, gate.message);
     const p = participants(task.id, project.id);
     if (parentOf(p) !== binding.parentThreadId) return held("stale_claim", "The card's lead changed after this claim.");
@@ -1024,6 +1154,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     const rounds = roundViews(db, task.id, (round, role) => {
       const attempt = latestAttempt(db, task.id, role.role);
       if (attempt?.reason_code === "receipt_conflict") return { code: "receipt_conflict", message: safeText(attempt.message ?? "") };
+      // A started role shows its latest successor request until it starts, ends or is replaced: held, refused, unknown or waiting for Spawn Gate.
+      if (role.state === "started") {
+        if (!attempt || attempt.round_id !== round.id || !["claimed", "in_progress", "cap_held", "unknown", "reason_held", "offline_held", "refused"].includes(attempt.state) || !successorLink(db, attempt.attempt_id)) return null;
+        const what = attempt.state === "unknown" ? "has an unknown outcome; a session may exist and attempt " + attempt.attempt_id + " is reconciled by id" : attempt.state.replace("_", " ");
+        return { code: attempt.reason_code ?? attempt.state, message: safeText(`Successor start ${what}${attempt.message && attempt.state !== "unknown" ? `: ${attempt.message}` : ""}`) };
+      }
       if (role.state !== "agreed") return null;
       const hold = syncHold(task, project, role.role);
       if (hold) return { code: hold.code, message: hold.message };
@@ -1052,6 +1188,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         case "override": return override(caller, input);
         case "retry": return retry(caller, input);
         case "emergency": return emergency(caller, input);
+        case "successor": return successor(caller, input);
       }
     })();
     publish(result.task);

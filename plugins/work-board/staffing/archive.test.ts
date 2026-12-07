@@ -53,7 +53,7 @@ describe("the projection vocabulary", () => {
   it("has exactly one entry per live event kind, with the claim as the only local-only kind", () => {
     expect(Object.keys(PROJECTIONS).sort()).toEqual([...EVENT_KINDS].sort());
     expect(exportedKinds().filter((entry) => !entry.exported).map((entry) => entry.kind)).toEqual(["claim"]);
-    expect(EVENT_KINDS).toHaveLength(20);
+    expect(EVENT_KINDS).toHaveLength(21);
   });
 
   it("projects a stored sample of every live kind, and a version of every outcome, into a record the schema accepts, with no peer text", () => {
@@ -67,6 +67,7 @@ describe("the projection vocabulary", () => {
       hold: { attemptId: "a1", code: "project_active_card_limit", message: SENTINELS.message, detail: SENTINELS.message },
       refusal: { attemptId: "a1", kind: "automatic", code: "gate_refused", message: SENTINELS.message, detail: SENTINELS.message },
       emergency_requested: { attemptId: "a1", reason: "By hand", selection: { kind: "explicit", providerId: "provider-a", modelId: "model-a", effort: "high" }, acting: true, previous: "catalog_unavailable" },
+      successor_requested: { attemptId: "a2", previousAttemptId: "a1", previousThreadId: "thr_child", reason: "Handed off", selection: { kind: "profile", profileKey: "standard" }, acting: false, roleRevision: 3, staleAttachment: true },
       unknown: { attemptId: "a1", kind: "emergency", message: SENTINELS.message },
       started: { attemptId: "a1", kind: "automatic", profile: "standard", threadId: "thr_child", actual, catalogRevision: "a".repeat(64), fallbackReason: "pace", attachment: "pending" },
       fallback: { attemptId: "a1", profile: null, reason: "pace", actual }, attachment: { attemptId: "a1", attachment: "confirmed" }, fulfilled_elsewhere: { detail: "thr_other holds it" },
@@ -85,6 +86,8 @@ describe("the projection vocabulary", () => {
     // The cap hold is its code alone; refusal, unknown and holds carry no attempt id.
     expect((PROJECTIONS.hold as (d: unknown) => unknown)(samples.hold)).toEqual({ code: "project_active_card_limit" });
     expect((PROJECTIONS.unknown as (d: unknown) => unknown)(samples.unknown)).toEqual({ kind: "emergency" });
+    // A successor request exports its four link fields only: the selection, revision and attachment flag stay local.
+    expect((PROJECTIONS.successor_requested as (d: unknown) => unknown)(samples.successor_requested)).toEqual({ attemptId: "a2", previousAttemptId: "a1", previousThreadId: "thr_child", reason: "Handed off" });
     for (const version of [1, 2, 3]) {
       const kind = outcomeEventKind(version);
       expect(kind).toBe(version === 1 ? "outcome" : "outcome_update");

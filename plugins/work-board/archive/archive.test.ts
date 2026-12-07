@@ -435,7 +435,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 41 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 42 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }

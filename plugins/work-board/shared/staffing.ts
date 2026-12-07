@@ -128,6 +128,8 @@ const launchView = z.object({
   placement: z.object({ hostId: id.nullable(), environmentId: id.nullable(), familyKey: id.nullable() }).strict().optional(),
   selectionReason: z.string().optional(),
   catalogRevision: z.string().nullable(), fallbackReason: z.string().nullable(), attachment: z.string(), createdAt: z.string(),
+  /** Set when this launch replaced an earlier session of the role: the launch it replaced and why. */
+  successorOf: z.object({ previousAttemptId: z.string(), previousThreadId: z.string(), reason: z.string() }).strict().optional(),
 }).strict();
 export const staffingRoleViewSchema = z.object({
   role: launchRole, revision: z.number().int(), state: z.enum(["waiting", "agreed", "started", "fulfilled", "withdrawn"]), reason: z.string(),
@@ -187,6 +189,11 @@ export const staffingToolInput = z.discriminatedUnion("action", [
     action: z.literal("emergency"), key: z.string().min(1), role: launchRole, reason,
     profile: profileKey.optional(), pair: staffingPair.optional(), providerId: profileTuple.shape.providerId.optional(), modelId: profileTuple.shape.modelId.optional(), effort: profileTuple.shape.effort.optional(),
     inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional(),
+  }).strict(),
+  z.object({
+    action: z.literal("successor"), key: z.string().min(1), role: launchRole, reason, expectedRevision: z.number().int().positive(), previousAttemptId: id,
+    profile: profileKey.optional(), pair: staffingPair.optional(), providerId: profileTuple.shape.providerId.optional(), modelId: profileTuple.shape.modelId.optional(), effort: profileTuple.shape.effort.optional(),
+    inputs: builderInputsSchema, aboveDefaultReason: reason.optional(),
   }).strict(),
 ]);
 export type StaffingToolInput = z.infer<typeof staffingToolInput>;

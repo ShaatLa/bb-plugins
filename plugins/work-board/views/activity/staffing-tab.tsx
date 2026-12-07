@@ -21,6 +21,7 @@ export function describeStaffingEvent(event: StaffingEvent): string {
     case "hold": return `${role}held (${data.code}): ${data.message ?? codeText(data.code)}`;
     case "refusal": return `${role}refused (${data.code}): ${data.message ?? codeText(data.code)}`;
     case "emergency_requested": return `${role}${event.actor} asked for a manual start${data.acting ? " as the acting lead" : ""}: ${data.reason}`;
+    case "successor_requested": return `${role}${event.actor} asked for a successor to replace ${data.previousThreadId} (attempt ${data.previousAttemptId}; new attempt ${data.attemptId}): ${data.reason}`;
     case "unknown": return `${role}outcome unknown: ${data.message ?? "a session may exist; it is reconciled by attempt id"}`;
     case "started": return `${role}${data.kind === "emergency" ? "manual start" : "started"} ${data.threadId}${selection ? ` for ${selection}` : ""}: ${data.actual?.providerId}/${data.actual?.modelId} ${data.actual?.effort}${data.actual?.tier ? ` (tier ${data.actual.tier})` : ""}; attachment ${data.attachment}`;
     case "fallback": return `${role}Spawn Gate used another provider: ${data.reason}`;
@@ -58,6 +59,7 @@ function RoleCard({ role }: { role: StaffingRoleView }) {
             {launch.placement?.environmentId ? ` · environment ${launch.placement.environmentId}` : ""}
             {launch.selectionReason ? ` · ${launch.selectionReason}` : ""}
             {launch.fallbackReason ? ` · fallback: ${launch.fallbackReason}` : ""}
+            {launch.successorOf ? ` · successor of ${launch.successorOf.previousThreadId} (attempt ${launch.successorOf.previousAttemptId}): ${launch.successorOf.reason}` : ""}
           </div>
         ) : role.attempts.some((attempt) => attempt.state === "unknown") ? <div className="text-amber-600">Started: outcome unknown — a session may exist; it is reconciled by attempt id.</div> : null}
       </div>

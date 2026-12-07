@@ -23,6 +23,11 @@ export interface EventData {
   hold: { attemptId: string; code: string; message: string; detail?: string };
   refusal: { attemptId: string; kind?: string; code: string; message: string; detail?: string };
   emergency_requested: { attemptId: string; reason: string; selection: unknown; acting: boolean; previous: string };
+  /**
+   * A logged successor for a started role whose session is gone. `attemptId` is the new attempt (stored as a manual start), `previousAttemptId` and
+   * `previousThreadId` the launch it replaces. `roleRevision`, `staleAttachment` and `attachedRow` (the stale attachment the request passed) are local: the claim is read against them and an export drops them.
+   */
+  successor_requested: { attemptId: string; previousAttemptId: string; previousThreadId: string; reason: string; selection: unknown; acting: boolean; roleRevision: number; staleAttachment: boolean; attachedRow: { id: string; attachedAt: string } | null };
   unknown: { attemptId: string; kind: string; message: string };
   started: { attemptId: string; kind: string; profile: string | null; threadId: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null }; catalogRevision: string | null; fallbackReason: string | null; attachment: string };
   fallback: { attemptId: string; profile: string | null; reason: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null } };
@@ -35,7 +40,7 @@ export interface EventData {
 export type EventKind = keyof EventData;
 
 export const EVENT_KINDS = [
-  "roles_declared", "planner_selected", "proposal", "mismatch", "match", "decision", "override", "retry", "claim", "hold", "refusal", "emergency_requested",
+  "roles_declared", "planner_selected", "proposal", "mismatch", "match", "decision", "override", "retry", "claim", "hold", "refusal", "emergency_requested", "successor_requested",
   "unknown", "started", "fallback", "attachment", "fulfilled_elsewhere", "superseded", "outcome", "outcome_update",
 ] as const satisfies readonly EventKind[];
 // Compile-time: the list names every kind of the table.

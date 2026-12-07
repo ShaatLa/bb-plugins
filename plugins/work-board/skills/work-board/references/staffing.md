@@ -28,6 +28,7 @@ A scope change of the approved plan ends the round: declare again. A defect edit
 - `project_active_card_limit`: the same attempt is asked again when the project has room; no notice per check.
 - Outcome unknown: a session may exist. It is reconciled by attempt id and never started again; the manager is told once. Check the card's attachments before acting.
 - **Emergency start** (`action: emergency`, current lead, or the manager only without a lead): after an automatic start was blocked or refused, start by hand with a short `reason` and either `profile` or all of `providerId`, `modelId`, `effort`, never both. The plan approval, the owner's Approve, dependencies, queue and role occupancy still apply. It goes through Spawn Gate's admission and is logged as an emergency start, and the manager gets one notice. While Spawn Gate is unreachable the request is held, not bypassed.
+- **Successor** (`action: successor`, current lead, or the manager only without a lead): a role that is already `started` cannot be staffed again by `declare`, `override` or `emergency`. When its session handed off unfinished work and is detached from the card, archived, deleted or missing, pass `reason`, the role's `expectedRevision` and the `previousAttemptId` of its last confirmed launch (both in `bb work-board staffing show`: the role's `rN` and the launch attempt id; `--json` has them too), the builder `inputs` for the successor (at least a `task`) and, unless the last launch used the role's agreed selection, a `profile`, `pair` or all of `providerId`, `modelId`, `effort`. If the replaced session is attached again before Spawn Gate reads the claim, the request ends and must be repeated. It uses the same gates and Spawn Gate admission as any start and is logged beside the original start (`successor_requested` with the reason and the previous session). It is refused while the previous session is still attached and the host has it, and while a detached predecessor's attachment is `pending` or `unconfirmed`: archive that session, wait for the reconciliation pass, then call `successor` again. A held successor keeps its attempt id; do not call `successor` again for it.
 
 ## Reminders
 
@@ -35,7 +36,7 @@ A step still missing after 30 minutes gets one queued message to the session tha
 
 ## Snapshots
 
-A snapshot with staffing history is archive v38. It carries the confirmed provider, model and effort of each started session for analysis, and the SHA-256 of its task and brief with the environment's kind and base branch. It never carries a task, brief, boundary, consumers, environment id, claim, attempt or peer message (holds and refusals appear as codes). Imported rounds are closed history and never queue a session.
+A snapshot with staffing history is archive v38 (v41 when a role has a logged successor: its launches form one chain of `successor_requested` events; a paged export stays v40 with `recordVersion: 41`). It carries the confirmed provider, model and effort of each started session for analysis, and the SHA-256 of its task and brief with the environment's kind and base branch. It never carries a task, brief, boundary, consumers, environment id, claim, attempt or peer message (holds and refusals appear as codes). Imported rounds are closed history and never queue a session.
 
 ## Trackers on staffing v2
 

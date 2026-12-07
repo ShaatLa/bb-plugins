@@ -3,7 +3,7 @@ import { isSafeExemptionRecord } from "../plan-exemption/record";
 import { DEFAULT_TASK_STATUSES } from "../shared/statuses.js";
 import { z } from "zod";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
-import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_V2_ARCHIVE_VERSION, STAFFING_ARCHIVE_VERSION } from "../staffing/archive";
+import { archiveStaffingSchema, assertStaffingArchive, staffingRecordProblem, STAFFING_V2_ARCHIVE_VERSION, STAFFING_ARCHIVE_VERSION, STAFFING_SUCCESSOR_ARCHIVE_VERSION } from "../staffing/archive";
 import {
   attachmentSchema,
   commentSchema,
@@ -79,6 +79,7 @@ export const archiveProjectSchema = z
       z.literal(ANSWERED_WITHDRAWAL_ARCHIVE_VERSION),
       z.literal(STAFFING_ARCHIVE_VERSION),
       z.literal(STAFFING_V2_ARCHIVE_VERSION),
+      z.literal(STAFFING_SUCCESSOR_ARCHIVE_VERSION),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -373,6 +374,9 @@ export function validateArchive(archive: ProjectArchive): void {
     if (record.staffing !== undefined) {
       if (manifest.version < STAFFING_V2_ARCHIVE_VERSION && record.staffing.rounds.some(round => round.protocol === 2)) {
         throw new Error("Staffing v2 history requires archive v39");
+      }
+      if (manifest.version < STAFFING_SUCCESSOR_ARCHIVE_VERSION && record.staffing.events.some(event => event.kind === "successor_requested")) {
+        throw new Error(`Staffing successor history requires archive v${STAFFING_SUCCESSOR_ARCHIVE_VERSION}`);
       }
       const problem = staffingRecordProblem(record.staffing);
       if (problem) throw new Error(`${problem} (${record.task.id})`);

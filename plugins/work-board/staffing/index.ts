@@ -12,7 +12,7 @@ export const STAFFING_TOOL = "work_board_staffing";
 
 /** The flat shape an agent tool takes; `staffingToolInput` then checks the one action it names. */
 const toolParameters = z.strictObject({
-  action: z.enum(["declare", "select_planner", "propose", "decide", "override", "retry", "emergency"]).describe("Which step: declare roles, select_planner, propose a profile, decide a mismatch, override, retry after a refusal, or emergency (manual start)"),
+  action: z.enum(["declare", "select_planner", "propose", "decide", "override", "retry", "emergency", "successor"]).describe("Which step: declare roles, select_planner, propose a profile, decide a mismatch, override, retry after a refusal, emergency (manual start), or successor (a logged replacement for a started role whose session is detached, archived, deleted or missing)"),
   key: z.string().min(1).describe("Card key, e.g. EXA-12"),
   role: launchRole.optional().describe("executor, designer or qa"),
   roles: z.array(z.object({ role: launchRole, reason: z.string() })).optional().describe("declare: the roles the card needs, each with a reason"),
@@ -21,11 +21,12 @@ const toolParameters = z.strictObject({
   reason: z.string().optional().describe("A short reason for this step"),
   heavyReason: z.string().optional().describe("propose: why a heavy profile is needed when the heavy-model share is above its target"),
   choose: z.enum(["planner", "lead"]).optional().describe("decide: accept the planner's proposal or keep the lead's"),
-  expectedRevision: z.number().int().optional().describe("decide/override: the role revision you read in staffing show"),
+  expectedRevision: z.number().int().optional().describe("decide/override/successor: the role revision you read in bb work-board staffing show"),
+  previousAttemptId: z.string().optional().describe("successor: the attempt id of the role's last confirmed launch (the one being replaced), from bb work-board staffing show (--json has it too)"),
   plannerThreadId: z.string().optional().describe("select_planner: the attached planner to bind"),
   inputs: builderInputsSchema.optional().describe("The launch inputs: task, boundary, consumers, brief, planPart, environment"),
   aboveDefaultReason: z.string().optional().describe("Why the profile is above the role's default tier"),
-  providerId: profileTuple.shape.providerId.optional().describe("emergency: explicit provider (with modelId and effort), instead of a profile"),
+  providerId: profileTuple.shape.providerId.optional().describe("emergency/successor: explicit provider (with modelId and effort), instead of a profile"),
   modelId: profileTuple.shape.modelId.optional(),
   effort: profileTuple.shape.effort.optional(),
 });
@@ -70,7 +71,7 @@ export function registerStaffing(bb: BbPluginApi, store: TasksApiStore) {
   });
   bb.agents.registerTool({
     name: STAFFING_TOOL,
-    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog selection per role (a profile in v1, a strength and effort pair in v2; see bb work-board staffing catalog KEY) with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start). The caller is the verified calling thread.",
+    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog selection per role (a profile in v1, a strength and effort pair in v2; see bb work-board staffing catalog KEY) with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start), successor (the current lead starts a logged replacement for a started role whose session is detached, archived, deleted or missing; it needs a reason, expectedRevision and previousAttemptId, goes through the same Spawn Gate admission and gates, and is refused while the previous session is still attached and live). The caller is the verified calling thread.",
     parameters: toolParameters,
     async execute(input, ctx) {
       const caller = ctx?.threadId;

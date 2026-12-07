@@ -17,6 +17,8 @@ import { staffingHoldV2 } from "../shared/staffing-v2";
  */
 export const STAFFING_ARCHIVE_VERSION = 38;
 export const STAFFING_V2_ARCHIVE_VERSION = 39;
+/** v41: a role may have several confirmed launches joined by `successor_requested` events (a session replaced by a logged successor). Older versions keep one launch per role. */
+export const STAFFING_SUCCESSOR_ARCHIVE_VERSION = 41;
 
 const id = z.string().min(1).max(200);
 const iso = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/);
@@ -106,6 +108,7 @@ export const archiveEvent = z.discriminatedUnion("kind", [
   event("hold", z.object({ code: z.enum(ALL_HOLDS) }).strict(), true),
   event("refusal", z.object({ kind: kind.optional(), code: z.enum(ALL_REFUSALS) }).strict(), true),
   event("emergency_requested", z.object({ reason, selection, acting: z.boolean(), previous }).strict(), true),
+  event("successor_requested", z.object({ attemptId: id, previousAttemptId: id, previousThreadId: thread, reason }).strict(), true),
   event("unknown", z.object({ kind }).strict(), true),
   event("started", z.object({ attemptId: id, kind, profile: key.nullable(), threadId: thread, actual, catalogRevision: z.string().max(200).nullable(), fallbackReason: reason.nullable(), attachment }).strict(), true),
   event("fallback", z.object({ attemptId: id, profile: key.nullable(), reason, actual }).strict(), true),
@@ -184,9 +187,38 @@ export function staffingRecordProblem(staffing: ArchiveStaffing): string | undef
         (entry.kind === "automatic" && entry.catalogRevision === null))) return "A v2 staffing launch has inconsistent selection evidence";
     if (owner.state !== "started") return "A staffing launch belongs to a role that did not start";
   }
+  const links = staffing.events.filter((item): item is Extract<typeof item, { kind: "successor_requested" }> => item.kind === "successor_requested");
   for (const round of staffing.rounds)
-    for (const entry of round.roles)
-      if (entry.state === "started" && staffing.launches.filter((candidate) => candidate.roundId === round.id && candidate.role === entry.role).length !== 1) return `Round ${round.number} has a started ${entry.role} role without exactly one launch`;
+    for (const entry of round.roles) {
+      if (entry.state !== "started") continue;
+      const own = staffing.launches.filter((candidate) => candidate.roundId === round.id && candidate.role === entry.role);
+      const mine = links.filter((item) => item.roundId === round.id && item.role === entry.role);
+      if (mine.length === 0) {
+        if (own.length !== 1) return `Round ${round.number} has a started ${entry.role} role without exactly one launch`;
+        continue;
+      }
+      // Several launches of one role are one chain: each successor names one predecessor, each launch has at most one successor, and one launch starts it.
+      const next = new Map<string, string>(), successors = new Set<string>();
+      for (const { data } of mine) {
+        const successor = launches.get(data.attemptId), previous = launches.get(data.previousAttemptId);
+        if (!successor || !previous) return "A staffing successor link refers to an attempt that is not a confirmed launch of the card";
+        if (successor === previous) return "A staffing successor link names one launch twice";
+        if (successor.roundId !== round.id || previous.roundId !== round.id || successor.role !== entry.role || previous.role !== entry.role) return "A staffing successor link joins launches of another round or role";
+        if (previous.threadId !== data.previousThreadId) return "A staffing successor link names a session other than the one its previous launch started";
+        if (successors.has(data.attemptId)) return "A staffing launch has more than one predecessor";
+        if (next.has(data.previousAttemptId)) return "A staffing launch has more than one successor";
+        successors.add(data.attemptId);
+        next.set(data.previousAttemptId, data.attemptId);
+      }
+      const roots = own.filter((candidate) => !successors.has(candidate.attemptId));
+      let walked = 0;
+      for (let at: string | undefined = roots[0]?.attemptId; at !== undefined && walked <= own.length; at = next.get(at)) walked++;
+      if (roots.length !== 1 || walked !== own.length) return `Round ${round.number} has a ${entry.role} role whose launches are not joined into one chain`;
+    }
+  for (const item of links) {
+    const owner = rounds.get(item.roundId)?.roles.find((candidate) => candidate.role === item.role);
+    if (owner?.state !== "started") return "A staffing successor link belongs to a role that did not start";
+  }
   const seen = new Set<string>();
   for (const entry of staffing.outcomes) {
     if (!launches.has(entry.attemptId)) return "A staffing outcome refers to a launch the card does not have";
@@ -274,6 +306,7 @@ export const PROJECTIONS: { [K in EventKind]: Projection<K> } = {
   hold: (d) => ({ code: pick(d.code, ALL_HOLDS, "spawn_gate_unavailable") }),
   refusal: (d) => ({ ...(d.kind === "automatic" || d.kind === "emergency" ? { kind: d.kind } : {}), code: pick(d.code, ALL_REFUSALS, "gate_refused") }),
   emergency_requested: (d) => ({ reason: cut(d.reason, REASON_MAX), selection: selectionOf(d.selection), acting: d.acting === true, previous: pick(d.previous, ALL_PREVIOUS, "unknown") }),
+  successor_requested: (d) => ({ attemptId: d.attemptId, previousAttemptId: d.previousAttemptId, previousThreadId: d.previousThreadId, reason: cut(d.reason, REASON_MAX) }),
   unknown: (d) => ({ kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic") }),
   started: (d) => ({ attemptId: d.attemptId, kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic"), profile: d.profile, threadId: d.threadId, actual: actualOf(d.actual), catalogRevision: orNull(d.catalogRevision, 200), fallbackReason: orNull(d.fallbackReason, REASON_MAX), attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),
   fallback: (d) => ({ attemptId: d.attemptId, profile: d.profile, reason: cut(d.reason, REASON_MAX), actual: actualOf(d.actual) }),
@@ -331,12 +364,15 @@ export function captureStaffingProject(db: Database, projectId: string): Map<str
   };
   const result = new Map<string, ArchiveStaffing>();
   for (const [taskId, taskRounds] of by(rounds, (row) => row.task_id)) {
+    const launched = new Set((launches.get(taskId) ?? []).map((row) => row.attempt_id));
     const projected = (events.get(taskId) ?? []).flatMap((stored) => {
       const kindOf = stored.kind as EventKind;
       if (!EVENT_KINDS.includes(kindOf)) throw new Error(`The staffing log of ${taskId} holds an event of kind ${String(stored.kind)}, which the v38 archive does not know; it needs a new archive version.`);
       const projection = PROJECTIONS[kindOf] as Projection<EventKind>;
       if (projection === "local") return [];
       const raw = JSON.parse(stored.data) as EventData[EventKind];
+      // A successor request is history only once both launches are confirmed: one that never started anything has nothing to join.
+      if (kindOf === "successor_requested" && !(launched.has((raw as EventData["successor_requested"]).attemptId) && launched.has((raw as EventData["successor_requested"]).previousAttemptId))) return [];
       // Protocol cutover has no equivalent event in a v38 history.
       if (kindOf === "superseded" && (raw as EventData["superseded"]).cause === "protocol_switch") return [];
       // The cap hold is a retry state of a live attempt: only its code is history, and a hold of an attempt that did not start has no attempt id.
