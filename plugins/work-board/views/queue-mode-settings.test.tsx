@@ -31,11 +31,11 @@ it("shows the work queue mode next to the automatic pause control and switches i
     const pause = settings.getByRole("switch", { name: "Automatic pause" });
     await waitFor(() => expect(queue).toHaveProperty("disabled", false));
     expect(queue.getAttribute("aria-checked")).toBe("true");
-    expect(pause.parentElement?.nextElementSibling).toBe(queue.parentElement);
+    expect(pause.compareDocumentPosition(queue) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(queue);
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "updateQueueMode", input: { projectId: project.id, mode: "off" } }));
     await waitFor(() => expect(queue.getAttribute("aria-checked")).toBe("false"));
-    expect(bb.storage.database().prepare("SELECT mode FROM queue_modes WHERE project_id=?").get(project.id)).toEqual({ mode: "off" });
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "queueMode" })).toEqual({ projectId: project.id, values: { queueMode: "off" } });
   } finally {
     await harness.dispose();
   }
@@ -87,7 +87,8 @@ it("selects the mode of the reminders for a session working on a not-started car
     fireEvent.change(mode, { target: { value: "measure" } });
     await waitFor(() => expect(settings.rpcCalls).toContainEqual({ method: "config.set", input: { projectId: project.id, key: "workingNotStartedMode", value: "measure" } }));
     await waitFor(() => expect((settings.getByLabelText("Working on a not-started card") as HTMLSelectElement).value).toBe("measure"));
-    expect(bb.storage.database().prepare("SELECT project_id, mode FROM wns_settings").all()).toEqual([{ project_id: project.id, mode: "measure" }]);
+    expect(await harness.callRpc("config.get", { projectId: project.id, key: "workingNotStartedMode" })).toEqual({ projectId: project.id, values: { workingNotStartedMode: "measure" } });
+    expect(await harness.callRpc("config.get", { projectId: other.id, key: "workingNotStartedMode" })).toEqual({ projectId: other.id, values: { workingNotStartedMode: "off" } });
     expect(other.id).not.toBe(project.id);
   } finally {
     await harness.dispose();

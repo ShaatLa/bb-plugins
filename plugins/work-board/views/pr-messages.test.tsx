@@ -214,7 +214,8 @@ it("shows a refused PR write in the PR block only, and Retry resends just that k
     fireEvent.click(within(status).getByRole("button", { name: "Retry" }));
     await waitFor(() => expect(prEventSettings(f.db, f.project.id).events).toBe("off"));
     expect(f.calls("config.set").map((call) => (call.input as { key: string }).key)).toEqual(["prEvents", "prEvents"]);
-    await waitFor(() => expect(f.git.getByTestId("pr-save-status").textContent).toBe("Saved"));
+    await waitFor(() => expect(f.git.getByTestId("pr-save-status").textContent).toMatch(/saved/i));
+    expect(within(f.git.getByTestId("pr-save-status")).queryByRole("button", { name: "Retry" })).toBeNull();
     expect(f.git.queryByTestId("save-status")).toBeNull();
   } finally { cleanup(); await f.harness.dispose(); }
 });
