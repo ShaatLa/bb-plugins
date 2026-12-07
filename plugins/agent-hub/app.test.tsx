@@ -1165,3 +1165,33 @@ it('opens a thread link from the chat in Agent Hub, while a bb-chat link and a m
   expect(await slot.findByText('Second answer')).toBeTruthy();
   expect(list).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thr_two' }));
 });
+
+describe('failed turn error', () => {
+  const render = async (extra: Partial<Item>, retryTurn = vi.fn(() => ({ ok: true }))) => {
+    const { ItemCard } = await import('./app');
+    const failed = { ...item, status: 'waiting' as const, answer: null, failedAt: 1, ...extra };
+    return renderSlot({ component: () => <ul><ItemCard item={failed} /></ul> }, {}, { rpc: { retryTurn } } as any);
+  };
+  it('expands a distinct reason under the title and error label', async () => {
+    const slot = await render({ failureTitle: 'Provider limit reached', failureReason: 'Request rejected (429)' });
+    expect(slot.getByText('Provider limit reached')).toBeTruthy();
+    expect(slot.queryByText('Request rejected (429)')).toBeNull();
+    const toggle = slot.getByRole('button', { name: /error/ });
+    expect(toggle.getAttribute('aria-expanded')).toBe('false');
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    expect(slot.getByText('Request rejected (429)').className).toContain('font-mono');
+  });
+  it.each([[{ failureReason: 'Request rejected' }, 'Request rejected'], [{ failureTitle: 'Provider limit reached' }, 'Provider limit reached'], [{}, 'Turn failed']])('shows %j with the error label and no toggle', async (extra, text) => {
+    const slot = await render(extra);
+    expect(slot.getByText(text)).toBeTruthy();
+    expect(slot.getByText('error')).toBeTruthy();
+    expect(slot.queryByRole('button', { name: /error/ })).toBeNull();
+  });
+  it('still retries the turn', async () => {
+    const retryTurn = vi.fn(() => ({ ok: true }));
+    const slot = await render({ failureTitle: 'Provider limit reached' }, retryTurn);
+    fireEvent.click(slot.getByRole('button', { name: 'Retry' }));
+    await waitFor(() => expect(retryTurn).toHaveBeenCalledWith({ id: item.id }));
+  });
+});

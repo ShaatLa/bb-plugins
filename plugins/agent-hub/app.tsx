@@ -308,6 +308,19 @@ function ClosedQuestion({ item, time }: { item: Item; time: ReactNode }) {
   </li>;
 }
 // part: a late answer split from its question (see conversation in inbox.tsx); onJump scrolls to the other part's history id.
+// bb's own failed-turn row: the title, a red mono "error" label and, when the reason says more, a chevron that opens it in a bordered mono box.
+function FailedTurnError({ title, reason, onRetry }: { title?: string | null; reason: string | null; onRetry?: () => void }) {
+  const [open, setOpen] = useState(false);
+  const detail = !!title && !!reason && reason !== title;
+  return <div className="px-2">
+    <div className="flex items-center gap-1.5 text-sm">
+      <span className="min-w-0 break-words text-foreground">{title || reason || 'Turn failed'}</span>
+      {detail ? <button type="button" aria-expanded={open} className="flex items-center gap-1 rounded-sm" onClick={() => setOpen(!open)}><span className="font-mono text-destructive">error</span><Icon name={open ? 'ChevronDown' : 'ChevronRight'} aria-hidden className="size-3.5 text-muted-foreground" /></button> : <span className="font-mono text-destructive">error</span>}
+      {onRetry && <Button size="sm" variant="ghost" onClick={onRetry}>Retry</Button>}
+    </div>
+    {detail && open && <div className="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-border-seam px-3 py-2 font-mono text-xs text-muted-foreground">{reason}</div>}
+  </div>;
+}
 export function ItemCard({ item, members, late, live = true, chat = false, markable = !chat, autoRead = false, seenOnly = false, replyToOwn = true, part, onJump, compact = false, open }: { item: Item; members?: Item[]; late?: Item[]; live?: boolean; chat?: boolean; markable?: boolean; autoRead?: boolean; seenOnly?: boolean; replyToOwn?: boolean; part?: 'question' | 'answer'; onJump?: (id: string) => void; compact?: boolean; open?: { href: string; label: string; onClick?: () => void } }) {
   const rpc = useRpc<AgentHubRpcContract>();
   // Agent Hub's own writes refresh through the server's realtime invalidation; a reply goes to bb's thread, so it refreshes here.
@@ -477,12 +490,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {!answeredHere && <>{interimReply}</>}
     {part !== 'question' && <>{item.likelyInterim && item.status === 'answered' && <div className="flex flex-wrap items-center gap-2 px-2 text-xs text-muted-foreground"><span>Looks like an interim reply</span><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('keepWaiting', { id: last.id }))}>Keep waiting</Button><Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('setInterim', { id: last.id, value: false }))}>It's the answer</Button></div>}
     {item.interruptedAt != null && <div className="px-2 text-xs text-muted-foreground">Turn interrupted</div>}
-    {item.failedAt !== null && <div className="flex items-start gap-2 px-2 text-xs text-destructive">
-      {item.failureTitle && item.failureReason && item.failureReason !== item.failureTitle
-        ? <details className="min-w-0"><summary className="cursor-pointer">{item.failureTitle}</summary><div className="mt-1 whitespace-pre-wrap break-words">{item.failureReason}</div></details>
-        : <span>{item.failureTitle || item.failureReason || 'Turn failed'}</span>}
-      {item.kind === 'mine' && <Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('retryTurn', { id: last.id }))}>Retry</Button>}
-    </div>}
+    {item.failedAt !== null && <FailedTurnError title={item.failureTitle} reason={item.failureReason} onRetry={item.kind === 'mine' ? () => void act(() => rpc.call('retryTurn', { id: last.id })) : undefined} />}
     {item.snoozedUntil !== null && <div className="flex items-center gap-2 px-2 text-xs text-muted-foreground">Snoozed until {new Date(item.snoozedUntil).toLocaleString()} <Button size="sm" variant="ghost" onClick={() => void act(() => rpc.call('snooze', { id: last.id, until: null }))}>Unsnooze</Button></div>}
     {item.taskKey && <UrlLink href={`/plugins/work-board/work-board/task/${encodeURIComponent(item.taskKey)}`} className="mx-2 text-xs">{item.taskKey}</UrlLink>}
     </>}{part !== 'answer' && item.note && <p className="px-2 text-sm text-muted-foreground whitespace-pre-wrap"><UserText threadId={item.threadId} text={item.note} /></p>}
