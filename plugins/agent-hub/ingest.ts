@@ -76,10 +76,12 @@ const providerErrorTitles: Record<string, string> = {
 };
 function failureDisplay(error: TurnError | null, provider: boolean) {
  if (!error) return { title: null, reason: null };
- const reason = cap(error.detail && error.detail !== error.message ? `${error.message}\n${error.detail}` : error.message, 4000);
  const reconnect = /^Reconnecting\.\.\. \d+\/\d+/.test(error.message) ? error.message.split('\n', 1)[0] : null;
  const title = reconnect ?? (error.category ? providerErrorTitles[error.category] : undefined)
   ?? (error.message.length > 80 ? (provider ? 'Provider error' : 'System error') : error.message);
+ // The message is dropped from the reason only when the title or a generic placeholder already says it.
+ const generic = error.message === title || error.message === 'Provider error' || error.message === 'System error';
+ const reason = cap(error.detail && error.detail !== error.message ? (generic ? error.detail : `${error.message}\n${error.detail}`) : error.message, 4000);
  return { title, reason };
 }
 export function applyEvents(db: Database.Database, threadId: string, events: Event[], projectId: string | null = null, now = 0, trackQuestions = true, live = false, channelCommands: string[] = projectSchema.parse({}).channelCommands): boolean {

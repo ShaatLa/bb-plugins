@@ -316,6 +316,26 @@ it('fails a read incoming item using the last top-level provider error', () => {
  });
 });
 
+describe('failure display of a provider error with detail', () => {
+ const fail = (error: Record<string, unknown>) => {
+  const db=setup();
+  applyEvents(db,'t',[req(1,'r',{initiator:'system'}),start(),accept(),ev(4,'provider/error','x',error),done(5,'failed')],null,12,true,true);
+  return row(db);
+ };
+ it('shows only the detail when the title already says the message', () => {
+  expect(fail({message:'Provider error',detail:'API Error: Request rejected (429) example',errorInfo:{category:'rate-limit'}}))
+   .toMatchObject({failure_title:'Provider rate limit reached',failure_reason:'API Error: Request rejected (429) example'});
+ });
+ it('keeps a long uncategorized message with its detail under a generic title', () => {
+  const message = 'Example provider failure: '.padEnd(100,'x');
+  expect(fail({message,detail:'Example detail'})).toMatchObject({failure_title:'Provider error',failure_reason:`${message}\nExample detail`});
+ });
+ it('keeps the other lines of a reconnect message', () => {
+  expect(fail({message:'Reconnecting... 1/3\nWaiting before retry',detail:'Example detail'}))
+   .toMatchObject({failure_title:'Reconnecting... 1/3',failure_reason:'Reconnecting... 1/3\nWaiting before retry\nExample detail'});
+ });
+});
+
 it('fails the owner message resolved by the failed turn and preserves a resolve from a different turn', () => {
  const db=setup();
  applyEvents(db,'t',[req(1),start(),accept(),message()]);
