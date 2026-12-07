@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { projectHold, readFactsIfLimited } from "../active-limit/admission";
+import { getLimit } from "../active-limit/store";
 import { activityService } from "../activity";
 import type { TasksApiStore } from "../api";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
@@ -28,7 +30,7 @@ const OUTSTANDING = "('pending','sending','unknown','failed_on_card','unknown_on
 
 export interface Head { queue: string; taskId: string; stay: string | null; key: string; title: string; command: string }
 /** `idle`: ready cards wait and no session works. `partial`: some queue could not be read, so the time is not measured. */
-export type Observation = { state: "idle"; heads: Head[]; partial: boolean } | { state: "working" } | { state: "none" } | { state: "unknown"; reason: string };
+export type Observation = { state: "idle"; heads: Head[]; partial: boolean; hasSlot: (taskId: string) => boolean } | { state: "working" } | { state: "none" } | { state: "unknown"; reason: string };
 
 const stores = new WeakMap<BbPluginApi, TasksApiStore>();
 
@@ -80,11 +82,18 @@ export async function observeProject(bb: BbPluginApi, store: TasksApiStore, proj
     if (task.diagnostics && !task.diagnostics.complete) incomplete = true;
   }
   if (incomplete) return { state: "unknown", reason: "session activity could not be read completely" };
+  const limited = await readFactsIfLimited(bb, store, projectId);
+  const admissionUnknown = () => getLimit(db, projectId).limit !== null && limited.verified !== true;
+  if (admissionUnknown()) return { state: "unknown", reason: "active-card occupancy could not be verified" };
+  const hasSlot = (taskId: string) => getLimit(db, projectId).limit === null
+    || (limited.verified === true && !projectHold(db, taskId, limited.facts, limited.verified));
   const again = candidates(db, projectId, new Date().toISOString());
   const same = (head: Head) => head.queue === START_QUEUE ? again.start?.taskId === head.taskId && again.start.stayId === head.stay
     : again.executors.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
   if (!heads.every(same) || !checks.every((check) => check())) return { state: "unknown", reason: "the queues changed while they were read" };
-  return { state: "idle", heads, partial: unreadable !== "" };
+  const admitted = heads.filter((head) => hasSlot(head.taskId));
+  if (!admitted.length) return unreadable ? { state: "unknown", reason: unreadable } : { state: "none" };
+  return { state: "idle", heads: admitted, partial: unreadable !== "", hasSlot };
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -222,7 +231,7 @@ const drainDigests = createOnceNotices<DigestRow>({
     detail.heads = headsOf(seen.heads);
     db.prepare<[string, string]>("UPDATE queue_digests SET detail=? WHERE digest_id=?").run(JSON.stringify(detail), row.digest_id);
     row.detail = JSON.stringify(detail);
-    return () => stillIdle(db, row.project_id, row.episode_id);
+    return () => stillIdle(db, row.project_id, row.episode_id) && detail.heads.every((head) => seen.hasSlot(head.taskId));
   },
   settled(bb, db, row, outcome, receipt) {
     if (outcome === "sent") {
@@ -259,7 +268,7 @@ export async function inspectQueuedDigest(bb: BbPluginApi, text: string, threadI
   // Every card it names must still be ready now: one that became held, started or moved makes the message untrue, whatever else is ready.
   const ready = (head: DigestHead) => seen.heads.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
   if (!detail.heads.length || !detail.heads.every(ready)) return { state: "stale", key } as const;
-  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, detail) } as const;
+  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, detail) && detail.heads.every((head) => seen.hasSlot(head.taskId)) } as const;
 }
 
 async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number): Promise<void> {

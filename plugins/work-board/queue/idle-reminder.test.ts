@@ -81,6 +81,63 @@ describe("the settings", () => {
 });
 
 describe("the digest", () => {
+  const capAtOne = async (f: F) => {
+    f.world.installed = false;
+    expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: 1, expectedRevision: 0 })).toMatchObject({ status: "saved" });
+  };
+  const slotHolder = (f: F, card: { id: string }) => {
+    worker(f, card, { working: false });
+    f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(card.id);
+  };
+
+  it("omits both queue heads at the limit and offers them when a slot frees", async () => {
+    const f = fixture();
+    const [a, e, holder] = [f.card("A", "todo"), f.card("E", "todo"), f.card("Holder", "in_progress")];
+    await startAdd(f, a); await execAdd(f, e);
+    slotHolder(f, holder);
+    await capAtOne(f);
+    await optIn(f);
+    await tick(f);
+    expect(await observeProject(f.bb, f.store, f.tracker.id)).toEqual({ state: "none" });
+    expect(digests(f)).toHaveLength(0);
+    f.store.tasks.updateTask(holder.id, { status: "done" });
+    await tick(f);
+    expect(digests(f).map(keysOf)).toEqual([[a.key, e.key].sort()]);
+  });
+
+  it("offers a head that already holds its slot and keeps the episode on an unreadable admission", async () => {
+    const f = fixture();
+    const [a, e] = [f.card("A", "todo"), f.card("E", "todo")];
+    await startAdd(f, a); await execAdd(f, e);
+    slotHolder(f, e);
+    await capAtOne(f);
+    await optIn(f);
+    await tick(f);
+    expect(digests(f).map(keysOf)).toEqual([[e.key]]);
+    const text = toManager(f)[0]!.text;
+    f.harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
+    advance(5_000);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "unknown" });
+    await tick(f);
+    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_episodes").get()).toEqual({ n: 1 });
+    expect(digests(f)).toHaveLength(1);
+  });
+
+  it("withdraws a queued digest when the project becomes capped with no free slot", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    slotHolder(f, f.card("Holder", "in_progress"));
+    await optIn(f);
+    await tick(f);
+    const text = toManager(f)[0]!.text;
+    const verdict = await inspectQueuedDigest(f.bb, text, MANAGER);
+    expect(verdict).toMatchObject({ state: "valid" });
+    await capAtOne(f);
+    expect((verdict as { current: () => boolean }).current()).toBe(false);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
+  });
+
   it("lists every ready card once through the queue, then again at the interval, and sends no per-stay reminder", async () => {
     const f = fixture();
     const [a, e] = [f.card("A", "todo"), f.card("E", "todo")];
