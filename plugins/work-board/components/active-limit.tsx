@@ -66,7 +66,7 @@ function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) 
 const summary = (data: Data) => `${data.count}${data.limit === null ? "" : ` of ${data.limit}`} active`;
 
 /** The top bar's section for a project: how many cards hold a slot, who they are, and the limit itself. */
-export function ActiveLimitMenu({ projectId }: { projectId: string }) {
+export function ActiveLimitMenu({ projectId, labelClassName }: { projectId: string; labelClassName?: string }) {
   const { data, save, busy, message } = useActiveLimit(projectId);
   const navigation = useTasksNavigation();
   const [open, setOpen] = useState(false);
@@ -75,7 +75,7 @@ export function ActiveLimitMenu({ projectId }: { projectId: string }) {
   return (
     <Popover open={open} onOpenChange={setOpen}>
       <span className="ml-2 flex shrink-0 items-center gap-1.5">
-        <span className="whitespace-nowrap text-xs text-muted-foreground">Active cards</span>
+        <span className={cn("whitespace-nowrap text-xs text-muted-foreground", labelClassName)}>Active cards</span>
         <PopoverTrigger asChild>
           <Button type="button" size="sm" variant="outline" aria-label={`Active cards: ${summary(data)}${pending}`}
             className={cn("h-6 min-w-11 gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data.overLimit && "border-warning text-warning hover:text-warning")}>

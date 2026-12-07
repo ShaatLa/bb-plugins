@@ -14,6 +14,7 @@ import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigge
 import { Icon } from "@/components/ui/icon";
 import { DialogScope } from "@/components/ui/dialog";
 import { Button } from "@/components/ui/button";
+import { ActiveLimitMenu } from "../components/active-limit.js";
 import { LockChips } from "../components/lock-chips.js";
 import { QueueMenu } from "../components/queue-menu.js";
 import { ManagerQuickSet } from "../components/manager-quick-set.js";
@@ -89,7 +90,7 @@ function KanbanPanelContent({ subPath }: PluginNavPanelProps) {
   );
   return (
     <TasksNavigationContext.Provider value={navigation}>
-      <section aria-label="Project kanban" className="flex h-full min-h-0 flex-col">
+      <section aria-label="Project kanban" className="@container/kanban flex h-full min-h-0 flex-col">
         {open ? (open.kind === "plan" ? planDetail(open.taskKey) : taskDetail(open.taskKey)) : <>
           <header className="flex shrink-0 items-center gap-2 border-b border-border-hairline px-4 py-2 text-sm font-medium"><DropdownMenu>
             <DropdownMenuTrigger asChild>
@@ -107,7 +108,7 @@ function KanbanPanelContent({ subPath }: PluginNavPanelProps) {
                 </DropdownMenuItem>
               ))}
             </DropdownMenuContent>
-          </DropdownMenu><ManagerQuickSet projectId={project.id} className="ml-6" /><QueueMenu projectId={project.id} /><span aria-hidden className="ml-auto" /><LockChips projectId={project.id} /></header>
+          </DropdownMenu><ManagerQuickSet projectId={project.id} className="ml-6" /><QueueMenu projectId={project.id} /><ActiveLimitMenu key={project.id} projectId={project.id} labelClassName="@max-[32rem]/kanban:sr-only" /><span aria-hidden className="ml-auto" /><LockChips projectId={project.id} /></header>
           <div className="min-h-0 flex-1"><BoardView key={project.id} projectId={project.id} /></div>
         </>}
       </section>

@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
+import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import type { ExperimentalPanelTabs } from "@get-bb/plugin-sdk/app";
 import { z } from "zod";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -529,6 +530,10 @@ describe("kanban side panel", () => {
       listProjects: () => ({ projects: [project, other] }),
       listTasks: (input: { projectId?: string; parentTaskId?: string } | null) => ({ tasks: everyTask.filter((task) => (input?.projectId ? task.projectId === input.projectId : true) && (input?.parentTaskId ? task.parentTaskId === input.parentTaskId : true)) }),
       getTaskByKey: (input: { taskKey: string }) => ({ task: everyTask.find((task) => task.key === input.taskKey) ?? null }),
+      getActiveCardLimit: () => ({
+        count: 1, limit: 5, pending: 0, overLimit: false, verified: true, revision: 1, enablement: { allowed: true },
+        holders: [{ taskId: first.id, key: first.key, title: first.title, reasons: ["lead"] }],
+      }),
       listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
       listLabels: () => ({ labels: [] }),
       listAttachments: () => ({ attachments: [] }),
@@ -548,6 +553,23 @@ describe("kanban side panel", () => {
       return slot.findByRole("textbox", { name: "Task title" });
     };
     const stored = () => loadKanbanChoice();
+
+    it.each([false, true])("opens a holder from Active cards inside the Kanban panel (compact: %s)", async (compact) => {
+      const component = ({ subPath }: { subPath: string }) => (
+        <CompactViewportOverrideProvider isCompactViewport={compact}>
+          <kanbanTab.component subPath={subPath} />
+        </CompactViewportOverrideProvider>
+      );
+      const slot = renderSlot({ component }, { subPath: PROJECT_ID }, { rpc: rpc() });
+      const trigger = await within(await region(slot)).findByRole("button", { name: "Active cards: 1 of 5 active" });
+      expect(trigger.textContent).toBe("1 of 5");
+      fireEvent.click(trigger);
+      const popover = await slot.findByRole("dialog");
+      fireEvent.click(await within(popover).findByRole("button", { name: /TSK-1 First card/ }));
+      expect(await within(await region(slot)).findByRole("textbox", { name: "Task title" })).toBeTruthy();
+      expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
+      expect(slot.navigateCalls).toEqual([]);
+    });
 
     it("opens a clicked card in the tab, with no main-area navigation, and Back returns to the board of the same project", async () => {
       const slot = openPanel(PROJECT_ID);
