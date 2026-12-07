@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { CompactViewportOverrideProvider } from "@/components/ui/hooks/use-compact-viewport";
 import { ActiveLimitMenu } from "./active-limit";
 
 const state = vi.hoisted(() => ({ limit: 5 as number | null, overLimit: true, pending: 2, go: vi.fn() }));
@@ -21,24 +22,43 @@ afterEach(() => {
 });
 
 it("shows count, limit and pending starts, and opens an active card like the queue menu", async () => {
-  render(<ActiveLimitMenu projectId="project_example" />);
-  expect(screen.getByText("Active cards")).toBeTruthy();
-  const trigger = screen.getByRole("button", { name: "Active cards: 6 of 5 active (2 starting)" });
-  expect(trigger.textContent).toBe("6 of 5 (2 starting)");
-  expect(trigger.getAttribute("data-state")).toBe("warning");
-  fireEvent.click(trigger);
-  const dialog = await screen.findByRole("dialog");
-  expect(within(dialog).getByRole("spinbutton", { name: "Active card limit" })).toBeTruthy();
-  expect(within(dialog).queryByRole("button", { name: "Turn off" })).toBeNull();
-  fireEvent.click(within(dialog).getByRole("button", { name: /EXA-1 Example card/ }));
-  expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
-  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  for (const compact of [false, true]) {
+    state.go.mockClear();
+    render(
+      <CompactViewportOverrideProvider isCompactViewport={compact}>
+        <ActiveLimitMenu projectId="project_example" />
+      </CompactViewportOverrideProvider>,
+    );
+    expect(screen.getByText("Active cards")).toBeTruthy();
+    const trigger = screen.getByRole("button", { name: "Active cards: 6 of 5 active (2 starting)" });
+    expect(trigger.textContent).toBe("6 of 5 (2 starting)");
+    expect(trigger.getAttribute("data-state")).toBe("closed");
+    expect(trigger.querySelector('[data-state="warning"]')?.textContent).toBe("6 of 5 (2 starting)");
+    fireEvent.click(trigger);
+    await waitFor(() => expect(trigger.getAttribute("data-state")).toBe("open"));
+    const dialog = await screen.findByRole("dialog");
+    expect(await within(dialog).findByRole("spinbutton", { name: "Active card limit" })).toBeTruthy();
+    expect(within(dialog).queryByRole("button", { name: "Turn off" })).toBeNull();
+    fireEvent.click(within(dialog).getByRole("button", { name: /EXA-1 Example card/ }));
+    expect(state.go).toHaveBeenCalledWith({ kind: "task", taskKey: "EXA-1" });
+    await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+    expect(trigger.getAttribute("data-state")).toBe("closed");
+    cleanup();
+  }
 });
 
 it("shows only the count when the limit is off", () => {
   Object.assign(state, { limit: null, overLimit: false, pending: 0 });
-  render(<ActiveLimitMenu projectId="project_example" />);
-  const trigger = screen.getByRole("button", { name: "Active cards: 6 active" });
-  expect(trigger.textContent).toBe("6");
-  expect(trigger.getAttribute("data-state")).toBeNull();
+  for (const compact of [false, true]) {
+    render(
+      <CompactViewportOverrideProvider isCompactViewport={compact}>
+        <ActiveLimitMenu projectId="project_example" />
+      </CompactViewportOverrideProvider>,
+    );
+    const trigger = screen.getByRole("button", { name: "Active cards: 6 active" });
+    expect(trigger.textContent).toBe("6");
+    expect(trigger.getAttribute("data-state")).toBe("closed");
+    expect(trigger.querySelector('[data-state="warning"]')).toBeNull();
+    cleanup();
+  }
 });

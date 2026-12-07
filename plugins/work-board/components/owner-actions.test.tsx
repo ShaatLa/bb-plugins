@@ -83,7 +83,12 @@ describe("waiting question surfaces", () => {
       )!;
       expect(slot.queryByRole("button", { name: "Executor" })).toBeNull();
       expect(ownerCard.textContent).not.toContain("Waiting on you");
-      await waitFor(() => expect(ownerCard.getAttribute("data-state")).toBe("warning"));
+      await waitFor(() =>
+        expect(
+          ownerCard.matches('[data-state="warning"]') ||
+            ownerCard.querySelector('[data-state="warning"]') !== null,
+        ).toBe(true),
+      );
       fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
       await waitFor(() =>
         expect(

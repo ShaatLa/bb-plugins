@@ -340,7 +340,8 @@ describe("resource lock chips", () => {
     const rpc = seededRpc({ listLocks: () => ({ locks: [lock] }) });
     const main = renderSlot(tasksRegistration, { subPath: `${PROJECT_ID}?view=list` }, { rpc });
     const chip = await main.findByRole("button", { name: /dev · Dev QA run · dev QA TSK-1 · 25 min/ });
-    expect(chip.getAttribute("data-state")).toBeNull();
+    expect(chip.getAttribute("data-state")).toBe("closed");
+    expect(chip.querySelector('[data-state="warning"]')).toBeNull();
     main.lifecycle.unmount();
 
     const panel = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc });
@@ -358,7 +359,9 @@ describe("resource lock chips", () => {
     const stale = renderSlot(tasksRegistration, { subPath: `${PROJECT_ID}?view=list` }, {
       rpc: seededRpc({ listLocks: () => ({ locks: [{ ...lock, stale: "thread_failed" }] }) }),
     });
-    expect((await stale.findByRole("button", { name: /dev · Dev QA run/ })).getAttribute("data-state")).toBe("warning");
+    const staleChip = await stale.findByRole("button", { name: /dev · Dev QA run/ });
+    expect(staleChip.getAttribute("data-state")).toBe("closed");
+    expect(staleChip.querySelector('[data-state="warning"]')).not.toBeNull();
   });
 
   it("opens details with the holder thread link and force-releases with a reason", async () => {
