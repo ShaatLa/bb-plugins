@@ -49,6 +49,7 @@ const ALLOWED: Record<string, Array<[RegExp, string]>> = {
   "git-sync/events.ts": [[/"done"/, "event-claim outcomes"]],
   "components/task-search.tsx": [[/BodyStatus|BODY_DONE/, "body loading states"]],
   "views/plan/card.tsx": [[/copied|setCopied/, "copy states"]],
+  "shared/staffing-v2.ts": [[/status: z\.literal\("in_progress"\)/, "Spawn Gate's v2 attempt outcome wire status"]],
   "shared/staffing.ts": [[/./, "Spawn Gate's attempt outcome status (a wire value), not a task status"]],
   "staffing/service.ts": [[/./, "staffing attempt and notice states, not task statuses"]],
   "staffing/store.ts": [[/in_progress/, "staffing attempt states, not task statuses"]],

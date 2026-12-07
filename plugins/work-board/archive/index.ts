@@ -1,3 +1,4 @@
+import { STAFFING_V2_ARCHIVE_VERSION } from "../staffing/archive";
 import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
 import { protectBlob } from "../storage/active-blobs";
 import { randomUUID } from "node:crypto";
@@ -141,7 +142,7 @@ async function readArchive(files: ArchiveFiles, root: string) {
   }
   const pagePaths: PagePaths = new Map();
   const readTask = async (id: string) => {
-    const bytes = await files.read(join(root, "tasks", `${id}.json`), root, paged ? PLAN_TASK_MAX_BYTES : undefined);
+    const bytes = await files.read(join(root, "tasks", `${id}.json`), root, paged || manifest.version === STAFFING_V2_ARCHIVE_VERSION ? PLAN_TASK_MAX_BYTES : undefined);
     const text = bytes.toString("utf8");
     let value = paged ? JSON.parse(text) as unknown : parseArchiveJson(text, manifest.version < 17);
     if (paged && value !== null && typeof value === "object" && "layout" in value) {
@@ -164,6 +165,9 @@ async function readArchive(files: ArchiveFiles, root: string) {
       value = parseArchiveJson(text, manifest.version < 17);
     }
     const record = archiveTaskSchema.parse(value);
+    if (!paged && manifest.version === STAFFING_V2_ARCHIVE_VERSION && exceedsTaskLimits(recordSizes(record, bytes.length))) {
+      throw new Error(`Archive v39 task exceeds its size limit: ${id}`);
+    }
     if (record.task.id !== id) throw new Error(`Task ID does not match its filename: ${id}`);
     return record;
   };
@@ -214,7 +218,7 @@ export async function exportProject(
   projectId: string,
   out: string,
   hostId?: string,
-  options: { compactAutoPauseComments?: boolean; pageLargeTaskRecords?: boolean; taskRecordHeadroom?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; pageLargeTaskRecords?: boolean; taskRecordHeadroom?: boolean; staffingV2?: boolean } = {},
 ) {
   const key = `${hostId ?? "server"}:${out}`;
   if (exportsInProgress.has(key))
@@ -273,6 +277,10 @@ export async function exportProject(
     };
     await checkDirectory();
     const capture = captureProject(bb, store, projectId, options);
+    const staffingV2 = capture.manifest.version === STAFFING_V2_ARCHIVE_VERSION;
+    if (staffingV2 && !options.staffingV2) {
+      throw new Error("This tracker has staffing v2 history. Use --staffing-v2 after confirming the archive reader supports v39.");
+    }
     await files.mkdir(staged);
     const records = await archiveRecords(store, capture, (id, bytes) =>
       files.write(join(staged, "attachments", id), bytes),
@@ -288,8 +296,11 @@ export async function exportProject(
       const id = record.task.id;
       const path = join(staged, "tasks", `${id}.json`);
       const bytes = Buffer.from(jsonText(record));
-      if (!options.pageLargeTaskRecords && !options.taskRecordHeadroom) return files.write(path, bytes);
+      if (!staffingV2 && !options.pageLargeTaskRecords && !options.taskRecordHeadroom) return files.write(path, bytes);
       const sizes = recordSizes(record, bytes.length);
+      if (staffingV2 && exceedsTaskLimits(sizes) && !options.pageLargeTaskRecords) {
+        throw new Error(`The v39 record for ${record.task.key} exceeds the task size limit. Use a reader that supports --page-large-task-records.`);
+      }
       const pages = options.pageLargeTaskRecords && exceedsTaskLimits(sizes) ? pageTask(id, bytes) : null;
       if (pages) {
         paged = true;

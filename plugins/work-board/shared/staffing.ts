@@ -1,4 +1,5 @@
 import { z } from "zod";
+import { staffingPair } from "./staffing-pair";
 
 /** The roles a staffing round can launch: the same exact keys Spawn Gate's card builder and the Overview gate use. */
 export const LAUNCH_ROLES = ["executor", "designer", "qa"] as const;
@@ -34,7 +35,7 @@ export const builderInputsSchema = z.object({
 }).strict();
 export type BuilderInputs = z.infer<typeof builderInputsSchema>;
 
-const baseBinding = z.object({
+export const baseBinding = z.object({
   attemptId: id, projectId: id, taskId: id, roundId: id, roundRevision: z.number().int().positive(),
   role: launchRole, parentThreadId: id, builderInputs: builderInputsSchema, aboveDefaultReason: z.string().trim().max(2_000).optional(),
 }).strict();
@@ -86,6 +87,13 @@ export type ProfileList = z.infer<typeof profileListSchema>;
 export const CODE_TEXT: Record<string, string> = {
   above_default_reason_required: "the profile is above the role's default and needs a reason; nothing was admitted",
   project_active_card_limit: "the project is at its active-card limit",
+  catalog_empty: "the project's staffing catalog has no available selection",
+  catalog_unavailable: "the catalog could not be verified",
+  no_eligible_selection: "no catalog selection met launch policy",
+  quota_unavailable: "quota room could not be verified",
+  quota_exhausted: "the eligible providers have no quota room",
+  capacity_unavailable: "the requested capacity could not be verified",
+  invalid_selection: "the staffing selection was refused",
   spawn_gate_unavailable: "Spawn Gate could not be reached; nothing was started",
   unsupported: "Spawn Gate does not provide the staffing contract",
   stale_claim: "the claim no longer matched the card",
@@ -109,13 +117,16 @@ export const quotaObservationSchema = z.union([
 ]);
 export type QuotaObservation = z.infer<typeof quotaObservationSchema>;
 
-const proposalView = z.object({ profile: profileKey, reason: z.string(), by: z.string(), at: z.string(), catalogRevision: z.string().nullable(), quota: quotaObservationSchema.nullable() }).strict();
+const selectionViewFields = { profile: profileKey.optional(), pair: staffingPair.optional() };
+const proposalView = z.object({ ...selectionViewFields, reason: z.string(), by: z.string(), at: z.string(), catalogRevision: z.string().nullable(), quota: quotaObservationSchema.nullable() }).strict();
 const attemptView = z.object({
   attemptId: z.string(), kind: z.enum(["automatic", "emergency"]), state: z.string(), reasonCode: z.string().nullable(), message: z.string().nullable(),
   threadId: z.string().nullable(), attachment: z.string().nullable(), createdAt: z.string(), updatedAt: z.string(),
 }).strict();
 const launchView = z.object({
   attemptId: z.string(), kind: z.string(), profileKey: z.string().nullable(), threadId: z.string(), tier: z.string().nullable(), providerId: z.string(), modelId: z.string(), effort: z.string(),
+  placement: z.object({ hostId: id.nullable(), environmentId: id.nullable(), familyKey: id.nullable() }).strict().optional(),
+  selectionReason: z.string().optional(),
   catalogRevision: z.string().nullable(), fallbackReason: z.string().nullable(), attachment: z.string(), createdAt: z.string(),
 }).strict();
 export const staffingRoleViewSchema = z.object({
@@ -123,7 +134,7 @@ export const staffingRoleViewSchema = z.object({
   /** Why an agreed role has not started yet, from the same gates a claim is read against (now, not stored). */
   hold: z.object({ code: z.string(), message: z.string() }).strict().nullable(),
   leadProposal: proposalView.nullable(), plannerProposal: proposalView.nullable(),
-  effective: z.object({ profile: profileKey, how: z.string(), by: z.string(), at: z.string(), reason: z.string().nullable() }).strict().nullable(),
+  effective: z.object({ ...selectionViewFields, how: z.string(), by: z.string(), at: z.string(), reason: z.string().nullable() }).strict().nullable(),
   inputs: builderInputsSchema.nullable(), aboveDefaultReason: z.string().nullable(),
   attempts: z.array(attemptView), launch: launchView.nullable(),
 }).strict();
@@ -152,24 +163,29 @@ export type StaffingRoleView = z.infer<typeof staffingRoleViewSchema>;
 export type StaffingEvent = z.infer<typeof staffingEventSchema>;
 
 export const staffingSettingSchema = z.object({ projectId: z.string().min(1), enabled: z.boolean() }).strict();
+export const staffingSettingViewSchema = staffingSettingSchema.extend({
+  protocol: z.union([z.literal(1), z.literal(2)]).optional(),
+  readiness: z.enum(["ready", "empty", "unavailable", "incompatible"]).optional(),
+  choices: z.array(z.object({ role: launchRole, strength: staffingPair.shape.strength, efforts: z.array(staffingPair.shape.effort) }).strict()).optional(),
+});
 
 /** The one agent tool for every staffing write: the host names the calling thread, so no input carries an actor. */
 export const staffingToolInput = z.discriminatedUnion("action", [
   z.object({ action: z.literal("declare"), key: z.string().min(1), roles: z.array(z.object({ role: launchRole, reason }).strict()).min(1).max(3) }).strict(),
   z.object({ action: z.literal("select_planner"), key: z.string().min(1), plannerThreadId: z.string().startsWith("thr_"), reason }).strict(),
   z.object({
-    action: z.literal("propose"), key: z.string().min(1), role: launchRole, profile: profileKey, reason, heavyReason: reason.optional(),
+    action: z.literal("propose"), key: z.string().min(1), role: launchRole, profile: profileKey.optional(), pair: staffingPair.optional(), reason, heavyReason: reason.optional(),
     inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional(),
   }).strict(),
   z.object({
     action: z.literal("decide"), key: z.string().min(1), role: launchRole, choose: z.enum(["planner", "lead"]), reason, expectedRevision: z.number().int().positive(),
     inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional(),
   }).strict(),
-  z.object({ action: z.literal("override"), key: z.string().min(1), role: launchRole, profile: profileKey, reason, expectedRevision: z.number().int().positive(), inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional() }).strict(),
+  z.object({ action: z.literal("override"), key: z.string().min(1), role: launchRole, profile: profileKey.optional(), pair: staffingPair.optional(), reason, expectedRevision: z.number().int().positive(), inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional() }).strict(),
   z.object({ action: z.literal("retry"), key: z.string().min(1), role: launchRole, reason }).strict(),
   z.object({
     action: z.literal("emergency"), key: z.string().min(1), role: launchRole, reason,
-    profile: profileKey.optional(), providerId: profileTuple.shape.providerId.optional(), modelId: profileTuple.shape.modelId.optional(), effort: profileTuple.shape.effort.optional(),
+    profile: profileKey.optional(), pair: staffingPair.optional(), providerId: profileTuple.shape.providerId.optional(), modelId: profileTuple.shape.modelId.optional(), effort: profileTuple.shape.effort.optional(),
     inputs: builderInputsSchema.optional(), aboveDefaultReason: reason.optional(),
   }).strict(),
 ]);

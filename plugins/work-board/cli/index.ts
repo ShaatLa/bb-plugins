@@ -1945,6 +1945,10 @@ export function registerTasksCli(
               description:
                 "Leave out the automatic pause and resume comments this machine proved it generated; nothing is deleted locally, the default export keeps every comment",
             },
+            "staffing-v2": {
+              type: "boolean",
+              description: "Allow v39 when the archive includes staffing v2 history",
+            },
             "page-large-task-records": {
               type: "boolean",
               description: "Use archive v40 pages for task records that exceed the ordinary file limits",
@@ -1981,6 +1985,7 @@ export function registerTasksCli(
                   compactAutoPauseComments: input.options["compact-auto-pause-comments"] === true,
                   pageLargeTaskRecords: input.options["page-large-task-records"] === true,
                   taskRecordHeadroom: input.options["task-record-headroom"] === true,
+                  staffingV2: input.options["staffing-v2"] === true,
                 },
               );
               return input.options.json

@@ -2,7 +2,7 @@ import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { zoneOf } from "../queue/store";
-import { boundPlannerOf, declareVerdict, isEnabled, now, openRound, participantsOf, roleRow, scopeEpoch, type Database } from "./store";
+import { boundPlannerOf, declareVerdict, isEnabled, now, openRound, participantsOf, roleChoice, roleRow, scopeEpoch, type Database } from "./store";
 
 /**
  * One queued message to the session whose step is missing (never steer, never repeated): the row is the dedup record, its key names the round, role, step
@@ -11,7 +11,7 @@ import { boundPlannerOf, declareVerdict, isEnabled, now, openRound, participants
 type Row = NoticeRow & { notice_id: string; kind: string; ref: string; text: string; created_at: string };
 type Ref = { roundId?: string; role?: string; revision?: number; scopeEpoch?: number };
 
-export const REMINDERS = ["declare", "lead_proposal", "planner_proposal", "setup", "mismatch"];
+export const REMINDERS = ["declare", "lead_proposal", "planner_proposal", "setup", "mismatch", "v2_redeclare"];
 
 /**
  * Whether a reminder no longer applies, read from the card's facts now: staffing is off, the card is closed or archived, the step was taken, the
@@ -28,12 +28,13 @@ export function staleNotice(db: Database, row: Pick<Row, "kind" | "ref" | "task_
   const p = participantsOf(db, row.task_id, task.project_id);
   const round = openRound(db, row.task_id);
   if (row.kind === "declare") return scopeEpoch(db, row.task_id) !== ref.scopeEpoch || Boolean(round && round.scope_epoch === ref.scopeEpoch) || row.recipient !== p.lead || declareVerdict(db, row.task_id, task.project_id) !== "ok";
+  if (row.kind === "v2_redeclare") return Boolean(round) || row.recipient !== p.lead;
   if (row.kind === "setup") return true;
   if (!round || round.id !== ref.roundId) return true;
   const role = roleRow(db, round.id, ref.role ?? "");
   if (!role || role.state !== "waiting") return true;
-  if (row.kind === "lead_proposal") return role.lead_profile !== null || row.recipient !== p.lead;
-  if (row.kind === "planner_proposal") return role.planner_profile !== null || row.recipient !== boundPlannerOf(round, p);
+  if (row.kind === "lead_proposal") return roleChoice(role, "lead") !== null || row.recipient !== p.lead;
+  if (row.kind === "planner_proposal") return roleChoice(role, "planner") !== null || row.recipient !== boundPlannerOf(round, p);
   return role.revision !== ref.revision || row.recipient !== p.lead;
 }
 

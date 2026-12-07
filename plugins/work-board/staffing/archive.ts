@@ -4,7 +4,9 @@ import type { EventData, EventKind } from "./events";
 import { EVENT_KINDS, outcomeEventKind } from "./events";
 import { normalizeQuota } from "./quota";
 import { AWS_KEY_ID, awsPairHit, isSafeText, safeText } from "./secret-scan";
-import type { Database } from "./store";
+import { roleChoice, type Database, type RoleRow } from "./store";
+import { staffingPair } from "../shared/staffing-pair";
+import { staffingHoldV2 } from "../shared/staffing-v2";
 
 /**
  * v38: a card's staffing history, as an explicit projection. Nothing here is a copy of a stored record: export builds each object below from named fields,
@@ -14,6 +16,7 @@ import type { Database } from "./store";
  * There is no cap on how many rounds, events, launches or outcomes a card can have, only per-payload bounds.
  */
 export const STAFFING_ARCHIVE_VERSION = 38;
+export const STAFFING_V2_ARCHIVE_VERSION = 39;
 
 const id = z.string().min(1).max(200);
 const iso = z.string().regex(/^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(\.\d{1,3})?Z$/);
@@ -41,7 +44,10 @@ const proposalReason = z.string().max(PROPOSAL_REASON_MAX);
 export const REFUSAL_CODES = ["unsupported", "stale_claim", "profile_unavailable", "profile_invalid", "gate_refused", "no_valid_equivalent", "spawn_gate_unavailable"] as const;
 export const HOLD_CODES = ["above_default_reason_required", "spawn_gate_unavailable", "project_active_card_limit"] as const;
 const PREVIOUS = [...REFUSAL_CODES, ...HOLD_CODES, "unknown", "refused", "reason_held", "offline_held", "cap_held", "catalog_unavailable", "catalog_invalid"] as const;
-const previous = z.enum(PREVIOUS);
+const ALL_HOLDS = [...HOLD_CODES, ...staffingHoldV2.options] as const;
+const ALL_REFUSALS = [...REFUSAL_CODES, "invalid_selection"] as const;
+const ALL_PREVIOUS = [...PREVIOUS, ...staffingHoldV2.options, "invalid_selection"] as const;
+const previous = z.enum(ALL_PREVIOUS);
 
 const quota = z.union([
   z.object({
@@ -56,45 +62,52 @@ const quota = z.union([
   }).strict(),
   z.object({ unavailable: z.literal(true), observedAt: iso }).strict(),
 ]);
-const proposal = z.object({ profileKey: key, reason: proposalReason, by: thread, at: iso, catalogRevision: z.string().max(200).nullable(), quota: quota.nullable() }).strict();
+const proposalFields = z.object({ reason: proposalReason, by: thread, at: iso, catalogRevision: z.string().max(200).nullable(), quota: quota.nullable() }).strict();
+const proposal = z.union([z.object({ profileKey: key, ...proposalFields.shape }).strict(), z.object({ pair: staffingPair, ...proposalFields.shape }).strict()]);
+const agreementFields = z.object({ how: z.enum(["match", "lead_accept", "lead_keep", "override"]), by: actor, at: iso, reason: reason.nullable() }).strict();
 const archiveRole = z.object({
   role, state: z.enum(["waiting", "agreed", "started", "fulfilled", "withdrawn"]), reason,
   leadProposal: proposal.nullable(), plannerProposal: proposal.nullable(),
-  agreed: z.object({ profileKey: key, how: z.enum(["match", "lead_accept", "lead_keep", "override"]), by: actor, at: iso, reason: reason.nullable() }).strict().nullable(),
+  agreed: z.union([z.object({ profileKey: key, ...agreementFields.shape }).strict(), z.object({ pair: staffingPair, ...agreementFields.shape }).strict()]).nullable(),
 }).strict();
 const archiveRound = z.object({
   id, number: z.number().int().min(1), state: z.enum(["open", "superseded", "closed"]), planVersion: z.number().int().min(1).nullable(),
-  declaredBy: thread, acting: z.boolean(), plannerThread: thread.nullable(), createdAt: iso, roles: z.array(archiveRole).max(3),
+  declaredBy: thread, acting: z.boolean(), plannerThread: thread.nullable(), createdAt: iso, roles: z.array(archiveRole).max(3), protocol: z.literal(2).optional(),
 }).strict();
 
 const identity = z.object({
   environment: z.union([z.object({ kind: z.literal("existing") }).strict(), z.object({ kind: z.literal("worktree"), baseBranch: z.string().max(1024).optional() }).strict()]).nullable(),
   taskSha256: sha256, briefSha256: sha256.nullable(),
 }).strict();
+const placement = z.object({ hostId: id.nullable(), environmentId: id.nullable(), familyKey: id.nullable() }).strict();
 const launch = z.object({
   attemptId: id, roundId: id, role, kind, profileKey: key.nullable(), threadId: thread, tier: key.nullable(), ...tuple, catalogRevision: z.string().max(200).nullable(),
-  fallbackReason: reason.nullable(), attachment, identity, createdAt: iso,
+  fallbackReason: reason.nullable(), attachment, identity, createdAt: iso, placement: placement.optional(),
 }).strict();
 
 const cost = z.union([z.object({ usd: num.nullable(), partial: z.boolean() }).strict(), z.object({ unavailable: z.literal(true) }).strict()]);
 const reviewRounds = z.object({ value: z.number().int().min(0), scope: z.literal("card") }).strict();
-const selection = z.union([z.object({ kind: z.literal("profile"), profileKey: key }).strict(), z.object({ kind: z.literal("explicit"), ...tuple }).strict()]);
+const selection = z.union([staffingPair.extend({ kind: z.literal("pair") }), z.object({ kind: z.literal("profile"), profileKey: key }).strict(), z.object({ kind: z.literal("explicit"), ...tuple }).strict()]);
 const event = <K extends string, D extends z.ZodTypeAny>(k: K, data: D, scoped: boolean) =>
   z.object({ roundId: id, role: scoped ? role : z.null(), kind: z.literal(k), actor, data, createdAt: iso }).strict();
+const proposalSide = z.enum(["lead", "planner"]);
+const selectionEvent = <T extends z.ZodRawShape>(shape: T) => z.union([
+  z.object({ profile: key, ...shape }).strict(), z.object({ pair: staffingPair, ...shape }).strict(),
+]);
 export const archiveEvent = z.discriminatedUnion("kind", [
   event("roles_declared", z.object({ roles: z.array(z.object({ role, reason }).strict()).max(3), acting: z.boolean() }).strict(), false),
   event("planner_selected", z.object({ plannerThreadId: thread, reason }).strict(), false),
-  event("proposal", z.object({ side: z.enum(["lead", "planner"]), profile: key, reason: proposalReason, heavy: z.boolean(), catalogRevision: z.string().max(200), quota }).strict(), true),
-  event("mismatch", z.object({ lead: key, planner: key }).strict(), true),
-  event("match", z.object({ profile: key, how: z.literal("match"), reason: reason.nullable() }).strict(), true),
-  event("decision", z.object({ profile: key, how: z.enum(["lead_accept", "lead_keep"]), reason: reason.nullable() }).strict(), true),
-  event("override", z.object({ profile: key, how: z.literal("override"), reason: reason.nullable() }).strict(), true),
+  event("proposal", z.union([z.object({ side: proposalSide, profile: key, reason: proposalReason, heavy: z.boolean(), catalogRevision: z.string().max(200), quota }).strict(), z.object({ side: proposalSide, pair: staffingPair, reason: proposalReason, catalogRevision: z.string().max(200), quota }).strict()]), true),
+  event("mismatch", z.union([z.object({ lead: key, planner: key }).strict(), z.object({ lead: staffingPair, planner: staffingPair }).strict()]), true),
+  event("match", selectionEvent({ how: z.literal("match"), reason: reason.nullable() }), true),
+  event("decision", selectionEvent({ how: z.enum(["lead_accept", "lead_keep"]), reason: reason.nullable() }), true),
+  event("override", selectionEvent({ how: z.literal("override"), reason: reason.nullable() }), true),
   event("retry", z.object({ reason, after: previous }).strict(), true),
-  event("hold", z.object({ code: z.enum(HOLD_CODES) }).strict(), true),
-  event("refusal", z.object({ kind: kind.optional(), code: z.enum(REFUSAL_CODES) }).strict(), true),
+  event("hold", z.object({ code: z.enum(ALL_HOLDS) }).strict(), true),
+  event("refusal", z.object({ kind: kind.optional(), code: z.enum(ALL_REFUSALS) }).strict(), true),
   event("emergency_requested", z.object({ reason, selection, acting: z.boolean(), previous }).strict(), true),
   event("unknown", z.object({ kind }).strict(), true),
-  event("started", z.object({ attemptId: id, kind, profile: key.nullable(), threadId: thread, actual, catalogRevision: z.string().max(200), fallbackReason: reason.nullable(), attachment }).strict(), true),
+  event("started", z.object({ attemptId: id, kind, profile: key.nullable(), threadId: thread, actual, catalogRevision: z.string().max(200).nullable(), fallbackReason: reason.nullable(), attachment }).strict(), true),
   event("fallback", z.object({ attemptId: id, profile: key.nullable(), reason, actual }).strict(), true),
   event("attachment", z.object({ attemptId: id, attachment }).strict(), true),
   event("fulfilled_elsewhere", z.object({}).strict(), true),
@@ -122,12 +135,42 @@ export function staffingRecordProblem(staffing: ArchiveStaffing): string | undef
   if (new Set(staffing.rounds.map((round) => round.number)).size !== staffing.rounds.length) return "Staffing rounds repeat a number";
   for (const round of staffing.rounds) {
     if (new Set(round.roles.map((entry) => entry.role)).size !== round.roles.length) return `Round ${round.number} lists a role twice`;
-    for (const entry of round.roles) if (entry.state === "agreed" && entry.agreed === null) return `Round ${round.number} has an agreed ${entry.role} role with no agreement`;
+    for (const entry of round.roles) {
+      if (entry.state === "agreed" && entry.agreed === null) return `Round ${round.number} has an agreed ${entry.role} role with no agreement`;
+      for (const choice of [entry.leadProposal, entry.plannerProposal, entry.agreed]) {
+        if (choice && ("pair" in choice) !== (round.protocol === 2)) return "A staffing selection does not match its round protocol";
+      }
+    }
   }
   for (const item of staffing.events) {
     const round = item.roundId === null ? undefined : rounds.get(item.roundId);
     if (!round) return "A staffing event refers to a round the card does not have";
     if (item.role !== null && !round.roles.some((entry) => entry.role === item.role)) return "A staffing event names a role its round does not have";
+    switch (item.kind) {
+      case "proposal": case "match": case "decision": case "override":
+        if (("pair" in item.data) !== (round.protocol === 2)) return "A staffing event has a selection from another protocol";
+        break;
+      case "mismatch":
+        if ((typeof item.data.lead !== "string") !== (round.protocol === 2)) return "A staffing mismatch has selections from another protocol";
+        break;
+      case "emergency_requested":
+        if (item.data.selection.kind === (round.protocol === 2 ? "profile" : "pair")) return "A staffing emergency uses a selection from another protocol";
+        if (round.protocol !== 2 && !PREVIOUS.some(code => code === item.data.previous)) return "A v1 staffing emergency uses a v2 hold code";
+        break;
+      case "hold":
+        if (round.protocol !== 2 && !HOLD_CODES.some(code => code === item.data.code)) return "A v1 staffing hold uses a v2 code";
+        break;
+      case "refusal":
+        if (round.protocol !== 2 && item.data.code === "invalid_selection") return "A v1 staffing refusal uses a v2 code";
+        break;
+      case "retry":
+        if (round.protocol !== 2 && !PREVIOUS.some(code => code === item.data.after)) return "A v1 staffing retry uses a v2 code";
+        break;
+      case "started":
+        if (round.protocol !== 2 && item.data.catalogRevision === null) return "A v1 staffing event needs a catalog revision";
+        if (round.protocol === 2 && (item.data.profile !== null || item.data.fallbackReason !== null)) return "A v2 staffing event cannot name a profile or legacy fallback";
+        break;
+    }
   }
   const launches = new Map(staffing.launches.map((entry) => [entry.attemptId, entry] as const));
   if (launches.size !== staffing.launches.length) return "Staffing launches repeat an attempt id";
@@ -135,6 +178,10 @@ export function staffingRecordProblem(staffing: ArchiveStaffing): string | undef
     const round = rounds.get(entry.roundId);
     const owner = round?.roles.find((candidate) => candidate.role === entry.role);
     if (!round || !owner) return "A staffing launch does not fit its rounds";
+    if (Boolean(entry.placement) !== (round.protocol === 2)) return "A staffing launch does not match its round protocol";
+    if (entry.placement && ((entry.catalogRevision === null) !== (entry.placement.familyKey === null) ||
+        entry.profileKey !== null || entry.tier === null || entry.fallbackReason !== null ||
+        (entry.kind === "automatic" && entry.catalogRevision === null))) return "A v2 staffing launch has inconsistent selection evidence";
     if (owner.state !== "started") return "A staffing launch belongs to a role that did not start";
   }
   for (const round of staffing.rounds)
@@ -207,6 +254,7 @@ const costOf = (value: unknown) => {
 const roundsOf = (value: unknown) => ({ value: Math.max(0, Math.trunc(Number(obj(value).value) || 0)), scope: "card" as const });
 const selectionOf = (value: unknown) => {
   const s = obj(value);
+  if (s.kind === "pair") return { kind: "pair" as const, ...staffingPair.parse({ strength: s.strength, effort: s.effort }) };
   return s.kind === "explicit" ? { kind: "explicit" as const, providerId: String(s.providerId ?? ""), modelId: String(s.modelId ?? ""), effort: String(s.effort ?? "") } : { kind: "profile" as const, profileKey: String(s.profileKey ?? "") };
 };
 const NOW = () => new Date().toISOString();
@@ -216,18 +264,18 @@ type Projection<K extends EventKind> = ((data: EventData[K]) => unknown) | "loca
 export const PROJECTIONS: { [K in EventKind]: Projection<K> } = {
   roles_declared: (d) => ({ roles: d.roles.slice(0, 3).map((entry) => ({ role: entry.role, reason: cut(entry.reason, REASON_MAX) })), acting: d.acting === true }),
   planner_selected: (d) => ({ plannerThreadId: d.plannerThreadId, reason: cut(d.reason, REASON_MAX) }),
-  proposal: (d) => ({ side: d.side, profile: d.profile, reason: cut(d.reason, PROPOSAL_REASON_MAX), heavy: d.heavy === true, catalogRevision: cut(d.catalogRevision, 200), quota: normalizeQuota(d.quota, NOW()) }),
+  proposal: (d) => ({ side: d.side, ...("pair" in d ? { pair: d.pair } : { profile: d.profile }), reason: cut(d.reason, PROPOSAL_REASON_MAX), ...("pair" in d ? {} : { heavy: d.heavy === true }), catalogRevision: cut(d.catalogRevision, 200), quota: normalizeQuota(d.quota, NOW()) }),
   mismatch: (d) => ({ lead: d.lead, planner: d.planner }),
-  match: (d) => ({ profile: d.profile, how: "match" as const, reason: orNull(d.reason, REASON_MAX) }),
-  decision: (d) => ({ profile: d.profile, how: pick(d.how, ["lead_accept", "lead_keep"] as const, "lead_keep"), reason: orNull(d.reason, REASON_MAX) }),
-  override: (d) => ({ profile: d.profile, how: "override" as const, reason: orNull(d.reason, REASON_MAX) }),
-  retry: (d) => ({ reason: cut(d.reason, REASON_MAX), after: pick(d.after, PREVIOUS, "unknown") }),
+  match: (d) => ({ ...("pair" in d ? { pair: d.pair } : { profile: d.profile }), how: "match" as const, reason: orNull(d.reason, REASON_MAX) }),
+  decision: (d) => ({ ...("pair" in d ? { pair: d.pair } : { profile: d.profile }), how: pick(d.how, ["lead_accept", "lead_keep"] as const, "lead_keep"), reason: orNull(d.reason, REASON_MAX) }),
+  override: (d) => ({ ...("pair" in d ? { pair: d.pair } : { profile: d.profile }), how: "override" as const, reason: orNull(d.reason, REASON_MAX) }),
+  retry: (d) => ({ reason: cut(d.reason, REASON_MAX), after: pick(d.after, ALL_PREVIOUS, "unknown") }),
   claim: "local",
-  hold: (d) => ({ code: pick(d.code, HOLD_CODES, "spawn_gate_unavailable") }),
-  refusal: (d) => ({ ...(d.kind === "automatic" || d.kind === "emergency" ? { kind: d.kind } : {}), code: pick(d.code, REFUSAL_CODES, "gate_refused") }),
-  emergency_requested: (d) => ({ reason: cut(d.reason, REASON_MAX), selection: selectionOf(d.selection), acting: d.acting === true, previous: pick(d.previous, PREVIOUS, "unknown") }),
+  hold: (d) => ({ code: pick(d.code, ALL_HOLDS, "spawn_gate_unavailable") }),
+  refusal: (d) => ({ ...(d.kind === "automatic" || d.kind === "emergency" ? { kind: d.kind } : {}), code: pick(d.code, ALL_REFUSALS, "gate_refused") }),
+  emergency_requested: (d) => ({ reason: cut(d.reason, REASON_MAX), selection: selectionOf(d.selection), acting: d.acting === true, previous: pick(d.previous, ALL_PREVIOUS, "unknown") }),
   unknown: (d) => ({ kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic") }),
-  started: (d) => ({ attemptId: d.attemptId, kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic"), profile: d.profile, threadId: d.threadId, actual: actualOf(d.actual), catalogRevision: cut(d.catalogRevision, 200), fallbackReason: orNull(d.fallbackReason, REASON_MAX), attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),
+  started: (d) => ({ attemptId: d.attemptId, kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic"), profile: d.profile, threadId: d.threadId, actual: actualOf(d.actual), catalogRevision: orNull(d.catalogRevision, 200), fallbackReason: orNull(d.fallbackReason, REASON_MAX), attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),
   fallback: (d) => ({ attemptId: d.attemptId, profile: d.profile, reason: cut(d.reason, REASON_MAX), actual: actualOf(d.actual) }),
   attachment: (d) => ({ attemptId: d.attemptId, attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),
   fulfilled_elsewhere: () => ({}),
@@ -278,8 +326,8 @@ export function captureStaffingProject(db: Database, projectId: string): Map<str
   const launches = by(scoped("staffing_launches", "x.created_at, x.attempt_id"), (row) => row.task_id);
   const outcomes = by(scoped("staffing_outcomes", "x.attempt_id, x.version"), (row) => row.task_id);
   const side = (row: Row, name: "lead" | "planner") => {
-    const profile = row[`${name}_profile`] as string | null;
-    return profile === null ? null : { profileKey: profile, reason: cut(row[`${name}_reason`], PROPOSAL_REASON_MAX), by: row[`${name}_by`], at: row[`${name}_at`], catalogRevision: row[`${name}_catalog`] === null ? null : cut(row[`${name}_catalog`], 200), quota: normalizeQuota(parse(row[`${name}_quota`]), NOW()) };
+    const choice = roleChoice(row as RoleRow, name);
+    return choice === null ? null : { ...(typeof choice === "string" ? { profileKey: choice } : { pair: choice }), reason: cut(row[`${name}_reason`], PROPOSAL_REASON_MAX), by: row[`${name}_by`], at: row[`${name}_at`], catalogRevision: row[`${name}_catalog`] === null ? null : cut(row[`${name}_catalog`], 200), quota: normalizeQuota(parse(row[`${name}_quota`]), NOW()) };
   };
   const result = new Map<string, ArchiveStaffing>();
   for (const [taskId, taskRounds] of by(rounds, (row) => row.task_id)) {
@@ -289,15 +337,18 @@ export function captureStaffingProject(db: Database, projectId: string): Map<str
       const projection = PROJECTIONS[kindOf] as Projection<EventKind>;
       if (projection === "local") return [];
       const raw = JSON.parse(stored.data) as EventData[EventKind];
+      // Protocol cutover has no equivalent event in a v38 history.
+      if (kindOf === "superseded" && (raw as EventData["superseded"]).cause === "protocol_switch") return [];
       // The cap hold is a retry state of a live attempt: only its code is history, and a hold of an attempt that did not start has no attempt id.
       return [{ roundId: stored.round_id, role: ["roles_declared", "planner_selected", "superseded"].includes(kindOf) ? null : stored.role, kind: kindOf, actor: stored.actor, data: projection(raw), createdAt: stored.created_at }];
     });
     result.set(taskId, archiveStaffingSchema.parse({
       rounds: taskRounds.map((round) => ({
         id: round.id, number: round.number, state: round.state, planVersion: round.plan_version, declaredBy: round.declared_by, acting: round.acting === 1, plannerThread: round.planner_thread, createdAt: round.created_at,
+        ...(round.protocol === 2 ? { protocol: 2 } : {}),
         roles: (roles.get(round.id) ?? []).map((row) => ({
           role: row.role, state: row.state, reason: cut(row.reason, REASON_MAX), leadProposal: side(row, "lead"), plannerProposal: side(row, "planner"),
-          agreed: row.agreed_profile === null ? null : { profileKey: row.agreed_profile, how: how(row.agreed_how), by: row.agreed_by, at: row.agreed_at, reason: orNull(row.agreed_reason, REASON_MAX) },
+          agreed: row.agreed_profile === null && row.agreed_pair === null ? null : { ...(row.agreed_pair === null ? { profileKey: row.agreed_profile } : { pair: staffingPair.parse(JSON.parse(row.agreed_pair)) }), how: how(row.agreed_how), by: row.agreed_by, at: row.agreed_at, reason: orNull(row.agreed_reason, REASON_MAX) },
         })),
       })),
       events: projected,
@@ -308,6 +359,8 @@ export function captureStaffingProject(db: Database, projectId: string): Map<str
           effort: row.effort, catalogRevision: row.catalog_revision === null ? null : cut(row.catalog_revision, 200), fallbackReason: orNull(row.fallback_reason, REASON_MAX), attachment: row.attachment,
           identity: { environment: row.env_kind === "existing" ? { kind: "existing" } : row.env_kind === "worktree" ? { kind: "worktree", ...(row.env_base_branch && isSafeText(row.env_base_branch) ? { baseBranch: String(row.env_base_branch).slice(0, 1024) } : {}) } : null, taskSha256: row.task_sha256, briefSha256: row.brief_sha256 },
           createdAt: row.created_at,
+          ...(taskRounds.some((round) => round.id === row.round_id && round.protocol === 2)
+            ? { placement: { hostId: row.host_id, environmentId: row.environment_id, familyKey: row.family_key } } : {}),
         };
       }),
       outcomes: (outcomes.get(taskId) ?? []).map((row) => ({ attemptId: row.attempt_id, version: row.version, createdAt: row.created_at, data: projectOutcome(JSON.parse(row.data)) })),
@@ -329,27 +382,27 @@ export function captureStaffingProject(db: Database, projectId: string): Map<str
  */
 export function restoreStaffing(db: Database, taskId: string, staffing: ArchiveStaffing): boolean {
   if (db.prepare<[string], { x: number }>("SELECT 1 AS x FROM staffing_rounds WHERE task_id=? LIMIT 1").get(taskId)) return false;
-  const round = db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, revision, scope_epoch, plan_version, declared_by, acting, planner_thread, imported, created_at) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, 1, ?)");
+  const round = db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, revision, scope_epoch, plan_version, declared_by, acting, planner_thread, imported, created_at, protocol) VALUES (?, ?, ?, ?, 1, 0, ?, ?, ?, ?, 1, ?, ?)");
   const role = db.prepare(`INSERT INTO staffing_roles(round_id, role, revision, state, reason, lead_profile, lead_reason, lead_by, lead_at, lead_quota, lead_catalog, planner_profile, planner_reason, planner_by, planner_at, planner_quota, planner_catalog,
-    inputs, above_default_reason, agreed_profile, agreed_how, agreed_by, agreed_at, agreed_reason) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?)`);
+    inputs, above_default_reason, agreed_profile, agreed_how, agreed_by, agreed_at, agreed_reason, lead_pair, planner_pair, agreed_pair) VALUES (?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL, NULL, ?, ?, ?, ?, ?, ?, ?, ?)`);
   const json = (value: unknown) => (value === null || value === undefined ? null : JSON.stringify(value));
   for (const item of staffing.rounds) {
-    round.run(item.id, taskId, item.number, item.state === "open" ? "closed" : item.state, item.planVersion, item.declaredBy, item.acting ? 1 : 0, item.plannerThread, item.createdAt);
+    round.run(item.id, taskId, item.number, item.state === "open" ? "closed" : item.state, item.planVersion, item.declaredBy, item.acting ? 1 : 0, item.plannerThread, item.createdAt, item.protocol ?? 1);
     for (const r of item.roles) {
       const lead = r.leadProposal, planner = r.plannerProposal;
       role.run(item.id, r.role, r.state === "waiting" || r.state === "agreed" ? "withdrawn" : r.state, r.reason,
-        lead?.profileKey ?? null, lead?.reason ?? null, lead?.by ?? null, lead?.at ?? null, json(lead?.quota), lead?.catalogRevision ?? null,
-        planner?.profileKey ?? null, planner?.reason ?? null, planner?.by ?? null, planner?.at ?? null, json(planner?.quota), planner?.catalogRevision ?? null,
-        r.agreed?.profileKey ?? null, r.agreed?.how ?? null, r.agreed?.by ?? null, r.agreed?.at ?? null, r.agreed?.reason ?? null);
+        lead && "profileKey" in lead ? lead.profileKey : null, lead?.reason ?? null, lead?.by ?? null, lead?.at ?? null, json(lead?.quota), lead?.catalogRevision ?? null,
+        planner && "profileKey" in planner ? planner.profileKey : null, planner?.reason ?? null, planner?.by ?? null, planner?.at ?? null, json(planner?.quota), planner?.catalogRevision ?? null,
+        r.agreed && "profileKey" in r.agreed ? r.agreed.profileKey : null, r.agreed?.how ?? null, r.agreed?.by ?? null, r.agreed?.at ?? null, r.agreed?.reason ?? null, json(lead && "pair" in lead ? lead.pair : null), json(planner && "pair" in planner ? planner.pair : null), json(r.agreed && "pair" in r.agreed ? r.agreed.pair : null));
     }
   }
   const event = db.prepare("INSERT INTO staffing_events(task_id, round_id, role, kind, actor, data, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)");
   for (const e of staffing.events) event.run(taskId, e.roundId, e.role, e.kind, e.actor, JSON.stringify(e.data), e.createdAt);
   // An imported child is history on this machine: nothing here may fence a local round, so the fence is released at once.
-  const launch = db.prepare("INSERT INTO staffing_launches(attempt_id, task_id, round_id, role, kind, profile_key, thread_id, tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256, fence_released_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
+  const launch = db.prepare("INSERT INTO staffing_launches(attempt_id, task_id, round_id, role, kind, profile_key, thread_id, tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256, fence_released_at, host_id, environment_id, family_key) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)");
   for (const l of staffing.launches)
     launch.run(l.attemptId, taskId, l.roundId, l.role, l.kind, l.profileKey, l.threadId, l.tier, l.providerId, l.modelId, l.effort, l.catalogRevision, l.fallbackReason, l.attachment, l.createdAt,
-      l.identity.environment?.kind ?? null, l.identity.environment?.kind === "worktree" ? l.identity.environment.baseBranch ?? null : null, l.identity.taskSha256, l.identity.briefSha256, new Date().toISOString());
+      l.identity.environment?.kind ?? null, l.identity.environment?.kind === "worktree" ? l.identity.environment.baseBranch ?? null : null, l.identity.taskSha256, l.identity.briefSha256, new Date().toISOString(), l.placement?.hostId ?? null, l.placement?.environmentId ?? null, l.placement?.familyKey ?? null);
   const outcomeInsert = db.prepare("INSERT INTO staffing_outcomes(attempt_id, task_id, version, data, created_at) VALUES (?, ?, ?, ?, ?)");
   for (const o of staffing.outcomes) outcomeInsert.run(o.attemptId, taskId, o.version, JSON.stringify(o.data), o.createdAt);
   return true;

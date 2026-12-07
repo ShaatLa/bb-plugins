@@ -3,6 +3,8 @@ import { MANAGER, setup } from "../attention/fixtures";
 import { receiptPolling } from "../steer";
 import { registerTasksCli } from "../cli";
 import { registerStaffing, STAFFING_TOOL } from "./index";
+import { STAFFING_GATE_METHODS_V2, type StaffingOutcomeV2 } from "../shared/staffing-v2";
+import { attemptDigestV2 } from "./peer-v2";
 import type { SpawnOutcome } from "../shared/staffing";
 
 export const fixtures: { dispose: () => unknown }[] = [];
@@ -40,6 +42,11 @@ export function fixture() {
     /** What `staffing.start.v1` / `staffing.emergency.start.v1` answer after reading the claim, like the real receiver; throw to lose the answer. */
     answer: undefined as ((attemptId: string, method: string) => Promise<SpawnOutcome> | SpawnOutcome) | undefined,
     outcomes: new Map<string, SpawnOutcome>(),
+    v2: false,
+    beforeV2Claim: undefined as (() => void) | undefined,
+    catalogV2: { projectId: "proj_example", revision: "v2-r1", state: "ready", choices: [{ role: "executor", strength: "strong", efforts: ["medium", "high"] }] },
+    v2Answer: undefined as ((attemptId: string, digest: string, method: string) => Promise<StaffingOutcomeV2> | StaffingOutcomeV2) | undefined,
+    v2Outcomes: new Map<string, StaffingOutcomeV2>(),
     cost: 1.5 as number | null,
     costPartial: false,
     /** The child thread of every Tokenomos cost read, in order. */
@@ -62,6 +69,30 @@ export function fixture() {
     if (args.method === "profiles.list.v1") {
       if (world.catalogFail) throw world.catalogFail;
       return parse({ revision: world.revision, profiles: world.profiles });
+    }
+    if (args.method.endsWith(".v2")) {
+      if (!world.v2) throw rpcError("unknown_method", "unknown method");
+      if (args.method === "staffing.capabilities.v2") return parse({ protocol: 2, methods: [...STAFFING_GATE_METHODS_V2] });
+      if (args.method === "staffing.catalog.v2") return parse(world.catalogV2);
+      if (args.method === "staffing.outcome.v2") return parse(world.v2Outcomes.get(attemptId) ?? { attemptId, status: "missing" });
+      world.calls.push({ method: args.method, attemptId });
+      world.beforeV2Claim?.();
+      const claim = await harness.callRpc("staffing.claim.get.v2", { attemptId }, { experimental_caller: GATE }) as Awaited<ReturnType<typeof service.claimGetV2>>;
+      if (claim.status !== "ready") {
+        const refused = { attemptId, status: "refused", reasonCode: "stale_claim",
+          claimDigest: claim.status === "held" ? attemptDigestV2(claim.binding) : null, message: "No ready v2 binding" } as const;
+        world.v2Outcomes.set(attemptId, refused);
+        return parse(refused);
+      }
+      const digest = attemptDigestV2(claim.binding);
+      const explicit = claim.binding.kind === "emergency" && claim.binding.selection.kind === "explicit";
+      const outcome = await (world.v2Answer?.(attemptId, digest, args.method) ?? {
+        attemptId, claimDigest: digest, status: "started", threadId: "thr_child",
+        actual: { tier: "strong", providerId: "codex", modelId: "model-a", effort: "high", familyKey: explicit ? null : "strong-family", hostId: "host_fixture", environmentId: null },
+        catalogRevision: explicit ? null : "v2-r1", attachment: "pending", selectionReason: "Fixture verified choice",
+      });
+      world.v2Outcomes.set(attemptId, outcome as StaffingOutcomeV2);
+      return parse(outcome);
     }
     if (args.method === "staffing.outcome.v1") return parse(world.outcomes.get(attemptId) ?? { attemptId, status: "missing" });
     if (world.startUnsupported) throw rpcError("unknown_method", "unknown method");

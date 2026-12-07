@@ -184,6 +184,25 @@ describe("gates", () => {
 });
 
 describe("claims", () => {
+  it("authenticates capability and v2 claim reads without exposing v1 bindings", async () => {
+    const f = fixture();
+    const peer = { experimental_caller: { kind: "plugin" as const, pluginId: "spawn-gate" } };
+    const client = { experimental_caller: { kind: "client" as const } };
+    await expect(f.harness.callRpc("staffing.capabilities.v2", {}, client)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(f.harness.callRpc("staffing.claim.get.v2", { attemptId: "a1" }, client)).rejects.toMatchObject({ code: "forbidden" });
+    await expect(f.harness.callRpc("staffing.capabilities.v2", {}, peer)).resolves.toEqual({
+      protocol: 2, methods: ["staffing.claim.get.v2"],
+    });
+
+    await f.ready();
+    await f.agreeOn();
+    await f.sweep();
+    const [attempt] = f.attempts();
+    expect(attempt.protocol).toBe(1);
+    await expect(f.harness.callRpc("staffing.claim.get.v2", { attemptId: attempt.attempt_id }, peer))
+      .resolves.toEqual({ status: "missing" });
+  });
+
   it("answers only Spawn Gate, with the same binding held or ready", async () => {
     const f = fixture();
     await f.ready();

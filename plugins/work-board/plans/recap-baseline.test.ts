@@ -108,7 +108,7 @@ describe("Overview baseline migration", () => {
     h.plans.setRecap(other.id, "Read.", AGENT);
     h.plans.acknowledgeRecap(other.id, 1, OWNER);
     h.db.prepare("UPDATE task_plans SET recap_ack_body = NULL").run();
-    const migrate = MIGRATIONS.at(-18) as string;
+    const migrate = MIGRATIONS.at(-19) as string;
     expect(migrate).toContain("recap_ack_body");
     h.db.exec(migrate.slice(migrate.indexOf("UPDATE")));
     expect(h.plans.head(h.task.id)!.recap).toMatchObject({ revision: 2, baselineRevision: null, baselineBody: null });

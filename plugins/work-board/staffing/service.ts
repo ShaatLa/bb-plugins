@@ -15,13 +15,18 @@ import { firstReachable } from "../steer";
 import {
   claimBindingSchema, type BuilderInputs, type ClaimBinding, type HeldCode, type LaunchRole, type QuotaObservation, type SpawnOutcome, type StaffingToolInput, type StaffingView,
 } from "../shared/staffing";
+import { StaffingError, refuse } from "./errors";
+import { staffingSettings } from "./settings";
+import { staffingBindingV2, staffingOutcomeV2, type StaffingBindingV2, type StaffingOutcomeV2 } from "../shared/staffing-v2";
+import { choiceFields, choiceLabel, staffingPair, type StaffingChoice, type StaffingPair } from "../shared/staffing-pair";
+import { attemptDigestV2, readCatalogV2, readOutcomeV2, startAttemptV2, verifyOutcomeV2 } from "./peer-v2";
 import { launchIdentity } from "./archive";
 import { assertSafeText, safeText } from "./secret-scan";
 import { cancelStaleNotices, drainStaffingNotices, noticeStatus, queueNotice, recordDecision, syncDeliveryDecisions, type Decision } from "./notices";
-import { childCost, heavyShareExceeded, isUnsupported, listProfiles, observeQuota, probeContract, readOutcome, startAttempt, type StartMethod } from "./spawn";
+import { childCost, heavyShareExceeded, isUnsupported, listProfiles, observeQuota, readOutcome, startAttempt, type StartMethod } from "./spawn";
 import {
   appendEvent, attemptById, bindingOf, bumpRole, bumpRound, eventsOf, hasStaffingHistory, inputsOf, isEnabled, latestAttempt, now, openAttempt, openRound, roleRow, roundViews, scopeEpoch,
-  boundPlannerOf, declareVerdict, participantsOf, setEnabled, supersedeUnclaimed, type AttemptRow, type Database, type Participants, type RoleRow, type RoundRow,
+  boundPlannerOf, declareVerdict, participantsOf, roleChoice, staffingProtocol, supersedeUnclaimed, type AttemptRow, type Database, type Participants, type RoleRow, type RoundRow,
 } from "./store";
 
 /** How long the host may take to confirm a parent before the claim holds as `parent_unavailable`; a test shortens it. */
@@ -32,8 +37,7 @@ export const staffingTimeouts = {
 };
 
 /** A refusal written for the agent that has to react to it; nothing was changed. */
-export class StaffingError extends Error {}
-function refuse(message: string): never { throw new StaffingError(message); }
+export { StaffingError };
 const REMINDER_MS = 30 * 60_000;
 const OUTCOME_REFRESH_MS = 3 * 24 * 60 * 60_000;
 const CARD_ROLE_LIVE = "('starting','working','idle')";
@@ -45,6 +49,8 @@ type Actor = "lead" | "acting" | "manager";
 
 export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   const db: Database = bb.storage.database();
+  const protocolOf = (projectId: string) => staffingProtocol(db, projectId);
+  const { setting, settingOf, activateV2, observeCatalogs } = staffingSettings(bb, store, () => sweep());
   const publish = (task: Pick<Task, "id" | "projectId">) => { publishTasksChanged(bb, task.id, task.projectId); publishCommentsChanged(bb, task.id); };
   const comment = (taskId: string, body: string) => store.tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body });
 
@@ -85,6 +91,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       if (startQueueHead(startQueueCards(db, project.id))?.taskId !== task.id) return { code: "queue_blocked", message: "The card is not at the head of the start queue." };
     }
     if (activeStart(db, task.id)) return { code: "queue_blocked", message: "The card has a scheduled start or one in flight." };
+    const conflict = db.prepare<[string, string]>("SELECT 1 FROM staffing_attempts WHERE task_id=? AND role=? AND reason_code='receipt_conflict' LIMIT 1").get(task.id, role);
+    if (conflict) return { code: "role_filled", message: `Conflicting launch evidence for ${role} needs reconciliation.`, child: true };
     const holder = db.prepare<[string, string], { thread_id: string }>(`SELECT thread_id FROM task_threads WHERE task_id=? AND role=? AND live_status IN ${CARD_ROLE_LIVE}`).get(task.id, role);
     if (holder) return { code: "role_filled", message: `${holder.thread_id} already holds the ${role} role on this card.` };
     // A child Spawn Gate confirmed for this role that is not attached yet (or whose attachment is unconfirmed) still fences it, in every round, until it is
@@ -117,6 +125,28 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     if (entry.status !== "available") return refuse(`Profile ${key} is ${entry.status} right now and cannot be proposed`);
     return { entry, revision: list.revision };
   }
+  async function checkChoice(projectId: string, bbProjectId: string, role: LaunchRole, input: { profile?: string; pair?: StaffingPair }) {
+    const protocol = protocolOf(projectId);
+    if (protocol === 1) {
+      if (!input.profile || input.pair) return refuse("Choose one Spawn Gate profile in this tracker’s staffing mode");
+      const result = await profileChoice(bbProjectId, input.profile);
+      return { protocol, revision: result.revision, choice: input.profile as StaffingChoice, heavy: result.entry.heavy };
+    }
+    if (!input.pair || input.profile) return refuse("Choose one strength and effort pair in this tracker’s staffing mode");
+    const catalog = await readCatalogV2(bb, bbProjectId);
+    const pair = input.pair;
+    if (catalog.state !== "ready") return refuse(`The staffing catalog is ${catalog.state}`);
+    if (!catalog.choices.some((choice) => choice.role === role && choice.strength === pair.strength && choice.efforts.includes(pair.effort)))
+      return refuse(`The staffing catalog does not offer ${choiceLabel(pair)} for ${role}`);
+    return { protocol, revision: catalog.revision, choice: pair as StaffingChoice, heavy: false };
+  }
+
+  function assertRoundProtocol(projectId: string, round: RoundRow, protocol: 1 | 2) {
+    if (round.protocol !== protocol || protocolOf(projectId) !== protocol) {
+      refuse("Staffing mode changed while reading the selection; read the current round and try again");
+    }
+  }
+
   function mergeInputs(row: RoleRow, inputs: BuilderInputs | undefined, aboveDefaultReason: string | undefined) {
     const merged = inputs ?? inputsOf(row);
     if (merged) {
@@ -135,20 +165,22 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   }
   const editable = (task: Task, row: RoleRow) => {
     if (row.state === "started" || row.state === "fulfilled" || row.state === "withdrawn") refuse(`The ${row.role} role is already ${row.state}`);
-    if (openAttempt(db, task.id, row.role)) refuse(`A launch of the ${row.role} role is in flight or unresolved; wait for its outcome`);
+    const attempt = openAttempt(db, task.id, row.role);
+    if (attempt?.protocol === 2 && attempt.state === "cap_held") return;
+    if (attempt) refuse(`A launch of the ${row.role} role is in flight or unresolved; wait for its outcome`);
   };
   /** A change after an agreement but before a launch is claimed reopens the choice; unclaimed attempts of the old choice end. */
   function reopen(task: Task, row: RoleRow) {
     supersedeUnclaimed(db, task.id, row.role);
-    db.prepare<[string, string]>("UPDATE staffing_roles SET state='waiting', agreed_profile=NULL, agreed_how=NULL, agreed_by=NULL, agreed_at=NULL, agreed_reason=NULL WHERE round_id=? AND role=?").run(row.round_id, row.role);
+    db.prepare<[string, string]>("UPDATE staffing_roles SET state='waiting', agreed_profile=NULL, agreed_pair=NULL, agreed_how=NULL, agreed_by=NULL, agreed_at=NULL, agreed_reason=NULL WHERE round_id=? AND role=?").run(row.round_id, row.role);
   }
-  function agree(task: Task, row: RoleRow, profile: string, how: string, by: string, reason: string | null) {
+  function agree(task: Task, row: RoleRow, choice: StaffingChoice, how: string, by: string, reason: string | null) {
     if (!inputsOf(roleRow(db, row.round_id, row.role)!)) refuse(`The ${row.role} launch needs its builder inputs (task and optional boundary, consumers, brief, plan part, environment): the lead supplies them with its proposal or decision`);
     supersedeUnclaimed(db, task.id, row.role);
-    db.prepare<[string, string, string, string, string | null, string, string]>("UPDATE staffing_roles SET state='agreed', agreed_profile=?, agreed_how=?, agreed_by=?, agreed_at=?, agreed_reason=? WHERE round_id=? AND role=?")
-      .run(profile, how, by, now(), reason, row.round_id, row.role);
+    db.prepare("UPDATE staffing_roles SET state='agreed', agreed_profile=?, agreed_pair=?, agreed_how=?, agreed_by=?, agreed_at=?, agreed_reason=? WHERE round_id=? AND role=?")
+      .run(typeof choice === "string" ? choice : null, typeof choice === "string" ? null : JSON.stringify(choice), how, by, now(), reason, row.round_id, row.role);
     bumpRole(db, row.round_id, row.role);
-    appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: how === "match" ? "match" : how === "override" ? "override" : "decision", actor: by, data: { profile, how, reason } });
+    appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: how === "match" ? "match" : how === "override" ? "override" : "decision", actor: by, data: { ...choiceFields(choice), how, reason } });
   }
 
   function declare(caller: string, input: Extract<StaffingToolInput, { action: "declare" }>) {
@@ -159,11 +191,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       if (!actor) return refuse("Only the current lead declares the roles; the manager can only while the card has no lead");
       let round = openRound(db, task.id);
       const epoch = scopeEpoch(db, task.id);
+      if (round && round.protocol !== protocolOf(project.id)) refuse("This card has a completed v1 launch round. A new approved scope needs a new v2 round.");
       if (!round) {
         const number = (db.prepare<[string], { n: number | null }>("SELECT MAX(number) AS n FROM staffing_rounds WHERE task_id=?").get(task.id)?.n ?? 0) + 1;
         const id = randomUUID();
-        db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, scope_epoch, plan_version, declared_by, acting, created_at) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?)")
-          .run(id, task.id, number, epoch, planOf(task.id)?.version ?? null, caller, actor === "acting" ? 1 : 0, now());
+        db.prepare("INSERT INTO staffing_rounds(id, task_id, number, state, scope_epoch, plan_version, declared_by, acting, created_at, protocol) VALUES (?, ?, ?, 'open', ?, ?, ?, ?, ?, ?)")
+          .run(id, task.id, number, epoch, planOf(task.id)?.version ?? null, caller, actor === "acting" ? 1 : 0, now(), protocolOf(project.id));
         round = openRound(db, task.id)!;
       }
       for (const { role, reason } of input.roles) {
@@ -175,7 +208,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       }
       bumpRound(db, round.id);
       appendEvent(db, { taskId: task.id, roundId: round.id, kind: "roles_declared", actor: caller, data: { roles: input.roles, acting: actor === "acting" } });
-      return { task, text: `Declared ${input.roles.map((role) => role.role).join(", ")} on ${task.key} (round ${round.number}). The lead and the planner each propose a profile per role.` };
+      return { task, text: `Declared ${input.roles.map((role) => role.role).join(", ")} on ${task.key} (round ${round.number}). The lead and the planner each propose a ${round.protocol === 2 ? "strength and effort pair" : "profile"} per role.` };
     })();
   }
 
@@ -196,15 +229,17 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   async function propose(caller: string, input: Extract<StaffingToolInput, { action: "propose" }>) {
     const { task, project, bbProjectId } = target(input.key);
-    const choice = await profileChoice(bbProjectId, input.profile);
+    const selected = await checkChoice(project.id, bbProjectId, input.role, input);
     const quota: QuotaObservation = await observeQuota(bb);
-    if (choice.entry.heavy && heavyShareExceeded(quota) && !input.heavyReason) refuse(`Profile ${input.profile} is heavy and the observed heavy-model share is above its target: add heavyReason saying why this role needs it`);
+    if (selected.protocol === 2 && input.heavyReason) refuse("The v2 agreement uses strength and effort; no heavy-model reason is applicable");
+    if (selected.heavy && heavyShareExceeded(quota) && !input.heavyReason) refuse(`Profile ${input.profile} is heavy and the observed heavy-model share is above its target: add heavyReason saying why this role needs it`);
     assertSafeText(input.reason, "reason");
     assertSafeText(input.heavyReason, "heavy reason");
     const reason = input.heavyReason ? `${input.reason} Heavy profile: ${input.heavyReason}` : input.reason;
     return db.transaction(() => {
       const p = participants(task.id, project.id);
       const round = openRound(db, task.id) ?? refuse("The lead has not declared the roles of this card yet");
+      assertRoundProtocol(project.id, round, selected.protocol);
       const row = declaredRole(round, input.role);
       const lead = leadActor(caller, p);
       const side = lead ? "lead" : caller === boundPlanner(round, p) ? "planner" : null;
@@ -219,18 +254,26 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         if (!merged.inputs) refuse("The lead's proposal carries the builder inputs: add inputs with at least a task");
         saveInputs(round.id, row.role, merged);
       }
-      db.prepare<[string, string, string, string, string, string, string, string]>(
-        `UPDATE staffing_roles SET ${side}_profile=?, ${side}_reason=?, ${side}_by=?, ${side}_at=?, ${side}_quota=?, ${side}_catalog=? WHERE round_id=? AND role=?`,
-      ).run(input.profile, reason, caller, now(), JSON.stringify(quota), choice.revision, round.id, row.role);
+      const choice = selected.choice;
+      const label = choiceLabel(choice);
+      db.prepare(
+        `UPDATE staffing_roles SET ${side}_profile=?, ${side}_pair=?, ${side}_reason=?, ${side}_by=?, ${side}_at=?, ${side}_quota=?, ${side}_catalog=? WHERE round_id=? AND role=?`,
+      ).run(typeof choice === "string" ? choice : null, typeof choice === "string" ? null : JSON.stringify(choice), reason, caller, now(), JSON.stringify(quota), selected.revision, round.id, row.role);
       bumpRole(db, round.id, row.role);
-      appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "proposal", actor: caller, data: { side, profile: input.profile, reason, heavy: choice.entry.heavy, catalogRevision: choice.revision, quota } });
+      appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "proposal", actor: caller, data: { side, ...choiceFields(choice), reason, ...(selected.protocol === 1 ? { heavy: selected.heavy } : {}), catalogRevision: selected.revision, quota } });
       const fresh = roleRow(db, round.id, row.role)!;
-      if (fresh.lead_profile && fresh.planner_profile) {
-        if (fresh.lead_profile === fresh.planner_profile) { agree(task, fresh, fresh.lead_profile, "match", "Work Board", "The lead and the planner proposed the same profile."); return { task, text: `Both proposals for ${row.role} name ${input.profile}: agreed. The session starts when every gate allows it.` }; }
-        appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "mismatch", actor: "Work Board", data: { lead: fresh.lead_profile, planner: fresh.planner_profile } });
-        return { task, text: `The proposals for ${row.role} differ (lead ${fresh.lead_profile}, planner ${fresh.planner_profile}): the lead settles it with action decide.` };
+      const leadChoice = roleChoice(fresh, "lead");
+      const plannerChoice = roleChoice(fresh, "planner");
+      if (leadChoice !== null && plannerChoice !== null) {
+        if (choiceLabel(leadChoice) === choiceLabel(plannerChoice)) {
+          agree(task, fresh, leadChoice, "match", "Work Board", selected.protocol === 1
+            ? "The lead and the planner proposed the same profile." : "The lead and the planner proposed the same strength and effort.");
+          return { task, text: `Both proposals for ${row.role} name ${label}: agreed. The session starts when every gate allows it.` };
+        }
+        appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "mismatch", actor: "Work Board", data: { lead: leadChoice, planner: plannerChoice } });
+        return { task, text: `The proposals for ${row.role} differ (lead ${choiceLabel(leadChoice)}, planner ${choiceLabel(plannerChoice)}): the lead settles it with action decide.` };
       }
-      return { task, text: `Recorded the ${side} proposal ${input.profile} for ${row.role}; waiting for the ${side === "lead" ? "planner" : "lead"}.` };
+      return { task, text: `Recorded the ${side} proposal ${label} for ${row.role}; waiting for the ${side === "lead" ? "planner" : "lead"}.` };
     })();
   }
 
@@ -243,35 +286,38 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       const row = declaredRole(round, input.role);
       editable(task, row);
       if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with staffing show`);
-      if (row.state !== "waiting" || !row.lead_profile || !row.planner_profile || row.lead_profile === row.planner_profile) refuse("A decision settles two recorded proposals that differ");
+      const leadChoice = roleChoice(row, "lead");
+      const plannerChoice = roleChoice(row, "planner");
+      if (row.state !== "waiting" || !leadChoice || !plannerChoice || choiceLabel(leadChoice) === choiceLabel(plannerChoice)) refuse("A decision settles two recorded proposals that differ");
       assertSafeText(input.reason, "reason");
       saveInputs(round.id, row.role, mergeInputs(row, input.inputs, input.aboveDefaultReason));
-      const profile = (input.choose === "planner" ? row.planner_profile : row.lead_profile)!;
+      const profile = input.choose === "planner" ? plannerChoice : leadChoice;
       agree(task, row, profile, input.choose === "planner" ? "lead_accept" : "lead_keep", caller, input.reason);
-      return { task, text: `${row.role}: ${profile} agreed (${input.choose === "planner" ? "the planner's proposal accepted" : "the lead's proposal kept"}).` };
+      return { task, text: `${row.role}: ${choiceLabel(profile)} agreed (${input.choose === "planner" ? "the planner's proposal accepted" : "the lead's proposal kept"}).` };
     })();
   }
 
   async function override(caller: string, input: Extract<StaffingToolInput, { action: "override" }>) {
     const { task, project, bbProjectId } = target(input.key);
-    const choice = await profileChoice(bbProjectId, input.profile);
+    const selected = await checkChoice(project.id, bbProjectId, input.role, input);
     return db.transaction(() => {
       const p = participants(task.id, project.id);
       if (!leadActor(caller, p) && caller !== p.manager) return refuse("Only the current lead or the configured manager overrides a profile");
       const round = openRound(db, task.id) ?? refuse("There is no open staffing round");
+      assertRoundProtocol(project.id, round, selected.protocol);
       const row = declaredRole(round, input.role);
       editable(task, row);
       if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with staffing show`);
       assertSafeText(input.reason, "reason");
       saveInputs(round.id, row.role, mergeInputs(row, input.inputs, input.aboveDefaultReason));
-      agree(task, row, input.profile, "override", caller, input.reason);
-      return { task, text: `${row.role}: overridden to ${input.profile}. Catalog revision ${choice.revision}.` };
+      agree(task, row, selected.choice, "override", caller, input.reason);
+      return { task, text: `${row.role}: overridden to ${choiceLabel(selected.choice)}. Catalog revision ${selected.revision}.` };
     })();
   }
 
-  function retry(caller: string, input: Extract<StaffingToolInput, { action: "retry" }>) {
+  async function retry(caller: string, input: Extract<StaffingToolInput, { action: "retry" }>) {
     const { task, project } = target(input.key);
-    return db.transaction(() => {
+    const result = db.transaction(() => {
       const p = participants(task.id, project.id);
       if (!leadActor(caller, p) && caller !== p.manager) return refuse("Only the current lead or the configured manager asks for a new attempt");
       assertSafeText(input.reason, "reason");
@@ -280,11 +326,17 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       editable(task, row);
       if (row.state !== "agreed") refuse(`The ${input.role} role has no agreed profile to launch`);
       const latest = latestAttempt(db, task.id, row.role, "automatic");
+      if (latest?.protocol === 2 && latest.state === "cap_held" && latest.round_id === round.id) {
+        appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "retry", actor: caller, data: { reason: input.reason, after: latest.reason_code ?? latest.state } });
+        return { task, text: `Rechecking the existing attempt for ${row.role}.`, attempt: latest };
+      }
       if (!latest || !["refused", "reason_held", "offline_held"].includes(latest.state)) refuse("The last attempt did not end in a refusal or hold, so there is nothing to retry");
       bumpRole(db, round.id, row.role);
       appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "retry", actor: caller, data: { reason: input.reason, after: latest.reason_code ?? latest.state } });
-      return { task, text: `A new attempt for ${row.role} will be made after the correction.` };
+      return { task, text: `A new attempt for ${row.role} will be made after the correction.`, attempt: null };
     })();
+    if (result.attempt) await recheckV2Hold(result.attempt, true);
+    return result;
   }
 
   // --- Attempts: one durable claim, then Spawn Gate ---
@@ -292,16 +344,21 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   const methodOf = (kind: AttemptRow["kind"]): StartMethod => (kind === "automatic" ? "staffing.start.v1" : "staffing.emergency.start.v1");
 
   /** The claim is stored first: Spawn Gate reads it back from `staffing.claim.get.v1`, and a restart finds it again. */
-  function claim(task: Task, project: Project, round: RoundRow, row: RoleRow, parent: string, extra: { kind: "automatic"; profileKey: string } | { kind: "emergency"; actorThreadId: string; reason: string; selection: unknown }, inputs: BuilderInputs, aboveDefaultReason: string | null): AttemptRow {
+  function claim(task: Task, project: Project, round: RoundRow, row: RoleRow, parent: string, extra: ({ kind: "automatic" } & ({ profileKey: string } | { selection: StaffingPair })) | { kind: "emergency"; actorThreadId: string; reason: string; selection: unknown }, inputs: BuilderInputs, aboveDefaultReason: string | null): AttemptRow {
     const attemptId = randomUUID();
-    const binding = claimBindingSchema.parse({
+    const raw = {
       ...extra, attemptId, projectId: project.linkedBbProjectId, taskId: task.id, roundId: round.id, roundRevision: round.revision, role: row.role, parentThreadId: parent,
       builderInputs: inputs, ...(aboveDefaultReason ? { aboveDefaultReason } : {}),
-    });
+    };
+    const binding = round.protocol === 2 ? staffingBindingV2.parse(raw) : claimBindingSchema.parse(raw);
+    const digest = round.protocol === 2 ? attemptDigestV2(staffingBindingV2.parse(binding)) : null;
     const at = now();
-    db.prepare("INSERT INTO staffing_attempts(attempt_id, task_id, round_id, role, kind, role_revision, scope_epoch, binding, state, created_at, updated_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?)")
-      .run(attemptId, task.id, round.id, row.role, extra.kind, row.revision, round.scope_epoch, JSON.stringify(binding), at, at);
-    appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "claim", actor: "Work Board", data: { attemptId, kind: extra.kind, roundRevision: round.revision, ...(extra.kind === "automatic" ? { profile: extra.profileKey } : {}) } });
+    db.prepare("INSERT INTO staffing_attempts(attempt_id, task_id, round_id, role, kind, role_revision, scope_epoch, binding, state, created_at, updated_at, protocol, expected_digest) VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'claimed', ?, ?, ?, ?)")
+      .run(attemptId, task.id, round.id, row.role, extra.kind, row.revision, round.scope_epoch, JSON.stringify(binding), at, at, round.protocol, digest);
+    appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "claim", actor: "Work Board", data: {
+      attemptId, kind: extra.kind, roundRevision: round.revision,
+      ...(extra.kind === "automatic" ? "profileKey" in extra ? { profile: extra.profileKey } : { pair: extra.selection } : {}),
+    } });
     return attemptById(db, attemptId)!;
   }
 
@@ -318,24 +375,44 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     };
   }
 
+  async function catalogBlockV2(bbProjectId: string): Promise<(row: RoleRow) => string | null> {
+    const catalog = await readCatalogV2(bb, bbProjectId).catch(() => null);
+    return (row) => {
+      if (!catalog || catalog.state === "unavailable") return "catalog_unavailable";
+      const available = catalog.choices.filter((choice) => choice.role === row.role);
+      if (available.length === 0) return "catalog_empty";
+      const choices = ["agreed", "lead", "planner"] as const;
+      const unusable = choices.map((side) => roleChoice(row, side)).some((pair) =>
+        pair !== null && (typeof pair === "string" || !available.some((choice) => choice.strength === pair.strength && choice.efforts.includes(pair.effort))));
+      return unusable ? "no_eligible_selection" : null;
+    };
+  }
+
   async function emergency(caller: string, input: Extract<StaffingToolInput, { action: "emergency" }>) {
     const { task, project, bbProjectId } = target(input.key);
-    const explicit = input.providerId !== undefined || input.modelId !== undefined || input.effort !== undefined;
-    if (input.profile !== undefined && explicit) refuse("Choose a profile key or an explicit provider, model and effort, not both");
-    if (input.profile === undefined && !(input.providerId && input.modelId && input.effort)) refuse("Give a profile key, or all of providerId, modelId and effort");
-    const selection = input.profile !== undefined ? { kind: "profile" as const, profileKey: input.profile } : { kind: "explicit" as const, providerId: input.providerId!, modelId: input.modelId!, effort: input.effort! };
+    const protocol = protocolOf(project.id);
+    const hasExplicit = input.providerId !== undefined || input.modelId !== undefined || input.effort !== undefined;
+    if (input.profile && (input.pair || hasExplicit)) refuse("Choose a profile key or an explicit provider, model and effort, not both");
+    if (input.pair && hasExplicit) refuse("Choose a strength and effort pair or an explicit provider, model and effort, not both");
+    if (protocol === 1 && input.pair || protocol === 2 && input.profile) refuse("The emergency selection must use the current staffing protocol");
+    if (!input.profile && !input.pair && !(input.providerId && input.modelId && input.effort))
+      refuse(protocol === 1 ? "Give a profile key, or all of providerId, modelId and effort" : "Give a strength and effort pair, or all of providerId, modelId and effort");
+    const selection = input.profile ? { kind: "profile" as const, profileKey: input.profile }
+      : input.pair ? { kind: "pair" as const, ...input.pair }
+      : { kind: "explicit" as const, providerId: input.providerId!, modelId: input.modelId!, effort: input.effort! };
     assertSafeText(input.reason, "emergency reason");
     const parentGate = await parentHold(parentOf(participants(task.id, project.id)));
     if (parentGate) refuse(`The manual start is refused: ${parentGate.message}`);
-    const blockedBy = await catalogBlock(bbProjectId);
+    const blockedBy = protocol === 1 ? await catalogBlock(bbProjectId) : await catalogBlockV2(bbProjectId);
     const attempt = db.transaction(() => {
       const p = participants(task.id, project.id);
       if (!leadActor(caller, p)) return refuse("Only the current lead starts a session by hand; the manager only while the card has no lead");
       const round = openRound(db, task.id) ?? refuse("There is no open staffing round");
+      assertRoundProtocol(project.id, round, protocol);
       const row = declaredRole(round, input.role);
       if (row.state === "started" || row.state === "fulfilled" || row.state === "withdrawn") refuse(`The ${input.role} role is already ${row.state}`);
       const open = openAttempt(db, task.id, row.role);
-      if (open) refuse(open.state === "unknown" ? "An earlier launch of this role has an unknown outcome: reconcile it first (it may have started a session)" : "A launch of this role is already in flight");
+      if (open && !(open.protocol === 2 && open.state === "cap_held")) refuse(open.state === "unknown" ? "An earlier launch of this role has an unknown outcome: reconcile it first (it may have started a session)" : "A launch of this role is already in flight");
       // The critic's plan approval, the owner's Approve, dependencies, the queue and role occupancy still apply to a manual start.
       const gate = syncHold(task, project, row.role);
       if (gate) refuse(`The manual start is held by the same gates as an automatic one (${gate.code}): ${gate.message}`);
@@ -351,6 +428,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       if (!merged.inputs) refuse("Give the builder inputs (at least a task) for the manual start");
       if (input.inputs || input.aboveDefaultReason) saveInputs(round.id, row.role, merged);
       const parent = parentOf(p) ?? refuse("There is no parent to own the session");
+      if (open) supersedeExact(open);
       const fresh = roleRow(db, round.id, row.role)!;
       const created = claim(task, project, round, fresh, parent, { kind: "emergency", actorThreadId: caller, reason: input.reason, selection }, merged.inputs, merged.aboveDefaultReason);
       appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "emergency_requested", actor: caller, data: { attemptId: created.attempt_id, reason: input.reason, selection, acting: p.lead === null, previous } });
@@ -363,6 +441,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   function describeOutcome(role: string, row: AttemptRow): string {
     switch (row.state) {
       case "started": return `${role}: started ${row.thread_id}.`;
+      case "claimed": return `${role}: the launch is held pending a ready claim.`;
       case "unknown": return `${role}: the outcome is unknown. A session may exist; it is reconciled by attempt id and not retried.`;
       case "offline_held": return `${role}: Spawn Gate is not reachable, so the start is held and the manager was told.`;
       case "refused": case "reason_held": return `${role}: refused before anything started (${row.reason_code}): ${row.message}`;
@@ -381,18 +460,18 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
    * round meanwhile; every other answer moves only an attempt still open (or an unknown one a confirmed refusal settles), so a late, stale or repeated
    * answer never revives a superseded, refused or started attempt, and an attachment never goes backwards.
    */
-  function settle(attemptId: string, out: SpawnOutcome): AttemptRow | undefined {
+  function settle(attemptId: string, response: SpawnOutcome | StaffingOutcomeV2, protocol: 1 | 2 = 1): AttemptRow | undefined {
     const peek = attemptById(db, attemptId);
-    if (!peek) return undefined;
-    if (out.attemptId !== attemptId) {
-      bb.log.warn(`Spawn Gate answered for attempt ${out.attemptId} while Work Board asked about ${attemptId}; the answer is not used`);
+    if (peek?.protocol !== protocol) return undefined;
+    if (protocol === 1 && response.attemptId !== attemptId) {
+      bb.log.warn(`Spawn Gate answered for attempt ${response.attemptId} while Work Board asked about ${attemptId}; the answer is not used`);
       return settle(attemptId, { attemptId, status: "unknown", message: "Spawn Gate answered with another attempt id, so the outcome of this launch is not verified." });
     }
     const task = store.tasks.getTask(peek.task_id)!;
     const project = store.tasks.getProject(task.projectId)!;
     db.transaction(() => {
       const row = attemptById(db, attemptId)!;
-      const binding = bindingOf(row);
+      const binding = protocol === 2 ? staffingBindingV2.parse(JSON.parse(row.binding)) : bindingOf(row);
       const p = participants(task.id, project.id);
       // A start that was refused or held goes to the current lead only; the manager hears about an incident (an unknown outcome, a second child, an emergency start).
       const toLead = p.lead;
@@ -403,6 +482,27 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
           .run(state, fields.reason_code ?? null, fields.message ?? null, fields.receipt ?? row.receipt, fields.thread_id ?? row.thread_id, fields.attachment ?? row.attachment, now(), row.attempt_id);
       };
       const link = task.key;
+      let out = response;
+      if (protocol === 2) {
+        const previous = row.receipt === null ? null : staffingOutcomeV2.parse(JSON.parse(row.receipt));
+        const verified = verifyOutcomeV2(staffingBindingV2.parse(binding), row.expected_digest!,
+          previous?.status === "started" ? previous : null, staffingOutcomeV2.parse(response));
+        if (verified.kind === "unchanged") return;
+        if (verified.kind === "conflict") {
+          notify("unknown", p.manager, "manager", `Spawn Gate reported conflicting launch evidence for ${row.role} on ${link} (attempt ${attemptId}). The existing launch fence and receipt are preserved.`, "receipt_conflict");
+          if (row.state === "started" || open && row.state !== "claimed") {
+            set(row.state === "started" ? "started" : "unknown", {
+              reason_code: "receipt_conflict", message: "Spawn Gate returned conflicting launch evidence.",
+            });
+          }
+          return;
+        }
+        if (verified.kind === "unverified") {
+          if (!open || row.state === "claimed") return;
+          out = { attemptId, status: "unknown", message: "Spawn Gate has not confirmed the outcome for this binding." };
+        }
+      }
+      if (protocol === 2 && "message" in out) out = { ...out, message: safeText(out.message) };
       if (out.status === "started") {
         if (row.thread_id !== null && row.thread_id !== out.threadId) {
           // A confirmed child stays the child: a different one is reported, never recorded over it.
@@ -413,18 +513,25 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         if (row.state === "started") {
           const have = ATTACHMENT_RANK[(row.attachment ?? "pending") as keyof typeof ATTACHMENT_RANK] ?? 0;
           if (ATTACHMENT_RANK[out.attachment] > have) {
-            set("started", { receipt: JSON.stringify(out), thread_id: out.threadId, attachment: out.attachment });
+            set("started", {
+              receipt: JSON.stringify(out), thread_id: out.threadId, attachment: out.attachment,
+              ...(row.reason_code === "receipt_conflict" ? { reason_code: row.reason_code, message: row.message } : {}),
+            });
             db.prepare<[string, string]>("UPDATE staffing_launches SET attachment=? WHERE attempt_id=?").run(out.attachment, row.attempt_id);
             appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "attachment", actor: "Spawn Gate", data: { attemptId: row.attempt_id, attachment: out.attachment } });
           }
           return;
         }
-        const fallback = out.fallbackReason === undefined ? null : safeText(out.fallbackReason);
-        const profile = binding.kind === "automatic" ? binding.profileKey : binding.selection.kind === "profile" ? binding.selection.profileKey : null;
+        const fallback = "fallbackReason" in out && out.fallbackReason !== undefined ? safeText(out.fallbackReason) : null;
+        const profile = binding.kind === "automatic" ? ("profileKey" in binding ? binding.profileKey : null) : binding.selection.kind === "profile" ? binding.selection.profileKey : null;
         const identity = launchIdentity(binding.builderInputs);
         set("started", { receipt: JSON.stringify(out), thread_id: out.threadId, attachment: out.attachment });
         db.prepare("INSERT OR IGNORE INTO staffing_launches(attempt_id, task_id, round_id, role, kind, profile_key, thread_id, tier, provider_id, model_id, effort, catalog_revision, fallback_reason, attachment, created_at, env_kind, env_base_branch, task_sha256, brief_sha256) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)")
           .run(row.attempt_id, task.id, row.round_id, row.role, row.kind, profile, out.threadId, out.actual.tier, out.actual.providerId, out.actual.modelId, out.actual.effort, out.catalogRevision, fallback, out.attachment, now(), identity.envKind, identity.envBaseBranch, identity.taskSha256, identity.briefSha256);
+        if ("selectionReason" in out) {
+          db.prepare("UPDATE staffing_launches SET host_id=?, environment_id=?, family_key=? WHERE attempt_id=?")
+            .run(out.actual.hostId, out.actual.environmentId, out.actual.familyKey, row.attempt_id);
+        }
         // The role is started whatever state its round or choice is in now: the child exists.
         db.prepare<[string, string]>("UPDATE staffing_roles SET state='started' WHERE round_id=? AND role=?").run(row.round_id, row.role);
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "started", actor: "Spawn Gate", data: { attemptId: row.attempt_id, kind: row.kind, profile, threadId: out.threadId, actual: out.actual, catalogRevision: out.catalogRevision, fallbackReason: fallback, attachment: out.attachment } });
@@ -437,12 +544,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "refusal", actor: "Spawn Gate", data: { attemptId: row.attempt_id, kind: row.kind, code: out.reasonCode, message: out.message } });
         notify("refusal", toLead, "lead", `Spawn Gate refused the ${row.kind} start of the ${row.role} role on ${link} before anything started (${out.reasonCode}): ${out.message} Nothing is retried. After the cause is fixed, call work_board_staffing retry; if it cannot be fixed quickly, start it by hand with action emergency.`);
       } else if (out.status === "held" && out.reasonCode === "above_default_reason_required") {
-        if (!open) return;
+        if (!open && !(protocol === 2 && row.state === "unknown")) return;
         set("reason_held", { reason_code: out.reasonCode, message: out.message });
         appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "hold", actor: "Spawn Gate", data: { attemptId: row.attempt_id, code: out.reasonCode, message: out.message } });
-        notify("refusal", toLead, "lead", `The ${row.role} start on ${link} was held: the profile is above the role default and needs a reason (above_default_reason_required). Nothing was started or admitted. Add aboveDefaultReason with action override (same profile) and the start follows.`);
+        notify("refusal", toLead, "lead", `The ${row.role} start on ${link} was held: the ${protocol === 2 ? "selection" : "profile"} is above the role default and needs a reason (above_default_reason_required). Nothing was started or admitted. Add aboveDefaultReason with action override (same ${protocol === 2 ? "pair" : "profile"}) and the start follows.`);
       } else if (out.status === "held") {
-        if (!open) return;
+        if (!open && !(protocol === 2 && row.state === "unknown")) return;
         const logged = db.prepare<[string, string], { x: number }>("SELECT 1 AS x FROM staffing_events WHERE kind='hold' AND json_extract(data,'$.attemptId')=? AND json_extract(data,'$.code')=? LIMIT 1").get(row.attempt_id, out.reasonCode);
         if (!logged) appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "hold", actor: "Spawn Gate", data: { attemptId: row.attempt_id, code: out.reasonCode, message: out.message } });
         set("cap_held", { reason_code: out.reasonCode, message: out.message });
@@ -484,12 +591,25 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   /** Calls Spawn Gate once for a stored claim, as the single winner. A lost answer leaves the attempt in progress for reconciliation; a missing method fails closed. */
   async function dispatch(row: AttemptRow, from: "claimed" | "cap_held" | "in_progress" = row.state as "claimed"): Promise<AttemptRow> {
+    if (row.protocol === 2) {
+      const current = await claimGetV2(row.attempt_id);
+      if (current.status !== "ready") {
+        if (current.status === "held" && current.reasonCode === "stale_claim") supersedeExact(row);
+        return attemptById(db, row.attempt_id) ?? row;
+      }
+    }
     const won = begin(row.attempt_id, from, row.dispatch_seq);
     if (!won) return attemptById(db, row.attempt_id) ?? row;
     try {
+      if (won.protocol === 2) {
+        const binding = staffingBindingV2.parse(JSON.parse(won.binding));
+        const catalog = await readCatalogV2(bb, binding.projectId).catch(() => null);
+        db.prepare("UPDATE staffing_attempts SET hold_catalog_revision=? WHERE attempt_id=?").run(catalog?.revision ?? null, won.attempt_id);
+        return settle(won.attempt_id, await startAttemptV2(bb, binding), 2) ?? won;
+      }
       return settle(won.attempt_id, await startAttempt(bb, methodOf(won.kind), won.attempt_id)) ?? won;
     } catch (error) {
-      if (isUnsupported(error)) return offline(won.attempt_id, errorMessage(error)) ?? won;
+      if (won.protocol === 1 && isUnsupported(error)) return offline(won.attempt_id, errorMessage(error)) ?? won;
       bb.log.warn(`Staffing start of ${won.attempt_id} has no answer yet: ${errorMessage(error)}`);
       return attemptById(db, won.attempt_id) ?? won;
     } finally { live.delete(won.attempt_id); }
@@ -526,10 +646,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
    * Everything a claim is read against, from Work Board's own records and with no await: the attempt, the card and project, the round and the
    * role's choice, every gate, the current parent and, for a manual start, the requester's authority. `ready` here means ready at this instant.
    */
-  function judge(attemptId: string) {
-    const row = attemptById(db, attemptId);
-    if (!row) return { status: "missing" as const };
-    const binding = bindingOf(row);
+  function judgeBinding<T extends ClaimBinding | StaffingBindingV2>(row: AttemptRow, binding: T) {
     const held = (reasonCode: HeldCode, message: string) => ({ status: "held" as const, binding, reasonCode, message });
     const task = store.tasks.getTask(row.task_id);
     const project = task && store.tasks.getProject(task.projectId);
@@ -539,13 +656,41 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     const role = round && roleRow(db, round.id, row.role);
     if (!round || !role || round.id !== row.round_id || round.scope_epoch !== row.scope_epoch || role.revision !== row.role_revision || scopeEpoch(db, task.id) !== row.scope_epoch)
       return held("stale_claim", "The staffing round, its scope or the role's choice changed after this claim.");
+    if (row.protocol === 2) {
+      const current = db.prepare<[string], { protocol: number }>("SELECT protocol FROM staffing_projects WHERE project_id=?").get(project.id);
+      if (current?.protocol !== 2 || round.protocol !== 2) return held("stale_claim", "Staffing v2 is not active for this round.");
+    }
     const gate = syncHold(task, project, row.role);
     if (gate) return held(gate.code, gate.message);
     const p = participants(task.id, project.id);
     if (parentOf(p) !== binding.parentThreadId) return held("stale_claim", "The card's lead changed after this claim.");
     if (binding.kind === "emergency" && leadActor(binding.actorThreadId, p) === null) return held("stale_claim", "The requester no longer holds the lead steps.");
-    if (binding.kind === "automatic" && (role.state !== "agreed" || role.agreed_profile !== binding.profileKey)) return held("stale_claim", "The agreed profile changed after this claim.");
+    if (binding.kind === "automatic") {
+      const current = "profileKey" in binding
+        ? role.agreed_profile === binding.profileKey
+        : role.agreed_pair !== null && choiceLabel(staffingPair.parse(JSON.parse(role.agreed_pair))) === choiceLabel(binding.selection);
+      if (role.state !== "agreed" || !current) {
+        return held("stale_claim", "profileKey" in binding
+          ? "The agreed profile changed after this claim."
+          : "The agreed selection changed after this claim.");
+      }
+    }
     return { status: "ready" as const, binding };
+  }
+
+  function judge(attemptId: string) {
+    const row = attemptById(db, attemptId);
+    return row?.protocol === 1 ? judgeBinding(row, bindingOf(row)) : { status: "missing" as const };
+  }
+
+  function judgeV2(attemptId: string) {
+    const row = attemptById(db, attemptId);
+    if (row?.protocol !== 2) return { status: "missing" as const };
+    const binding = staffingBindingV2.parse(JSON.parse(row.binding));
+    if (binding.attemptId !== attemptId || attemptDigestV2(binding) !== row.expected_digest) {
+      return { status: "missing" as const };
+    }
+    return judgeBinding(row, binding);
   }
 
   /**
@@ -553,15 +698,20 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
    * claim is judged, the parent confirmed, and the claim judged again with no await before it returns: `ready` is never older than that last read.
    * Spawn Gate's last pre-admission call reaches this method, and the stored binding never changes, so this is the authority check.
    */
-  async function claimGet(attemptId: string) {
-    const first = judge(attemptId);
+  async function claimWithParent<T extends ClaimBinding | StaffingBindingV2>(
+    attemptId: string, read: (id: string) => ReturnType<typeof judgeBinding<T>> | { status: "missing" },
+  ) {
+    const first = read(attemptId);
     if (first.status !== "ready") return first;
     const parent = await parentHold(first.binding.parentThreadId);
-    const latest = judge(attemptId);
+    const latest = read(attemptId);
     if (latest.status !== "ready") return latest;
     if (parent) return { status: "held" as const, binding: latest.binding, reasonCode: parent.code, message: parent.message };
     return latest;
   }
+
+  const claimGet = (attemptId: string) => claimWithParent(attemptId, judge);
+  const claimGetV2 = (attemptId: string) => claimWithParent(attemptId, judgeV2);
 
   // --- The sweep: launches, reconciliation, reminders, outcomes ---
 
@@ -573,13 +723,44 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     db.prepare<[string, string, string, number]>("UPDATE staffing_attempts SET state='superseded', updated_at=? WHERE attempt_id=? AND state=? AND dispatch_seq=?").run(now(), row.attempt_id, row.state, row.dispatch_seq);
   }
 
+  async function recheckV2Hold(row: AttemptRow, explicitRetry = false) {
+    const verdict = await claimGetV2(row.attempt_id);
+    if (verdict.status !== "ready") {
+      if (verdict.status === "held" && verdict.reasonCode === "stale_claim") supersedeExact(row);
+      return;
+    }
+    const age = Date.now() - Date.parse(row.updated_at);
+    if (!explicitRetry && row.reason_code !== "project_active_card_limit" && age < 60_000) return;
+    const revisionOnly = row.reason_code === "catalog_empty" || row.reason_code === "no_eligible_selection";
+    if (revisionOnly && !explicitRetry) {
+      const catalog = await readCatalogV2(bb, verdict.binding.projectId);
+      if (row.hold_catalog_revision === null) {
+        // The catalog read before dispatch failed. Record the first verified
+        // revision as the baseline, without assuming the policy changed.
+        db.prepare("UPDATE staffing_attempts SET hold_catalog_revision=? WHERE attempt_id=? AND state='cap_held' AND dispatch_seq=? AND hold_catalog_revision IS NULL")
+          .run(catalog.revision, row.attempt_id, row.dispatch_seq);
+        return;
+      }
+      if (catalog.revision === row.hold_catalog_revision) return;
+    }
+    await dispatch(row, "cap_held");
+  }
+
   async function reconcile() {
-    const rows = db.prepare<[], AttemptRow>("SELECT * FROM staffing_attempts WHERE state IN ('claimed','in_progress','unknown','cap_held') OR (state='started' AND attachment IN ('pending','unconfirmed')) ORDER BY rowid").all();
+    const rows = db.prepare<[], AttemptRow>("SELECT * FROM staffing_attempts WHERE (state IN ('claimed','in_progress','unknown','cap_held') OR (state='started' AND attachment IN ('pending','unconfirmed'))) ORDER BY rowid").all();
     for (const row of rows) {
       // A dispatch of this process owns its attempt until it answers: nothing here may read it as missing or replay it.
       if (live.has(row.attempt_id)) continue;
       try {
         if (row.state === "claimed") { await dispatch(row, "claimed"); continue; }
+        if (row.protocol === 2) {
+          if (row.state !== "cap_held") {
+            settle(row.attempt_id, await readOutcomeV2(bb, row.attempt_id), 2);
+            continue;
+          }
+          await recheckV2Hold(row);
+          continue;
+        }
         if (row.state === "cap_held") {
           // The same attempt id is asked again only while its claim is still ready; an unchanged cap hold sends no notice.
           const ready = await claimGet(row.attempt_id);
@@ -640,12 +821,16 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
             const p = participants(task.id, project.id);
             if (await parentHold(parentOf(p))) continue;
             const inputs = inputsOf(row);
-            if (!inputs || !row.agreed_profile) continue;
+            if (!inputs || roleChoice(row, "agreed") === null) continue;
             const attempt = db.transaction(() => {
               const fresh = roleRow(db, round.id, row.role);
               const current = openRound(db, task.id);
               if (!fresh || !current || current.id !== round.id || fresh.revision !== row.revision || fresh.state !== "agreed" || openAttempt(db, task.id, row.role)) return null;
-              return claim(task, project, current, fresh, parentOf(participants(task.id, project.id))!, { kind: "automatic", profileKey: fresh.agreed_profile! }, inputs, fresh.above_default_reason);
+              const choice = roleChoice(fresh, "agreed");
+              const parent = parentOf(participants(task.id, project.id));
+              if (!choice || !parent || (typeof choice === "string" ? 1 : 2) !== current.protocol || current.protocol !== protocolOf(project.id)) return null;
+              const selected = typeof choice === "string" ? { profileKey: choice } : { selection: choice };
+              return claim(task, project, current, fresh, parent, { kind: "automatic", ...selected }, inputs, fresh.above_default_reason);
             })();
             if (attempt) await dispatch(attempt);
           } catch (error) {
@@ -729,24 +914,46 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         for (const row of db.prepare<[string], RoleRow>("SELECT * FROM staffing_roles WHERE round_id=? AND state='waiting'").all(round.id)) {
           const ref = { roundId: round.id, role: row.role, revision: row.revision };
           const none = (kind: string, identity: string, reason: string) => logDecision(task, { projectId, taskId: task.id, kind, role: row.role, identity, reason });
-          if (!row.lead_profile) {
+          if (!roleChoice(row, "lead")) {
             const identity = `lead_proposal:${round.id}:${row.role}`;
-            if (lead) queueNotice(db, { ...common, kind: "lead_proposal", ref, dedupKey: identity, recipient: lead, text: `${task.key} needs the lead's profile proposal for the ${row.role} role. Look at the card and the limits, then call work_board_staffing action propose with a catalog profile, a short reason and the builder inputs.` });
+            if (lead) queueNotice(db, { ...common, kind: "lead_proposal", ref, dedupKey: identity, recipient: lead, text: `${task.key} needs the lead's ${round.protocol === 2 ? "strength and effort" : "profile"} proposal for the ${row.role} role. Look at the card and the limits, then call work_board_staffing action propose with a catalog ${round.protocol === 2 ? "pair" : "profile"}, a short reason and the builder inputs.` });
             else if (noticeStatus(db, identity, "") !== "consumed") none("lead_proposal", identity, "suppressed_no_lead");
           }
-          if (!row.planner_profile && plan) {
+          if (!roleChoice(row, "planner") && plan) {
             const identity = `planner_proposal:${round.id}:${row.role}`;
-            if (planner) queueNotice(db, { ...common, kind: "planner_proposal", ref, dedupKey: identity, recipient: planner, text: `${task.key} has a plan, and the ${row.role} role still needs the planner's profile proposal. Call work_board_staffing action propose with a catalog profile and a short reason.` });
+            if (planner) queueNotice(db, { ...common, kind: "planner_proposal", ref, dedupKey: identity, recipient: planner, text: `${task.key} has a plan, and the ${row.role} role still needs the planner's ${round.protocol === 2 ? "strength and effort" : "profile"} proposal. Call work_board_staffing action propose with a catalog ${round.protocol === 2 ? "pair" : "profile"} and a short reason.` });
             // No planner can be bound: no session owns this step and the manager is not told; the Staffing tab shows it.
             else none("setup", `setup:${round.id}:${row.role}`, "suppressed_no_planner");
           }
-          if (row.lead_profile && row.planner_profile && row.lead_profile !== row.planner_profile) {
+          const selectedLead = roleChoice(row, "lead");
+          const selectedPlanner = roleChoice(row, "planner");
+          if (selectedLead && selectedPlanner && choiceLabel(selectedLead) !== choiceLabel(selectedPlanner)) {
             const identity = `mismatch:${round.id}:${row.role}:${row.revision}`;
-            if (lead) queueNotice(db, { ...common, kind: "mismatch", ref, dedupKey: identity, legacyKey: `${identity}:`, recipient: lead, text: `The proposals for the ${row.role} role on ${task.key} differ (lead ${row.lead_profile}, planner ${row.planner_profile}). Settle it with work_board_staffing action decide (expectedRevision ${row.revision}).` });
+            if (lead) queueNotice(db, { ...common, kind: "mismatch", ref, dedupKey: identity, legacyKey: `${identity}:`, recipient: lead, text: `The proposals for the ${row.role} role on ${task.key} differ (lead ${choiceLabel(selectedLead)}, planner ${choiceLabel(selectedPlanner)}). Settle it with work_board_staffing action decide (expectedRevision ${row.revision}).` });
             else if (noticeStatus(db, identity, "") !== "consumed") none("mismatch", identity, "suppressed_no_lead");
           }
         }
       }
+    }
+  }
+
+  async function redeclareAfterCutover() {
+    const rows = db.prepare<[], { task_id: string; project_id: string; round_id: string }>(`
+      SELECT r.task_id, t.project_id, r.id AS round_id FROM staffing_rounds r
+      JOIN tasks t ON t.id=r.task_id JOIN staffing_projects p ON p.project_id=t.project_id
+      WHERE p.enabled=1 AND p.protocol=2 AND t.archived_at IS NULL AND r.state='superseded'
+        AND EXISTS (SELECT 1 FROM staffing_events e WHERE e.task_id=t.id AND e.round_id=r.id AND e.kind='superseded' AND json_extract(e.data,'$.cause')='protocol_switch')
+        AND NOT EXISTS (SELECT 1 FROM staffing_rounds next WHERE next.task_id=t.id AND next.protocol=2)`).all();
+    for (const row of rows) {
+      const task = store.tasks.getTask(row.task_id);
+      const project = store.tasks.getProject(row.project_id);
+      if (!task || !project || isClosedStatus(project, task.status)) continue;
+      const lead = participants(task.id, project.id).lead;
+      if (!lead || !await threadLive(lead)) continue;
+      if (participants(task.id, project.id).lead !== lead || openRound(db, task.id)) continue;
+      queueNotice(db, { projectId: project.id, taskId: task.id, taskKey: task.key, kind: "v2_redeclare",
+        ref: { roundId: row.round_id }, dedupKey: `v2_redeclare:${row.round_id}`, recipient: lead, delayMs: 0,
+        text: `Staffing v2 is active for ${project.prefix}. Declare fresh launch roles for ${task.key} and propose strength and effort. The previous profile agreement is in history.` });
     }
   }
 
@@ -796,6 +1003,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       await step("launches", launches);
       await step("stale notices", () => cancelStaleNotices(db));
       await step("reminders", reminders);
+      await step("v2 declarations", redeclareAfterCutover);
+      await step("catalog notices", observeCatalogs);
       await step("outcomes", outcomes);
       await step("notices", async () => { cancelStaleNotices(db); await drainStaffingNotices(bb); });
       await step("delivery diagnostics", () => syncDeliveryDecisions(db));
@@ -813,9 +1022,14 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     const p = participants(task.id, project.id);
     const history = hasStaffingHistory(db, task.id);
     const rounds = roundViews(db, task.id, (round, role) => {
+      const attempt = latestAttempt(db, task.id, role.role);
+      if (attempt?.reason_code === "receipt_conflict") return { code: "receipt_conflict", message: safeText(attempt.message ?? "") };
       if (role.state !== "agreed") return null;
       const hold = syncHold(task, project, role.role);
-      return hold ? { code: hold.code, message: hold.message } : null;
+      if (hold) return { code: hold.code, message: hold.message };
+      return attempt?.protocol === 2 && attempt.round_id === round.id && attempt.role_revision === role.revision &&
+        (attempt.state === "cap_held" || attempt.state === "reason_held") && attempt.reason_code
+        ? { code: attempt.reason_code, message: safeText(attempt.message ?? "") } : null;
     });
     const open = rounds.find((round) => round.state === "open");
     return {
@@ -825,23 +1039,6 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       outcomes: db.prepare<[string], { attempt_id: string; version: number; data: string; created_at: string }>("SELECT * FROM staffing_outcomes WHERE task_id=? ORDER BY attempt_id, version").all(task.id)
         .map((row) => ({ attemptId: row.attempt_id, version: row.version, data: JSON.parse(row.data) as Record<string, unknown>, createdAt: row.created_at })),
     };
-  }
-
-  async function setting(projectId: string, enabled: boolean) {
-    const project = store.tasks.getProject(projectId) ?? refuse("Project not found");
-    if (enabled) {
-      if (!project.linkedBbProjectId) refuse("Link the tracker to a bb project before turning staffing on");
-      if (!planningOn(project)) refuse("Staffing needs planning on: it starts from the critic's approved plan");
-      const probe = await probeContract(bb, project.linkedBbProjectId);
-      if (!probe.ok) refuse(`Staffing stays off: ${probe.reason}`);
-    }
-    db.transaction(() => {
-      setEnabled(db, project.id, enabled);
-      // Turning it off ends work that has not reached Spawn Gate; a started or unknown attempt keeps its record.
-      if (!enabled) db.prepare<[string, string]>("UPDATE staffing_attempts SET state='superseded', updated_at=? WHERE state IN ('claimed','cap_held') AND task_id IN (SELECT id FROM tasks WHERE project_id=?)").run(now(), project.id);
-    })();
-    bb.log.info(`staffing for ${project.prefix}: ${enabled ? "on" : "off"}`);
-    return { projectId: project.id, enabled };
   }
 
   /** The one entry for every agent write. The caller is the thread the host verified, never a field of the input. */
@@ -862,10 +1059,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     return result.text;
   }
 
-  const settingOf = (projectId: string) => ({ projectId, enabled: isEnabled(db, projectId) });
-
   /** `settleOutcome` is the settlement step on its own, exposed so a test can deliver a late, repeated or stale answer. */
-  return { act, claimGet, sweep, view, setting, settingOf, settleOutcome: settle, eventsOf: (taskId: string) => eventsOf(db, taskId) };
+  return { act, claimGet, claimGetV2, sweep, view, setting, settingOf, activateV2, settleOutcome: settle, eventsOf: (taskId: string) => eventsOf(db, taskId) };
 }
 
 export type StaffingService = ReturnType<typeof staffingService>;

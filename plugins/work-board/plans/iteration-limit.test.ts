@@ -266,7 +266,7 @@ it("migrates the legacy delivery row with its receipt fields and lets the same q
   await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] });
   await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "on_card" }]));
   const columns = "notice_id,project_id,task_id,task_key,setter,state,attempts,recipient,attempted_at,next_at,cursor,last_error,decision,created_at";
-  const oldMigration = MIGRATIONS[MIGRATIONS.length - 4] as string;
+  const oldMigration = MIGRATIONS[MIGRATIONS.length - 5] as string;
   f.db.exec(`
     ALTER TABLE plan_iteration_notices RENAME TO plan_iteration_notices_test;
     ${oldMigration.slice(oldMigration.indexOf("CREATE TABLE plan_iteration_notices ("))}
@@ -277,7 +277,7 @@ it("migrates the legacy delivery row with its receipt fields and lets the same q
     attempted_at='2026-01-01T10:00:00.000Z', next_at='9999-12-31T00:00:00.000Z', cursor='{}', last_error='unconfirmed'`).run();
   const saved = () => f.db.prepare(`SELECT ${columns} FROM plan_iteration_notices ORDER BY rowid`).all();
   const before = saved();
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
   initializeTasksSchema(f.db);
   expect(saved()).toEqual(before);
   await f.call("answerQuestion", { questionId: question.id, revision: 2, selectedOptionIds: [question.options[1]!.id] });
@@ -289,7 +289,7 @@ it("migrates freeze-on projects without a cap and freeze-off projects with a sto
   const f = setup();
   const off = f.store.tasks.createProject({ prefix: "OFF", name: "Other", color: "blue" });
   f.db.exec("DROP TABLE plan_iteration_notices; DROP TABLE plan_iteration_holds; ALTER TABLE projects DROP COLUMN overview; ALTER TABLE projects DROP COLUMN max_plan_iterations;");
-  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(MIGRATIONS.length - 3, MIGRATIONS.length);
+  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(MIGRATIONS.length - 4, MIGRATIONS.length - 1);
   initializeTasksSchema(f.db);
   expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ planFreeze: "on", overview: "on", maxPlanIterations: null });
   expect(f.store.tasks.getProject(off.id)).toMatchObject({ planFreeze: "off", overview: "off", maxPlanIterations: 3 });
@@ -361,7 +361,7 @@ it("upgrades the pending question in a pre-language database once", async () => 
     options: original.options.map(({ id }, index) => ({ id, label: index === 0 ? "Cut scope" : "Split card" })) };
   f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(legacy), legacy.id);
   f.db.exec("ALTER TABLE projects DROP COLUMN owner_language");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 1);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 2);
   const holds = f.db.prepare("SELECT * FROM plan_iteration_holds").all();
   initializeTasksSchema(f.db);
   const upgraded = f.questions()[0]!;

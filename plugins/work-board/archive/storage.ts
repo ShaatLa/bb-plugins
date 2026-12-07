@@ -23,7 +23,7 @@ import { exemptionRecordsForProject, hasPlan, removeExemption, writeExemption } 
 import { createRecapNoteStore } from "../plans/recap-notes";
 import { RECAP_NOTES_ARCHIVE_VERSION, recapNoteRecordProblem } from "../shared/recap-notes";
 import { assertSafeText } from "../staffing/secret-scan";
-import { assertNoLocalStaffingCollision, captureStaffingProject, restoreStaffing } from "../staffing/archive";
+import { assertNoLocalStaffingCollision, captureStaffingProject, restoreStaffing, STAFFING_V2_ARCHIVE_VERSION } from "../staffing/archive";
 import { ensurePlanningStatus, getWorkflowPolicy, isClosedStatus, settlePlanFlags, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy";
 import { planningOn } from "../shared/project-settings";
 import {
@@ -104,11 +104,12 @@ export function captureProject(
     // A card's staffing history needs v38 and is written only for a card that has some; every other snapshot keeps its older version.
     const staffingByTask = captureStaffingProject(bb.storage.database(), projectId);
     const staffing = staffingByTask.size > 0;
+    const staffingV2 = Array.from(staffingByTask.values()).some(history => history.rounds.some(round => round.protocol === 2));
     const answeredWithdrawals = [...questionsByTask.values()].some(list => list.some(question => question.withdrawnByDecision));
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,

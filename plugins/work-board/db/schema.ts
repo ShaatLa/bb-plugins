@@ -1973,6 +1973,27 @@ export const MIGRATIONS = [
    SELECT notice_id, notice_id, project_id, task_id, task_key, setter, state, attempts, recipient, attempted_at, next_at, cursor, last_error, decision, created_at
    FROM plan_iteration_notices_legacy;
    DROP TABLE plan_iteration_notices_legacy;`,
+  `ALTER TABLE staffing_projects ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1 CHECK(protocol IN (1, 2));
+   ALTER TABLE staffing_rounds ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1 CHECK(protocol IN (1, 2));
+   ALTER TABLE staffing_attempts ADD COLUMN protocol INTEGER NOT NULL DEFAULT 1 CHECK(protocol IN (1, 2));
+   ALTER TABLE staffing_attempts ADD COLUMN expected_digest TEXT;
+   ALTER TABLE staffing_attempts ADD COLUMN hold_catalog_revision TEXT;
+   ALTER TABLE staffing_roles ADD COLUMN lead_pair TEXT;
+   ALTER TABLE staffing_roles ADD COLUMN planner_pair TEXT;
+   ALTER TABLE staffing_roles ADD COLUMN agreed_pair TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN host_id TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN environment_id TEXT;
+   ALTER TABLE staffing_launches ADD COLUMN family_key TEXT;
+   ALTER TABLE staffing_projects ADD COLUMN catalog_empty_episode TEXT;
+   CREATE TABLE staffing_catalog_notices (
+     notice_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL DEFAULT '', task_key TEXT NOT NULL DEFAULT '',
+     setter TEXT NOT NULL DEFAULT 'Work Board',
+     text TEXT NOT NULL, created_at TEXT NOT NULL,
+     state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
+     attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

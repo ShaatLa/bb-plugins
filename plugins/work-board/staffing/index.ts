@@ -1,9 +1,11 @@
 import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type ExperimentalPluginRpcHandlerContext, type PluginRpcHandlers } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import type { TasksApiStore } from "../api";
-import type { tasksRpcContract } from "../shared/contract";
+import { tasksRpcContract } from "../shared/contract";
 import { errorMessage } from "../shared/errors";
-import { launchRole, profileKey, profileTuple, builderInputsSchema, SPAWN_GATE, staffingPeerMethods, staffingToolInput } from "../shared/staffing";
+import { launchRole, profileKey, profileTuple, builderInputsSchema, attemptInput, SPAWN_GATE, staffingPeerMethods, staffingToolInput } from "../shared/staffing";
+import { staffingPair } from "../shared/staffing-pair";
+import { staffingClaimV2, staffingCapabilitiesV2, STAFFING_BOARD_METHODS_V2 } from "../shared/staffing-v2";
 import { staffingService, StaffingError } from "./service";
 
 export const STAFFING_TOOL = "work_board_staffing";
@@ -14,6 +16,7 @@ const toolParameters = z.strictObject({
   key: z.string().min(1).describe("Card key, e.g. EXA-12"),
   role: launchRole.optional().describe("executor, designer or qa"),
   roles: z.array(z.object({ role: launchRole, reason: z.string() })).optional().describe("declare: the roles the card needs, each with a reason"),
+  pair: staffingPair.optional().describe("v2: strength and effort from the project staffing catalog"),
   profile: profileKey.optional().describe("A profile key from the Spawn Gate catalog (bb agent-spawn-gate profiles list)"),
   reason: z.string().optional().describe("A short reason for this step"),
   heavyReason: z.string().optional().describe("propose: why a heavy profile is needed when the heavy-model share is above its target"),
@@ -40,15 +43,34 @@ export function staffingFor(bb: BbPluginApi, store: TasksApiStore) {
 
 export function registerStaffing(bb: BbPluginApi, store: TasksApiStore) {
   const service = staffingFor(bb, store);
-  bb.rpc.register(defineRpcContract(staffingPeerMethods), {
+  bb.rpc.register(defineRpcContract({
+    ...staffingPeerMethods,
+    activateStaffingV2: tasksRpcContract.activateStaffingV2,
+    "staffing.claim.get.v2": { input: attemptInput, output: staffingClaimV2 },
+    "staffing.capabilities.v2": { input: z.strictObject({}), output: staffingCapabilitiesV2(STAFFING_BOARD_METHODS_V2) },
+  }), {
+    activateStaffingV2: ({ projectId }, context) => {
+      if (context.experimental_caller.kind === "plugin") {
+        throw new experimental_PluginRpcRefusal({ code: "forbidden", message: "Only Work Board settings activate staffing v2." });
+      }
+      return service.activateV2(projectId);
+    },
     "staffing.claim.get.v1": (input, context: ExperimentalPluginRpcHandlerContext) => {
       if (context.experimental_caller.kind !== "plugin" || context.experimental_caller.pluginId !== SPAWN_GATE) throw forbidden();
       return service.claimGet(input.attemptId);
     },
+    "staffing.claim.get.v2": (input, context) => {
+      if (context.experimental_caller.kind !== "plugin" || context.experimental_caller.pluginId !== SPAWN_GATE) throw forbidden();
+      return service.claimGetV2(input.attemptId);
+    },
+    "staffing.capabilities.v2": (_input, context) => {
+      if (context.experimental_caller.kind !== "plugin" || context.experimental_caller.pluginId !== SPAWN_GATE) throw forbidden();
+      return { protocol: 2 as const, methods: [...STAFFING_BOARD_METHODS_V2] };
+    },
   });
   bb.agents.registerTool({
     name: STAFFING_TOOL,
-    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog profile per role with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start). The caller is the verified calling thread.",
+    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog selection per role (a profile in v1, a strength and effort pair in v2; see bb work-board staffing catalog KEY) with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start). The caller is the verified calling thread.",
     parameters: toolParameters,
     async execute(input, ctx) {
       const caller = ctx?.threadId;

@@ -36,3 +36,11 @@ A step still missing after 30 minutes gets one queued message to the session tha
 ## Snapshots
 
 A snapshot with staffing history is archive v38. It carries the confirmed provider, model and effort of each started session for analysis, and the SHA-256 of its task and brief with the environment's kind and base branch. It never carries a task, brief, boundary, consumers, environment id, claim, attempt or peer message (holds and refusals appear as codes). Imported rounds are closed history and never queue a session.
+
+## Trackers on staffing v2
+
+Read `bb work-board staffing catalog KEY` for the ready selections by role. Use `pair: { strength, effort }` in `propose`, `override` and pair-based `emergency`. Strength is `simple|mid|strong|top` and effort is `low|medium|high|xhigh|max`. Both values must match for automatic agreement. The explicit emergency tuple is unchanged. Tokenomos still records heavy-model usage; v2 proposals have no `heavyReason` field. Supply `aboveDefaultReason` when Spawn Gate holds a pair above the role default.
+
+Capacity and quota holds retry the same attempt. An empty catalog or a selection with no eligible model rechecks after a catalog or policy revision, or `action: retry`. An unknown outcome is reconciled by its original ID and protocol. A missing or unbound answer cannot release that attempt.
+
+Export v2 history with `--staffing-v2` only after verifying the destination reads v39. It uses the same archive paths and includes confirmed placement, without the launch binding, digest or selection explanation. A tracker with only v1 staffing history still exports v38. Imported history does not start sessions.

@@ -5,22 +5,26 @@ import type { QuotaObservation } from "../shared/staffing";
  * takes a kind and data of this table, and the archive projects each kind exhaustively from it (a kind added here without a projection does not compile).
  * Free texts here (`message`, `detail`) come from peers or errors and are display-only: no export copies them.
  */
+import type { StaffingChoice, StaffingPair } from "../shared/staffing-pair";
+
+type Selection = { profile: string } | { pair: StaffingPair };
+
 export interface EventData {
   roles_declared: { roles: { role: string; reason: string }[]; acting: boolean };
   planner_selected: { plannerThreadId: string; reason: string };
-  proposal: { side: "lead" | "planner"; profile: string; reason: string; heavy: boolean; catalogRevision: string; quota: QuotaObservation };
-  mismatch: { lead: string | null; planner: string | null };
-  match: { profile: string; how: string; reason: string | null };
-  decision: { profile: string; how: string; reason: string | null };
-  override: { profile: string; how: string; reason: string | null };
+  proposal: Selection & { side: "lead" | "planner"; reason: string; heavy?: boolean; catalogRevision: string; quota: QuotaObservation };
+  mismatch: { lead: StaffingChoice; planner: StaffingChoice };
+  match: Selection & { how: string; reason: string | null };
+  decision: Selection & { how: string; reason: string | null };
+  override: Selection & { how: string; reason: string | null };
   retry: { reason: string; after: string };
   /** Claim routing: never exported. */
-  claim: { attemptId: string; kind: string; roundRevision: number; profile?: string };
+  claim: { attemptId: string; kind: string; roundRevision: number; profile?: string; pair?: StaffingPair };
   hold: { attemptId: string; code: string; message: string; detail?: string };
   refusal: { attemptId: string; kind?: string; code: string; message: string; detail?: string };
   emergency_requested: { attemptId: string; reason: string; selection: unknown; acting: boolean; previous: string };
   unknown: { attemptId: string; kind: string; message: string };
-  started: { attemptId: string; kind: string; profile: string | null; threadId: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null }; catalogRevision: string; fallbackReason: string | null; attachment: string };
+  started: { attemptId: string; kind: string; profile: string | null; threadId: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null }; catalogRevision: string | null; fallbackReason: string | null; attachment: string };
   fallback: { attemptId: string; profile: string | null; reason: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null } };
   attachment: { attemptId: string; attachment: string };
   fulfilled_elsewhere: { detail: string };

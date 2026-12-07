@@ -14,7 +14,7 @@ import { RECAP_NOTE_KINDS } from "./recap-notes";
 import { PLAN_NOTE_BODY_MAX, PLAN_NOTE_CONTEXT_MAX, PLAN_NOTE_HEADING_MAX, PLAN_NOTE_KINDS, PLAN_NOTE_QUOTE_MAX, PLAN_NOTE_STATES } from "./plan-notes";
 import type { PluginRpcContract } from "@get-bb/plugin-sdk";
 import { z } from "zod";
-import { staffingSettingSchema, staffingViewSchema } from "./staffing";
+import { staffingSettingSchema, staffingSettingViewSchema, staffingViewSchema } from "./staffing";
 import { sessionRoleInstructionsSchema, archiveSettingSchema, maxPlanIterationsSchema, ownerLanguageSchema, autoArchiveAfterDaysSchema, doneFromStatusesSchema, planExemptionPolicySchema, planningSchema, staleIdleThresholdSchema, statusNotificationsSchema, boardPreferencesSchema } from "./project-settings";
 import {
   TASK_SORTS,
@@ -1306,7 +1306,11 @@ export const tasksRpcContract = {
   },
   getStaffingSetting: {
     input: z.object({ projectId: idSchema }).strict(),
-    output: staffingSettingSchema,
+    output: staffingSettingViewSchema,
+  },
+  activateStaffingV2: {
+    input: z.object({ projectId: idSchema, archiveV39Ready: z.literal(true) }).strict(),
+    output: staffingSettingViewSchema,
   },
   updateStaffingSetting: {
     input: staffingSettingSchema,

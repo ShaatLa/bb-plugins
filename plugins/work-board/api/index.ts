@@ -1082,7 +1082,7 @@ export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
   structured = createStructuredStore(bb, store),
-): PluginRpcHandlers<typeof tasksRpcContract> {
+): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "activateStaffingV2"> {
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
   const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
@@ -2187,5 +2187,7 @@ export function registerTasksApi(
   bb: BbPluginApi,
   store: TasksApiStore,
 ): void {
-  bb.rpc.register(tasksRpcContract, registerHandlers(bb, store));
+  // Staffing registers this method with the verified RPC caller context.
+  const { activateStaffingV2: _activation, ...domainContract } = tasksRpcContract;
+  bb.rpc.register(domainContract, registerHandlers(bb, store));
 }
