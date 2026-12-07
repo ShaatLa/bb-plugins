@@ -3324,3 +3324,57 @@ it('keeps Background updates open and the grouped message offset unchanged when 
     expect(afterOffset).toBe(beforeOffset);
   } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); localStorage.removeItem('bb-plugin-answers:open-groups'); }
 });
+
+it('keeps an open Background updates group open and the anchored card inside it unchanged when the card below folds into the group', async () => {
+  const observers: (() => void)[] = [];
+  vi.stubGlobal('ResizeObserver', class { constructor(private callback: () => void) { observers.push(() => this.callback()); } observe() {} disconnect() {} });
+  const tops = new WeakMap<Element, number>();
+  localStorage.setItem('bb-plugin-answers:open-groups', JSON.stringify(['upd_one']));
+  let items: any[] = [
+    { ...base, id: 'upd_three', kind: 'update', question: '', questionSeq: null, answer: 'Third update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 3, updatedAt: 3 },
+    { ...base, id: 'upd_two', kind: 'update', question: '', questionSeq: null, answer: 'Second update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 2, updatedAt: 2 },
+    { ...base, id: 'upd_one', kind: 'update', question: '', questionSeq: null, answer: 'First update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 1, updatedAt: 1 },
+  ];
+  const spies = [
+    vi.spyOn(HTMLElement.prototype, 'clientHeight', 'get').mockReturnValue(800),
+    vi.spyOn(HTMLElement.prototype, 'clientWidth', 'get').mockReturnValue(400),
+    vi.spyOn(HTMLElement.prototype, 'scrollHeight', 'get').mockReturnValue(2500),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'get').mockImplementation(function (this: HTMLElement) { return tops.get(this) ?? 0; }),
+    vi.spyOn(HTMLElement.prototype, 'scrollTop', 'set').mockImplementation(function (this: HTMLElement, value: number) { tops.set(this, value); }),
+    vi.spyOn(HTMLElement.prototype, 'getBoundingClientRect').mockImplementation(function (this: HTMLElement) {
+      const scroll = tops.get(document.querySelector('[aria-label=History]')?.closest('.overflow-auto')!) ?? 0;
+      if (this.classList?.contains('overflow-auto')) return { top: 0, bottom: 800, left: 0, right: 400, width: 400, height: 800 } as DOMRect;
+      if (this.dataset.itemId === 'upd_one') { const top = -1000 + (1695 - scroll); return { top, bottom: top + 500, left: 0, right: 400, width: 400, height: 500 } as DOMRect; }
+      if (this.dataset.itemId === 'upd_two') { const top = -763 + (1695 - scroll); return { top, bottom: top + 963, left: 0, right: 400, width: 400, height: 963 } as DOMRect; }
+      if (this.dataset.historyIds?.includes('upd_one')) { const top = -1048 + (1695 - scroll); return { top, bottom: top + 1248, left: 0, right: 400, width: 400, height: 1248 } as DOMRect; }
+      return { top: 0, bottom: 0, left: 0, right: 0, width: 0, height: 0 } as DOMRect;
+    }),
+  ];
+  try {
+    const { slot, recipients } = setup({ list: () => ({ items, nextCursor: null }) });
+    fireEvent.click(await recipients.findByRole('option'));
+    const toggle = await slot.findByRole('button', { name: '2 background updates' });
+    fireEvent.click(toggle);
+    expect(toggle.getAttribute('aria-expanded')).toBe('true');
+    const view = document.querySelector('[aria-label=History]')!.closest('.overflow-auto') as HTMLElement;
+    fireEvent.wheel(view);
+    tops.set(view, 1695); // 2500 - 800 - 5 = 1695 (5px above bottom)
+    fireEvent.scroll(view);
+    await new Promise(resolve => setTimeout(resolve, 30));
+    const beforeOffset = document.querySelector('[data-item-id="upd_two"]')!.getBoundingClientRect().top - view.getBoundingClientRect().top;
+    expect(beforeOffset).toBe(-763);
+
+    // Fourth update arrives, folding upd_three into the open group while upd_two is the top visible card.
+    items = [
+      { ...base, id: 'upd_four', kind: 'update', question: '', questionSeq: null, answer: 'Fourth update', answerSeq: null, answerSource: null, readAt: 1, createdAt: 4, updatedAt: 4 },
+      ...items,
+    ];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    const nextToggle = await slot.findByRole('button', { name: '3 background updates' });
+    expect(nextToggle.getAttribute('aria-expanded')).toBe('true');
+    act(() => observers.forEach(run => run()));
+    const afterOffset = document.querySelector('[data-item-id="upd_two"]')!.getBoundingClientRect().top - view.getBoundingClientRect().top;
+    expect(afterOffset).toBe(beforeOffset);
+    expect(tops.get(view)).toBe(1695);
+  } finally { spies.forEach(spy => spy.mockRestore()); vi.unstubAllGlobals(); localStorage.removeItem('bb-plugin-answers:open-groups'); }
+});
