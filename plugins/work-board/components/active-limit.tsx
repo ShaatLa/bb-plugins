@@ -78,6 +78,7 @@ export function ActiveLimitMenu({ projectId }: { projectId: string }) {
         <span className="whitespace-nowrap text-xs text-muted-foreground">Active cards</span>
         <PopoverTrigger asChild>
           <Button type="button" size="sm" variant="outline" aria-label={`Active cards: ${summary(data)}${pending}`}
+            data-state={data.overLimit ? "warning" : undefined}
             className={cn("h-6 min-w-11 gap-1.5 whitespace-nowrap rounded-md px-2 text-xs font-normal shadow-none", data.overLimit && "border-warning text-warning hover:text-warning")}>
             <span>{data.count}{data.limit === null ? "" : ` of ${data.limit}`}{pending}</span>
             <Icon name="ChevronDown" className={cn("size-3 shrink-0", !data.overLimit && "text-muted-foreground")} />

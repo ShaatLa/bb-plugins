@@ -15,8 +15,9 @@ it("reads Scheduled with the time today, and the date when it is not today", () 
 
 it("shows a launch problem in the warning color and nothing for a launched start", () => {
   render(<><ScheduleChip start={{ ...base, state: "refused", at: "2026-11-29T02:00:00.000Z", error: "over pace" }} /><ScheduleChip start={{ ...base, state: "unknown", at: "2026-11-29T02:00:00.000Z" }} /><ScheduleChip start={{ ...base, state: "launched", at: "2026-11-29T02:00:00.000Z", threadId: "thr_launched" }} /></>);
-  expect(screen.getByText("Start refused").parentElement?.className).toContain("text-warning");
-  expect(screen.getByText("Start refused").parentElement?.getAttribute("title")).toContain("over pace");
-  expect(screen.getByText("Start unknown")).toBeTruthy();
+  const refused = document.querySelector('[data-schedule-state="refused"]')!;
+  expect(refused.getAttribute("data-state")).toBe("warning");
+  expect(refused.getAttribute("title")).toContain("over pace");
+  expect(document.querySelector('[data-schedule-state="unknown"]')?.textContent).toMatch(/unknown/i);
   expect(document.querySelectorAll("[data-schedule-state]")).toHaveLength(2);
 });

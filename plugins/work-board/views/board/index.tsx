@@ -176,10 +176,13 @@ function TaskCard({
   const labels = task.labelIds
     .map((labelId) => labelsById.get(labelId))
     .filter((label): label is Label => label !== undefined);
+  const isWaitingOnOwner = waitingOnOwner(task, questionCounts?.get(task.id) ?? 0);
   return (
     <div
       ref={cardRef}
       data-task-key={task.key}
+      aria-current={highlighted ? "true" : undefined}
+      data-state={isWaitingOnOwner ? "warning" : undefined}
       title={task.title}
       onPointerDown={onPointerDown}
       onClick={onClick}
@@ -188,7 +191,7 @@ function TaskCard({
         ghost ? "rotate-2 shadow-md" : "cursor-pointer hover:border-input",
         dragging && "opacity-40",
         highlighted && "ring-1 ring-primary/60",
-        waitingOnOwner(task, questionCounts?.get(task.id) ?? 0) && "border-l-[3px] border-l-warning",
+        isWaitingOnOwner && "border-l-[3px] border-l-warning",
       )}
     >
       <div className="touch-none">

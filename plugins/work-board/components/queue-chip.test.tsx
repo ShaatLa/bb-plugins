@@ -22,7 +22,7 @@ it("uses the new executor name when the queue changes", async () => {
 it("shows a start-queue card as Start #N with its waiting reason in the tooltip, and no thread", () => {
   render(<QueueChip queue={{ kind: "start", threadId: null, position: 2, waiting: { reason: "behind_head", detail: "waiting behind EXA-1" } }} />);
   const chip = screen.getByText("Start #2");
-  expect(chip.parentElement!.title).toBe("waiting behind EXA-1");
+  expect(chip.closest("[title]")?.getAttribute("title")).toBe("waiting behind EXA-1");
   expect(screen.queryByText(/Queue of/)).toBeNull();
 });
 

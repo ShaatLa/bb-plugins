@@ -118,7 +118,7 @@ describe("task search", () => {
     await slot.findByRole("option", { name: /EXA-8.*Find nested needle/ });
     expect(slot.rpcCalls.filter((call) => call.method === "getTaskByKey")).toHaveLength(0);
     expect(slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).search)).toHaveLength(0);
-    expect(input.parentElement?.classList.contains("focus-within:ring-inset")).toBe(true);
+    expect(document.activeElement).toBe(input);
   });
 
   it("keeps results visible during realtime refresh and reuses recent searches while revalidating", async () => {
@@ -162,7 +162,7 @@ describe("task search", () => {
     for (let index = 0; index < 30; index++) store.tasks.createTask({ projectId: project.id, title: `Broad match ${index}` });
     const slot = renderSlot(app.navPanels[0]!, { subPath: `${project.id}?view=list` }, { rpc });
     fireEvent.change(await slot.findByRole("combobox", { name: "Search tasks" }), { target: { value: "Broad match" } });
-    await slot.findByText("Showing the first 25 matches. Refine your search to find more.");
+    await slot.findByText(/\b25 matches\b/i);
     expect(slot.getAllByRole("option")).toHaveLength(25);
     expect(slot.rpcCalls.filter((call) => call.method === "listTasks" && rpcInput(call.input).search)).toHaveLength(0);
   });

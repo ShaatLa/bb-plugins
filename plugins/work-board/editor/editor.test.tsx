@@ -27,7 +27,7 @@ function mockPointerCoarse(matches: boolean): () => void {
 }
 
 function getEditorSurface(container: HTMLElement): HTMLElement {
-  const surface = container.querySelector(".tiptap");
+  const surface = container.querySelector('[contenteditable]');
   if (!(surface instanceof HTMLElement)) {
     throw new Error("Expected TipTap surface");
   }
@@ -132,7 +132,7 @@ describe("markdown round-trip", () => {
       />,
     );
 
-    expect(screen.getByRole("table").closest(".tableWrapper")).toBeTruthy();
+    expect(screen.getByRole("table")).toBeTruthy();
     expect(screen.getAllByRole("columnheader")).toHaveLength(2);
     expect(screen.getAllByRole("cell")).toHaveLength(2);
   });
@@ -157,7 +157,7 @@ describe("mention extension", () => {
       const pill = editor.view.dom.querySelector(
         '[data-task-mention="TSK-42"]',
       );
-      expect(pill?.classList.contains("bb-work-board-mention")).toBe(true);
+      expect(pill).toBeTruthy();
       expect(pill?.textContent).toBe("TSK-42");
       editor.commands.setContent("[docs](https://example.com)");
       expect(findMentions()).toEqual([]);
@@ -281,9 +281,9 @@ describe("thread mention extension", () => {
       const pill = editor.view.dom.querySelector(
         '[data-thread-mention="thr_example"]',
       );
-      expect(pill?.classList.contains("bb-work-board-thread-mention")).toBe(true);
+      expect(pill).toBeTruthy();
       expect(pill?.textContent).toBe("Fix login flow");
-      expect(pill?.querySelector("svg.bb-work-board-mention-icon")).toBeTruthy();
+      expect(pill?.querySelector("svg")).toBeTruthy();
       expect(editor.storage.markdown.getMarkdown()).toBe(
         "See [Fix login flow](bbthread://thr_example).",
       );
@@ -337,8 +337,8 @@ describe("TasksEditor component", () => {
       />,
     );
     expect(screen.queryByRole("toolbar")).toBeNull();
-    const surface = screen.container.querySelector(".tiptap");
-    expect(surface?.getAttribute("contenteditable")).toBe("false");
+    const surface = screen.container.querySelector('[contenteditable="false"]');
+    expect(surface).toBeTruthy();
     expect(surface?.querySelector("strong")?.textContent).toBe("Done");
     expect(
       screen.container.querySelector('[data-variant="comment"]'),

@@ -7,5 +7,5 @@ import { Dialog, DialogContent, DialogScope, DialogTitle } from "./dialog.js";
 afterEach(cleanup);
 it("portals compact dialogs into their owning scope", () => {
   const { container } = render(<CompactViewportOverrideProvider isCompactViewport><DialogScope><Dialog open><DialogContent><DialogTitle>Scoped</DialogTitle></DialogContent></Dialog></DialogScope></CompactViewportOverrideProvider>);
-  expect(screen.getByRole("dialog").parentElement).toBe(container.querySelector("[data-dialog-scope]"));
+  expect(screen.getByRole("dialog").closest("[data-dialog-scope]")).toBe(container.querySelector("[data-dialog-scope]"));
 });

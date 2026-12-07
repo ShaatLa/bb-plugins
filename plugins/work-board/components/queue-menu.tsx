@@ -73,8 +73,12 @@ export function QueueMenu({ projectId }: { projectId: string }) {
       {!query.error && !queues.length ? <p role="status" className="px-2 py-1 text-sm text-muted-foreground">{query.data === undefined ? "Loading queue…" : "Queue is empty"}</p> : null}
       {queues.map((queue) => { const owner = queue.threadId ?? "start"; return <section key={owner} className="mb-2 text-xs">
         {queue.threadId ? <QueueHeading threadId={queue.threadId} working={states[queue.threadId]} /> : <div className="font-medium">Start queue</div>}
-        {queue.entries.map((entry, index) => <div key={entry.taskId} draggable className={`relative flex items-center gap-2 py-1 ${drag?.taskId === entry.taskId && drag.threadId === owner ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ threadId: owner, taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (drag?.threadId !== owner || drag.taskId === entry.taskId) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag?.threadId === owner && drag.taskId !== entry.taskId) void act(owner, () => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
-          {over?.taskId === entry.taskId && drag?.threadId === owner ? <span aria-hidden className={`absolute inset-x-0 h-0.5 bg-primary ${over.edge === "top" ? "top-0" : "bottom-0"}`} /> : null}
+        {queue.entries.map((entry, index) => {
+          const isDragging = drag?.taskId === entry.taskId && drag.threadId === owner;
+          const dropEdge = over?.taskId === entry.taskId && drag?.threadId === owner ? over.edge : null;
+          const dragState = isDragging ? "dragging" : dropEdge === "top" ? "drop-before" : dropEdge === "bottom" ? "drop-after" : undefined;
+          return <div key={entry.taskId} draggable data-state={dragState} className={`relative flex items-center gap-2 py-1 ${isDragging ? "opacity-50" : ""}`} onDragStart={(event) => { event.dataTransfer.effectAllowed = "move"; setDrag({ threadId: owner, taskId: entry.taskId, position: entry.position }); }} onDragEnd={() => { setDrag(null); setOver(null); }} onDragOver={(event) => { if (drag?.threadId !== owner || drag.taskId === entry.taskId) { setOver(null); return; } event.preventDefault(); setOver({ taskId: entry.taskId, edge: drag.position > entry.position ? "top" : "bottom" }); }} onDrop={(event) => { event.preventDefault(); if (drag?.threadId === owner && drag.taskId !== entry.taskId) void act(owner, () => rpc.call("queueMove", { taskId: drag.taskId, position: entry.position, actor: "owner" })); setDrag(null); setOver(null); }}>
+          {dropEdge ? <span aria-hidden className={`absolute inset-x-0 h-0.5 bg-primary ${dropEdge === "top" ? "top-0" : "bottom-0"}`} /> : null}
           <span className="grid size-6 shrink-0 place-items-center tabular-nums">{entry.position === 1 && queue.kind !== "start" ? <Icon name="Play" className="size-4" /> : entry.position}</span>
           <DropdownMenuItem data-task-id={entry.taskId} aria-keyshortcuts="Alt+ArrowUp Alt+ArrowDown Delete" className="min-w-0 flex-1 whitespace-normal text-left max-md:hover:bg-state-hover" onSelect={() => navigation.go({ kind: "task", taskKey: entry.key })} onKeyDown={(event) => {
             const move = event.altKey && (event.key === "ArrowUp" || event.key === "ArrowDown");
@@ -101,7 +105,7 @@ export function QueueMenu({ projectId }: { projectId: string }) {
             </div>
           </DropdownMenuItem>
           <button type="button" tabIndex={-1} className="grid size-6 shrink-0 place-items-center" aria-label={`Remove ${entry.key} from the queue`} onClick={() => void act(owner, () => rpc.call("queueRemove", { taskId: entry.taskId, actor: "owner" }))}><Icon name="Trash2" className="size-3.5" /></button>
-        </div>)}
+        </div>; })}
         {error?.threadId === owner ? <p role="alert" className="text-destructive">{error.message}</p> : null}
       </section>; })}
     </DropdownMenuContent>

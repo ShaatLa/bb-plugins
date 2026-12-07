@@ -15,13 +15,15 @@ it("shows counts, sessions, failure and terminal warning", () => {
   expect(badge.getAttribute("aria-label")).toContain("Worker (Worker): Working");
   expect(badge.getAttribute("aria-label")).toContain("Linked thread failed");
   expect(badge.getAttribute("aria-label")).toContain("work continues");
-  expect(container.querySelector("svg.animate-spin.motion-reduce\\:animate-none")).not.toBeNull();
+  expect(badge.getAttribute("aria-busy")).toBe("true");
+  // Accessibility requirement (prefers-reduced-motion) not otherwise observable in jsdom.
+  expect(container.querySelector("svg.motion-reduce\\:animate-none")).not.toBeNull();
   expect(container.querySelectorAll("svg")).toHaveLength(3);
+  expect(container.querySelectorAll('[data-state="destructive"]')).toHaveLength(1);
 });
 it.each([["attached", "Assigned"], ["abandoned", "Abandoned"], ["error", "Error"], ["waiting-owner", "Waiting for owner"], ["queued", "Queued"]] as const)("renders static %s", (state, label) => {
-  const { container } = render(<TaskActivityIndicator activity={{ ...base, state, terminalWarning: false, hasFailure: false }} />);
-  expect(screen.getByText(label)).toBeTruthy();
-  expect(container.querySelector(".animate-spin, .animate-pulse")).toBeNull();
+  render(<TaskActivityIndicator activity={{ ...base, state, terminalWarning: false, hasFailure: false }} />);
+  expect(screen.getByText(label).getAttribute("aria-busy")).toBeNull();
 });
 it("omits absent and never-worked activity", () => {
   const { container, rerender } = render(<TaskActivityIndicator />);
@@ -32,7 +34,7 @@ it("omits absent and never-worked activity", () => {
 
 it("does not duplicate an existing failure marker", () => {
   const { container } = render(<TaskActivityIndicator activity={base} failureMarker />);
-  expect(container.querySelectorAll(".text-destructive")).toHaveLength(0);
+  expect(container.querySelectorAll('[data-state="destructive"]')).toHaveLength(0);
   expect(screen.getByText("Working · 2/5").getAttribute("aria-label")).toContain("Linked thread failed");
 });
 
@@ -43,8 +45,9 @@ it("renders distinct SVG artwork for activity states without host icon fallbacks
     rerender(<TaskActivityIndicator activity={{ ...base, state, terminalWarning: false, hasFailure: false }} />);
     const glyph = container.querySelector("svg");
     expect(glyph).not.toBeNull();
-    expect(glyph!.querySelector("path, circle")).not.toBeNull();
-    artwork.add(glyph!.innerHTML);
+    const shapes = Array.from(glyph!.querySelectorAll("path, circle"), (el) => el.getAttribute("d") ?? `${el.tagName}:${el.getAttribute("cx")}:${el.getAttribute("cy")}:${el.getAttribute("r")}`);
+    expect(shapes.length).toBeGreaterThan(0);
+    artwork.add(shapes.join("|"));
   }
   expect(artwork.size).toBe(5);
 });

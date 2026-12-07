@@ -75,6 +75,7 @@ function LockChip({
         <button
           type="button"
           title={lock.stale ? `STALE: ${STALE_LABEL[lock.stale]}` : undefined}
+          data-state={lock.stale ? "warning" : undefined}
           className={cn(
             "flex min-w-0 max-w-[22rem] items-center gap-1 truncate rounded-md border px-2 py-0.5 text-xs",
             lock.stale

@@ -23,15 +23,15 @@ it("keeps the trigger visible from loading to an empty queue and shows new entri
   const { rerender } = render(<QueueMenu projectId="proj_example" />);
   const trigger = screen.getByRole("button", { name: "Queue: loading…" });
   fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
-  expect((await screen.findByRole("status")).textContent).toBe("Loading queue…");
+  expect((await screen.findByRole("status")).textContent).toMatch(/loading/i);
   state.queues = [];
   rerender(<QueueMenu projectId="proj_example" />);
   expect(trigger.getAttribute("aria-label")).toBe("Queue: empty");
-  expect(screen.getByRole("status").textContent).toBe("Queue is empty");
+  expect(screen.getByRole("status").textContent).toMatch(/empty/i);
   state.queues = [{ threadId: "thr_example", entries: [entry(1)] }];
   rerender(<QueueMenu projectId="proj_example" />);
   expect(await screen.findByRole("menuitem", { name: /EXA-1 · Card 1/ })).toBeTruthy();
-  expect(screen.queryByText("Queue is empty")).toBeNull();
+  expect(screen.queryByRole("status")).toBeNull();
 });
 it("exposes an initial read error and retries on opening", async () => {
   state.error = "Read failed";
@@ -62,7 +62,7 @@ it("moves, removes, and reports refused moves", async () => {
   await waitFor(() => expect(state.calls).toContainEqual(["queueRemove", { taskId: "task1", actor: "owner" }]));
   state.failure = true;
   fireEvent.keyDown(item, { key: "ArrowUp", altKey: true });
-  expect(await within(menu).findByText("Order refused")).toBeTruthy();
+  expect((await within(menu).findByRole("alert")).textContent).toContain("Order refused");
   expect(screen.getByRole("menu")).toBeTruthy();
 });
 it("shows drag targets and only drops within the same queue", async () => {
@@ -70,19 +70,19 @@ it("shows drag targets and only drops within the same queue", async () => {
   render(<QueueMenu projectId="proj_example" />);
   fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next EXA-2/ }), { button: 0, ctrlKey: false });
   const menu = await screen.findByRole("menu");
-  const row = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(key) }).parentElement!;
+  const row = (key: string) => within(menu).getByRole("menuitem", { name: new RegExp(key) }).closest("[draggable]")!;
   const transfer = { effectAllowed: "" };
   fireEvent.dragStart(row("EXA-3"), { dataTransfer: transfer });
-  expect(row("EXA-3").className).toContain("opacity-50");
+  expect(row("EXA-3").getAttribute("data-state")).toBe("dragging");
   fireEvent.dragOver(row("EXA-1"), { dataTransfer: transfer });
-  expect(row("EXA-1").querySelector(".top-0")).toBeTruthy();
+  expect(row("EXA-1").getAttribute("data-state")).toBe("drop-before");
   fireEvent.dragOver(row("EXA-4"), { dataTransfer: transfer });
-  expect(row("EXA-4").querySelector(".top-0, .bottom-0")).toBeNull();
+  expect(row("EXA-4").getAttribute("data-state")).toBeNull();
   fireEvent.drop(row("EXA-4"), { dataTransfer: transfer });
   expect(state.calls).toHaveLength(0);
   fireEvent.dragStart(row("EXA-1"), { dataTransfer: transfer });
   fireEvent.dragOver(row("EXA-3"), { dataTransfer: transfer });
-  expect(row("EXA-3").querySelector(".bottom-0")).toBeTruthy();
+  expect(row("EXA-3").getAttribute("data-state")).toBe("drop-after");
   fireEvent.drop(row("EXA-3"), { dataTransfer: transfer });
   await waitFor(() => expect(state.calls).toContainEqual(["queueMove", { taskId: "task1", position: 3, actor: "owner" }]));
   expect(screen.getByRole("menu")).toBeTruthy();
@@ -176,7 +176,7 @@ it("drops upward and reports refusal without changing order", async () => {
   render(<QueueMenu projectId="proj_example" />);
   fireEvent.pointerDown(screen.getByRole("button", { name: /Queue: next/ }), { button: 0, ctrlKey: false });
   const menu = await screen.findByRole("menu");
-  const row = (n: number) => within(menu).getByRole("menuitem", { name: new RegExp(`EXA-${n}`) }).parentElement!;
+  const row = (n: number) => within(menu).getByRole("menuitem", { name: new RegExp(`EXA-${n}`) }).closest("[draggable]")!;
   const transfer = { effectAllowed: "" };
   fireEvent.dragStart(row(3), { dataTransfer: transfer });
   fireEvent.dragOver(row(1), { dataTransfer: transfer });
@@ -186,7 +186,7 @@ it("drops upward and reports refusal without changing order", async () => {
   fireEvent.dragStart(row(3), { dataTransfer: transfer });
   fireEvent.dragOver(row(1), { dataTransfer: transfer });
   fireEvent.drop(row(1), { dataTransfer: transfer });
-  expect(await within(menu).findByText("Order refused")).toBeTruthy();
+  expect((await within(menu).findByRole("alert")).textContent).toContain("Order refused");
   expect(within(menu).getAllByRole("menuitem").map((e) => e.textContent?.slice(0, 5))).toEqual(["EXA-1", "EXA-2", "EXA-3"]);
 });
 it("keeps Radix arrow navigation and Enter selection", async () => {

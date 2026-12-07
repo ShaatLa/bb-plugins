@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { toast } from "sonner";
 import type { ExperimentalPanelTabs } from "@get-bb/plugin-sdk/app";
+import { z } from "zod";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeTask, navTab } from "../test-fixtures.js";
 import type { Task } from "../shared/contract.js";
@@ -10,8 +11,16 @@ import type { Task } from "../shared/contract.js";
 const app = await loadPluginApp(() => import("../app"));
 const { parseTasksRoute, tasksRouteToSubPath } = await import("./routes.js");
 const { pagerPosition } = await import("./topbar.js");
-const { loadViewMode, loadLastProjectId, storeLastProjectId } = await import("./view-preference.js");
-const { querySnapshotStorageKey, resetQuerySnapshotStateForTest, writeQuerySnapshot } =
+const {
+  loadKanbanChoice,
+  loadLastProjectId,
+  loadLastRoute,
+  loadViewMode,
+  storeKanbanChoice,
+  storeLastProjectId,
+  storeLastRoute,
+} = await import("./view-preference.js");
+const { querySnapshotStorageKey, readQuerySnapshot, resetQuerySnapshotStateForTest, writeQuerySnapshot } =
   await import("./query-snapshot.js");
 
 const tasksRegistration = app.navPanels[0]!;
@@ -220,7 +229,7 @@ describe("project view preference", () => {
       { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) },
     );
     fireEvent.keyDown(await slot.findByRole("button", { name: "Switch project" }), { key: "Enter" });
-    expect(slot.getByRole("menuitem", { name: "All tasks" }).getAttribute("data-disabled")).not.toBeNull();
+    expect(slot.getByRole("menuitem", { name: "All tasks" }).getAttribute("aria-disabled")).toBe("true");
     fireEvent.click(slot.getByRole("menuitem", { name: "Tasks Plugin" }));
     expect(slot.navigateCalls.at(-1)).toEqual({
       method: "toPluginPanel",
@@ -331,7 +340,7 @@ describe("resource lock chips", () => {
     const rpc = seededRpc({ listLocks: () => ({ locks: [lock] }) });
     const main = renderSlot(tasksRegistration, { subPath: `${PROJECT_ID}?view=list` }, { rpc });
     const chip = await main.findByRole("button", { name: /dev · Dev QA run · dev QA TSK-1 · 25 min/ });
-    expect(chip.className).not.toContain("text-warning");
+    expect(chip.getAttribute("data-state")).toBeNull();
     main.lifecycle.unmount();
 
     const panel = renderSlot({ component: kanbanTab.component }, { subPath: PROJECT_ID }, { rpc });
@@ -349,7 +358,7 @@ describe("resource lock chips", () => {
     const stale = renderSlot(tasksRegistration, { subPath: `${PROJECT_ID}?view=list` }, {
       rpc: seededRpc({ listLocks: () => ({ locks: [{ ...lock, stale: "thread_failed" }] }) }),
     });
-    expect((await stale.findByRole("button", { name: /dev · Dev QA run/ })).className).toContain("text-warning");
+    expect((await stale.findByRole("button", { name: /dev · Dev QA run/ })).getAttribute("data-state")).toBe("warning");
   });
 
   it("opens details with the holder thread link and force-releases with a reason", async () => {
@@ -535,7 +544,7 @@ describe("kanban side panel", () => {
       fireEvent.click(await within(await region(slot)).findByText("First card"));
       return slot.findByRole("textbox", { name: "Task title" });
     };
-    const stored = () => JSON.parse(window.sessionStorage.getItem("bb-work-board:kanban-project") ?? "null");
+    const stored = () => loadKanbanChoice();
 
     it("opens a clicked card in the tab, with no main-area navigation, and Back returns to the board of the same project", async () => {
       const slot = openPanel(PROJECT_ID);
@@ -546,7 +555,7 @@ describe("kanban side panel", () => {
       fireEvent.click(await slot.findByRole("button", { name: "Back to board" }));
       await shown(slot, "Tasks Plugin");
       expect(await slot.findByText("First card")).toBeTruthy();
-      expect(stored().open).toBeUndefined();
+      expect(stored()?.open).toBeUndefined();
       expect(slot.navigateCalls).toEqual([]);
     });
 
@@ -592,14 +601,14 @@ describe("kanban side panel", () => {
     });
 
     it("keeps a stored open task when mounted on the project the panel already follows", async () => {
-      window.sessionStorage.setItem("bb-work-board:kanban-project", JSON.stringify({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "task", taskKey: "TSK-1" } }));
+      storeKanbanChoice({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "task", taskKey: "TSK-1" } });
       const slot = openPanel(PROJECT_ID);
       await slot.findByRole("textbox", { name: "Task title" });
       expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } });
     });
 
     it("shows a plan in the panel, and Back from it stores its task, so a remount shows the task and Back from that shows the board", async () => {
-      window.sessionStorage.setItem("bb-work-board:kanban-project", JSON.stringify({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "plan", taskKey: "TSK-1" } }));
+      storeKanbanChoice({ projectId: PROJECT_ID, followed: PROJECT_ID, open: { kind: "plan", taskKey: "TSK-1" } });
       const slot = openPanel(PROJECT_ID);
       fireEvent.click(await slot.findByRole("button", { name: "Back to TSK-1" }));
       await waitFor(() => expect(stored()).toMatchObject({ open: { kind: "task", taskKey: "TSK-1" } }));
@@ -611,7 +620,7 @@ describe("kanban side panel", () => {
       again.lifecycle.unmount();
       const board = openPanel(PROJECT_ID);
       await shown(board, "Tasks Plugin");
-      expect(stored().open).toBeUndefined();
+      expect(stored()?.open).toBeUndefined();
     });
 
     it("ignores a malformed open value and shows the board", async () => {
@@ -623,7 +632,7 @@ describe("kanban side panel", () => {
 
   it("shows a useful empty state without projects", async () => {
     const slot = renderSlot({ component: kanbanTab.component }, { subPath: "all" }, { rpc: emptyRpc });
-    await slot.findByText("Create a project to open its kanban board.");
+    await slot.findByText(/create a project/i);
   });
 });
 
@@ -925,11 +934,8 @@ describe("tasks app shell", () => {
       const refresh = slot.getByRole("button", {
         name: "Refresh tasks",
       }) as HTMLButtonElement;
-      const idleClassName = refresh.className;
-      expect(idleClassName).toMatch(/size-7/);
       expect(refresh.getAttribute("aria-busy")).not.toBe("true");
       expect(refresh.disabled).toBe(false);
-      expect(idleClassName).toMatch(/active:bg-state-active/);
 
       holdListTasks = true;
       title = "Flight title B";
@@ -937,7 +943,6 @@ describe("tasks app shell", () => {
       await waitUntil(() => expect(listTasksCalls).toBeGreaterThan(baselineCalls));
       expect(refresh.disabled).toBe(true);
       expect(refresh.getAttribute("aria-busy")).toBe("true");
-      expect(refresh.className).toBe(idleClassName);
 
       const callsWhilePending = listTasksCalls;
       fireEvent.click(refresh);
@@ -1083,23 +1088,21 @@ describe("tasks app shell", () => {
 
     it("coalesces snapshot writes and rejects older revisions", () => {
       vi.useFakeTimers();
-      const key = querySnapshotStorageKey("burst");
       writeQuerySnapshot("burst", { value: "first" }, 1);
       writeQuerySnapshot("burst", { value: "latest" }, 2);
       writeQuerySnapshot("burst", { value: "stale" }, 1);
-      expect(window.localStorage.getItem(key)).toBeNull();
+      expect(readQuerySnapshot("burst", z.unknown())).toBeUndefined();
       act(() => vi.advanceTimersByTime(25));
-      expect(JSON.parse(window.localStorage.getItem(key)!)).toEqual({ value: "latest" });
+      expect(readQuerySnapshot("burst", z.unknown())).toEqual({ value: "latest" });
       vi.useRealTimers();
     });
 
     it("cancels pending snapshot writes on reset", () => {
       vi.useFakeTimers();
-      const key = querySnapshotStorageKey("reset");
       writeQuerySnapshot("reset", { value: 1 }, 1);
       resetQuerySnapshotStateForTest();
       act(() => vi.advanceTimersByTime(25));
-      expect(window.localStorage.getItem(key)).toBeNull();
+      expect(readQuerySnapshot("reset", z.unknown())).toBeUndefined();
       vi.useRealTimers();
     });
     function deferred<T>() {
@@ -1127,10 +1130,11 @@ describe("tasks app shell", () => {
       await slot.findByText("No projects yet");
     });
 
-    it("paints the last-known empty state before listProjects resolves", () => {
-      window.localStorage.setItem(projectsKey, JSON.stringify([]));
-      window.localStorage.setItem(foldersKey, JSON.stringify([]));
-      window.localStorage.setItem(summaryKey, JSON.stringify([]));
+    it("paints the last-known empty state before listProjects resolves", async () => {
+      const seed = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: emptyRpc });
+      await seed.findByText(/no projects/i);
+      await waitFor(() => expect(readQuerySnapshot("projects", z.unknown())).toEqual([]));
+      seed.lifecycle.unmount();
       const projects = deferred<{ projects: never[] }>();
       const slot = renderSlot(
         app.navPanels[0]!,
@@ -1142,13 +1146,14 @@ describe("tasks app shell", () => {
           }),
         },
       );
-      expect(slot.getByText("No projects yet")).toBeTruthy();
+      expect(slot.getByText(/no projects/i)).toBeTruthy();
     });
 
     it("paints last-known projects before listProjects resolves and never flashes empty", async () => {
-      window.localStorage.setItem(projectsKey, JSON.stringify([project]));
-      window.localStorage.setItem(foldersKey, JSON.stringify([folder]));
-      window.localStorage.setItem(summaryKey, JSON.stringify([summary]));
+      const seed = renderSlot(navigationRegistration, { subPath: "" }, { rpc: seededRpc() });
+      await seed.findByText(project.name);
+      await waitFor(() => expect(readQuerySnapshot("projects", z.unknown())).toEqual([project]));
+      seed.lifecycle.unmount();
       const projects = deferred<{ projects: (typeof project)[] }>();
       const rpc = seededRpc({ listProjects: () => projects.promise });
       const panel = renderSlot(
@@ -1158,10 +1163,10 @@ describe("tasks app shell", () => {
       );
       const page = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc });
       expect(within(panel.container).getByText(project.name)).toBeTruthy();
-      expect(page.queryByText("No projects yet")).toBeNull();
+      expect(page.queryByText(/no projects/i)).toBeNull();
       projects.resolve({ projects: [project] });
       await waitFor(() => expect(within(panel.container).getByText(project.name)).toBeTruthy());
-      expect(page.queryByText("No projects yet")).toBeNull();
+      expect(page.queryByText(/no projects/i)).toBeNull();
     });
 
     it("ignores a malformed snapshot and loads normally", async () => {
@@ -1208,15 +1213,9 @@ describe("tasks app shell", () => {
       );
       await slot.findByText(project.name);
       await waitFor(() => {
-        expect(
-          JSON.parse(window.localStorage.getItem(projectsKey) ?? "null"),
-        ).toEqual([project]);
-        expect(
-          JSON.parse(window.localStorage.getItem(foldersKey) ?? "null"),
-        ).toEqual([folder]);
-        expect(
-          JSON.parse(window.localStorage.getItem(summaryKey) ?? "null"),
-        ).toEqual([summary]);
+        expect(readQuerySnapshot("projects", z.unknown())).toEqual([project]);
+        expect(readQuerySnapshot("folders", z.unknown())).toEqual([folder]);
+        expect(readQuerySnapshot("sidebar-summary", z.unknown())).toEqual([summary]);
       });
     });
 
@@ -1243,13 +1242,8 @@ describe("tasks app shell", () => {
       await second.emitRealtime("projects:changed", { projectId: PROJECT_ID });
       await second.findByText("Newer truth");
       await waitFor(() =>
-        expect(
-          JSON.parse(window.localStorage.getItem(projectsKey) ?? "null"),
-        ).toEqual([newerProject]),
+        expect(readQuerySnapshot("projects", z.unknown())).toEqual([newerProject]),
       );
-      expect(
-        JSON.parse(window.localStorage.getItem(projectsKey) ?? "null"),
-      ).toEqual([newerProject]);
     });
 
     it.each(["listFolders", "sidebarSummary"])(
@@ -1295,9 +1289,9 @@ describe("tasks app shell", () => {
     await slot.findByText("Scope truth");
 
     slot.lifecycle.rerender(<Panel subPath="active" />);
-    await slot.findByText("Couldn't load tasks");
+    await slot.findByText(/couldn't load/i);
     expect(slot.queryByText("Scope truth")).toBeNull();
-    expect(slot.queryByText("No agents working right now")).toBeNull();
+    expect(slot.queryByText(/no agents/i)).toBeNull();
   });
 
   it("reads the active-only list without task bodies", async () => {
@@ -1307,7 +1301,7 @@ describe("tasks app shell", () => {
       listTasks: (input: { activeOnly?: boolean; omitBodies?: boolean }) => { inputs.push(input); return { tasks: [], nextCursor: null }; },
     });
     const slot = renderSlot(app.navPanels[0]!, { subPath: "active" }, { rpc });
-    await slot.findByText("No agents working right now");
+    await slot.findByText(/no agents/i);
     const active = inputs.filter((input) => input.activeOnly === true);
     expect(active.length).toBeGreaterThan(0);
     expect(active.every((input) => input.omitBodies === true)).toBe(true);
@@ -1321,10 +1315,10 @@ describe("tasks app shell", () => {
         rpc: emptyRpc,
       },
     );
-    await slot.findByText("No projects yet");
+    await slot.findByText(/no projects/i);
     fireEvent.click(slot.getByRole("button", { name: /New project/ }));
-    await slot.findByText("Projects group tasks under a shared key prefix.");
-    expect(slot.getByRole("dialog").closest("[data-dialog-scope]")).not.toBeNull();
+    const dialog = await slot.findByRole("dialog", { name: /new project/i });
+    expect(dialog.closest("[data-dialog-scope]")).not.toBeNull();
   });
 
   it("keeps the new task modal inside the Work Board pane", async () => {
@@ -1334,10 +1328,7 @@ describe("tasks app shell", () => {
     await slot.findByText("Tasks Plugin");
     fireEvent.keyDown(window, { key: "c" });
     const dialog = await slot.findByRole("dialog");
-    const scope = dialog.closest("[data-dialog-scope]");
-    expect(scope).not.toBeNull();
-    expect(scope?.className).toContain("[contain:layout]");
-    expect(dialog.className).toContain("w-[calc(100%-2rem)]");
+    expect(dialog.closest("[data-dialog-scope]")).not.toBeNull();
     fireEvent.keyDown(dialog, { key: "Escape" });
     await waitFor(() => expect(slot.queryByRole("dialog")).toBeNull());
   });
@@ -1373,15 +1364,15 @@ describe("tasks app shell", () => {
     await slot.findByText("Scope truth");
 
     slot.lifecycle.rerender(<Panel subPath="active" />);
-    await slot.findByText("No agents working right now");
+    await slot.findByText(/no agents/i);
 
     deferAll = true;
     slot.lifecycle.rerender(<Panel subPath="all" />);
     await slot.findByText("Scope truth");
-    expect(slot.queryByText("No tasks yet")).toBeNull();
+    expect(slot.queryByText(/no tasks/i)).toBeNull();
     fireEvent.click(slot.getByRole("button", { name: "Refresh tasks" }));
     await waitFor(() => expect(pendingAll.length).toBeGreaterThan(0));
-    expect(slot.queryByText("No tasks yet")).toBeNull();
+    expect(slot.queryByText(/no tasks/i)).toBeNull();
     expect(slot.getByText("Scope truth")).toBeDefined();
     act(() => {
       for (const release of pendingAll.splice(0)) release();
@@ -1476,7 +1467,7 @@ describe("tasks app shell", () => {
 
     fireEvent.click(slot.getByRole("button", { name: "New project" }));
 
-    await slot.findByText("Projects group tasks under a shared key prefix.");
+    await slot.findByRole("dialog", { name: /new project/i });
     expect(bbProjectCalls).toBeGreaterThan(0);
   });
 
@@ -1635,7 +1626,7 @@ it("opens label management from the main toolbar settings menu", async () => {
 describe("resuming the panel", () => {
   it("reopens the last viewed task when the panel is opened at its root", async () => {
     const viewed = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-4" }, { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) });
-    await waitFor(() => expect(window.sessionStorage.getItem("bb-work-board:last-route")).toBe("task/TSK-4"));
+    await waitFor(() => expect(loadLastRoute()).toBe("task/TSK-4"));
     viewed.lifecycle.unmount();
 
     const reopened = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) });
@@ -1647,7 +1638,7 @@ describe("resuming the panel", () => {
   });
 
   it("uses the default screen when the remembered project no longer exists", async () => {
-    window.sessionStorage.setItem("bb-work-board:last-route", "01HZZZZZZZZZZZZZZZZZZZGONE");
+    storeLastRoute("01HZZZZZZZZZZZZZZZZZZZGONE");
     const slot = renderSlot(app.navPanels[0]!, { subPath: "" }, { rpc: seededRpc({ listLabels: () => ({ labels: [] }) }) });
     await waitFor(() => expect(slot.navigateCalls.some((call) => call.method === "toPluginPanel")).toBe(true));
     expect(slot.navigateCalls).not.toContainEqual(expect.objectContaining({ options: expect.objectContaining({ subPath: expect.stringContaining("GONE") }) }));

@@ -83,7 +83,7 @@ describe("waiting question surfaces", () => {
       )!;
       expect(slot.queryByRole("button", { name: "Executor" })).toBeNull();
       expect(ownerCard.textContent).not.toContain("Waiting on you");
-      await waitFor(() => expect(ownerCard.className).toContain("border-l-warning"));
+      await waitFor(() => expect(ownerCard.getAttribute("data-state")).toBe("warning"));
       fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
       await waitFor(() =>
         expect(

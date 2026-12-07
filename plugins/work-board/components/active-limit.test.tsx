@@ -25,7 +25,7 @@ it("shows count, limit and pending starts, and opens an active card like the que
   expect(screen.getByText("Active cards")).toBeTruthy();
   const trigger = screen.getByRole("button", { name: "Active cards: 6 of 5 active (2 starting)" });
   expect(trigger.textContent).toBe("6 of 5 (2 starting)");
-  expect(trigger.classList.contains("text-warning")).toBe(true);
+  expect(trigger.getAttribute("data-state")).toBe("warning");
   fireEvent.click(trigger);
   const dialog = await screen.findByRole("dialog");
   expect(within(dialog).getByRole("spinbutton", { name: "Active card limit" })).toBeTruthy();
@@ -40,5 +40,5 @@ it("shows only the count when the limit is off", () => {
   render(<ActiveLimitMenu projectId="project_example" />);
   const trigger = screen.getByRole("button", { name: "Active cards: 6 active" });
   expect(trigger.textContent).toBe("6");
-  expect(trigger.classList.contains("text-warning")).toBe(false);
+  expect(trigger.getAttribute("data-state")).toBeNull();
 });

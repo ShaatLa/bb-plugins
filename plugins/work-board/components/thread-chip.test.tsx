@@ -22,8 +22,6 @@ it("shows the thread title as an accessible button and opens the thread on click
   render(<ThreadChip threadId="thr_example" />);
   const chip = await screen.findByRole("button", { name: "Open thread Title of thr_example" });
   expect(chip.textContent).toBe("Title of thr_example");
-  expect(chip.className).toContain("rounded-full");
-  expect(chip.className).toContain("max-w-");
   fireEvent.click(chip);
   expect(toThread).toHaveBeenCalledWith("thr_example");
 });

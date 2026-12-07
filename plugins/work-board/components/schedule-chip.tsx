@@ -19,5 +19,5 @@ export function ScheduleChip({ start }: { start?: CardScheduledStart }) {
   const text = start ? scheduleChipText(start) : null;
   if (!start || !text) return null;
   const problem = start.state === "refused" || start.state === "unknown";
-  return <span data-schedule-state={start.state} className={`inline-flex max-w-full items-center rounded-full border px-1.5 py-0.5 text-2xs ${problem ? "border-warning/60 text-warning" : "border-border text-muted-foreground"}`} title={scheduleChipTitle(start)}><span className="truncate">{text}</span></span>;
+  return <span data-schedule-state={start.state} data-state={problem ? "warning" : undefined} className={`inline-flex max-w-full items-center rounded-full border px-1.5 py-0.5 text-2xs ${problem ? "border-warning/60 text-warning" : "border-border text-muted-foreground"}`} title={scheduleChipTitle(start)}><span className="truncate">{text}</span></span>;
 }

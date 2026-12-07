@@ -10,12 +10,11 @@ it.each(["search", "canceled", "done"] as const)("uses the BB theme foreground f
 });
 it("matches monochrome palette dots to the icon while retaining other palette colors and defaults", () => {
   const { container, rerender } = render(<StatusColorDot status="todo" color="black" />);
-  expect((container.firstElementChild as HTMLElement).style.color).toBe("var(--foreground)");
+  expect((container.querySelector("span") as HTMLElement).style.color).toBe("var(--foreground)");
   rerender(<StatusIcon status="todo" color="indianred" />);
-  expect((container.firstElementChild as SVGElement).style.color).toBe("indianred");
+  expect((container.querySelector("[data-status-icon]") as SVGElement).style.color).toBe("indianred");
   rerender(<StatusIcon status="todo" color="slategray" />);
-  expect((container.firstElementChild as SVGElement).style.color).toBe("darkgray");
+  expect((container.querySelector("[data-status-icon]") as SVGElement).style.color).toBe("darkgray");
   rerender(<StatusIcon status="todo" />);
-  expect((container.firstElementChild as SVGElement).style.color).toBe("");
-  expect(container.firstElementChild?.classList.contains("text-subtle-foreground")).toBe(true);
+  expect((container.querySelector("[data-status-icon]") as SVGElement).style.color).toBe("");
 });

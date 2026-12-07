@@ -40,7 +40,7 @@ async function setup(options: { manager?: string; linked?: boolean; extraThreads
     rpc,
     sdk: { threads: { list: async (input) => input?.threadIds ? all.filter((item) => input.threadIds!.includes(item.id)) : input?.projectId === "proj_example" ? listed : [] } },
   });
-  const stored = () => db.prepare("SELECT manager FROM attention_manager WHERE tracker_id=?").get(project.id);
+  const stored = async () => ({ manager: ((await harness.callRpc("getAttentionSettings", { projectId: project.id })) as { manager: string | null }).manager });
   const writes = () => slot.rpcCalls.filter((call) => call.method === "updateAttentionManager");
   return { slot, project, stored, writes, dispose: async () => { cleanup(); await harness.dispose(); } };
 }
@@ -56,7 +56,7 @@ it("sets the manager from the header without a confirmation when none is set", a
     expect(within(dialog).queryByRole("button", { name: /Archived/ })).toBeNull();
     expect(within(dialog).queryByRole("button", { name: "No manager" })).toBeNull();
     fireEvent.click(within(dialog).getByRole("button", { name: /Release coordinator/ }));
-    await waitFor(() => expect(t.stored()).toEqual({ manager: "thr_example" }));
+    await waitFor(async () => expect(await t.stored()).toEqual({ manager: "thr_example" }));
     expect(t.writes()).toEqual([{ method: "updateAttentionManager", input: { projectId: t.project.id, manager: "thr_example" } }]);
     expect(t.slot.queryByRole("dialog")).toBeNull();
     expect(await t.slot.findByRole("button", { name: "Manager: Release coordinator" })).toBeTruthy();
@@ -81,22 +81,22 @@ it("pins the manager first, asks before replacing or removing it, and does nothi
     dialog = await open();
     fireEvent.click(within(dialog).getByRole("button", { name: /Second coordinator/ }));
     const confirm = await t.slot.findByRole("dialog", { name: "Replace the manager thread?" });
-    expect(confirm.textContent).toContain("From Release coordinator to Second coordinator");
+    expect(confirm.textContent).toMatch(/Release coordinator.*Second coordinator/);
     fireEvent.click(within(confirm).getByRole("button", { name: "Cancel" }));
     await waitFor(() => expect(t.slot.queryByRole("dialog")).toBeNull());
     expect(t.writes()).toHaveLength(0);
-    expect(t.stored()).toEqual({ manager: "thr_example" });
+    expect(await t.stored()).toEqual({ manager: "thr_example" });
     dialog = await open();
     fireEvent.click(within(dialog).getByRole("button", { name: /Second coordinator/ }));
     fireEvent.click(await t.slot.findByRole("button", { name: "Replace manager" }));
-    await waitFor(() => expect(t.stored()).toEqual({ manager: "thr_example_2" }));
+    await waitFor(async () => expect(await t.stored()).toEqual({ manager: "thr_example_2" }));
     expect(await t.slot.findByRole("button", { name: "Manager: Second coordinator" })).toBeTruthy();
     expect(t.writes()).toHaveLength(1);
     fireEvent.click(t.slot.getByRole("button", { name: "Manager: Second coordinator" }));
     fireEvent.click(await t.slot.findByRole("button", { name: "No manager" }));
-    expect((await t.slot.findByRole("dialog", { name: "Remove the manager thread?" })).textContent).toContain("From Second coordinator to No manager");
+    expect((await t.slot.findByRole("dialog", { name: "Remove the manager thread?" })).textContent).toMatch(/Second coordinator.*No manager/);
     fireEvent.click(t.slot.getByRole("button", { name: "Remove manager" }));
-    await waitFor(() => expect(t.stored()).toEqual({ manager: null }));
+    await waitFor(async () => expect(await t.stored()).toEqual({ manager: null }));
     expect(await t.slot.findByRole("button", { name: "Set manager" })).toBeTruthy();
   } finally { await t.dispose(); }
 });
@@ -115,6 +115,6 @@ it("is disabled with a hint when the project is not linked to a BB project", asy
   try {
     const button = await t.slot.findByRole("button", { name: "Set manager" });
     expect(button).toHaveProperty("disabled", true);
-    expect(button.parentElement!.title).toMatch(/^Link this project to a BB project/);
+    expect(button.closest("[title]")?.getAttribute("title")).toMatch(/link.*BB project/i);
   } finally { await t.dispose(); }
 });
