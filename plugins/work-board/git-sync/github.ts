@@ -640,22 +640,33 @@ export function createGithubClient(options: {
             completedAt: value.status === "completed" ? value.updated_at ?? null : null,
             attempt: value.run_attempt,
           });
-          if (direct && direct.conclusion !== "cancelled")
+          const directFailed = direct !== undefined && state(direct) === "failed";
+          if (direct && direct.conclusion !== "cancelled" && !directFailed)
             return result(direct, false);
           for (const value of selected.slice(0, 20)) {
             if (
               value.head_sha === pr.merge_commit_sha ||
-              (direct && value.id <= direct.id)
+              (direct && value.id <= direct.id) ||
+              (directFailed && state(value) !== "passed")
             )
               continue;
-            const comparison = z
-              .object({ status: z.string() })
-              .parse(
-                await request(
-                  `/repos/${repo}/compare/${pr.merge_commit_sha}...${value.head_sha}`,
-                ),
-              );
-            if (["ahead", "identical"].includes(comparison.status))
+            let comparison: string;
+            try {
+              comparison = z
+                .object({ status: z.string() })
+                .parse(
+                  await request(
+                    `/repos/${repo}/compare/${pr.merge_commit_sha}...${value.head_sha}`,
+                  ),
+                ).status;
+            } catch (error) {
+              // An optional ancestry check must not hide a known failed run.
+              signal.throwIfAborted();
+              if (!directFailed || (error instanceof GithubError && error.status === 429))
+                throw error;
+              continue;
+            }
+            if (comparison === "ahead" || (!directFailed && comparison === "identical"))
               return result(value, true);
           }
           return direct ? result(direct, false) : empty;

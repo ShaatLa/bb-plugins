@@ -95,8 +95,8 @@ function setup() {
             runId: 88,
             sha: "b".repeat(40),
             url: "https://github.com/example/service/actions/runs/88",
-            superseded: false,
-            originalRunId: null,
+            superseded: true,
+            originalRunId: 87,
           },
         ],
       }),
@@ -1113,6 +1113,8 @@ it.each(["main", "side"])(
     await section.findByText(/merged · CI passing/);
     fireEvent.click(section.getByText("Checks (1)"));
     fireEvent.click(section.getByRole("link", { name: "Build" }));
+    expect(section.getByRole("link", { name: "run 88" }).closest("p")?.textContent)
+      .toContain("Deploy · passed · Superseded #87, covered by run 88");
     fireEvent.click(section.getByRole("link", { name: "run 88" }));
     expect(slot.navigateCalls).toContainEqual({
       method: "openUrl",

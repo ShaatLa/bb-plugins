@@ -292,10 +292,12 @@ function githubFixture(
     merged?: boolean;
     mergedAt?: string;
     compare?: string;
+    compareHttpStatus?: number;
     conclusion?: string;
     descendant?: boolean;
     push?: boolean;
     dispatchSha?: string;
+    dispatchRuns?: { id: number; head_sha: string; conclusion: string | null; status?: string }[];
     queued?: boolean;
     headSha?: string;
     baseSha?: string;
@@ -409,9 +411,10 @@ function githubFixture(
       };
       const event = url.searchParams.get("event");
       if (event === "workflow_dispatch") {
-        value = { workflow_runs: options.dispatchSha ? [{
-          ...base, event, id: 3, head_sha: options.dispatchSha, conclusion: "success",
-        }] : [] };
+        const dispatchRuns = options.dispatchRuns ?? (options.dispatchSha
+          ? [{ id: 3, head_sha: options.dispatchSha, conclusion: "success" }]
+          : []);
+        value = { workflow_runs: dispatchRuns.map((run) => ({ ...base, ...run, event })) };
       } else {
         value = {
           workflow_runs: options.push === false ? [] : [
@@ -429,8 +432,10 @@ function githubFixture(
           ],
         };
       }
-    } else if (url.pathname.includes("/compare/"))
+    } else if (url.pathname.includes("/compare/")) {
+      if (options.compareHttpStatus) return new Response("{}", { status: options.compareHttpStatus });
       value = { status: options.compare ?? "ahead" };
+    }
     return new Response(JSON.stringify(value), {
       status: 200,
       headers: { "Content-Type": "application/json" },
@@ -540,6 +545,60 @@ it.each([
     "GET /repos/example/service/actions/runs?event=workflow_dispatch&branch=trunk&per_page=100&page=1",
   );
 });
+
+it.each([
+  { descendant: "success", expected: "passed", compares: 1 },
+  { descendant: "failure", expected: "failed", compares: 0 },
+  { descendant: "cancelled", expected: "failed", compares: 0 },
+  { descendant: "success", compare: "diverged", expected: "failed", compares: 1 },
+  { descendant: "success", compareHttpStatus: 502, expected: "failed", compares: 1 },
+  { descendant: "success", direct: "success", expected: "passed", compares: 0 },
+  { descendant: "success", direct: null, expected: "pending", compares: 0 },
+])("compares only a passing descendant against a failed direct dispatch: %j", async ({
+  descendant, compare, compareHttpStatus, direct = "failure", expected, compares,
+}) => {
+  vi.useFakeTimers({ toFake: ["Date"] });
+  vi.setSystemTime(new Date("2026-10-25T13:00:00Z"));
+  const f = githubFixture({
+    merged: true, push: false, compare, compareHttpStatus,
+    dispatchRuns: [
+      { id: 2, head_sha: c, conclusion: descendant },
+      { id: 1, head_sha: b, conclusion: direct, status: direct === null ? "in_progress" : "completed" },
+    ],
+  });
+  const result = await f.client.snapshot(
+    "example/service", 42, gitSyncConfigSchema.parse({ postMergeWorkflows: ["Publish"] }),
+  );
+  const superseded = direct === "failure" && expected === "passed";
+  expect(result.coverage[0]).toMatchObject({
+    state: expected, runId: superseded ? 2 : 1, originalRunId: 1, superseded, sha: superseded ? c : b,
+  });
+  expect(f.requests.filter((path) => path.includes("/compare/"))).toHaveLength(compares);
+});
+
+it.each([{ newest: "failure", compares: 0 }, { newest: "success", compares: 20 }])(
+  "keeps the existing 20-run window across outcomes: %j",
+  async ({ newest, compares }) => {
+    vi.useFakeTimers({ toFake: ["Date"] });
+    vi.setSystemTime(new Date("2026-10-25T13:00:00Z"));
+    const f = githubFixture({
+      merged: true, push: false, compare: "diverged",
+      dispatchRuns: [
+        ...Array.from({ length: 20 }, (_, i) => ({
+          id: 22 - i, head_sha: (i + 1).toString(16).padStart(40, "0"), conclusion: newest,
+        })),
+        { id: 2, head_sha: c, conclusion: "success" },
+        { id: 1, head_sha: b, conclusion: "failure" },
+      ],
+    });
+    const result = await f.client.snapshot(
+      "example/service", 42, gitSyncConfigSchema.parse({ postMergeWorkflows: ["Publish"] }),
+    );
+    expect(result.coverage[0]).toMatchObject({ state: "failed", runId: 1, superseded: false });
+    expect(f.requests.filter((path) => path.includes("/compare/"))).toHaveLength(compares);
+    expect(f.requests).not.toContain(`GET /repos/example/service/compare/${b}...${c}`);
+  },
+);
 
 it.each([
   { compare: "diverged" },
