@@ -15,7 +15,6 @@ window.PointerEvent ??= window.MouseEvent as typeof PointerEvent;
 Element.prototype.setPointerCapture ??= () => {};
 
 const app = await loadPluginApp(() => import("../app"));
-const CONDITION_LINES = ["In progress · no working session", "In review · no open pull request, and none merged in the last 2 hours", "In testing · no open or merged pull request", "In review or In testing · Work Board cannot read the pull request from GitHub", "Any of these or Bugfix · a pull request closed without merging"];
 afterEach(() => { cleanup(); window.localStorage.clear(); });
 
 // The delivery controls sit in a disclosure whose summary shows the sender and any warning.
@@ -66,7 +65,7 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     fireEvent.click(within(section).getByRole("button", { name: "About the manager thread" }));
     expect((await within(document.body).findByText(/owner-only convention/)).textContent).toMatch(/owner-only convention/);
     expect(document.body.textContent).not.toMatch(/agents cannot/i);
-    expect(within(document.body).getByText(/closed without merging.*check.*exit code 2/i)).toBeTruthy();
+    expect(within(document.body).getByText(/closed without merging.*check.*exit code 2.*other stale states.*card's own session/i)).toBeTruthy();
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     expect(section.querySelector("details")!.open).toBe(false);
     // The header switch and the reason it cannot be turned on are visible while the disclosure is closed.
@@ -78,17 +77,23 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     expect(document.getElementById(noticesSwitch(section).getAttribute("aria-describedby")!)).toBe(hint);
     expect(noticesSwitch(section).closest("summary")).toBeNull();
     openDelivery(section);
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Off:/);
+    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Off:.*no notices/i);
     // The explanation sits behind the info button next to the switch: the conditions, then the edge rules.
     fireEvent.click(within(section).getByRole("button", { name: "About stale-status notices" }));
     const explanation = await within(document.body).findByTestId("attention-explanation");
-    expect([...explanation.querySelectorAll(":scope > ul:first-of-type > li")]).toHaveLength(CONDITION_LINES.length);
-    expect(explanation.textContent).toMatch(/ongoing epics/i);
+    const conditionItems = [...explanation.querySelectorAll(":scope > ul:first-of-type > li")].map((item) => item.textContent ?? "");
+    expect(conditionItems).toHaveLength(5);
+    expect(conditionItems[0]).toMatch(/In progress.*no working session/i);
+    expect(conditionItems[1]).toMatch(/In review.*no open pull request.*none merged/i);
+    expect(conditionItems[2]).toMatch(/In testing.*no open or merged pull request/i);
+    expect(conditionItems[3]).toMatch(/In review.*In testing.*cannot read.*pull request/i);
+    expect(conditionItems[4]).toMatch(/Bugfix.*closed without merging/i);
+    expect(explanation.textContent).toMatch(/ongoing epics.*skipped/i);
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     // The mode has no "Changed … from …" line, and a missing manager is a warning that names the cause.
     expect(section.textContent).not.toMatch(/Changed[^.]*from (off|live)/);
     const warning = await within(section).findByTestId("attention-manager-warning");
-    expect(warning.textContent).toMatch(/no manager/i);
+    expect(warning.textContent).toMatch(/no manager.*choose/i);
     // The warning sits in the disclosure summary, so it stays visible while the disclosure is closed.
     expect(warning.closest("summary")).not.toBeNull();
     fireEvent.click(section.querySelector("summary")!);
@@ -182,7 +187,7 @@ it("follows archive, unarchive and delete events of the manager in the open view
     thread.archivedAt = 1;
     await event("thread.archived");
     await deliver();
-    await waitFor(() => expect(warning()).toMatch(/archived/i));
+    await waitFor(() => expect(warning()).toMatch(/archived.*choose/i));
     thread.archivedAt = null;
     await event("thread.unarchived");
     await deliver();
@@ -190,7 +195,7 @@ it("follows archive, unarchive and delete events of the manager in the open view
     thread.failing = true;
     await event("thread.deleted");
     await deliver();
-    await waitFor(() => expect(warning()).toMatch(/deleted/i));
+    await waitFor(() => expect(warning()).toMatch(/deleted.*choose/i));
   } finally { cleanup(); await harness.dispose(); }
 });
 
@@ -211,7 +216,7 @@ it("shows On and Switching off with their copy, offers Send again only when the 
     const section = await settings.findByRole("region", { name: "Manager" });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("On"));
     openDelivery(section);
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^On:/);
+    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^On:.*manager/i);
     expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("true");
     expect(noticesSwitch(section)).toHaveProperty("disabled", false);
     // An unknown notice whose card is still stale and past its grace can be sent again.
@@ -227,7 +232,7 @@ it("shows On and Switching off with their copy, offers Send again only when the 
     db.prepare("UPDATE attention_modes SET requested_mode='shadow', requested_generation=2, transition_token='tok_example', transition_direction='to_shadow', transition_state='preparing' WHERE tracker_id=?").run(project.id);
     await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
     await waitFor(() => expect(within(section).getByTestId("attention-sender").textContent).toBe("Switching off"));
-    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Switching off:/);
+    expect(within(section).getByTestId("attention-mode").textContent).toMatch(/^Switching off:.*still being sent/i);
     expect(noticesSwitch(section).getAttribute("aria-checked")).toBe("false");
     expect(noticesSwitch(section)).toHaveProperty("disabled", true);
     expect(within(section).queryByRole("button", { name: "Send again" })).toBeNull();

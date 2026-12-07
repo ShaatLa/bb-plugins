@@ -102,7 +102,7 @@ it("moves an answered iteration decision into Earlier and opens it from the Plan
   fireEvent.click(splitLink);
   expect(earlier?.open).toBe(true);
   fireEvent.click(within(questions).getByRole("radio", { name: /cut the scope/i }));
-  expect(within(questions).getByText(/additional version/i)).toBeTruthy();
+  expect(within(questions).getByText(/1 additional version/i)).toBeTruthy();
   fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
   expect((await slot.findByRole("link", { name: "Allowed up to 2 versions" })).getAttribute("href")).toBe(link.getAttribute("href"));
   const { questions: [changed] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
@@ -325,7 +325,7 @@ describe("question and evidence UI", () => {
       false,
     );
     expect(
-      within(group).getByText(/new answer is required/i),
+      within(group).getByText(/new answer is required.*retained in history/i),
     ).toBeTruthy();
     expect(within(group).getByText("Answer: Small · Owner")).toBeTruthy();
     const current = structured.listQuestions(task.id)[0]!;
@@ -360,7 +360,7 @@ describe("question and evidence UI", () => {
     const entries = history.closest("details")!.querySelectorAll("ol > li");
     expect(entries).toHaveLength(1);
     expect(entries[0]!.textContent).toContain("First wording?");
-    expect(entries[0]!.textContent).toMatch(/replaced before/i);
+    expect(entries[0]!.textContent).toMatch(/none.*replaced before.*answer/i);
   });
 
   it("withdraws a saved answer after a confirming second click and records it for the agent", async () => {

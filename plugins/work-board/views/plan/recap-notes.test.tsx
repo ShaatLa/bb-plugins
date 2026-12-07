@@ -188,7 +188,7 @@ describe("notes on the Overview", () => {
     expect(recap.getByRole("button", { name: "Changes needed · 2 notes" })).toBeTruthy();
     fireEvent.click(recap.getByRole("button", { name: "Changes needed · 2 notes" }));
     // Notes alone are enough: no comment is needed, and the box says what goes with the request.
-    expect((await recap.findByTestId("recap-drafts-send")).textContent).toMatch(/2 draft notes/i);
+    expect((await recap.findByTestId("recap-drafts-send")).textContent).toMatch(/2 draft notes.*sent/i);
     const send = recap.getByRole("button", { name: "Send" }) as HTMLButtonElement;
     await waitFor(() => expect(send.disabled).toBe(false));
     fireEvent.click(send);

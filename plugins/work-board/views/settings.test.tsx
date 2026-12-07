@@ -544,16 +544,37 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     await settings.findByRole("combobox", { name: "Mode" });
     // The project cards come in this order, inside the Project group.
     const cards = (group: string) => within(settings.getByRole("region", { name: group })).getAllByRole("heading", { level: 3 }).map(node => node.textContent);
-    expect(cards("Project")).toHaveLength(11);
-    expect(cards("Project")).toEqual(expect.arrayContaining(["Statuses", "Planning", "Checks and review", "Repository checks", "Manager", "Session roles", "Staffing", "Active cards", "Archiving"]));
+    const projectCardPatterns = [
+      /statuses/i,
+      /planning/i,
+      /checks and review/i,
+      /repository checks/i,
+      /git.*pull requests/i,
+      /manager/i,
+      /session roles/i,
+      /staffing/i,
+      /active cards/i,
+      /archiving/i,
+      /activity.*notifications/i,
+    ];
+    const projectCards = cards("Project");
+    expect(projectCards).toHaveLength(projectCardPatterns.length);
+    projectCardPatterns.forEach((pattern, index) => {
+      expect(projectCards[index]).toMatch(pattern);
+    });
     expect(region().getByRole("heading", { name: "Planning" })).toBeTruthy();
     // The owner-only line covers the mode and the gated statuses, not the reviewer switch; both sit behind the Mode info button.
     fireEvent.click(region().getByRole("button", { name: "About Mode" }));
     expect(await within(document.body).findByText(/only you.*planning mode.*agents cannot/i)).toBeTruthy();
     expect(within(document.body).getByText(/^Off hides plans/).textContent).not.toContain("agents cannot");
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
-    expect(within(settings.getByRole("region", { name: "Archiving" })).getAllByRole("combobox")).toHaveLength(1);
-    expect(within(settings.getByRole("region", { name: "Activity and notifications" })).getAllByRole("combobox")).toHaveLength(2);
+    const archiveBoxes = within(settings.getByRole("region", { name: "Archiving" })).getAllByRole("combobox");
+    expect(archiveBoxes).toHaveLength(1);
+    expect(archiveBoxes[0]!.getAttribute("aria-label")).toMatch(/archive.*after/i);
+    const activityBoxes = within(settings.getByRole("region", { name: "Activity and notifications" })).getAllByRole("combobox");
+    expect(activityBoxes).toHaveLength(2);
+    expect(activityBoxes[0]!.getAttribute("aria-label")).toMatch(/idle.*after/i);
+    expect(activityBoxes[1]!.getAttribute("aria-label")).toMatch(/notify.*status changes/i);
     expect(mode().textContent).toContain("Off");
     const review = () => within(settings.getByRole("region", { name: "Checks and review" }));
     fireEvent.click(review().getByRole("switch", { name: "Check readiness" }));

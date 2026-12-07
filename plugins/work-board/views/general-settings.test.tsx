@@ -48,8 +48,20 @@ it("shows the three General cards with no project, and saves selects and switche
     // Six labelled switches without the repeated prefix, read from the native values; what they count is said once.
     const badgeCard = within(general).getByRole("region", { name: "Navigation badges" });
     const badges = within(badgeCard).getAllByRole("switch");
-    expect(badges).toHaveLength(6);
-    expect(badges.every((node) => Boolean(node.getAttribute("aria-label")))).toBe(true);
+    const badgePatterns = [
+      /open tasks/i,
+      /waiting on you/i,
+      /in review/i,
+      /unanswered questions/i,
+      /failed thread/i,
+      /idle thread/i,
+    ];
+    expect(badges).toHaveLength(badgePatterns.length);
+    const badgeNames = badges.map((node) => node.getAttribute("aria-label") ?? "");
+    badgePatterns.forEach((pattern, index) => {
+      expect(badgeNames[index]).toMatch(pattern);
+    });
+    expect(new Set(badgeNames).size).toBe(badgePatterns.length);
     expect(badges.map((node) => node.getAttribute("aria-checked"))).toEqual(["true", "true", "false", "false", "false", "false"]);
     for (const node of badges) expect(node.hasAttribute("aria-describedby")).toBe(false);
     fireEvent.click(within(badgeCard).getByRole("button", { name: "About Navigation badges" }));

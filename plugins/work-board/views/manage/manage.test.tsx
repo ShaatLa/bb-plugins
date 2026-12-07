@@ -770,7 +770,7 @@ describe("NewTaskDialog attachments", () => {
     Object.defineProperty(big, "size", { value: 25 * 1024 * 1024 + 1 });
     pasteFile(titleInput, big);
     const chip = await slot.findByText("big.bin");
-    expect(chip.closest("[title]")?.getAttribute("title")).toMatch(/25 MB/i);
+    expect(chip.closest("[title]")?.getAttribute("title")).toMatch(/over.*25 MB.*limit/i);
 
     await slot.findByText(/Remove attachments over the 25 MB limit/);
     const createButton = slot.getByRole("button", {

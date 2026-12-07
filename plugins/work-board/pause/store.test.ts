@@ -152,7 +152,14 @@ it("expires a pause past its deadline before setting a new one, and counts the g
     const fresh = startManualPause(db, task.id, "Again", 3600_000, "thr_example");
     expect((await pauseLogOf(harness, task.id)).filter((entry) => entry.event === "end").map((entry) => ({ end_reason: entry.end_reason, until: entry.until }))).toEqual([{ end_reason: "expired", until: deadline }]);
     expect(db.prepare("SELECT pause_id,state,setter,reason FROM pause_expiry_notices WHERE task_id=?").all(task.id)).toEqual([{ pause_id: old.id, state: "pending", setter: "thr_example", reason: "Waiting" }]);
-    expect(fresh.coverage_started_at).toBe(inherits ? began : fresh.started_at);
+    const expectedCoverage = inherits ? began : fresh.started_at;
+    expect(fresh.coverage_started_at).toBe(expectedCoverage);
+    // Verify persisted coverage_started_at in pause_log (start row) and task_pauses (propagated to end row on resume).
+    const startEntries = (await pauseLogOf(harness, task.id)).filter((entry) => entry.event === "start");
+    expect(startEntries[0]?.coverage_started_at).toBe(expectedCoverage);
+    db.transaction(() => endPauses(db, task.id, "resume", "thr_example"))();
+    const resumeEntry = (await pauseLogOf(harness, task.id)).find((entry) => entry.event === "end" && entry.end_reason === "resume");
+    expect(resumeEntry?.coverage_started_at).toBe(expectedCoverage);
   }
   // Extending a running pause is still a replacement, with no notice.
   const running = store.tasks.createTask({ projectId: project.id, title: "Running", status: "in_progress" });

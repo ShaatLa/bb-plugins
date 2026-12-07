@@ -57,12 +57,12 @@ describe("Overview block", () => {
       const slot = open(host);
       const recap = await block(slot);
       expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
-      expect(recap.getByText(/critic approves/i)).toBeTruthy();
+      expect(recap.getByText(/Approve.*after.*critic approves/i)).toBeTruthy();
       expect(await recap.findByRole("button", { name: "Changes needed" })).toHaveProperty("disabled", false);
 
       host.db.prepare("UPDATE task_plans SET state='approved', approved_version=1 WHERE task_id=?").run(host.task.id);
       await refresh(slot, host);
-      await recap.findByText(/refreshes the Overview/i);
+      await recap.findByText(/Approve.*after.*refreshes the Overview/i);
       expect(recap.queryByRole("button", { name: "Approve" })).toBeNull();
 
       const refreshed = open === card ? "Refreshed for the card." : "Refreshed for the tab.";

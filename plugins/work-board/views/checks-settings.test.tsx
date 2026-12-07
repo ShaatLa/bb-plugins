@@ -59,7 +59,7 @@ it("saves the changed fields when focus leaves a field, with no Apply, lets the 
     const repository = within(section).getByLabelText("Repository");
     const remote = "git@example.com:owner/process.git";
     fireEvent.click(within(section).getByRole("button", { name: "About Repository checks" }));
-    expect((await within(document.body).findByText(/unless Repository is set/)).textContent).toMatch(/Git remote.*Repository/i);
+    expect((await within(document.body).findByText(/unless Repository is set/)).textContent).toMatch(/Git remote.*unless Repository/i);
     fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
     fireEvent.change(repository, { target: { value: remote } });
     fireEvent.change(branch, { target: { value: "main" } });
@@ -218,7 +218,7 @@ it("shows the manager thread's title, not its id, as the recipient of the last r
       rpc, sdk: { threads: { list: async () => [makeThreadResponse({ id: "thr_example", title: "Release coordinator" })] } } as never,
     });
     const status = await settings.findByTestId("checks-status");
-    await waitFor(() => expect(status.textContent).toMatch(/Release coordinator/));
+    await waitFor(() => expect(status.textContent).toMatch(/Release coordinator.*recorded/i));
     expect(status.textContent).not.toContain("thr_example");
   } finally { cleanup(); await harness.dispose(); }
 });

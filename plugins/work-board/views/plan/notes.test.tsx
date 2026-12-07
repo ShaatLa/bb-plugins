@@ -330,7 +330,7 @@ describe("general notes, Send feedback and Approve", () => {
     const approve = slot.getByRole("button", { name: "Approve" }) as HTMLButtonElement;
     expect(approve.disabled).toBe(true);
     fireEvent.pointerMove(approve.closest("[data-state]") ?? approve);
-    expect((await slot.findAllByText(/1 draft note/i)).length).toBeGreaterThan(0);
+    expect((await slot.findAllByText(/send or delete.*1 draft note/i)).length).toBeGreaterThan(0);
 
     fireEvent.click(list(slot).getByRole("button", { name: "Delete N1" }));
     await waitFor(() => expect((slot.getByRole("button", { name: "Approve" }) as HTMLButtonElement).disabled).toBe(false));

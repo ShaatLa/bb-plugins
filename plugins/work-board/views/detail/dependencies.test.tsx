@@ -45,7 +45,7 @@ it("lets the owner add, inspect, open and remove dependencies inside the task", 
   expect(status.compareDocumentPosition(within(dependencyLink).getByText(new RegExp(h.a.key))) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   expect(dependencyLink.querySelectorAll("[data-status-icon]")).toHaveLength(1);
   expect(within(section).queryByText("Waiting for Done")).toBeNull();
-  expect(within(section).getByText(/predecessors.*Done/i)).toBeTruthy();
+  expect(within(section).getByText(/predecessors.*Done.*still allowed/i)).toBeTruthy();
   fireEvent.click(within(section).getByRole("button", { name: `Remove dependency on ${h.a.key}` }));
   await waitFor(() => expect(h.dependencies.list(h.b.id).blockedBy).toHaveLength(0));
   await waitFor(() => expect(within(section).queryByText("Blocked")).toBeNull());

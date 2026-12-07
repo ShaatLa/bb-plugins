@@ -34,7 +34,7 @@ it("resumes and extends, disclosing automatic pauses in the Extend menu", async 
   const resume = vi.fn().mockResolvedValue(undefined), extend = vi.fn().mockResolvedValue(undefined);
   render(<PausedBlock pauses={[pause, { signal: "background", reason: "Running", until }, { signal: "owner_question", reason: "waiting", until: null, targets: [] }]} resume={resume} extend={extend} />);
   fireEvent.keyDown(screen.getByText("Extend ▾"), { key: "ArrowDown" });
-  expect(screen.getByText(/automatic pause/i)).toBeTruthy();
+  expect(screen.getByText(/also ends.*automatic pause/i)).toBeTruthy();
   // The menu floats over the card (a portal), so the block keeps its height.
   expect(screen.getByRole("menu").closest('section[aria-label="Paused"]')).toBeNull();
   fireEvent.click(screen.getByRole("menuitem", { name: "+1 h" }));
@@ -54,7 +54,7 @@ it("links open questions and expands their group", () => {
 });
 it("does not show actions for a held pause", () => {
   render(<PausedBlock pauses={[{ signal: "held", reason: "waiting", until: null, targets: [] }]} />);
-  expect(screen.getByText(/predecessor done/i)).toBeTruthy();
+  expect(screen.getByText(/predecessor done.*pause ends.*minute/i)).toBeTruthy();
   expect(screen.queryByText("Resume now")).toBeNull();
 });
 it("matches same-reason pauses by deadline and identifies owner and automatic actors", () => {
