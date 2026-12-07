@@ -324,6 +324,24 @@ it("rechecks the current manager after provider validation", async () => {
   expect(db.prepare("SELECT actor FROM staffing_profile_audit_v1").all()).toEqual([]);
 });
 
+it("keeps profile audit history without sending notices and delivers manager changes", async () => {
+  vi.useFakeTimers();
+  const { db, profiles, value, notices } = catalogFixture();
+  const insert = db.prepare("INSERT INTO staffing_profile_audit_v1 (id, created_at, scope, key, actor, old_value, new_value) VALUES (?, ?, ?, ?, ?, ?, ?)");
+  for (let index = 0; index < 13; index++) insert.run(`old-${index}`, index, projectId, "standard", actor, null, "old");
+  insert.run("legacy-manager", 14, projectId, "catalogManagerThreadId", actor, null, "thr_manager");
+  await profiles.writeFromSettings({ projectId, key: "standard", value });
+  profiles.recordHostManagerChange("", "thr_hostmanager");
+  await vi.advanceTimersByTimeAsync(60_000);
+  expect(notices).toHaveBeenCalledTimes(2);
+  expect(notices).toHaveBeenCalledWith(expect.objectContaining({ tickId: "legacy-manager", projectId, title: "Spawn Gate catalog manager changed" }));
+  expect(notices).toHaveBeenCalledWith(expect.objectContaining({ projectId: "spawn-gate-host", title: "Spawn Gate catalog manager changed" }));
+  expect(db.prepare("SELECT key, delivered FROM staffing_profile_audit_v1 WHERE key='standard'").all()).toEqual(
+    Array.from({ length: 14 }, () => ({ key: "standard", delivered: 0 })),
+  );
+  expect(db.prepare("SELECT delivered FROM staffing_profile_audit_v1 WHERE key='catalogManagerThreadId' ORDER BY created_at").all()).toEqual([{ delivered: 1 }, { delivered: 1 }]);
+});
+
 it("rotates pending model notices and delivers to the current manager after recovery", async () => {
   vi.useFakeTimers();
   const { write, state, db, notices } = catalogFixture();
@@ -334,17 +352,14 @@ it("rotates pending model notices and delivers to the current manager after reco
   save.run("target", projectId, "A new model is available");
   state.manager = null;
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({
-    title: "Spawn Gate profile changed · standard",
-    markdown: expect.stringContaining(`Actor: ${actor}`),
-  }));
+  expect(notices).not.toHaveBeenCalled();
   await vi.advanceTimersByTimeAsync(60_000);
-  expect(notices).toHaveBeenCalledTimes(1);
+  expect(notices).not.toHaveBeenCalled();
   expect(db.prepare("SELECT delivered FROM staffing_profile_notices_v1 WHERE id='target'").get()).toEqual({ delivered: 0 });
 
   state.manager = next;
   await vi.advanceTimersByTimeAsync(120_000);
-  expect(notices).toHaveBeenCalledTimes(2);
+  expect(notices).toHaveBeenCalledTimes(1);
   expect(notices).toHaveBeenLastCalledWith(expect.objectContaining({
     tickId: "target", projectId, threadId: next, title: "Spawn Gate profile model change",
   }));

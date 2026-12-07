@@ -169,13 +169,13 @@ export function createProfiles(bb: BbPluginApi, db: Database,
   const stop = new AbortController();
   type AuditRow = { id: string; scope: string; key: string; actor: string; old_value: string | null; new_value: string | null };
   async function deliverAudit() {
-    const rows = db.prepare("SELECT id,scope,key,actor,old_value,new_value FROM staffing_profile_audit_v1 WHERE delivered=0 ORDER BY created_at LIMIT 12").all() as AuditRow[];
+    const rows = db.prepare("SELECT id,scope,key,actor,old_value,new_value FROM staffing_profile_audit_v1 WHERE delivered=0 AND key='catalogManagerThreadId' ORDER BY created_at LIMIT 12").all() as AuditRow[];
     for (const row of rows) {
       const result = await bb.sdk.plugins.callRpc({
         pluginId: "agent-hub", method: "notice", outputSchema: notification,
         input: {
           source: "spawn-gate", tickId: row.id, projectId: row.scope || "spawn-gate-host",
-          title: row.key === "catalogManagerThreadId" ? "Spawn Gate catalog manager changed" : `Spawn Gate profile changed · ${row.key}`,
+          title: "Spawn Gate catalog manager changed",
           markdown: `Scope: ${row.scope || "host"}\nActor: ${row.actor}\n\nBefore\n\n${row.old_value ?? "Absent"}\n\nAfter\n\n${row.new_value ?? "Absent"}`,
         },
         signal: AbortSignal.any([stop.signal, AbortSignal.timeout(5_000)]),
