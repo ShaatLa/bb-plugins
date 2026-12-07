@@ -130,8 +130,10 @@ export function logSince(state: State, filter: LogParams = {}): AuditEvent[] {
   return structuredClone(filter.limit === undefined ? events : filter.limit <= 0 ? [] : events.slice(-filter.limit));
 }
 export { voidedRuns };
-export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>): PlacementSummary {
+/** With `projectId`, counts only that project's runs and reports the runs with no recorded project as `project.unknown.runs`; replaced attempts are still found across the whole log. */
+export function placementSummary(events: AuditEvent[], since: number, until: number, voided: ReadonlySet<string>, projectId?: string): PlacementSummary {
   const summary: PlacementSummary = { since, until, total: 0, avoidable: 0, hosts: {}, avoidableByHost: {}, localReasonByHost: Object.create(null), reasons: {}, byHost: {}, avoidableByThread: [], outsidePaths: [] };
+  if (projectId !== undefined) summary.project = { id: projectId, unknown: { runs: 0, slotMs: 0, unmeasuredStarts: 0 } };
   const threads = new Map<string, PlacementSummary["avoidableByThread"][number]>();
   const paths = new Map<string, PlacementSummary["outsidePaths"][number]>();
   const diagnosticCounts = new Map<string, { trigger: NonNullable<AuditEvent["trigger"]>; pathClass: NonNullable<AuditEvent["pathClass"]>; runs: number }>();
@@ -150,6 +152,10 @@ export function placementSummary(events: AuditEvent[], since: number, until: num
   const prefers = new Set<string>();
   for (const e of events) {
     if (e.type !== "place" || !e.hostId || !e.placeReason || e.at < since || e.at >= until || (e.useId && voided.has(e.useId))) continue;
+    if (projectId !== undefined && e.projectId !== projectId) {
+      if (e.projectId === undefined) summary.project!.unknown.runs++;
+      continue;
+    }
     summary.total++;
     prefers.add(e.preferHost ?? "");
     increment(diagnostics.shadow, e.placementShadow ?? "unknown");
@@ -361,7 +367,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     return Math.max(0, capacityFor(state, h, "heavy", ctx.settings, undefined, ctx.now) - state.leases.filter(l => same(l, h, "heavy", undefined)).length);
   };
   /** One `place` event per heavy run; an avoidable one while the preferred host had room also goes to the observer. */
-  const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use) => {
+  const recordPlace = (lease: Lease, reason: PlaceReason, needs: string[] = [], use?: Use, projectId?: string) => {
     const spare = (use && acceptedLocalReason(use)) || !AVOIDABLE.has(reason) || (reason === "held-lease" && lease.autoRelease) ? 0 : room(needs);
     const placementShadow = reason === "not-git" ? "needs-git"
       : reason === "outside-path" ? "needs-input"
@@ -370,6 +376,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       : "preferred-unavailable";
     const threadId = use?.threadId ?? lease.holderThreadId;
     const event = audit("place", { ...fields(lease), threadId, timed: true, placementShadow, placement: lease.placement, placeReason: reason, ...(prefer ? { preferHost: prefer } : {}), ...(spare ? { avoidable: true as const, job: (use?.job ?? lease.job).slice(0, 200), preferFree: spare } : {}),
+      ...(projectId ? { projectId } : {}),
       ...(use ? { useId: use.id, ...(use.retryOf ? { retryOf: use.retryOf } : {}) } : {}),
       ...(use?.localReason ? { localReason: use.localReason } : {}),
       ...(use?.commandName ? { commandName: use.commandName } : {}),
@@ -473,7 +480,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     if (device === undefined && pool !== "service" && !gateless(hostId)) reset(hostId); // a grant on another device or machine leaves this Mac's streak alone
     audit("grant", { ...fields(lease), manual, ...(lease.placement ? { placement: lease.placement, placeReason: lease.placeReason, ...(prefer ? { preferHost: prefer } : {}) } : {}) });
     // A plain request is a run of its own, and so is each use that joined it; an acquire lease whose waiters all detached has no run yet (its waiter's return is the run).
-    if (pool === "heavy") for (const use of [...(lease.autoRelease ? [] : [undefined]), ...(lease.uses ?? [])]) recordPlace(lease, use?.placeReason ?? lease.placeReason!, request.needs, use);
+    if (pool === "heavy") for (const use of [...(lease.autoRelease ? [] : [undefined]), ...(lease.uses ?? [])]) recordPlace(lease, use?.placeReason ?? lease.placeReason!, request.needs, use, use ? use.projectId : request.projectId);
     const message: NotificationMessage = { title: "Slot granted", lines: [{ value: lease.job }, { label: "Lease", value: `\`${lease.id}\` · ${slotName(lease)} slot ${index}` }], hint: pool === "service" ? `Reserve its port with \`bb slots port\`; release with \`bb slots release ${lease.id}\` when the server stops.` : `Run heavy commands through \`slots-run\` (\`bb slots wrapper\`); release with \`bb slots release ${lease.id}\`.` };
     // A live use means a waiter (slots-run, acquire RPC) already sees the grant; a message would only cost a turn.
     if (!lease.uses?.length) notify(lease.holderThreadId, "grant", message);
@@ -552,7 +559,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const existing = state.requests.find(r => r.hostId === input.hostId && r.pool === input.pool && r.device === input.device && r.threadId === input.threadId && !r.targetOriginHostId);
       if (existing) { data = { kind: "queued", request: existing }; break; }
       const request = { id: `req-${state.nextId++}`, hostId: input.hostId, pool: input.pool,
-        threadId: input.threadId, job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, ...(input.device === undefined ? {} : { device: input.device }) };
+        threadId: input.threadId, job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, ...(input.projectId ? { projectId: input.projectId } : {}), ...(input.device === undefined ? {} : { device: input.device }) };
       state.requests.push(request);
       audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       if (request.pool !== "heavy" || gateless(request.hostId)) schedule();
@@ -590,7 +597,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       }
       if (!lease && !request) {
         request = { id: `req-${state.nextId++}`, hostId: requestedHost, pool: input.pool, threadId: input.threadId,
-          ...(target ? { targetOriginHostId: input.hostId } : {}), job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [], ...(input.clockCheck ? { clockCheck: true } : {}) } : {}) };
+          ...(target ? { targetOriginHostId: input.hostId } : {}), job: input.job, estMs: input.estMs, priority: input.priority ?? "normal", createdAt: ctx.now, autoRelease: true, ...(input.projectId ? { projectId: input.projectId } : {}), ...(input.device === undefined ? {} : { device: input.device }), ...(input.pool === "heavy" ? { place, needs: input.needs ?? [], ...(input.clockCheck ? { clockCheck: true } : {}) } : {}) };
         state.requests.push(request);
         audit("request", { hostId: request.hostId, pool: request.pool, threadId: request.threadId, requestId: request.id });
       }
@@ -602,6 +609,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const why = input.pool === "heavy" && place === "local" ? input.why ?? "direct" : undefined;
       const use: Use = { id: `use-${state.nextId++}`, threadId: input.threadId, startedAt: ctx.now,
         expiresAt: ctx.now + settingsFor(ctx.settings, requestedHost).heartbeatIntervalMs, ...(target ? { job: input.job } : {}), ...(why ? { why } : {}), ...(input.pool === "heavy" && input.retryOf ? { retryOf: input.retryOf } : {}),
+        ...(input.projectId ? { projectId: input.projectId } : {}),
         ...(input.localReason ? { localReason: input.localReason } : {}),
         ...(input.commandName ? { commandName: input.commandName } : {}),
         ...(input.trigger ? { trigger: input.trigger } : {}), ...(input.pathClass ? { pathClass: input.pathClass } : {}),
@@ -615,7 +623,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       }
       if (lease) {
         refresh(lease); lease.expiresAt = Math.max(lease.expiresAt, use.expiresAt);
-        if (lease.pool === "heavy") { use.placeReason = lease.hostId === prefer ? "preferred" : use.why ?? "held-lease"; recordPlace(lease, use.placeReason, input.needs, use); }
+        if (lease.pool === "heavy") { use.placeReason = lease.hostId === prefer ? "preferred" : use.why ?? "held-lease"; recordPlace(lease, use.placeReason, input.needs, use, use.projectId); }
         data = { kind: "leased", lease, useId: use.id };
       }
       else data = { kind: "queued", request: request!, useId: use.id };

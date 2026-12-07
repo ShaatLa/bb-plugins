@@ -1227,6 +1227,97 @@ describe("heavy run placement", () => {
     // Only counted runs decide: one outside the window does not.
     expect(placementSummary([run(1, "s"), run(5, "r")], 3, 10, none).preferHost).toBe("r");
   });
+
+  describe("project filter", () => {
+    const place = (seq: number, at: number, useId: string, extra: Partial<AuditEvent> = {}): AuditEvent =>
+      ({ seq, at, useId, type: "place", leaseId: "lease-1", hostId: "h", placement: "local", placeReason: "flag", timed: true, threadId: "t", ...extra });
+    const end = (seq: number, at: number, useId: string, leaseId = "lease-1"): AuditEvent => ({ seq, at, type: "place-end", leaseId, useId });
+    const slotMs = (time: ReturnType<typeof placementTime>) => time.slotMs;
+
+    it("fixes the project of each run when it is accepted and keeps it through a queue, a shared lease and a transfer", () => {
+      const h = setup();
+      // A queued local run is granted later, with the binding it was accepted with.
+      const queuedRun = queued(h, "b", { why: "flag", projectId: "proj_a" });
+      expect(places(queuedRun)).toMatchObject([{ projectId: "proj_a" }]);
+      expect(h.state.audit.filter(e => e.type === "place").map(e => e.projectId)).toEqual(["proj_a"]);
+      // Each use of one lease has its own project, a local retry included.
+      const second = acquire(h, "b", { place: "auto", projectId: "proj_b" });
+      const unbound = acquire(h, "b", { place: "auto" });
+      const retry = acquire(h, "b", { place: "local", why: "docker-clock", retryOf: "use-gone", projectId: "proj_a" });
+      expect(places(second)).toMatchObject([{ projectId: "proj_b" }]);
+      expect(places(unbound)[0]).not.toHaveProperty("projectId");
+      expect(places(retry)).toMatchObject([{ projectId: "proj_a", retryOf: "use-gone" }]);
+      expect(h.state.leases[0].uses?.map(u => u.projectId)).toEqual(["proj_a", "proj_b", undefined, "proj_a"]);
+      // A plain lease keeps the project of its request; a child that takes it over starts runs under its own.
+      const plain = queued(h, "p", {}, () => h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute, projectId: "proj_a" }));
+      expect(places(plain)).toMatchObject([{ projectId: "proj_a", leaseId: expect.any(String) }]);
+      expect(h.state.requests).toEqual([]);
+      const given = h.send({ type: "transfer", threadId: "p", toThreadId: "child", isChild: true });
+      expect(places(given)).toEqual([]);
+      expect(places(acquire(h, "child", { place: "auto", projectId: "proj_b" }))).toMatchObject([{ placeReason: "held-lease", projectId: "proj_b", threadId: "child" }]);
+    });
+
+    it("keeps the project of a request that waits in the queue", () => {
+      const h = setup();
+      h.send({ type: "request", threadId: "p", hostId: "h", pool: "heavy", job: "dev server", estMs: minute, projectId: "proj_a" });
+      expect(h.state.requests).toMatchObject([{ projectId: "proj_a" }]);
+      const waiting = acquire(h, "b", { place: "local", why: "flag", projectId: "proj_b" });
+      expect(h.state.requests).toMatchObject([{ projectId: "proj_a" }, { projectId: "proj_b", uses: [{ projectId: "proj_b" }] }]);
+      expect(places(waiting)).toEqual([]);
+    });
+
+    it("counts one project's runs, finds replaced attempts across the whole log, and reports unknown runs apart", () => {
+      const events = [
+        place(1, 10, "use-1", { projectId: "proj_a", hostId: "r", placement: "remote", placeReason: "preferred" }),
+        place(2, 20, "use-2", { projectId: "proj_a", placeReason: "docker-clock", retryOf: "use-1" }),
+        place(3, 30, "use-3", { projectId: "proj_b", hostId: "r", placement: "remote", placeReason: "preferred" }),
+        place(4, 40, "use-4", { placeReason: "direct", avoidable: true }),
+        place(5, 50, "use-5", { projectId: "proj_a", placeReason: "direct", avoidable: true }),
+        place(6, 60, "use-6", { projectId: "proj_b", placeReason: "docker-clock", retryOf: "use-3" }),
+        { seq: 7, at: 61, type: "grant" as const, hostId: "h", placeReason: "direct" as const, projectId: "proj_a" },
+      ];
+      const voided = voidedRuns(events);
+      const all = placementSummary(events, 0, 100, voided);
+      const a = placementSummary(events, 0, 100, voided, "proj_a"), b = placementSummary(events, 0, 100, voided, "proj_b");
+      expect(all).toMatchObject({ total: 4 });
+      expect(all).not.toHaveProperty("project");
+      expect(a).toMatchObject({ total: 2, hosts: { h: 2 }, avoidable: 1, avoidableByHost: { h: 1 }, reasons: { "docker-clock": 1, direct: 1 }, project: { id: "proj_a", unknown: { runs: 1 } } });
+      expect(b).toMatchObject({ total: 1, hosts: { h: 1 }, avoidable: 0, project: { id: "proj_b", unknown: { runs: 1 } } });
+      expect(a.total + b.total + a.project!.unknown.runs).toBe(all.total);
+      // A known project with no runs is all zeros; the window still applies to the unknown ones.
+      expect(placementSummary(events, 0, 100, voided, "proj_none")).toMatchObject({ total: 0, hosts: {}, project: { unknown: { runs: 1 } } });
+      expect(placementSummary(events, 45, 100, voided, "proj_a")).toMatchObject({ total: 1, project: { unknown: { runs: 0 } } });
+    });
+
+    it("apportions a shared lease first and attributes only the selected shares, so projects and unknown add up to the total", () => {
+      const events = [
+        place(1, 0, "use-1", { projectId: "proj_a", avoidable: true, placeReason: "direct" }),
+        place(2, 10, "use-2", { projectId: "proj_b" }),
+        place(3, 20, "use-3"),
+        place(4, 5, "use-4", { leaseId: "lease-2", projectId: "proj_a", timed: undefined }),
+        place(5, 6, "use-5", { leaseId: "lease-3", timed: undefined }),
+        place(6, 7, "use-6", { leaseId: "lease-4", projectId: "proj_b", timed: undefined }),
+        end(7, 40, "use-1"), end(8, 30, "use-2"), end(9, 60, "use-3"),
+      ];
+      const whole = placementTime(events, [], 0, 70, 70);
+      expect(whole).toMatchObject({ slotMs: 60, measuredIntervals: 3, unmeasuredStarts: 3 });
+      expect(whole).not.toHaveProperty("unknownProject");
+      const a = placementTime(events, [], 0, 70, 70, "proj_a"), b = placementTime(events, [], 0, 70, 70, "proj_b");
+      expect(a).toMatchObject({ slotMs: 24, avoidableSlotMs: 24, slotMsByHost: { h: 24 }, measuredIntervals: 1, unmeasuredStarts: 1, unknownProject: { slotMs: 28, unmeasuredStarts: 1 } });
+      expect(b).toMatchObject({ slotMs: 8, avoidableSlotMs: 0, measuredIntervals: 1, unmeasuredStarts: 1, unknownProject: { slotMs: 28, unmeasuredStarts: 1 } });
+      expect(slotMs(a) + slotMs(b) + a.unknownProject!.slotMs).toBe(whole.slotMs);
+      expect(a.unmeasuredStarts + b.unmeasuredStarts + a.unknownProject!.unmeasuredStarts).toBe(whole.unmeasuredStarts);
+      expect(a.avoidableByThread).toEqual([{ hostId: "h", threadId: "t", reason: "direct", slotMs: 24 }]);
+      // Clipped to a window, the shares still partition the clipped total.
+      const clipped = [20, 50] as const;
+      const [wa, wb] = (["proj_a", "proj_b"] as const).map(id => placementTime(events, [], clipped[0], clipped[1], 70, id));
+      const total = placementTime(events, [], clipped[0], clipped[1], 70);
+      expect(total.slotMs).toBe(30);
+      expect([wa.slotMs, wb.slotMs, wa.unknownProject!.slotMs]).toEqual([9, 3, 18]);
+      // A project with no runs gets zeros, never another project's time.
+      expect(placementTime(events, [], 0, 70, 70, "proj_none")).toMatchObject({ slotMs: 0, measuredIntervals: 0, unmeasuredStarts: 0, unknownProject: { slotMs: 28, unmeasuredStarts: 1 } });
+    });
+  });
 });
 
 describe("explicit host acquires", () => {
@@ -1515,4 +1606,5 @@ describe("service pool", () => {
     expect(pools.filter(p => p.pool === "service").map(p => [p.hostId, p.device])).toEqual([["h", undefined]]);
     expect(h.request("x", "normal", "service", "r").result).toMatchObject({ ok: false, error: { code: "capacity" } });
   });
+
 });

@@ -55,6 +55,15 @@ original classification. Count accepted local reasons with
 For this Mac's avoidable share, use
 `avoidableByHost[localHostId] / hosts[localHostId]` from `bb slots placement --json`
 with `localHostId` from status, a present `avoidableByHost` map and a nonzero denominator.
+For one project, add `--project <bb-project-id>` (the exact BB project ID, not a name or
+board key): every figure then covers only that project, with the same formula taken from
+that report. `project.unknown` (`runs`, `slotMs`, `unmeasuredStarts`) counts runs with no
+recorded project in the same window; they are not in the project's numbers. A run keeps the
+project of its thread from when it was accepted, so older events stay unknown. For a full
+project denominator use a window that starts after the release and after all earlier
+requests and runs ended, and verify that `project.unknown.runs` is 0 in that report (a thread
+without a project can still add unknown runs). An ID BB no longer lists is rejected even if
+retained events carry it. `projectId` is in the `place` events of `bb slots log --json`.
 A file you edited here during the run is kept and reported (`kept your local
 version of: ...`), and a file the command deleted goes to the Trash here only if
 you did not change it. Results over 1 GiB (`SLOTS_RUN_RETURN_MAX`) stay on the

@@ -1452,6 +1452,72 @@ it("reports the last 24 h of heavy runs in status, rebuilt from disk after a res
   expect((await restored.harness.behavior.runCli(["placement", "--until", "tomorrow"])).exitCode).toBe(1);
 });
 
+it("limits placement to one BB project, keeps a run's project through a restart and a transfer, and reports unknown runs apart", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("projects.list", async () => [{ id: "proj_a", name: "A" }, { id: "proj_b", name: "B" }, { id: "proj_empty", name: "Empty" }]);
+  h.threads.set("a", makeThreadResponse({ id: "a", title: "A", environmentId: "env", projectId: "proj_a" }));
+  h.threads.set("b", makeThreadResponse({ id: "b", title: "B", environmentId: "env", projectId: "proj_b" }));
+  const lease = await h.grant("a");
+  await h.grant("b");
+  h.threads.set("c", makeThreadResponse({ id: "c", title: "C", environmentId: "env", parentThreadId: "a" }));
+  h.threads.set("child", makeThreadResponse({ id: "child", title: "Child", environmentId: "env", parentThreadId: "a", projectId: undefined }));
+  await h.grant("child"); // a thread with no project: its run is unknown
+  // A retained run from before the field existed is unknown too.
+  await h.runtime.store.audit({ seq: 10_000, at: h.runtime.now(), type: "place", pool: "heavy", hostId: "local", threadId: "a", placement: "local", placeReason: "direct", timed: true, leaseId: "lease-legacy" });
+  expect((await h.invoke("transfer", { threadId: "a", toThreadId: "c", leaseId: lease.id })).ok).toBe(true);
+  h.advance(60_000);
+  const read = async (srv: Awaited<ReturnType<typeof setup>>, args: Record<string, unknown> = {}) => {
+    const result = await srv.invoke("placement", { since: 0, ...args });
+    if (!result.ok) throw new Error(result.error.message);
+    return result.data as import("./contract.js").PlacementSummary;
+  };
+  const check = async (srv: Awaited<ReturnType<typeof setup>>) => {
+    const whole = await read(srv), a = await read(srv, { projectId: "proj_a" }), b = await read(srv, { projectId: "proj_b" });
+    expect(whole).toMatchObject({ total: 4 });
+    expect(whole).not.toHaveProperty("project");
+    expect(whole.time).not.toHaveProperty("unknownProject");
+    expect(a).toMatchObject({ total: 1, hosts: { local: 1 }, project: { id: "proj_a", unknown: { runs: 2 } } });
+    expect(b).toMatchObject({ total: 1, project: { id: "proj_b", unknown: { runs: 2 } } });
+    expect(a.total + b.total + a.project!.unknown.runs).toBe(whole.total);
+    expect(a.time!.slotMs + b.time!.slotMs + a.project!.unknown.slotMs).toBe(whole.time!.slotMs);
+    expect(a.time!.slotMs).toBeGreaterThan(0);
+    expect(a.project!.unknown.unmeasuredStarts).toBe(1);
+    // A known project with no runs: zeros, with the same unknown coverage.
+    expect(await read(srv, { projectId: "proj_empty" })).toMatchObject({ total: 0, hosts: {}, time: { slotMs: 0 }, project: { id: "proj_empty", unknown: { runs: 2 } } });
+  };
+  await check(h);
+  const restored = await setup(h.path);
+  restored.harness.sdk.stub("projects.list", async () => [{ id: "proj_a", name: "A" }, { id: "proj_b", name: "B" }, { id: "proj_empty", name: "Empty" }]);
+  restored.advance(120_000); // the restarted clock starts at 12:00 again, before the grants
+  await check(restored);
+  const unknown = await h.invoke("placement", { projectId: "proj_missing" });
+  expect(unknown).toMatchObject({ ok: false, error: { code: "invalid-input", message: expect.stringContaining("proj_missing") } });
+  // A caller cannot bind a run to a project it chose.
+  expect((await h.invoke("acquire", { threadId: "a", pool: "heavy", job: "x", estMs: 60_000, projectId: "proj_b" }, true)).ok).toBe(false);
+  const queued = await h.invoke("acquire", { threadId: "b", pool: "heavy", job: "x", estMs: 60_000, place: "local" }, true);
+  expect(queued).toMatchObject({ ok: true, data: { kind: "leased", lease: { uses: [{ projectId: "proj_b" }] } } });
+  const stored = stateSchema.parse(JSON.parse(await readFile(join(h.path, "state.json"), "utf8")));
+  expect(stored.audit.filter(e => e.type === "place").map(e => e.projectId ?? "none").sort()).toEqual(["none", "proj_a", "proj_b", "proj_b"]);
+});
+
+it("takes the project filter through the CLI, in text and JSON, and rejects unknown IDs", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("projects.list", async () => [{ id: "proj_a", name: "A" }]);
+  h.threads.set("a", makeThreadResponse({ id: "a", title: "A", environmentId: "env", projectId: "proj_a" }));
+  h.threads.set("b", makeThreadResponse({ id: "b", title: "B", environmentId: "env", projectId: undefined }));
+  await h.grant("a");
+  await h.grant("b");
+  h.advance(60_000);
+  const since = "2026-11-07T11:00:00Z";
+  const json = JSON.parse((await h.harness.behavior.runCli(["placement", "--project", "proj_a", "--since", since, "--json"])).stdout!);
+  expect(json).toMatchObject({ ok: true, data: { total: 1, project: { id: "proj_a", unknown: { runs: 1 } }, time: { measuredIntervals: 1 } } });
+  const text = (await h.harness.behavior.runCli(["placement", "--project", "proj_a", "--since", since])).stdout!;
+  expect(text).toContain("heavy project proj_a ");
+  expect(text).toMatch(/Unknown project, not counted above: 1 runs, \d+\.\d\d measured slot-minutes, 0 unmeasured starts/);
+  expect((await h.harness.behavior.runCli(["placement", "--since", since])).stdout).not.toContain("Unknown project");
+  expect(await h.harness.behavior.runCli(["placement", "--project", "proj_x", "--since", since])).toMatchObject({ exitCode: 1 });
+});
+
 it("keeps a place event through an audit write failure or a crash before the outbox is cleared, and counts it once", async () => {
   const lines = async (path: string) => (await Promise.all((await readdir(path)).filter(n => n.endsWith(".jsonl")).map(n => readFile(join(path, n), "utf8")))).join("").split("\n").filter(l => l.includes('"type":"place"'));
   const failed = await setup();

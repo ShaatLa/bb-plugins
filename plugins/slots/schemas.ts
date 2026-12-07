@@ -59,7 +59,7 @@ export const inputs = {
   grant: z.object({ requestId: id }).strict(),
   setCapacity: z.object({ ...host, pool, capacity: z.number().int().min(0).max(10000), withModel: z.boolean().optional() }).strict().refine(p => p.pool !== "local-model" || p.capacity <= LOCAL_MODEL_MAX, { message: `Local model capacity cannot exceed ${LOCAL_MODEL_MAX}`, path: ["capacity"] }).refine(p => p.pool !== "service" || p.capacity <= SERVICE_MAX, { message: `Service capacity cannot exceed ${SERVICE_MAX}`, path: ["capacity"] }),
   log: z.object({ since: time.optional(), hostId: id.optional(), limit: z.number().int().min(1).max(1000).optional() }).strict(),
-  placement: z.object({ since: time.optional(), until: time.optional() }).strict(),
+  placement: z.object({ since: time.optional(), until: time.optional(), projectId: id.optional() }).strict(),
   clockBegin: z.object({ ...thread, useId: id }).strict(),
   clockStep: z.object({ ...thread, useId: id, profile: z.string().regex(/^[A-Za-z0-9._-]{1,64}$/), machineId: z.string().regex(/^[0-9a-f]{32}$/) }).strict(),
   clockEnd: z.object({ ...thread, useId: id, result: z.enum(["in-range", "synced", "still-skewed", "failed", "skipped"]), stepState: z.enum(STEP_STATES), beforeUs: range.optional(), afterUs: range.optional(), offsetUs: clockRecord.shape.offsetUs, detail: z.string().trim().max(200).optional() }).strict(),
@@ -80,10 +80,10 @@ export const rpcContract = defineRpcContract({
   prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"),
   clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"),
 });
-const placementMetadata = { trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };
+const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };
 const use = z.object({ id, ...placementMetadata, job: z.string().optional(), threadId: id, startedAt: time, expiresAt: time, why: z.enum([...WRAPPER_REASONS, "project", "direct"]).optional(), retryOf: id.optional(), placeReason: placeReason.optional(), clock: z.enum(["pending", "done"]).optional() });
 const useFields = { uses: z.array(use).default([]), autoRelease: z.boolean().default(false), graceUntil: time.nullable().default(null) };
-const request = inputs.request.omit({ wait: true, timeoutMs: true }).extend({ id, targetOriginHostId: id.optional(), createdAt: time, priority, queueWaitAlerted: z.boolean().default(false), spill: z.boolean().optional(), place: z.enum(["auto", "local"]).optional(), needs: needs.optional(), clockCheck: z.boolean().optional(), ...useFields });
+const request = inputs.request.omit({ wait: true, timeoutMs: true }).extend({ id, targetOriginHostId: id.optional(), createdAt: time, priority, queueWaitAlerted: z.boolean().default(false), projectId: id.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local"]).optional(), needs: needs.optional(), clockCheck: z.boolean().optional(), ...useFields });
 const lease = z.object({ id, requestId: id, hostId: id, pool, slotIndex: time, ownerThreadId: id, holderThreadId: id,
   job: z.string(), estMs: time.positive(), grantedAt: time, lastHeartbeatAt: time, expiresAt: time, warnedAt: time.nullable(), device: device.optional(), homeHostId: id.optional(), explicitHost: z.literal(true).optional(), placement: placement.optional(), placeReason: placeReason.optional(), preferHost: id.optional(), idle: z.object({ since: time.nullable(), alerted: z.boolean() }).optional(), holdingSince: time.optional(), ...useFields });
 const readings = z.object({ memFreePct: z.number().min(0).max(100), load1: z.number().nonnegative(), at: time, passed: z.boolean() });

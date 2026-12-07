@@ -95,7 +95,7 @@ bb slots revoke <lease> --reason "job canceled"
 bb slots grant <request>
 bb slots capacity --pool heavy 4
 bb slots log --since 2h --limit 100 --json
-bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--json]
+bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--project proj_example] [--json]
 bb slots clock release --host <host-id> --reason "VM checked by hand"
 ```
 
@@ -237,7 +237,33 @@ runs, first check that `bb slots placement --json` includes the
 `avoidableByHost` map. If it is absent, the measurement is unavailable.
 With the map present, take `localHostId` from `bb slots status --json` and
 divide `avoidableByHost[localHostId] ?? 0` by `hosts[localHostId] ?? 0`.
-A zero denominator means there were no runs to measure. The
+A zero denominator means there were no runs to measure.
+
+**One project.** `bb slots placement --project proj_example` (RPC `placement` with
+`projectId`) takes an exact BB project ID, never a name or a board key; an ID BB does
+not know is an error, and a known project with no runs reports zeros. Every count, cut
+and slot-minute figure then covers only that project, in the same window, and the
+formula is the same: `avoidableByHost[localHostId] / hosts[localHostId]` of that report.
+The server records the project of a run's thread when it accepts the request or use,
+and the run keeps it through the queue, a restart, a shared lease and a transfer; each
+use of a shared lease has its own, and a local retry has its own. It is never worked
+out later from the thread's current project. Runs recorded without a project (before
+this field existed, or from a thread with none) stay unknown. The filtered report adds
+`project: { id, unknown: { runs, slotMs, unmeasuredStarts } }`: the runs, measured
+slot-ms and unmeasured starts with no recorded project in the same window, which are
+**not** in the project's own numbers. A lease's time is split among all uses active on
+it first, and only then are the project's shares counted, so the project figures plus
+`unknown` plus the other projects add up to the unfiltered total, without double
+counting. Runs a retry replaced are found in the whole log before the filter and are
+in no count. For a full project denominator use a window that starts after the release
+and after every earlier request or run has finished, and check that `unknown.runs` is 0
+in that report: a caller whose thread has no project can still produce unknown runs after
+the release. Known starts without a measured end still limit the time figures.
+An ID that BB no longer lists (`projects.list`) is rejected even when retained events
+carry it; read such a project's history before it is removed.
+`projectId` is also part of each `place` event in `bb slots log --json` when it was
+recorded; the text log does not show it.
+The
 `avoidableByThread` rows break those same run counts down by physical host,
 thread ID and placement reason. An absent thread ID is reported as null.
 `outsidePaths` groups `outside-path` runs by host, thread, trigger and path

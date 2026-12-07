@@ -446,6 +446,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           p.commandName = name;
         }
       }
+      // The project is fixed here, when the run is accepted, and travels with the request, use and place event.
+      if ((method === "request" || method === "acquire") && thread?.projectId) p.projectId = thread.projectId;
       if (method === "acquire" && p.place === "project") { p.place = thread?.projectId ? (projectSettings[thread.projectId] ?? "auto") : "auto"; if (p.place === "local") p.why ??= "project"; }
       // The port is probed and reserved on this Mac, so a server elsewhere cannot use it.
       if (threadHost && threadHost !== localHostId && (method === "request" || method === "acquire") && p.pool === "service") return invalid(`A service lease is for a server on this Mac (${localHostId}), where its port is reserved; thread ${p.threadId} is on ${threadHost}`);
@@ -508,10 +510,11 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (method === "placement") {
         const now = runtime.now(), events = await store.places(now, true);
         const since = p.since ?? now - DAY, until = p.until ?? now + 1;
-        return { ok: true, data: {
-          ...placementSummary(events, since, until, voidedRuns(events)),
-          time: placementTime(events, state.leases, since, until, now),
-        } };
+        if (p.projectId !== undefined && !(await bb.sdk.projects.list()).some(project => project.id === p.projectId)) return invalid(`Unknown project ${p.projectId}; pass a BB project ID`);
+        const { unknownProject, ...time } = placementTime(events, state.leases, since, until, now, p.projectId);
+        const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId);
+        if (summary.project && unknownProject) Object.assign(summary.project.unknown, unknownProject);
+        return { ok: true, data: { ...summary, time } };
       }
       if (method === "log") return { ok: true, data: { events: (await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId)).map(visiblePlaceEvent) } };
       if (method === "gate" || method === "grant") await sample(method === "grant");
@@ -613,7 +616,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     grant: "Manager only: grant a queued request out of order; capacity and the machine check still apply. Other agents must not call it.",
     setCapacity: "Manager only: persist a pool's capacity; live leases are kept. Other agents must not call it.",
     log: "Read audit events (since, limit 1–1000). Read-only.",
-    placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h). Read-only.",
+    placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h; projectId limits it to one BB project and reports the runs with no recorded project separately). Read-only.",
     clockRelease: "Manager only: release a machine's Docker clock hold (hostId, reason) after checking by hand that no clock step can still run there. Other agents must not call it.",
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",

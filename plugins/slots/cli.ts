@@ -77,7 +77,7 @@ function humanOutput(method: string, data: unknown): string {
     }
     case "placement": {
       const summary = data as PlacementSummary;
-      const runs = placementLine(summary, host => host, `heavy ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
+      const runs = placementLine(summary, host => host, `heavy${summary.project ? ` project ${summary.project.id}` : ""} ${new Date(summary.since).toISOString()}..${new Date(summary.until).toISOString()}`);
       const outsideCount = summary.reasons["outside-path"] ?? 0;
       const minutes = (ms: number) => (ms / 60_000).toFixed(2);
       const detail = [
@@ -93,9 +93,11 @@ function humanOutput(method: string, data: unknown): string {
       if ([summary.avoidableByThread, summary.outsidePaths, summary.time?.avoidableByThread].some(rows => (rows?.length ?? 0) > 10)) {
         detail.push("  More rows in --json.");
       }
-      if (!summary.time) return [runs, ...detail].join("\n");
+      // Counts above are the project's only; what has no recorded project is shown apart, never added in.
+      const unknown = summary.project ? [`Unknown project, not counted above: ${summary.project.unknown.runs} runs, ${minutes(summary.project.unknown.slotMs)} measured slot-minutes, ${summary.project.unknown.unmeasuredStarts} unmeasured starts`] : [];
+      if (!summary.time) return [runs, ...detail, ...unknown].join("\n");
       const time = summary.time;
-      return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${minutes(time.slotMs)}, avoidable: ${minutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)`;
+      return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${minutes(time.slotMs)}, avoidable: ${minutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)${unknown.map(row => `\n${row}`).join("")}`;
     }
     default: return "Done.";
   }
@@ -398,11 +400,11 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return renderResult("clock", await call("clockEnd", { ...base, result: o.result, stepState: o["step-state"], ...(before ? { beforeUs: before } : {}), ...(after ? { afterUs: after } : {}),
           ...(o.offset !== undefined ? { offsetUs: Number(o.offset) } : {}), ...(o.detail ? { detail: o.detail.slice(0, 200) } : {}) }, c), json);
       } }),
-    placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" } },
+    placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
       async run(i, c) {
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;
         if (until !== undefined && (!/^\d{4}-\d\d-\d\dT/.test(i.options.until!) || !Number.isFinite(until))) return renderResult("placement", { ok: false, error: { code: "invalid-input", message: "until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z" } }, !!i.options.json);
-        return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}) }, c, false), !!i.options.json);
+        return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}), ...(i.options.project !== undefined ? { projectId: i.options.project } : {}) }, c, false), !!i.options.json);
       } }),
     "local-model-readiness": cliCommand({ summary: "Read-only check: would Slots grant a new local-model lease on this exact device now? Prints ready or not_ready with a reason; both exit 0", options: { json,
         host: { type: "string", required: true, description: "BB server host id that serves the local-model queue" }, device: { type: "string", required: true, description: "Registered device name or `local`, exactly as acquire takes it" } },

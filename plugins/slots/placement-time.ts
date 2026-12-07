@@ -4,7 +4,7 @@ const runId = (leaseId: string, useId?: string) => useId ?? leaseId;
 type Boundary = { at: number; start: boolean; event: AuditEvent };
 
 /** Measure lease occupancy once even when several runs share the same slot. */
-export function placementTime(events: AuditEvent[], leases: Lease[], since: number, until: number, now: number): PlacementTime {
+export function placementTime(events: AuditEvent[], leases: Lease[], since: number, until: number, now: number, projectId?: string): PlacementTime {
   const endOfWindow = Math.min(until, now);
   const completed = new Map<string, number>();
   for (const event of events) {
@@ -19,12 +19,18 @@ export function placementTime(events: AuditEvent[], leases: Lease[], since: numb
   ]));
   const schedules = new Map<string, Boundary[]>();
   let measuredIntervals = 0, unmeasuredStarts = 0;
+  const unknown = { slotMs: 0, unmeasuredStarts: 0 };
+  // With a filter, a run counts for its project or for `unknown`; other projects' runs only take their share of a lease.
+  const own = (event: AuditEvent) => projectId === undefined || event.projectId === projectId;
   for (const event of events) {
     if (event.type !== "place" || !event.leaseId || !event.hostId || !event.placeReason || event.at >= endOfWindow) continue;
     const id = runId(event.leaseId, event.useId);
     const end = completed.get(id) ?? (live.has(id) ? now : undefined);
     if (!event.timed || end === undefined) {
-      if (event.at >= since || live.has(id)) unmeasuredStarts++;
+      if (event.at >= since || live.has(id)) {
+        if (own(event)) unmeasuredStarts++;
+        else if (event.projectId === undefined) unknown.unmeasuredStarts++;
+      }
       continue;
     }
     const start = Math.max(since, event.at);
@@ -34,7 +40,7 @@ export function placementTime(events: AuditEvent[], leases: Lease[], since: numb
     const boundaries = schedules.get(event.leaseId) ?? [];
     boundaries.push({ at: start, start: true, event }, { at: stop, start: false, event });
     schedules.set(event.leaseId, boundaries);
-    measuredIntervals++;
+    if (own(event)) measuredIntervals++;
   }
 
   const byHost = new Map<string, number>();
@@ -54,6 +60,10 @@ export function placementTime(events: AuditEvent[], leases: Lease[], since: numb
         for (const run of active) {
           const share = base + (remainder > 0 ? 1 : 0);
           remainder--;
+          if (!own(run)) {
+            if (run.projectId === undefined) unknown.slotMs += share;
+            continue;
+          }
           const hostId = run.hostId!;
           byHost.set(hostId, (byHost.get(hostId) ?? 0) + share);
           slotMs += share;
@@ -87,5 +97,6 @@ export function placementTime(events: AuditEvent[], leases: Lease[], since: numb
     avoidableByThread: [...byThread.values()].sort((a, b) => b.slotMs - a.slotMs),
     avoidableByPath: [...byPath.values()].sort((a, b) => b.slotMs - a.slotMs),
     measuredIntervals, unmeasuredStarts,
+    ...(projectId === undefined ? {} : { unknownProject: unknown }),
   };
 }

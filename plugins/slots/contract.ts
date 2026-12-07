@@ -66,6 +66,8 @@ export interface PathEvidence {
   pathClass?: (typeof PATH_CLASSES)[number];
 }
 interface PlacementEvidence extends PathEvidence {
+  /** BB project of the thread when the run was accepted; absent means unknown (older runs, or a thread without a project). */
+  projectId?: string;
   gitRootLookup?: "failed";
   localReasonStatus?: (typeof LOCAL_REASON_STATUSES)[number];
 }
@@ -109,6 +111,8 @@ export interface SlotRequest {
   /** Origin machine for an explicitly targeted acquire; hostId is the physical target. */
   targetOriginHostId?: string;
   queueWaitAlerted?: boolean; uses?: Use[]; autoRelease?: boolean; graceUntil?: number | null;
+  /** The requesting thread's project when the request was accepted (plain requests: the run's own binding). */
+  projectId?: string;
   /** local-model only: a registered device or `local` (this Mac) pins the request; absent takes the first free device, then this Mac. */
   device?: string;
   /** heavy acquire only: may be granted on another configured machine when its own host is full. */
@@ -182,6 +186,8 @@ export interface PlacementTime {
   avoidableByPath: ({ hostId: string; threadId: string | null; slotMs: number } & PathCategory)[];
   measuredIntervals: number;
   unmeasuredStarts: number;
+  /** Only with a project filter: shares of runs whose project is unknown (they are not in the totals above). */
+  unknownProject?: { slotMs: number; unmeasuredStarts: number };
 }
 /** Heavy runs counted from `place` events in [since, until); a run named by any retained `retryOf` is left out. */
 export interface PlacementSummary {
@@ -200,6 +206,8 @@ export interface PlacementSummary {
     outcomes: Record<string, number>;
   };
   time?: PlacementTime;
+  /** Only with a project filter: every count above is that project's; `unknown` is what has no recorded project, in the same window. */
+  project?: { id: string; unknown: { runs: number; slotMs: number; unmeasuredStarts: number } };
   /** The preferred host in force at every counted run; absent when none was set or it changed within the window. */
   preferHost?: string;
 }
@@ -343,7 +351,7 @@ export interface RpcMethods {
   setCapacity: { input: SetCapacityParams; output: Result<{ capacity: number }> };
   log: { input: LogParams; output: Result<{ events: AuditEvent[] }> };
   devices: { input: DevicesParams; output: Result<{ devices: DeviceInfo[] }> };
-  placement: { input: { since?: number; until?: number }; output: Result<PlacementSummary> };
+  placement: { input: { since?: number; until?: number; projectId?: string }; output: Result<PlacementSummary> };
   clockBegin: { input: { threadId: string; useId: string }; output: Result<ClockBeginOutcome> };
   clockStep: { input: { threadId: string; useId: string; profile: string; machineId: string }; output: Result<{ kind: "stepping" } | { kind: "refused"; reason: string }> };
   clockEnd: { input: ClockEndParams; output: Result<null> };
@@ -358,7 +366,7 @@ export type Input =
   | { type: "wrapperRefused"; hostId: string; threadId: string; reason: string }
   | { type: "dockerHealth"; hostId: string; health?: DockerHealth; event?: NonNullable<AuditEvent["dockerHealth"]>; reason?: string }
   | { type: "usage"; hostId: string; startAt: number; endAt: number; valid: boolean; unknownCores: number; subjects: UsageSubject[]; resetKeys?: string[] }
-  | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string }
+  | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string; projectId?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }
   | ({ type: "acquire"; commandName?: string } & PlacementEvidence & Omit<RequestParams, "wait" | "timeoutMs">)
   | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string; setupStep?: SetupStep }
