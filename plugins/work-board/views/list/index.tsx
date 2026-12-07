@@ -371,6 +371,8 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
       ) : null}
       <div
         ref={scrollRef}
+        role="region"
+        aria-label="Task list"
         className="min-h-0 flex-1 overflow-y-auto @container"
       >
         {body}

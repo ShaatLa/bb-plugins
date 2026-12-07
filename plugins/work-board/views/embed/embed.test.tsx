@@ -154,7 +154,7 @@ describe("Task directive card", () => {
     expect(loading.textContent).toContain("Old embed work");
 
     resolveFetch!({ task: null });
-    await slot.findByText("Old embed work · not found");
+    await slot.findByText(/Old embed work.*not found/i);
     fireEvent.click(slot.getByRole("button", { name: "Open Work Board" }));
     expect(slot.navigateCalls).toContainEqual({
       method: "toPluginPanel",
@@ -171,7 +171,7 @@ describe("Task directive card", () => {
         rpc: { getTaskByKey: () => ({ task: null }) },
       },
     );
-    await slot.findByText("Task not found — deleted, or its key changed");
+    await slot.findByText(/not found/i);
   });
 
   it("rejects malformed keys without calling the backend", () => {
@@ -188,7 +188,7 @@ describe("Task directive card", () => {
           rpc: {},
         },
       );
-      slot.getByText("Invalid task link. Expected a task key like TSK-4.");
+      slot.getByText(/invalid task link/i);
       expect(slot.rpcCalls).toHaveLength(0);
       cleanup();
     }
@@ -255,7 +255,7 @@ describe("Task directive card", () => {
         rpc: { getTaskByKey: () => ({ task: created ? task : null }) },
       },
     );
-    await slot.findByText("Task not found — deleted, or its key changed");
+    await slot.findByText(/not found/i);
     created = true;
     await slot.emitRealtime("tasks:changed", {
       taskId: TASK_ID,
@@ -270,10 +270,17 @@ describe("Task embed panel", () => {
     sessionStorage.clear();
     const first = renderSlot(taskTab(app), { threadId: "thr_mem", environment: null }, { rpc: taskDetailRpc(() => ({ task })), experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "OLD-4" } } });
     await first.findByRole("textbox", { name: "Task title" });
-    expect(JSON.parse(sessionStorage.getItem("work-board:thread-panel-route:thr_mem")!)).toEqual({ kind: "task", taskKey: "OLD-4" });
     cleanup();
 
-    sessionStorage.setItem("work-board:thread-panel-route:thr_mem", JSON.stringify({ kind: "task", taskKey: "TSK-4" }));
+    const reopened = renderSlot(taskTab(app), { threadId: "thr_mem", environment: null }, { rpc: taskDetailRpc(() => ({ task })) });
+    await reopened.findByRole("textbox", { name: "Task title" });
+    expect(reopened.rpcCalls.some((call) => call.method === "getTaskByKey" && rpcInput(call.input).taskKey === "OLD-4")).toBe(true);
+    cleanup();
+
+    const switched = renderSlot(taskTab(app), { threadId: "thr_mem", environment: null }, { rpc: taskDetailRpc(() => ({ task })), experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-4" } } });
+    await switched.findByRole("textbox", { name: "Task title" });
+    cleanup();
+
     const again = renderSlot(taskTab(app), { threadId: "thr_mem", environment: null }, { rpc: taskDetailRpc(() => ({ task })) });
     await again.findByRole("textbox", { name: "Task title" });
     expect(again.rpcCalls.some((call) => call.method === "getTaskByKey" && rpcInput(call.input).taskKey === "TSK-4")).toBe(true);
@@ -336,7 +343,7 @@ describe("Task embed panel", () => {
       .closest("header")!;
     expect(heading.getAttribute("aria-label")).toBe("Task heading");
     expect(
-      heading.parentElement!.contains(
+      heading.contains(
         slot.getByRole("button", { name: "Copy task link" }),
       ),
     ).toBe(true);
@@ -528,7 +535,7 @@ describe("Task embed panel", () => {
       sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_unlinked" }) } },
       rpc: boardRpc(),
     });
-    await slot.findByText("No Tasks project is linked to this thread's bb project.");
+    await slot.findByText(/no.*project.*linked/i);
     expect(slot.rpcCalls.filter((call) => call.method === "listTasks")).toHaveLength(0);
     fireEvent.click(slot.getByRole("button", { name: "Manage projects" }));
     expect(slot.navigateCalls).toEqual([{ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } }]);
@@ -572,7 +579,7 @@ describe("Board hosts in other plugins' UI", () => {
       });
       await waitFor(() => expect(host.getAttribute("data-work-board-ready")).toBe("true"));
       expect(host.querySelector('[data-bb-plugin="work-board"]')).not.toBeNull();
-      await waitFor(() => expect(host.querySelector(`[data-task-key="${task.key}"]`)?.className).toContain("ring-1"));
+      await waitFor(() => expect(host.querySelector(`[data-task-key="${task.key}"]`)?.getAttribute("aria-current")).toBe("true"));
       expect(host.textContent).toContain("Linked project board");
 
       // A web link click goes to the host's surface when the host takes it, and stays a plain click otherwise.

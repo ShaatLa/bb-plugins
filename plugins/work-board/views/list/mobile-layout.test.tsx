@@ -81,10 +81,11 @@ describe("responsive list structure", () => {
   it("pins the task count outside the filter-chip scroller so it cannot wrap or scroll away", async () => {
     const slot = renderList();
     const count = await slot.findByText("1 task");
-    expect(count.closest(".overflow-x-auto")).toBeNull();
+    const filters = slot.getByRole("toolbar", { name: "Task filters" });
+    expect(filters.contains(count)).toBe(false);
     const sortChip = slot.getByRole("button", { name: /Sort/ });
-    expect(sortChip.closest(".overflow-x-auto")).toBeNull();
+    expect(filters.contains(sortChip)).toBe(false);
     const statusChip = slot.getByRole("button", { name: "Status" });
-    expect(statusChip.closest(".overflow-x-auto")).not.toBeNull();
+    expect(filters.contains(statusChip)).toBe(true);
   });
 });

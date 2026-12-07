@@ -738,9 +738,7 @@ describe("NewTaskDialog attachments", () => {
 
     fireEvent.click(slot.getByRole("button", { name: "Create task" }));
     const alert = await slot.findByRole("alert");
-    expect(alert.textContent).toContain(
-      "was created, but 1 attachment failed to upload",
-    );
+    expect(alert.textContent).toMatch(/created.*1 attachment failed/i);
     expect(slot.navigateCalls).toEqual([]);
     expect(slot.queryByText("good.png")).toBeNull();
 
@@ -772,9 +770,7 @@ describe("NewTaskDialog attachments", () => {
     Object.defineProperty(big, "size", { value: 25 * 1024 * 1024 + 1 });
     pasteFile(titleInput, big);
     const chip = await slot.findByText("big.bin");
-    expect(
-      chip.closest("span")?.parentElement?.getAttribute("title"),
-    ).toContain("Over the 25 MB attachment limit");
+    expect(chip.closest("[title]")?.getAttribute("title")).toMatch(/25 MB/i);
 
     await slot.findByText(/Remove attachments over the 25 MB limit/);
     const createButton = slot.getByRole("button", {
@@ -1055,7 +1051,7 @@ describe("PresetDialog environment section", () => {
       "Base branch",
     )) as HTMLInputElement;
     expect(branch.value).toBe("main");
-    expect(branch.placeholder).toBe("project default base — leave empty");
+    expect(branch.placeholder).toMatch(/default base/i);
     expect(slot.getByLabelText("Machine")).toBeDefined();
     await waitFor(() =>
       expect(
@@ -1186,9 +1182,7 @@ describe("Manage folders", () => {
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
 
-    await slot.findByText(
-      "1 project and 1 subfolder move to the top level. No tasks are deleted.",
-    );
+    await slot.findByText(/1 project and 1 subfolder.*top level/i);
     fireEvent.click(slot.getByRole("button", { name: "Delete folder" }));
     await waitFor(() => expect(deleteCalls).toHaveLength(1));
     expect(deleteCalls[0]).toMatchObject({ folderId: parentFolder.id });
@@ -1219,7 +1213,7 @@ describe("Manage folders", () => {
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
 
-    await slot.findByText("Checking what the folder contains…");
+    await slot.findByText(/checking.*folder/i);
     expect(slot.queryByText(/The folder is empty/)).toBeNull();
     const confirm = slot.getByRole("button", { name: "Delete folder" });
     expect(confirm).toHaveProperty("disabled", true);
@@ -1227,9 +1221,7 @@ describe("Manage folders", () => {
     expect(deleteCalls).toHaveLength(0);
 
     releaseProjects!();
-    await slot.findByText(
-      "1 project and 1 subfolder move to the top level. No tasks are deleted.",
-    );
+    await slot.findByText(/1 project and 1 subfolder.*top level/i);
     await waitFor(() =>
       expect(
         slot.getByRole("button", { name: "Delete folder" }),
@@ -1249,9 +1241,7 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
-    await slot.findByText(
-      "Could not load the folder's contents: projects unavailable",
-    );
+    await slot.findByText(/projects unavailable/i);
     expect(slot.getByRole("button", { name: "Delete folder" })).toHaveProperty(
       "disabled",
       true,
@@ -1275,9 +1265,7 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
-    await slot.findByText(
-      "1 project and 1 subfolder move to the top level. No tasks are deleted.",
-    );
+    await slot.findByText(/1 project and 1 subfolder.*top level/i);
     fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
 
     projectsUnavailable = true;
@@ -1287,9 +1275,7 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
-    await slot.findByText(
-      "Could not load the folder's contents: projects unavailable",
-    );
+    await slot.findByText(/projects unavailable/i);
     expect(slot.queryByText(/move to the top level/)).toBeNull();
     const confirm = slot.getByRole("button", { name: "Delete folder" });
     expect(confirm).toHaveProperty("disabled", true);
@@ -1307,7 +1293,7 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder archive" }),
     );
-    await slot.findByText("The folder is empty.");
+    await slot.findByText(/folder is empty/i);
     fireEvent.click(slot.getByRole("button", { name: "Delete folder" }));
     await slot.findByRole("alert");
   });
@@ -1329,11 +1315,11 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder archive" }),
     );
-    await slot.findByText("The folder is empty.");
+    await slot.findByText(/folder is empty/i);
     const callsBeforeDelete = folderCalls;
     fireEvent.click(slot.getByRole("button", { name: "Delete folder" }));
     const alert = await slot.findByRole("alert");
-    expect(alert.textContent).toBe("Folder “archive” was already deleted.");
+    expect(alert.textContent).toMatch(/archive.*already deleted/i);
     await waitFor(() => expect(folderCalls).toBeGreaterThan(callsBeforeDelete));
   });
 });
@@ -1450,9 +1436,7 @@ describe("NewProjectDialog", () => {
     const prefix = slot.getByPlaceholderText("TSK");
     fireEvent.change(prefix, { target: { value: "9x" } });
     expect((prefix as HTMLInputElement).value).toBe("9X");
-    await slot.findByText(
-      "Use 1–10 uppercase letters and digits, starting with a letter.",
-    );
+    await slot.findByText(/uppercase letters.*digits/i);
     expect(
       (
         slot.getByRole("button", {

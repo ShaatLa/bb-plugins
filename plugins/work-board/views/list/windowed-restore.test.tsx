@@ -23,7 +23,7 @@ const original = {
   scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight"),
   scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop"),
 };
-const isScroller = (el: Element) => el.classList.contains("overflow-y-auto");
+const isScroller = (el: Element) => el.getAttribute("role") === "region" && el.getAttribute("aria-label") === "Task list";
 beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get(this: HTMLElement) { return this.hasAttribute("data-task-key") ? ROW : this.hasAttribute("data-status-group-header") ? HEADER : 0; } });
   Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, get(this: Element) { return isScroller(this) ? VIEWPORT : 0; } });
@@ -61,7 +61,7 @@ describe("windowed list scroll restoration", () => {
   it("restores an offset deeper than the 60-row cold fallback", async () => {
     const first = renderList();
     await waitFor(() => expect(first.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
-    const scroller = () => first.container.querySelector<HTMLElement>("div.overflow-y-auto")!;
+    const scroller = () => first.getByRole("region", { name: "Task list" });
     await waitFor(() => expect(first.container.querySelectorAll("[data-task-key]").length).toBeLessThan(60));
     const target = 8000;
     act(() => { scroller().scrollTop = target; scroller().dispatchEvent(new Event("scroll")); });
@@ -75,7 +75,7 @@ describe("windowed list scroll restoration", () => {
 
     const second = renderList();
     await waitFor(() => expect(second.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
-    const restored = () => second.container.querySelector<HTMLElement>("div.overflow-y-auto")!.scrollTop;
+    const restored = () => second.getByRole("region", { name: "Task list" }).scrollTop;
     await waitFor(() => expect(restored()).toBeGreaterThanOrEqual(target - 200));
   });
 });

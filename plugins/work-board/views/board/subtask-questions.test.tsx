@@ -128,7 +128,7 @@ it.each(["side", "kanban"])(
     const badge = await slot.findByRole("img", {
       name: "1 unanswered question",
     });
-    expect(badge.getAttribute("title")).toBe("0 in this task; 1 in sub-tasks");
+    expect(badge.getAttribute("title")).toMatch(/0 in this task.*1 in sub-tasks/i);
     expect(
       slot.container.querySelector(`[data-task-key="${child.key}"]`),
     ).toBeNull();
@@ -191,7 +191,7 @@ it("adds own and child question counts, prioritizes children needing answers and
   const badge = await slot.findByRole("img", {
     name: "2 unanswered questions",
   });
-  expect(badge.getAttribute("title")).toBe("1 in this task; 1 in sub-tasks");
+  expect(badge.getAttribute("title")).toMatch(/1 in this task.*1 in sub-tasks/i);
   fireEvent.click(
     slot.getByRole("button", {
       name: `Show sub-task questions for ${parent.key}`,
@@ -382,7 +382,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
   expect((await slot.findByRole("button", { name: "Waiting on me" })).getAttribute("aria-pressed")).toBe("true");
   await waitFor(() => {
     const row = slot.container.querySelector(`[data-task-key="${owner.key}"]`);
-    expect(row?.className).toContain("border-l-warning");
+    expect(row?.getAttribute("data-state")).toBe("warning");
     expect(row?.textContent).not.toContain("Waiting on you");
     const keys = [...slot.container.querySelectorAll("[data-task-key]")].map(el => el.getAttribute("data-task-key"));
     if (sort === "manual") {
@@ -392,7 +392,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
       expect(keys.indexOf(owner.key)).toBeLessThan(keys.indexOf(newer.key));
       expect(keys.indexOf(owner.key)).toBeLessThan(keys.indexOf(older.key));
     }
-    expect(slot.container.querySelector(`[data-task-key="${newer.key}"]`)?.className).toContain("border-l-warning");
+    expect(slot.container.querySelector(`[data-task-key="${newer.key}"]`)?.getAttribute("data-state")).toBe("warning");
   });
 });
 

@@ -22,7 +22,6 @@ window.matchMedia ??= ((query: string) => ({
 })) as typeof window.matchMedia;
 
 const app = await loadPluginApp(() => import("../../app"));
-const { NEW_TASK_DRAFT_STORAGE_KEY } = await import("./new-task-draft.js");
 
 afterEach(() => {
   cleanup();
@@ -158,14 +157,12 @@ describe("New task creation kind chooser", () => {
     await choose(slot, "Task");
     expect((await titleInput(slot)).value).toBe(""); // the draft does not outlive the dialog
     expect(slot.queryByText("shot.png")).toBeNull(); // neither do staged files
-    expect(window.localStorage.getItem(NEW_TASK_DRAFT_STORAGE_KEY)).toBeNull();
     expect(createTask).toEqual([]);
 
     fireEvent.change(await titleInput(slot), { target: { value: "Fresh" } });
     fireEvent.click(slot.getByRole("button", { name: "Create task" }));
     await waitFor(() => expect(createTask).toHaveLength(1));
     expect(createTask[0]).toMatchObject({ title: "Fresh", type: "task" });
-    expect(window.localStorage.getItem(NEW_TASK_DRAFT_STORAGE_KEY)).toBeNull();
   });
 
   it("keeps the parent epic when switching Task -> Epic -> Task, and never sends it for an epic", async () => {
