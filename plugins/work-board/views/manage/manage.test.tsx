@@ -1182,7 +1182,7 @@ describe("Manage folders", () => {
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
 
-    await slot.findByText(/1 project and 1 subfolder.*top level/i);
+    await slot.findByText(/1 project and 1 subfolder.*top level.*no tasks.*deleted/i);
     fireEvent.click(slot.getByRole("button", { name: "Delete folder" }));
     await waitFor(() => expect(deleteCalls).toHaveLength(1));
     expect(deleteCalls[0]).toMatchObject({ folderId: parentFolder.id });
@@ -1221,7 +1221,7 @@ describe("Manage folders", () => {
     expect(deleteCalls).toHaveLength(0);
 
     releaseProjects!();
-    await slot.findByText(/1 project and 1 subfolder.*top level/i);
+    await slot.findByText(/1 project and 1 subfolder.*top level.*no tasks.*deleted/i);
     await waitFor(() =>
       expect(
         slot.getByRole("button", { name: "Delete folder" }),
@@ -1265,7 +1265,7 @@ describe("Manage folders", () => {
     fireEvent.click(
       await slot.findByRole("button", { name: "Delete folder bb" }),
     );
-    await slot.findByText(/1 project and 1 subfolder.*top level/i);
+    await slot.findByText(/1 project and 1 subfolder.*top level.*no tasks.*deleted/i);
     fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
 
     projectsUnavailable = true;

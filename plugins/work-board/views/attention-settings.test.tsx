@@ -123,6 +123,7 @@ it("shows notices off with the hint to choose a manager, saves the manager on pi
     await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
     const unknown = await within(section).findByTestId("attention-unknown");
     expect(unknown.textContent).toMatch(/unknown/i);
+    expect(unknown.textContent).toMatch(/never resends.*accept.*lost/i);
     expect(within(unknown).queryByRole("button", { name: "Send again" })).toBeNull();
     // An unresolved delivery is announced in the summary too.
     expect(within(section).getByTestId("attention-unknown-count").closest("summary")).not.toBeNull();
@@ -219,7 +220,7 @@ it("shows On and Switching off with their copy, offers Send again only when the 
     db.prepare("INSERT INTO attention_attempt_items(attempt_id, occurrence_id) VALUES ('a1', 'o1')").run();
     await settings.behavior.emitRealtime("settings:changed", { projectId: project.id });
     const unknown = await within(section).findByTestId("attention-unknown");
-    expect(unknown.textContent).toMatch(/send again/i);
+    expect(unknown.textContent).toMatch(/never resends.*send again.*lost/i);
     expect(within(unknown).getByRole("button", { name: "Send again" })).toBeTruthy();
     expect(within(unknown).getByRole("button", { name: "Accept the loss" })).toBeTruthy();
     // Switching off while a notice is being sent.

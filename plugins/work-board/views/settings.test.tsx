@@ -868,19 +868,19 @@ it("edits the plan-gated statuses as chips: add and remove save the flag, cancel
     // The first switch to required marked In progress and every later status; chips follow the project status order.
     expect(settings.getByRole("heading", { name: "Statuses that need an approved plan" })).toBeTruthy();
     expect(chips()).toEqual(["Remove In Progress", "Remove In Review", "Remove Done"]);
-    expect(free()).toMatch(/Backlog, Todo, Planning, Canceled/);
+    expect(free()).toMatch(/without.*approved plan.*Backlog, Todo, Planning, Canceled/i);
     expect(settings.getByTestId("plan-gated-statuses").querySelectorAll("[data-status-icon]")).toHaveLength(3);
     // Adding offers the unmarked statuses except canceled.
     fireEvent.click(settings.getByRole("combobox", { name: "Add status" }));
     expect((await settings.findAllByRole("option")).map(option => option.textContent)).toEqual(["Backlog", "Todo", "Planning"]);
     fireEvent.click(settings.getByRole("option", { name: "Todo" }));
     await waitFor(() => expect(flag("todo")).toBe(true));
-    await waitFor(() => expect(free()).toMatch(/Backlog, Planning, Canceled/));
+    await waitFor(() => expect(free()).toMatch(/without.*approved plan.*Backlog, Planning, Canceled/i));
     expect(chips()).toEqual(["Remove Todo", "Remove In Progress", "Remove In Review", "Remove Done"]);
     // Removing clears the flag and the status leaves the chips.
     fireEvent.click(settings.getByRole("button", { name: "Remove Done" }));
     await waitFor(() => expect(flag("done")).toBe(false));
-    await waitFor(() => expect(free()).toMatch(/Backlog, Planning, Done, Canceled/));
+    await waitFor(() => expect(free()).toMatch(/without.*approved plan.*Backlog, Planning, Done, Canceled/i));
     expect(chips()).toEqual(["Remove Todo", "Remove In Progress", "Remove In Review"]);
     expect(flag("canceled")).toBe(false);
   } finally { cleanup(); await harness.dispose(); }
@@ -1154,7 +1154,7 @@ it("picks the statuses an agent's Done may come from: the picker shows only whil
       if (!within(document.body).queryByText(sentence)) fireEvent.click(region().getByRole("button", { name: "About Done after review" }));
       return within(document.body).getByText(sentence).textContent!;
     };
-    expect(hint()).toMatch(/Done.*any status.*approving review.*Doing/i);
+    expect(hint()).toMatch(/Done.*any status.*approving review.*Doing.*never blocked/i);
     // Closed statuses are never offered.
     fireEvent.click(within(picker).getByRole("combobox", { name: "Add status" }));
     expect((await settings.findAllByRole("option")).map(option => option.textContent)).toEqual(["Ideas", "Doing", "Checking", "QA"]);

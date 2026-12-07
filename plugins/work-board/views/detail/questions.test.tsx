@@ -756,7 +756,7 @@ it("reads a superseded check neutrally after withdraw, reopen or withdraw-then-e
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   for (const [id, prompt, earlier] of [[withdrawn.id, withdrawn.prompt, "Problem found: empty axis"], [reopened.id, reopened.prompt, "Confirmed by hand"], [edited.id, "Does the badge count correctly?", "Problem found: off by one"]] as const) {
     const row = await slot.findByLabelText(`Superseded check: ${prompt}`);
-    expect(within(row).getByText(/previously answered/i)).toBeTruthy();
+    expect(within(row).getByText(/previously answered.*no current answer/i)).toBeTruthy();
     expect(within(row).queryByText(/withdrawn/i)).toBeNull();
     const link = slot.getAllByRole("link", { name: "Replaces an earlier check" }).find((candidate) => candidate.getAttribute("href") === `#${row.id}`)!;
     expect(id).toBeTruthy();
@@ -769,7 +769,7 @@ it("reads a superseded check neutrally after withdraw, reopen or withdraw-then-e
   }
   const never = slot.getByLabelText(`Superseded check: ${unanswered.prompt}`);
   expect(slot.getByText("Not answered")).toBeTruthy();
-  expect(within(never).getByText(/no answer/i)).toBeTruthy();
+  expect(within(never).getByText(/no answer.*superseded/i)).toBeTruthy();
 });
 
 async function exampleChain() {
