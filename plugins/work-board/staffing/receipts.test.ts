@@ -111,7 +111,7 @@ describe("settlement re-reads the attempt and checks the answer", () => {
     f.service.settleOutcome(attempt.attempt_id, started("thr_child", "pending"));
     expect(launches(f)[0]!.attachment).toBe("confirmed");
     expect(f.events("attachment").map((event) => event.data.attachment)).toEqual(["confirmed"]);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM comments WHERE task_id=? AND body LIKE 'Staffing:%'").get(f.task.id)).toEqual({ n: 1 });
+    expect(f.store.tasks.listComments(f.task.id).filter((comment) => comment.body.startsWith("Staffing:"))).toHaveLength(1);
   });
 
   it("does not revive a settled attempt from a late cap, progress or refusal answer", async () => {

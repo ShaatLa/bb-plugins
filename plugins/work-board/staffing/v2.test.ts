@@ -220,7 +220,7 @@ describe("staffing v2", () => {
     await declare(f);
     const root = await mkdtemp(join(tmpdir(), "staffing-archive-"));
     try {
-      for (const { id } of f.db.prepare<[], { id: string }>("SELECT id FROM task_threads").all()) {
+      for (const { id } of f.store.tasks.listTaskThreads(f.task.id)) {
         f.db.prepare("UPDATE task_threads SET id=? WHERE id=?").run(createUlid(), id);
       }
       f.db.prepare("UPDATE task_plans SET first_approved_version=approved_version WHERE task_id=?").run(f.task.id);
@@ -260,7 +260,7 @@ describe("staffing v2", () => {
   it("rejects v39 ordinary task data above 1 MiB without publishing a partial snapshot", async () => {
     const f = await readyV2();
     await declare(f);
-    for (const { id } of f.db.prepare<[], { id: string }>("SELECT id FROM task_threads").all()) {
+    for (const { id } of f.store.tasks.listTaskThreads(f.task.id)) {
       f.db.prepare("UPDATE task_threads SET id=? WHERE id=?").run(createUlid(), id);
     }
     f.db.prepare("UPDATE task_plans SET first_approved_version=approved_version WHERE task_id=?").run(f.task.id);

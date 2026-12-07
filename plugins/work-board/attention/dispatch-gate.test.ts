@@ -35,8 +35,11 @@ function gate(f: Fixture) {
   const user = (body = "please continue") => f.threads.addRow(THREAD, body, "user-origin");
   return { hook, rowOf, queued, inline, user };
 }
-const pauses = (f: Fixture) => f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM task_pauses").get()!.n;
-const lastEnd = (f: Fixture) => f.db.prepare("SELECT end_reason FROM pause_log WHERE event='end' ORDER BY id DESC").get();
+const pauses = async (f: Fixture) => (await Promise.all(f.store.tasks.listTasks({ projectId: f.tracker.id }).map((task) => f.call("listPauses", { taskId: task.id }) as Promise<{ pauses: unknown[] }>))).reduce((sum, result) => sum + result.pauses.length, 0);
+const lastEnd = async (f: Fixture) => {
+  const entry = ((await f.call("listPauseLog", { projectId: f.tracker.id, limit: 20 })) as { entries: Array<Record<string, unknown>> }).entries.find((row) => row.event === "end");
+  return entry ? { end_reason: entry.end_reason } : undefined;
+};
 const wait = (reason = "removing a stale Work Board reminder") => ({ action: "wait", reason, sendAt: expect.any(Number) });
 const delay = (decision: unknown) => (decision as { sendAt: number }).sendAt - Date.now();
 
@@ -83,7 +86,7 @@ it("deletes a queued reminder whose card was paused, never delivers it, and keep
   await vi.waitFor(() => expect(f.threads.rows).toHaveLength(0));
   await vi.waitFor(() => expect(f.harness.recheckCount).toBe(rechecks + 1));
   // The re-attempt finds nothing to deliver; the pause and the card state are untouched, and no occurrence opens again.
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   await f.service.drain();
   expect(f.occurrences()).toHaveLength(0);
   expect(f.threads.rows).toHaveLength(0);
@@ -126,11 +129,11 @@ it.each(["start-turn", "join-turn"] as const)("drops only the stale reminder fro
   expect(Math.round(delay(decision) / 1000)).toBe(5);
   await vi.waitFor(() => expect(f.harness.recheckCount).toBe(rechecks + 1));
   expect(f.threads.rows.map((candidate) => candidate.id)).toEqual([user.id]);
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   // The re-attempt carries the user row alone.
   expect(await g.queued([g.rowOf(user)], attempt)).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(attempt === "start-turn" ? 0 : 1);
-  if (attempt === "start-turn") expect(lastEnd(f)).toEqual({ end_reason: "turn_started" });
+  expect(await pauses(f)).toBe(attempt === "start-turn" ? 0 : 1);
+  if (attempt === "start-turn") expect(await lastEnd(f)).toEqual({ end_reason: "turn_started" });
   await f.dispose();
 });
 
@@ -150,7 +153,7 @@ it.each(["start-turn", "join-turn"] as const)("never proceeds while a stale remi
     await vi.waitFor(() => expect(warn).toHaveBeenCalledTimes(n));
   }
   expect(waits).toEqual([5, 30, 30]);
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   f.threads.deleteFail = false;
   await g.queued([g.rowOf(row), g.rowOf(user)], attempt);
   await vi.waitFor(() => expect(f.threads.rows.map((candidate) => candidate.id)).toEqual([user.id]));
@@ -167,7 +170,7 @@ it("lets a valid reminder through without ending any pause on the thread's cards
   startManualPause(f.db, other.id, "Waiting", 60_000, "thr_example");
   expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
   expect(await g.inline(row.content[0]!.text, "work-board")).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   await f.dispose();
 });
 
@@ -189,7 +192,7 @@ it("removes only the stale reminder of two cards and lets the valid one through"
   await vi.waitFor(() => expect(f.harness.recheckCount).toBe(rechecks + 1));
   expect(f.threads.rows.filter((candidate) => candidate.threadId === THREAD).map((candidate) => candidate.id)).toEqual([valid.id]);
   expect(await g.queued([g.rowOf(valid)])).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   await f.dispose();
 });
 
@@ -199,7 +202,7 @@ it("rejects an inline reminder whose card was paused in between", async () => {
   const g = gate(f);
   startManualPause(f.db, task.id, "Waiting", 60_000, "thr_example");
   expect(await g.inline(row.content[0]!.text, "work-board")).toEqual({ action: "reject", message: expect.stringContaining("stale reminder") });
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   await f.dispose();
 });
 
@@ -231,14 +234,14 @@ it.each([
   const start = () => startManualPause(f.db, task.id, "Waiting", 60_000, "thr_example");
   start();
   expect(await g.inline("hello", origin, "join-turn", sender)).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   expect(await g.inline("hello", origin, "start-turn", sender)).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(0);
-  expect(lastEnd(f)).toEqual({ end_reason: "turn_started" });
+  expect(await pauses(f)).toBe(0);
+  expect(await lastEnd(f)).toEqual({ end_reason: "turn_started" });
   start();
   const row = f.threads.addRow(THREAD, "hello", origin ?? "user-origin");
   expect(await g.queued([g.rowOf(row, sender)])).toEqual({ action: "proceed" });
-  expect(pauses(f)).toBe(0);
+  expect(await pauses(f)).toBe(0);
   await f.dispose();
 });
 
@@ -249,7 +252,7 @@ it("a turn that starts without admitted input, and a thread.active event, end no
   startManualPause(f.db, task.id, "Waiting", 60_000, "thr_example");
   await f.harness.emitThreadEvent("thread.active", { thread: makeThreadResponse({ id: THREAD, status: "active" }) });
   f.store.tasks.updateTaskThreadStatus(f.store.tasks.listTaskThreads(task.id)[0]!.id, "working");
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   await f.dispose();
 });
 
@@ -264,7 +267,7 @@ it("the busy-executor sequence ends with the pause kept and no new occurrence", 
   await f.service.drain();
   f.makeEligible();
   await f.service.drain();
-  expect(pauses(f)).toBe(1);
+  expect(await pauses(f)).toBe(1);
   expect(f.occurrences(true).filter((occurrence) => !occurrence.cleared_at)).toHaveLength(0);
   expect(f.threads.rows).toHaveLength(0);
   await f.dispose();

@@ -44,7 +44,7 @@ describe("agreement and automatic start", () => {
     expect(role).toMatchObject({ role: "executor", state: "started", effective: { profile: "standard", how: "match" }, launch: { threadId: "thr_child", providerId: "codex", modelId: "model-a", effort: "high", tier: "medium", attachment: "confirmed", profileKey: "standard" } });
     expect(view.rounds[0].events.map((event: { kind: string }) => event.kind)).toEqual(["roles_declared", "proposal", "proposal", "match", "claim", "started"]);
     expect(view.rounds[0].events[1].data.quota).toMatchObject({ source: "tokenomos" });
-    expect(f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Staffing:%'").all(f.task.id)).toHaveLength(1);
+    expect(f.store.tasks.listComments(f.task.id).filter((comment) => comment.body.startsWith("Staffing:"))).toHaveLength(1);
     // Nothing starts twice.
     await f.sweep();
     expect(f.world.calls).toHaveLength(1);

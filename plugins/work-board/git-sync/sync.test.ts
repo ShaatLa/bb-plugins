@@ -1576,11 +1576,12 @@ it("does not re-remember evidence links a project already has", async () => {
   const db = f.bb.storage.database();
   const prepare = vi.spyOn(db, "prepare");
   const before = f.harness.realtimeSignals.length;
-  const rows = (db.prepare("SELECT count(*) AS n FROM task_pr_links").get() as { n: number }).n;
+  const gitStore = createGitSyncStore(db);
+  const rows = gitStore.linksForProject(f.project.id).length;
   prepare.mockClear();
   await f.service.syncProject(f.project.id);
   expect(prepare.mock.calls.filter(([sql]) => String(sql).includes("FROM task_pr_links WHERE task_id = ?"))).toHaveLength(0);
-  expect((db.prepare("SELECT count(*) AS n FROM task_pr_links").get() as { n: number }).n).toBe(rows);
+  expect(gitStore.linksForProject(f.project.id).length).toBe(rows);
   expect(f.harness.realtimeSignals.slice(before)).toEqual([]);
 });
 

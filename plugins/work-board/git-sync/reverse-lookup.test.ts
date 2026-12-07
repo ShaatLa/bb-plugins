@@ -54,9 +54,9 @@ it("a snapshot write recomputes only the cards of its own project that link the 
 it("a repository rename rewrites only the link payloads of the snapshot's own project", async () => {
   const { f, git, own, foreign, ownLink, snapshot } = await twoProjects();
   git.saveSnapshot(f.tracker.id, ownLink, snapshot("org/renamed"));
-  const repositories = (taskId: string) => f.db.prepare<[string], { payload: string }>("SELECT payload FROM task_pr_links WHERE task_id=?").all(taskId).map((row) => JSON.parse(row.payload).repository);
-  expect(repositories(own.id)).toEqual(["org/renamed"]);
-  expect(repositories(foreign.id)).toEqual(["org/repo"]);
+  const repositories = (task: { id: string; projectId: string }) => git.linksForProject(task.projectId).filter((link) => link.taskId === task.id).map((link) => link.repository);
+  expect(repositories(own)).toEqual(["org/renamed"]);
+  expect(repositories(foreign)).toEqual(["org/repo"]);
 });
 
 it("serves each identity-first lookup from the identity index", async () => {

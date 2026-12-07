@@ -69,12 +69,12 @@ it.each([
     if (result?.action !== "wait") throw new Error("expected a wait");
     if (timed) expect(result.sendAt).toBe(booking.sendAt);
     else expect(result.sendAt! - Date.now()).toBeGreaterThan(59_000);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 1 });
+    expect((await f.call("listPauses", { taskId: task.id })).pauses).toHaveLength(1);
     expect(f.read).toHaveBeenCalledTimes(1);
     expect(f.threads.sends).toBe(0);
     f.setQueue([]);
     expect(await hook(failed({ queuedMessages: [...group] }))).toEqual({ action: "proceed" });
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 0 });
+    expect((await f.call("listPauses", { taskId: task.id })).pauses).toHaveLength(0);
   } finally { await f.dispose(); }
 });
 
