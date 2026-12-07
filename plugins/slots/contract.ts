@@ -73,6 +73,9 @@ type PathCategory = Required<PathEvidence>;
 /** Justifications callers can give for a heavy placement override. */
 export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing", "owner-preview"];
 /** Placement reasons slots-run passes to acquire as `why`. */
+/** Closed codes of the preparation phase that failed before the wrapper's command started (`place-end` with outcome `setup-failed`). */
+export const SETUP_STEPS = ["git-snapshot", "include-stage", "archive", "upload", "mirror-init", "mirror-unpack", "dependencies", "mirror-index", "git-verify", "remote-cwd"] as const;
+export type SetupStep = (typeof SETUP_STEPS)[number];
 export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];
 /** A use's own local reason: the wrapper's, or the server's for a project policy or a plain local acquire. */
@@ -149,6 +152,8 @@ export interface AuditEvent extends PlacementEvidence {
   /** Whether this place event has per-use completion tracking. */
   timed?: true;
   outcome?: string;
+  /** Only on a `place-end` with outcome `setup-failed`; absent when the phase is unknown and on events recorded before it existed. */
+  setupStep?: SetupStep;
   placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
   clock?: ClockRecord;
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[] };
@@ -356,7 +361,7 @@ export type Input =
   | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }
   | ({ type: "acquire"; commandName?: string } & PlacementEvidence & Omit<RequestParams, "wait" | "timeoutMs">)
-  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string }
+  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string; setupStep?: SetupStep }
   | ({ type: "release" } & ReleaseParams)
   | ({ type: "heartbeat" } & HeartbeatParams)
   | ({ type: "gate" } & GateParams)

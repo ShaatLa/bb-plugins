@@ -290,6 +290,11 @@ case "$1 $2" in
         else echo "use use-1 lease lease-2 renew 30 local-host host_local"; fi ;;
       *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
     esac ;;
+  "slots done")
+    case " $* " in *" --setup-step "*)
+      [ -z "$DONE_STEP_FAIL" ] || exit 2
+      [ -z "$DONE_STEP_HANG" ] || exec sleep 20 ;;
+    esac ;;
   "slots heartbeat")
     if [ -n "$GRANT_TRACE" ]; then
       if grep -q '^slots-run: grant use use-11 lease lease-12 host host_example$' "$GRANT_TRACE"; then
@@ -345,7 +350,8 @@ case "$1 $2" in
       fi
       [ "$1" = --id ] && id=$2; shift
     done; shift
-    if [ -n "$TARGET_SCROLL" ]; then printf 'slots-run setup-failed %s\\n' "$9" > "$LOG.target-scroll"; exit 69; fi
+    if [ -n "$TARGET_SCROLL" ]; then printf 'slots-run setup-failed %s%s\\n' "$9" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" > "$LOG.target-scroll"; exit 69; fi
+    if [ -n "$TARGET_DIRECT" ]; then printf 'slots-run setup-failed %s%s\\nTerminal %s exited with code 69.\\n' "$9" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" "$id"; exit 69; fi
     if [ -n "$FORGE" ]; then
       r=\${8%.b64}.ret; n=$9; [ "$FORGE_META" != nonce ] || n=wrong
       if [ "$FORGE_META" != none ]; then
@@ -550,6 +556,7 @@ it.each(["neither", "local", "remote"])("tracks two targeted receipts and isolat
     const log = await w.log();
     expect(log.match(/slots done use-11/g)).toHaveLength(1);
     expect(log.match(/slots done use-21/g)).toHaveLength(1);
+    expect(log).not.toContain("--setup-step");
   } finally { kill(local.child); kill(remote.child); }
 });
 
@@ -596,6 +603,10 @@ it.each([
   expect(log.match(/slots acquire/g)).toHaveLength(1);
   expect(log).not.toContain("--retry-of");
   expect(log.match(/slots done use-11/g)).toHaveLength(1);
+  // Only a phase this wrapper or its runner names is recorded; a path, docker or old-format failure stays unknown.
+  const step = { snapshot: "git-snapshot", include: "include-stage", manifest: "include-stage", archive: "archive", compression: "archive", encoding: "archive", upload: "upload", "setup marker": "git-verify" }[failure as string];
+  expect(log).toContain(step ? `slots done use-11 --outcome setup-failed --setup-step ${step}\n` : "slots done use-11 --outcome ");
+  if (!step) expect(log).not.toContain("--setup-step");
 });
 
 it("runs the targeted remote Docker clock guard under the same use as the command", async () => {
@@ -1627,4 +1638,78 @@ it.skipIf(!hasFlock)("fences clock steps in the VM with its lock and a token mar
     const readOnly = run("CLOCK_VM_CLOSE", "xxxxxxxxxxxxxxxxxxxxxxxx");
     expect(readOnly.status).toBe(78); expect(readOnly.stdout).not.toContain("closed");
   } finally { await chmod(state, 0o755); }
+});
+
+// --- setup-failed names the preparation phase that failed ---
+const doneLines = (log: string) => log.split("\n").filter(line => line.startsWith("slots done "));
+/** A tool that fails or acts only inside the other machine's runner (HOME is the fake one there); the wrapper itself runs the real tool. */
+async function shim(w: Awaited<ReturnType<typeof world>>, tool: string, body: string) {
+  const real = execFileSync("which", [tool], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, tool), `#!/bin/sh\nif [ "$HOME" = "$FAKE_HOME" ]; then\n${body}\nfi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+}
+it.each([
+  ["mirror-init", "creating the mirror", async (w: Awaited<ReturnType<typeof world>>) => shim(w, "mkdir", 'case "$*" in "-p "*"/.bb-slots/work/"*) exit 1 ;; esac')],
+  ["mirror-init", "a lock that never frees", async (w: Awaited<ReturnType<typeof world>>) => { await mkdir(`${w.mirror}-git.lock`, { recursive: true }); await shim(w, "sleep", "exit 0"); }],
+  ["mirror-unpack", "unpacking", async (w: Awaited<ReturnType<typeof world>>) => shim(w, "tar", 'case "$1" in xzf) exit 1 ;; esac')],
+  ["mirror-unpack", "a stop signal while preparing", async (w: Awaited<ReturnType<typeof world>>) => shim(w, "tar", 'case "$1" in tzf) kill -TERM $PPID ;; esac')],
+  ["dependencies", "installing dependencies", async (w: Awaited<ReturnType<typeof world>>) => { await writeFile(join(w.repo, "package-lock.json"), "{}"); await shim(w, "npm", "exit 1"); }],
+  ["mirror-index", "indexing the mirror", async (w: Awaited<ReturnType<typeof world>>) => { await mkdir(join(`${w.mirror}-git.snap`, "keep"), { recursive: true }); }],
+  ["git-verify", "verifying Git", async (w: Awaited<ReturnType<typeof world>>) => shim(w, "git", 'case " $* " in *" rev-list --parents -n 1 HEAD "*) echo mismatch; exit 0 ;; esac')],
+  ["remote-cwd", "entering the command directory", async (w: Awaited<ReturnType<typeof world>>) => shim(w, "mkdir", 'case "$*" in "-p "*/.) exit 1 ;; esac')],
+])("records %s when the runner fails while %s and retries locally", async (step, _label, arrange) => {
+  const w = await world();
+  await arrange(w);
+  const result = spawnSync("sh", w.args("echo ran; exit 7", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8", timeout: 60000 });
+  expect(result.status, result.stderr + result.stdout).toBe(7);
+  expect(result.stderr).toContain("retrying locally");
+  const log = await w.log();
+  expect(doneLines(log)).toEqual([`slots done use-1 --outcome setup-failed --setup-step ${step}`, "slots done use-1 --outcome exit:7"]);
+  expect(log).toContain("--place local --why setup-failed --retry-of use-1");
+});
+
+it("never records a setup step for a command that exits 69", async () => {
+  const w = await world();
+  const result = spawnSync("sh", w.args("exit 69", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(doneLines(await w.log())).toEqual(["slots done use-1 --outcome exit:69"]);
+});
+
+it.each([
+  ["scrollback", { TARGET_SCROLL: "1" }],
+  ["terminal output", { TARGET_DIRECT: "1" }],
+] as const)("reads the setup step strictly from the %s marker", async (_path, mode) => {
+  const dones = async (stepText: string | undefined, targeted: boolean) => {
+    const w = await world();
+    const env = w.env({ ...(targeted ? { TARGET_GRANT: targetGrant() } : {}), ...mode, ...(stepText === undefined ? {} : { TARGET_SCROLL_STEP: stepText }) });
+    const args = targeted ? targetArgs(w, "echo ran; exit 7", "host_example", ["--git"]) : w.args("echo ran; exit 7", ["--git"]);
+    const result = spawnSync("sh", args, { cwd: w.repo, env, encoding: "utf8" });
+    return { result, dones: doneLines(await w.log()) };
+  };
+  for (const targeted of [true, false]) {
+    const prefix = "slots done use-" + (targeted ? "11" : "1") + " --outcome setup-failed";
+    for (const [text, expected] of [["archive", " --setup-step archive"], ["remote-cwd", " --setup-step remote-cwd"], [undefined, ""], ["", ""], ["mirror-init extra", ""], ["not-a-step", ""], ["ARCHIVE", ""]] as const) {
+      const { result, dones: lines } = await dones(text, targeted);
+      expect(lines[0], `${targeted} ${text}`).toBe(prefix + expected);
+      expect(result.status).toBe(targeted ? 69 : 7);
+      expect(lines).toHaveLength(targeted ? 1 : 2);
+    }
+  }
+});
+
+it("repeats a done once without the step flag when the flagged done fails", async () => {
+  const w = await world();
+  await rm(join(w.repo, ".git", "refs", "heads"), { recursive: true }); await mkdir(join(w.repo, ".git", "refs", "heads"));
+  const result = spawnSync("sh", targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_FAIL: "1" }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step git-snapshot", "slots done use-11 --outcome setup-failed"]);
+});
+
+it("does not repeat a done that timed out", async () => {
+  const w = await world();
+  await rm(join(w.repo, ".git", "refs", "heads"), { recursive: true }); await mkdir(join(w.repo, ".git", "refs", "heads"));
+  const started = Date.now();
+  const result = spawnSync("sh", targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_HANG: "1" }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(Date.now() - started).toBeLessThan(15000);
+  expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step git-snapshot"]);
 });

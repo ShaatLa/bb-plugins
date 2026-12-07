@@ -160,3 +160,20 @@ it("polls a busy remote lease and times out without creating a use", async () =>
   expect(calls.filter(c => c === "acquire").length).toBeGreaterThan(1);
   expect(calls).not.toContain("done");
 });
+
+it("passes a setup step to done only with the setup-failed outcome", async () => {
+  const host = createFakePluginHost({ pluginId: "slots", sdk: { system: { config: async () => ({ primaryHostId: "local" }) } } });
+  const invoke = vi.fn(async () => ({ ok: true, data: null }));
+  registerCli(host.bb, invoke as unknown as Invoke);
+  const done = (...flags: string[]) => host.harness.behavior.runCli(["done", USE, ...flags], { threadId: "a" });
+  expect((await done("--outcome", "setup-failed", "--setup-step", "archive")).exitCode).toBe(0);
+  expect(invoke).toHaveBeenLastCalledWith("done", { threadId: "a", useId: USE }, false, { outcome: "setup-failed", setupStep: "archive" });
+  expect((await done("--outcome", "setup-failed")).exitCode).toBe(0);
+  expect(invoke).toHaveBeenLastCalledWith("done", { threadId: "a", useId: USE }, false, { outcome: "setup-failed" });
+  invoke.mockClear();
+  expect((await done("--setup-step", "archive")).exitCode).toBe(1);
+  expect((await done("--outcome", "exit:1", "--setup-step", "archive")).exitCode).toBe(1);
+  expect((await done("--outcome", "setup-failed", "--setup-step", "../etc")).exitCode).not.toBe(0);
+  expect(invoke).not.toHaveBeenCalled();
+  await host.harness.lifecycle.dispose();
+});

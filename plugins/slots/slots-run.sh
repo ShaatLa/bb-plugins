@@ -20,13 +20,43 @@ cleanup() {
     if [ -n "$retry" ] && [ -z "$interrupted" ]; then
       if [ -n "$clock_fallback" ]; then outcome=docker-clock; else outcome=setup-failed; fi
     fi
-    bb slots done "$use" --outcome "$outcome" >/dev/null 2>&1 & dp=$!
-    n=0
-    while kill -0 "$dp" 2>/dev/null && [ "$n" -lt 10 ]; do sleep "$interval"; n=$((n + 1)); done
-    if kill -0 "$dp" 2>/dev/null; then kill -KILL "$dp" 2>/dev/null; fi
-    wait "$dp" 2>/dev/null
+    done_step=
+    [ "$outcome" != setup-failed ] || done_step=$setup_step
+    finish_use "$outcome" "$done_step" 10
   fi
   rm -rf "$dir"
+}
+# finish_use <outcome> <setup step or empty> [max waits of $interval]: one `done` for the use. If the call that names a setup step
+# fails, the same done is repeated once without it (an older Slots does not know the flag); a done that timed out is not repeated.
+finish_use() {
+  outcome_arg=$1 step_arg=$2 limit=$3 attempt=1 ticks=0
+  while :; do
+    set -- slots done "$use" --outcome "$outcome_arg"
+    [ "$attempt" != 1 ] || [ -z "$step_arg" ] || set -- "$@" --setup-step "$step_arg"
+    if [ -n "$limit" ]; then
+      bb "$@" >/dev/null 2>&1 & dp=$!
+      while kill -0 "$dp" 2>/dev/null && [ "$ticks" -lt "$limit" ]; do sleep "$interval"; ticks=$((ticks + 1)); done
+      if kill -0 "$dp" 2>/dev/null; then kill -KILL "$dp" 2>/dev/null; wait "$dp" 2>/dev/null; return 1; fi
+      wait "$dp" 2>/dev/null
+    else
+      bb "$@" >/dev/null 2>&1
+    fi && return 0
+    [ "$attempt" = 1 ] && [ -n "$step_arg" ] || return 1
+    attempt=2
+  done
+}
+# Closed codes of the phase that failed before the command started; the RUNNER marker and `done --setup-step` use the same list.
+SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd'
+# setup_marker <line>: true for this run's setup-failed marker. Sets setup_step to its code, or empty for an old or unrecognized form.
+setup_marker() {
+  marker_rest=${1#"slots-run setup-failed $nonce"}
+  [ "$marker_rest" != "$1" ] || return 1
+  setup_step=
+  case $marker_rest in
+    "") return 0 ;;
+    " "*) for marker_code in $SETUP_STEPS; do [ "${marker_rest# }" != "$marker_code" ] || setup_step=$marker_code; done; return 0 ;;
+  esac
+  return 1
 }
 # Perl for the other machine, one script with several modes. It travels as an argument, so it holds no single quote.
 PL='
@@ -109,6 +139,8 @@ key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts
 base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key ret=${upload%.b64}.ret
 perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl)
 legacy=
+# The phase now running; the setup-failed marker names it. Empty means unknown.
+setup_step=mirror-init
 cleanup_mirror() {
   [ -n "$legacy" ] || return
   if [ -n "$gitmode" ]; then rm -rf "$m/.git"; fi
@@ -121,7 +153,7 @@ remove_upload() {
 fail() {
   remove_upload
   if [ -n "$legacy" ]; then rm -f "$m.tgz" "$m.new.raw"; fi
-  echo "slots-run: $1" >&2; echo "slots-run setup-failed $nonce"; exit 69
+  echo "slots-run: $1" >&2; echo "slots-run setup-failed $nonce${setup_step:+ $setup_step}"; exit 69
 }
 decode_upload() {
   part=1
@@ -132,6 +164,8 @@ decode_upload() {
 }
 mkdir -p "$m" || fail "cannot create $m"
 # A kernel lock on fd 9 serializes runs on this mirror. It is dropped when this shell exits, whatever the cause.
+# A failed redirection of `exec` would end this shell without a marker, so probe the file in a subshell first.
+( : >>"$m.flock" ) 2>/dev/null || fail "could not open the mirror lock file $m.flock"
 exec 9>>"$m.flock"
 "$perl" -e "$pl" lock || fail "could not lock the mirror $m (is perl installed?)"
 # Runners of older versions know only this directory lock. Hold it too, so they never refresh the mirror under this run.
@@ -147,6 +181,7 @@ done
 trap "fail \"stopped while preparing the mirror\"" HUP INT TERM
 # An unchanged worktree is not unpacked again.
 if [ -n "$gitmode" ] || [ "$(cat "$m.hash" 2>/dev/null)" != "$hash" ] || [ ! -f "$m.manifest" ]; then
+  setup_step=mirror-unpack
   rm -f "$m.hash"
   if [ -n "$gitmode" ]; then
     rm -rf "$m/.git" || fail "could not reset Git metadata"
@@ -160,6 +195,7 @@ if [ -n "$gitmode" ] || [ "$(cat "$m.hash" 2>/dev/null)" != "$hash" ] || [ ! -f 
   fi
   if [ -f "$m.manifest" ]; then comm -23 "$m.manifest" "$m.new" | while IFS= read -r f; do rm -f "$m/$f"; done; fi
   mv "$m.new" "$m.manifest"; rm -f "$m.tgz"
+  setup_step=dependencies
   d=$rel
   while :; do
     for f in package-lock.json bun.lock bun.lockb; do
@@ -181,11 +217,13 @@ if [ -n "$gitmode" ] || [ "$(cat "$m.hash" 2>/dev/null)" != "$hash" ] || [ ! -f 
   printf %s "$hash" >"$m.hash"
 fi
 trap - HUP INT TERM
+setup_step=mirror-index
 if [ -z "$gitmode" ]; then remove_upload; fi
 touch "$m"
 find "$base" -mindepth 1 -maxdepth 1 -mtime +7 ! -name "*.flock" ! -name "*.lock" ! -name "$key*" -exec rm -rf {} + 2>/dev/null
 find "$(dirname "$upload")" -maxdepth 1 \( -name "bb-slots-*.ret.*" -o -name "bb-slots-*.b64.part.*" \) -mtime +1 -exec rm -rf {} + 2>/dev/null
 "$perl" -e "$pl" clean "$m" "$m.manifest" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
+setup_step=git-verify
 if [ -n "$gitmode" ]; then
   actual=$(git -C "$m" rev-list --parents -n 1 HEAD) &&
     [ "$actual" = "$(cat "$m/.git/slots-head")" ] || fail "Git HEAD, parents or status differ from the local snapshot"
@@ -206,7 +244,9 @@ if [ -n "$gitmode" ]; then
     cmp -s "$m/.git/slots-actual" "$m/.git/slots-status" || fail "Git HEAD, parents or status differ from the local snapshot"
   rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status"
 fi
-mkdir -p "$m/$rel" && cd "$m/$rel" || { echo "slots-run setup-failed $nonce"; exit 69; }
+setup_step=remote-cwd
+mkdir -p "$m/$rel" && cd "$m/$rel" || { echo "slots-run setup-failed $nonce $setup_step"; exit 69; }
+setup_step=
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
 rm -f "$m.hash"
 cmdpid=
@@ -654,16 +694,15 @@ upload_git_archive() {
     LC_ALL=C split -b "${SLOTS_RUN_TEST_UPLOAD_PART_BYTES:-15000000}" - "$dir/upload.part." 2>"$dir/err" ||
     [ -f "$dir/compress-failed" ]; then
     echo "could not split the compressed Git snapshot" >>"$dir/err"
+    setup_step=archive
     return 1
   fi
   rm -f "$dir/upload.tar"
   for piece in "$dir"/upload.part.*; do
     upload_parts=$((upload_parts + 1))
-    if [ -n "$interrupted" ] || ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err" ||
-      ! bb file write --host "$host" --stdin "$upload.part.$upload_parts" <"$dir/encoded" >/dev/null 2>"$dir/err"; then
-      remove_git_upload
-      return 1
-    fi
+    if [ -n "$interrupted" ]; then remove_git_upload; return 1; fi
+    if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then setup_step=archive; remove_git_upload; return 1; fi
+    if ! bb file write --host "$host" --stdin "$upload.part.$upload_parts" <"$dir/encoded" >/dev/null 2>"$dir/err"; then setup_step=upload; remove_git_upload; return 1; fi
     rm -f "$piece"
   done
   rm -f "$dir/encoded"
@@ -969,16 +1008,16 @@ remote_exec() {
   if [ -n "$gitmode" ]; then
     key=$key-git
     if ! git_worktree_list || ! git_snapshot; then
-      echo "slots-run: could not capture a standalone Git snapshot" >&2; retry=1; return 69
+      echo "slots-run: could not capture a standalone Git snapshot" >&2; setup_step=git-snapshot; retry=1; return 69
     fi
   else
     (cd "$root" && git ls-files -z -co --exclude-standard | tr '\0' '\n' | while IFS= read -r f; do { [ -e "$f" ] || [ -h "$f" ]; } && printf '%s\n' "$f"; done) >"$dir/files" || return 69
   fi
   if [ -f "$dir/include-args" ]; then
-    if ! node -e "$INCLUDE_JS" "$root" "$dir" stage; then retry=1; return 69; fi
+    if ! node -e "$INCLUDE_JS" "$root" "$dir" stage; then setup_step=include-stage; retry=1; return 69; fi
     if [ -s "$dir/include-files" ]; then
       if ! awk 'FILENAME == ARGV[1] { included[$0] = 1; next } !($0 in included)' "$dir/include-files" "$dir/files" >"$dir/worktree-files" ||
-         ! cat "$dir/worktree-files" "$dir/include-files" >"$dir/files"; then retry=1; return 69; fi
+         ! cat "$dir/worktree-files" "$dir/include-files" >"$dir/files"; then setup_step=include-stage; retry=1; return 69; fi
     fi
   fi
   (cd "$root" && git ls-files -z -o -i --exclude-standard) >"$dir/ignored" 2>/dev/null || : >"$dir/ignored"
@@ -997,7 +1036,7 @@ remote_exec() {
         COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" --no-recursion -C "$dir/include-stage" --null -T "$dir/include-files0";
       }; } &&
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
-      echo "slots-run: could not archive the Git snapshot" >&2; retry=1; return 69
+      echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; retry=1; return 69
     fi
     upload_git_archive
   else
@@ -1006,7 +1045,7 @@ remote_exec() {
   fi
   if [ "$?" -ne 0 ]; then
     if [ -n "$gitmode" ] && [ -n "$interrupted" ]; then return 130; fi
-    echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; retry=1; return 69
+    echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
   nonce=$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 24)
   name=$(bb machine show --json "$host" 2>/dev/null | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{process.stdout.write(JSON.parse(s).name||"")}catch{}})' 2>/dev/null)
@@ -1022,7 +1061,7 @@ remote_exec() {
     case $last in
       *"Terminal $term exited with code $code.")
         known=1
-        if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && [ "$(tail -n 2 "$dir/out" | head -n 1)" = "slots-run setup-failed $nonce" ]; then retry=1; fi
+        if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 2 "$dir/out" | head -n 1)"; then retry=1; fi
         sed "\$s/Terminal $term exited with code $code\.\$//; \${/^$/d;}" "$dir/out"
         return "$code" ;;
       *"Terminal $term is still running"*)
@@ -1038,7 +1077,7 @@ remote_exec() {
         code=${state#exit }; known=1
         if bb terminal output "$term" >"$dir/out" 2>/dev/null; then
           sed -E "\$s/Terminal $term (exited with code [0-9]*[.]|is still running.*)\$//; \${/^$/d;}" "$dir/out" >"$dir/scroll"
-          if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && [ "$(tail -n 1 "$dir/scroll")" = "slots-run setup-failed $nonce" ]; then retry=1; fi
+          if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 1 "$dir/scroll")"; then retry=1; fi
           cat "$dir/scroll"
         else
           echo "slots-run: output of the run on ${name:-$host} is no longer available" >&2
@@ -1073,7 +1112,7 @@ interrupt() {
   fi
 }
 trap interrupt INT TERM HUP
-pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
+pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= setup_step= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --) shift; break ;;
@@ -1435,7 +1474,9 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   if [ -z "$clock_fallback" ]; then echo "slots-run: remote setup failed before the command started; retrying locally" >&2; fi
   : > "$dir/stop"; kill "$loop" 2>/dev/null; wait "$loop" 2>/dev/null; loop=
   retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi
-  bb slots done "$use" --outcome "$why" >/dev/null 2>&1; use=; host=; rm -f "$dir/stop"
+  done_step=
+  [ "$why" != setup-failed ] || done_step=$setup_step
+  finish_use "$why" "$done_step"; use=; host=; setup_step=; rm -f "$dir/stop"
   place=local; explicit_local=; retry=
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   acquire || exit $?

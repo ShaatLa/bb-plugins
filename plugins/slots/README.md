@@ -253,6 +253,37 @@ path trigger does not verify equivalent tools on another host. Matching
 `place-end` events can include the wrapper's outcome, such as `exit:0`,
 `cancelled` or `setup-failed`.
 
+A `place-end` with outcome `setup-failed` for a remote use can also carry
+`setupStep`, the preparation phase that failed before the command started.
+It is one of a closed list, never a path, argument, environment value or
+stderr text:
+
+| `setupStep` | Failure |
+| --- | --- |
+| `git-snapshot` | Git snapshot or the file list |
+| `include-stage` | `--include` preparation or merging the file lists |
+| `archive` | archiving or encoding on the source machine |
+| `upload` | transferring the archive parts |
+| `mirror-init` | creating the mirror, opening or taking its lock, a stale lock timing out |
+| `mirror-unpack` | resetting Git metadata, decoding, listing and unpacking the archive |
+| `dependencies` | `npm ci` or `bun install` in the mirror |
+| `mirror-index` | cleaning and indexing the mirror |
+| `git-verify` | HEAD, parents, status, `origin/main`, shallow boundary or history check |
+| `remote-cwd` | creating or entering the command's directory |
+
+The field is absent when the phase is unknown: events recorded before it
+existed, a marker in the old form, a cancelled wrapper, an unexplained loss of
+the terminal, and any outcome other than `setup-failed`. The local retry has its
+own `place` and `place-end` events and a `retryOf` naming the remote use. To
+see why a retry happened, find the remote use ID in `retryOf` of the retry's
+`place` event, then read that use's `place-end` in `bb slots log --json`.
+
+The wrapper sends the code with `bb slots done <use> --outcome setup-failed
+--setup-step <code>`. The server accepts only a listed code together with that
+outcome and rejects anything else before it changes state. If that call fails,
+the wrapper repeats the same `done` once without the flag, so an older Slots
+still records the outcome. Update the wrapper and Slots together.
+
 The `time` object reports occupied slot time in milliseconds: `slotMs`,
 `slotMsByHost`, `avoidableSlotMs`, `avoidableSlotMsByHost` and
 `avoidableByThread` and `avoidableByPath`. Overlapping uses of the same lease split its duration,

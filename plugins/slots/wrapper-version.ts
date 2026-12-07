@@ -36,6 +36,7 @@ function compareVersion(left: NonNullable<ReturnType<typeof parseVersion>>, righ
 
 export interface AcquireClient extends PathEvidence {
   outcome?: string;
+  setupStep?: string;
   direct?: boolean;
   wrapperVersion?: string;
   commandName?: string;

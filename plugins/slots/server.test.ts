@@ -1057,6 +1057,44 @@ it("acquires two explicit heavy targets from one thread and reports the target o
   expect((await h.view()).pools.flatMap(pool => pool.leases).map(lease => lease.hostId)).toEqual(["local"]);
 });
 
+it("records the failed setup step on place-end through the CLI and RPC and rejects any other combination", async () => {
+  const h = await setup();
+  h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+  await h.configure({ remoteHosts: "host_example=4", gateSamples: 1 });
+  await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+  const use = async (job: string) => JSON.parse((await h.harness.behavior.runCli(
+    ["acquire", "--direct", "--pool", "heavy", "--job", job, "--est", "1m", "--target-host", "host_example", "--json"], { threadId: "a" })).stdout!).data.useId as string;
+  const done = (id: string, ...flags: string[]) => h.harness.behavior.runCli(["done", id, ...flags], { threadId: "a" });
+  const ends = async () => (JSON.parse((await h.harness.behavior.runCli(["log", "--json"])).stdout!).data.events as Record<string, unknown>[]).filter(e => e.type === "place-end");
+  const first = await use("one"), second = await use("two"), third = await use("three");
+  const live = async () => (await h.view()).pools.flatMap(pool => pool.leases).flatMap(lease => lease.uses ?? []).map(entry => entry.id);
+  // Refused before any state change: the use stays active and nothing is recorded.
+  expect((await done(first, "--setup-step", "archive")).exitCode).not.toBe(0);
+  expect((await done(first, "--outcome", "exit:1", "--setup-step", "archive")).exitCode).not.toBe(0);
+  expect((await done(first, "--outcome", "docker-clock", "--setup-step", "archive")).exitCode).not.toBe(0);
+  expect((await done(first, "--outcome", "setup-failed", "--setup-step", "/home/user/path")).exitCode).not.toBe(0);
+  for (const [outcome, setupStep] of [["setup-failed", "nope"], ["exit:0", "archive"], [undefined, "archive"], ["setup-failed", ""]] as const) {
+    expect(await h.invoke("done", { threadId: "a", useId: first }, false, { ...(outcome ? { outcome } : {}), setupStep })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+  }
+  // The RPC itself takes only the use; a direct call cannot carry the field.
+  expect(await h.invoke("done", { threadId: "a", useId: first, setupStep: "archive" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+  expect(await live()).toEqual(expect.arrayContaining([first, second, third])); expect(await ends()).toEqual([]);
+  expect((await done(first, "--outcome", "setup-failed", "--setup-step", "upload")).exitCode).toBe(0);
+  expect(await h.invoke("done", { threadId: "a", useId: second }, false, { outcome: "setup-failed", setupStep: "mirror-init" })).toMatchObject({ ok: true });
+  expect((await done(third, "--outcome", "setup-failed")).exitCode).toBe(0);
+  const byUse = Object.fromEntries((await ends()).map(e => [e.useId as string, e]));
+  expect(byUse[first]).toMatchObject({ outcome: "setup-failed", setupStep: "upload" });
+  expect(byUse[second]).toMatchObject({ outcome: "setup-failed", setupStep: "mirror-init" });
+  expect(byUse[third]).toMatchObject({ outcome: "setup-failed" }); expect(byUse[third]).not.toHaveProperty("setupStep");
+  // A repeat after the use finished changes nothing and writes no second record.
+  expect((await done(first, "--outcome", "setup-failed")).exitCode).toBe(0);
+  expect((await done(first, "--outcome", "setup-failed", "--setup-step", "archive")).exitCode).toBe(0);
+  expect((await ends()).filter(e => e.useId === first)).toHaveLength(1);
+  expect((await ends()).find(e => e.useId === first)).toMatchObject({ setupStep: "upload" });
+  // Only closed codes reach the audit.
+  expect(JSON.stringify(await ends())).not.toMatch(/\/home|nope/);
+});
+
 it("requires a reason to override heavy placement and audits refusals separately from placement", async () => {
   const h = await setup();
   await h.configure({ remoteHosts: "host_example=1", heavyCapacity: 1 });

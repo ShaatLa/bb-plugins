@@ -9,7 +9,7 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
 import { apply, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
@@ -553,6 +553,11 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       }
       if (method === "done") {
         const outcome = client?.outcome;
+        if (client?.setupStep !== undefined) {
+          const step = (SETUP_STEPS as readonly string[]).find(code => code === client.setupStep);
+          if (!step || outcome !== "setup-failed") return invalid(`setupStep must be one of ${SETUP_STEPS.join(", ")} and goes only with outcome setup-failed`);
+          p.setupStep = step;
+        }
         if (outcome && !/[^a-z0-9:-]/.test(outcome) && (/^exit:[0-9]{1,3}$/.test(outcome)
           ? Number(outcome.slice(5)) <= 255 : ["cancelled", "setup-failed", "docker-clock"].includes(outcome))) {
           p.outcome = outcome;

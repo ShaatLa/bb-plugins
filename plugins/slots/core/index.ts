@@ -943,9 +943,11 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     // Compare the tracked runs before/after any reducer transition so explicit
     // release, expiry, transfer, cancellation and done share one accounting path.
     const end = (use?: Use) => {
-      const outcome = input.type === "done" && use?.id === input.useId ? input.outcome : undefined;
+      const done = input.type === "done" && use?.id === input.useId ? input : undefined;
+      const outcome = done?.outcome;
       const event = audit("place-end", { ...fields(old), threadId: use?.threadId ?? old.holderThreadId,
-        ...(use ? { useId: use.id } : {}), ...(outcome ? { outcome } : {}) });
+        ...(use ? { useId: use.id } : {}), ...(outcome ? { outcome } : {}),
+        ...(outcome === "setup-failed" && done?.setupStep ? { setupStep: done.setupStep } : {}) });
       (state.placeOutbox ??= []).push(structuredClone(event));
     };
     if (!current && !old.autoRelease) end();

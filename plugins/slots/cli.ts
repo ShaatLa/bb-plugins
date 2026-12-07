@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { LOCAL_OVERRIDE_REASONS, presenceText, WRAPPER_REASONS } from "./contract.js";
+import { LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
@@ -333,8 +333,11 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     } }),
     done: cliCommand({ summary: "Finish a wrapper use", options: { json, thread,
       outcome: { type: "string", description: "Internal: observed wrapper outcome" },
+      "setup-step": { type: "enum", values: SETUP_STEPS, description: "Internal: preparation phase that failed; only with --outcome setup-failed" },
     }, positionals: id("use"), async run(i,c) {
-      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome });
+      const step = i.options["setup-step"];
+      if (step !== undefined && i.options.outcome !== "setup-failed") return { exitCode: 1, stdout: "--setup-step goes only with --outcome setup-failed" };
+      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome, ...(step !== undefined ? { setupStep: step } : {}) });
       if (!result.ok && result.error.code === "not-found") return { exitCode: 0, stdout: i.options.json ? JSON.stringify(result) : "Done." };
       return renderResult("done", result, !!i.options.json);
     } }),

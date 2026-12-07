@@ -1066,6 +1066,21 @@ describe("heavy run placement", () => {
       .toMatchObject({ slotMsByHost: { r: 60 }, measuredIntervals: 2, unmeasuredStarts: 0 });
   });
 
+  it("records the setup step only on the place-end of a setup-failed use", () => {
+    const h = setup();
+    const ends = (t: Transition) => t.effects.flatMap(effect => effect.type === "audit" && effect.event.type === "place-end" ? [effect.event] : []);
+    const first = places(acquire(h, "a", { place: "auto" }))[0].useId!;
+    const second = places(acquire(h, "a", { place: "auto" }))[0].useId!;
+    const third = places(acquire(h, "a", { place: "auto" }))[0].useId!;
+    expect(ends(h.send({ type: "done", threadId: "a", useId: first, outcome: "setup-failed", setupStep: "mirror-unpack" }))).toMatchObject([{ useId: first, outcome: "setup-failed", setupStep: "mirror-unpack" }]);
+    // A step without the matching outcome never reaches the audit; an old done carries none.
+    const other = ends(h.send({ type: "done", threadId: "a", useId: second, outcome: "exit:1", setupStep: "archive" }));
+    expect(other).toMatchObject([{ useId: second, outcome: "exit:1" }]); expect(other[0]).not.toHaveProperty("setupStep");
+    const old = ends(h.send({ type: "done", threadId: "a", useId: third, outcome: "setup-failed" }));
+    expect(old).toMatchObject([{ useId: third, outcome: "setup-failed" }]); expect(old[0]).not.toHaveProperty("setupStep");
+    expect(stateSchema.parse(JSON.parse(JSON.stringify(h.state))).placeOutbox?.find(event => event.type === "place-end" && event.useId === first)).toMatchObject({ setupStep: "mirror-unpack" });
+  });
+
   it("sends no message per avoidable run unless the observer opts in to avoidable-local", () => {
     expect(DEFAULT_SETTINGS.observerEvents).not.toContain("avoidable-local");
     const h = setup({ observerEvents: DEFAULT_SETTINGS.observerEvents });
