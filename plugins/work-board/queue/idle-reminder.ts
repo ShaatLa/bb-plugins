@@ -117,14 +117,76 @@ function account(db: Database, projectId: string, fromMs: number, before: Record
   db.prepare<[string]>("DELETE FROM queue_idle_head_days WHERE day<?").run(oldest);
 }
 
-/** The first deadline of a new episode: the last per-stay reminder (not a digest's own ledger entry) the manager already got for these cards, never in the future. */
-function seedAnchor(db: Database, heads: readonly Head[], nowMs: number): string | null {
-  let latest: string | null = null;
-  for (const head of heads) {
-    const at = head.stay ? db.prepare<[string, string], { at: string | null }>("SELECT MAX(created_at) AS at FROM task_start_reminders WHERE task_id=? AND stay_id=? AND state='sent' AND json_extract(detail,'$.digest') IS NULL").get(head.taskId, head.stay)?.at : null;
-    if (at && (!latest || at > latest)) latest = at;
+const stayKey = (taskId: string, stay: string) => `${taskId}:${stay}`;
+type Reminders = ReadonlyMap<string, number>;
+
+/** The open episode's start, the stable bound for a confirmation stamped in the future; `nowMs` when no episode is open yet. */
+const episodeStartMs = (db: Database, projectId: string, nowMs: number) => Math.min(nowMs, Date.parse(episodeOf(db, projectId)?.started_at ?? "") || nowMs);
+
+/**
+ * When each head's stay was last reminded (ms): a sent per-stay reminder, or a digest the manager's turn admitted.
+ * `one_start_reminder` keeps only the first ledger row of a stay, so the repeated digests of the last interval are read from `queue_digests`
+ * (one query, filtered by time before any detail is parsed; an older one cannot matter). A digest never admitted (removed unread, or its manager
+ * changed) is not a reminder, and neither is `exceptDigest`, the unread digest being checked. A head with no entry was never reminded in this stay.
+ * A confirmation stamped after `nowMs` (a clock set back) is not trusted: any confirmation not in the future wins over it, and a head that has
+ * only such evidence counts from `episodeStart`, a bound that is not in the future and does not move while the episode lasts. Such a stamp stops
+ * mattering once the clock passes it, so the wait is bounded.
+ */
+function lastReminders(db: Database, projectId: string, heads: readonly Head[], nowMs: number, intervalMs: number, episodeStart: number, exceptDigest = "-"): Reminders {
+  const since = new Date(nowMs - intervalMs).toISOString(), found = new Map<string, number>(), skewed = new Set<string>();
+  const note = (taskId: string, stay: string, iso: string | null) => {
+    const raw = iso ? Date.parse(iso) : 0, key = stayKey(taskId, stay);
+    if (raw > nowMs) skewed.add(key);
+    else if (raw > (found.get(key) ?? 0)) found.set(key, raw);
+  };
+  const wanted = new Set(heads.flatMap((head) => head.stay ? [stayKey(head.taskId, head.stay)] : []));
+  for (const head of heads) if (head.stay) note(head.taskId, head.stay, db.prepare<[string, string, string], { at: string | null }>("SELECT MAX(created_at) AS at FROM task_start_reminders WHERE task_id=? AND stay_id=? AND state='sent' AND COALESCE(json_extract(detail,'$.digest'),'')<>?").get(head.taskId, head.stay, exceptDigest)?.at ?? null);
+  for (const row of db.prepare<[string, string, string], { admitted_at: string; detail: string }>("SELECT admitted_at, detail FROM queue_digests WHERE project_id=? AND state='sent' AND admitted_at>? AND digest_id<>?").all(projectId, since, exceptDigest))
+    for (const head of (JSON.parse(row.detail) as DigestDetail).heads) if (head.stay && wanted.has(stayKey(head.taskId, head.stay))) note(head.taskId, head.stay, row.admitted_at);
+  // The ledger cannot always hold a digest's confirmation (an earlier unsent row of the stay owns its unique slot), and a digest older than the
+  // interval is not scanned above. When another head is still cooling, such a head is looked up in the whole digest history (not in the future),
+  // so that it is not taken for a new stay and sent alone ahead of the head that waits. Without a cooling head nothing is lost.
+  const cooling = [...found.values()].some((at) => at + intervalMs > nowMs) || (skewed.size > 0 && episodeStart + intervalMs > nowMs);
+  if (cooling) for (const head of heads) {
+    if (!head.stay || found.has(stayKey(head.taskId, head.stay))) continue;
+    const row = db.prepare<[string, string, string, string, string], { admitted_at: string }>("SELECT admitted_at FROM queue_digests WHERE project_id=? AND state='sent' AND admitted_at IS NOT NULL AND admitted_at<=? AND digest_id<>? AND EXISTS (SELECT 1 FROM json_each(queue_digests.detail, '$.heads') h WHERE json_extract(h.value, '$.taskId')=? AND json_extract(h.value, '$.stay')=?) ORDER BY admitted_at DESC LIMIT 1")
+      .get(projectId, new Date(nowMs).toISOString(), exceptDigest, head.taskId, head.stay);
+    note(head.taskId, head.stay, row?.admitted_at ?? null);
   }
-  return latest && Date.parse(latest) > nowMs ? new Date(nowMs).toISOString() : latest;
+  for (const key of skewed) if (!found.has(key)) found.set(key, Math.min(episodeStart, nowMs));
+  return found;
+}
+const lastOf = (reminders: Reminders, head: Head) => head.stay ? reminders.get(stayKey(head.taskId, head.stay)) : undefined;
+/** The heads a digest may name now: those never reminded in this stay, or not for a whole interval (exactly one interval ago counts as due). */
+const dueHeads = <H extends Head>(reminders: Reminders, heads: readonly H[], nowMs: number, intervalMs: number) =>
+  heads.filter((head) => (lastOf(reminders, head) ?? -Infinity) + intervalMs <= nowMs);
+
+/**
+ * Whether the project's shared deadline is met. An episode that has sent a digest waits one interval from it. One with no send yet is due
+ * at once when a ready head was never reminded in its stay (a new stay); otherwise, when every ready head was reminded, one interval after
+ * the latest of those reminders. It is judged again from the heads ready now, so a new stay that left before the send justifies nothing.
+ */
+function episodeDue(anchorAt: string | null, reminders: Reminders, heads: readonly Head[], nowMs: number, intervalMs: number): boolean {
+  if (anchorAt) return Date.parse(anchorAt) + intervalMs <= nowMs;
+  const times = heads.map((head) => lastOf(reminders, head));
+  return times.some((at) => at === undefined) || Math.max(...(times as number[])) + intervalMs <= nowMs;
+}
+
+/** Every card the digest names is still due (the unread digest itself is not a reminder): the interval may have grown since it was written. */
+function namedHeadsDue(db: Database, projectId: string, detail: DigestDetail, digestId: string): boolean {
+  const nowMs = Date.now(), intervalMs = reminderSettings(db, projectId).intervalMinutes * 60_000;
+  return dueHeads(lastReminders(db, projectId, detail.heads, nowMs, intervalMs, episodeStartMs(db, projectId, nowMs), digestId), detail.heads, nowMs, intervalMs).length === detail.heads.length;
+}
+
+/**
+ * The first deadline of a new episode, so that short work bursts do not restart the wait: when every ready head was reminded in its stay, the
+ * latest of those reminders (the digest names them together then); a head never reminded, or none within the last interval, is due at once.
+ */
+function seedAnchor(reminders: Reminders, heads: readonly Head[], nowMs: number, intervalMs: number): string | null {
+  const times = heads.map((head) => lastOf(reminders, head));
+  if (!heads.length || times.some((at) => at === undefined)) return null;
+  const latest = Math.max(...(times as number[]));
+  return latest + intervalMs > nowMs ? new Date(latest).toISOString() : null;
 }
 
 interface DigestHead { queue: string; taskId: string; stay: string | null; key: string; title: string; command: string }
@@ -226,9 +288,15 @@ const drainDigests = createOnceNotices<DigestRow>({
     const seen = await observeProject(bb, store, row.project_id);
     if (seen.state === "unknown") return undefined;
     if (seen.state !== "idle") { for (const gone of endEpisode(db, row.project_id)) logSettled(bb, gone, "canceled: no ready card or work started"); return undefined; }
-    // The cards named are the ones ready now, not the ones ready when the row was written.
+    // The cards named are the ones ready now and not reminded within the interval, not the ones ready when the row was written; none left: nothing is sent.
     const detail = JSON.parse(row.detail) as DigestDetail;
-    detail.heads = headsOf(seen.heads);
+    const intervalMinutes = reminderSettings(db, row.project_id).intervalMinutes, nowMs = Date.now(), intervalMs = intervalMinutes * 60_000;
+    const reminders = lastReminders(db, row.project_id, seen.heads, nowMs, intervalMs, episodeStartMs(db, row.project_id, nowMs));
+    // The reason it was written may be gone (the new stay left): the shared deadline is judged again, then the heads that may be named.
+    const heads = dueHeads(reminders, seen.heads, nowMs, intervalMs);
+    if (!heads.length || !episodeDue(episodeOf(db, row.project_id)?.anchor_at ?? null, reminders, seen.heads, nowMs, intervalMs)) return undefined;
+    // The text states the interval in force now, not the one the row was written with.
+    detail.heads = headsOf(heads); detail.intervalMinutes = intervalMinutes;
     db.prepare<[string, string]>("UPDATE queue_digests SET detail=? WHERE digest_id=?").run(JSON.stringify(detail), row.digest_id);
     row.detail = JSON.stringify(detail);
     return () => stillIdle(db, row.project_id, row.episode_id) && detail.heads.every((head) => seen.hasSlot(head.taskId));
@@ -267,8 +335,8 @@ export async function inspectQueuedDigest(bb: BbPluginApi, text: string, threadI
   if (seen.state !== "idle") { endEpisode(db, row.project_id); return { state: "stale", key } as const; }
   // Every card it names must still be ready now: one that became held, started or moved makes the message untrue, whatever else is ready.
   const ready = (head: DigestHead) => seen.heads.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
-  if (!detail.heads.length || !detail.heads.every(ready)) return { state: "stale", key } as const;
-  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, detail) && detail.heads.every((head) => seen.hasSlot(head.taskId)) } as const;
+  if (!detail.heads.length || !detail.heads.every(ready) || !namedHeadsDue(db, row.project_id, detail, row.digest_id)) return { state: "stale", key } as const;
+  return { state: "valid", key, digestId: row.digest_id, current: () => mine() && namedHeadsReady(db, row.project_id, detail) && namedHeadsDue(db, row.project_id, detail, row.digest_id) && detail.heads.every((head) => seen.hasSlot(head.taskId)) } as const;
 }
 
 async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number): Promise<void> {
@@ -289,20 +357,24 @@ async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string,
     const now = candidates(db, projectId, at);
     if (!seen.heads.every((head) => head.queue === START_QUEUE ? now.start?.taskId === head.taskId : now.executors.some((other) => other.queue === head.queue && other.taskId === head.taskId))) return;
     let episode = episodeOf(db, projectId);
+    const intervalMs = settings.intervalMinutes * 60_000;
+    const reminders = lastReminders(db, projectId, seen.heads, nowMs, intervalMs, episode ? Date.parse(episode.started_at) : nowMs);
     if (!episode) {
-      db.prepare<[string, string, string, string | null]>("INSERT INTO queue_idle_episodes(project_id, episode_id, started_at, anchor_at) VALUES (?,?,?,?)").run(projectId, randomUUID(), at, seedAnchor(db, seen.heads, nowMs));
+      db.prepare<[string, string, string, string | null]>("INSERT INTO queue_idle_episodes(project_id, episode_id, started_at, anchor_at) VALUES (?,?,?,?)").run(projectId, randomUUID(), at, seedAnchor(reminders, seen.heads, nowMs, intervalMs));
       episode = episodeOf(db, projectId)!;
     }
     const heads = Object.fromEntries(seen.heads.map((head) => [head.queue, head.key]));
     if (!seen.partial && episode.observed_at && episode.observed_heads) account(db, projectId, Date.parse(episode.observed_at), JSON.parse(episode.observed_heads) as Record<string, string>, nowMs, heads);
     db.prepare<[string | null, string | null, string]>("UPDATE queue_idle_episodes SET observed_at=?, observed_heads=? WHERE project_id=?").run(seen.partial ? null : at, seen.partial ? null : JSON.stringify(heads), projectId);
-    const due = !episode.anchor_at || Date.parse(episode.anchor_at) + settings.intervalMinutes * 60_000 <= nowMs;
-    if (!due || waiting || !managerOf(db, projectId) || db.prepare<[string]>(`SELECT 1 FROM queue_digests WHERE project_id=? AND state IN ${OUTSTANDING}`).get(projectId)) return;
+    if (!episodeDue(episode.anchor_at, reminders, seen.heads, nowMs, intervalMs) || waiting || !managerOf(db, projectId) || db.prepare<[string]>(`SELECT 1 FROM queue_digests WHERE project_id=? AND state IN ${OUTSTANDING}`).get(projectId)) return;
+    // The project's shared deadline is met; a head reminded within the last interval (before this episode too) is not named again.
+    const named = dueHeads(reminders, seen.heads, nowMs, intervalMs);
+    if (!named.length) return;
     const cause = episode.anchor_at ? "interval_elapsed" : "initial_idle_ready";
-    const detail: DigestDetail = { prefix: db.prepare<[string], { prefix: string }>("SELECT prefix FROM projects WHERE id=?").get(projectId)!.prefix, intervalMinutes: settings.intervalMinutes, heads: headsOf(seen.heads) };
+    const detail: DigestDetail = { prefix: db.prepare<[string], { prefix: string }>("SELECT prefix FROM projects WHERE id=?").get(projectId)!.prefix, intervalMinutes: settings.intervalMinutes, heads: headsOf(named) };
     const id = randomUUID();
     db.prepare<(string | null)[]>("INSERT INTO queue_digests(digest_id, project_id, task_id, task_key, cause, detail, state, created_at, episode_id) VALUES (?,?,?,?,?,?,'pending',?,?)")
-      .run(id, projectId, seen.heads[0]!.taskId, seen.heads[0]!.key, cause, JSON.stringify(detail), at, episode.episode_id);
+      .run(id, projectId, named[0]!.taskId, named[0]!.key, cause, JSON.stringify(detail), at, episode.episode_id);
     bb.log.info(`queue reminder ${id} for ${detail.prefix}: cause=${cause} ready=${detail.heads.map((head) => head.key).join(",")} outcome=created`);
   })();
 }

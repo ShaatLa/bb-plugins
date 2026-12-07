@@ -8,6 +8,7 @@ import { bbCli, resetCapacityCache } from "./capacity";
 import { MAX_OBSERVATION_GAP_MS, idleReport, inspectQueuedDigest, observeProject, sweepIdleReminders } from "./idle-reminder";
 import { endEpisode } from "./reminder-settings";
 import { resetUnknownWindows, sweepStartQueues } from "./start-queue";
+import { currentStay } from "./store";
 
 const realRun = bbCli.run;
 const cli = { project: "ok" as "ok" | "fail", limit: 8, total: 5 };
@@ -308,6 +309,306 @@ describe("the digest", () => {
     expect(digests(f)).toEqual([]);
     await tick(f, 90 * MINUTE);
     expect(digests(f).map((row) => row.cause)).toEqual(["interval_elapsed"]);
+  });
+});
+
+describe("short work bursts and the interval", () => {
+  const createdAt = (f: F) => f.db.prepare<[], { created_at: string }>("SELECT created_at FROM queue_digests ORDER BY created_at, rowid").all().map((row) => (Date.parse(row.created_at) - START) / MINUTE);
+  /** One sweep a minute for `minutes`; the worker is busy in the minutes `busy` accepts. */
+  const run = async (f: F, state: { working: boolean }, minutes: number, busy: (minute: number) => boolean) => {
+    for (let minute = 0; minute < minutes; minute++) { state.working = busy(minute); await tick(f); }
+  };
+
+  it("reminds one unchanged card once per interval while a worker alternates working and idle", async () => {
+    const f = fixture();
+    const [a, busy] = [f.card("A", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    await run(f, state, 120, (minute) => minute % 6 >= 3);
+    expect(digests(f).map((row) => [row.cause, keysOf(row)])).toEqual([["initial_idle_ready", [a.key]], ["initial_idle_ready", [a.key]]]);
+    expect(createdAt(f).map((minute) => Math.floor(minute / 60))).toEqual([0, 1]);
+    expect(createdAt(f)[1]! - createdAt(f)[0]!).toBeGreaterThanOrEqual(60);
+  });
+
+  it("counts the exact interval as due, and again from the second reminder", async () => {
+    const f = fixture();
+    const [a, busy] = [f.card("A", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    const sweepAt = (minutes: number, working: boolean, extraMs = 0) => { state.working = working; vi.setSystemTime(START + minutes * MINUTE + extraMs); return sweepIdleReminders(f.bb, f.store); };
+    await sweepAt(1, false); // the first reminder
+    await sweepAt(30, true); await sweepAt(31, false);
+    await sweepAt(61, false, -1000);
+    expect(digests(f)).toHaveLength(1);
+    await sweepAt(61, false);
+    expect(digests(f).map((row) => row.cause)).toEqual(["initial_idle_ready", "interval_elapsed"]);
+    // The second reminder is the new base.
+    await sweepAt(90, true); await sweepAt(91, false);
+    await sweepAt(121, false, -1000);
+    expect(digests(f)).toHaveLength(2);
+    await sweepAt(121, false);
+    expect(digests(f)).toHaveLength(3);
+  });
+
+  it("reminds a new head, or a new stay, at once after a burst, without the card reminded a moment ago", async () => {
+    const f = fixture();
+    const [a, e, busy] = [f.card("A", "todo"), f.card("E", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    await tick(f);
+    state.working = true; await tick(f, 5 * MINUTE); state.working = false;
+    await execAdd(f, e);
+    await tick(f, MINUTE);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    state.working = true; await tick(f, 5 * MINUTE); state.working = false;
+    await f.call("queueRemove", { taskId: a.id, actor: MANAGER });
+    await startAdd(f, a); // a new stay of the same card
+    await tick(f, MINUTE);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key]]);
+    expect(toManager(f)).toHaveLength(3);
+  });
+
+  it("joins two heads reminded in different minutes into one digest at the later deadline, and keeps them together", async () => {
+    const f = fixture();
+    const [a, e, busy] = [f.card("A", "todo"), f.card("E", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    await run(f, state, 12, (minute) => minute % 5 >= 3);
+    await execAdd(f, e);
+    await run(f, state, 150, (minute) => minute % 5 >= 3);
+    const at = createdAt(f);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort(), [a.key, e.key].sort()]);
+    expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(60);
+    expect(at[2]! - at[0]!).toBeGreaterThanOrEqual(60 + (at[1]! - at[0]!) - 5);
+    expect(at[3]! - at[2]!).toBeGreaterThanOrEqual(60);
+  });
+
+  it("waits the usual interval after a digest was removed unread, in the same period", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    await optIn(f, 60);
+    f.threads.sendMode = "queue";
+    await tick(f);
+    f.threads.rows.length = 0; // the row is gone and the gate never admitted it
+    await tick(f, 40 * MINUTE);
+    expect(digests(f)).toHaveLength(1);
+    await tick(f, 20 * MINUTE);
+    expect(digests(f)).toHaveLength(2);
+  });
+
+  it("does not deliver a digest whose every head was reminded meanwhile", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    await optIn(f, 60);
+    reject(f);
+    await tick(f);
+    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+    f.threads.sendMode = "inline"; f.threads.sendError = undefined;
+    f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES ('r1',?,?,?,?,'ready','{}','owner',?,'sent',1)").run(f.tracker.id, a.id, a.key, currentStay(f.db, a.id)!.stay, new Date().toISOString());
+    f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
+    await tick(f, MINUTE);
+    expect(toManager(f)).toEqual([]);
+    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+  });
+});
+
+describe("the shared deadline at the pre-turn gate and at delivery", () => {
+  const clock = (f: F, state: { working: boolean }) => (minutes: number, working = false) => { state.working = working; vi.setSystemTime(START + minutes * MINUTE); return sweepIdleReminders(f.bb, f.store); };
+
+  it("withdraws a queued digest that became premature when the interval grew, without counting the digest itself", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    await optIn(f, 60);
+    const sweepAt = clock(f, { working: false });
+    await sweepAt(1); // reminded and admitted at minute 1
+    f.threads.sendMode = "queue";
+    await sweepAt(61);
+    const text = toManager(f).length === 1 ? f.threads.rows.filter((row) => row.threadId === MANAGER).map((row) => f.threads.text(row))[0]! : "";
+    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "valid" });
+    await set(f, "queueReminderIntervalMinutes", 120);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
+    await set(f, "queueReminderIntervalMinutes", 60);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "valid" });
+  });
+
+  it("does not let staggered heads alone bypass the deadline once the new stay that justified an immediate digest has left", async () => {
+    const f = fixture();
+    const [a, e, c, busy] = [f.card("A", "todo"), f.card("E", "todo"), f.card("C", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    const sweepAt = clock(f, state);
+    await sweepAt(1); // A reminded at minute 1
+    await sweepAt(10, true); await execAdd(f, e); await sweepAt(11); // E is new: reminded at minute 11, A left out
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    await sweepAt(62, true);
+    await f.call("queueAdd", { taskId: c.id, threadId: "thr_other", actor: "owner" });
+    reject(f);
+    await sweepAt(63); // A is due, C is new, E is not due yet: the digest [A, C] is written but not delivered
+    expect(digests(f).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["pending", [a.key, c.key].sort()]);
+    await f.call("queueRemove", { taskId: c.id, actor: MANAGER }); // the new stay leaves
+    f.threads.sendMode = "inline"; f.threads.sendError = undefined;
+    f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
+    await sweepAt(64);
+    expect(toManager(f)).toHaveLength(2);
+    expect(digests(f).map((row) => row.state).at(-1)).toBe("pending");
+    f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
+    await sweepAt(71); // E's own interval is over: the remaining heads go together
+    expect(digests(f).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["sent", [a.key, e.key].sort()]);
+    expect(toManager(f)).toHaveLength(3);
+  });
+});
+
+describe("an interval changed while a digest waits to be sent", () => {
+  it("gates delivery on the live interval and states it in the text", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    await optIn(f, 60);
+    const sweepAt = (minutes: number) => { vi.setSystemTime(START + minutes * MINUTE); return sweepIdleReminders(f.bb, f.store); };
+    await sweepAt(1);
+    reject(f);
+    await sweepAt(61); // due at 60 minutes: written, not delivered
+    expect(digests(f).map((row) => row.state)).toEqual(["sent", "pending"]);
+    f.threads.sendMode = "inline"; f.threads.sendError = undefined;
+    await set(f, "queueReminderIntervalMinutes", 120);
+    f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
+    await sweepAt(62);
+    expect(digests(f).map((row) => row.state)).toEqual(["sent", "pending"]);
+    await set(f, "queueReminderIntervalMinutes", 30);
+    f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
+    await sweepAt(63);
+    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect(toManager(f).at(-1)!.text).toContain("repeats every 30 minutes");
+  });
+});
+
+describe("what counts as a confirmation across episodes", () => {
+  const clock = (f: F, state: { working: boolean }) => (minutes: number, working = false) => { state.working = working; vi.setSystemTime(START + minutes * MINUTE); return sweepIdleReminders(f.bb, f.store); };
+
+  it("keeps two heads together when the ledger could not record one confirmation and it aged out of the recent scan", async () => {
+    const f = fixture();
+    const [a, e, busy] = [f.card("A", "todo"), f.card("E", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    // An earlier unsent row owns the stay's unique ledger slot, so the digest's own ledger row is ignored.
+    f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES ('r0',?,?,?,?,'ready','{}','owner',?,'pending',0)").run(f.tracker.id, a.id, a.key, currentStay(f.db, a.id)!.stay, new Date().toISOString());
+    const sweepAt = clock(f, state);
+    await sweepAt(1); // A reminded at minute 1
+    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders WHERE task_id=? AND state='sent'").get(a.id)).toEqual({ n: 0 });
+    await sweepAt(10, true); await execAdd(f, e); await sweepAt(11); // E reminded at minute 11
+    await sweepAt(62, true); await sweepAt(63); // A's confirmation is older than an interval, E's still cools
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    await sweepAt(70, true); await sweepAt(70);
+    expect(digests(f)).toHaveLength(2);
+    await sweepAt(71);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
+  });
+
+  it("does not carry a cooldown from a digest removed unread, however short the work burst", async () => {
+    const f = fixture();
+    const [a, busy] = [f.card("A", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    const sweepAt = clock(f, state);
+    f.threads.sendMode = "queue";
+    await sweepAt(1);
+    f.threads.rows.length = 0; // gone, never admitted
+    await sweepAt(10, true); await sweepAt(11);
+    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+  });
+
+  it("clamps a confirmation stamped in the future to the time of the observation", async () => {
+    const f = fixture();
+    const a = f.card("A", "todo");
+    await startAdd(f, a);
+    f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES ('rf',?,?,?,?,'ready','{}','owner',?,'sent',1)").run(f.tracker.id, a.id, a.key, currentStay(f.db, a.id)!.stay, new Date(START + 24 * HOUR).toISOString());
+    await optIn(f, 60);
+    const sweepAt = clock(f, { working: false });
+    await sweepAt(1);
+    await sweepAt(60);
+    expect(digests(f)).toEqual([]);
+    await sweepAt(61);
+    expect(digests(f).map(keysOf)).toEqual([[a.key]]);
+  });
+});
+
+describe("a confirmation stamped in the future (a clock set back)", () => {
+  const clock = (f: F, state: { working: boolean }) => (minutes: number, working = false) => { state.working = working; vi.setSystemTime(START + minutes * MINUTE); return sweepIdleReminders(f.bb, f.store); };
+  /** A sent per-stay reminder of the card's stay, stamped `minutes` after the start of the test. */
+  const stamp = (f: F, card: { id: string; key: string }, minutes: number) => f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES (?,?,?,?,?,'ready','{}','owner',?,'sent',1)")
+    .run(`future-${card.key}`, f.tracker.id, card.id, card.key, currentStay(f.db, card.id)!.stay, new Date(START + minutes * MINUTE).toISOString());
+  const setup = async (futureMinutes = 24 * 60) => {
+    const f = fixture();
+    const [a, e, busy] = [f.card("A", "todo"), f.card("E", "todo"), f.card("Busy", "in_progress")];
+    await startAdd(f, a);
+    stamp(f, a, futureMinutes);
+    const state = { working: false };
+    worker(f, busy, state);
+    await optIn(f, 60);
+    return { f, a, e, sweepAt: clock(f, state) };
+  };
+
+  it("does not make a future-only head eligible beside a new stay: it waits an interval from the episode's start", async () => {
+    const { f, a, e, sweepAt } = await setup();
+    await execAdd(f, e);
+    await sweepAt(1);
+    expect(digests(f).map(keysOf)).toEqual([[e.key]]);
+    await sweepAt(60);
+    expect(digests(f)).toHaveLength(1);
+    await sweepAt(61);
+    expect(digests(f).map(keysOf)).toEqual([[e.key], [a.key, e.key].sort()]);
+  });
+
+  it("is not shadowed by a later real confirmation: the real time decides, with a new head after a short burst", async () => {
+    const { f, a, e, sweepAt } = await setup();
+    await sweepAt(1); await sweepAt(61); // A waits an interval from the episode's start, then is reminded for real at minute 61
+    expect(digests(f).map(keysOf)).toEqual([[a.key]]);
+    await sweepAt(70, true); await execAdd(f, e); await sweepAt(71);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]); // A's real confirmation, 10 minutes old, is not hidden by the stamp
+    await sweepAt(120, true); await sweepAt(121); // E's confirmation at minute 71 still cools: nothing, though A's interval is over
+    expect(digests(f)).toHaveLength(2);
+    await sweepAt(131, true); await sweepAt(132);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
+  });
+
+  it("withdraws a queued digest at pickup when the interval grew, though a stamped row exists for the stay", async () => {
+    const { f, a, sweepAt } = await setup();
+    await sweepAt(1); await sweepAt(61); // reminded for real at minute 61
+    f.threads.sendMode = "queue";
+    await sweepAt(121);
+    const text = f.threads.rows.filter((row) => row.threadId === MANAGER).map((row) => f.threads.text(row))[0]!;
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [a.key]]);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "valid" });
+    await set(f, "queueReminderIntervalMinutes", 120);
+    expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
+  });
+
+  it("still makes progress across short work bursts: the stamp stops mattering once the clock passes it", async () => {
+    const { f, a, sweepAt } = await setup(30);
+    for (let minute = 1; minute <= 160; minute++) await sweepAt(minute, minute % 5 >= 3);
+    const at = f.db.prepare<[], { created_at: string }>("SELECT created_at FROM queue_digests ORDER BY created_at").all().map((row) => (Date.parse(row.created_at) - START) / MINUTE);
+    expect(digests(f).map(keysOf)).toEqual([[a.key], [a.key]]);
+    expect(at[0]!).toBeGreaterThanOrEqual(90); // an hour after the stamp, never earlier
+    expect(at[0]!).toBeLessThan(95);
+    expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(60);
   });
 });
 
