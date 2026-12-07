@@ -47,7 +47,7 @@ function fixture() {
   const links = (taskId: string) => f.db.prepare<[string], any>("SELECT thread_id, role, link_origin FROM task_threads WHERE task_id=?").all(taskId);
   const keys = () => computeOccupancy(f.db, f.tracker.id).holders.map((holder) => holder.key);
   const audit = () => listAudit(f.db, f.tracker.id, 100).reverse();
-  const comments = (taskId: string) => f.db.prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM comments WHERE task_id=?").get(taskId)!.n;
+  const comments = (taskId: string) => f.store.tasks.listComments(taskId).length;
   hosts.set(CHILD, { status: "active" });
   return { ...f, call, reserve, settle, limit, rows, links, keys, audit, comments, hosts, reads };
 }

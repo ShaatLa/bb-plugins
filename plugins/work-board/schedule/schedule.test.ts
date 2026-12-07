@@ -3,7 +3,7 @@ import { MANAGER } from "../attention/fixtures";
 import { historyLimits, receiptPolling } from "../steer";
 import { fixture, fixtures, rpcError } from "./fixture";
 import { POLICY_GIVE_UP_MS, recoverScheduledStarts } from "./service";
-import { claimDue, markerOf, recordOutcome } from "./store";
+import { claimDue, listLog, markerOf, recordOutcome } from "./store";
 import { joinArgs, parseStartTime, splitArgs } from "./when";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
@@ -141,7 +141,7 @@ describe("launching", () => {
     expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_launched", attached: 1 });
     expect(f.events()).toEqual(["scheduled", "launching", "launched"]);
     expect(f.comments().some((text) => text.includes("Scheduled start launched thr_launched"))).toBe(true);
-    expect(f.db.prepare("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id='thr_launched'").get(f.task.id)).toBeTruthy();
+    expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_launched")).toBe(true);
     await f.sweep(); await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
   });
@@ -271,7 +271,7 @@ describe("launching", () => {
     fail = false;
     await f.sweep();
     expect(f.row().attached).toBe(1);
-    expect(f.db.prepare("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id='thr_launched'").get(f.task.id)).toBeTruthy();
+    expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_launched")).toBe(true);
   });
 });
 
@@ -360,7 +360,7 @@ describe("restart and crash safety", () => {
     expect(f.row(f.task.id)).toMatchObject({ state: "launched", thread_id: "thr_mine" });
     expect(f.row(other.id)).toMatchObject({ state: "launched", thread_id: "thr_theirs" });
     expect(f.events(f.task.id)).toContain("reconciled");
-    expect(f.db.prepare("SELECT 1 FROM task_threads WHERE task_id=? AND thread_id='thr_mine'").get(f.task.id)).toBeTruthy();
+    expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_mine")).toBe(true);
   });
 
   it("saves the parent a launch uses, so a lost response after a spawn under a new parent reconciles to that session", async () => {
@@ -459,7 +459,7 @@ describe("recording and permissions", () => {
     await f.schedule("+10m");
     f.due();
     const claimed = claimDue(f.db, new Date().toISOString())!;
-    const logs = () => f.db.prepare<[], { n: number }>("SELECT count(*) AS n FROM scheduled_start_log").get()!.n;
+    const logs = () => listLog(f.db, { taskId: f.task.id }).length;
     const before = { logs: logs(), comments: f.comments("%").length };
     f.db.exec("CREATE TRIGGER boom BEFORE INSERT ON scheduled_start_notices BEGIN SELECT RAISE(ABORT, 'injected'); END");
     expect(() => recordOutcome(f.db, claimed.id, "launching", { state: "refused", error: "nope" })).toThrow(/injected/);

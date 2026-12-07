@@ -27,14 +27,14 @@ it("names only the predecessors that still hold the card, and keeps the stored r
   const second = blocker("Second");
   setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
-  const reason = () => (db.prepare("SELECT reason FROM task_pauses WHERE task_id=? AND signal='held'").get(card.id) as { reason: string }).reason;
-  const stored = reason();
+  const reason = async () => ((await harness.callRpc("listPauses", { taskId: card.id })) as { pauses: { signal: string; reason: string }[] }).pauses.find((p) => p.signal === "held")!.reason;
+  const stored = await reason();
   expect(pauseTargets(db, [card.id], []).held.get(card.id)).toEqual([{ kind: "task", taskKey: "EXA-2" }, { kind: "task", taskKey: "EXA-3" }]);
   store.tasks.updateTask(first.id, { status: "done" });
   expect(pauseTargets(db, [card.id], []).held.get(card.id)).toEqual([{ kind: "task", taskKey: "EXA-3" }]);
   db.prepare("DELETE FROM task_dependencies WHERE blocking_task_id=?").run(second.id);
   expect(pauseTargets(db, [card.id], []).held.has(card.id)).toBe(false);
-  expect(reason()).toBe(stored);
+  expect(await reason()).toBe(stored);
   await harness.dispose();
 });
 
@@ -45,7 +45,7 @@ it("names the open questions: checks by number, decisions by prompt, never a hel
   await ask("check", "Second?");
   setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
-  const stored = (db.prepare("SELECT reason FROM task_pauses WHERE task_id=?").get(card.id) as { reason: string }).reason;
+  expect(((await harness.callRpc("listPauses", { taskId: card.id })) as { pauses: { reason: string }[] }).pauses[0]?.reason).toBeTruthy();
   const targets = () => pauseTargets(db, [], [card.id]).owner_question.get(card.id);
   expect(targets()).toEqual([
     { kind: "question", questionId: decision.id, label: "decision «Which of the two example approaches shou…»" },
@@ -62,8 +62,9 @@ it("names the open questions: checks by number, decisions by prompt, never a hel
   await harness.callRpc("answerQuestion", { questionId: first.id, revision: 1, selectedOptionIds: [], answerText: "broken", authorName: "Owner" });
   // No question waits on the owner any more, so the answer's own write ends the owner-question pause.
   expect(targets()).toBeUndefined();
-  expect(db.prepare("SELECT reason FROM task_pauses WHERE task_id=?").get(card.id)).toBeUndefined();
-  expect(db.prepare("SELECT end_reason FROM pause_log WHERE task_id=? AND event='end' AND signal='owner_question'").get(card.id)).toEqual({ end_reason: "signal_cleared" });
+  expect(((await harness.callRpc("listPauses", { taskId: card.id })) as { pauses: unknown[] }).pauses).toHaveLength(0);
+  const log = ((await harness.callRpc("listPauseLog", { taskId: card.id, limit: 10 })) as { entries: Record<string, unknown>[] }).entries;
+  expect(log.find((entry) => entry.event === "end" && entry.signal === "owner_question")).toMatchObject({ end_reason: "signal_cleared" });
   await harness.dispose();
 });
 

@@ -1,6 +1,6 @@
 import { createFakePluginHost, makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { expect, it } from "vitest";
-import { createStore } from "../api";
+import { createStore, registerTasksApi } from "../api";
 import { registerDispatchGate } from "../attention/dispatch-gate";
 import { setPauseMode } from "./store";
 import { sweepPauseSignals } from "./signals";
@@ -8,6 +8,7 @@ import { sweepPauseSignals } from "./signals";
 it("pauses an idle background run and resumes when it ends", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -17,17 +18,20 @@ it("pauses an idle background run and resumes when it ends", async () => {
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: count, activePlanModeCount: 0, activeWorkflowCount: 0 } }]);
   await sweepPauseSignals(bb);
   expect(store.tasks.staleStatusFlags([task.id]).has(task.id)).toBe(false);
-  expect(db.prepare("SELECT event,signal,applied FROM pause_log WHERE task_id=?").get(task.id)).toEqual({ event: "start", signal: "background", applied: 1 });
+  const startLog = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries;
+  expect(startLog[0]).toMatchObject({ event: "start", signal: "background", applied: 1 });
   count = 0;
   await sweepPauseSignals(bb);
   expect(store.tasks.staleStatusFlags([task.id]).get(task.id)).toEqual(["no_active_thread"]);
-  expect(db.prepare("SELECT end_reason FROM pause_log WHERE task_id=? AND event='end'").get(task.id)).toEqual({ end_reason: "signal_cleared" });
+  const endLog = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries;
+  expect(endLog.find((entry) => entry.event === "end")).toMatchObject({ end_reason: "signal_cleared" });
   await harness.dispose();
 });
 
 it("keeps a resumed background run latched until its counts clear", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -39,21 +43,23 @@ it("keeps a resumed background run latched until its counts clear", async () => 
   const { endPauses } = await import("./store");
   db.transaction(() => endPauses(db, task.id, "resume", "owner"))();
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 0 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   count = 0;
   await sweepPauseSignals(bb);
   count = 1;
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 1 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(1);
   setPauseMode(db, project.id, "off");
   expect(db.prepare("SELECT count(*) AS n FROM pause_latches").get()).toEqual({ n: 0 });
-  expect(db.prepare("SELECT end_reason FROM pause_log WHERE event='end' ORDER BY id DESC").get()).toEqual({ end_reason: "mode_change" });
+  const ends = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries.filter((entry) => entry.event === "end");
+  expect(ends[0]).toMatchObject({ end_reason: "mode_change" });
   await harness.dispose();
 });
 
 it("reads a stored ab as on, applies the signal pause and preserves state on a failed read", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -61,10 +67,10 @@ it("reads a stored ab as on, applies the signal pause and preserves state on a f
   db.prepare("INSERT INTO pause_modes(project_id,mode,changed_at) VALUES (?, 'ab', ?)").run(project.id, new Date().toISOString());
   harness.sdk.stub("threads.list", async () => [{ ...makeThreadResponse({ id: "thr_example", status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 1, activePlanModeCount: 0, activeWorkflowCount: 0 } } as never]);
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 1 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses).toMatchObject([{ signal: "background" }]);
   harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT applied FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ applied: 1 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses).toMatchObject([{ signal: "background" }]);
   await harness.dispose();
 });
 
@@ -72,6 +78,7 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const { registerLifecycle } = await import("../lifecycle");
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const link = store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -85,11 +92,11 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
   store.tasks.updateTaskThreadStatus(link.id, "idle");
   await sweepPauseSignals(bb);
   expect(db.prepare("SELECT release_on FROM pause_latches").get()).toEqual({ release_on: "idle" });
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 0 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   await registerLifecycle(bb, store);
   await harness.emitThreadEvent("thread.idle", { thread: makeThreadResponse({ id: "thr_example", status: "idle" }), lastAssistantText: null });
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 1 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(1);
   setPauseMode(db, project.id, "off");
   expect(db.prepare("SELECT count(*) AS n FROM pause_latches").get()).toEqual({ n: 0 });
   await harness.dispose();
@@ -98,6 +105,7 @@ it("holds a turn-start latch until a real idle event and a mode change clears it
 it("does not recreate a pause after the mode changes during an SDK read", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_example", title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -110,13 +118,14 @@ it("does not recreate a pause after the mode changes during an SDK read", async 
   setPauseMode(db, project.id, "off");
   release();
   await sweep;
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses").get()).toEqual({ n: 0 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   await harness.dispose();
 });
 
 it("keeps independent background episodes for two threads", async () => {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
   const store = createStore(bb);
+  registerTasksApi(bb, store);
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   for (const id of ["thr_a", "thr_b"]) store.tasks.upsertTaskThread({ taskId: task.id, threadId: id, title: "Worker", presetName: "Agent", liveStatus: "idle" });
@@ -125,10 +134,10 @@ it("keeps independent background episodes for two threads", async () => {
   let first = 1;
   harness.sdk.stub("threads.list", async () => ["thr_a", "thr_b"].map(id => ({ ...makeThreadResponse({ id, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: id === "thr_a" ? first : 1, activePlanModeCount: 0, activeWorkflowCount: 0 } })));
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses WHERE signal='background'").get()).toEqual({ n: 2 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.filter((p) => p.signal === "background")).toHaveLength(2);
   first = 0;
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT thread_id FROM task_pauses WHERE signal='background'").get()).toEqual({ thread_id: "thr_b" });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string; threadId: string | null }[] }).pauses.filter((p) => p.signal === "background").map((p) => p.threadId)).toEqual(["thr_b"]);
   expect(store.tasks.staleStatusFlags([task.id]).has(task.id)).toBe(false);
   await harness.dispose();
 });
@@ -146,11 +155,11 @@ it("records and clears predecessor and owner-question waits", async () => {
   await harness.callRpc("createQuestion", { taskId: task.id, kind: "check", prompt: "Ready?" });
   setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT signal FROM task_pauses WHERE task_id=? ORDER BY signal").all(task.id)).toEqual([{ signal: "held" }, { signal: "owner_question" }]);
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal).sort()).toEqual(["held", "owner_question"]);
   store.tasks.updateTask(blocker.id, { status: "done" });
   db.prepare("DELETE FROM task_questions WHERE task_id=?").run(task.id);
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ n: 0 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   await harness.dispose();
 });
 
@@ -167,13 +176,14 @@ it("ignores a held check when it records owner-question waits", async () => {
   await ask("Second?");
   setPauseMode(db, project.id, "on");
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT signal FROM task_pauses WHERE task_id=?").all(task.id)).toEqual([{ signal: "owner_question" }]);
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal)).toEqual(["owner_question"]);
   // The first check fails: the second is held, and nobody waits on the owner any more.
   await harness.callRpc("answerQuestion", { questionId: first.id, revision: 1, selectedOptionIds: [], answerText: "broken", authorName: "Owner" });
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ n: 0 });
-  expect(db.prepare("SELECT end_reason,thread_id FROM pause_log WHERE task_id=? AND signal='owner_question' AND event='end'").get(task.id)).toEqual({ end_reason: "signal_cleared", thread_id: "system" });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
+  const endEntries = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries;
+  expect(endEntries.find((entry) => entry.signal === "owner_question" && entry.event === "end")).toMatchObject({ end_reason: "signal_cleared", thread_id: "system" });
   await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ n: 0 });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
   await harness.dispose();
 });
 
@@ -185,9 +195,10 @@ it("ends the owner-question pause in the last answer transaction", async () => {
   const task = store.tasks.createTask({ projectId: project.id, title: "Example", status: "in_progress" });
   const { question } = await harness.callRpc("createQuestion", { taskId: task.id, kind: "check", prompt: "Ready?" }) as { question: { id: string } };
   const db = bb.storage.database(); setPauseMode(db, project.id, "on"); await sweepPauseSignals(bb);
-  expect(db.prepare("SELECT signal FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ signal: "owner_question" });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: { signal: string }[] }).pauses.map((p) => p.signal)).toEqual(["owner_question"]);
   await harness.callRpc("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [], answerText: "Yes", authorName: "Owner" });
-  expect(db.prepare("SELECT signal FROM task_pauses WHERE task_id=?").get(task.id)).toBeUndefined();
-  expect(db.prepare("SELECT end_reason,thread_id FROM pause_log WHERE task_id=? AND event='end'").get(task.id)).toEqual({ end_reason: "signal_cleared", thread_id: "system" });
+  expect((await harness.callRpc("listPauses", { taskId: task.id }) as { pauses: unknown[] }).pauses).toHaveLength(0);
+  const logEntries = (await harness.callRpc("listPauseLog", { taskId: task.id, limit: 10 }) as { entries: Record<string, unknown>[] }).entries;
+  expect(logEntries.find((entry) => entry.event === "end")).toMatchObject({ end_reason: "signal_cleared", thread_id: "system" });
   await harness.dispose();
 });

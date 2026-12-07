@@ -1,12 +1,12 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { MANAGER } from "../attention/fixtures";
 import { fixture, fixtures } from "../schedule/fixture";
-import { claimDue, insertStart } from "../schedule/store";
+import { claimDue, getStart, insertStart } from "../schedule/store";
 import { receiptPolling } from "../steer";
 import { sweepQueueStarts } from "./executor-start";
 import { recoverQueueStarts } from "./queue-starts";
 import { drainStartReminders, executorHead, queueWaitingFor, stayOf, sweepStartQueues } from "./start-queue";
-import { onQueueChanged } from "./store";
+import { onQueueChanged, rowOf } from "./store";
 
 const EXEC = "thr_exec";
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; });
@@ -24,7 +24,7 @@ const status = (f: F, task: { id: string }) => f.store.tasks.getTask(task.id)!.s
 const startThread = (f: F, task: { id: string }, actor = MANAGER) => f.call("startNow", { taskId: task.id, launch: { kind: "thread" }, actor });
 const dependsOn = (f: F, task: { id: string }, blocker: { id: string }) => f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id) VALUES (?,?)").run(task.id, blocker.id);
 const waiting = async (f: F) => Object.fromEntries(((await f.call("queueList", { threadId: EXEC })).queues[0]?.entries ?? []).map((entry: any) => [entry.key, entry.waiting?.reason ?? null]));
-const comments = (f: F, task: { id: string }) => f.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND kind='system' ORDER BY rowid").all(task.id).map((row) => row.body);
+const comments = (f: F, task: { id: string }) => f.store.tasks.listComments(task.id).filter((comment) => comment.kind === "system").map((comment) => comment.body);
 
 describe("the reminder for an executor queue", () => {
   it("goes once to the live manager when the first card can start after the previous one reached review", async () => {
@@ -191,7 +191,7 @@ describe("start KEY to the executor", () => {
     expect(toExecutor(f)[0]!.text).toContain(a.key);
     expect(status(f, a)).toBe("in_progress");
     expect(startRows(f)).toEqual([{ state: "sent", thread_id: EXEC, error: null }]);
-    expect(f.db.prepare("SELECT thread_id FROM task_threads WHERE task_id=?").all(a.id)).toHaveLength(1);
+    expect(f.store.tasks.listTaskThreads(a.id)).toHaveLength(1);
     expect(status(f, b)).toBe("todo");
     // The card stays current in the queue and a second start is refused.
     await expect(startThread(f, a)).rejects.toThrow(/already in in_progress|already in progress or was sent/);
@@ -377,7 +377,7 @@ describe("start KEY to the executor", () => {
     f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
     f.db.prepare("INSERT INTO scheduled_starts(id,task_id,project_id,start_at,mode,builder_args,setter,state,parent_thread_id,created_at,updated_at) VALUES ('s_due',?,?,'2000-01-01T00:00:00.000Z','spawn_gate','[]','thr_x','scheduled','thr_x','2000-01-01T00:00:00.000Z','2000-01-01T00:00:00.000Z')").run(a.id, f.tracker.id);
     expect(claimDue(f.db, new Date().toISOString())).toBeUndefined();
-    expect(f.db.prepare<[], { state: string }>("SELECT state FROM scheduled_starts WHERE id='s_due'").get()!.state).toBe("scheduled");
+    expect(getStart(f.db, "s_due")!.state).toBe("scheduled");
     f.db.prepare("UPDATE scheduled_starts SET state='canceled'").run();
     f.db.prepare("UPDATE queue_starts SET state='sent'").run();
     await expect(f.schedule("+10m", f.gate, MANAGER, a.id)).rejects.toThrow(/was already started in thr_exec/);
@@ -407,15 +407,15 @@ describe("start KEY to the executor", () => {
     expect(status(f, closed)).toBe("done");
     expect(status(f, moved)).toBe("todo");
     expect(status(f, requeued)).toBe("todo");
-    expect(f.db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_queue WHERE task_id=?").get(requeued.id)).toEqual({ thread_id: "thr_elsewhere" });
+    expect(rowOf(f.db, requeued.id)).toMatchObject({ thread_id: "thr_elsewhere" });
     expect(comments(f, same).some((body) => /confirmed late/.test(body))).toBe(false);
     expect(status(f, same)).toBe("in_progress");
   });
 });
 
 describe("a start whose card changed while it was in flight or unknown", () => {
-  const places = (f: F, task: { id: string }) => f.db.prepare<[string], { thread_id: string; position: number }>("SELECT thread_id, position FROM task_queue WHERE task_id=?").get(task.id);
-  const linked = (f: F, task: { id: string }) => f.db.prepare("SELECT thread_id FROM task_threads WHERE task_id=?").all(task.id).length;
+  const places = (f: F, task: { id: string }) => { const row = rowOf(f.db, task.id); return row ? { thread_id: row.thread_id, position: row.position } : undefined; };
+  const linked = (f: F, task: { id: string }) => f.store.tasks.listTaskThreads(task.id).length;
   /** Starts the card with its send held, so the test can change the card before the answer comes back. */
   const inFlight = async (f: F, task: { id: string }) => {
     let release!: () => void;
@@ -529,7 +529,7 @@ describe("scheduling a queued card", () => {
     await f.sweep();
     expect(f.row(a.id).state).toBe("launched");
     expect(f.db.prepare<[string], { cause: string }>("SELECT cause FROM task_queue_log WHERE task_id=? AND action='remove'").get(a.id)).toEqual({ cause: "scheduled" });
-    expect(f.db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_queue WHERE task_id=?").get(a.id)!.n).toBe(0);
+    expect(rowOf(f.db, a.id)).toBeUndefined();
     expect(toExecutor(f)).toHaveLength(0);
     await sweep(f);
     expect(toManager(f)).toHaveLength(1);

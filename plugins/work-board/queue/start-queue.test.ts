@@ -494,7 +494,7 @@ describe("the reminder", () => {
     await sweep(f);
     expect(f.threads.requests.filter((request) => request.text.includes("start queue"))).toEqual([]);
     expect(reminderRows(f)).toEqual([{ task_key: a.key, state: "on_card", kind: "ready" }]);
-    const commentsOnCard = f.db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND body LIKE '%is next in the start queue%'").all(a.id);
+    const commentsOnCard = f.store.tasks.listComments(a.id).filter((comment) => comment.body.includes("is next in the start queue"));
     expect(commentsOnCard).toHaveLength(1);
     expect(commentsOnCard[0]!.body).toContain("No live thread could be told");
     const line = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting;

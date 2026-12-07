@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerTasksCli } from "../cli";
 import { drainQueueNotices, recoverQueueNotices, retireQueueNotices } from "./notices";
-import { dropThreadQueues, queueAdd, queueMove, queueRemove, queueMode, setQueueMode } from "./store";
+import { dropThreadQueues, listQueue, queueAdd, queueMove, queueRemove, queueMode, setQueueMode } from "./store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -36,7 +36,7 @@ function setup(options: { sendFails?: () => boolean; archived?: string[] } = {})
   const project = store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
   setQueueMode(db, project.id, "on");
   const card = (status = "todo", projectId = project.id) => store.tasks.createTask({ projectId, title: `Card ${Math.random().toString(36).slice(2, 6)}`, status });
-  const positions = (threadId = EXEC, projectId = project.id) => db.prepare<[string, string], { key: string; position: number }>("SELECT p.prefix || '-' || t.number AS key, q.position FROM task_queue q JOIN tasks t ON t.id=q.task_id JOIN projects p ON p.id=t.project_id WHERE q.project_id=? AND q.thread_id=? ORDER BY q.position").all(projectId, threadId);
+  const positions = (threadId = EXEC, projectId = project.id) => listQueue(db, { threadId, projectId }).flatMap((queue) => queue.entries.map((entry) => ({ key: entry.key, position: entry.position })));
   const manager = (id: string | null, projectId = project.id) => db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?,?,?,NULL) ON CONFLICT(tracker_id) DO UPDATE SET manager=excluded.manager").run(projectId, id, new Date().toISOString());
   const call = (method: string, input: Record<string, unknown>) => host.harness.callRpc(method as never, input as never) as Promise<any>;
   return { host, store, db, project, card, positions, manager, call, sent };

@@ -163,7 +163,7 @@ describe("pause and resume", () => {
     pause(f, paused.task.id);
     await setLimit(f, 1);
     await expect(f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).rejects.toThrow(/^project_active_card_limit: .* stays paused: resuming it needs a new active-card slot and 1 of 1/);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 1 });
+    expect((await f.call("listPauses", { taskId: paused.task.id })).pauses).toHaveLength(1);
     expect(audit(f).find((entry) => entry.outcome === "refused" && entry.path === "resume")).toMatchObject({ taskKey: paused.task.key });
     f.store.tasks.updateTask(holder.task.id, { status: "done" });
     expect(await f.call("resumeTask", { taskId: paused.task.id, actor: "owner" })).toEqual({ ended: 1 });
@@ -181,11 +181,11 @@ describe("pause and resume", () => {
     pause(f, paused.task.id, past);
     await setLimit(f, 1);
     f.db.transaction(() => { expireDuePauses(f.db, new Date().toISOString()); expireDuePauses(f.db, new Date().toISOString()); })();
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 1 });
+    expect(((await f.call("listPauseLog", { taskId: paused.task.id, limit: 10 })).entries as Array<{ event: string }>).filter((entry) => entry.event === "end")).toHaveLength(0);
     expect(audit(f).filter((entry) => entry.outcome === "held" && entry.path === "resume")).toHaveLength(1);
     f.store.tasks.updateTask(holder.task.id, { status: "done" });
     f.db.transaction(() => expireDuePauses(f.db, new Date().toISOString()))();
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_pauses WHERE task_id=?").get(paused.task.id)).toEqual({ n: 0 });
+    expect(((await f.call("listPauseLog", { taskId: paused.task.id, limit: 10 })).entries as Array<{ event: string; end_reason: string }>).find((entry) => entry.event === "end")).toMatchObject({ end_reason: "expired" });
     expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
     // Held again at the same limit after that resume: the resume ended the first hold, so the second is a new row.
     const holder2 = withLead(f, "Holder2");
@@ -286,7 +286,7 @@ describe("the limit setting", () => {
     const [a, b] = [withLead(f, "A"), withLead(f, "B")];
     await setLimit(f, 5);
     await setLimit(f, 1);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_threads").get()).toEqual({ n: 2 });
+    expect([...f.store.tasks.listTaskThreads(a.task.id), ...f.store.tasks.listTaskThreads(b.task.id)]).toHaveLength(2);
     await sweepActiveLimits(f.bb, f.store);
     await sweepActiveLimits(f.bb, f.store);
     const overages = audit(f).filter((entry) => entry.outcome === "overage");

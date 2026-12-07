@@ -29,7 +29,7 @@ function fixture() {
   const notice = () => db.prepare<[], { state: string; attempts: number; recipient: string | null; next_at: string | null; last_error: string | null }>("SELECT state,attempts,recipient,next_at,last_error FROM pause_expiry_notices").get()!;
   const notices = () => db.prepare<[], { n: number }>("SELECT count(*) AS n FROM pause_expiry_notices").get()!.n;
   const to = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && request.text.includes("manual pause")).map((request) => request.text);
-  const comments = () => db.prepare<[string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND kind='system' AND body LIKE '%expired at%' ORDER BY rowid").all(task.id).map((row) => row.body);
+  const comments = () => f.store.tasks.listComments(task.id).filter((comment) => comment.kind === "system" && comment.body.includes("expired at")).map((comment) => comment.body);
   const age = (ms: number) => db.prepare("UPDATE pause_expiry_notices SET attempted_at=?").run(new Date(Date.now() - ms).toISOString());
   const due = () => db.prepare("UPDATE pause_expiry_notices SET next_at=NULL").run();
   return { ...f, task, expire, sweep, notice, notices, to, comments, age, due, warn };
@@ -126,8 +126,8 @@ it("never resends a row interrupted before the send, and shows it on the card af
 
 it("settles a row whose message was accepted before the restart without a second message or a card comment", async () => {
   const f = fixture();
-  await f.expire();
-  const marker = `<!-- work-board-pause-expiry:${(f.db.prepare("SELECT pause_id FROM pause_expiry_notices").get() as { pause_id: string }).pause_id} -->`;
+  const pause = await f.expire();
+  const marker = `<!-- work-board-pause-expiry:${pause.id} -->`;
   f.threads.requests.length = 0; f.threads.accepted.length = 0; f.threads.sends = 0;
   f.db.prepare("UPDATE pause_expiry_notices SET state='sending', attempted_at=?").run(new Date(Date.now() - MINUTE).toISOString());
   f.threads.dispatch(`The manual pause ... ${marker}`, "thr_setter");

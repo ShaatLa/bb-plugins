@@ -41,7 +41,7 @@ const keysOf = (row: { detail: string }) => (JSON.parse(row.detail) as { heads: 
 const reject = (f: F) => { f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("rejected"), { status: 400 }); };
 const toManager = (f: F) => f.threads.requests.filter((request) => request.threadId === MANAGER && request.text.includes("work-board-queue-digest"));
 const legacyRows = (f: F) => f.db.prepare<[], { task_key: string; state: string }>("SELECT task_key, state FROM task_start_reminders").all();
-const comments = (f: F) => f.db.prepare<[], { body: string }>("SELECT body FROM comments WHERE kind='system'").all().map((row) => row.body);
+const comments = (f: F) => f.store.tasks.listTasks({ projectId: f.tracker.id }).flatMap((task) => f.store.tasks.listComments(task.id)).filter((comment) => comment.kind === "system").map((comment) => comment.body);
 /** A worker session attached to the card; `working` decides whether its thread is executing. */
 function worker(f: F, task: { id: string }, state: { working: boolean }, threadId = "thr_worker") {
   f.store.tasks.upsertTaskThread({ taskId: task.id, threadId, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "delegate_existing" });
@@ -76,7 +76,7 @@ describe("the settings", () => {
     await sweepStartQueues(f.bb);
     expect(legacyRows(f)).toEqual([{ task_key: a.key, state: "sent" }]);
     expect(digests(f)).toEqual([]);
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_days").get()).toEqual({ n: 0 });
+    expect(idleReport(f.db, f.tracker.id, 7).days).toEqual([]);
   });
 });
 
@@ -493,7 +493,7 @@ describe("the daily evidence", () => {
     vi.setSystemTime(Date.parse("2026-12-01T23:58:00.000Z"));
     await sweepIdleReminders(f.bb, f.store);
     await tick(f, 3 * MINUTE); // 23:58 -> 00:01 is over the gap limit
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_days WHERE idle_ms>0").get()).toEqual({ n: 0 });
+    expect(idleReport(f.db, f.tracker.id, 7).days.every((day) => day.idleReadyHours === 0)).toBe(true);
     await tick(f, 2 * MINUTE); // 00:01 -> 00:03
     await tick(f, MAX_OBSERVATION_GAP_MS - 60_000);
     const report = idleReport(f.db, f.tracker.id, 3);
@@ -526,7 +526,7 @@ describe("the daily evidence", () => {
     await tick(f, MINUTE);
     cli.project = "ok"; resetCapacityCache();
     await tick(f, MINUTE);
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_days WHERE idle_ms>0").get()).toEqual({ n: 0 });
+    expect(idleReport(f.db, f.tracker.id, 7).days.every((day) => day.idleReadyHours === 0)).toBe(true);
     await tick(f, MINUTE);
     expect(idleReport(f.db, f.tracker.id, 1).days[0]!.idleReadyHours).toBe(0.02);
   });
