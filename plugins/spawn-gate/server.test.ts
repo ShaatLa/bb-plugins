@@ -739,3 +739,79 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   busy = true;
   expect(await h.check({ thread: { id: "thr_legacy", projectId: PROJECT }, requestedExecution, input: { text: old.prompt } })).toEqual({ action: "proceed" });
 });
+
+it("retains daily A/B totals and admission evidence across scheduled cleanup and reload", async () => {
+  vi.useFakeTimers({ now: new Date("2026-12-07T08:00:00.000Z") });
+  const h = await setup();
+  const db = h.database();
+  const addEvent = db.prepare("INSERT INTO gate_experiment_events VALUES (?, ?, 'A', 'TEST-1', 1, 'success', 'thr_child')");
+  // Simulate the existing schema before the projection was introduced.
+  db.exec("DROP TRIGGER gate_experiment_daily_insert; DROP TABLE gate_experiment_daily; DELETE FROM gate_metrics_migrations;");
+  addEvent.run("2026-11-07T07:59:59.999Z", PROJECT);
+  addEvent.run("2026-11-07T08:00:00.000Z", PROJECT);
+  addEvent.run("2026-11-07T08:00:00.001Z", PROJECT);
+  addEvent.run("2026-11-07T08:00:00.000Z", "proj_other");
+  const addDaily = db.prepare("INSERT INTO gate_daily_metrics VALUES (?, ?, 'start', 'success', 1)");
+  const now = Date.now(), day = 86_400_000;
+  addDaily.run(new Date(now - 180 * day).toISOString().slice(0, 10), PROJECT);
+  addDaily.run(new Date(now - 179 * day).toISOString().slice(0, 10), PROJECT);
+  addEvent.run(new Date(now - 180 * day).toISOString(), PROJECT);
+  db.exec(`INSERT INTO admissions VALUES ('thr_child');
+    INSERT INTO gate_admission_arms VALUES ('thr_child', 'A');
+    INSERT INTO tokens VALUES ('expired', '${PROJECT}', 'thr_parent', 'brief', ${now}),
+      ('live', '${PROJECT}', 'thr_parent', 'brief', ${now + 1});
+    INSERT INTO gate_token_arms VALUES ('expired', 'A'), ('live', 'B');
+    INSERT INTO card_admission_proofs_v1 VALUES
+      ('expired', '${PROJECT}', 'TEST-1', 'executor', 'thr_parent', 'brief', 'a', 'a'),
+      ('live', '${PROJECT}', 'TEST-1', 'executor', 'thr_parent', 'brief', 'b', 'b');`);
+  await h.reload();
+  await vi.advanceTimersByTimeAsync(1);
+  const read = (events: boolean) => h.harness.behavior.callRpc("report", {
+    projectId: PROJECT, from: "2026-06-01", to: "2026-12-07", events,
+  });
+  const projection = {
+    projects: [{ starts: 1, experimentArms: [{ arm: "A", planPartRequested: true, starts: 3, refusals: 0 }] }],
+  };
+  expect(await read(false)).toMatchObject(projection);
+  const report = await read(true);
+  expect(report).toMatchObject({
+    ...projection,
+    experimentEvents: [{ timestamp: "2026-11-07T08:00:00.001Z" }, { timestamp: "2026-11-07T08:00:00.000Z" }],
+  });
+  const saved = h.database();
+  expect(saved.prepare("SELECT thread, arm FROM admissions JOIN gate_admission_arms USING(thread)").all())
+    .toEqual([{ thread: "thr_child", arm: "A" }]);
+  for (const table of ["tokens", "gate_token_arms", "card_admission_proofs_v1"]) {
+    expect(saved.prepare(`SELECT digest FROM ${table}`).all()).toEqual([{ digest: "live" }]);
+  }
+  expect(saved.prepare("SELECT raw_cutoff, daily_cutoff, admissions_kept FROM gate_retention_status").get())
+    .toEqual({ raw_cutoff: "2026-11-07T08:00:00.000Z", daily_cutoff: "2026-06-11", admissions_kept: 1 });
+  await h.reload();
+  await vi.advanceTimersByTimeAsync(1);
+  expect(await read(true)).toMatchObject({
+    ...projection,
+    experimentEvents: [{ timestamp: "2026-11-07T08:00:00.001Z" }],
+  });
+});
+
+it("resumes a batched retention pass after a failure without replacing its last success", async () => {
+  vi.useFakeTimers({ now: new Date("2026-12-07T08:00:00.000Z") });
+  const h = await setup();
+  await vi.advanceTimersByTimeAsync(1);
+  const db = h.database();
+  const status = () => db.prepare("SELECT last_success_at, deleted FROM gate_retention_status").get();
+  const previous = status();
+  db.exec(`WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 501)
+    INSERT INTO gate_refusal_events(timestamp, projectId, operation, reason)
+    SELECT '2026-10-01T00:00:00.000Z', '${PROJECT}', 'start', 'invalid_template' FROM n;
+    CREATE TRIGGER reject_cleanup BEFORE DELETE ON gate_refusal_events
+    WHEN OLD.rowid = 501 BEGIN SELECT RAISE(ABORT, 'fixture failure'); END;`);
+  // Fire the next scheduled pass without admitting or minting a token.
+  await vi.advanceTimersByTimeAsync(86_400_000);
+  expect(db.prepare("SELECT count(*) AS count FROM gate_refusal_events").get()).toEqual({ count: 1 });
+  expect(status()).toEqual(previous);
+  db.exec("DROP TRIGGER reject_cleanup");
+  await vi.advanceTimersByTimeAsync(86_400_000);
+  expect(db.prepare("SELECT count(*) AS count FROM gate_refusal_events").get()).toEqual({ count: 0 });
+  expect(status()).toMatchObject({ deleted: expect.stringContaining('"gate_refusal_events":1') });
+});

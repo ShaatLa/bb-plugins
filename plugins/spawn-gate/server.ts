@@ -11,6 +11,7 @@ import { parseTemplate, roleName } from "./card";
 import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
+import { createRetention } from "./retention";
 import { defaultPaceThreshold } from "./pace";
 import { createProcessSourceResolver, isProcessPath, type ProcessSource } from "./process-source";
 import { invalidRemote, isBuilderRemote } from "./remote";
@@ -183,11 +184,20 @@ Use the configured workflow. Changing gate settings to get a child started chang
     removeTokenArm.run(digest);
     return true;
   });
+  db.exec("CREATE INDEX IF NOT EXISTS gate_tokens_expires ON tokens(expires)");
+  const expiryBatch = "SELECT digest FROM tokens WHERE expires <= ? ORDER BY expires, digest LIMIT ?";
+  const expireTokenArms = db.prepare(`DELETE FROM gate_token_arms WHERE digest IN (${expiryBatch})`);
+  const expireTokenProofs = db.prepare(`DELETE FROM card_admission_proofs_v1 WHERE digest IN (${expiryBatch})`);
+  const expireTokenRows = db.prepare(`DELETE FROM tokens WHERE digest IN (${expiryBatch})`);
+  const expireTokens = db.transaction((now: number, limit: number) => {
+    expireTokenArms.run(now, limit);
+    expireTokenProofs.run(now, limit);
+    return expireTokenRows.run(now, limit).changes;
+  });
   const insertToken = db.transaction((digest: string, project: string, parent: string, brief: string, expiresAt: number, experiment?: ExperimentAssignment, activeCardAttemptId?: string, verifiedCardAdmission = false) => {
     const now = Date.now(), briefDigest = hash(brief);
-    db.prepare("DELETE FROM gate_token_arms WHERE digest IN (SELECT digest FROM tokens WHERE expires <= ?)").run(now);
-    proofs.expire(now);
-    db.prepare("DELETE FROM tokens WHERE expires <= ?").run(now);
+    expireTokens(now, -1);
+    proofs.removeOrphans();
     db.prepare("INSERT INTO tokens VALUES (?, ?, ?, ?, ?)").run(digest, project, parent, briefDigest, expiresAt);
     if (activeCardAttemptId) ledger.linkToken(activeCardAttemptId, digest);
     if (verifiedCardAdmission) {
@@ -530,6 +540,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   recoveryTimer.unref();
   bb.onDispose(() => { recoveryStop.abort(); clearInterval(recoveryTimer); });
   void recoverOutstanding().catch(() => undefined);
+  createRetention(bb, db, expireTokens, metrics.invalidateReports).schedule();
   registerGateCli(bb, { start, report: metrics.report, configGet, configSet, readInstructions, profileSettings: profiles.settings });
   bb.rpc.register(rpcContract, {
     async "settings.read"() {

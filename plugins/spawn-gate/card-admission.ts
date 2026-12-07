@@ -87,8 +87,8 @@ export function createCardProofs(db: DB, ledger: Ledger) {
   const get = db.prepare<[string], Proof>(
     "SELECT digest, project, card, role, parent, brief, attempt, local_id AS localId FROM card_admission_proofs_v1 WHERE digest = ?");
   const remove = db.prepare<[string]>("DELETE FROM card_admission_proofs_v1 WHERE digest = ?");
-  const expire = db.prepare<[number]>(`DELETE FROM card_admission_proofs_v1
-    WHERE digest NOT IN (SELECT digest FROM tokens WHERE expires > ?)`);
+  const removeOrphans = db.prepare(`DELETE FROM card_admission_proofs_v1
+    WHERE digest NOT IN (SELECT digest FROM tokens)`);
 
   return {
     issue(digest: string, project: string, parent: string, brief: string, localId: string) {
@@ -108,6 +108,6 @@ export function createCardProofs(db: DB, ledger: Ledger) {
         (row.phase === "dispatching" || row.phase === "unknown" || row.phase === "child_confirmed" || row.phase === "attached");
     },
     revoke: (digest: string) => remove.run(digest),
-    expire: (now: number) => expire.run(now),
+    removeOrphans: () => removeOrphans.run(),
   };
 }

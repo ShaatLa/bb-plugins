@@ -442,3 +442,17 @@ enabled Work Board 0.169.0 or later. Host catalog manager authority is
 configured separately in Spawn Gate plugin settings. See
 [the staffing contract](START-CONTRACT.md#work-board-staffing-v1) for authority
 checks, model-change notices, rollback and staffing receipts.
+
+### Activity retention
+
+At startup and once a day, Spawn Gate removes raw report events older than
+30 days and keeps daily totals for the current UTC day and the previous 179
+days. The plan-part experiment summary uses those daily totals.
+`report --events` includes the individual events still within raw retention.
+`coverageStartedAt` is the original start of metric collection.
+
+The same pass removes expired tokens and their token metadata. Thread
+admissions, their experiment arms, and launch and staffing replay records
+are preserved. The server logs each successful pass with its cutoffs and
+deletion counts. The local SQLite row in `gate_retention_status` records the
+last successful pass. SQLite can reuse freed pages within the existing file.

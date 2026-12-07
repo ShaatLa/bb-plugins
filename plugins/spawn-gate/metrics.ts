@@ -146,6 +146,27 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     timestamp TEXT NOT NULL, projectId TEXT NOT NULL, value TEXT NOT NULL
   );
   CREATE INDEX IF NOT EXISTS gate_selection_events_timestamp ON gate_selection_events(timestamp);`);
+  db.transaction(() => {
+    db.exec(`CREATE TABLE IF NOT EXISTS gate_experiment_daily (
+      day TEXT NOT NULL, projectId TEXT NOT NULL, arm TEXT NOT NULL,
+      planPartRequested INTEGER NOT NULL, starts INTEGER NOT NULL, refusals INTEGER NOT NULL,
+      PRIMARY KEY (day, projectId, arm, planPartRequested)
+    );
+    CREATE TABLE IF NOT EXISTS gate_metrics_migrations (name TEXT PRIMARY KEY);`);
+    if (db.prepare("SELECT 1 FROM gate_metrics_migrations WHERE name = ?").get("experiment-daily-v1")) return;
+    db.exec(`INSERT INTO gate_experiment_daily
+      SELECT substr(timestamp, 1, 10), projectId, arm, planPartRequested,
+        sum(reason = 'success'), sum(reason <> 'success')
+      FROM gate_experiment_events GROUP BY 1, 2, 3, 4;
+    CREATE TRIGGER gate_experiment_daily_insert AFTER INSERT ON gate_experiment_events BEGIN
+      INSERT INTO gate_experiment_daily VALUES (
+        substr(NEW.timestamp, 1, 10), NEW.projectId, NEW.arm, NEW.planPartRequested,
+        NEW.reason = 'success', NEW.reason <> 'success'
+      ) ON CONFLICT(day, projectId, arm, planPartRequested) DO UPDATE SET
+        starts = starts + excluded.starts, refusals = refusals + excluded.refusals;
+    END;
+    INSERT INTO gate_metrics_migrations VALUES ('experiment-daily-v1');`);
+  })();
   const key = "metrics-coverage-start";
   let coverageStartedAt = await bb.storage.kv.get<string>(key);
   if (!coverageStartedAt) {
@@ -171,8 +192,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
   type ExperimentTotal = Omit<NonNullable<ProjectReport["experimentArms"]>[number], "planPartRequested">
     & { projectId: string; planPartRequested: number };
   const experimentTotals = db.prepare<ExperimentRange, ExperimentTotal>(`
-    SELECT projectId, arm, planPartRequested, sum(reason = 'success') AS starts, sum(reason <> 'success') AS refusals
-    FROM gate_experiment_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    SELECT projectId, arm, planPartRequested, sum(starts) AS starts, sum(refusals) AS refusals
+    FROM gate_experiment_daily WHERE day BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
     GROUP BY projectId, arm, planPartRequested ORDER BY projectId, arm, planPartRequested`);
   const experimentEvents = db.prepare<ExperimentRange, Omit<ExperimentEvent, "planPartRequested"> & { planPartRequested: number }>(`
     SELECT timestamp, projectId, arm, card, planPartRequested, reason, childThreadId
@@ -282,8 +303,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     }
     if (projectId && !projects.has(projectId)) throw new Error("Unknown project or no retained report data in this window");
     const eventRange = [`${from}T00:00:00.000Z`, `${to}T23:59:59.999Z`, projectId ?? null, projectId ?? null] as const;
-    for (const { projectId, planPartRequested, ...totals } of experimentTotals.all(...eventRange)) {
-      const project = projects.get(projectId) ?? addProject(projectId, projectId);
+    for (const { projectId: experimentProject, planPartRequested, ...totals } of experimentTotals.all(from, to, projectId ?? null, projectId ?? null)) {
+      const project = projects.get(experimentProject) ?? addProject(experimentProject, experimentProject);
       (project.experimentArms ??= []).push({ ...totals, planPartRequested: Boolean(planPartRequested) });
     }
     const armEvents = events ? experimentEvents.all(...eventRange).map(({ planPartRequested, ...event }) =>
@@ -308,5 +329,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       ...(selectionEvents.length ? { selectionEvents } : {}),
     };
   };
-  return { record, recordRoleGrantEvent, recordSelection, report };
+  const invalidateReports = (projects: Set<string>) => {
+    if (projects.size) bb.rpc.experimental_invalidate([reportTag(), ...[...projects].map(reportTag)]);
+  };
+  return { record, recordRoleGrantEvent, recordSelection, report, invalidateReports };
 }
