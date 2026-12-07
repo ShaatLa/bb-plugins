@@ -301,10 +301,10 @@ describe("reports of an unreachable author", () => {
     const { harness } = host;
     const cli = (...args: string[]) => harness.runCli(args);
     await cli("project", "create", "--name", "Example", "--prefix", "EXA");
-    const projectId = (host.bb.storage.database().prepare("SELECT id FROM projects").get() as { id: string }).id;
+    const projectId = ((await harness.callRpc("listProjects" as never, {} as never)) as { projects: { id: string }[] }).projects[0]!.id;
     await harness.callRpc("updateProject" as never, { projectId, planning: "optional" } as never);
     await cli("create", "--project", "EXA", "--title", "Planned work");
-    const taskId = (host.bb.storage.database().prepare("SELECT id FROM tasks").get() as { id: string }).id;
+    const taskId = ((await harness.callRpc("getTaskByKey" as never, { taskKey: "EXA-1" } as never)) as { task: { id: string } }).task.id;
     await harness.callRpc("saveTaskPlan" as never, { taskId, summary: "Edit", author, op: "replace", baseVersion: 0, body: BODY } as never);
     await harness.callRpc("submitTaskPlan" as never, { taskId, author: { ...author, threadId: "thr_submitter", name: "agent (thr_submitter)" }, reviewer: "thr_reviewer_a" } as never);
     const added = await cli("question", "add", "EXA-1", "--prompt", "Which one?", "--option", "A", "--option", "B");
@@ -325,7 +325,7 @@ describe("question commands", () => {
     const cli = (...args: string[]) => harness.runCli(args);
     await cli("project", "create", "--name", "Example", "--prefix", "EXA");
     const { project } = (await harness.callRpc("getProjectByPrefix" as never, { prefix: "EXA" } as never).catch(() => ({ project: null }))) as { project: { id: string } | null };
-    const projectId = project?.id ?? (host.bb.storage.database().prepare("SELECT id FROM projects").get() as { id: string }).id;
+    const projectId = project?.id ?? ((await harness.callRpc("listProjects" as never, {} as never)) as { projects: { id: string }[] }).projects[0]!.id;
     await harness.callRpc("updateProject" as never, { projectId, planning: "optional" } as never);
     await cli("create", "--project", "EXA", "--title", "Planned work");
     await cli("plan", "set", "EXA-1", "--base-version", "0", "--summary", "Plan", "--body", BODY);

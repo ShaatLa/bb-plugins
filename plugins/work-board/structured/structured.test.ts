@@ -960,9 +960,7 @@ describe("task questions", () => {
       options: ["Yes", "No"],
     });
     store.tasks.deleteTask(task.id);
-    expect(
-      bb.storage.database().prepare("SELECT * FROM task_questions").all(),
-    ).toEqual([]);
+    expect(structured.listQuestions(task.id)).toEqual([]);
   });
 
   it("guards prompts and choice labels against secrets, including quoted text", async () => {

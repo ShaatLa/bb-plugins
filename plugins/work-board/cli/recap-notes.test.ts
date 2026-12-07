@@ -20,7 +20,7 @@ async function setup() {
   const db = bb.storage.database();
   db.prepare("UPDATE projects SET planning = 'optional', strict_planning = 'on', overview = 'on'").run();
   await harness.runCli(["create", "--project", "EXA", "--title", "Planned work"]);
-  const taskId = db.prepare<[], { id: string }>("SELECT id FROM tasks").get()!.id;
+  const taskId = (JSON.parse((await harness.runCli(["show", "EXA-1", "--json"])).stdout) as { task: { id: string } }).task.id;
   const run = (args: string[], threadId?: string) => harness.runCli(args, threadId ? { threadId } : undefined);
   await run(["plan", "set", "EXA-1", "--body", "# Plan\n\nSteps.", "--base-version", "0", "--summary", "Plan"], AUTHOR);
   await run(["plan", "recap", "EXA-1", "--body", RECAP], AUTHOR);

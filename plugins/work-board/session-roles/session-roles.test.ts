@@ -1,6 +1,7 @@
 import { describe, expect, it, vi } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { createStore } from "../api";
 import { SESSION_ROLE_AUTHORIZE_TOOL } from "./tool";
 import { DEFAULT_SESSION_ROLES } from "./catalog";
 
@@ -22,6 +23,7 @@ async function setup() {
   harness.sdk.stub("threads.queuedMessages.list", async () => []);
   harness.sdk.stub("threads.send", async () => undefined);
   await plugin(bb);
+  const store = createStore(bb);
   const db = bb.storage.database();
   const cli = async (...argv: string[]) => harness.runCli(argv);
   const ok = async (...argv: string[]) => {
@@ -32,7 +34,7 @@ async function setup() {
   await ok("project", "create", "--name", "Roles", "--prefix", "EXA");
   await ok("create", "--project", "EXA", "--title", "First card");
   await ok("create", "--project", "EXA", "--title", "Second card");
-  const projectId = (db.prepare("SELECT id FROM projects WHERE prefix='EXA'").get() as { id: string }).id;
+  const projectId = store.tasks.listProjects().find((project) => project.prefix === "EXA")!.id;
   db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(projectId, MANAGER, new Date().toISOString());
   const call = (method: string, input: unknown, caller?: { kind: "plugin"; pluginId: string } | { kind: "client" }) =>
     harness.callRpc(method, input, caller ? { experimental_caller: caller } : undefined) as Promise<any>;
@@ -40,18 +42,18 @@ async function setup() {
     const result = await harness.callAgentTool(SESSION_ROLE_AUTHORIZE_TOOL, params, { threadId } as never);
     return { result, reference: /wbsr_[\w-]+/.exec(text(result))?.[0] };
   };
-  const taskId = (key: string) => (db.prepare("SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.prefix || '-' || t.number = ?").get(key) as { id: string }).id;
-  const roles = (key: string) => db.prepare("SELECT thread_id, role FROM task_threads WHERE task_id=? ORDER BY thread_id").all(taskId(key)) as { thread_id: string; role: string | null }[];
+  const taskId = (key: string) => store.tasks.getTaskByKey(key)!.id;
+  const roles = (key: string) => store.tasks.listTaskThreads(taskId(key)).map((link) => ({ thread_id: link.threadId, role: link.role })).sort((a, b) => a.thread_id.localeCompare(b.thread_id));
   const notified = () => harness.sdk.callsTo("threads.send").map(([call]) => ({ threadId: (call as { threadId: string }).threadId, text: (call as { input: { text: string }[] }).input[0]!.text }));
-  const leads = (key: string) => db.prepare("SELECT thread_id, historical_lead FROM task_threads WHERE task_id=? AND role='lead' ORDER BY thread_id").all(taskId(key)) as { thread_id: string; historical_lead: number }[];
-  const history = (key: string) => (db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Lead replaced%' ORDER BY rowid").all(taskId(key)) as { body: string }[]).map((row) => row.body);
-  return { host, bb, harness, db, cli, ok, call, authorize, roles, projectId, taskId, hosts, notified, leads, history };
+  const leads = (key: string) => store.tasks.listTaskThreads(taskId(key)).filter((link) => link.role === "lead").map((link) => ({ thread_id: link.threadId, historical_lead: link.historicalLead ? 1 : 0 })).sort((a, b) => a.thread_id.localeCompare(b.thread_id));
+  const history = (key: string) => store.tasks.listComments(taskId(key)).filter((comment) => comment.body.startsWith("Lead replaced")).map((comment) => comment.body);
+  return { host, bb, store, harness, db, cli, ok, call, authorize, roles, projectId, taskId, hosts, notified, leads, history };
 }
 
 /** The owner's card picker: it sends the role and former-lead state the card showed, read here from the stored link. */
 const owner = (f: Awaited<ReturnType<typeof setup>>, taskId: string, threadId: string, role: string | null) => {
-  const row = f.db.prepare("SELECT role, historical_lead FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, threadId) as { role: string | null; historical_lead: number } | undefined;
-  return f.call("updateTaskThreadRole", { taskId, threadId, role, expected: { role: row?.role ?? null, historicalLead: row?.historical_lead === 1 } });
+  const link = f.store.tasks.listTaskThreads(taskId).find((entry) => entry.threadId === threadId);
+  return f.call("updateTaskThreadRole", { taskId, threadId, role, expected: { role: link?.role ?? null, historicalLead: Boolean(link?.historicalLead) } });
 };
 
 describe("session roles", () => {
@@ -131,7 +133,7 @@ describe("session roles", () => {
     const f = await setup();
     const catalog = JSON.parse(await f.ok("config", "get", "sessionRoles", "--project", "EXA", "--json"));
     expect(catalog.values.sessionRoles).toEqual(DEFAULT_SESSION_ROLES);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM session_roles").get()).toEqual({ n: 0 });
+    expect((await f.call("getSessionRoles", { projectId: f.projectId })).revision).toBe(0);
     await f.ok("attach", "EXA-1", "--thread", "thr_legacy");
     const shown = JSON.parse(await f.ok("show", "EXA-1", "--json"));
     expect(shown.taskThreads).toEqual([expect.objectContaining({ threadId: "thr_legacy", role: null })]);
@@ -263,7 +265,7 @@ describe("session roles", () => {
     await f.call("taskThreadsAttach", { taskId: id, threadId: "thr_c", role: "lead" }, GATE).catch(() => undefined);
     f.harness.sdk.stub("threads.send", async () => undefined);
     expect(f.leads("EXA-1").filter((link) => link.historical_lead === 0).map((link) => link.thread_id)).toEqual(["thr_c"]);
-    const comments = f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'The former lead%'").all(id) as { body: string }[];
+    const comments = f.store.tasks.listComments(id).filter((comment) => comment.body.startsWith("The former lead"));
     expect(comments).toHaveLength(1);
     expect(comments[0]!.body).toContain("could not be told");
     const sends = f.notified().length;
@@ -294,7 +296,7 @@ describe("session roles", () => {
     // Clearing or changing a former lead's role drops the marker with the role.
     await owner(f, id, "thr_b", "planner");
     expect(f.roles("EXA-1")).toEqual([{ thread_id: "thr_a", role: "lead" }, { thread_id: "thr_b", role: "planner" }]);
-    expect(f.db.prepare("SELECT historical_lead FROM task_threads WHERE thread_id='thr_b'").get()).toEqual({ historical_lead: 0 });
+    expect(f.store.tasks.listTaskThreads(id).find((link) => link.threadId === "thr_b")?.historicalLead).toBe(false);
     await f.harness.dispose();
   });
 
@@ -351,7 +353,7 @@ describe("session roles", () => {
     expect(JSON.parse(await f.ok("config", "set", "sessionRoles", value, "--project", "EXA", "--expected-revision", "0", "--authorization", reference!, "--json")).value).toEqual(next);
     const replay = await f.cli("config", "set", "sessionRoles", value, "--project", "EXA", "--expected-revision", "1", "--authorization", reference!);
     expect(replay.stderr + replay.stdout).toMatch(/unknown or was already used/);
-    expect(f.db.prepare("SELECT revision FROM session_roles").get()).toEqual({ revision: 1 });
+    expect((await f.call("getSessionRoles", { projectId: f.projectId })).revision).toBe(1);
     // Only a digest is stored.
     expect(JSON.stringify(f.db.prepare("SELECT * FROM session_role_grants").all())).not.toContain(reference!);
     await f.harness.dispose();
@@ -446,7 +448,7 @@ describe("session roles", () => {
       expect(grant.reference).toBeUndefined();
       await expect(f.call("updateSessionRoles", { projectId: f.projectId, roles, expectedRevision: 0 })).rejects.toThrow();
     }
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM session_roles").get()).toEqual({ n: 0 });
+    expect((await f.call("getSessionRoles", { projectId: f.projectId })).revision).toBe(0);
     await f.harness.dispose();
   });
 
@@ -471,8 +473,8 @@ describe("session roles", () => {
   });
 
   describe("lead history across automatic cleanup", () => {
-    const retired = (f: Awaited<ReturnType<typeof setup>>, key: string) => f.db.prepare("SELECT thread_id, reason FROM task_retired_leads WHERE task_id=? ORDER BY thread_id").all(f.taskId(key)) as { thread_id: string; reason: string }[];
-    const detachedLines = (f: Awaited<ReturnType<typeof setup>>, key: string) => (f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Thread detached%' ORDER BY rowid").all(f.taskId(key)) as { body: string }[]).map((row) => row.body);
+    const retired = (f: Awaited<ReturnType<typeof setup>>, key: string) => f.store.tasks.listRetiredLeads(f.taskId(key)).map((entry) => ({ thread_id: entry.threadId, reason: entry.reason })).sort((a, b) => a.thread_id.localeCompare(b.thread_id));
+    const detachedLines = (f: Awaited<ReturnType<typeof setup>>, key: string) => f.store.tasks.listComments(f.taskId(key)).filter((comment) => comment.body.startsWith("Thread detached")).map((comment) => comment.body);
 
     it("keeps a former lead archived after its replacement: default reads, the CLI and the card history retain it", async () => {
       const f = await setup();
@@ -574,7 +576,7 @@ describe("session roles", () => {
       expect(lines.find((line) => line.includes("thr_roleless"))).toContain("(archived)");
       expect(lines.find((line) => line.includes("thr_manual"))).toContain("(manual)");
       expect(lines.find((line) => line.includes("thr_private"))).toContain("(private)");
-      expect(f.db.prepare("SELECT COUNT(*) AS n FROM task_retired_leads WHERE thread_id IN ('thr_roleless','thr_manual','thr_private')").get()).toEqual({ n: 0 });
+      expect(f.store.tasks.listRetiredLeads(id).filter((entry) => ["thr_roleless", "thr_manual", "thr_private"].includes(entry.threadId))).toHaveLength(0);
       await f.harness.dispose();
     });
 
@@ -589,7 +591,7 @@ describe("session roles", () => {
       expect(retired(f, "EXA-1")).toEqual([{ thread_id: "thr_worker", reason: "released" }]);
       expect(detachedLines(f, "EXA-1")).toEqual([expect.stringMatching(/finished its turn after EXA-1 was closed$/)]);
       f.db.prepare("DELETE FROM tasks WHERE id=?").run(id);
-      expect(f.db.prepare("SELECT COUNT(*) AS n FROM task_retired_leads WHERE task_id=?").get(id)).toEqual({ n: 0 }); // cascade
+      expect(f.store.tasks.listRetiredLeads(id)).toEqual([]); // cascade
       await f.harness.dispose();
     });
 
@@ -678,8 +680,8 @@ describe("native self and lead role writes", () => {
       expect(await invoke("reader")).toSatisfy(refused);
       expect(await invoke(null)).toSatisfy(refused);
       expect(f.roles(key)).toEqual([{ thread_id: caller, role: "qa" }, { thread_id: "thr_other", role: null }]);
-      const rows = f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Session role on%'").all(f.taskId(key));
-      expect(rows).toEqual([{ body: expect.stringContaining("changed from none to qa (by thr_example, self role tool)") }]);
+      const rows = f.store.tasks.listComments(f.taskId(key)).filter((comment) => comment.body.startsWith("Session role on"));
+      expect(rows).toMatchObject([{ body: expect.stringContaining("changed from none to qa (by thr_example, self role tool)") }]);
       expect(f.notified()).toEqual([]);
     } finally {
       await f.harness.dispose();

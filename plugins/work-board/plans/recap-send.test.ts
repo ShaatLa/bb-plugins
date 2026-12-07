@@ -46,7 +46,7 @@ function setup(options: { failSend?: boolean } = {}) {
   const task = store.tasks.createTask({ projectId: project.id, title: "Work", status: "todo" });
   const call = (method: string, input: Record<string, unknown>, caller?: { kind: "plugin"; pluginId: string }) =>
     host.harness.callRpc(method as never, input as never, caller ? ({ experimental_caller: caller } as never) : undefined) as Promise<any>;
-  const comments = () => db.prepare<[string], { kind: string; body: string }>("SELECT kind, body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id);
+  const comments = () => store.tasks.listComments(task.id).map((comment) => ({ kind: comment.kind, body: comment.body }));
   const plan = () => db.prepare<[string], any>("SELECT * FROM task_plans WHERE task_id=?").get(task.id);
   const listed = async () => (await call("listRecapNotes", { taskId: task.id })) as { notes: RecapNote[]; token: string; revision: number };
   const note = async (exact: string, input: Record<string, unknown> = {}) =>

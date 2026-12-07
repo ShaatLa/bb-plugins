@@ -25,6 +25,7 @@ async function setup() {
   harness.sdk.stub("threads.queuedMessages.list", async () => []);
   harness.sdk.stub("threads.send", async () => undefined);
   await plugin(bb);
+  const store = createStore(bb);
   const db = bb.storage.database();
   const ok = async (...argv: string[]) => {
     const result = await harness.runCli(argv);
@@ -36,10 +37,10 @@ async function setup() {
   await ok("create", "--project", "EXA", "--title", "Source card");
   await ok("create", "--project", "EXA", "--title", "Unrelated card");
   db.prepare("UPDATE projects SET linked_bb_project_id = 'proj_example' WHERE prefix = 'EXA'").run();
-  const projectId = (db.prepare("SELECT id FROM projects WHERE prefix='EXA'").get() as { id: string }).id;
+  const projectId = store.tasks.listProjects().find((project) => project.prefix === "EXA")!.id;
   db.prepare("INSERT INTO attention_manager(tracker_id, manager, changed_at, previous) VALUES (?, ?, ?, NULL)").run(projectId, MANAGER, new Date().toISOString());
   const call = (method: string, input: unknown, caller?: typeof GATE) => harness.callRpc(method, input, caller ? { experimental_caller: caller } : undefined) as Promise<any>;
-  const taskId = (key: string) => (db.prepare("SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE p.prefix || '-' || t.number = ?").get(key) as { id: string }).id;
+  const taskId = (key: string) => store.tasks.getTaskByKey(key)!.id;
   const tool = (name: string, caller: string | undefined, params: Record<string, unknown>) => harness.callAgentTool(name, params, (caller ? { threadId: caller } : {}) as never);
   const create = async (caller: string, source: string, title: string, requestId = "request-0001", extra: Record<string, unknown> = {}) => {
     const result = await tool(CREATE_FROM_SOURCE_TOOL, caller, { sourceKey: source, title, requestId, ...extra });
@@ -51,17 +52,17 @@ async function setup() {
   const child = (id: string, parent: string, extra: Record<string, unknown> = {}) => hosts.set(id, { parentThreadId: parent, projectId: "proj_example", ...extra });
   const lead = async (key: string, thread: string) => { await call("taskThreadsAttach", { taskId: taskId(key), threadId: thread, role: "lead" }, GATE); };
   const owner = (key: string, thread: string, role: string | null) => {
-    const row = db.prepare("SELECT role, historical_lead FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId(key), thread) as { role: string | null; historical_lead: number } | undefined;
-    return call("updateTaskThreadRole", { taskId: taskId(key), threadId: thread, role, expected: { role: row?.role ?? null, historicalLead: row?.historical_lead === 1 } });
+    const link = store.tasks.listTaskThreads(taskId(key)).find((entry) => entry.threadId === thread);
+    return call("updateTaskThreadRole", { taskId: taskId(key), threadId: thread, role, expected: { role: link?.role ?? null, historicalLead: Boolean(link?.historicalLead) } });
   };
   const authorize = async (params: Record<string, unknown>) => /wbsr_[\w-]+/.exec(text(await tool(SESSION_ROLE_AUTHORIZE_TOOL, MANAGER, params)))![0];
   const tenure = (key: string) => db.prepare("SELECT thread_id, tenure FROM lead_tenure WHERE task_id=?").get(taskId(key)) as { thread_id: string; tenure: string } | undefined;
-  const roleOf = (key: string, thread: string) => (db.prepare("SELECT role FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId(key), thread) as { role: string | null } | undefined)?.role;
+  const roleOf = (key: string, thread: string) => store.tasks.listTaskThreads(taskId(key)).find((entry) => entry.threadId === thread)?.role;
   const count = (sql: string, ...args: string[]) => (db.prepare(sql).get(...args) as { n: number }).n;
-  const bodies = (key: string) => (db.prepare("SELECT body FROM comments WHERE task_id=? ORDER BY rowid").all(taskId(key)) as { body: string }[]).map((row) => row.body);
+  const bodies = (key: string) => store.tasks.listComments(taskId(key)).map((comment) => comment.body);
   await lead("EXA-1", LEAD);
   const sourceId = taskId("EXA-1");
-  return { sourceId, host, bb, harness, db, ok, call, tool, create, claim, attachChild, child, lead, owner, authorize, tenure, roleOf, count, bodies, taskId, hosts, projectId };
+  return { sourceId, store, host, bb, harness, db, ok, call, tool, create, claim, attachChild, child, lead, owner, authorize, tenure, roleOf, count, bodies, taskId, hosts, projectId };
 }
 type F = Awaited<ReturnType<typeof setup>>;
 const dispose = (f: F) => f.harness.dispose();
@@ -104,14 +105,14 @@ describe("creating a card from a source", () => {
       const key = await split(f);
       const row = f.db.prepare("SELECT * FROM card_provenance").get() as Record<string, string | null>;
       expect(row).toMatchObject({ source_id: f.taskId("EXA-1"), target_id: f.taskId(key), creator_thread_id: LEAD, source_tenure: f.tenure("EXA-1")!.tenure, voided_at: null, target_lead_used_at: null });
-      expect(f.count("SELECT COUNT(*) AS n FROM task_threads WHERE task_id=?", f.taskId(key))).toBe(0);
+      expect(f.store.tasks.listTaskThreads(f.taskId(key))).toHaveLength(0);
       expect(f.bodies(key).join("\n")).toContain(`Created from EXA-1 by @thread:${LEAD}`);
       expect(f.bodies(key).join("\n")).toContain(String(row.id));
-      const cards = f.count("SELECT COUNT(*) AS n FROM tasks");
+      const cards = f.store.tasks.listTasks({}).length;
       expect(text((await f.create(LEAD, "EXA-1", "Split card")).result)).toContain(`${key} was already created`);
       expect((await f.create(LEAD, "EXA-1", "Other title")).result).toSatisfy(refused);
       expect((await f.create(LEAD, "EXA-1", "Split card", "request-0001", { description: "changed" })).result).toSatisfy(refused);
-      expect(f.count("SELECT COUNT(*) AS n FROM tasks")).toBe(cards);
+      expect(f.store.tasks.listTasks({}).length).toBe(cards);
       expect(f.count("SELECT COUNT(*) AS n FROM card_provenance")).toBe(1);
       expect(() => f.db.prepare("UPDATE card_provenance SET source_id = ?").run(f.taskId("EXA-2"))).toThrow(/immutable/);
       expect(() => f.db.prepare("UPDATE card_create_requests SET target_id = 'x'").run()).toThrow(/immutable/);
@@ -336,22 +337,22 @@ describe("claiming the lead of a card the session split off", () => {
       const kept = await split(f, "request-0002");
       const targetId = f.taskId(target);
       await f.ok("move", target, "--project", "OTH");
-      const movedKey = (f.db.prepare("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(targetId) as { key: string }).key;
+      const movedKey = f.store.tasks.getTask(targetId)!.key;
       expect(movedKey).toMatch(/^OTH-/);
       expect(await f.claim(LEAD, movedKey)).toSatisfy(refused);
       expect(f.db.prepare("SELECT voided_at FROM card_provenance WHERE target_id=?").get(targetId)).toMatchObject({ voided_at: expect.any(String) });
       await f.ok("move", movedKey, "--project", "EXA");
-      const backKey = (f.db.prepare("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(targetId) as { key: string }).key;
+      const backKey = f.store.tasks.getTask(targetId)!.key;
       expect(await f.claim(LEAD, backKey)).toSatisfy(refused);
       expect(text(await f.claim(LEAD, backKey))).toMatch(/void/);
       // The replay of the request is refused too; no second card appears.
-      const cards = f.count("SELECT COUNT(*) AS n FROM tasks");
+      const cards = f.store.tasks.listTasks({}).length;
       expect((await f.create(LEAD, "EXA-1", "Split card", "request-0001")).result).toSatisfy(refused);
-      expect(f.count("SELECT COUNT(*) AS n FROM tasks")).toBe(cards);
+      expect(f.store.tasks.listTasks({}).length).toBe(cards);
       // The source moving out and back voids its other edges.
       const sourceId = f.taskId("EXA-1");
       await f.ok("move", "EXA-1", "--project", "OTH");
-      const out = (f.db.prepare("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(sourceId) as { key: string }).key;
+      const out = f.store.tasks.getTask(sourceId)!.key;
       await f.ok("move", out, "--project", "EXA");
       expect(await f.claim(LEAD, kept)).toSatisfy(refused);
       expect(f.count("SELECT COUNT(*) AS n FROM card_provenance WHERE voided_at IS NULL")).toBe(0);
@@ -369,7 +370,7 @@ describe("claiming the lead of a card the session split off", () => {
       expect(result).toSatisfy(refused);
       expect(text(result)).toMatch(/project_active_card_limit/);
       expect(f.roleOf(key, LEAD)).toBeUndefined();
-      expect(f.count("SELECT COUNT(*) AS n FROM task_threads WHERE task_id=?", f.taskId(key))).toBe(0);
+      expect(f.store.tasks.listTaskThreads(f.taskId(key))).toHaveLength(0);
       expect(f.db.prepare("SELECT claim_thread_id, target_lead_used_at FROM card_provenance").get()).toEqual({ claim_thread_id: null, target_lead_used_at: null });
       // Off, the same claim goes through.
       const { revision: next } = getLimit(f.db, f.projectId);
@@ -396,7 +397,7 @@ describe("the lead tenure and the first-lead stamp follow every writer of the le
     { name: "detach", away: async (f) => { await f.call("taskThreadsDetach", { taskId: f.taskId("EXA-1"), threadId: LEAD }); }, back: async (f) => { await f.lead("EXA-1", LEAD); } },
     { name: "lifecycle retire (a deleted link)", away: async (f) => { f.db.prepare("DELETE FROM task_threads WHERE task_id=? AND thread_id=?").run(f.taskId("EXA-1"), LEAD); }, back: async (f) => { await f.lead("EXA-1", LEAD); } },
     { name: "former-lead flag flip", away: async (f) => { f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE task_id=? AND thread_id=?").run(f.taskId("EXA-1"), LEAD); }, back: async (f) => { f.db.prepare("UPDATE task_threads SET historical_lead=0 WHERE task_id=? AND thread_id=?").run(f.taskId("EXA-1"), LEAD); } },
-    { name: "task move out and back", away: async (f) => { await f.ok("move", "EXA-1", "--project", "OTH"); }, back: async (f) => { const key = (f.db.prepare("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(f.sourceId) as { key: string }).key; await f.ok("move", key, "--project", "EXA"); } },
+    { name: "task move out and back", away: async (f) => { await f.ok("move", "EXA-1", "--project", "OTH"); }, back: async (f) => { const key = f.store.tasks.getTask(f.sourceId)!.key; await f.ok("move", key, "--project", "EXA"); } },
   ];
 
   it.each(writers)("rotates lead tenure across role writers: $name", async (writer) => {
@@ -415,7 +416,7 @@ describe("the lead tenure and the first-lead stamp follow every writer of the le
       const back = stored();
       expect(back?.thread_id, writer.name).toBe(LEAD);
       if (writer.name !== "task move out and back") expect(back!.tenure).not.toBe(before.tenure);
-      const claimKey = (f.db.prepare("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(f.taskId(key)) as { key: string }).key;
+      const claimKey = f.store.tasks.getTask(f.taskId(key))!.key;
       const result = await f.claim(LEAD, claimKey);
       expect(result, text(result)).toSatisfy(refused);
       expect(f.tenure(claimKey)).toBeUndefined();

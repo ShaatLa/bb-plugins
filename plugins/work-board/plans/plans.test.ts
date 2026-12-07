@@ -340,12 +340,11 @@ describe("task plan store", () => {
   });
 
   it("removes the plan with its task", () => {
-    const { store, host, task, save } = setup();
+    const { store, host, plans, task, save } = setup();
     save({ op: "replace", baseVersion: 0, body: BODY });
     store.tasks.deleteTask(task.id);
-    const db = host.bb.storage.database();
-    expect(db.prepare("SELECT COUNT(*) AS n FROM task_plans").get()).toEqual({ n: 0 });
-    expect(db.prepare("SELECT COUNT(*) AS n FROM task_plan_versions").get()).toEqual({ n: 0 });
+    expect(plans.head(task.id)).toBeNull();
+    expect(host.bb.storage.database().prepare("SELECT COUNT(*) AS n FROM task_plan_versions").get()).toEqual({ n: 0 });
   });
 });
 

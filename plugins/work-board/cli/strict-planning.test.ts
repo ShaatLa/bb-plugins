@@ -1,6 +1,7 @@
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import plugin from "../server";
+import { createStore } from "../api";
 import { createUlid } from "../db/store";
 import * as rewriteAnalysis from "../plans/recap-rewrite-warning";
 
@@ -31,13 +32,14 @@ async function setup(options: { send?: (input: { threadId: string }) => Promise<
   });
   disposers.push(() => harness.dispose());
   await plugin(bb);
+  const store = createStore(bb);
   await harness.runCli(["project", "create", "--name", "Example", "--prefix", "EXA"]);
   // Planning is the owner's setting, so the fixture writes it directly.
   const db = bb.storage.database();
   db.prepare("UPDATE projects SET planning = 'optional'").run();
   await harness.runCli(["create", "--project", "EXA", "--title", "Planned work"]);
-  const taskId = db.prepare<[], { id: string }>("SELECT id FROM tasks").get()!.id;
-  const projectId = db.prepare<[], { id: string }>("SELECT id FROM projects").get()!.id;
+  const taskId = store.tasks.getTaskByKey("EXA-1")!.id;
+  const projectId = store.tasks.listProjects()[0]!.id;
   const run = (args: string[], threadId?: string) => harness.runCli(args, threadId ? { threadId } : undefined);
   const ok = async (args: string[], threadId?: string) => {
     const result = await run(args, threadId);
@@ -48,7 +50,7 @@ async function setup(options: { send?: (input: { threadId: string }) => Promise<
   const strictOn = () => ok(["config", "set", "strictPlanning", "on", "--project", "EXA"]);
   type Head = { version: number; state: string; approvedVersion: number | null; approvedAt: string | null; scopeChangedAt: string | null; firstApprovedVersion: number | null; recap: { body: string | null; revision: number; updatedAt: string | null; updatedBy: string | null; acknowledged: boolean; acknowledgedAt: string | null; acknowledgedBy: string | null; firstAcknowledgedAt: string | null; waiting: boolean } | null };
   const plan = async () => JSON.parse(await ok(["plan", "show", "EXA-1", "--json"])).plan as Head;
-  const comments = () => db.prepare<[], { body: string }>("SELECT body FROM comments ORDER BY rowid").all().map((row) => row.body);
+  const comments = () => store.tasks.listComments(taskId).map((comment) => comment.body);
   const acknowledge = (revision: number, author: unknown = OWNER) => harness.callRpc("acknowledgePlanRecap", { taskId, revision, author }) as Promise<{ ok: boolean; error?: { code: string; message: string } }>;
   const setRecap = (body = RECAP, thread: string | undefined = AUTHOR) => run(["plan", "recap", "EXA-1", "--body", body], thread);
   const counts = async () => ((await harness.callRpc("questionCounts", { taskIds: [taskId] })) as { counts: Array<{ waitingOnOwner: boolean; unanswered: number; recapWaiting: boolean }> }).counts[0]!;
@@ -805,7 +807,7 @@ describe("batch edit of an approved plan", () => {
 
 describe("stored understanding questions of release 0.126.0", () => {
   it("still refuses an agent's answer, through the context thread and through BB_THREAD_ID", async () => {
-    const { strictOn, setPlan, legacySpec, run, db } = await setup();
+    const { strictOn, setPlan, legacySpec, run, harness, taskId } = await setup();
     await strictOn();
     await setPlan();
     const open = legacySpec(null);
@@ -813,7 +815,8 @@ describe("stored understanding questions of release 0.126.0", () => {
     expect((await answer(AUTHOR)).stderr).toContain("Only the owner answers an understanding question");
     vi.stubEnv("BB_THREAD_ID", AUTHOR);
     try { expect((await answer()).stderr).toContain("requires the manager's session context"); } finally { vi.unstubAllEnvs(); }
-    expect(db.prepare<[string], { payload: string }>("SELECT payload FROM task_questions WHERE id = ?").get(open.id)!.payload).toContain('"answeredBy":null');
+    const listed = ((await harness.callRpc("listQuestions", { taskId })) as { questions: Array<{ id: string; answeredBy: unknown }> }).questions;
+    expect(listed.find((question) => question.id === open.id)?.answeredBy).toBeNull();
     // The owner's own CLI call, with no thread, is not refused.
     delete process.env.BB_THREAD_ID;
     expect((await answer()).exitCode).toBe(0);

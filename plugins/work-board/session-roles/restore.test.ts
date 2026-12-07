@@ -189,7 +189,7 @@ it("restores a current lead only while the lead slot is open, and never a former
   await f.resume("thr_a");
   expect(f.role("thr_a")).toBeNull();
   expect(f.role("thr_b")).toBe("lead");
-  expect(f.db.prepare("SELECT historical_lead FROM task_threads WHERE thread_id='thr_b'").get()).toEqual({ historical_lead: 0 });
+  expect(f.store.tasks.listTaskThreads(f.task.id).find((link) => link.threadId === "thr_b")?.historicalLead).toBe(false);
   expect(f.log().some((line) => line.includes("is the card's lead now"))).toBe(true);
 });
 

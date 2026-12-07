@@ -2,7 +2,7 @@ import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/tes
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { createStore, registerTasksApi } from "../api";
 import { registerDelegation } from "../delegate";
-import { writeExemption } from "../plan-exemption/record";
+import { readExemption, writeExemption } from "../plan-exemption/record";
 import type { PlanAuthor } from "../shared/contract";
 import { evaluateRecapGate } from "./recap-gate";
 import { createPlanStore } from "./store";
@@ -70,7 +70,7 @@ function setup(options: Options = {}) {
   const changes = (revision: number, comment: string, taskId = task.id) => call("requestPlanRecapChanges", { taskId, revision, comment, author: owner });
   /** A plan, approved by the critic, with Recap r1 set by the lead. */
   const ready = async () => { await save(); approvePlan(); await recap(); };
-  const comments = (taskId = task.id) => db.prepare<[string], { kind: string; body: string }>("SELECT kind, body FROM comments WHERE task_id=? ORDER BY rowid").all(taskId);
+  const comments = (taskId = task.id) => store.tasks.listComments(taskId).map((comment) => ({ kind: comment.kind, body: comment.body }));
   const plan = (taskId = task.id) => db.prepare<[string], any>("SELECT * FROM task_plans WHERE task_id=?").get(taskId);
   const setProject = (changes: Record<string, unknown>) => store.tasks.updateProject(project.id, changes as never);
   return { ...host, store, db, project, plans, call, task, gate, save, approvePlan, recap, approve, changes, ready, comments, plan, sends, spawns, gone, archived, state, setProject };
@@ -164,7 +164,7 @@ describe("Overview gate state (getTaskPlan.recapGate)", () => {
     f.setProject({ planExemptionPolicy: "lead_or_manager" });
     expect(f.gate().reason).toBe("fast_path");
     await f.save();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM task_plan_exemptions").get()).toEqual({ n: 0 });
+    expect(readExemption(f.db, f.task.id)).toBeNull();
     expect(f.gate()).toMatchObject({ blocked: true, reason: "plan_not_approved" });
     // Another card without the persisted exemption is still held.
     const other = f.store.tasks.createTask({ projectId: f.project.id, title: "Other", status: "todo" });

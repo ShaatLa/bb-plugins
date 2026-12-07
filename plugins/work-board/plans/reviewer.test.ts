@@ -470,7 +470,7 @@ describe("review history", () => {
     db.prepare("INSERT INTO task_plans (task_id, format, version, body, state, updated_at, author_kind, author_thread, author_name) VALUES (?, 'markdown', 1, '# Plan', 'in_review', ?, 'agent', NULL, 'agent')").run(other.id, new Date().toISOString());
     db.prepare("INSERT INTO task_plan_versions (task_id, version, body, base_version, op, summary, author_kind, author_thread, author_name, created_at) VALUES (?, 1, '# Plan', 0, 'create', 'x', 'agent', NULL, 'agent', ?)").run(other.id, new Date().toISOString());
     expect(await call("approvePlan", { taskId: other.id, author: owner })).toMatchObject({ ok: true, plan: { state: "approved", reviewer: { kind: "owner" } } });
-    expect(db.prepare("SELECT COUNT(*) AS n FROM task_plan_reviews WHERE task_id = ?").get(other.id)).toEqual({ n: 0 });
+    expect(createPlanStore(db, store.tasks).listReviews(other.id)).toEqual([]);
   });
 });
 

@@ -68,7 +68,7 @@ it("preserves dependencies on a whole-family move and refuses a partial move wit
   await api.moveTaskToProject({ taskId: h.a.id, projectId: project.id, authorName: "Owner" });
   expect(h.dependencies.list(h.b.id).blockedBy[0]?.key).toMatch(/^TGT-/);
   await api.deleteTask({ taskId: h.a.id });
-  expect(h.bb.storage.database().prepare("SELECT * FROM task_dependencies").all()).toEqual([]);
+  expect(h.dependencies.list(h.b.id).blockedBy).toEqual([]);
 });
 
 it("round-trips archive v12, rejects bad graphs, and preserves links on legacy import", () => {

@@ -185,7 +185,7 @@ describe("Done gate: card that delivers PRs (path A)", () => {
     const f = fixture();
     f.addLink(12, { role: "related", source: "title", confirmed: false });
     f.merge(12, H1);
-    expect(f.db.prepare("SELECT payload FROM task_pr_links").all().map((row) => JSON.parse((row as { payload: string }).payload))).toMatchObject([{ role: "delivers", confirmed: true }]);
+    expect(createGitSyncStore(f.db).linksForProject(f.project.id)).toMatchObject([{ role: "delivers", confirmed: true }]);
     expect(f.store.tasks.listComments(f.task.id).some((comment) => comment.body === "owner/repo#12 confirmed as delivering: a merge was recorded on this card")).toBe(true);
     expect(f.gate().refusal).toContain("owner/repo#12 (head 1111111): no approval");
     f.addSnapshot(12, { state: "open", observedAt: new Date(Date.now() - 3_600_000).toISOString() });
@@ -225,7 +225,7 @@ describe("Done gate: card that delivers PRs (path A)", () => {
     f.addLink(3, { confirmed: false, role: "related", source: "title" }, "owner/other");
     f.addLink(4, { confirmed: false, role: "related", source: "manual" });
     for (const number of [1, 2, 3, 4]) f.merge(number);
-    const roles = f.db.prepare("SELECT payload FROM task_pr_links ORDER BY identity").all().map((row) => JSON.parse((row as { payload: string }).payload)).map((link) => [link.number, link.role, link.confirmed]);
+    const roles = createGitSyncStore(f.db).linksForProject(f.project.id).map((link) => [link.number, link.role, link.confirmed]);
     expect(roles).toContainEqual([1, "design", true]);
     expect(roles).toContainEqual([2, "related", false]);
     expect(roles).toContainEqual([4, "related", false]); // a manual link is never touched, confirmed or not
@@ -308,9 +308,9 @@ describe("Done gate: an approval counts only when its reviewer recorded it", () 
     const refusal = f.gate().refusal!;
     expect(refusal).toContain("the approval for thr_old was recorded by an unknown thread; thr_old must record its own review");
     expect(refusal).toContain("the approval for thr_panel was recorded by an unknown thread; thr_panel must record its own review");
-    const rows = f.db.prepare<[], { evidence: string }>("SELECT evidence FROM comments WHERE evidence IS NOT NULL ORDER BY rowid").all();
-    expect(rows.map((row) => JSON.parse(row.evidence).thread)).toEqual(["thr_old", "thr_panel"]);
-    expect(f.store.tasks.listComments(f.task.id).map((comment) => comment.evidence?.kind)).toEqual(["review", "review"]);
+    const comments = f.store.tasks.listComments(f.task.id);
+    expect(comments.map((comment) => (comment.evidence?.kind === "review" ? comment.evidence.thread : undefined))).toEqual(["thr_old", "thr_panel"]);
+    expect(comments.map((comment) => comment.evidence?.kind)).toEqual(["review", "review"]);
   });
 
   it("with no approval at all the refusal asks an independent reviewer and no longer says the manager can record it", () => {

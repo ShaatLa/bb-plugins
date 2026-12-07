@@ -237,7 +237,7 @@ describe("entering Planning with the first plan version", () => {
     await plugin(host.bb);
     const cli = (...args: string[]) => host.harness.runCli(args);
     await cli("project", "create", "--name", "Example", "--prefix", "EXA");
-    const projectId = (host.bb.storage.database().prepare("SELECT id FROM projects").get() as { id: string }).id;
+    const projectId = ((await host.harness.callRpc("listProjects" as never, {} as never)) as { projects: { id: string }[] }).projects[0]!.id;
     await host.harness.callRpc("updateProject" as never, { projectId, planning: "optional" } as never);
     await cli("create", "--project", "EXA", "--title", "One");
     await cli("create", "--project", "EXA", "--title", "Two", "--status", "in_progress");

@@ -1508,7 +1508,7 @@ describe("bb work-board CLI", () => {
       await harness.runCli(["project", "create", "--name", "Pause", "--prefix", "PAU"]);
       for (let index = 0; index < 4; index++) await harness.runCli(["create", "--project", "PAU", "--title", `Card ${index + 1}`]);
       const link = (key: string, threadId: string, title: string) => store.tasks.upsertTaskThread({ taskId: store.tasks.getTaskByKey(key)!.id, threadId, title, presetName: "Attached", liveStatus: "working" });
-      const rows = () => bb.storage.database().prepare("SELECT * FROM task_threads ORDER BY id").all();
+      const rows = () => ["PAU-1", "PAU-2", "PAU-3", "PAU-4"].flatMap((key) => store.tasks.listTaskThreads(store.tasks.getTaskByKey(key)!.id));
       const pause = (key: string, ...extra: string[]) => harness.runCli(["pause", key, "--reason", "waiting", "--for", "2h", ...extra], { threadId: "thr_me" });
 
       // No linked thread: the text is as before and the JSON lists nothing.
