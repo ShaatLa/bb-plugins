@@ -41,7 +41,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
     sessions: [sessionsUsage, "List Work Board sessions attached with the exact role. For lead, return the current assignment."].join("\n"),
     report: [
       reportUsage,
-      "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks, pinned overrides and pace notices.",
+      "Reads all projects unless --project is passed. Dates are inclusive UTC, defaulting to seven days ending at --to (today if omitted). --events includes individual refusals, provider pace fallbacks, pinned overrides and pace notices and candidate selections.",
       "Example: bb agent-spawn-gate report --project proj_example --from 2025-01-01 --to 2025-01-07 --events",
     ].join("\n"),
     instructions: [instructionsUsage, "Read current launch instructions for an Instruction-mode project."].join("\n"),
@@ -151,7 +151,7 @@ export function registerGateCli(bb: BbPluginApi, { start, report, configGet, con
           projectId, parentThreadId, args, dryRun: values["dry-run"],
           machine: oneSelection("--machine", values.machine), requiresHeavyLease: values["requires-heavy-lease"],
         }, ctx.signal).catch(error => {
-          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
+          if (values.json && error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
             return { exitCode: 1 as const, stdout: JSON.stringify({ outcome: "refused", reasonCode: error.reasonCode,
               retryable: error.retryable, message: error.message }) };
           }

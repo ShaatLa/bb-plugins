@@ -1,5 +1,6 @@
 import { defineRpcContract, type BbPluginApi } from "@get-bb/plugin-sdk";
 import { z } from "zod";
+import { heldCodesV2 } from "./staffing-v2-wire";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import { paceFallback, paceNotice, paceOverride, paceSource } from "./pace";
 
@@ -50,6 +51,24 @@ const roleGrantEvent = z.object({
   card: z.string(), role: z.string(), tier: z.string(),
   operation: z.enum(["dry-run", "start"]), sourceCommit: z.string(),
 });
+const selectionEvent = z.object({
+  ...paceEventFields,
+  operation: z.enum(["dry-run", "start"]),
+  attemptId: z.string().nullable(),
+  evidenceAt: z.number(),
+  candidates: z.array(z.object({
+    providerId: z.string(), modelId: z.string(), hostId: z.string().nullable(), device: z.string().nullable(),
+    localReady: z.boolean(), scoreState: z.enum(["known", "unknown"]), score: z.number().nullable(),
+    observedAt: z.number().nullable(),
+  })),
+}).and(z.discriminatedUnion("state", [
+  z.object({ state: z.literal("held"), reasonCode: heldCodesV2, selected: z.null() }),
+  z.object({ state: z.literal("selected"), reasonCode: z.enum(["local_ready", "quota_room"]),
+    selected: z.object({ providerId: z.string(), modelId: z.string(), hostId: z.string().nullable(),
+      device: z.string().nullable() }) }),
+]));
+type SelectionEventInput = z.infer<typeof selectionEvent> extends infer Event
+  ? Event extends { timestamp: string } ? Omit<Event, "timestamp"> : never : never;
 const reportOutput = z.object({
   from: z.iso.date(),
   to: z.iso.date(),
@@ -62,11 +81,12 @@ const reportOutput = z.object({
   overrides: z.array(overrideEvent).optional(),
   paceReadings: z.array(paceReadingEvent).optional(),
   roleGrantEvents: z.array(roleGrantEvent).optional(),
+  selectionEvents: z.array(selectionEvent).optional(),
 });
 
 const reportTag = (projectId?: string) => projectId ? `report:${projectId}` : "report";
 export const reportContract = defineRpcContract({
-  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides, pace notices and missing role grants, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
+  report: { experimental_description: 'Read activity over inclusive UTC dates. Omit projectId for all projects. Set events to include refusals, provider pace fallbacks, pinned overrides, pace notices missing role grants and candidate selections, e.g. {"projectId":"proj_example","events":true}.', input: reportInput, output: reportOutput, tags: ({ projectId }) => [reportTag(projectId)] },
 });
 
 type ProjectReport = z.infer<typeof projectReport>;
@@ -121,7 +141,11 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     timestamp TEXT NOT NULL, projectId TEXT NOT NULL, card TEXT NOT NULL, role TEXT NOT NULL,
     tier TEXT NOT NULL, operation TEXT NOT NULL, sourceCommit TEXT NOT NULL
   );
-  CREATE INDEX IF NOT EXISTS gate_role_grant_events_timestamp ON gate_role_grant_events(timestamp);`);
+  CREATE INDEX IF NOT EXISTS gate_role_grant_events_timestamp ON gate_role_grant_events(timestamp);
+  CREATE TABLE IF NOT EXISTS gate_selection_events (
+    timestamp TEXT NOT NULL, projectId TEXT NOT NULL, value TEXT NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS gate_selection_events_timestamp ON gate_selection_events(timestamp);`);
   const key = "metrics-coverage-start";
   let coverageStartedAt = await bb.storage.kv.get<string>(key);
   if (!coverageStartedAt) {
@@ -185,6 +209,17 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     SELECT timestamp, 'role_grants_missing' AS reasonCode, projectId, card, role, tier, operation, sourceCommit
     FROM gate_role_grant_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
     ORDER BY timestamp DESC, rowid DESC`);
+  const insertSelection = db.prepare("INSERT INTO gate_selection_events VALUES (?, ?, ?)");
+  const selectSelections = db.prepare<[string, string, string | null, string | null], { value: string }>(`
+    SELECT value FROM gate_selection_events WHERE timestamp BETWEEN ? AND ? AND (? IS NULL OR projectId = ?)
+    ORDER BY timestamp DESC, rowid DESC`);
+  function recordSelection(input: SelectionEventInput) {
+    try {
+      const row = selectionEvent.parse({ ...input, timestamp: new Date().toISOString() });
+      insertSelection.run(row.timestamp, row.projectId, JSON.stringify(row));
+      bb.rpc.experimental_invalidate([reportTag(row.projectId), reportTag()]);
+    } catch { bb.log.warn("Could not record a candidate selection event"); }
+  }
   const recordMetric = db.transaction((projectId: string, operation: Operation, reason: string, {
     parentThreadId = null, card = null, sourceCommit = null, stderr = null,
     fallback, override, paceNotice, paceReadings, experiment, childThreadId,
@@ -259,6 +294,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
     const paceReadings = events ? readingEvents.all(...eventRange).map(({ providers, ...event }) =>
       paceReadingEvent.parse({ ...event, providers: JSON.parse(providers) })) : [];
     const roleGrantEvents = events ? selectRoleGrantEvents.all(...eventRange) : [];
+    const selectionEvents = events ? selectSelections.all(...eventRange)
+      .map(row => selectionEvent.parse(JSON.parse(row.value))) : [];
     return {
       from, to, coverageStartedAt, projects: [...projects.values()],
       ...(events ? { events: refusalEvents.all(...eventRange) } : {}),
@@ -268,7 +305,8 @@ export async function createMetrics(bb: BbPluginApi, db: ReturnType<BbPluginApi[
       ...(overrides.length ? { overrides } : {}),
       ...(paceReadings.length ? { paceReadings } : {}),
       ...(roleGrantEvents.length ? { roleGrantEvents } : {}),
+      ...(selectionEvents.length ? { selectionEvents } : {}),
     };
   };
-  return { record, recordRoleGrantEvent, report };
+  return { record, recordRoleGrantEvent, recordSelection, report };
 }

@@ -344,7 +344,20 @@ fi
   f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
   f.harness.sdk.stub("providers.list", async () => []);
   f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.169.0" }] }));
+  f.harness.sdk.stub("system.providerStates", async () => ({
+    providers: models.map(({ providerId }) => ({ providerId, status: "ready" })),
+  }));
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
+    models: [{ id: models.find(model => model.providerId === providerId)?.model }],
+  }));
   f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string } }) => {
+    if (pluginId === "tokenomos" && "roomFor" in input && Array.isArray(input.roomFor)) {
+      return { version: 1, roomScores: input.roomFor.map(query => ({ ...query, hostId: "host_example",
+        state: "known", coverage: { usable: 1, measured: 1, paidKeys: 0 },
+      windows: [{ key: "weekly", accountId: "example-account", usedPercent: 20,
+        observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }], score: query.providerId === "codex" ? 0.5 : 0.4,
+        reasonCode: null, observedAt: Date.now() - 100, validUntil: Date.now() + 10_000 })) };
+    }
     if (method === "listProjects") return { projects: [{ id: "tracker_example", linkedBbProjectId: f.request.projectId }] };
     if (method === "config.get" && input.key === "manager") return { projectId: "tracker_example", values: { manager: config.managerThreadId } };
     if (pluginId === "work-board") throw oldRoleCatalog();
@@ -683,219 +696,94 @@ it("counts coded and uncoded builder exits without retaining free-form diagnosti
   expect(f.mint).not.toHaveBeenCalled();
 });
 
-it("checks weekly pace before mint and uses the configured order for opted-in fallbacks", async () => {
+it("ranks ordinary Script starts by verified quota and reports each decision", async () => {
   const f = await machineFixture();
-  const observedAt = Date.now() - 1000;
   const hostId = f.host.id;
-  const eligible = [
-    { providerId: "codex" },
-    { providerId: "claude-code", model: "claude-sonnet-example", reasoningLevel: "medium" },
-    { providerId: "antigravity", model: "gemini-4-argon" },
-  ];
-  const window = (label: string, usedPercent: number, elapsed: number, kind = "weekly") => ({
-    kind, label, usedPercent, resetsAt: new Date(observedAt + (1 - elapsed) * 604_800_000).toISOString(), model: null,
-  });
-  const windows: Record<string, ReturnType<typeof window>[]> = {
-    codex: [window("Weekly limit", 52, 0.31)],
-    "claude-code": [window("Weekly limit", 64, 0.65)],
-    antigravity: [window("7d", 90, 0.5, "custom"), window("7d · Argon", 0, 0.5, "custom")],
-  };
-  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: "proj_example", environmentId: "env_parent" }));
+  const eligible = [{ providerId: "codex", model: "gpt-6.1-sol" },
+    { providerId: "claude-code", model: "claude-opus-5-5" }];
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
   f.harness.sdk.stub("environments.get", async () => ({ hostId }));
-  f.harness.sdk.stub("providers.list", async options => {
-    expect(options).toEqual({ hostId, capability: "usage" });
-    return eligible.map(({ providerId: id }) => ({ id, pluginId: id === "antigravity" ? id : `provider-${id}` }));
+  f.harness.sdk.stub("system.providerStates", async () => ({
+    providers: eligible.map(({ providerId }) => ({ providerId, status: "ready" })),
+  }));
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({
+    models: [{ id: eligible.find(entry => entry.providerId === providerId)?.model }],
+  }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  let cloudReady = false;
+  f.harness.sdk.stub("plugins.callRpc", async ({ input }: { input: { roomFor?: { providerId: string }[] } }) => {
+    if (!input.roomFor || !cloudReady) throw new Error("Quota refresh unavailable");
+    return { version: 1, roomScores: input.roomFor.filter(entry => entry.providerId === "claude-code").map(entry => ({
+      ...entry, hostId, state: "known", coverage: { usable: 1, measured: 1, paidKeys: 0 },
+      windows: [{ key: "weekly", accountId: "example-account", usedPercent: 20,
+        observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }], score: 0.6, reasonCode: null,
+      observedAt: Date.now() - 10, validUntil: Date.now() + 10_000,
+    })) };
   });
-  const calls: string[] = [];
-  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
-    if (pluginId === "account-pool" || pluginId === "tokenomos") throw new Error("Plugin not installed");
-    const providerId = pluginId.replace(/^provider-/, "");
-    calls.push(providerId);
-    return method.endsWith("listResources")
-      ? { resources: [{ id: providerId, providerId, scope: { kind: "host", hostId } }] }
-      : { observedAt, usage: windows[providerId] ? { status: "ok", windows: windows[providerId] } : { status: "error" } };
-  });
-
-  await f.write("Review the change.", undefined, { eligible });
-  await expect(f.start(f.request)).rejects.toThrow("Use antigravity or give an explicit reason");
-  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "over_pace", retryable: true });
+  const policy = { eligible, orderedFallback: true };
+  await f.write("Select provider.", undefined, policy);
+  await expect(f.v2()).resolves.toMatchObject({ outcome: "refused", reasonCode: "quota_unavailable", retryable: true });
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
-  expect((await f.report({ events: true })).events?.[0].reason).toBe("over_pace");
-
-  await f.write("Review the change.", undefined, { eligible: eligible.slice(0, 2), reason: "  " });
-  calls.length = 0;
-  await expect(f.start({ ...f.request, dryRun: true })).rejects.toThrow("Use claude-code or give an explicit reason");
-  expect(calls).not.toContain("antigravity");
-
-  await f.write("Review the change.", undefined, { eligible: eligible.slice(1), reason: "Use an existing session setup" });
-  await expect(f.start(f.request)).rejects.toThrow("A pace reason cannot override role restrictions");
-  expect(f.mint).not.toHaveBeenCalled();
-
-  await f.write("Review the change.", undefined, { eligible, reason: "Use an existing session setup" });
-  const result = await f.start(f.request);
-  expect(result.providerPace).toMatchObject({ threshold: 1.25, overridden: true, providers: [
-    { providerId: "codex", source: "provider-codex", pace: expect.closeTo(52 / 31) },
-    { providerId: "claude-code", source: "provider-claude-code", pace: expect.closeTo(64 / 65) },
-    { providerId: "antigravity", source: "antigravity", window: "7d · Argon", pace: 0 },
-  ] });
-  expect(f.mint).toHaveBeenCalledWith(expect.objectContaining({
-    brief: expect.stringContaining("antigravity: 0.00 (provider · antigravity · 7d · Argon)"),
-  }));
-  expect(f.spawn).toHaveBeenCalledTimes(1);
-
-  delete windows.antigravity;
-  windows["claude-code"] = [window("Weekly limit", 100, 0.99)];
-  await f.write("Review the change.", undefined, { eligible });
-  const preview = await f.start({ ...f.request, dryRun: true });
-  expect(preview.providerPace).toMatchObject({ overridden: false, providers: [ {}, {}, { pace: null } ] });
-  expect(f.spawn).toHaveBeenCalledTimes(1);
-
-  expect(preview.providerPace?.notice?.reasonCode).toBe("no_alternative_with_room");
-
-  const ordered = { eligible, orderedFallback: true };
-  const machine = { ...f.request, machine: hostId };
-  const commit = await f.write("Fallback launch.", undefined, ordered);
-  windows["claude-code"] = [window("Weekly limit", 64, 0.65)];
-  windows.antigravity = [window("7d · Argon", 0, 0.5, "custom")];
-  await expect(f.start(machine)).rejects.toThrow('Provider "claude-code" is not ready');
-  expect(f.mint).toHaveBeenCalledTimes(1);
-
-  f.harness.sdk.stub("system.providerStates", async () => ({ providers: [{ providerId: "claude-code", status: "ready" }] }));
-  const fallback = { fromProviderId: "codex", toProviderId: "claude-code", pace: expect.closeTo(52 / 31), threshold: 1.25 };
-  expect(await f.start({ ...machine, dryRun: true })).toMatchObject({
-    providerPace: { fallback },
-    build: { spawn: { providerId: "claude-code", model: "claude-sonnet-example", reasoningLevel: "medium" } },
-  });
-  expect(await f.report({ events: true })).not.toHaveProperty("fallbacks");
-  expect(await f.start(machine)).toMatchObject({ providerPace: { fallback } });
-  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({
-    brief: expect.stringContaining("Selected claude-code because codex reached pace 1.68 (threshold 1.25)."),
-  }));
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({
-    providerId: "claude-code", model: "claude-sonnet-example", reasoningLevel: "medium",
-  }));
-  const report = await f.report({ events: true });
-  expect(report.projects[0]).toMatchObject({ starts: 2 });
-  expect(report.fallbacks).toMatchObject([{ ...fallback, sourceCommit: commit }]);
-  expect(report.events?.some(event => event.reason === "success")).toBe(false);
-  expect(report.events?.[0].reason).toBe("host_error");
-
-  windows["claude-code"] = [window("Weekly limit", 80, 0.5)];
-  windows.antigravity = [window("7d · Argon", 90, 0.5, "custom")];
-  await expect(f.start(f.request)).rejects.toThrow("claude-code: at or above the pace threshold; antigravity: at or above the pace threshold");
-  delete windows["claude-code"];
-  delete windows.antigravity;
-  await expect(f.start(f.request)).rejects.toThrow("claude-code: no usable reading");
-  expect(f.mint).toHaveBeenCalledTimes(2);
-
-  await f.write("Explicit override.", undefined, { ...ordered, reason: "Stay on the requested provider." });
+  cloudReady = true;
   expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
-    providerPace: { overridden: true },
-    build: { spawn: { providerId: "codex" } },
+    build: { spawn: { providerId: "claude-code", model: "claude-opus-5-5" } },
   });
-  windows.codex = [window("Weekly limit", 20, 0.5)];
-  await f.write("Under pace.", undefined, ordered);
-  const underPace = await f.start({ ...f.request, dryRun: true });
-  expect(underPace).toMatchObject({ providerPace: { overridden: false }, build: { spawn: { providerId: "codex" } } });
-  expect(underPace.providerPace).not.toHaveProperty("fallback");
-
-  const pinned = { eligible, pinned: true };
-  await f.write("Pinned under pace.", undefined, pinned);
-  expect(await f.start(f.request)).toMatchObject({ providerPace: { overridden: false } });
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
-
-  windows.codex = [window("Weekly limit", 52, 0.31)];
-  windows["claude-code"] = [window("Weekly limit", 0, 0.5)];
-  await expect(f.start(f.request)).rejects.toThrow("Pinned provider codex meets or exceeds pace 1.25");
-  await f.write("Pinned single provider.", undefined, { ...pinned, eligible: eligible.slice(0, 1) });
-  await expect(f.start(f.request)).rejects.toThrow("Give an explicit reason");
-  expect(f.mint).toHaveBeenCalledTimes(3);
-
-  const reason = "Stay on exact model.";
-  const pinnedCommit = await f.write("Pinned override.", undefined, { ...pinned, reason: `  ${reason}  ` });
-  const override = { providerId: "codex", reason, pace: expect.closeTo(52 / 31), threshold: 1.25 };
-  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
-    providerPace: { overridden: true, override }, build: { spawn: { providerId: "codex" } },
-  });
-  expect(await f.report({ events: true })).not.toHaveProperty("overrides");
-  const started = await f.start(f.request);
-  expect(started).toMatchObject({ providerPace: { overridden: true, override } });
-  expect(started.providerPace).not.toHaveProperty("fallback");
-  expect(f.mint).toHaveBeenLastCalledWith(expect.objectContaining({
-    brief: expect.stringContaining("Pace override for pinned codex at 1.68 (threshold 1.25).\n> Stay on exact model."),
-  }));
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
-  const finalReport = await f.report({ events: true });
-  expect(finalReport.projects[0]).toMatchObject({ starts: 4 });
-  expect(finalReport.overrides).toMatchObject([{ ...override, sourceCommit: pinnedCommit }]);
-  expect(finalReport.fallbacks).toEqual(report.fallbacks);
-  expect(finalReport.events?.filter(event => event.reason === "over_pace")).toHaveLength(7);
-
-  expect(finalReport).not.toHaveProperty("paceNotices");
-  const solo = { eligible: eligible.slice(0, 1), orderedFallback: true };
-  await f.write("Single eligible provider.", undefined, solo);
-  windows.codex = [window("Weekly limit", 50, 0.4)];
-  const notice = { providerId: "codex", pace: 1.25, threshold: 1.25, reasonCode: "no_eligible_alternative" };
-  const cliArgs = ["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId];
-  const previewNotice = await f.harness.behavior.runCli([...cliArgs, "--dry-run"]);
-  expect(previewNotice.stderr).toBe("Would start codex at pace 1.25 (threshold 1.25). No alternative provider was eligible.");
-  expect(JSON.parse(previewNotice.stdout!)).toMatchObject({ providerPace: { notice } });
-  expect(await f.report({ events: true })).not.toHaveProperty("paceNotices");
-  const cliStart = await f.harness.behavior.runCli([...cliArgs, "--json"]);
-  expect(cliStart.stderr ?? "").toBe("");
-  expect(JSON.parse(cliStart.stdout!)).toMatchObject({ providerPace: { notice }, threadId: "thr_child" });
-  expect(await f.v2()).toMatchObject({ outcome: "success", result: { providerPace: { notice } } });
-  expect((await f.report({ projectId: f.request.projectId, events: true })).paceNotices).toMatchObject([
-    { ...notice, projectId: f.request.projectId, childThreadId: "thr_child" },
-    { ...notice, projectId: f.request.projectId, childThreadId: "thr_child" },
+  await f.write("Reverse the eligible set.", undefined, { ...policy, eligible: [...eligible].reverse() });
+  await f.start(f.request);
+  expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "claude-code", model: "claude-opus-5-5" }));
+  expect((await f.report({ events: true })).selectionEvents).toMatchObject([
+    { state: "selected", operation: "start", selected: { providerId: "claude-code" } },
+    { state: "selected", operation: "dry-run", reasonCode: "quota_room", candidates: [
+      { providerId: "codex", scoreState: "unknown" }, { providerId: "claude-code", score: 0.6 },
+    ] },
+    { state: "held", reasonCode: "quota_unavailable", evidenceAt: expect.any(Number), selected: null },
   ]);
+});
+
+it("retains pace notices and pinned reason checks for explicit selections", async () => {
+  const f = await machineFixture();
+  const hostId = f.host.id;
+  const observedAt = Date.now() - 1000;
+  const eligible = [{ providerId: "codex", model: "gpt-6.1-sol" }];
+  let usedPercent = 52;
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
+  f.harness.sdk.stub("providers.list", async () => [{ id: "codex", pluginId: "provider-codex" }]);
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method }: { pluginId: string; method: string }) => {
+    if (pluginId !== "provider-codex") throw new Error("Plugin not installed");
+    const window = { kind: "weekly", label: "Weekly limit", usedPercent,
+      resetsAt: new Date(observedAt + 0.69 * 604_800_000).toISOString(), model: null };
+    return method.endsWith("listResources")
+      ? { resources: [{ id: "codex", providerId: "codex", scope: { kind: "host", hostId } }] }
+      : { observedAt, usage: { status: "ok", windows: [window] } };
+  });
+  const pin = { eligible, pinned: true };
+  await f.write("Pinned launch.", undefined, pin, undefined, { model: eligible[0].model });
+  expect(await f.v2()).toMatchObject({ outcome: "refused", reasonCode: "over_pace", retryable: true });
+  expect(f.mint).not.toHaveBeenCalled();
+  const reason = "Stay on exact model.";
+  await f.write("Pinned override.", undefined, { ...pin, reason }, undefined, { model: eligible[0].model });
+  expect(await f.start(f.request)).toMatchObject({ providerPace: { overridden: true, override: { reason } } });
+  expect((await f.report({ events: true })).overrides).toMatchObject([{ providerId: "codex", reason }]);
+  await f.write("One eligible provider.", undefined, { eligible });
+  const notice = { providerId: "codex", reasonCode: "no_eligible_alternative" };
+  const cliArgs = ["start", "--project", f.request.projectId, "--parent-thread", f.request.parentThreadId];
+  const preview = await f.harness.behavior.runCli([...cliArgs, "--dry-run"]);
+  expect(preview.stderr).toContain("No alternative provider was eligible.");
+  expect(JSON.parse(preview.stdout!)).toMatchObject({ providerPace: { notice } });
+  expect(await f.report({ events: true })).not.toHaveProperty("paceNotices");
+  const started = await f.harness.behavior.runCli([...cliArgs, "--json"]);
+  expect(JSON.parse(started.stdout!)).toMatchObject({ providerPace: { notice }, threadId: "thr_child" });
+  expect((await f.report({ projectId: f.request.projectId, events: true })).paceNotices).toMatchObject([notice]);
   f.harness.sdk.stub("projects.list", async () => [
     { id: f.request.projectId, name: "Example" }, { id: "proj_other", name: "Other" },
   ]);
   expect(await f.report({ projectId: "proj_other", events: true })).not.toHaveProperty("paceNotices");
-  windows.codex = [window("Weekly limit", 20, 0.5)];
+  usedPercent = 20;
   expect((await f.start({ ...f.request, dryRun: true })).providerPace?.notice).toBeUndefined();
-  delete windows.codex;
-  expect((await f.start({ ...f.request, dryRun: true })).providerPace?.notice).toBeUndefined();
-  windows.codex = [window("Weekly limit", 52, 0.31)];
-
-  const firstHour = 1 / 168;
-  await f.write("Early alternative.", undefined, ordered);
-  windows["claude-code"] = [window("Weekly limit", 2, firstHour)];
-  const early = await f.start({ ...f.request, dryRun: true });
-  expect(early).toMatchObject({
-    providerPace: { fallback, providers: [
-      { providerId: "codex" },
-      { providerId: "claude-code", pace: null, usedPercent: 2, elapsedShare: expect.closeTo(firstHour) },
-      { providerId: "antigravity" },
-    ] },
-    build: { brief: expect.stringContaining("too early to measure: 2% used after 0.60% of the window") },
-  });
-
-  windows["claude-code"] = [window("Weekly limit", 3, firstHour)];
-  expect(await f.start(f.request)).toMatchObject({ providerPace: { fallback } });
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "claude-code" }));
-  expect((await f.report({ events: true })).fallbacks).toHaveLength(2);
-
-  windows["claude-code"] = [window("Weekly limit", 4, firstHour)];
-  await expect(f.start(f.request)).rejects.toThrow("claude-code: insufficient quota room");
-  windows["claude-code"] = [window("Weekly limit", 4, 0.04)];
-  await expect(f.start(f.request)).rejects.toThrow("claude-code: insufficient quota room");
-  windows["claude-code"] = [window("Weekly limit", 3, 0.04)];
-  expect((await f.start({ ...f.request, dryRun: true })).providerPace?.providers[1].pace).toBeCloseTo(0.75);
-
-  windows.codex = [window("Weekly limit", 2, firstHour)];
-  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
-    providerPace: { overridden: false, providers: [{ providerId: "codex", pace: null }, {}, {}] },
-    build: { spawn: { providerId: "codex" } },
-  });
-  await f.write("Early pin.", undefined, pinned);
-  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({
-    providerPace: { overridden: false, providers: [{ providerId: "codex", pace: null }, {}, {}] },
-    build: { spawn: { providerId: "codex" } },
-  });
-}, 15_000);
+  expect(await f.report({ events: true })).not.toHaveProperty("selectionEvents");
+});
 
 it("delegates pooled quotas and treats unknown routing as no evidence", async () => {
   const f = await fixture();
@@ -962,12 +850,12 @@ it("keeps pooled pins and never uses pooled alternatives for pace fallback", asy
   expect(await f.start(f.request)).toMatchObject({ threadId: "thr_child", providerPace: { overridden: false,
     providers: [{ sourceKind: "account-pool", pace: null }, { sourceKind: "provider", usedPercent: 10 }] } });
   expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
-  await f.write("Pooled primary", undefined, { eligible, orderedFallback: true });
-  expect(await f.start(f.request)).toMatchObject({ threadId: "thr_child", providerPace: { overridden: false } });
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "codex" }));
+  const assess = () => assessPace(f.bb, { eligible, orderedFallback: true }, eligible[0], hostId,
+    1.25, new AbortController().signal);
+  expect((await assess()).fallback).toBeUndefined();
   routing = { codex: false, claude: true };
-  await expect(f.start(f.request)).rejects.toThrow("No eligible alternative has room");
-  expect(f.spawn).toHaveBeenCalledTimes(2);
+  await expect(assess()).rejects.toThrow("No eligible alternative has room");
+  expect(f.spawn).toHaveBeenCalledTimes(1);
 });
 
 it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible account", async () => {
@@ -1030,29 +918,22 @@ it("uses fresh Tokenomos windows, preserves nulls, and falls back per eligible a
   const eligible = [{ providerId: "codex" }, { providerId: "claude-code", model: "claude-sonnet-example" }];
   const ordered = { eligible, orderedFallback: true };
   const preview = () => f.start({ ...f.request, dryRun: true });
-  await f.write("Tokenomos reading.", undefined, ordered);
-  expect(await preview()).toMatchObject({
-    providerPace: { providers: [
+  const assess = () => assessPace(f.bb, ordered, eligible[0], hostId, 1.25, new AbortController().signal);
+  expect(await assess()).toMatchObject({
+    report: { providers: [
       { sourceKind: "tokenomos", pace: window.pace, forecastPercent: window.forecastPercent },
       { sourceKind: "tokenomos", pace: window.pace, forecastPercent: window.forecastPercent },
     ] },
-    build: { brief: expect.stringContaining("40.8% forecast at reset (tokenomos · Weekly limit)") },
+    summary: expect.stringContaining("40.8% forecast at reset (tokenomos · Weekly limit)"),
   });
   expect(calls.mock.calls.filter(([call]) => call.pluginId === "tokenomos")).toHaveLength(1);
-  expect((await f.report({ events: true })).paceReadings).toBeUndefined();
-
   Object.assign(codex.windows[0], { pace: 5, forecastPercent: 500, room: false });
-  expect(await f.start(f.request)).toMatchObject({
-    providerPace: { fallback: { fromProviderId: "codex", toProviderId: "claude-code", pace: 5 } },
+  expect(await assess()).toMatchObject({
+    report: { fallback: { fromProviderId: "codex", toProviderId: "claude-code", pace: 5 } },
   });
-  expect(f.spawn).toHaveBeenLastCalledWith(expect.objectContaining({ providerId: "claude-code" }));
-  expect((await f.report({ events: true })).paceReadings).toMatchObject([{ providers: [
-    { providerId: "codex", sourceKind: "tokenomos" }, { providerId: "claude-code", sourceKind: "tokenomos" },
-  ] }]);
-
   Object.assign(claude.windows[0], { pace: null, forecastPercent: null, room: null,
     forecast: { method: null, reason: "no-previous-window" } });
-  await expect(preview()).rejects.toThrow("no-previous-window");
+  await expect(assess()).rejects.toThrow("no-previous-window");
   await f.write("Pinned Tokenomos reading.", undefined, { eligible, pinned: true });
   await expect(preview()).rejects.toThrow("Pinned provider codex");
   Object.assign(codex.windows[0], { pace: null, forecastPercent: null, room: null,
@@ -1347,6 +1228,10 @@ if [ "$3" = EXA-404 ]; then printf '%s' '{"ok":false,"error":{"code":"task_not_f
       { arm: "B", card: "EXA-1", planPartRequested: true, reason: "success", childThreadId: "thr_child" },
     ],
   });
+  expect(await f.report({ events: true })).not.toHaveProperty("selectionEvents");
+  expect(f.harness.sdk.callsTo("plugins.callRpc").some(([arg]) =>
+    typeof arg === "object" && arg !== null && "input" in arg &&
+    typeof arg.input === "object" && arg.input !== null && "roomFor" in arg.input)).toBe(false);
   const events = (await f.report({ events: true })).events ?? [];
   expect(events.map(event => [event.reason, event.card])).toEqual(expect.arrayContaining([["quota_exhausted", "EXA-1"], ["card_not_found", "EXA-404"]]));
   f.policy.templateFile = ".bb/brief.md";
@@ -1513,6 +1398,40 @@ it("starts a staffed Card launch from its bound brief and records the child befo
     code: "gate_refused", message: expect.stringContaining("card_parent_role_forbidden"),
   });
   expect(f.mint).toHaveBeenCalledTimes(1);
+});
+
+it("resolves a Script builder's staffed v2 tier to the discovered family version", async () => {
+  const f = await recapFixture("script");
+  const primary = { providerId: "codex", modelId: "gpt-6.2-sol", effort: "medium" };
+  f.policy.modelTiers.standard = "codex/gpt-6.1-sol";
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  f.harness.sdk.stub("providers.models", async () => ({
+    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: primary.effort }] }],
+  }));
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "getTaskPlan") return { recapGate: { enabled: false, blocked: false, reason: "off",
+      recapRevision: null, approvedRecapRevision: null } };
+    if (method === "config.get") throw oldRoleCatalog();
+    return { threadId: "thr_child" };
+  });
+  const hooks = { beforeAdmission: vi.fn(async () => {}), child: vi.fn(), attached: vi.fn() };
+  const staffed: StaffedLaunch = {
+    protocol: 2, tier: "standard", expectedHostId: "host_example", hooks,
+    binding: { attemptId: "attempt_example", projectId: f.request.projectId, taskId: f.card.task.id,
+      roundId: "round_example", roundRevision: 1, role: "executor", parentThreadId: f.request.parentThreadId,
+      kind: "automatic", selection: { strength: "strong", effort: "medium" }, builderInputs: { task: "Build the change" } },
+    selected: { primary, equivalents: [], revision: "catalog-example" },
+  };
+  await f.write("Bound tier.", undefined, { eligible: [{ providerId: "codex", tier: "standard" }] },
+    false, { tier: "standard", reasoningLevel: "medium" });
+  expect(await f.start(f.request, undefined, true, staffed)).toMatchObject({ dryRun: false, threadId: "thr_child" });
+  expect(f.spawn).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ providerId: "codex", model: primary.modelId }));
+  await f.write("Explicit model.", undefined, { eligible: [{ providerId: "codex", tier: "standard" }] },
+    false, { model: "gpt-6.1-sol", reasoningLevel: "medium" });
+  await expect(f.start(f.request, undefined, true, staffed)).rejects.toMatchObject({ reasonCode: "model_not_current" });
+  expect(f.mint).toHaveBeenCalledOnce();
 });
 
 it("uses the pace engine only for verified same-ceiling and same-effort profile equivalents", async () => {

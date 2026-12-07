@@ -1,7 +1,7 @@
 const retryableCodes = [
   "card_parent_role_unverified", "card_policy_unverified", "work_board_manager_unverified", "builder_owner_unverified",
   "project_active_card_admission_unavailable", "project_active_card_limit", "project_active_card_launch_unresolved",
-  "machine_unavailable", "parent_not_ready", "over_pace", "provider_not_ready", "slots_status_unavailable", "board_unavailable", "plan_unavailable", "quota_exhausted", "recap_gate_unavailable", "session_roles_unavailable",
+  "machine_unavailable", "parent_not_ready", "over_pace", "provider_not_ready", "slots_status_unavailable", "board_unavailable", "plan_unavailable", "quota_unavailable", "quota_exhausted", "recap_gate_unavailable", "session_roles_unavailable",
 ] as const;
 type RetryableCode = typeof retryableCodes[number];
 type RefusalCode = RetryableCode | "builder_owner_unavailable" | "card_admission_required" | "card_parent_role_forbidden" | "project_active_card_launch_not_started" | "scope_mismatch" | "card_ineligible" | "attempt_conflict" | "unsupported" | "invalid_parent" | "wrong_mode" | "invalid_builder_config" |

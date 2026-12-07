@@ -2,6 +2,7 @@ import { useCallback, useEffect, useRef, useState } from "react";
 import { definePluginApp, UrlLink, useRpc } from "@get-bb/plugin-sdk/app";
 import type { rpcContract } from "./server";
 import { GateActivity } from "./activity";
+import { StrengthSettings } from "./strength-settings";
 import { ProfileSettings } from "./profile-settings";
 import { invalidBranch, isBuilderBranch } from "./branch";
 import { Button } from "./components/ui/button";
@@ -154,6 +155,7 @@ function GateProjectView({ showActivity = false }: { showActivity?: boolean }) {
       {showActivity && <SettingsWithControl label="Enable Spawn Gate">{gateSwitch}</SettingsWithControl>}
     </SettingsSection>
     <p role="alert" className="text-xs text-destructive empty:hidden">{saveError}</p>
+    {!showActivity && <StrengthSettings projectId={selected} />}
     {!showActivity && <ProfileSettings key={selected} projectId={selected} onBusyChange={setSavingProfile} />}
     {showActivity ? <>
       <GateActivity key={selected} projectId={selected} days={days} onDaysChange={setDays} />

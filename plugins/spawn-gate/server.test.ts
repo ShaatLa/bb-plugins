@@ -50,6 +50,23 @@ it("registers start.v2 alongside the legacy start RPC", async () => {
     outcome: "refused", reasonCode: "invalid_parent", retryable: false, message,
   });
 });
+it("reports v2 capability and readiness with dispatch off and refuses unverified peers", async () => {
+  const h = await setup(false);
+  const peer = { experimental_caller: { kind: "plugin", pluginId: "work-board" } } as const;
+  const rpc = (method: string, input: unknown) => h.harness.behavior.callRpc(method, input, peer);
+  await expect(h.harness.behavior.callRpc("staffing.capabilities.v2", {})).rejects.toThrow("Only Work Board");
+  expect(await rpc("staffing.capabilities.v2", {})).toEqual({ protocol: 2, methods: [
+    "staffing.catalog.v2", "staffing.start.v2", "staffing.emergency.start.v2", "staffing.outcome.v2",
+  ] });
+  expect(await rpc("staffing.catalog.v2", { projectId: PROJECT })).toMatchObject({
+    projectId: PROJECT, state: "empty", choices: [], revision: expect.any(String),
+  });
+  const attempt = { attemptId: "attempt_example" };
+  expect(await rpc("staffing.start.v2", attempt)).toMatchObject({ status: "refused", claimDigest: null, reasonCode: "unsupported" });
+  expect(await rpc("staffing.outcome.v2", attempt)).toEqual({ ...attempt, status: "missing" });
+  expect(h.harness.sdk.callsTo("threads.spawn")).toEqual([]);
+});
+
 it("defaults off and reacts to the enforcement switch", async () => {
   const h = await setup(false);
   expect((await h.check()).action).toBe("proceed");
@@ -69,7 +86,7 @@ it("lets only the Work Board manager change owners and records each effective ch
   const agentConfig = (id: string) => h.harness.behavior.resolveAgentConfiguration(
     makePluginAgentConfigurationContext({ project: { id: PROJECT }, thread: { id } }),
   );
-  const withoutTool = { skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }] };
+  const withoutTool = { skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_strength_write" }] };
   expect(await agentConfig("thr_manager")).toMatchObject(withoutTool);
   await writeFile(path, "{}", { mode: 0o600 });
   expect(await agentConfig("thr_manager")).toMatchObject(withoutTool);
@@ -80,9 +97,9 @@ it("lets only the Work Board manager change owners and records each effective ch
   const original = JSON.stringify(config);
   await writeFile(path, original, { mode: 0o600 });
   expect(await agentConfig("thr_manager")).toMatchObject({
-    skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }],
+    skills: ["spawn-gate"], tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }, { name: "spawn_gate_strength_write" }],
   });
-  expect(await agentConfig("thr_other")).toMatchObject({ tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }] });
+  expect(await agentConfig("thr_other")).toMatchObject({ tools: [{ name: "spawn_gate_profile_write" }, { name: "spawn_gate_owner" }, { name: "spawn_gate_strength_write" }] });
   const checkTarget = vi.fn(async ({ threadId }: { threadId: string }) => {
     if (reassignOnOwnerRead && threadId === "thr_first") manager = "thr_new";
     if (threadId === "thr_missing") throw new Error("Not found");

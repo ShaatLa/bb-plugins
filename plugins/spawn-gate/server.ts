@@ -7,7 +7,7 @@ import { createHash, randomBytes } from "node:crypto";
 import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
 import { invalidBranch, isBuilderBranch } from "./branch";
-import { roleName } from "./card";
+import { parseTemplate, roleName } from "./card";
 import type { ExperimentAssignment } from "./experiment";
 import { registerGateCli } from "./cli";
 import { createMetrics, reportContract } from "./metrics";
@@ -18,10 +18,20 @@ import { briefInput, createStart, machineSetting, readProcessInstructions, start
 import { modelRefusal, modelTiers, splitTarget, tierTarget, type ModelTiers } from "./tiers";
 import { readWorkBoardBuilderConfig, registerWorkBoardOwnerTool } from "./work-board-owners";
 import { createBuilderOwnerNotices } from "./work-board-owner-notices";
-import { workBoardBuilderPath } from "./work-board";
+import { readCatalogProjectManager, workBoardBuilderPath } from "./work-board";
 import { createProfiles, profileListInput, profileListOutput, profileSettingsOutput, profileWriteInput, profileWriteOutput } from "./profiles";
 import { attemptInput, createStaffing, staffingOutcomeOutput, staffingStartOutput, StaffingRefusal } from "./staffing";
-import { staffingSelection } from "./staffed-launch";
+import { staffingSelection, staffingTier } from "./staffed-launch";
+import { createStaffingV2, requireWorkBoard as requireStaffingPeer, StaffingV2Hold, StaffingV2Refusal } from "./staffing-v2";
+import { catalogV2, gateCapabilitiesV2, capabilitiesV2Input, startV2Output as staffingV2StartOutput,
+  outcomeV2Output as staffingV2OutcomeOutput, staffMethodsV2, requestedEffort, strength } from "./staffing-v2-wire";
+import { createStrengthCatalog, strengthCatalogInput, strengthSettings, strengthWrite, strengthWriteResult } from "./strength-catalog";
+import { choosePair, discoverPair, type ModelReads } from "./staffing-v2-selection";
+import { createFamilyNotices } from "./family-notices";
+import { createQuotaHoldNotices } from "./quota-hold-notices";
+import { selectCandidate } from "./selection";
+import { assertNoSecretsInValue } from "./secret-guard";
+import { resolveMachine } from "./placement";
 
 const hash = (text: string) => createHash("sha256").update(text).digest("hex");
 const admission = /^agent-admission v1 token=([a-f0-9]{64})$/;
@@ -65,6 +75,13 @@ export const rpcContract = defineRpcContract({
   "staffing.start.v1": { input: attemptInput, output: staffingStartOutput },
   "staffing.emergency.start.v1": { input: attemptInput, output: staffingStartOutput },
   "staffing.outcome.v1": { input: attemptInput, output: staffingOutcomeOutput },
+  "staffing.capabilities.v2": { input: capabilitiesV2Input, output: gateCapabilitiesV2 },
+  "strength.settings.read": { input: strengthCatalogInput, output: strengthSettings },
+  "strength.settings.write": { input: strengthWrite, output: strengthWriteResult },
+  "staffing.catalog.v2": { input: z.strictObject({ projectId: z.string().min(1) }), output: catalogV2 },
+  "staffing.start.v2": { input: attemptInput, output: staffingV2StartOutput },
+  "staffing.emergency.start.v2": { input: attemptInput, output: staffingV2StartOutput },
+  "staffing.outcome.v2": { input: attemptInput, output: staffingV2OutcomeOutput },
   ...reportContract,
   mint: {
     experimental_description: 'After following the configured workflow, mint one admission for the same project, parent and exact brief, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","brief":"Review the proposed change."}. Submit the returned prompt verbatim once. In Script and Card mode, start handles minting.',
@@ -75,6 +92,8 @@ export const rpcContract = defineRpcContract({
 
 export default async function plugin(bb: BbPluginApi) {
   const settings = bb.settings.define({
+    staffingV2Enabled: { type: "boolean", label: "Staffing v2 dispatch", default: false,
+      description: "Enable after both peers are installed and previous staffing attempts are reconciled." },
     catalogManagerThreadId: { type: "string", label: "Host catalog manager thread ID", default: "",
       experimental_schema: z.string().regex(/^(?:thr_[a-z0-9]+)?$/) },
     paceThreshold: {
@@ -272,10 +291,13 @@ Use the configured workflow. Changing gate settings to get a child started chang
   });
   notices.start();
   const start = createStart(bb, mint, policy, revoke, metrics, enrollment.resolve, async () => (await settings.get()).paceThreshold, ledger, notices);
-  registerWorkBoardOwnerTool(bb, profiles.managerTools, usesWorkBoardBuilder, notices);
+  registerWorkBoardOwnerTool(bb, (project, actor) => [...profiles.managerTools(project, actor),
+    ...(/^proj_[a-z0-9]+$/.test(project) ? ["spawn_gate_strength_write"] : [])], usesWorkBoardBuilder, notices);
   // A prior activation can have persisted admission without claiming dispatch.
   // This compare-and-set fences that attempt even if another process is still preparing it.
   for (const row of ledger.preDispatch()) ledger.transition(row.localId, row.phase, "no_start");
+  let staffingV2Enabled = (await settings.get()).staffingV2Enabled;
+  settings.onChange(next => { staffingV2Enabled = next.staffingV2Enabled; });
   const staffing = createStaffing(bb, db, async (binding, hooks, signal) => {
     if (!policy(binding.projectId).enabled) throw new StaffingRefusal("unsupported", "Spawn Gate is not enabled for the staffing project.");
     await start({ projectId: binding.projectId, parentThreadId: binding.parentThreadId, args: [] }, signal, true, {
@@ -284,7 +306,200 @@ Use the configured workflow. Changing gate settings to get a child started chang
   }, attemptId => {
     const row = ledger.get(`staffing:${attemptId}`);
     return !!row && !row.childId && (row.phase === "no_start" || row.phase === "released");
+  }, () => !staffingV2Enabled);
+  const oldStaffingOutstanding = db.prepare(`SELECT 1 FROM staffing_receipts_v1
+    WHERE phase IN ('checking', 'admission') OR json_extract(outcome, '$.status') = 'unknown'
+      OR (json_extract(outcome, '$.status') = 'started' AND json_extract(outcome, '$.attachment') <> 'confirmed')
+      OR EXISTS (SELECT 1 FROM active_card_launches_v1
+        WHERE local_id = 'staffing:' || staffing_receipts_v1.attempt_id
+          AND reservation_id IS NOT NULL AND phase NOT IN ('released', 'attached'))
+    LIMIT 1`);
+  const strengthCatalog = createStrengthCatalog(db);
+  const writeStrength = (input: z.infer<typeof strengthWrite>, actor: string) => {
+    const { projectId, strength, providerId, familyKey, expectedRevision } = input;
+    assertNoSecretsInValue(familyKey, "model family");
+    return strengthCatalog.write(projectId ?? "", { strength, providerId }, familyKey, expectedRevision, actor);
+  };
+  bb.agents.registerTool({
+    name: "spawn_gate_strength_write",
+    description: "Save or remove one strength-table cell as the current linked Work Board project manager.",
+    parameters: strengthWrite.extend({ projectId: z.string().min(1) }),
+    async execute(input, ctx) {
+      if (!ctx.threadId || ctx.projectId !== input.projectId) throw new Error("Use this tool from the target BB project.");
+      const manager = await readCatalogProjectManager(bb.sdk, input.projectId, ctx.signal);
+      if (manager.id !== ctx.threadId) throw new Error("Only the current Work Board manager can write this project's strength table.");
+      ctx.signal.throwIfAborted();
+      return JSON.stringify(writeStrength(input, ctx.threadId));
+    },
   });
+  const familyNotices = createFamilyNotices(bb, db);
+  familyNotices.start();
+  const quotaHoldNotices = createQuotaHoldNotices(bb, db);
+  quotaHoldNotices.start();
+  async function staffingRules(projectId: string, signal: AbortSignal) {
+    const rules = policy(projectId);
+    if (!rules.enabled || rules.method === "instruction") throw new Error("Staffing builder is not enabled.");
+    if (rules.method === "script") return { rules, cardRules: undefined, sourceCommit: null };
+    const source = await resolveSource(projectId, { signal, sync: true });
+    if (!source || !rules.templateFile) throw new Error("Card template source is unavailable.");
+    const template = await readProcessInstructions(source, rules.templateFile, signal, "templateFile");
+    return { rules, cardRules: parseTemplate(template, rules.templateFile).rules, sourceCommit: source.commit };
+  }
+  async function staffingRoute(projectId: string, machine: string, signal: AbortSignal,
+    parentThreadId?: string, environmentId?: string) {
+    const host = machine ? await resolveMachine(bb.sdk, machine, signal) : undefined;
+    const project = await bb.sdk.projects.get({ projectId });
+    const parent = parentThreadId ? await bb.sdk.threads.get({ threadId: parentThreadId }) : undefined;
+    if (parent && (parent.projectId !== projectId || parent.archivedAt != null || parent.deletedAt != null)) {
+      throw new StaffingV2Refusal("stale_claim", "The bound staffing parent is unavailable.");
+    }
+    const environment = environmentId ?? parent?.environmentId;
+    const current = environment ? await bb.sdk.environments.get({ environmentId: environment }) : undefined;
+    if (environmentId && host && current?.hostId !== host.id) {
+      throw new StaffingV2Refusal("invalid_selection", "The existing environment conflicts with the configured host.");
+    }
+    const hostId = host?.id ?? current?.hostId ?? project.sources?.find(item => item.isDefault)?.hostId;
+    if (!hostId) throw new StaffingV2Hold("capacity_unavailable", "The launch host could not be verified.");
+    return { projectId, hostId, environmentId };
+  }
+  async function v2Catalog(projectId: string, signal: AbortSignal) {
+    const snapshot = strengthCatalog.snapshot(projectId);
+    const empty = { projectId, revision: snapshot.revision, choices: [] };
+    if (!snapshot.rows.length) return { ...empty, state: "empty" as const };
+    try {
+      const { rules, cardRules, sourceCommit } = await staffingRules(projectId, signal);
+      const revision = hash(JSON.stringify([snapshot.revision, rules.modelTiers, sourceCommit]));
+      const route = await staffingRoute(projectId, rules.machine, signal);
+      const reads: ModelReads = new Map();
+      const choices = await Promise.all((["executor", "designer", "qa"] as const).flatMap(role =>
+        strength.options.map(async strength => {
+          const samples = await Promise.all(requestedEffort.options.map(async effort => ({
+            effort, ...await discoverPair(bb.sdk, snapshot.rows, rules.modelTiers, cardRules, role, { strength, effort }, route, signal, reads),
+          })));
+          return { role, strength, efforts: samples.filter(sample => sample.candidates.length).map(sample => sample.effort),
+            unavailable: samples.some(sample => sample.unavailable) };
+        })));
+      const usable = choices.filter(choice => choice.efforts.length).map(({ unavailable: _, ...choice }) => choice);
+      return { projectId, revision, choices: usable,
+        state: usable.length ? "ready" as const : "unavailable" as const };
+    } catch { return { ...empty, state: "unavailable" as const }; }
+  }
+  const v2 = createStaffingV2(bb, db, async (binding, hooks, signal) => {
+    assertNoSecretsInValue(binding.builderInputs, "staffed builder inputs");
+    assertNoSecretsInValue(binding.aboveDefaultReason, "above-default reason");
+    if (binding.kind === "emergency") assertNoSecretsInValue(binding.reason, "emergency reason");
+    const { projectId, parentThreadId, role, attemptId, selection } = binding;
+    const unavailable = (message: string): never => {
+      metrics.recordSelection({ projectId, parentThreadId, attemptId, sourceCommit: null, card: null,
+        operation: "start", state: "held", reasonCode: "catalog_unavailable", selected: null,
+        evidenceAt: Date.now(), candidates: [] });
+      throw new StaffingV2Hold("catalog_unavailable", message);
+    };
+    if (oldStaffingOutstanding.get() || profiles.snapshot(projectId).profiles.length) {
+      unavailable("Outstanding v1 attempts and the legacy profile catalog must be reconciled before v2 dispatch.");
+    }
+    const { rules, cardRules, sourceCommit } = await staffingRules(projectId, signal)
+      .catch(() => unavailable("The staffing builder policy could not be verified."));
+    const environment = binding.builderInputs.environment;
+    const route = await staffingRoute(projectId, rules.machine, signal, parentThreadId,
+      environment?.kind === "existing" ? environment.environmentId : undefined);
+    let primary: { providerId: string; modelId: string; effort: string }, tier: string;
+    let familyKey: string | null = null, catalogRevision: string | null = null, device: string | undefined;
+    let selectionReason: string;
+    let beforeReserve: (() => Promise<void>) | undefined;
+    if ("kind" in selection && selection.kind === "explicit") {
+      const { providerId, modelId, effort } = selection;
+      primary = { providerId, modelId, effort };
+      const explicitTier = staffingTier(primary, rules.modelTiers);
+      if (!explicitTier) throw new StaffingV2Refusal("invalid_selection", "The explicit tuple does not map to a unique policy tier.");
+      tier = explicitTier;
+      selectionReason = "Verified explicit emergency tuple.";
+    } else {
+      const snapshot = strengthCatalog.snapshot(projectId);
+      catalogRevision = hash(JSON.stringify([snapshot.revision, rules.modelTiers, sourceCommit]));
+      const event = { projectId, parentThreadId, card: null, sourceCommit, attemptId, operation: "start" as const };
+      const hold = (reasonCode: z.infer<typeof import("./staffing-v2-wire").heldCodesV2>, message: string): never => {
+        metrics.recordSelection({ ...event, state: "held", reasonCode, selected: null, evidenceAt: Date.now(), candidates: [] });
+        throw new StaffingV2Hold(reasonCode, message);
+      };
+      if (!snapshot.rows.length) hold("catalog_empty", "The strength catalog is empty.");
+      const found = await discoverPair(bb.sdk, snapshot.rows, rules.modelTiers, cardRules, role, selection, route, signal);
+      if (!found.candidates.length) hold(found.unavailable ? "catalog_unavailable" : "no_eligible_selection",
+        "No compatible model and effort could be verified for the agreed pair.");
+      const decision = await choosePair(bb, route, found.candidates, signal);
+      const evidence = { ...event, candidates: decision.evidence, evidenceAt: decision.evidenceAt };
+      if (decision.state === "held") {
+        metrics.recordSelection({ ...evidence, state: "held", reasonCode: decision.reasonCode, selected: null });
+        throw new StaffingV2Hold(decision.reasonCode, "No provider has verified quota room or a free local-model slot.");
+      }
+      const winner = decision.candidate;
+      if (winner.aboveDefault && !binding.aboveDefaultReason) {
+        metrics.recordSelection({ ...evidence, state: "held", reasonCode: "above_default_reason_required", selected: null });
+        throw new StaffingV2Hold("above_default_reason_required", "Add an above-default reason to the settled role decision.");
+      }
+      primary = { providerId: winner.providerId, modelId: winner.modelId, effort: winner.effort };
+      tier = winner.tier;
+      familyKey = winner.familyKey;
+      device = winner.device;
+      selectionReason = decision.reasonCode === "local_ready" ? "Verified free local-model slot." : "Highest verified quota room.";
+      beforeReserve = async () => {
+        const fresh = await selectCandidate(bb, [winner], signal);
+        if (fresh.state === "selected") return;
+        metrics.recordSelection({ ...event, state: "held", reasonCode: fresh.reasonCode, selected: null,
+          evidenceAt: fresh.evidenceAt, candidates: fresh.evidence });
+        throw new StaffingV2Hold(fresh.reasonCode, "The selected provider lost verified quota room or local capacity before admission.");
+      };
+      metrics.recordSelection({ ...evidence, state: "selected", reasonCode: decision.reasonCode,
+        selected: { providerId: primary.providerId, modelId: primary.modelId, hostId: route.hostId, device: winner.device ?? null } });
+    }
+    await start({ projectId, parentThreadId, args: [] }, signal, true, {
+      protocol: 2, binding, tier, expectedHostId: route.hostId,
+      selected: { primary, equivalents: [], revision: catalogRevision ?? "explicit" },
+      sourceCommit: sourceCommit ?? undefined, beforeReserve,
+      hooks: {
+        async beforeAdmission(result, placement) {
+          if (!staffingV2Enabled || oldStaffingOutstanding.get() || profiles.snapshot(projectId).profiles.length) {
+            throw new StaffingV2Refusal("unsupported", "Staffing activation or legacy drain changed during launch preparation.");
+          }
+          if (catalogRevision && hash(JSON.stringify([strengthCatalog.snapshot(projectId).revision,
+            policy(projectId).modelTiers, sourceCommit])) !== catalogRevision) {
+            throw new StaffingV2Refusal("stale_claim", "Strength policy changed during launch preparation.");
+          }
+          return hooks.beforeAdmission({ actual: { ...result.actual, familyKey }, catalogRevision, selectionReason,
+            ...(familyKey && "strength" in selection ? { familyResolution: { projectId, strength: selection.strength,
+              familyKey, device, providerId: primary.providerId, modelId: primary.modelId } } : {}),
+            expectedHostId: placement?.hostId, expectedEnvironmentId: placement?.environmentId });
+        },
+        child(threadId, placement) {
+          hooks.child({ threadId, hostId: placement?.hostId ?? null, environmentId: placement?.environmentId ?? null });
+        },
+        attached(confirmed) { hooks.attached(confirmed ? "confirmed" : "unconfirmed"); },
+      },
+    });
+  }, quotaHoldNotices, () => staffingV2Enabled, attemptId => {
+    const row = ledger.get(`staffing-v2:${attemptId}`);
+    return !!row && !row.childId && row.phase === "released";
+  }, familyNotices.note,
+    (binding, reasonCode) => metrics.recordSelection({ projectId: binding.projectId, parentThreadId: binding.parentThreadId,
+      card: null, sourceCommit: null, attemptId: binding.attemptId, operation: "start",
+      state: "held", reasonCode, selected: null, evidenceAt: Date.now(), candidates: [] }),
+    attemptId => {
+      const row = ledger.get(`staffing-v2:${attemptId}`);
+      return !!row && row.phase !== "released" &&
+        (row.reservationId !== null || ["dispatching", "unknown", "child_confirmed", "attached"].includes(row.phase));
+    });
+  async function recoverStaffingReceipt(row: NonNullable<ReturnType<typeof ledger.get>>, threadId: string, signal: AbortSignal) {
+    if (row.localId.startsWith("staffing:")) {
+      staffing.recovered(row.attemptId, threadId, true);
+      return;
+    }
+    if (!row.localId.startsWith("staffing-v2:")) return;
+    const thread = await bb.sdk.threads.get({ threadId, signal }).catch(() => null);
+    if (!thread || thread.id !== threadId || thread.projectId !== row.bbProjectId || thread.parentThreadId !== row.parentThreadId) return;
+    const environment = thread.environmentId ? await bb.sdk.environments.get({ environmentId: thread.environmentId, signal }).catch(() => null) : null;
+    v2.recovered(row.attemptId, { threadId, hostId: environment?.hostId ?? null,
+      environmentId: thread.environmentId ?? null }, row.phase === "released" ? "unconfirmed" : "confirmed");
+  }
   const recoveryStop = new AbortController();
   let scanning = false;
   async function recoverOutstanding() {
@@ -296,11 +511,18 @@ Use the configured workflow. Changing gate settings to get a child started chang
         const signal = AbortSignal.any([recoveryStop.signal, AbortSignal.timeout(10_000)]);
         if (!row.reservationId) {
           const childId = await recovery.recoverOff(row, signal).catch(() => undefined);
-          if (childId && row.localId.startsWith("staffing:")) staffing.recovered(row.attemptId, childId, true);
+          if (childId) await recoverStaffingReceipt(row, childId, signal);
           continue;
         }
         const result = await recovery.reconcile(row.attemptId, row.reservationId, signal).catch(() => undefined);
-        if (result?.status === "attached" && result.threadId && row.localId.startsWith("staffing:")) staffing.recovered(row.attemptId, result.threadId, true);
+        if (result?.status === "attached" && result.threadId) await recoverStaffingReceipt(row, result.threadId, signal);
+      }
+      for (const attemptId of v2.pending()) {
+        if (recoveryStop.signal.aborted) break;
+        const row = ledger.get(`staffing-v2:${attemptId}`);
+        if (row?.childId && (row.phase === "attached" || row.phase === "released")) {
+          await recoverStaffingReceipt(row, row.childId, AbortSignal.any([recoveryStop.signal, AbortSignal.timeout(10_000)]));
+        }
       }
     } finally { scanning = false; }
   }
@@ -331,7 +553,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
       throw error;
     }),
     start: (input, context) => start(input, context.experimental_signal).catch(error => {
-      if (error instanceof StartRefusal && (isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
+      if (error instanceof StartRefusal && (error.reasonCode === "quota_unavailable" || isCardParentRefusal(error) || isCardAdmissionRefusal(error) || isWorkBoardBuilderRefusal(error))) {
         // The uncapped Work Board scheduler recognizes the legacy Builder envelope as a definite refusal.
         throw new Error(`Builder refused: ${error.message} ${JSON.stringify({ reasonCode: error.reasonCode })}`);
       }
@@ -344,8 +566,9 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "activeCards.reconcile.v1": async ({ attemptId, reservationId }, context) => {
       requireWorkBoard(context.experimental_caller);
       const result = await recovery.reconcile(attemptId, reservationId, context.experimental_signal, true);
-      if (result.status === "attached" && result.threadId && ledger.byReservation(attemptId, reservationId)?.localId.startsWith("staffing:")) {
-        staffing.recovered(attemptId, result.threadId, true);
+      const row = ledger.byReservation(attemptId, reservationId);
+      if (result.status === "attached" && result.threadId && row) {
+        await recoverStaffingReceipt(row, result.threadId, context.experimental_signal);
       }
       return result;
     },
@@ -365,6 +588,26 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "staffing.start.v1": (input, context) => staffing.start("automatic", input, context),
     "staffing.emergency.start.v1": (input, context) => staffing.start("emergency", input, context),
     "staffing.outcome.v1": staffing.outcome,
+    async "strength.settings.read"({ projectId }) {
+      if (projectId) await requireProject(projectId);
+      return strengthCatalog.snapshot(projectId ?? "");
+    },
+    async "strength.settings.write"(input, context) {
+      if (context.experimental_caller.kind !== "client") throw Object.assign(new Error("Use Spawn Gate settings."), { code: "forbidden" });
+      if (input.projectId) await requireProject(input.projectId);
+      return writeStrength(input, "settings UI (identity unverified)");
+    },
+    "staffing.capabilities.v2": (_input, context) => {
+      requireStaffingPeer(context);
+      return { protocol: 2 as const, methods: [...staffMethodsV2] };
+    },
+    "staffing.catalog.v2": ({ projectId }, context) => {
+      requireStaffingPeer(context);
+      return v2Catalog(projectId, context.experimental_signal);
+    },
+    "staffing.start.v2": (input, context) => v2.start("automatic", input, context),
+    "staffing.emergency.start.v2": (input, context) => v2.start("emergency", input, context),
+    "staffing.outcome.v2": v2.outcome,
     report: metrics.report,
   }, { experimental_discoverable: true });
   bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {

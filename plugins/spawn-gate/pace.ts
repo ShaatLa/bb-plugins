@@ -187,21 +187,17 @@ async function sample(bb: BbPluginApi, item: Candidate, hostId: string | undefin
   }
 }
 
-export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof providerPolicy>, selected: Candidate,
-  hostId: string | undefined, threshold: number, signal: AbortSignal) {
-  const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
-  // The status RPC describes this server, not an arbitrary execution host.
-  const [sources, inventory, localHost] = await Promise.all([
-    hostId ? bb.sdk.providers.list({ hostId, capability: "usage" }).catch(() => []) : [],
-    bb.sdk.plugins.list({ signal: deadline }).catch(() => null),
+export async function quotaRouting(bb: BbPluginApi, hostId: string | undefined, signal: AbortSignal) {
+  const [inventory, localHost] = await Promise.all([
+    bb.sdk.plugins.list({ signal }).catch(() => null),
     Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
   ]);
   const poolInstalled = inventory === null ? null : inventory.plugins.some(plugin => plugin.id === poolId && plugin.enabled);
   const local = !!hostId && !!localHost && hostId === localHost;
   const pool = poolInstalled && local
-    ? await bb.sdk.plugins.callRpc({ pluginId: poolId, method: "status.get", input: null, outputSchema: poolStatus, signal: deadline }).catch(() => null)
+    ? await bb.sdk.plugins.callRpc({ pluginId: poolId, method: "status.get", input: null, outputSchema: poolStatus, signal }).catch(() => null)
     : null;
-  const routing = (item: Candidate): "pooled" | "direct" | "unknown" => {
+  return (item: { providerId: string }): "pooled" | "direct" | "unknown" => {
     const provider = item.providerId === "claude-code" ? "claude" : item.providerId;
     if (provider !== "claude" && provider !== "codex") return "direct";
     if (poolInstalled === false) return "direct";
@@ -211,6 +207,16 @@ export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof provide
     if (pool.parent?.mode === "proxy" && !pool.parent.availability[provider]) return "direct";
     return "pooled";
   };
+}
+
+export async function assessPace(bb: BbPluginApi, policy: z.infer<typeof providerPolicy>, selected: Candidate,
+  hostId: string | undefined, threshold: number, signal: AbortSignal) {
+  const deadline = AbortSignal.any([signal, AbortSignal.timeout(15_000)]);
+  // The status RPC describes this server, not an arbitrary execution host.
+  const [sources, routing] = await Promise.all([
+    hostId ? bb.sdk.providers.list({ hostId, capability: "usage" }).catch(() => []) : [],
+    quotaRouting(bb, hostId, deadline),
+  ]);
   const limits = hostId && policy.eligible.some(item => routing(item) === "direct") ? await bb.sdk.plugins.callRpc({
     pluginId: tokenomosId, method: "limits.get", input: { hostId }, outputSchema: tokenomosLimits,
     signal: AbortSignal.any([deadline, AbortSignal.timeout(3000)]),

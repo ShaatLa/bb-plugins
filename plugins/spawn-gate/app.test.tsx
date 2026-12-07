@@ -7,7 +7,8 @@ afterEach(cleanup);
 HTMLElement.prototype.scrollIntoView = vi.fn();
 const settingsSlot = (rpc: Record<string, (input: any) => unknown>, sdk = {}) =>
   renderSlot(app.settingsSections[0], {}, {
-    rpc: { "profiles.settings.read": () => ({ profiles: [] }), ...rpc },
+    rpc: { "profiles.settings.read": () => ({ profiles: [] }),
+      "strength.settings.read": () => ({ revision: "example", rows: [] }), ...rpc },
     sdk: { providers: { list: async () => [] }, ...sdk },
   });
 

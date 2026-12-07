@@ -1,5 +1,6 @@
 import { assertNoSecretsInValue } from "./secret-guard";
 import { StaffingRefusal, type StaffingBinding, type StaffingHooks, type ProfileTuple } from "./staffing";
+import type { StaffingBindingV2 } from "./staffing-v2-wire";
 import type { Profiles } from "./profiles";
 import { splitTarget, type ModelTiers } from "./tiers";
 
@@ -25,7 +26,7 @@ export function staffingTier(tuple: ProfileTuple, tiers: ModelTiers): string | u
   return keys.length === 1 ? keys[0] : undefined;
 }
 
-export function staffingArgs(binding: StaffingBinding, cardKey: string, tier: string, effort: string) {
+export function staffingArgs(binding: StaffingBinding | StaffingBindingV2, cardKey: string, tier: string, effort: string) {
   const inputs = binding.builderInputs;
   const args = ["--card", cardKey, "--role", binding.role, "--tier", tier, "--effort", effort, `--task=${inputs.task}`];
   if (inputs.boundary) args.push(`--boundary=${inputs.boundary}`);
@@ -40,4 +41,9 @@ export function staffingArgs(binding: StaffingBinding, cardKey: string, tier: st
   return args;
 }
 
-export type StaffedLaunch = { binding: StaffingBinding; hooks: StaffingHooks; selected: ReturnType<typeof staffingSelection> };
+type Selection = ReturnType<typeof staffingSelection>;
+
+export type StaffedLaunch = { hooks: StaffingHooks } & (
+  { binding: StaffingBinding; selected: Selection; protocol?: 1 } |
+  { binding: StaffingBindingV2; selected: Selection; protocol: 2; tier: string; expectedHostId?: string; sourceCommit?: string; beforeReserve?: () => Promise<void> }
+);

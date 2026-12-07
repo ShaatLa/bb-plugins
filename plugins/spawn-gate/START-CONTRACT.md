@@ -70,8 +70,8 @@ Optional builder output field for role-aware provider admission:
 {
   "providerPolicy": {
     "eligible": [
-      {"providerId":"codex"},
-      {"providerId":"claude-code"},
+      {"providerId":"codex","model":"gpt-6.1-sol"},
+      {"providerId":"claude-code","model":"claude-opus-5-5"},
       {"providerId":"antigravity","model":"gemini-4-argon"}
     ],
     "reason":"This task must use the same provider as the preceding review."
@@ -108,15 +108,18 @@ Optional builder output field for role-aware provider admission:
   rejected by Pooler. Project `quotaLimits` applies only to confirmed direct
   provider readings. Unknown routing or placement provides no quota or fallback
   evidence. The server-local routing snapshot cannot classify a different host.
-- The native `paceThreshold` setting defaults to 1.25 and accepts a ratio of
-  at least 1.0. Without opt-in the selected provider reaching it causes a
-  refusal when an eligible alternative has room.
-- Set `orderedFallback: true` to use the first alternative with room in
-  `eligible` order when the selected provider reaches the threshold. This
-  applies to lists with at least two providers. If no candidate has room,
-  refuse. The replacement uses its own optional `model` and `reasoningLevel`
-  and the provider's default service tier. A nonblank `reason` keeps the
-  originally selected provider. Pace refusals are tracked as `over_pace`.
+- For unpinned starts with multiple providers, give each candidate an exact
+  model or policy tier so discovery can verify it on the launch host. Eligible
+  lists are sets. A verified free Slots device wins first. Otherwise the highest
+  fresh, positive Tokenomos room score wins. Equal scores use uniform sampling.
+  Unknown or zero room cannot win. Account Pooler still chooses the account.
+  With no verified candidate, the start holds before minting with
+  `quota_unavailable` and is retryable.
+- `orderedFallback` remains readable for old builders and controls the
+  legacy staffing v1 fallback only. An explicit Card tier and an explicit
+  emergency tuple remain single candidates. The `paceThreshold` setting
+  defaults to 1.25 and still applies to explicit provider pins and legacy pace
+  reporting.
 - Set `pinned: true` for an explicit provider pin. The spawn must match the
   eligible entry's provider and model. The gate keeps that provider and
   requires a nonblank `reason` when its known pace reaches the threshold,
@@ -608,3 +611,30 @@ compatible Spawn Gate build. Complete both disposable installed smoke checks
 and verify the older in-flight dispatches have drained before the owner can
 enable the cap. Turn the cap Off before disabling, downgrading or rolling
 back either plugin.
+
+### Work Board staffing v2
+
+The strength table stores one family per strength and provider. A project
+cell overrides the matching host cell. Clearing the cell inherits the host
+value. Project writes from `spawn_gate_strength_write` require the live
+Work Board manager of the linked tracker. The settings path follows the
+owner-app convention. Each effective change is audited.
+
+Work Board proposes a strength and requested effort. Live discovery resolves
+the model and the nearest supported effort at or below the requested one, or
+`none` for a model that supports only that effort. Receipt fields keep the
+model, provider and policy tier actually chosen. The explicit emergency tuple
+uses the existing policy checks.
+
+The authenticated v2 capability and readiness reads describe installed
+handlers and choices. They do not authorize a start. Enable v2 dispatch only
+after installing both peers, checking the archive reader, reconciling all
+v1 work, and clearing or migrating any legacy catalog under an approved
+transition. V1 outcome lookup remains available.
+
+`report --events` includes `selectionEvents` with the candidate score states,
+selected route or hold reason, and evidence time. A continuing staffing v2
+`quota_unavailable` hold queues one report to the requesting parent after
+180 seconds (three 60-second Tokenomos refresh intervals), keyed to the
+attempt across rechecks and restarts. A lost send response retains its
+durable claim to avoid a second report. A held start spends no token.

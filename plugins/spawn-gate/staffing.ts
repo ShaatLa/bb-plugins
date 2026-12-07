@@ -30,13 +30,13 @@ const builderInputs = z.object({
     z.object({ kind: z.literal("worktree"), baseBranch: z.string().min(1).max(1024).optional() }).strict(),
   ]).optional(),
 }).strict();
-const binding = z.object({
+export const staffingBindingFields = z.object({
   attemptId: id, projectId: id, taskId: id, roundId: id, roundRevision: z.number().int().positive(),
   role: tierName, parentThreadId: id, builderInputs, aboveDefaultReason: z.string().trim().max(2_000).optional(),
 }).strict();
 const claimBinding = z.discriminatedUnion("kind", [
-  binding.extend({ kind: z.literal("automatic"), profileKey: tierName }),
-  binding.extend({ kind: z.literal("emergency"), actorThreadId: id, reason, selection }),
+  staffingBindingFields.extend({ kind: z.literal("automatic"), profileKey: tierName }),
+  staffingBindingFields.extend({ kind: z.literal("emergency"), actorThreadId: id, reason, selection }),
 ]);
 export type StaffingBinding = z.infer<typeof claimBinding>;
 export type ProfileTuple = z.infer<typeof profileTuple>;
@@ -82,8 +82,8 @@ export function staffingDigest(value: unknown) {
 }
 
 export interface StaffingHooks {
-  beforeAdmission(result: z.infer<typeof admittedLaunch>): Promise<void>;
-  child(threadId: string): void;
+  beforeAdmission(result: z.infer<typeof admittedLaunch>, placement?: { hostId?: string; environmentId?: string }): Promise<void>;
+  child(threadId: string, placement?: { hostId: string | null; environmentId: string | null }): void;
   attached(confirmed: boolean): void;
 }
 
@@ -92,7 +92,8 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const uncertainty = "The launch may have started. Reconcile this attempt before requesting a replacement.";
 
 export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch,
-  confirmedNoStart: (attemptId: string) => boolean = () => false) {
+  confirmedNoStart: (attemptId: string) => boolean = () => false,
+  dispatchEnabled: () => boolean = () => true) {
   const noStart = (attemptId: string): Outcome => ({ attemptId, status: "refused", reasonCode: "gate_refused",
     message: "Spawn Gate confirmed that this attempt did not start a child." });
   db.exec(`CREATE TABLE IF NOT EXISTS staffing_receipts_v1 (
@@ -156,6 +157,9 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch,
   async function start(kind: StaffingBinding["kind"], { attemptId }: z.infer<typeof attemptInput>, context: ExperimentalPluginRpcHandlerContext): Promise<Outcome> {
     authorize(context);
     const signal = context.experimental_signal;
+    if (!dispatchEnabled()) return lookup(attemptId) ?? {
+      attemptId, status: "refused", reasonCode: "unsupported", message: "New staffing v1 dispatch is off after the v2 cutover.",
+    };
     // A missing receiver or disconnected caller has not touched admission.
     // Once the attempt is claimed, only the winner can advance its phase.
     const pending = { attemptId, status: "in_progress" } as const;
@@ -183,6 +187,7 @@ export function createStaffing(bb: BbPluginApi, db: Database, launch: Launch,
           const latest = await ready(attemptId, signal);
           if (staffingDigest(latest) !== digest) throw new StaffingRefusal("stale_claim", "The staffing claim changed during launch preparation.");
           signal.throwIfAborted();
+          if (!dispatchEnabled()) throw new StaffingRefusal("unsupported", "Staffing v1 dispatch is off after the v2 cutover.");
           db.transaction(() => {
             saveTuple.run(attemptId, JSON.stringify(verified));
             finish(pending, "admission");

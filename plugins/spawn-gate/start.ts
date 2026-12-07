@@ -14,7 +14,9 @@ import { invalidBranch, isBuilderBranch } from "./branch";
 import { approvedVersion, buildFromCard, parseTemplate, referenceForPart } from "./card";
 import { experimentArm, type ExperimentAssignment } from "./experiment";
 import type { createMetrics } from "./metrics";
-import { assessPace, defaultPaceThreshold, paceReport, providerPolicy } from "./pace";
+import { assessPace, defaultPaceThreshold, paceReport, providerPolicy, quotaRouting } from "./pace";
+import { selectCandidate } from "./selection";
+import { cloudFamily, localModelIdentity, localProvider } from "./model-families";
 import { placeOnMachine, requireHeavySlots, requireProviderReady, resolveMachine } from "./placement";
 import { requireRecapApproval } from "./recap-gate";
 import { attachStartedThread, attachmentResult, prepareRoleAttachment } from "./session-roles";
@@ -170,7 +172,7 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>, builderOwnerNotices?: BuilderOwnerNotices) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent, recordSelection }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>, builderOwnerNotices?: BuilderOwnerNotices) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -222,6 +224,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       reason = "checkout_error";
       const project = await bb.sdk.projects.get({ projectId: request.projectId });
       const source = await resolveSource(request.projectId, { signal, sync: true });
+      if (staffed?.protocol === 2 && staffed.sourceCommit && source?.commit !== staffed.sourceCommit) {
+        throw new StaffingRefusal("stale_claim", "The staffing template changed during launch preparation.");
+      }
       let attachment: Awaited<ReturnType<typeof prepareRoleAttachment>>;
       let cardScope: { taskId: string; workBoardProjectId: string; bbProjectId: string; role: string; cardKey: string } | undefined;
       let refreshCard: ((readSignal?: AbortSignal) => Promise<void>) | undefined;
@@ -258,7 +263,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           }
         };
       };
-      const staffedTier = staffed && staffingTier(staffed.selected.primary, rules.modelTiers);
+      const staffedTier = staffed && (staffed.protocol === 2 ? staffed.tier : staffingTier(staffed.selected.primary, rules.modelTiers));
+      const effectiveTiers = staffed?.protocol === 2
+        ? { ...rules.modelTiers, [staffed.tier]: `${staffed.selected.primary.providerId}/${staffed.selected.primary.modelId}` }
+        : rules.modelTiers;
       const alternateBuilds = new Map<string, { tier: string; card: Awaited<ReturnType<typeof buildFromCard>> }>();
       if (staffed) {
         if (!staffedTier) throw new StaffingRefusal("gate_refused", "The primary profile does not resolve to one eligible project tier.");
@@ -288,7 +296,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         let card: Awaited<ReturnType<typeof buildFromCard>>;
         try {
           const render = (args: string[], primary: boolean) => buildFromCard({
-            args, projectId: request.projectId, parentThreadId: request.parentThreadId, tiers: rules.modelTiers,
+            args, projectId: request.projectId, parentThreadId: request.parentThreadId, tiers: effectiveTiers,
             templateFile: rules.templateFile, processRoot: source.clonePath,
             readTemplate: path => readProcessInstructions(source, path, signal, "templateFile"),
             processFileExists: path => processFileExists(source, path, signal),
@@ -445,12 +453,12 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       if (source?.cardAdmissionRequired && (!cardScope || !refreshParentRole)) throw cardAdmissionRequired();
       if (build.spawn.parentThreadId !== request.parentThreadId) throw new StartRefusal("invalid_builder_output", "Builder parent must match the requested parent. Copy parentThreadId from the builder stdin into spawn.parentThreadId");
-      try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], rules.modelTiers); }
+      try { applyTiers(build.spawn, build.providerPolicy?.eligible ?? [], effectiveTiers); }
       catch (error) {
         if (error instanceof StartRefusal) reason = error.reasonCode;
         throw error;
       }
-      const selected = build.spawn.providerId;
+      let selected = build.spawn.providerId;
       let actualTier = staffedTier, staffingFallback: string | undefined;
       if (staffed) {
         const { primary } = staffed.selected;
@@ -489,6 +497,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         if (!hostId) throw new StartRefusal("invalid_placement", "Cannot resolve execution host: set hostId or configure a project default source");
         target.hostId = hostId;
       }
+      let executionHostId: string | undefined;
       let providerPace: z.infer<typeof paceReport> | undefined, peaks: Record<string, number | null> = {};
       if (build.providerPolicy && selected) {
         reason = "host_error";
@@ -501,6 +510,10 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           // BB places project-default children on the active parent's host.
           if (!parent.environmentId) throw new StartRefusal("parent_not_ready", "Wait for the parent environment to be ready, or specify an explicit child environment.");
           hostId = (await bb.sdk.environments.get({ environmentId: parent.environmentId })).hostId;
+        }
+        executionHostId = hostId ?? undefined;
+        if (staffed?.protocol === 2 && staffed.expectedHostId && executionHostId !== staffed.expectedHostId) {
+          throw new StartRefusal("invalid_placement", "The execution host changed during staffing preparation.");
         }
         if (staffed) {
           const route = target?.type === "reuse" ? { environmentId: target.environmentId }
@@ -517,9 +530,66 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             providerId: tuple.providerId, model: tuple.modelId, reasoningLevel: tuple.effort,
           }));
         }
+        let pacePolicy = build.providerPolicy;
+        if (!staffed && rules.method !== "card" && !pacePolicy.pinned && pacePolicy.eligible.length > 1) {
+          const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
+          const [routing, primaryHost, providerStates] = await Promise.all([
+            quotaRouting(bb, hostId ?? undefined, deadline),
+            Promise.resolve().then(() => bb.sdk.system.config()).then(config => config.primaryHostId).catch(() => undefined),
+            hostId ? Promise.resolve().then(() => bb.sdk.system.providerStates({ hostId, signal: deadline })).catch(() => null) : null,
+          ]);
+          const placement = target?.type === "reuse" ? { environmentId: target.environmentId }
+            : { projectId: request.projectId, hostId: hostId ?? undefined };
+          const candidates = await Promise.all(pacePolicy.eligible.map(async entry => {
+            const providerId = entry.providerId;
+            const sameProvider = providerId === selected;
+            const requestedModel = sameProvider ? build.spawn.model ?? entry.model : entry.model;
+            const effort = sameProvider ? build.spawn.reasoningLevel ?? entry.reasoningLevel : entry.reasoningLevel;
+            const route = routing(entry);
+            const states = providerStates?.providers.filter(provider => provider.providerId === providerId);
+            const models = hostId && states?.length === 1 && states[0].status === "ready"
+              ? await Promise.resolve().then(() => bb.sdk.providers.models({ ...placement, providerId, preferCached: false, signal: deadline })).catch(() => null)
+              : null;
+            const matching = models && !models.modelLoadError
+              ? models.models.filter(item => requestedModel ? item.id === requestedModel : item.isDefault) : [];
+            const model = matching.length === 1 ? matching[0] : undefined;
+            const modelId = model?.id ?? requestedModel;
+            const isLocal = providerId === localProvider;
+            const device = isLocal && modelId ? localModelIdentity(modelId)?.device : undefined;
+            return { providerId, modelId: modelId ?? "", effort, hostId: hostId ?? undefined,
+              familyKey: modelId ? cloudFamily(providerId, modelId)?.familyKey : undefined,
+              route: !isLocal && route !== "unknown" ? route : undefined,
+              local: device && primaryHost ? { hostId: primaryHost, device } : undefined,
+              available: !!model && (!effort || (model.reasoningDiscovery === "known" &&
+                model.supportedReasoningEfforts.some(item => item.reasoningEffort === effort))),
+            };
+          }));
+          const decision = await selectCandidate(bb, candidates, signal);
+          const base = { projectId: request.projectId, parentThreadId: request.parentThreadId,
+            card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
+            operation: request.dryRun ? "dry-run" as const : "start" as const,
+            evidenceAt: decision.evidenceAt, candidates: decision.evidence,
+          };
+          if (decision.state === "held") {
+            reason = decision.reasonCode;
+            recordSelection({ ...base, state: "held", reasonCode: decision.reasonCode, selected: null });
+            throw new StartRefusal(decision.reasonCode, "No eligible provider has verified quota room or a free local-model slot. Retry the same start later.");
+          }
+          const winner = decision.candidate;
+          recordSelection({ ...base, state: "selected", reasonCode: decision.reasonCode,
+            selected: { providerId: winner.providerId, modelId: winner.modelId,
+              hostId: winner.hostId ?? null, device: winner.local?.device ?? null } });
+          if (winner.providerId !== selected) delete build.spawn.serviceTier;
+          selected = build.spawn.providerId = winner.providerId;
+          build.spawn.model = winner.modelId;
+          if (winner.effort === undefined) delete build.spawn.reasoningLevel;
+          else build.spawn.reasoningLevel = winner.effort;
+          pacePolicy = { ...pacePolicy, eligible: [{ providerId: selected, model: winner.modelId,
+            reasoningLevel: winner.effort }], orderedFallback: false };
+        }
         reason = "over_pace";
         const threshold = await paceThreshold();
-        const { report, summary, fallback, ...measured } = await assessPace(bb, build.providerPolicy, { providerId: selected, model: build.spawn.model },
+        const { report, summary, fallback, ...measured } = await assessPace(bb, pacePolicy, { providerId: selected, model: build.spawn.model },
           hostId ?? undefined, threshold, signal).catch((error: unknown) => {
           if (staffed && !build.providerPolicy?.pinned && error instanceof StartRefusal && error.reasonCode === "over_pace") {
             throw new StaffingRefusal("no_valid_equivalent", "No approved equivalent has confirmed quota room.");
@@ -593,6 +663,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         throw error;
       }
       signal.throwIfAborted();
+      if (staffed?.protocol === 2) await staffed.beforeReserve?.();
       reason = "admission_error";
       let attemptId: string | undefined;
       let reservationId: string | null = null;
@@ -601,7 +672,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         const { role, cardKey, ...scope } = cardScope;
         wireAttemptId = staffed?.binding.attemptId ?? scheduledAttemptId ??
           ledger.findPending(scope.taskId, requestDigest)?.attemptId ?? randomUUID();
-        attemptId = `${staffed ? "staffing" : scheduledAttemptId ? "schedule" : "ordinary"}:${wireAttemptId}`;
+        attemptId = `${staffed?.protocol === 2 ? "staffing-v2" : staffed ? "staffing" : scheduledAttemptId ? "schedule" : "ordinary"}:${wireAttemptId}`;
         const binding = { localId: attemptId, attemptId: wireAttemptId, taskId: scope.taskId, bbProjectId: scope.bbProjectId, parentThreadId: request.parentThreadId,
           role, workBoardLaunchId: request.workBoardLaunchId, requestDigest, cardKey, sourceBranch, sourceCommit };
         const entry = ledger.bind(binding);
@@ -638,11 +709,17 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           await refreshParentRole();
         }
         await refreshBuilderAuthority?.();
-        if (staffed) await staffed.hooks.beforeAdmission({
-        actual: { tier: actualTier!, providerId: build.spawn.providerId!, modelId: build.spawn.model!, effort: build.spawn.reasoningLevel! },
-        catalogRevision: staffed.selected.revision,
-          ...(staffingFallback ? { fallbackReason: staffingFallback } : {}),
-        });
+        if (staffed) {
+          const receipt = {
+            actual: { tier: actualTier!, providerId: build.spawn.providerId!, modelId: build.spawn.model!, effort: build.spawn.reasoningLevel! },
+            catalogRevision: staffed.selected.revision,
+            ...(staffingFallback ? { fallbackReason: staffingFallback } : {}),
+          };
+          if (staffed.protocol === 2) await staffed.hooks.beforeAdmission(receipt, {
+            hostId: executionHostId, environmentId: target?.type === "reuse" ? target.environmentId : undefined,
+          });
+          else await staffed.hooks.beforeAdmission(receipt);
+        }
       } catch (error) {
         await settleNoStart(reservationId ? "reserved" : "off");
         throw error;
@@ -665,11 +742,15 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         signal.throwIfAborted();
       }
       let threadId: string;
+      let confirmedPlacement: { hostId: string | null; environmentId: string | null } | undefined;
       try {
         reason = "spawn_error";
         const thread = await bb.sdk.threads.spawn({ ...build.spawn, projectId: request.projectId, prompt: admission.prompt,
           environment: build.spawn.environment ?? { type: "project-default" }, senderThreadId: request.parentThreadId });
         threadId = thread.id;
+        if (staffed?.protocol === 2) {
+          confirmedPlacement = { hostId: null, environmentId: thread.environmentId ?? null };
+        }
       } catch (error) {
         if (attemptId && ledger) {
           ledger.markUnknown(attemptId);
@@ -679,7 +760,14 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       recordMissingRoleGrants();
       if (attemptId && !ledger?.recordChild(attemptId, threadId)) throw new Error("Could not save active card child");
-      if (staffed) staffed.hooks.child(threadId);
+      if (confirmedPlacement?.environmentId) {
+        const environmentId = confirmedPlacement.environmentId;
+        const observed = await Promise.resolve().then(() => bb.sdk.environments.get({ environmentId,
+          signal: AbortSignal.timeout(3_000) })).catch(() => null);
+        confirmedPlacement.hostId = observed?.hostId ?? null;
+      }
+      if (staffed?.protocol === 2) staffed.hooks.child(threadId, confirmedPlacement);
+      else staffed?.hooks.child(threadId);
       let result: z.infer<typeof attachmentResult> | undefined;
       if (attemptId && wireAttemptId && reservationId && cardScope && attachment) {
         const settled = await activeCards.settle({ attemptId: wireAttemptId, reservationId, outcome: "child_confirmed", threadId },
@@ -734,7 +822,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         throw error;
       }
       if (error instanceof StartRefusal && (enteredMint || signal.aborted ||
-        (!structured && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
+        (!structured && error.reasonCode !== "quota_unavailable" && !error.reasonCode.startsWith("project_active_card_")))) throw new Error(error.message);
       throw error;
     } finally {
       if (queues.get(request.projectId) === next) queues.delete(request.projectId);
