@@ -27,7 +27,7 @@ import { CSS as DndCSS } from '@dnd-kit/utilities';
 import { ContextRing, type ContextUsage } from './context-ring';
 import { ThreadCostLabel, useThreadCost } from './cost';
 import { CompactButton } from './compact-button';
-import { answerable, unlabel, echoLine, UserText, ReplyMessageContext, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, type Answering, type ReplyTarget, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
+import { AskQuestionsContext, answerable, unlabel, echoLine, UserText, ReplyMessageContext, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, type Answering, type ReplyTarget, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
 import { ActivityContext, ActivityLabelContext, RobotLoader } from './robot-loader';
 import { WorkLog, ThreadPlan } from './work-log';
 import { useAgentActivity } from './activity';
@@ -484,10 +484,11 @@ export const History = memo(function History({ threadId, groups, autoOpenKeys, l
   // A switched chat mounts while the previous chat's rows are still shown; counting those as seen would slide in all of this one's.
   useEffect(() => { if (groups.length && (!threadId || groups[0]!.group[0]?.threadId === threadId)) seen.current = new Set([...(seen.current ?? []), ...keys]); });
   // The scroll bar sits inside the column's right edge; the right inset gives its width back, so both sides read 1rem.
-  return <ul className="divide-y divide-border-seam pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>:has(+[data-new])]:border-b-0" aria-label="History">{launchBrief && <li data-spawn-brief className="space-y-1 py-3">
+  const asks = groups.flatMap(({ group }) => group).filter(item => item.kind === 'for_me').map(item => item.question);
+  return <AskQuestionsContext.Provider value={asks}><ul className="divide-y divide-border-seam pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>:has(+[data-new])]:border-b-0" aria-label="History">{launchBrief && <li data-spawn-brief className="space-y-1 py-3">
     <div className="text-xs text-muted-foreground">From Spawn Gate</div>
     <div className="break-words text-sm text-foreground"><Markdown content={launchBrief} /></div>
-  </li>}{groups.map(({ group, part, updates, late }, i) => { const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)], lit = flash !== null && ids.includes(flash); const row = <HistoryRow key={keys[i]} {...{ group, part, updates, late, lit, settled, onJump }} live={i === groups.length - 1} reveal={lit ? flash : null} autoOpen={!!updates && !!autoOpenKeys?.has(group[0]!.id)} isNew={part !== 'question' && group.some(member => member.id === markId)} />; if (i > lastSeen && group.at(-1)!.kind !== 'mine') animated.current.add(keys[i]!); return animated.current.has(keys[i]!) ? <Reveal key={keys[i]} show>{row}</Reveal> : row; })}</ul>;
+  </li>}{groups.map(({ group, part, updates, late }, i) => { const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)], lit = flash !== null && ids.includes(flash); const row = <HistoryRow key={keys[i]} {...{ group, part, updates, late, lit, settled, onJump }} live={i === groups.length - 1} reveal={lit ? flash : null} autoOpen={!!updates && !!autoOpenKeys?.has(group[0]!.id)} isNew={part !== 'question' && group.some(member => member.id === markId)} />; if (i > lastSeen && group.at(-1)!.kind !== 'mine') animated.current.add(keys[i]!); return animated.current.has(keys[i]!) ? <Reveal key={keys[i]} show>{row}</Reveal> : row; })}</ul></AskQuestionsContext.Provider>;
 });
 // Compact relative time, like chat lists: now, 5m, 3h, 2d.
 export const ago = (at: number) => { const m = Math.max(0, Math.floor((Date.now() - at) / 60000)); return m < 1 ? 'now' : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`; };

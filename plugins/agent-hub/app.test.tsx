@@ -62,6 +62,31 @@ describe('Answers app', () => {
     expect(decline.className).toContain('text-muted-foreground');
   });
 
+  describe('an answer that quotes its agent question', () => {
+    const ask = 'Which layout fits best?\n\nOption A or option B';
+    const quoted = (quote: string, note: string) => `> ${quote.split('\n').join('\n> ').replace(/> $/gm, '>')}${note ? `\n\n${note}` : ''}`;
+    const render = async (question: string, attachments: Item['attachments'] = []) => {
+      const { ItemCard, AskQuestionsContext } = await import('./app');
+      const mine = { ...item, id: 'ans_mine', question, answer: null, attachments };
+      return renderSlot({ component: () => <AskQuestionsContext.Provider value={[ask]}><ul><ItemCard item={mine} chat /></ul></AskQuestionsContext.Provider> }, {}, {} as any);
+    };
+    it('shows only the answer when the quote is the conversation’s agent question', async () => {
+      const slot = await render(quoted(ask, 'Option B'));
+      expect(slot.getByText('Option B')).toBeTruthy();
+      expect(slot.queryByText(/Which layout fits best/)).toBeNull();
+    });
+    it('keeps the quote of an ordinary quote reply', async () => {
+      const slot = await render(quoted('Some other passage', 'My note'));
+      expect(slot.getByText('My note')).toBeTruthy();
+      expect(slot.getByText('Some other passage')).toBeTruthy();
+    });
+    it('renders an attachment-only reply without the quote', async () => {
+      const slot = await render(quoted(ask, ''), [{ name: 'shot.png', mimeType: 'image/png', size: 1, path: '/tmp/shot.png' } as any]);
+      expect(slot.queryByText(/Which layout fits best/)).toBeNull();
+      expect(slot.container.textContent).toContain('shot.png');
+    });
+  });
+
   it('clamps a long open question like answered questions', async () => {
     const { ItemCard } = await import('./app');
     const longQuestion = [

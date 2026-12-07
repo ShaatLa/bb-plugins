@@ -153,6 +153,16 @@ function SentEditor() { return <>{useContext(SentEditorContext)}</>; }
 export const RefreshContext = createContext<(() => void) | null>(null);
 // A chat answers its open questions at once: the question leaves the stack and shows answered while bb delivers the reply.
 export type Answering = { answered: ReadonlyMap<string, string>; failed: ReadonlyMap<string, string>; answer: (id: string, text: string) => void; fail: (id: string, error: string) => void };
+// The conversation's agent questions: the owner's answer message quotes its question, which the chat already shows above it.
+export const AskQuestionsContext = createContext<readonly string[]>([]);
+// shortcut: matches by text (exact, or a quote of at least 10 characters inside a question), as the stored answer carries no link to its question; upgrade if ingest records one.
+export function stripMatchingAskQuote(text: string, askQuestions: readonly string[]) {
+  const block = /^(?:>.*(?:\r?\n|$))+/.exec(text)?.[0];
+  if (!block) return text;
+  const quote = block.split(/\r?\n/).map(line => line.replace(/^> ?/, '')).join('\n').trim();
+  if (!quote || !askQuestions.some(q => q.trim() === quote || (quote.length >= 10 && q.includes(quote)))) return text;
+  return text.slice(block.length).replace(/^(?:[ \t]*\r?\n)+/, '');
+}
 export const AnsweringContext = createContext<Answering | null>(null);
 export { WorkBoardContext, useWorkBoardQuery } from './task-links';
 
@@ -303,14 +313,15 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   // Agent Hub's own writes refresh through the server's realtime invalidation; a reply goes to bb's thread, so it refreshes here.
   const refresh = useContext(RefreshContext) ?? experimental_useRpcRefresh().refresh;
   const editSent = useContext(EditSentContext);
-  const replyMessage = useContext(ReplyMessageContext);
+  const replyMessage = useContext(ReplyMessageContext), asks = useContext(AskQuestionsContext);
+  const ownText = (text: string) => chat && !compact ? stripMatchingAskQuote(text, asks) : text;
   const group = members?.length ? members : [item], last = group.at(-1)!;
   const inEdit = !!editSent?.editing && item.kind === 'mine' && editSent.editing.threadId === item.threadId && editSent.editing.seq === item.questionSeq && group.length === 1;
   const saved = item.kind === 'mine' && group.length === 1 ? editSent?.saved?.find(edit => edit.threadId === item.threadId && edit.seq === item.questionSeq) ?? null : null;
   // An earlier question answered by this message: the owner's bubble, clamped and muted, that jumps to where it was asked.
   // A question answered here but asked further up: a slim muted one-line bubble on the owner's side (its first line and any
   // files), without time or buttons; a click goes to the question.
-  const echo = (member: Item) => <button key={`echo-${member.id}`} type="button" title="Go to the question" className={`${userBubble.replace("text-foreground", "text-muted-foreground").replace("py-2.5", "py-1.5")} flex cursor-pointer items-center gap-1.5 text-left hover:text-foreground`} onClick={() => onJump?.(member.id)}><Icon name="ArrowTurnBackward" aria-hidden className="size-3.5 shrink-0" /><span className="min-w-0 truncate [&_a]:pointer-events-none"><UserText threadId={member.threadId} text={echoLine(member.question)} prefixes={workBoard?.projects.map(p => p.prefix)} /></span>{member.attachments.length > 0 && <span className="shrink-0">· {attachmentsText(member.attachments)}</span>}</button>;
+  const echo = (member: Item) => <button key={`echo-${member.id}`} type="button" title="Go to the question" className={`${userBubble.replace("text-foreground", "text-muted-foreground").replace("py-2.5", "py-1.5")} flex cursor-pointer items-center gap-1.5 text-left hover:text-foreground`} onClick={() => onJump?.(member.id)}><Icon name="ArrowTurnBackward" aria-hidden className="size-3.5 shrink-0" /><span className="min-w-0 truncate [&_a]:pointer-events-none"><UserText threadId={member.threadId} text={echoLine(ownText(member.question))} prefixes={workBoard?.projects.map(p => p.prefix)} /></span>{member.attachments.length > 0 && <span className="shrink-0">· {attachmentsText(member.attachments)}</span>}</button>;
   const [menu, setMenu] = useState<'main' | 'snooze' | 'task' | 'robot' | null>(null), moreButton = useRef<HTMLButtonElement>(null), menuBox = useRef<HTMLDivElement>(null), robotButton = useRef<HTMLButtonElement>(null);
   // The menu is portaled out of scrolling, clipping cards (Questions, the stack above the composer), so it follows its button.
   const [menuAt, setMenuAt] = useState<{ left: number; top?: number; bottom?: number } | null>(null);
@@ -440,7 +451,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {chat && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
     </> : part === 'answer' ? <div className="ml-auto flex w-fit min-w-0 max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1">{group.map(echo)}</div> : <div className={`ml-auto flex ${inEdit ? 'w-full' : 'w-fit'} max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1`}>
       {late?.map(echo)}
-      {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`whitespace-pre-wrap break-words ${expanded ? '' : 'line-clamp-6'}`}><InlineCommentText threadId={member.threadId} text={shown.text} prefixes={workBoard?.projects.map(p => p.prefix)} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: member.question, files: member.attachments })}</div>)}
+      {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`whitespace-pre-wrap break-words ${expanded ? '' : 'line-clamp-6'}`}><InlineCommentText threadId={member.threadId} text={shown.text} prefixes={workBoard?.projects.map(p => p.prefix)} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: ownText(member.question), files: member.attachments })}</div>)}
       {saved && <div role="status" data-sent-edit-state className="flex items-center gap-2 text-xs text-muted-foreground">{saved.state === 'late' ? <>Saved, not shown yet<Button type="button" size="sm" variant="ghost" className="h-6 px-2 text-xs" onClick={saved.refresh}>Refresh</Button></> : 'Saving…'}</div>}
       {/* bb's row under the owner's own message: time, then Copy and Save, shown on hover (always on touch screens). */}
       {chat && <div className="flex items-center gap-[13px] text-muted-foreground">{time}<span className="flex items-center gap-0.5 opacity-60 transition-opacity hover:opacity-100 focus-within:opacity-100 [@media(hover:none)]:opacity-100">
@@ -590,6 +601,7 @@ function Page({ threadId, view, projectId, query, cursor, orphans }: { threadId?
   const fullTail = useRef<string | null>(null);
   const { entries, orphans: carry } = chronological ? conversation(items.map(item => [item]), !!nextCursor, orphans, !cursor && !busy, fullTail.current) : { entries: items.map((item): Entry => ({ group: [item] })), orphans: [] };
   { const last = entries.at(-1); fullTail.current = !cursor && last && !last.updates && !last.part && last.group.length === 1 && last.group[0]!.kind === 'update' ? last.group[0]!.id : null; }
+  const asks = items.filter(item => item.kind === 'for_me').map(item => item.question);
   const jump = (id: string) => document.querySelector(`[data-history-ids~="${id}"]`)?.scrollIntoView?.({ block: 'center' });
   const more = nextCursor && (next ? <Page key={nextCursor} {...{ threadId, view, projectId, query }} cursor={nextCursor} orphans={carry} /> : chronological ? <EarlierLoader loading={false} onLoad={() => setNext(true)} /> : <Button variant="ghost" size="sm" className="mx-auto flex text-xs text-muted-foreground" onClick={() => setNext(true)}>Load more</Button>);
   return <>
@@ -598,7 +610,7 @@ function Page({ threadId, view, projectId, query, cursor, orphans }: { threadId?
     {result.data && <>
       {!cursor && !items.length && <EmptyState icon={emptyCopy[view][0]} title={emptyCopy[view][1]}>{query ? 'Nothing matches this search.' : emptyCopy[view][2]}</EmptyState>}
       {chronological && more}
-      <ul aria-label="Answers" className={chronological ? 'divide-y divide-border-seam [&>:has(+[data-new])]:border-b-0' : 'space-y-3'}>{entries.map(({ group, part, updates, late }) => { const item = group[0], card = (member: Item) => <ItemCard item={member} part={part} late={updates ? undefined : late} onJump={jump} chat={chronological} markable autoRead={chronological && view === 'all'} replyToOwn={!threadId} />; return <Fragment key={part === 'answer' ? `${item.id}:answer` : item.id}>{chronological && part !== 'question' && group.some(member => member.id === firstUnread.current) && <li data-new className="flex items-center gap-3 border-b-0 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}{updates ? <UpdateGroup items={group}>{card}</UpdateGroup> : card(item)}</Fragment>; })}</ul>
+      <AskQuestionsContext.Provider value={asks}><ul aria-label="Answers" className={chronological ? 'divide-y divide-border-seam [&>:has(+[data-new])]:border-b-0' : 'space-y-3'}>{entries.map(({ group, part, updates, late }) => { const item = group[0], card = (member: Item) => <ItemCard item={member} part={part} late={updates ? undefined : late} onJump={jump} chat={chronological} markable autoRead={chronological && view === 'all'} replyToOwn={!threadId} />; return <Fragment key={part === 'answer' ? `${item.id}:answer` : item.id}>{chronological && part !== 'question' && group.some(member => member.id === firstUnread.current) && <li data-new className="flex items-center gap-3 border-b-0 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}{updates ? <UpdateGroup items={group}>{card}</UpdateGroup> : card(item)}</Fragment>; })}</ul></AskQuestionsContext.Provider>
       {!chronological && more}
     </>}
   </>;
