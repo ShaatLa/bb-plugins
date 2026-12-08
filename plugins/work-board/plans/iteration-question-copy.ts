@@ -7,7 +7,7 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 const russianCount = new Intl.PluralRules("ru");
 
 function moreRevisions(language: OwnerLanguage, count: number): string {
-  if (language === "en") return `${count} more ${count === 1 ? "revision" : "revisions"}`;
+  if (language === "en") return `${count} more plan ${count === 1 ? "revision" : "revisions"}`;
   const form = russianCount.select(count);
   return `ещё ${count} ${form === "one" ? "правку" : form === "few" ? "правки" : "правок"}`;
 }
@@ -19,13 +19,13 @@ export function iterationQuestionCopy(input: {
   const { language, key, used, ceiling, limit, cutId, splitId } = input;
   const effective = limit === ceiling ? "" : language === "ru" ? ` Текущий предел карточки — ${limit}.` : ` This card's current limit is ${limit}.`;
   const prompt = language === "ru"
-    ? `Достигнут предел правок: использовано ${used} из ${ceiling} после первого одобрения.${effective} Задача, похоже, поставлена слишком крупно. Сократить объём или разбить карточку?`
-    : `The revision limit was reached: ${used} of ${ceiling} ${ceiling === 1 ? "revision" : "revisions"} used since first approval.${effective} This task may be too large. Cut the scope or split the card?`;
+    ? `Достигнут предел правок: использовано ${used} из ${ceiling} после первого одобрения.${effective} Разрешить дополнительные правки плана или разбить карточку?`
+    : `The revision limit was reached: ${used} of ${ceiling} ${ceiling === 1 ? "revision" : "revisions"} used since first approval.${effective} Allow additional plan revisions or split the card?`;
   const options = language === "ru" ? [
-    { id: cutId, label: `Сократить объём: пауза снимется, агенту разрешат ${moreRevisions("ru", ceiling)}, чтобы сузить задачу` },
+    { id: cutId, label: `Разрешить ${moreRevisions("ru", ceiling)} плана: пауза снимется` },
     { id: splitId, label: "Разбить карточку: при исчерпанном пределе она будет на паузе, менеджер разобьёт её на меньшие вручную" },
   ] : [
-    { id: cutId, label: `Cut the scope: lift the hold and allow ${moreRevisions("en", ceiling)} to narrow the task` },
+    { id: cutId, label: `Allow ${moreRevisions("en", ceiling)}: lift the hold` },
     { id: splitId, label: "Split the card: hold it if the revision limit has been reached. The manager splits it into smaller cards manually" },
   ];
   assertNotPlanApproval(prompt, options.map(({ label }) => label), key, true);
@@ -67,8 +67,8 @@ export function refreshIterationQuestionCopy(db: Database, scope?: { projectId: 
 export function iterationDecisionCopy(language: OwnerLanguage, choice: "cut" | "split" | "grant", additional: number, allowance: number | null): string {
   if (language === "ru") {
     if (choice === "split") return "Предел правок: разбить карточку.";
-    return `Предел правок: ${choice === "cut" ? "сократить объём; " : ""}разрешено внести ${moreRevisions("ru", additional)} (до ${allowance} после первого одобрения).`;
+    return `Предел правок: разрешено внести ${moreRevisions("ru", additional)} (до ${allowance} после первого одобрения).`;
   }
   if (choice === "split") return "Plan iteration limit: split the card.";
-  return `Plan iteration limit: ${choice === "cut" ? "cut the scope; " : ""}allowed ${additional} more plan ${additional === 1 ? "version" : "versions"} (up to ${allowance} after first approval).`;
+  return `Plan iteration limit: allowed ${additional} more plan ${additional === 1 ? "version" : "versions"} (up to ${allowance} after first approval).`;
 }

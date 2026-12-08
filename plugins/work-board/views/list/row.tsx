@@ -195,7 +195,7 @@ export const TaskRow = memo(function TaskRow({
               Epic
             </span>
           ) : null}
-          {planIterationHold ? <span className="text-warning" title={`${planIterationHold.used}/${planIterationHold.limit} versions after approval`}>Split or cut scope</span> : null}
+          {planIterationHold ? <span className="text-warning" title={`${planIterationHold.used}/${planIterationHold.limit} versions after approval`}>Split or allow more revisions</span> : null}
           <TaskActivityIndicator activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} failureMarker={!!meta?.threadHealth.failed.length} />
           <PausedChip activity={meta?.activity} pauses={shownPauses(meta?.pauses, meta?.blockedBy)} />
           <QueueChip queue={meta?.queue} total={queueTotal} compactOpen={() => onOpen(task.key)} />

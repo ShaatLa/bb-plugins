@@ -5,7 +5,7 @@ import { registerTasksCli } from "../cli";
 import { captureProject, restoreProject } from "../archive/storage";
 import { archiveTaskSchema } from "../archive/contract";
 import { initializeTasksSchema, MIGRATIONS } from "../db/schema";
-import { iterationQuestionCopy } from "./iteration-question-copy";
+import { iterationDecisionCopy, iterationQuestionCopy } from "./iteration-question-copy";
 import { assertNotPlanApproval } from "../shared/questions";
 import { drainIterationNotices } from "./iteration-limit";
 import type { PlanAuthor, TaskQuestion } from "../shared/contract";
@@ -48,10 +48,10 @@ async function exhaust(f: ReturnType<typeof setup>) {
   for (const version of [2, 3, 4]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true, plan: { version: version + 1 } });
   const result = await f.write(5, "Refused");
   expect(result).toMatchObject({ ok: false, error: { code: "plan_iteration_limit" } });
-  expect(result.error.message).toMatch(/3\/3.*Split.*cut/i);
+  expect(result.error.message).toMatch(/3\/3.*owner.*allow additional plan revisions.*split/i);
 }
 
-it("holds an agent save with one durable decision and grants three more versions on Cut", async () => {
+it("holds an agent save with one durable decision and grants three more versions on Allow", async () => {
   const f = setup();
   await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
   await exhaust(f);
@@ -188,9 +188,10 @@ it("does not deliver a changed decision ahead of an earlier notice waiting to re
   await drainIterationNotices(f.bb);
   await drainIterationNotices(f.bb);
   expect(sendTexts()).toEqual([
-    expect.stringContaining("The owner allowed 3 more plan versions."),
-    expect.stringContaining("The grant from the previous answer was withdrawn."),
+    expect.stringMatching(/\n\nThe owner allowed 3 more plan versions\.\n\nPlan: /),
+    expect.stringContaining("Split the card and close the original after linking the smaller cards. The grant from the previous answer was withdrawn."),
   ]);
+  expect(sendTexts().join("\n")).not.toMatch(/cut the scope/i);
 });
 
 it("grants the current project limit after Split while keeping the published option labels", async () => {
@@ -309,7 +310,9 @@ it.each(["en", "ru"] as const)("shows real used and limit counts, explains both 
   expect(await f.write(7, "Over the lowered limit")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   const question = (await f.questions())[0]!;
   expect(question.prompt).toContain(language === "ru" ? "использовано 5 из 3" : "5 of 3 revisions used");
-  expect(question.options[0]?.label).toMatch(language === "ru" ? /пауза снимется.*ещё 3 правки/ : /lift the hold.*3 more revisions/);
+  expect(question.options[0]?.label).toMatch(language === "ru" ? /^Разрешить ещё 3 правки плана: пауза снимется$/ : /^Allow 3 more plan revisions: lift the hold$/);
+  expect(question.prompt).toContain(language === "ru" ? "Разрешить дополнительные правки плана или разбить карточку?" : "Allow additional plan revisions or split the card?");
+  expect(question.prompt).not.toMatch(/крупно|too large|Сократить|Cut the scope/);
   expect(question.options[1]?.label).toMatch(language === "ru" ? /при исчерпанном пределе.*на паузе.*менеджер/ : /if the revision limit has been reached.*manager/);
   expect(() => assertNotPlanApproval(question.prompt, question.options.map(({ label }) => label), f.task.key, true)).not.toThrow();
   await f.call("answerQuestion", { questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id] });
@@ -400,6 +403,21 @@ it.each([[1, "правку", "revision"], [2, "правки", "revisions"], [5, 
   "inflects the option label for %i additional revisions", (ceiling, russian, english) => {
     const input = { key: "EXA-1", used: ceiling, ceiling, limit: ceiling, cutId: "cut", splitId: "split" };
     expect(iterationQuestionCopy({ ...input, language: "ru" }).options[0]!.label).toContain(`ещё ${ceiling} ${russian}`);
-    expect(iterationQuestionCopy({ ...input, language: "en" }).options[0]!.label).toContain(`${ceiling} more ${english} to narrow`);
+    expect(iterationQuestionCopy({ ...input, language: "en" }).options[0]!.label).toContain(`Allow ${ceiling} more plan ${english}`);
   },
 );
+
+it.each(["ru", "en"] as const)("describes the grant, keeps the option ids and passes the approval guard in %s with and without a card limit", (language) => {
+  for (const [ceiling, limit] of [[3, 3], [1, 4], [5, 5], [21, 24]] as const) {
+    const copy = iterationQuestionCopy({ language, key: "EXA-1", used: limit, ceiling, limit, cutId: "cut-id", splitId: "split-id" });
+    expect(copy.options.map(({ id }) => id)).toEqual(["cut-id", "split-id"]);
+    if (limit !== ceiling) expect(copy.prompt).toContain(language === "ru" ? `Текущий предел карточки — ${limit}.` : `current limit is ${limit}.`);
+    expect(copy.options[0]!.label).toMatch(language === "ru" ? /^Разрешить ещё \d+ (правку|правки|правок) плана: пауза снимется$/ : /^Allow \d+ more plan revisions?: lift the hold$/);
+    expect(`${copy.prompt}\n${copy.options.map(({ label }) => label).join("\n")}`).not.toMatch(/крупно|too large|Сократить|сузить|Cut the scope|narrow/i);
+    expect(copy.options[1]!.label).toMatch(language === "ru" ? /^Разбить карточку/ : /^Split the card/);
+  }
+  const comment = iterationDecisionCopy(language, "cut", 3, 6);
+  expect(comment).toBe(language === "ru" ? "Предел правок: разрешено внести ещё 3 правки (до 6 после первого одобрения)."
+    : "Plan iteration limit: allowed 3 more plan versions (up to 6 after first approval).");
+  expect(iterationDecisionCopy(language, "split", 3, null)).toBe(language === "ru" ? "Предел правок: разбить карточку." : "Plan iteration limit: split the card.");
+});

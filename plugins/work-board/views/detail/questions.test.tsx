@@ -85,7 +85,7 @@ it("moves an answered iteration decision into Earlier and opens it from the Plan
   const { questions: [initial] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
   const target = slot.container.querySelector(link.getAttribute("href")!);
   expect(target?.closest("details")).toBeNull();
-  expect(target?.contains(within(questions).getByRole("radio", { name: /cut the scope/i }))).toBe(true);
+  expect(target?.contains(within(questions).getByRole("radio", { name: /^allow \d+ more plan revisions?/i }))).toBe(true);
   const scroll = vi.fn();
   Object.defineProperty(target, "scrollIntoView", { value: scroll });
   fireEvent.click(link);
@@ -101,7 +101,7 @@ it("moves an answered iteration decision into Earlier and opens it from the Plan
   expect(earlier?.contains(within(questions).getByRole("button", { name: "Save answer" }))).toBe(true);
   fireEvent.click(splitLink);
   expect(earlier?.open).toBe(true);
-  fireEvent.click(within(questions).getByRole("radio", { name: /cut the scope/i }));
+  fireEvent.click(within(questions).getByRole("radio", { name: /^allow \d+ more plan revisions?/i }));
   expect(within(questions).getByText(/1 additional version/i)).toBeTruthy();
   fireEvent.click(within(questions).getByRole("button", { name: "Save answer" }));
   expect((await slot.findByRole("link", { name: "Allowed up to 2 versions" })).getAttribute("href")).toBe(link.getAttribute("href"));

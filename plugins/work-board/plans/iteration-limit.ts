@@ -113,7 +113,7 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,next_at,created_at)
       VALUES (?,?,?,?,?,?,?)`).run(id, id, task.projectId, task.id, task.key, "9999-12-31T00:00:00.000Z", now);
   }
-  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions after first approval). Split the task into smaller cards or cut its scope. ${PLAN_MECHANICAL_HINT}`;
+  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions after first approval). The owner decides whether to allow additional plan revisions or split the card. ${PLAN_MECHANICAL_HINT}`;
 }
 
 export function projectIterationHolds(db: Database, tasks: TasksStore, projectId: string) {
@@ -128,7 +128,7 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
 
 export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: Hold, revision: number, option: string) {
   const current = currentDecision(db, tasks, hold.task_id), question = readQuestion(db, hold.question_id);
-  if (option !== hold.cut_option_id && option !== hold.split_option_id) throw new Error("Choose Cut scope or Split card");
+  if (option !== hold.cut_option_id && option !== hold.split_option_id) throw new Error("Choose Allow more revisions or Split card");
   if (question.selectedOptionIds[0] === option && (question.revision === revision || question.revision === revision + 1)) return { question, commentId: null };
   if (!current || current.hold.id !== hold.id || current.hold.choice === "grant" || current.hold.choice === "withdrawn" ||
       question.withdrawnAt || question.supersededBy || question.revision !== revision ||
@@ -184,7 +184,7 @@ export const drainIterationNotices = createOnceNotices<IterationNotice>({
       `${row.additional_versions} more plan ${row.additional_versions === 1 ? "version" : "versions"}`;
     const split = "Split the card and close the original after linking the smaller cards.";
     const decision = row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
-      `${row.decision === "cut" ? "Cut the scope. " : ""}The owner allowed ${grant}.`;
+      `The owner allowed ${grant}.`;
     return `${row.task_key} · plan iteration decision${row.changed_answer ? " changed" : ""}\n\n${decision}\n\nPlan: ${taskPlanMarkdownLink(row.task_key)}`;
   },
 });

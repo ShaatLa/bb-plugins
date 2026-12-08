@@ -346,7 +346,7 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
     if (iteration) {
       if (delegation || input.agentAnswer || peer) throw new Error("Only the owner app answers a plan iteration decision");
       const [option] = input.selectedOptionIds;
-      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error("Choose Cut scope or Split card");
+      if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error("Choose Allow more revisions or Split card");
       const result = store.transaction(() => answerIterationQuestion(db, store.tasks, iteration, input.revision, option));
       if (result.commentId) {
         changed(result.question.taskId);
