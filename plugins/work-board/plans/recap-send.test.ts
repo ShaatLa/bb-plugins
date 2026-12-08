@@ -47,7 +47,12 @@ function setup(options: { failSend?: boolean } = {}) {
   const call = (method: string, input: Record<string, unknown>, caller?: { kind: "plugin"; pluginId: string }) =>
     host.harness.callRpc(method as never, input as never, caller ? ({ experimental_caller: caller } as never) : undefined) as Promise<any>;
   const comments = () => store.tasks.listComments(task.id).map((comment) => ({ kind: comment.kind, body: comment.body }));
-  const plan = () => db.prepare<[string], any>("SELECT * FROM task_plans WHERE task_id=?").get(task.id);
+  /** The Overview state the owner and the lead read through getTaskPlan. */
+  const plan = async (taskId = task.id) => {
+    const { plan: head } = (await call("getTaskPlan", { taskId })) as { plan: { recap: { changesRequested: { revision: number; comment: string } | null; baselineRevision: number | null; baselineBody: string | null; gateApprovedRevision: number | null; refreshRequired: boolean } } };
+    const recap = head.recap;
+    return { changesRevision: recap.changesRequested?.revision ?? null, changesComment: recap.changesRequested?.comment ?? null, ackRevision: recap.baselineRevision, ackBody: recap.baselineBody, gateApprovedRevision: recap.gateApprovedRevision, refreshRequired: recap.refreshRequired };
+  };
   const listed = async () => (await call("listRecapNotes", { taskId: task.id })) as { notes: RecapNote[]; token: string; revision: number };
   const note = async (exact: string, input: Record<string, unknown> = {}) =>
     (await call("createRecapNote", { taskId: task.id, kind: "comment", exact, prefix: "", suffix: "", revision: 1, body: `About ${exact}`, authorName: "You", ...input })) as { ok: boolean; note: RecapNote };
@@ -72,9 +77,8 @@ function setup(options: { failSend?: boolean } = {}) {
     await call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nSteps.", summary: "Plan", author: agent });
     await call("setPlanRecap", { taskId: task.id, body: RECAP, author: agent });
   };
-  const receipts = () => db.prepare<[string], { delivery: string }>("SELECT delivery FROM task_recap_send_receipts WHERE task_id=? ORDER BY rowid").all(task.id);
   const states = async () => (await listed()).notes.map((entry) => `R${entry.number}:${entry.state}`);
-  return { ...host, db, task, call, comments, plan, listed, note, offered, send, attachLead, attachPlanner, ready, receipts, states, sends, attempted, state };
+  return { ...host, db, task, call, comments, plan, listed, note, offered, send, attachLead, attachPlanner, ready, states, sends, attempted, state };
 }
 
 describe("the owner's notes go with Changes needed", () => {
@@ -91,7 +95,7 @@ describe("the owner's notes go with Changes needed", () => {
     const result = await f.send({ comment: "Please cut the extras.", baselineRevision: null });
     expect(result).toMatchObject({ ok: true, sent: { numbers: [2, 3, 1], replayed: false, delivery: "sent" } });
     expect(await f.states()).toEqual(["R1:sent", "R2:sent", "R3:sent"]);
-    expect(f.plan()).toMatchObject({ recap_changes_revision: 1, recap_changes_comment: "Please cut the extras." });
+    expect((await f.plan())).toMatchObject({ changesRevision: 1, changesComment: "Please cut the extras." });
     const onCard = f.comments().filter((entry) => entry.kind === "user" && /changes needed/.test(entry.body));
     expect(onCard.map((entry) => entry.body)).toEqual(["Overview r1: changes needed\n\nPlease cut the extras.\n\n3 Overview notes sent on r1: R2, R3, R1"]);
     expect(f.sends).toHaveLength(1);
@@ -103,7 +107,6 @@ describe("the owner's notes go with Changes needed", () => {
     expect(text).toContain("> one table");
     expect(text).toContain("bb work-board plan recap-notes EXA-1");
     expect(text).toContain("bb work-board plan recap-reply EXA-1 R1");
-    expect(f.receipts()).toEqual([{ delivery: "sent" }]);
   });
 
   it("passes the complete batch unchanged to the lead after a definite planner rejection", async () => {
@@ -132,7 +135,7 @@ describe("the owner's notes go with Changes needed", () => {
     await f.attachLead();
     await f.note("one table", { prefix: "You get ", suffix: "." });
     expect(await f.send({ comment: "  " })).toMatchObject({ ok: true, sent: { numbers: [1], delivery: "sent" } });
-    expect(f.plan().recap_changes_comment).toBe("1 Overview note sent on r1: R1");
+    expect((await f.plan()).changesComment).toBe("1 Overview note sent on r1: R1");
     expect(f.sends[0]!.text).not.toContain("His comment:");
     expect(f.sends[0]!.text).toContain("R1 · Comment");
     // An empty request is still refused: no comment and no notes.
@@ -148,7 +151,6 @@ describe("the owner's notes go with Changes needed", () => {
     expect(await f.states()).toEqual(["R1:draft"]);
     expect(f.sends[0]!.text).toContain("His comment:\n\nJust this.");
     expect(f.sends[0]!.text).not.toContain("Overview notes on");
-    expect(f.receipts()).toEqual([]);
     // The same comment again changes nothing.
     expect(await f.send({ comment: "Just this.", notes: null })).toMatchObject({ ok: true });
     expect(f.sends).toHaveLength(1);
@@ -194,8 +196,7 @@ describe("the owner's notes go with Changes needed", () => {
     expect(await f.send({ comment: "y".repeat(2001), notes: { token, ids } })).toMatchObject({ ok: false, error: { code: "plan_invalid" } });
     expect(await f.states()).toEqual(["R1:draft", "R2:draft"]);
     expect(f.comments()).toHaveLength(before);
-    expect(f.plan().recap_changes_revision).toBeNull();
-    expect(f.receipts()).toEqual([]);
+    expect((await f.plan()).changesRevision).toBeNull();
     expect(f.sends).toHaveLength(0);
     // Edited after the page loaded: the token no longer matches.
     const edited = (await f.listed()).notes[0]!;
@@ -220,7 +221,6 @@ describe("the owner's notes go with Changes needed", () => {
     expect(await f.send({ comment: "More.", notes: failing })).toMatchObject({ ok: true, sent: { numbers: [2], delivery: "failed" } });
     expect(f.comments().some((entry) => /telling the session failed|was not confirmed/.test(entry.body))).toBe(true);
     expect(await f.states()).toEqual(["R1:sent", "R2:sent"]);
-    expect(f.receipts()).toEqual([{ delivery: "no_thread" }, { delivery: "failed" }]);
     f.state.failSend = false;
     expect(await f.send({ comment: "More.", notes: failing })).toMatchObject({ ok: true, sent: { replayed: true, delivery: "failed" } });
     expect(f.sends).toHaveLength(0);

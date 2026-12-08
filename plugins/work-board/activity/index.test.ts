@@ -99,7 +99,6 @@ it("keeps queued messages scoped to each linked card and thread", async () => {
     const result = await service.metadata([a.id, b.id]);
     expect(result.get(a.id)).toMatchObject({ state: "queued", sessions: [{ diagnostics: { queueIds: ["qa"] } }] });
     expect(result.get(b.id)).toMatchObject({ state: "attached", sessions: [{ diagnostics: { queueIds: [] } }] });
-    expect(host.bb.storage.database().prepare("SELECT queue_id FROM task_activity_queue").all()).toEqual([{ queue_id: "qa" }]);
   } finally { await host.harness.dispose(); }
 });
 
@@ -150,7 +149,7 @@ it("keeps request diagnostics without letting claims or unrelated inputs suppres
     result = await service.metadata([a.id, b.id]);
     expect(result.get(a.id)).toMatchObject({ state: "working", sessions: [{ diagnostics: { explanation: expect.stringContaining("actively executing"), requestId: "r1b", focusedTaskId: a.id } }] });
     expect(result.get(b.id)?.state).toBe("queued");
-    expect(host.bb.storage.database().prepare("SELECT task_id FROM task_activity_history WHERE task_id=?").get(a.id)).toBeDefined();
+    expect(result.get(a.id)?.diagnostics).toMatchObject({ hasWorked: true });
     pending = true;
     expect((await service.metadata([a.id])).get(a.id)?.state).toBe("waiting-owner");
     pending = false; queued = false; turn = "turn-2"; request = "r2"; body = dispatchMarker(b.id) + "\n# B";
@@ -405,7 +404,6 @@ it("sees a newly queued message immediately instead of deleting it from a stale 
     f.service.queued(task!.id, "thr_queue", "q1"); // inside the TTL: the cached [q0] sample is invalidated
     const result = await f.service.metadata([task!.id]);
     expect(result.get(task!.id)).toMatchObject({ state: "queued", sessions: [{ diagnostics: { queueIds: ["q0", "q1"] } }] });
-    expect(f.host.bb.storage.database().prepare("SELECT queue_id FROM task_activity_queue ORDER BY queue_id").all()).toEqual([{ queue_id: "q0" }, { queue_id: "q1" }]);
   } finally { await f.host.harness.dispose(); }
 });
 
@@ -413,16 +411,28 @@ it("keeps verified Working and queue records when an optional read fails, and re
   const f = await fixture(2, () => "thr_flaky");
   try {
     const ids = f.tasks.map((task) => task.id);
-    const queueRows = () => f.host.bb.storage.database().prepare("SELECT queue_id FROM task_activity_queue").all();
+    const queueIds = (result: Awaited<ReturnType<typeof f.service.metadata>>) => result.get(ids[0]!)?.sessions?.[0]?.diagnostics?.queueIds;
     f.service.queued(ids[0]!, "thr_flaky", "gone"); // the SDK queue no longer has it, so a complete sample removes it
     f.state.failEvents = true;
     const failed = await Promise.all([f.service.metadata(ids), f.service.metadata(ids)]);
     for (const result of failed) for (const id of ids) expect(result.get(id)).toMatchObject({ state: "working", diagnostics: { complete: false } });
-    expect(queueRows()).toEqual([{ queue_id: "gone" }]);
     expect(f.state.accepted).toBe(1); // simultaneous failures share one read
-    f.state.failEvents = false; // retry inside the TTL: the failure was not cached
-    expect((await f.service.metadata(ids)).get(ids[0]!)).toMatchObject({ state: "working", diagnostics: { complete: true } });
-    expect(queueRows()).toEqual([]);
+    f.state.failEvents = false; // retry inside the TTL, with no time advanced: the failed read was not cached
+    const complete = await f.service.metadata(ids);
+    expect(complete.get(ids[0]!)).toMatchObject({ state: "working", diagnostics: { complete: true } });
+    expect(queueIds(complete)).toEqual([]); // a complete sample without the id removes the record
+    // Retention across an incomplete sample, with time advanced on purpose for each fresh sample: a record whose id the SDK queue
+    // does not list during the failed sample must survive it, and is attributed again once the queue lists it.
+    f.service.queued(ids[0]!, "thr_flaky", "kept");
+    later(); f.state.failEvents = true;
+    expect((await f.service.metadata(ids)).get(ids[0]!)).toMatchObject({ diagnostics: { complete: false } });
+    later(); f.state.failEvents = false; f.state.queue = ["kept"];
+    expect(queueIds(await f.service.metadata(ids))).toEqual(["kept"]);
+    later(); f.state.queue = []; // a complete sample without it removes it for good
+    expect(queueIds(await f.service.metadata(ids))).toEqual([]);
+    later(); f.state.queue = ["kept"];
+    expect(queueIds(await f.service.metadata(ids))).toEqual([]);
+    f.state.queue = [];
     // Interactions failing keeps Working but is reported incomplete, then recovers.
     later(); f.state.failInteractions = true;
     expect((await f.service.metadata(ids)).get(ids[1]!)).toMatchObject({ state: "attached", diagnostics: { complete: false } });

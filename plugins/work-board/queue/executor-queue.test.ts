@@ -527,7 +527,7 @@ describe("scheduling a queued card", () => {
     await expect(startThread(f, a)).rejects.toThrow(/has a scheduled start/);
     f.due(undefined, a.id);
     await f.sweep();
-    expect(f.row(a.id).state).toBe("launched");
+    expect((await f.info(a.id))!.state).toBe("launched");
     expect(f.db.prepare<[string], { cause: string }>("SELECT cause FROM task_queue_log WHERE task_id=? AND action='remove'").get(a.id)).toEqual({ cause: "scheduled" });
     expect(rowOf(f.db, a.id)).toBeUndefined();
     expect(toExecutor(f)).toHaveLength(0);

@@ -33,7 +33,9 @@ describe("code review findings", () => {
     hold.open();
     await idle;
     expect(f.world.archived).toEqual([]);
-    expect(f.bb.storage.database().prepare("SELECT archive_state FROM task_plan_reviews").get()).toEqual({ archive_state: "kept" });
+    // Kept for good: a later idle does not archive it either.
+    await f.emit("thread.idle", "thr_reviewer");
+    expect(f.world.archived).toEqual([]);
     void task;
   });
 

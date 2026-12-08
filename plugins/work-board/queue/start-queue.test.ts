@@ -205,7 +205,7 @@ describe("start queue store", () => {
       presetName: "Agent", liveStatus: "working", linkOrigin: "manual",
     });
     await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: MANAGER })).rejects.toThrow(/already started/);
-    expect(f.rows()).toEqual([]);
+    expect(f.start(card.id)).toBeUndefined();
     expect(f.world.starts.filter(start => !start.dryRun)).toEqual([]);
   });
 
@@ -610,8 +610,11 @@ describe("Start now", () => {
     await expect(f.call("startNow", { taskId: closed.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/closed or archived/);
     await expect(f.call("startNow", { taskId: blocked.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(new RegExp(`blocked by ${blocker.key} \\(in_progress\\)`));
     await f.schedule("+10m");
+    const scheduled = f.start()!.id;
     await expect(f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/cancel the scheduled start first/);
-    expect(f.rows()).toHaveLength(1);
+    expect(f.start()!.id).toBe(scheduled); // no second start was stored
+    // The closed and the blocked card were refused without leaving any start behind: the public answer is empty, and the store has no row at all (it would also show a canceled one).
+    for (const refused of [closed, blocked]) { expect(await f.info(refused.id)).toBeNull(); expect(f.start(refused.id)).toBeUndefined(); }
     expect(f.world.starts.filter((call) => !call.dryRun)).toEqual([]);
   });
 
@@ -619,7 +622,7 @@ describe("Start now", () => {
     const f = fixture();
     f.world.start = async (input) => { if (input.dryRun) throw rpcError("handler_error", 'builder.py exited 1: {"reasonCode":"missing_required_sections"}'); return { dryRun: false, threadId: "thr_launched" }; };
     await expect(f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/refuses these arguments \(missing_required_sections\)/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
     expect(f.world.starts.map((call) => call.dryRun)).toEqual([true]);
   });
 
@@ -629,12 +632,12 @@ describe("Start now", () => {
     const { scheduledStart } = await f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" });
     expect(scheduledStart).toMatchObject({ state: "launched", threadId: "thr_launched", manual: true, setter: "thr_setter" });
     expect(f.world.starts.map((call) => call.dryRun)).toEqual([true, false]);
-    expect(f.row().manual).toBe(1);
+    expect((await f.info())!.manual).toBe(true);
     expect(keys(f)).toEqual([]);
     expect(f.db.prepare<[], { cause: string }>("SELECT cause FROM task_queue_log WHERE action='remove'").get()!.cause).toBe("started");
     expect(f.comments()[0]).toContain("Started now by thr_setter");
     expect(f.events()).toEqual(["launching", "launched"]);
-    expect(f.row().attached).toBe(1);
+    expect(f.start()!.attached).toBe(true);
   });
 
   it("writes a final refusal on the card and tells the setter", async () => {
@@ -643,7 +646,8 @@ describe("Start now", () => {
     const { scheduledStart } = await f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" });
     expect(scheduledStart).toMatchObject({ state: "refused", error: "Project has no source checkout on this machine" });
     expect(f.comments("%refused%")).toHaveLength(1);
-    expect(f.notices()).toEqual([expect.objectContaining({ kind: "refused" })]);
+    await f.sweep(); // delivers what the refusal queued
+    expect(f.to("thr_setter")).toEqual([expect.stringMatching(/was refused and nothing was started/)]);
   });
 
   it("ends a pace refusal as \"not now\": no comment, no notice, and no sweep launches it later", async () => {
@@ -652,11 +656,11 @@ describe("Start now", () => {
     const { scheduledStart } = await f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" });
     expect(scheduledStart).toMatchObject({ state: "refused", error: "not now: Provider pace is over its limit; wait until Monday" });
     expect(f.comments("%refused%")).toEqual([]);
-    expect(f.notices()).toEqual([]);
     f.world.start = undefined;
     await f.sweep();
+    expect(f.to("thr_setter")).toEqual([]); // a sweep delivers any notice the refusal queued: none
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
-    expect(f.row().state).toBe("refused");
+    expect((await f.info())!.state).toBe("refused");
   });
 
   it("ends a policy read failure after the claim as \"not now\" and never hands it back to the sweep", async () => {
@@ -694,14 +698,15 @@ describe("Start now", () => {
 
   it("gives one launch when a scheduled start appears between the check and the claim", async () => {
     const f = fixture();
+    let inserted = "";
     f.world.start = async (input) => {
-      if (input.dryRun && !f.rows().length) insertStart(f.db, { taskId: f.task.id, startAt: "2000-01-01T00:00:00.000Z", launch: { mode: "spawn_gate", args: ["--card", f.task.key] }, setter: "thr_setter", parentThreadId: "thr_setter" });
+      if (input.dryRun && !f.start()) inserted = insertStart(f.db, { taskId: f.task.id, startAt: "2000-01-01T00:00:00.000Z", launch: { mode: "spawn_gate", args: ["--card", f.task.key] }, setter: "thr_setter", parentThreadId: "thr_setter" }).id;
       return input.dryRun ? { dryRun: true } : { dryRun: false, threadId: "thr_launched" };
     };
     await expect(f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/already in progress or unresolved/);
     await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
-    expect(f.rows()).toHaveLength(1);
+    expect(f.start()!.id).toBe(inserted); // the only start is the one that appeared between the check and the claim
   });
 
   it("refuses when a predecessor is reopened before the claim", async () => {
@@ -709,7 +714,7 @@ describe("Start now", () => {
     const blocker = f.card("Reopened", "in_progress");
     f.world.start = async (input) => { if (input.dryRun) dependsOn(f, f.task, blocker); return input.dryRun ? { dryRun: true } : { dryRun: false, threadId: "thr_launched" }; };
     await expect(f.call("startNow", { taskId: f.task.id, launch: f.gate, actor: "thr_setter" })).rejects.toThrow(/is blocked by/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
   });
 
   it("makes a restart during launching an unknown outcome, never launched again by itself", async () => {
@@ -717,7 +722,7 @@ describe("Start now", () => {
     const start = claimManualStart(f.db, { taskId: f.task.id, startAt: new Date().toISOString(), launch: { mode: "spawn_gate", args: ["--card", f.task.key] }, setter: "thr_setter", parentThreadId: "thr_setter" });
     expect(start.state).toBe("launching");
     expect(recoverScheduledStarts(f.db)).toBe(1);
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
     await f.sweep();
     expect(f.world.starts).toEqual([]);
   });

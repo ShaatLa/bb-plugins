@@ -161,8 +161,12 @@ export async function setup(options: { settings?: Record<string, string> } = {})
   const tick = () => service.scheduledTick(tracker.id);
   /** A new failure episode: a quiet successful run ends the previous one, then the script fails with `text`. */
   const nextFailure = async (text: string, candidate: string | null = null) => { output("", 0); await tick(); output(text, 2, candidate); };
+  /** What the owner sees of this tracker: `service.status` (the status command and the Checks panel). */
+  const status = () => service.status(tracker.id);
   const state = () => JSON.parse((db.prepare("SELECT value FROM checks_state WHERE tracker_id=?").get(tracker.id) as { value: string } | undefined)?.value ?? "{}");
   const delivery = () => db.prepare("SELECT * FROM checks_delivery WHERE tracker_id=?").get(tracker.id) as Record<string, unknown> | undefined;
+  /** The attempts of the report that is still pending, as `service.status` lists them (same order as the table), under the table's column names; empty once no report is pending. */
+  const pendingAttempts = () => { const pending = status().pending; return (pending?.attempts ?? []).map((a) => ({ attempt_id: a.attemptId, manager_thread_id: a.manager, outcome: a.outcome, started_at: a.startedAt, error: a.error, report_id: pending!.reportId })) as Record<string, unknown>[]; };
   const attempts = () => db.prepare<[string], Record<string, unknown>>("SELECT * FROM checks_attempts WHERE tracker_id=? ORDER BY started_at, rowid").all(tracker.id);
   const sent = () => threads.rows.map((row) => threads.text(row)).join("\n");
   /** A second tracker on another bb project, for ownership tests. */
@@ -208,6 +212,6 @@ export async function setup(options: { settings?: Record<string, string> } = {})
       throw error;
     }
   };
-  return { ...host, worktrees, bb, store, db, service, tracker, threads, repo, pushes, control, harness, setManager, script, standard, output, nextFailure, runs, started, io, configure, enable, tick, state, delivery, attempts, sent, other, dispose };
+  return { ...host, worktrees, bb, store, db, service, tracker, threads, repo, pushes, control, harness, setManager, script, standard, output, nextFailure, runs, started, io, configure, enable, tick, status, state, delivery, attempts, pendingAttempts, sent, other, dispose };
 }
 export type Fixture = Awaited<ReturnType<typeof setup>>;

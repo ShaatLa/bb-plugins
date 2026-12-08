@@ -66,7 +66,7 @@ describe("schedule commands", () => {
     await f.schedule("+10m");
     f.world.start = async (input) => { if (input.dryRun) return { dryRun: true }; throw rpcError("transport_error", "lost"); };
     f.due(); await f.sweep();
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
     expect((await f.run(["schedule", "resolve", f.task.key])).exitCode).not.toBe(0);
     const done = await f.run(["schedule", "resolve", f.task.key, "--launched", "thr_found"]);
     expect(done.exitCode).toBe(0);
@@ -93,7 +93,9 @@ describe("create --start-at", () => {
     expect(made.exitCode).not.toBe(0);
     expect(made.stdout).toContain("Created ");
     expect(made.stderr).toContain("no_scope");
-    expect(f.rows()).toHaveLength(0);
+    const created = f.store.tasks.getTaskByKey(/Created (\S+)/.exec(made.stdout)![1]!)!;
+    expect(f.start(created.id)).toBeUndefined(); // the card exists, with no start stored for it
+    expect(await f.info(created.id)).toBeNull();
     expect((await f.run(["list", "--json"])).stdout).toContain("Refused schedule");
   });
 

@@ -230,14 +230,17 @@ describe("recap notes", () => {
   });
 
   it("keeps receipts out of export and drops them with replaced notes", async () => {
-    const { start, note, list, send, notes, task, db } = setup();
+    const { start, note, list, send, notes, task } = setup();
     await start();
     const a = await note();
-    send(1, (await list()).token, [a.id]);
+    const { token } = await list();
+    send(1, token, [a.id]);
+    const key = sendReceiptKey({ pair: [1, null], token, ids: [a.id], comment: "" });
+    expect(notes.findReceipt(task.id, key)).not.toBeNull();
     const captured = notes.capture(task.id);
     expect(JSON.stringify(captured)).not.toContain("receipt");
     notes.restore(task.id, captured, 1);
-    expect(db.prepare("SELECT COUNT(*) AS n FROM task_recap_send_receipts").get()).toEqual({ n: 0 });
+    expect(notes.findReceipt(task.id, key)).toBeNull();
   });
 
   it("validates records on restore", async () => {

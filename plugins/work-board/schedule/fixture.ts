@@ -2,6 +2,7 @@ import { vi } from "vitest";
 import { setup } from "../attention/fixtures";
 import { registerTasksCli } from "../cli";
 import { sweepScheduledStarts } from "./service";
+import { currentStart, listLog } from "./store";
 
 export const MINUTE = 60_000;
 export const fixtures: { dispose: () => unknown }[] = [];
@@ -94,17 +95,24 @@ export function fixture() {
   const viaPreset = { kind: "preset" as const, presetId: preset.id };
   const viaAgent = { kind: "agent" as const, providerId: "codex", model: "gpt-5", reasoningLevel: "high" };
   const schedule = (at = "+10m", launch: Record<string, unknown> = gate, actor = "thr_setter", taskId = task.id) => f.call("scheduleStart", { taskId, at, launch, actor });
-  const row = (taskId = task.id) => db.prepare<[string], any>("SELECT * FROM scheduled_starts WHERE task_id=? ORDER BY created_at DESC, rowid DESC").get(taskId);
-  const rows = () => db.prepare<[], any>("SELECT * FROM scheduled_starts ORDER BY created_at, rowid").all();
-  const events = (taskId = task.id) => db.prepare<[string], { event: string; actor: string; detail: string }>("SELECT event,actor,detail FROM scheduled_start_log WHERE task_id=? ORDER BY id").all(taskId).map((entry) => entry.event);
-  const comments = (pattern = "%tart%") => db.prepare<[string, string], { body: string }>("SELECT body FROM comments WHERE task_id=? AND kind='system' AND body LIKE ? ORDER BY rowid").all(task.id, pattern).map((entry) => entry.body);
-  const notices = () => db.prepare<[], { state: string; recipient: string | null; kind: string }>("SELECT state,recipient,kind FROM scheduled_start_notices ORDER BY created_at").all();
+  /** The card's current start as `getScheduledStart` answers it (state, thread, parent, error, reason, policy error, manual; null once canceled or when there is none). */
+  const info = async (taskId = task.id) => (await f.call("getScheduledStart", { taskId })).scheduledStart;
+  /** The store's own read of the card's current start (the record `getScheduledStart` is built from): it also has the canceled state, the launch id, the attempt time and the attached flag, which the public answer leaves out. */
+  const start = (taskId = task.id) => currentStart(db, taskId);
+  /** The start log of the card (`listScheduledStartLog`, oldest first): the event names. */
+  const events = (taskId = task.id) => listLog(db, { taskId, limit: 1000 }).map((entry) => entry.event as string);
+  /** The card's system comments whose body matches a SQL-LIKE style pattern (`%` wildcards, case-insensitive), read through the store. */
+  const comments = (pattern = "%tart%") => {
+    const parts = pattern.toLowerCase().split("%");
+    const matches = (body: string) => { let at = 0; const text = body.toLowerCase(); for (const [index, part] of parts.entries()) { const found = text.indexOf(part, at); if (found < 0 || (index === 0 && !pattern.startsWith("%") && found !== 0)) return false; at = found + part.length; } return pattern.endsWith("%") || text.endsWith(parts.at(-1)!); };
+    return store.tasks.listComments(task.id).filter((comment) => comment.kind === "system" && matches(comment.body)).map((comment) => comment.body);
+  };
   const to = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && request.text.includes("scheduled start")).map((request) => request.text);
   const sweep = () => sweepScheduledStarts(bb, store);
   /** Moves a stored start into the past (or to `at`) so the next sweep finds it due, as the clock would. */
   const due = (at = "2000-01-01T00:00:00.000Z", taskId = task.id) => db.prepare("UPDATE scheduled_starts SET start_at=? WHERE task_id=? AND state='scheduled'").run(at, taskId);
   /** Runs `bb work-board <args>` as thread `thr_setter` unless `env` says otherwise. */
   const run = (args: string[], env: Record<string, string> = {}) => { Object.assign(process.env, { BB_THREAD_ID: "thr_setter", ...env }); return f.harness.runCli(args); };
-  return { ...f, run, task, preset, gate, viaPreset, viaAgent, world, schedule, row, rows, events, comments, notices, to, sweep, due };
+  return { ...f, run, task, preset, gate, viaPreset, viaAgent, world, schedule, info, start, events, comments, to, sweep, due };
 }
 

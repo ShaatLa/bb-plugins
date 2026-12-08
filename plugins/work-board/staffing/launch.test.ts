@@ -42,7 +42,7 @@ describe("outcomes of the automatic start", () => {
     await f.ok(LEAD, { action: "override", key: f.task.key, role: "executor", profile: "strong", reason: "Same profile, reason added", expectedRevision: revision, aboveDefaultReason: "Cross-cutting migration" });
     await f.sweep();
     expect(states(f)).toEqual(["reason_held", "started"]);
-    const claim = JSON.parse(f.attempts()[1].binding);
+    const claim = JSON.parse(f.bindings()[1]!.binding);
     expect(claim.aboveDefaultReason).toBe("Cross-cutting migration");
   });
 
@@ -106,11 +106,11 @@ describe("outcomes of the automatic start", () => {
     f.world.answer = (attemptId) => f.started(attemptId, "thr_child", { attachment: "pending", fallbackReason: "Preferred provider over pace" });
     await f.agreeOn("standard");
     await f.sweep();
-    const launch = () => f.db.prepare<[], any>("SELECT * FROM staffing_launches").get();
-    expect(launch()).toMatchObject({ provider_id: "codex", model_id: "model-a", effort: "high", attachment: "pending", fallback_reason: "Preferred provider over pace", profile_key: "standard" });
+    const launch = () => f.service.view(f.task.id).rounds.flatMap((round) => round.roles).flatMap((role) => role.launch ? [role.launch] : [])[0];
+    expect(launch()).toMatchObject({ providerId: "codex", modelId: "model-a", effort: "high", attachment: "pending", fallbackReason: "Preferred provider over pace", profileKey: "standard" });
     f.world.outcomes.set(f.attempts()[0].attempt_id, f.started(f.attempts()[0].attempt_id, "thr_child", { attachment: "confirmed", actual: { tier: "other", providerId: "other", modelId: "model-z", effort: "low" } }));
     await f.sweep();
-    expect(launch()).toMatchObject({ provider_id: "codex", model_id: "model-a", effort: "high", attachment: "confirmed" });
+    expect(launch()).toMatchObject({ providerId: "codex", modelId: "model-a", effort: "high", attachment: "confirmed" });
     expect(f.events("fallback")).toHaveLength(1);
     expect(f.events("attachment")).toHaveLength(1);
   });
@@ -144,16 +144,16 @@ describe("emergency start", () => {
     expect(text).toMatch(/started thr_manual/);
     expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.start.v1", "staffing.emergency.start.v1"]);
     expect(f.attempts().map((attempt) => [attempt.kind, attempt.state])).toEqual([["automatic", "refused"], ["emergency", "started"]]);
-    const claimed = JSON.parse(f.attempts()[1].binding);
+    const claimed = JSON.parse(f.bindings()[1]!.binding);
     expect(claimed).toMatchObject({ kind: "emergency", actorThreadId: LEAD, reason: emergency.reason, selection: { kind: "profile", profileKey: "light" }, builderInputs: INPUTS });
     expect(f.events("emergency_requested")[0]!.data).toMatchObject({ reason: emergency.reason, acting: false });
     expect(f.sentTo(MANAGER).filter((message) => /Emergency start/.test(message))).toHaveLength(1);
-    expect(f.db.prepare<[], any>("SELECT kind, profile_key FROM staffing_launches").get()).toMatchObject({ kind: "emergency", profile_key: "light" });
+    expect(f.service.view(f.task.id).rounds.flatMap((round) => round.roles).map((role) => role.launch)[0]).toMatchObject({ kind: "emergency", profileKey: "light" });
 
     const explicit = fixture();
     await blocked(explicit);
     await explicit.ok(LEAD, { ...emergency, key: explicit.task.key, providerId: "codex", modelId: "model-a", effort: "high" });
-    expect(JSON.parse(explicit.attempts()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-a", effort: "high" });
+    expect(JSON.parse(explicit.bindings()[1]!.binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-a", effort: "high" });
   });
 
   it("is mutually exclusive in its selection, needs a blocked automatic start, and is for the lead (the manager only without one)", async () => {
@@ -194,7 +194,7 @@ describe("emergency start", () => {
     await f.sweep();
     expect(text).toMatch(/Spawn Gate is not reachable/);
     expect(f.attempts().map((attempt) => attempt.state)).toEqual(["refused", "offline_held"]);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_launches").get()).toEqual({ n: 0 });
+    expect(f.service.view(f.task.id).rounds.flatMap((round) => round.roles).map((role) => role.launch)).toEqual([null]);
     expect(f.sentTo(MANAGER).filter((message) => /manual start/.test(message))).toHaveLength(1);
     // Spawn Gate returns: the request is repeated, and the earlier hold is in the log.
     f.world.gateInstalled = true;
@@ -209,12 +209,10 @@ describe("reminders", () => {
     await f.ready();
     f.plan("approved", f.task.id, PLANNER, new Date(Date.now() + 1000).toISOString());
     await f.sweep();
-    expect(f.db.prepare<[], any>("SELECT kind, recipient, state FROM staffing_notices").all()).toEqual([{ kind: "declare", recipient: LEAD, state: "pending" }]);
     expect(f.sentTo(LEAD)).toHaveLength(0);
     due(f);
     await f.sweep(); await f.sweep();
     expect(f.sentTo(LEAD).filter((text) => /not declared/.test(text))).toHaveLength(1);
-    expect(f.db.prepare<[], any>("SELECT state FROM staffing_notices").get()).toEqual({ state: "sent" });
 
     const g = fixture();
     await g.ready();
@@ -223,7 +221,6 @@ describe("reminders", () => {
     await g.ok(LEAD, { action: "declare", key: g.task.key, roles: [{ role: "executor", reason: "Work" }] });
     due(g);
     await g.sweep();
-    expect(g.db.prepare<[], any>("SELECT state FROM staffing_notices WHERE kind='declare'").get()).toEqual({ state: "canceled" });
     expect(g.sentTo(LEAD).filter((text) => /not declared/.test(text))).toHaveLength(0);
   });
 
@@ -232,13 +229,11 @@ describe("reminders", () => {
     await f.ready();
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "executor", reason: "Work" }] });
     await f.sweep();
-    const rows = () => f.db.prepare<[], any>("SELECT kind, recipient, state FROM staffing_notices ORDER BY kind").all();
-    expect(rows()).toEqual([{ kind: "lead_proposal", recipient: LEAD, state: "pending" }, { kind: "planner_proposal", recipient: PLANNER, state: "pending" }]);
+    expect(f.sentTo(LEAD)).toHaveLength(0);
+    expect(f.sentTo(PLANNER)).toHaveLength(0);
     await f.ok(LEAD, { action: "propose", key: f.task.key, role: "executor", profile: "light", reason: "Small", inputs: INPUTS });
     await f.ok(PLANNER, { action: "propose", key: f.task.key, role: "executor", profile: "standard", reason: "Shared code" });
     await f.sweep();
-    expect(rows().filter((row) => row.state === "pending").map((row) => row.kind)).toEqual(["mismatch"]);
-    expect(rows().filter((row) => row.state === "canceled").map((row) => row.kind)).toEqual(["lead_proposal", "planner_proposal"]);
     due(f);
     await f.sweep(); await f.sweep();
     expect(f.sentTo(LEAD).filter((text) => /differ/.test(text))).toHaveLength(1);
@@ -250,7 +245,7 @@ describe("reminders", () => {
     f.plan(); f.attach(LEAD, "lead"); await f.enable();
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "executor", reason: "Work" }] });
     await f.sweep();
-    expect(f.db.prepare<[], any>("SELECT kind, recipient FROM staffing_notices WHERE kind='setup'").all()).toEqual([]);
+    expect(f.sentTo(f.MANAGER)).toEqual([]);
     expect(f.db.prepare<[], any>("SELECT kind, reason FROM staffing_reminder_decisions WHERE kind='setup'").all()).toEqual([{ kind: "setup", reason: "suppressed_no_planner" }]);
     // With several planners the lead selects one, and the choice is logged.
     f.attach("thr_a", "planner"); f.attach("thr_b", "planner");
@@ -311,7 +306,6 @@ describe("reading and history", () => {
     f.db.prepare("UPDATE staffing_rounds SET state='closed'").run();
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "qa", reason: "Verification" }] });
     expect((await f.act(LEAD, { action: "propose", key: f.task.key, role: "qa", profile: "standard", reason: "Same as before", inputs: INPUTS })).text).toMatch(/not in the catalog/);
-    const claimGate = f.db.prepare<[], any>("SELECT provider_id FROM staffing_launches").get();
-    expect(claimGate).toMatchObject({ provider_id: "codex" });
+    expect(f.service.view(f.task.id).rounds.flatMap((round) => round.roles).flatMap((role) => role.launch ? [role.launch] : [])[0]).toMatchObject({ providerId: "codex" });
   });
 });

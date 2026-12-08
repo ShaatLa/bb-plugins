@@ -91,12 +91,11 @@ describe("staffing v2", () => {
     f.world.profiles = [];
     await activate(f);
     await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_notices WHERE kind='v2_redeclare'").get()).toEqual({ n: 0 });
+    expect(f.threads.requests.filter((request) => /previous profile/.test(request.text))).toEqual([]);
     f.attach(LEAD, "lead");
     await f.sweep();
     await f.sweep();
-    expect(f.db.prepare("SELECT recipient, state FROM staffing_notices WHERE kind='v2_redeclare'").all())
-      .toEqual([{ recipient: LEAD, state: "sent" }]);
+    expect(f.sentTo(LEAD).filter((text) => text.includes("previous profile"))).toHaveLength(1);
     expect(f.sentTo(MANAGER).filter(text => text.includes("previous profile"))).toHaveLength(0);
   });
 
@@ -152,7 +151,7 @@ describe("staffing v2", () => {
     await f.sweep();
     expect(f.attempts()[0].state).toBe("unknown");
     expect(f.world.calls).toHaveLength(1);
-    f.world.v2Outcomes.set(attempt.attempt_id, { ...refusal, claimDigest: attempt.expected_digest });
+    f.world.v2Outcomes.set(attempt.attempt_id, { ...refusal, claimDigest: f.bindings()[0]!.expected_digest });
     await f.sweep();
     expect(f.attempts()[0].state).toBe("refused");
     expect(f.world.calls).toHaveLength(1);
@@ -168,10 +167,10 @@ describe("staffing v2", () => {
     const [attempt] = f.attempts();
     expect(attempt.state).toBe("refused");
     expect(f.world.v2Outcomes.get(attempt.attempt_id)).toMatchObject({
-      claimDigest: attempt.expected_digest, status: "refused", reasonCode: "stale_claim",
+      claimDigest: f.bindings()[0]!.expected_digest, status: "refused", reasonCode: "stale_claim",
     });
     expect(f.world.calls).toHaveLength(1);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_launches").get()).toEqual({ n: 0 });
+    expect(f.service.view(f.task.id).rounds.flatMap((round) => round.roles).flatMap((role) => role.launch ? [role.launch] : [])).toEqual([]);
   });
 
   it("keeps a catalog hold on the same ID until the revision changes", async () => {
@@ -285,7 +284,7 @@ describe("staffing v2", () => {
     await f.sweep();
     f.world.catalogV2 = { ...ready, state: "empty", choices: [] };
     await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_catalog_notices").get()).toEqual({ n: 1 });
+    expect(f.sentTo(MANAGER).filter((text) => text.includes("catalog"))).toHaveLength(1);
     f.world.catalogV2 = ready;
     await f.sweep();
     f.world.catalogV2 = { ...ready, state: "empty", choices: [] };

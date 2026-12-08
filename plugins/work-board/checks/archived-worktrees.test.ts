@@ -34,8 +34,9 @@ afterEach(async () => {
 const hold = (_f: Fixture) => {};
 const release = (f: Fixture) => { f.threads.sendMode = "queue"; f.threads.sendError = undefined; };
 /** What the last run reported: the findings shown in the status (a run below exit 2 is never sent). */
-const body = (f: Fixture) => f.state().findings?.body as string;
-const accepted = (f: Fixture) => f.attempts().filter((a) => ["queued", "appended", "inline"].includes(a.outcome as string)).length;
+const body = (f: Fixture) => f.status().findings?.body as string;
+/** Accepted deliveries so far, as the status counts them. */
+const accepted = (f: Fixture) => f.status().stats.deliveries;
 const reported = (f: Fixture): string[] => f.state().reportedWorktrees ?? [];
 const pending = (f: Fixture): string[] => f.state().pendingWorktrees ?? [];
 const counts = (f: Fixture) => { const { reportedWorktrees, pendingWorktrees } = f.service.status(f.tracker.id); return { reportedWorktrees, pendingWorktrees }; };
@@ -79,7 +80,7 @@ describe("scan", () => {
     expect(lines).toHaveLength(2);
     expect(lines.find((line) => line.includes(clean))).toMatch(/^ACTION archived-worktree thr_example: ".*" \(\d+ KiB, clean\)$/);
     expect(lines.find((line) => line.includes(dirty))).toMatch(/^ACTION archived-worktree thr_other: ".*" \(\d+ KiB, dirty\)$/);
-    expect(f.state().findings).toMatchObject({ exit: 1 });
+    expect(f.status().findings).toMatchObject({ exit: 1 });
     expect(f.threads.sends).toBe(0); // findings are shown in the status, never sent
     expect(snapshot(dirty, join(f.worktrees.source, ".git"))).toEqual(before);
   });
@@ -147,7 +148,7 @@ describe("tick", () => {
     f.control.projectFail = true;
     await f.tick();
     expect(f.worktrees.scan.calls).toBe(0);
-    expect(f.state().error).toContain("Could not read the bb project repository settings");
+    expect(f.status().error).toContain("Could not read the bb project repository settings");
     expect(f.sent()).not.toContain("archived");
   });
 

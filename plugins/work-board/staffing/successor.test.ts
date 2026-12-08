@@ -27,12 +27,15 @@ const host = (f: Fixture, states: Record<string, "archived" | "deleted" | "missi
     if (state === "error") throw rpcError("handler_error", "host down");
     return { id: threadId, status: "idle", archivedAt: state === "archived" ? 1 : null, deletedAt: state === "deleted" ? 1 : null, parentThreadId: null, projectId: "proj_example", title: "t" } as never;
   });
-const revision = (f: Fixture) => f.db.prepare<[], { revision: number }>("SELECT revision FROM staffing_roles WHERE role='executor'").get()!.revision;
-const lastLaunch = (f: Fixture) => f.db.prepare<[], { attempt_id: string; thread_id: string }>("SELECT attempt_id, thread_id FROM staffing_launches ORDER BY rowid DESC LIMIT 1").get()!;
+/** The executor role of the newest round as the owner's Staffing tab shows it. */
+const executor = (f: Fixture) => f.service.view(f.task.id).rounds.flatMap((round) => round.roles).filter((role) => role.role === "executor").at(-1)!;
+const revision = (f: Fixture) => executor(f).revision;
+const lastLaunch = (f: Fixture) => ({ attempt_id: executor(f).launch!.attemptId, thread_id: executor(f).launch!.threadId });
 const ask = (f: Fixture, extra: Record<string, unknown> = {}, caller = LEAD) =>
   f.act(caller, { action: "successor", key: f.task.key, role: "executor", reason: REASON, expectedRevision: revision(f), previousAttemptId: lastLaunch(f).attempt_id, inputs: { task: "Continue the handed-off work" }, ...extra });
 const detach = (f: Fixture, thread = "thr_child") => f.db.prepare("DELETE FROM task_threads WHERE thread_id=?").run(thread);
 const states = (f: Fixture) => f.attempts().map((attempt) => attempt.state);
+/** The stored launch records. Kept raw: the archive tests count them on an imported database, where the live Staffing view of the fixture card is not the card under test. */
 const launchCount = (f: Fixture) => f.db.prepare<[], { n: number }>("SELECT COUNT(*) AS n FROM staffing_launches").get()!.n;
 
 /** A v1 round whose executor started `thr_child` (attached, live) with a confirmed attachment. */
@@ -60,13 +63,13 @@ describe("successor for a started role (v1)", () => {
     expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.start.v1", "staffing.emergency.start.v1"]);
     const second = f.attempts()[1];
     expect(second.kind).toBe("emergency");
-    expect(JSON.parse(second.binding)).toMatchObject({ kind: "emergency", actorThreadId: LEAD, reason: REASON, selection: { kind: "profile", profileKey: "standard" }, builderInputs: { task: "Continue the handed-off work" } });
+    expect(JSON.parse(f.bindings()[1]!.binding)).toMatchObject({ kind: "emergency", actorThreadId: LEAD, reason: REASON, selection: { kind: "profile", profileKey: "standard" }, builderInputs: { task: "Continue the handed-off work" } });
     expect(f.events("successor_requested")).toHaveLength(1);
     expect(f.events("successor_requested")[0]!.data).toMatchObject({ attemptId: second.attempt_id, previousAttemptId: first, previousThreadId: "thr_child", reason: REASON, acting: false, staleAttachment: false });
     expect(f.events("emergency_requested")).toHaveLength(0);
     expect(f.events("started").map((event) => event.data.threadId)).toEqual(["thr_child", "thr_successor"]);
     expect(launchCount(f)).toBe(2);
-    expect(f.db.prepare("SELECT state FROM staffing_roles WHERE role='executor'").get()).toEqual({ state: "started" });
+    expect(executor(f).state).toBe("started");
     await f.sweep();
     expect(f.sentTo(MANAGER).filter((message) => /Successor start/.test(message))).toHaveLength(1);
     const view = await f.call("getStaffing", { taskId: f.task.id });
@@ -354,9 +357,9 @@ describe("successor for a started role (v2)", () => {
     detach(f);
     await ask(f).then((result) => expect(result.text).toMatch(/successor thr_successor started/));
     expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.start.v2", "staffing.emergency.start.v2"]);
-    expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "pair", ...pair });
+    expect(JSON.parse(f.bindings()[1]!.binding).selection).toEqual({ kind: "pair", ...pair });
     expect(f.events("successor_requested")[0]!.data).toMatchObject({ previousThreadId: "thr_child", reason: REASON });
-    expect(f.attempts().map((attempt) => attempt.receipt !== null)).toEqual([true, true]);
+    expect(f.bindings().map((attempt) => attempt.receipt !== null)).toEqual([true, true]);
     expect(launchCount(f)).toBe(2);
     await f.sweep();
     expect(f.world.calls).toHaveLength(2);
@@ -673,12 +676,12 @@ describe("review fixes", () => {
       expect(none.text).toMatch(/did not use its agreed selection.*give a profile key, or all of providerId/);
       expect(f.attempts()).toHaveLength(2);
       await ask(f, { profile: "light" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(f.attempts()[2].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
+      expect(JSON.parse(f.bindings()[2]!.binding).selection).toEqual({ kind: "profile", profileKey: "light" });
 
       const explicit = await startedByHand({ providerId: "codex", modelId: "model-a", effort: "high" });
       expect((await ask(explicit)).refused).toBe(true);
       await ask(explicit, { providerId: "codex", modelId: "model-b", effort: "medium" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(explicit.attempts()[2].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
+      expect(JSON.parse(explicit.bindings()[2]!.binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
     });
 
     it("needs its own choice when the role has no agreed selection, and accepts it with the manual-start checks", async () => {
@@ -692,16 +695,16 @@ describe("review fixes", () => {
       expect((await ask(f, { providerId: "codex" })).text).toMatch(/all of providerId, modelId and effort/);
       expect(f.attempts()).toHaveLength(1);
       await ask(f, { profile: "light" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
+      expect(JSON.parse(f.bindings()[1]!.binding).selection).toEqual({ kind: "profile", profileKey: "light" });
     });
 
     it("reuses the agreed selection after a manual start that happened to use it, and still accepts another one", async () => {
       const f = await startedByHand({ profile: "standard" });
       await ask(f).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(f.attempts()[2].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
+      expect(JSON.parse(f.bindings()[2].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
       const g = await startedByHand({ profile: "standard" });
       await ask(g, { profile: "light" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(g.attempts()[2].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
+      expect(JSON.parse(g.bindings()[2].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
     });
 
     it("says which selection to pass, with a code, when the last launch did not use the agreed one", async () => {
@@ -714,7 +717,7 @@ describe("review fixes", () => {
 
   describe("a successor with another selection after an agreed start", () => {
     const agreedHeld = (f: Fixture) => (attemptId: string) => {
-      const binding = JSON.parse(f.attempts().find((attempt) => attempt.attempt_id === attemptId).binding);
+      const binding = JSON.parse(f.bindings().find((attempt) => attempt.attempt_id === attemptId)!.binding);
       return binding.aboveDefaultReason ? f.started(attemptId, "thr_successor") : held(attemptId, "above_default_reason_required");
     };
 
@@ -727,37 +730,38 @@ describe("review fixes", () => {
       expect(text).toMatch(/successor thr_successor started/);
       expect(states(f)).toEqual(["started", "started"]);
       expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.start.v1", "staffing.emergency.start.v1"]);
-      expect(JSON.parse(f.attempts()[1].binding)).toMatchObject({ kind: "emergency", reason: REASON, selection: { kind: "profile", profileKey: "light" } });
-      expect(JSON.parse(f.attempts()[1].binding).aboveDefaultReason).toBeUndefined();
+      expect(JSON.parse(f.bindings()[1].binding)).toMatchObject({ kind: "emergency", reason: REASON, selection: { kind: "profile", profileKey: "light" } });
+      expect(JSON.parse(f.bindings()[1].binding).aboveDefaultReason).toBeUndefined();
       expect(f.events("successor_requested")[0]!.data).toMatchObject({ previousAttemptId: first, reason: REASON, selection: { kind: "profile", profileKey: "light" }, staleAttachment: true });
       expect((await f.run(["staffing", "log", f.task.key])).stdout).toMatch(/successor_requested/);
       // The role's agreement stays in the history; a later call without a choice needs an explicit one, since the last launch did not use the agreement.
-      expect(f.db.prepare("SELECT agreed_profile FROM staffing_roles WHERE role='executor'").get()).toEqual({ agreed_profile: "standard" });
-      expect(f.db.prepare("SELECT COUNT(DISTINCT round_id) AS n FROM staffing_attempts").get()).toEqual({ n: 1 });
+      expect(executor(f).effective).toMatchObject({ profile: "standard" });
+      expect(f.service.view(f.task.id).rounds).toHaveLength(1);
+      expect(executor(f).attempts).toHaveLength(2);
     });
 
     it("accepts an explicit provider, model and effort triple, and still repeats the agreed choice when none is given", async () => {
       const f = await started();
       detach(f);
       await ask(f, { providerId: "codex", modelId: "model-b", effort: "medium" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
+      expect(JSON.parse(f.bindings()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
       expect(f.events("successor_requested")[0]!.data).toMatchObject({ selection: { kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" } });
       const g = await started();
       detach(g);
       await ask(g).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(g.attempts()[1].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
+      expect(JSON.parse(g.bindings()[1].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
     });
 
     it("starts a v2 successor with another pair or an explicit triple", async () => {
       const f = await startedV2();
       detach(f);
       await ask(f, { pair: { strength: "strong", effort: "medium" } }).then((next) => expect(next.text).toMatch(/successor thr_successor started/));
-      expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "pair", strength: "strong", effort: "medium" });
+      expect(JSON.parse(f.bindings()[1].binding).selection).toEqual({ kind: "pair", strength: "strong", effort: "medium" });
       expect(f.events("successor_requested")[0]!.data).toMatchObject({ reason: REASON, selection: { kind: "pair", strength: "strong", effort: "medium" } });
       const g = await startedV2();
       detach(g);
       await ask(g, { providerId: "codex", modelId: "model-b", effort: "medium" }).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(g.attempts()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
+      expect(JSON.parse(g.bindings()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
     });
 
     it("needs a fresh aboveDefaultReason for a new choice above the default, even when the role saved one for its agreed choice", async () => {
@@ -769,17 +773,17 @@ describe("review fixes", () => {
       expect(none.refused).toBe(false);
       expect(none.text).toMatch(/^\[above_default_reason_required\] /);
       expect(states(f)).toEqual(["started", "reason_held"]);
-      expect(JSON.parse(f.attempts()[1].binding).aboveDefaultReason).toBeUndefined();
+      expect(JSON.parse(f.bindings()[1].binding).aboveDefaultReason).toBeUndefined();
       expect(launchCount(f)).toBe(1);
       await ask(f, { profile: "strong", aboveDefaultReason: "The handed-off work needs the stronger model" }).then((next) => expect(next.text).toMatch(/successor thr_successor started/));
-      expect(JSON.parse(f.attempts()[2].binding)).toMatchObject({ aboveDefaultReason: "The handed-off work needs the stronger model", selection: { kind: "profile", profileKey: "strong" } });
+      expect(JSON.parse(f.bindings()[2].binding)).toMatchObject({ aboveDefaultReason: "The handed-off work needs the stronger model", selection: { kind: "profile", profileKey: "strong" } });
       // Repeating the agreed choice keeps the reason saved with it.
       const g = await started();
       detach(g);
       g.db.prepare("UPDATE staffing_roles SET above_default_reason='Saved reason for the agreed choice'").run();
       g.world.answer = agreedHeld(g);
       await ask(g).then((next) => expect(next.refused).toBe(false));
-      expect(JSON.parse(g.attempts()[1].binding).aboveDefaultReason).toBe("Saved reason for the agreed choice");
+      expect(JSON.parse(g.bindings()[1].binding).aboveDefaultReason).toBe("Saved reason for the agreed choice");
     });
   });
 

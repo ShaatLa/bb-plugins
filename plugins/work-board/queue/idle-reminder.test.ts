@@ -37,11 +37,15 @@ const startAdd = (f: F, task: { id: string }) => f.call("queueAdd", { taskId: ta
 const execAdd = (f: F, task: { id: string }) => f.call("queueAdd", { taskId: task.id, threadId: EXEC, actor: "owner" });
 const advance = (ms: number) => vi.setSystemTime(Date.now() + ms);
 const tick = async (f: F, ms = MINUTE) => { advance(ms); await sweepIdleReminders(f.bb, f.store); };
-const digests = (f: F) => f.db.prepare<[], { state: string; cause: string; detail: string; digest_id: string }>("SELECT state, cause, detail, digest_id FROM queue_digests ORDER BY created_at, rowid").all();
-const keysOf = (row: { detail: string }) => (JSON.parse(row.detail) as { heads: { key: string }[] }).heads.map((head) => head.key).sort();
+/** The reminders the owner reads in the idle report (oldest first): their state, cause and the cards they listed. */
+const digests = async (f: F) => ((await f.call("queueIdleReport", { projectId: f.tracker.id, days: 30 })).digests as { createdAt: string; state: string; cause: string; ready: string[] }[]).slice().reverse();
+const keysOf = (row: { ready: string[] }) => [...row.ready].sort();
 const reject = (f: F) => { f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("rejected"), { status: 400 }); };
 const toManager = (f: F) => f.threads.requests.filter((request) => request.threadId === MANAGER && request.text.includes("work-board-queue-digest"));
+/** The per-stay "next in the start queue" reminders the manager actually received (a digest is a different message), as the card keys they named. */
+/** The per-stay reminder ledger rows. No RPC or CLI lists them, and a retired (canceled) row and an undelivered one both end in the same single message later, so only the row shows the retirement or that a digest admitted inline stands for the stay. */
 const legacyRows = (f: F) => f.db.prepare<[], { task_key: string; state: string }>("SELECT task_key, state FROM task_start_reminders").all();
+const reminded = (f: F) => f.threads.requests.filter((request) => request.threadId === MANAGER && !request.text.includes("work-board-queue-digest") && /next in the start queue/.test(request.text)).map((request) => /\[([A-Z]+-\d+)\]/.exec(request.text)?.[1]);
 const comments = (f: F) => f.store.tasks.listTasks({ projectId: f.tracker.id }).flatMap((task) => f.store.tasks.listComments(task.id)).filter((comment) => comment.kind === "system").map((comment) => comment.body);
 /** A worker session attached to the card; `working` decides whether its thread is executing. */
 function worker(f: F, task: { id: string }, state: { working: boolean }, threadId = "thr_worker") {
@@ -75,8 +79,8 @@ describe("the settings", () => {
     await sweepIdleReminders(f.bb, f.store);
     await tick(f, 3 * HOUR);
     await sweepStartQueues(f.bb);
-    expect(legacyRows(f)).toEqual([{ task_key: a.key, state: "sent" }]);
-    expect(digests(f)).toEqual([]);
+    expect(reminded(f)).toEqual([a.key]);
+    expect(await digests(f)).toEqual([]);
     expect(idleReport(f.db, f.tracker.id, 7).days).toEqual([]);
   });
 });
@@ -100,10 +104,10 @@ describe("the digest", () => {
     await optIn(f);
     await tick(f);
     expect(await observeProject(f.bb, f.store, f.tracker.id)).toEqual({ state: "none" });
-    expect(digests(f)).toHaveLength(0);
+    expect(await digests(f)).toHaveLength(0);
     f.store.tasks.updateTask(holder.id, { status: "done" });
     await tick(f);
-    expect(digests(f).map(keysOf)).toEqual([[a.key, e.key].sort()]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key, e.key].sort()]);
   });
 
   it("offers a head that already holds its slot and keeps the episode on an unreadable admission", async () => {
@@ -114,14 +118,16 @@ describe("the digest", () => {
     await capAtOne(f);
     await optIn(f);
     await tick(f);
-    expect(digests(f).map(keysOf)).toEqual([[e.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[e.key]]);
     const text = toManager(f)[0]!.text;
     f.harness.sdk.stub("threads.list", async () => { throw new Error("offline"); });
     advance(5_000);
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "unknown" });
     await tick(f);
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_episodes").get()).toEqual({ n: 1 });
-    expect(digests(f)).toHaveLength(1);
+    // The episode went on: once the admission can be read again, no fresh immediate reminder follows.
+    slotHolder(f, e);
+    await tick(f);
+    expect(await digests(f)).toHaveLength(1);
   });
 
   it("withdraws a queued digest when the project becomes capped with no free slot", async () => {
@@ -145,18 +151,18 @@ describe("the digest", () => {
     await startAdd(f, a); await execAdd(f, e);
     await optIn(f, 60);
     await sweepStartQueues(f.bb);
-    expect(legacyRows(f)).toEqual([]);
+    expect(reminded(f)).toEqual([]);
     await tick(f);
-    expect(digests(f).map((row) => [row.state, row.cause, keysOf(row)])).toEqual([["sent", "initial_idle_ready", [a.key, e.key].sort()]]);
+    expect((await digests(f)).map((row) => [row.state, row.cause, keysOf(row)])).toEqual([["sent", "initial_idle_ready", [a.key, e.key].sort()]]);
     expect(toManager(f)).toHaveLength(1);
     expect(toManager(f)[0]!.text).toContain(`[${a.key}](/plugins/work-board/work-board/task/${a.key})`);
     await tick(f, 59 * MINUTE - 1000);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     // A card joining during the episode is in the next digest and does not bypass the cooldown.
     const late = f.card("Late", "todo");
     await f.call("queueAdd", { taskId: late.id, threadId: "thr_other", actor: "owner" });
     await tick(f, 2 * MINUTE);
-    expect(digests(f).map((row) => [row.state, row.cause, keysOf(row)])).toEqual([["sent", "initial_idle_ready", [a.key, e.key].sort()], ["sent", "interval_elapsed", [a.key, late.key, e.key].sort()]]);
+    expect((await digests(f)).map((row) => [row.state, row.cause, keysOf(row)])).toEqual([["sent", "initial_idle_ready", [a.key, e.key].sort()], ["sent", "interval_elapsed", [a.key, late.key, e.key].sort()]]);
     expect(toManager(f)).toHaveLength(2);
     expect(comments(f)).toEqual([]);
   });
@@ -171,7 +177,7 @@ describe("the digest", () => {
     f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q1',?,?)").run(asked!.id, JSON.stringify({ kind: "decision", selectedOptionIds: [] }));
     await optIn(f);
     await tick(f);
-    expect(digests(f).map(keysOf)).toEqual([[free!.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[free!.key]]);
     // A held card at the front of an executor queue keeps the whole queue quiet.
     const [held, behind] = [f.card("Held first", "todo"), f.card("Behind", "todo")];
     await execAdd(f, held); await execAdd(f, behind);
@@ -188,15 +194,14 @@ describe("the digest", () => {
     worker(f, busy, state);
     await optIn(f);
     await tick(f);
-    expect(digests(f).map(keysOf)).toEqual([[a.key]]); // In Progress with an idle session: no work going on
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key]]); // In Progress with an idle session: no work going on
     state.working = true;
     await tick(f, 3 * HOUR);
-    expect(digests(f)).toHaveLength(1);
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_episodes").get()).toEqual({ n: 0 });
+    expect(await digests(f)).toHaveLength(1);
     state.working = false;
     await tick(f);
     // A new idle episode reminds on the next sweep.
-    expect(digests(f).map((row) => row.cause)).toEqual(["initial_idle_ready", "initial_idle_ready"]);
+    expect((await digests(f)).map((row) => row.cause)).toEqual(["initial_idle_ready", "initial_idle_ready"]);
   });
 
   it("treats an unreadable observation as unknown: no send, no end, no fresh immediate reminder after it", async () => {
@@ -205,14 +210,13 @@ describe("the digest", () => {
     await startAdd(f, a);
     await optIn(f, 30);
     await tick(f);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     cli.project = "fail"; resetCapacityCache();
     await tick(f, 40 * MINUTE);
-    expect(digests(f)).toHaveLength(1);
-    expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_episodes").get()).toEqual({ n: 1 });
+    expect(await digests(f)).toHaveLength(1);
     cli.project = "ok"; resetCapacityCache();
     await tick(f, MINUTE); // the 30 minutes since the confirmed reminder have passed: due, once, as the same episode
-    expect(digests(f).map((row) => row.cause)).toEqual(["initial_idle_ready", "interval_elapsed"]);
+    expect((await digests(f)).map((row) => row.cause)).toEqual(["initial_idle_ready", "interval_elapsed"]);
     // Activity that cannot be read completely is unknown too, never idle.
     const busy = f.card("Busy", "in_progress");
     worker(f, busy, { working: false });
@@ -227,25 +231,25 @@ describe("the digest", () => {
     await optIn(f, 30);
     reject(f);
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["pending"]); // a definite failure waits for its backoff
+    expect((await digests(f)).map((row) => row.state)).toEqual(["pending"]); // a definite failure waits for its backoff
     await tick(f, 2 * HOUR);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     f.threads.sendMode = "inline";
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent"]);
     // An ambiguous write blocks a replacement until it is reconciled.
     f.db.prepare("UPDATE queue_digests SET state='unknown', attempted_at=?, recipient=?").run(new Date().toISOString(), MANAGER);
     f.db.prepare("UPDATE queue_idle_episodes SET anchor_at=?").run(new Date(Date.now() - 5 * HOUR).toISOString());
     f.threads.accepted.length = 0; f.threads.requests.length = 0;
     await tick(f, MINUTE);
-    expect(digests(f).filter((row) => row.state === "pending")).toEqual([]);
-    expect(digests(f)).toHaveLength(1);
+    expect((await digests(f)).filter((row) => row.state === "pending")).toEqual([]);
+    expect(await digests(f)).toHaveLength(1);
     advance(2 * HOUR);
     await sweepIdleReminders(f.bb, f.store);
-    expect(digests(f).map((row) => row.state)).toEqual(["canceled"]); // unconfirmed after an hour: released, nothing written on a card
+    expect((await digests(f)).map((row) => row.state)).toEqual(["canceled"]); // unconfirmed after an hour: released, nothing written on a card
     await tick(f, MINUTE);
-    expect(digests(f).map((row) => row.state)).toEqual(["canceled", "sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["canceled", "sent"]);
     expect(comments(f)).toEqual([]);
   });
 
@@ -256,12 +260,12 @@ describe("the digest", () => {
     await optIn(f);
     f.threads.threads.set(MANAGER, { archived: true });
     await tick(f); await tick(f, 10 * MINUTE);
-    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["pending"]);
     expect(comments(f)).toEqual([]);
     f.threads.threads.set(MANAGER, {});
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent"]);
   });
 
   it("is withdrawn by the pre-turn check once work starts or the repeat is turned off", async () => {
@@ -288,12 +292,13 @@ describe("the digest", () => {
     reject(f);
     await sweepStartQueues(f.bb);
     expect(legacyRows(f)).toEqual([{ task_key: a.key, state: "pending" }]);
+    expect(reminded(f)).toEqual([]);
     await set(f, "queueReminderRepeat", true);
     expect(legacyRows(f)).toEqual([{ task_key: a.key, state: "canceled" }]);
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["pending"]);
     await set(f, "queueReminderRepeat", false);
-    expect(digests(f).map((row) => row.state)).toEqual(["canceled"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["canceled"]);
     expect(f.db.prepare("SELECT count(*) AS n FROM queue_idle_episodes").get()).toEqual({ n: 0 });
     expect(endEpisode(f.db, f.tracker.id)).toEqual([]);
   });
@@ -303,17 +308,17 @@ describe("the digest", () => {
     const a = f.card("A", "todo");
     await startAdd(f, a);
     await sweepStartQueues(f.bb);
-    expect(legacyRows(f)).toEqual([{ task_key: a.key, state: "sent" }]);
+    expect(reminded(f)).toEqual([a.key]);
     await optIn(f, 120);
     await tick(f, 30 * MINUTE);
-    expect(digests(f)).toEqual([]);
+    expect(await digests(f)).toEqual([]);
     await tick(f, 90 * MINUTE);
-    expect(digests(f).map((row) => row.cause)).toEqual(["interval_elapsed"]);
+    expect((await digests(f)).map((row) => row.cause)).toEqual(["interval_elapsed"]);
   });
 });
 
 describe("short work bursts and the interval", () => {
-  const createdAt = (f: F) => f.db.prepare<[], { created_at: string }>("SELECT created_at FROM queue_digests ORDER BY created_at, rowid").all().map((row) => (Date.parse(row.created_at) - START) / MINUTE);
+  const createdAt = async (f: F) => (await digests(f)).map((row) => (Date.parse(row.createdAt) - START) / MINUTE);
   /** One sweep a minute for `minutes`; the worker is busy in the minutes `busy` accepts. */
   const run = async (f: F, state: { working: boolean }, minutes: number, busy: (minute: number) => boolean) => {
     for (let minute = 0; minute < minutes; minute++) { state.working = busy(minute); await tick(f); }
@@ -327,9 +332,10 @@ describe("short work bursts and the interval", () => {
     worker(f, busy, state);
     await optIn(f, 60);
     await run(f, state, 120, (minute) => minute % 6 >= 3);
-    expect(digests(f).map((row) => [row.cause, keysOf(row)])).toEqual([["initial_idle_ready", [a.key]], ["initial_idle_ready", [a.key]]]);
-    expect(createdAt(f).map((minute) => Math.floor(minute / 60))).toEqual([0, 1]);
-    expect(createdAt(f)[1]! - createdAt(f)[0]!).toBeGreaterThanOrEqual(60);
+    expect((await digests(f)).map((row) => [row.cause, keysOf(row)])).toEqual([["initial_idle_ready", [a.key]], ["initial_idle_ready", [a.key]]]);
+    const sent = await createdAt(f);
+    expect(sent.map((minute) => Math.floor(minute / 60))).toEqual([0, 1]);
+    expect(sent[1]! - sent[0]!).toBeGreaterThanOrEqual(60);
   });
 
   it("counts the exact interval as due, and again from the second reminder", async () => {
@@ -343,15 +349,15 @@ describe("short work bursts and the interval", () => {
     await sweepAt(1, false); // the first reminder
     await sweepAt(30, true); await sweepAt(31, false);
     await sweepAt(61, false, -1000);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     await sweepAt(61, false);
-    expect(digests(f).map((row) => row.cause)).toEqual(["initial_idle_ready", "interval_elapsed"]);
+    expect((await digests(f)).map((row) => row.cause)).toEqual(["initial_idle_ready", "interval_elapsed"]);
     // The second reminder is the new base.
     await sweepAt(90, true); await sweepAt(91, false);
     await sweepAt(121, false, -1000);
-    expect(digests(f)).toHaveLength(2);
+    expect(await digests(f)).toHaveLength(2);
     await sweepAt(121, false);
-    expect(digests(f)).toHaveLength(3);
+    expect(await digests(f)).toHaveLength(3);
   });
 
   it("reminds a new head, or a new stay, at once after a burst, without the card reminded a moment ago", async () => {
@@ -365,12 +371,12 @@ describe("short work bursts and the interval", () => {
     state.working = true; await tick(f, 5 * MINUTE); state.working = false;
     await execAdd(f, e);
     await tick(f, MINUTE);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key]]);
     state.working = true; await tick(f, 5 * MINUTE); state.working = false;
     await f.call("queueRemove", { taskId: a.id, actor: MANAGER });
     await startAdd(f, a); // a new stay of the same card
     await tick(f, MINUTE);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key], [a.key]]);
     expect(toManager(f)).toHaveLength(3);
   });
 
@@ -384,8 +390,8 @@ describe("short work bursts and the interval", () => {
     await run(f, state, 12, (minute) => minute % 5 >= 3);
     await execAdd(f, e);
     await run(f, state, 150, (minute) => minute % 5 >= 3);
-    const at = createdAt(f);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort(), [a.key, e.key].sort()]);
+    const at = await createdAt(f);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort(), [a.key, e.key].sort()]);
     expect(at[2]! - at[1]!).toBeGreaterThanOrEqual(60);
     expect(at[2]! - at[0]!).toBeGreaterThanOrEqual(60 + (at[1]! - at[0]!) - 5);
     expect(at[3]! - at[2]!).toBeGreaterThanOrEqual(60);
@@ -400,9 +406,9 @@ describe("short work bursts and the interval", () => {
     await tick(f);
     f.threads.rows.length = 0; // the row is gone and the gate never admitted it
     await tick(f, 40 * MINUTE);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     await tick(f, 20 * MINUTE);
-    expect(digests(f)).toHaveLength(2);
+    expect(await digests(f)).toHaveLength(2);
   });
 
   it("does not deliver a digest whose every head was reminded meanwhile", async () => {
@@ -412,13 +418,13 @@ describe("short work bursts and the interval", () => {
     await optIn(f, 60);
     reject(f);
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["pending"]);
     f.threads.sendMode = "inline"; f.threads.sendError = undefined;
     f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES ('r1',?,?,?,?,'ready','{}','owner',?,'sent',1)").run(f.tracker.id, a.id, a.key, currentStay(f.db, a.id)!.stay, new Date().toISOString());
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await tick(f, MINUTE);
     expect(toManager(f)).toEqual([]);
-    expect(digests(f).map((row) => row.state)).toEqual(["pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["pending"]);
   });
 });
 
@@ -435,7 +441,7 @@ describe("the shared deadline at the pre-turn gate and at delivery", () => {
     f.threads.sendMode = "queue";
     await sweepAt(61);
     const text = toManager(f).length === 1 ? f.threads.rows.filter((row) => row.threadId === MANAGER).map((row) => f.threads.text(row))[0]! : "";
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "sent"]);
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "valid" });
     await set(f, "queueReminderIntervalMinutes", 120);
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
@@ -453,21 +459,21 @@ describe("the shared deadline at the pre-turn gate and at delivery", () => {
     const sweepAt = clock(f, state);
     await sweepAt(1); // A reminded at minute 1
     await sweepAt(10, true); await execAdd(f, e); await sweepAt(11); // E is new: reminded at minute 11, A left out
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key]]);
     await sweepAt(62, true);
     await f.call("queueAdd", { taskId: c.id, threadId: "thr_other", actor: "owner" });
     reject(f);
     await sweepAt(63); // A is due, C is new, E is not due yet: the digest [A, C] is written but not delivered
-    expect(digests(f).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["pending", [a.key, c.key].sort()]);
+    expect((await digests(f)).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["pending", [a.key, c.key].sort()]);
     await f.call("queueRemove", { taskId: c.id, actor: MANAGER }); // the new stay leaves
     f.threads.sendMode = "inline"; f.threads.sendError = undefined;
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await sweepAt(64);
     expect(toManager(f)).toHaveLength(2);
-    expect(digests(f).map((row) => row.state).at(-1)).toBe("pending");
+    expect((await digests(f)).map((row) => row.state).at(-1)).toBe("pending");
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await sweepAt(71); // E's own interval is over: the remaining heads go together
-    expect(digests(f).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["sent", [a.key, e.key].sort()]);
+    expect((await digests(f)).map((row) => [row.state, keysOf(row)]).at(-1)).toEqual(["sent", [a.key, e.key].sort()]);
     expect(toManager(f)).toHaveLength(3);
   });
 });
@@ -482,16 +488,16 @@ describe("an interval changed while a digest waits to be sent", () => {
     await sweepAt(1);
     reject(f);
     await sweepAt(61); // due at 60 minutes: written, not delivered
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "pending"]);
     f.threads.sendMode = "inline"; f.threads.sendError = undefined;
     await set(f, "queueReminderIntervalMinutes", 120);
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await sweepAt(62);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "pending"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "pending"]);
     await set(f, "queueReminderIntervalMinutes", 30);
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await sweepAt(63);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "sent"]);
     expect(toManager(f).at(-1)!.text).toContain("repeats every 30 minutes");
   });
 });
@@ -510,14 +516,13 @@ describe("what counts as a confirmation across episodes", () => {
     f.db.prepare("INSERT INTO task_start_reminders(reminder_id, project_id, task_id, task_key, stay_id, kind, detail, setter, created_at, state, attempts) VALUES ('r0',?,?,?,?,'ready','{}','owner',?,'pending',0)").run(f.tracker.id, a.id, a.key, currentStay(f.db, a.id)!.stay, new Date().toISOString());
     const sweepAt = clock(f, state);
     await sweepAt(1); // A reminded at minute 1
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders WHERE task_id=? AND state='sent'").get(a.id)).toEqual({ n: 0 });
     await sweepAt(10, true); await execAdd(f, e); await sweepAt(11); // E reminded at minute 11
     await sweepAt(62, true); await sweepAt(63); // A's confirmation is older than an interval, E's still cools
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key]]);
     await sweepAt(70, true); await sweepAt(70);
-    expect(digests(f)).toHaveLength(2);
+    expect(await digests(f)).toHaveLength(2);
     await sweepAt(71);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
   });
 
   it("does not carry a cooldown from a digest removed unread, however short the work burst", async () => {
@@ -532,7 +537,7 @@ describe("what counts as a confirmation across episodes", () => {
     await sweepAt(1);
     f.threads.rows.length = 0; // gone, never admitted
     await sweepAt(10, true); await sweepAt(11);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "sent"]);
   });
 
   it("clamps a confirmation stamped in the future to the time of the observation", async () => {
@@ -544,9 +549,9 @@ describe("what counts as a confirmation across episodes", () => {
     const sweepAt = clock(f, { working: false });
     await sweepAt(1);
     await sweepAt(60);
-    expect(digests(f)).toEqual([]);
+    expect(await digests(f)).toEqual([]);
     await sweepAt(61);
-    expect(digests(f).map(keysOf)).toEqual([[a.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key]]);
   });
 });
 
@@ -570,23 +575,23 @@ describe("a confirmation stamped in the future (a clock set back)", () => {
     const { f, a, e, sweepAt } = await setup();
     await execAdd(f, e);
     await sweepAt(1);
-    expect(digests(f).map(keysOf)).toEqual([[e.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[e.key]]);
     await sweepAt(60);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     await sweepAt(61);
-    expect(digests(f).map(keysOf)).toEqual([[e.key], [a.key, e.key].sort()]);
+    expect((await digests(f)).map(keysOf)).toEqual([[e.key], [a.key, e.key].sort()]);
   });
 
   it("is not shadowed by a later real confirmation: the real time decides, with a new head after a short burst", async () => {
     const { f, a, e, sweepAt } = await setup();
     await sweepAt(1); await sweepAt(61); // A waits an interval from the episode's start, then is reminded for real at minute 61
-    expect(digests(f).map(keysOf)).toEqual([[a.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key]]);
     await sweepAt(70, true); await execAdd(f, e); await sweepAt(71);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key]]); // A's real confirmation, 10 minutes old, is not hidden by the stamp
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key]]); // A's real confirmation, 10 minutes old, is not hidden by the stamp
     await sweepAt(120, true); await sweepAt(121); // E's confirmation at minute 71 still cools: nothing, though A's interval is over
-    expect(digests(f)).toHaveLength(2);
+    expect(await digests(f)).toHaveLength(2);
     await sweepAt(131, true); await sweepAt(132);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [e.key], [a.key, e.key].sort()]);
   });
 
   it("withdraws a queued digest at pickup when the interval grew, though a stamped row exists for the stay", async () => {
@@ -595,7 +600,7 @@ describe("a confirmation stamped in the future (a clock set back)", () => {
     f.threads.sendMode = "queue";
     await sweepAt(121);
     const text = f.threads.rows.filter((row) => row.threadId === MANAGER).map((row) => f.threads.text(row))[0]!;
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [a.key]]);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [a.key]]);
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "valid" });
     await set(f, "queueReminderIntervalMinutes", 120);
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
@@ -604,8 +609,8 @@ describe("a confirmation stamped in the future (a clock set back)", () => {
   it("still makes progress across short work bursts: the stamp stops mattering once the clock passes it", async () => {
     const { f, a, sweepAt } = await setup(30);
     for (let minute = 1; minute <= 160; minute++) await sweepAt(minute, minute % 5 >= 3);
-    const at = f.db.prepare<[], { created_at: string }>("SELECT created_at FROM queue_digests ORDER BY created_at").all().map((row) => (Date.parse(row.created_at) - START) / MINUTE);
-    expect(digests(f).map(keysOf)).toEqual([[a.key], [a.key]]);
+    const at = (await digests(f)).map((row) => (Date.parse(row.createdAt) - START) / MINUTE);
+    expect((await digests(f)).map(keysOf)).toEqual([[a.key], [a.key]]);
     expect(at[0]!).toBeGreaterThanOrEqual(90); // an hour after the stamp, never earlier
     expect(at[0]!).toBeLessThan(95);
     expect(at[1]! - at[0]!).toBeGreaterThanOrEqual(60);
@@ -614,7 +619,6 @@ describe("a confirmation stamped in the future (a clock set back)", () => {
 
 describe("a digest the manager has not read yet", () => {
   const queuedTexts = (f: F, thread = MANAGER) => f.threads.rows.filter((row) => row.threadId === thread).map((row) => f.threads.text(row));
-  const waitingFlags = (f: F) => f.db.prepare<[], { state: string; waiting: number; queued_message_id: string | null }>("SELECT state, waiting, queued_message_id FROM queue_digests ORDER BY created_at, rowid").all();
 
   it("holds the next digest while its row stays in the manager's queue, and an unreadable queue does not release it", async () => {
     const f = fixture();
@@ -623,18 +627,19 @@ describe("a digest the manager has not read yet", () => {
     await optIn(f, 30);
     f.threads.sendMode = "queue";
     await tick(f);
-    expect(waitingFlags(f)).toEqual([{ state: "sent", waiting: 1, queued_message_id: expect.any(String) }]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent"]);
+    expect(queuedTexts(f)).toHaveLength(1);
     await tick(f, 40 * MINUTE);
-    expect(digests(f)).toHaveLength(1);
+    expect(await digests(f)).toHaveLength(1);
     f.threads.queueFail = true;
     await tick(f, 40 * MINUTE);
-    expect(digests(f)).toHaveLength(1);
-    expect(waitingFlags(f)[0]!.waiting).toBe(1);
+    expect(await digests(f)).toHaveLength(1);
+    expect(queuedTexts(f)).toHaveLength(1);
     f.threads.queueFail = false;
     f.threads.rows.length = 0; // the manager's turn consumed it
     await tick(f, MINUTE);
-    expect(digests(f).map((row) => [row.state, row.cause])).toEqual([["sent", "initial_idle_ready"], ["sent", "interval_elapsed"]]);
-    expect(waitingFlags(f).map((row) => row.waiting)).toEqual([0, 1]);
+    expect((await digests(f)).map((row) => [row.state, row.cause])).toEqual([["sent", "initial_idle_ready"], ["sent", "interval_elapsed"]]);
+    expect(queuedTexts(f)).toHaveLength(1); // only the new digest waits; the consumed one holds nothing
   });
 
   it("is withdrawn from a thread that is no longer the manager, and no longer holds the next digest", async () => {
@@ -650,7 +655,7 @@ describe("a digest the manager has not read yet", () => {
     expect(await inspectQueuedDigest(f.bb, text, MANAGER)).toMatchObject({ state: "stale" });
     expect(await inspectQueuedDigest(f.bb, text, "thr_new_manager")).toMatchObject({ state: "stale" }); // addressed to the old one
     await tick(f, 40 * MINUTE);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent", "sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "sent"]);
     expect(queuedTexts(f, "thr_new_manager")).toHaveLength(1);
   });
 
@@ -707,7 +712,7 @@ describe("the per-stay ledger around opting in", () => {
     await startAdd(f, a);
     await optIn(f);
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent"]);
     expect(ledger(f)).toEqual([{ task_key: a.key, state: "sent", last_error: null }]);
     await set(f, "queueReminderRepeat", false);
     const before = f.threads.requests.length;
@@ -732,7 +737,7 @@ describe("a queued digest and the per-stay ledger", () => {
     await optIn(f);
     f.threads.sendMode = "queue";
     await tick(f);
-    expect(digests(f).map((row) => row.state)).toEqual(["sent"]);
+    expect((await digests(f)).map((row) => row.state)).toEqual(["sent"]);
     expect(ledger(f)).toEqual([]); // enqueued, not admitted: the stay is not reminded yet
     await set(f, "queueReminderRepeat", false);
     f.threads.sendMode = "inline";
@@ -771,7 +776,9 @@ describe("a queued digest and the per-stay ledger", () => {
     const decide = f.harness.registrations.hooks["message.dispatch"]!;
     const context = () => makeMessageDispatchHookContext({ thread: { id: MANAGER }, attempt: "start-turn", queuedMessages: f.threads.rows.filter((row) => row.threadId === MANAGER).map((row) => ({ id: row.id, content: row.content, originPluginId: row.originPluginId, senderThreadId: null })) });
     // The real input starts a turn, which ends pauses in a transaction; it fails, and the gate answers wait.
-    const failing = vi.spyOn(f.db, "transaction").mockImplementationOnce((() => { throw new Error("pause bookkeeping failed"); }) as never);
+    // The failure is injected into the pause bookkeeping's own read, so it hits however the transactions around it are ordered.
+    const prepare = f.db.prepare.bind(f.db) as (sql: string) => unknown;
+    const failing = vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => { if (sql.includes("SELECT DISTINCT task_id FROM task_threads")) throw new Error("pause bookkeeping failed"); return prepare(sql); }) as never);
     expect(await decide(context())).toMatchObject({ action: "wait" });
     failing.mockRestore();
     expect(f.db.prepare("SELECT admitted_at, waiting FROM queue_digests").get()).toEqual({ admitted_at: null, waiting: 1 });
@@ -838,7 +845,7 @@ describe("a queued digest and the per-stay ledger", () => {
     expect(unreadable()).toBe(1);
     await tick(f, 45 * MINUTE);
     expect(unreadable()).toBe(2);
-    expect(digests(f)).toHaveLength(1);
+    expect((await digests(f))).toHaveLength(1);
   });
 });
 

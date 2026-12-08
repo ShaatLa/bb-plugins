@@ -570,6 +570,7 @@ describe("Board hosts in other plugins' UI", () => {
         sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
         rpc: {
           ...boardRpc(),
+          questionCounts: (raw: unknown) => ({ counts: (raw as { taskIds: string[] }).taskIds.map((taskId) => ({ taskId, unanswered: 1, decisions: 0, checks: 1, waitingOnOwner: true, recapWaiting: false, newestUnansweredAt: task.createdAt })) }),
           threadTasks: () => ({ tasks: [{
             key: task.key, title: task.title, projectName: "Linked project board", archived: false, linkName: "Attached", linkedAt: task.createdAt,
             url: `/plugins/work-board/work-board/task/${task.key}`,
@@ -579,7 +580,10 @@ describe("Board hosts in other plugins' UI", () => {
       });
       await waitFor(() => expect(host.getAttribute("data-work-board-ready")).toBe("true"));
       expect(host.querySelector('[data-bb-plugin="work-board"]')).not.toBeNull();
-      await waitFor(() => expect(host.querySelector(`[data-task-key="${task.key}"]`)?.getAttribute("aria-current")).toBe("true"));
+      await waitFor(() => expect(host.querySelector(`[data-task-key="${task.key}"]`)).not.toBeNull());
+      // The thread's own card is highlighted, and the same card waits on the owner: both states show on it, independently.
+      await waitFor(() => expect(host.querySelector(`[data-task-key="${task.key}"]`)?.matches('[data-state~="warning"]')).toBe(true));
+      expect(host.querySelector(`[data-task-key="${task.key}"]`)?.matches('[data-state~="highlighted"]')).toBe(true);
       expect(host.textContent).toContain("Linked project board");
 
       // A web link click goes to the host's surface when the host takes it, and stays a plain click otherwise.

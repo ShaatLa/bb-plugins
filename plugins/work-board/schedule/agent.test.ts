@@ -20,12 +20,12 @@ describe("an agent start", () => {
     expect(scheduledStart.presetId).toBeUndefined();
     expect(f.comments()[0]).toContain("agent codex/gpt-5, high");
     await f.call("changeScheduledStart", { taskId: f.task.id, at: "+20m", launch: { ...f.viaAgent, reasoningLevel: "low", permissionMode: "full" }, actor: "thr_setter" });
-    expect(JSON.parse(f.row().agent)).toMatchObject({ reasoningLevel: "low", permissionMode: "full" });
+    expect(f.start()!.agent).toMatchObject({ reasoningLevel: "low", permissionMode: "full" });
     // A change with no launch keeps the agent as it was.
     await f.call("changeScheduledStart", { taskId: f.task.id, at: "+30m", actor: "thr_setter" });
-    expect(JSON.parse(f.row().agent)).toMatchObject({ reasoningLevel: "low", permissionMode: "full" });
+    expect(f.start()!.agent).toMatchObject({ reasoningLevel: "low", permissionMode: "full" });
     await f.call("cancelScheduledStart", { taskId: f.task.id, actor: "thr_setter" });
-    expect(f.row().state).toBe("canceled");
+    expect(f.start()!.state).toBe("canceled");
     expect(f.events()).toEqual(["scheduled", "changed", "changed", "canceled"]);
   });
 
@@ -42,7 +42,7 @@ describe("an agent start", () => {
   ])("refuses %s and stores nothing", async (_name, act, message) => {
     const f = ownSpawn();
     await expect(act(f)).rejects.toThrow(message);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
   });
 
   it("lets any reasoning level pass when the model's levels are unknown", async () => {
@@ -64,7 +64,7 @@ describe("an agent start", () => {
     const input = { taskId: f.task.id, startAt: "2099-01-01T00:00:00.000Z", setter: "thr_setter", parentThreadId: "thr_setter" };
     expect(() => insertStart(f.db, { ...input, launch: { mode: "preset", presetId: f.preset.id, agent: { providerId: "codex", model: "gpt-5" } } })).toThrow(/exactly one/);
     expect(() => insertStart(f.db, { ...input, launch: { mode: "preset" } })).toThrow(/exactly one/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
   });
 
   it("spawns at its time with exactly the agent's provider, model, reasoning, tier and permission, marker in the prompt", async () => {
@@ -77,8 +77,8 @@ describe("an agent start", () => {
     expect(f.world.spawned).toHaveLength(1);
     expect(f.world.spawned[0]).toMatchObject({ providerId: "codex", model: "gpt-5", reasoningLevel: "high", serviceTier: "fast", permissionMode: "accept-edits", projectId: "proj_example", environment: { type: "project-default" }, parentThreadId: "thr_setter" });
     expect(f.world.spawned[0]!.prompt).toContain("Night run.");
-    expect(f.world.spawned[0]!.prompt).toContain(markerOf(f.row().launch_id));
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_spawned_1", attached: 1 });
+    expect(f.world.spawned[0]!.prompt).toContain(markerOf(f.start()!.launchId!));
+    expect(f.start()).toMatchObject({ state: "launched", threadId: "thr_spawned_1", attached: true });
     expect(f.events()).toEqual(["scheduled", "launching", "launched"]);
     expect(f.world.catalog.calls).toHaveLength(1);
   });
@@ -100,11 +100,11 @@ describe("an agent start", () => {
     f.world.spawnLoseResponse = true;
     f.due();
     await f.sweep();
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
     f.world.children.push({ id: "thr_spawned_1", parentThreadId: "thr_setter", createdAt: Date.now() });
-    f.threads.dispatch(`Seed ${markerOf(f.row().launch_id)}`, "thr_spawned_1");
+    f.threads.dispatch(`Seed ${markerOf(f.start()!.launchId!)}`, "thr_spawned_1");
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_spawned_1" });
+    expect(await f.info()).toMatchObject({ state: "launched", threadId: "thr_spawned_1" });
     expect(f.events()).toContain("reconciled");
   });
 
@@ -114,7 +114,7 @@ describe("an agent start", () => {
     f.due();
     await f.sweep();
     expect(f.world.spawned[0]).toMatchObject({ providerId: "claude-code", model: "claude-sonnet-5", reasoningLevel: "high", permissionMode: "full" });
-    expect(f.row()).toMatchObject({ state: "launched" });
+    expect(await f.info()).toMatchObject({ state: "launched" });
   });
 });
 

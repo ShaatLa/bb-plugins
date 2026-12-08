@@ -168,7 +168,7 @@ describe("settings", () => {
     } finally { release(); } // a failed assertion must not leave the tick held at the gate
     await waiting;
     expect(f.runs()).toBe(1);
-    expect(f.delivery()?.report_id).toBeNull();
+    expect(f.status().pending).toBeNull();
   });
 });
 
@@ -195,7 +195,7 @@ describe("ownership", () => {
     await f.enable();
     f.threads.threads.set("thr_manager", { archived: true });
     await f.tick();
-    expect(f.delivery()?.report_id).toBeTruthy();
+    expect(f.status().pending).not.toBeNull();
     f.service.setEnabled(f.tracker.id, false);
     expect(f.service.status(f.tracker.id)).toMatchObject({ draining: true, nextRun: expect.any(Number) });
     const second = f.other();
@@ -206,7 +206,7 @@ describe("ownership", () => {
     // The scheduler drains it in the background although it is disabled; no new run starts.
     f.threads.threads.set("thr_manager", {});
     await f.tick();
-    expect(f.delivery()?.report_id).toBeNull();
+    expect(f.status().pending).toBeNull();
     expect(f.runs()).toBe(1);
     expect(f.service.status(f.tracker.id)).toMatchObject({ draining: false, nextRun: null });
     await expect(f.service.setEnabled(second.id, true)).resolves.toEqual({ enabled: true });
@@ -222,7 +222,7 @@ describe("ownership", () => {
     await f.tick();
     f.service.setEnabled(f.tracker.id, false);
     await expect(f.harness.callRpc("deleteProject", { projectId: f.tracker.id, force: true })).rejects.toThrow(/before deleting/);
-    expect(f.delivery()?.report_id).toBeTruthy();
+    expect(f.status().pending).not.toBeNull();
     f.threads.threads.set("thr_manager", {});
     await f.tick();
     expect(await f.harness.callRpc("deleteProject", { projectId: f.tracker.id, force: true })).toMatchObject({ deleted: true });

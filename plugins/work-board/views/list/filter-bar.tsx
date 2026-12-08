@@ -157,11 +157,7 @@ export function ListFilterBar({
     labelOptions.length > 0 || filters.labelNames.length > 0;
   return (
     <div className="flex shrink-0 items-start gap-1.5 border-b border-border-hairline px-3.5 py-1.5">
-      <div
-        role="toolbar"
-        aria-label="Task filters"
-        className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto"
-      >
+      <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
         <button
           type="button"
           aria-pressed={filters.unansweredOnly === true}

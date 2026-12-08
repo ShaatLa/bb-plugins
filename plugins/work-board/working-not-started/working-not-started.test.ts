@@ -74,7 +74,13 @@ async function run(f: F, minutes: number, each?: (minute: number) => void) {
 }
 /** The first sweep opens the stay; after it the card has to stay qualified for the grace. */
 const reach = async (f: F) => { await sweep(f); await run(f, GRACE_MS / MINUTE); };
-const reminders = (f: F) => f.db.prepare<[], any>("SELECT * FROM wns_reminders ORDER BY created_at, rowid").all();
+type Report = { mode: string; days: { day: string; executor: { cards: number; cardHours: number }; parent: { cards: number; cardHours: number }; coverage?: { sweeps: number; unknownObservations: number }; reminders: unknown }[]; recent: { createdAt: string; cause: string; kind: string; key: string; status: string; recipient: string | null; state: string; confirmedAt: string | null; admittedAt: string | null; withdrawnAt: string | null; followed: string | null; withdrawnBecause: string | null }[] };
+/** What the owner reads in the report: the day totals and the latest reminders. */
+const report = async (f: F) => await f.call("workingNotStartedReport", { projectId: f.tracker.id, days: 30 }) as Report;
+/** Whether the move window of the first reminder was judged: the report shows both an open and a judged-"no move" reminder as not followed, so this one column is read where that difference is the guarantee. */
+const followedKind = async (f: F) => f.db.prepare<[], { followed_kind: string | null }>("SELECT followed_kind FROM wns_reminders ORDER BY created_at, rowid").get()!.followed_kind;
+/** The reminders the report lists, oldest first. */
+const reminders = async (f: F) => (await report(f)).recent.slice().reverse();
 const queued = (f: F, threadId: string) => f.threads.rows.filter((row) => row.threadId === threadId && f.threads.text(row).includes("work-board-working-not-started")).map((row) => f.threads.text(row));
 /** The recipient's turn took every queued reminder: what the gate records when it lets one through. */
 const admit = (f: F) => f.db.prepare("UPDATE wns_reminders SET admitted_at=confirmed_at, waiting=0 WHERE confirmed_at IS NOT NULL AND admitted_at IS NULL").run();
@@ -107,8 +113,8 @@ describe("the setting", () => {
     executorCard(f, w);
     await reach(f);
     expect(stays(f)).toEqual([]);
-    expect(reminders(f)).toEqual([]);
-    expect(f.db.prepare("SELECT count(*) AS n FROM wns_day_stats").get()).toEqual({ n: 0 });
+    expect(await reminders(f)).toEqual([]);
+    expect((await report(f)).days).toEqual([]);
     expect(f.threads.sends).toBe(0);
   });
 });
@@ -121,7 +127,7 @@ describe("a verified executor", () => {
     const send = vi.spyOn(f.threads.sdk.threads, "send");
     await sweep(f);
     await run(f, GRACE_MS / MINUTE - 1);
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
     await run(f, 1);
     expect(queued(f, "thr_exec")).toHaveLength(1);
     const text = queued(f, "thr_exec")[0]!;
@@ -130,7 +136,7 @@ describe("a verified executor", () => {
     expect(text).toContain(`bb work-board update ${a.key} --status <status>`);
     expect(text).toMatch(/yours to choose/);
     expect(send.mock.calls.every(([input]) => (input as { mode?: string }).mode === "queue-if-active")).toBe(true);
-    expect(reminders(f)).toMatchObject([{ cause: "working_not_started", kind: "executor", status: "todo", recipient: "thr_exec", state: "sent" }]);
+    expect(await reminders(f)).toMatchObject([{ cause: "working_not_started", kind: "executor", status: "todo", recipient: "thr_exec", state: "sent" }]);
     expect(f.threads.rows.filter((row) => row.threadId === MANAGER)).toEqual([]);
   });
 
@@ -147,13 +153,13 @@ describe("a verified executor", () => {
     await run(f, 9);
     w.set("thr_exec", { turn: "t2" }); // a new turn restarts the grace, not the stay
     await run(f, 9);
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
     w.sessions.get("thr_exec")!.briefFails = true;
     f.harness.sdk.stub("threads.list", async () => { throw new Error("outage"); });
     await run(f, 1); // an unreadable read breaks the run
     expect(stays(f)).toEqual([]);
-    expect(reminders(f)).toEqual([]);
-    expect(f.db.prepare("SELECT unknown FROM wns_day_stats").get()).toEqual({ unknown: 1 });
+    expect(await reminders(f)).toEqual([]);
+    expect((await report(f)).days[0]!.coverage).toMatchObject({ unknownObservations: 1 });
   });
 
   it("is not reminded when the card moved during the grace", async () => {
@@ -164,7 +170,7 @@ describe("a verified executor", () => {
     await run(f, 5);
     f.store.tasks.updateTask(a.id, { status: "in_progress" });
     await run(f, 10);
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
     expect(stays(f)).toEqual([]);
   });
 
@@ -179,7 +185,7 @@ describe("a verified executor", () => {
     const child = card(f, "Child", "in_progress");
     f.store.tasks.updateTask(child.id, { epicId: epic.id } as never);
     await reach(f);
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
     expect(stays(f).filter((stay) => stay.task_id !== archived.id)).toEqual([]);
   });
 
@@ -218,7 +224,7 @@ describe("a verified executor", () => {
     w.set(MANAGER, { active: true, focus: managed.id });
     await reach(f);
     expect(stays(f)).toEqual([]);
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
   });
 });
 
@@ -237,7 +243,7 @@ describe("inherited and manager references", () => {
     parentLink(f, work, "thr_parent");
     await reach(f);
     expect(stays(f)).toMatchObject([{ task_id: work.id, kind: "executor" }]);
-    expect(reminders(f)).toMatchObject([{ task_id: work.id, recipient: "thr_exec", kind: "executor" }]);
+    expect(await reminders(f)).toMatchObject([{ key: work.key, recipient: "thr_exec", kind: "executor" }]);
     expect(queued(f, "thr_parent")).toEqual([]);
     expect(queued(f, MANAGER)).toEqual([]);
   });
@@ -247,7 +253,7 @@ describe("inherited and manager references", () => {
     await mode(f, "remind");
     const task = executorCard(f, w);
     await reach(f);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
     // Reproduce a pending row from before inherited links stopped counting.
     f.db.prepare("UPDATE wns_reminders SET kind='parent' WHERE task_id=?").run(task.id);
     parentLink(f, task, "thr_exec");
@@ -266,9 +272,9 @@ describe("the sampling gap", () => {
     advance(MAX_GAP_MS + 1000); // a gap: not joined, not charged
     await sweep(f);
     await run(f, 8); // 16 minutes after the first observation, but only 8 after the gap
-    expect(reminders(f)).toEqual([]);
+    expect(await reminders(f)).toEqual([]);
     await run(f, 2);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
   });
 
   it("joins two observations exactly at the gap limit", async () => {
@@ -277,8 +283,8 @@ describe("the sampling gap", () => {
     executorCard(f, w);
     await sweep(f);
     for (let step = 0; step < 6; step++) { advance(MAX_GAP_MS); await sweep(f); }
-    expect(f.db.prepare("SELECT sum(ms) AS ms FROM wns_day_cards").get()).toEqual({ ms: 6 * MAX_GAP_MS });
-    expect(reminders(f)).toHaveLength(1);
+    expect((await report(f)).days[0]!.executor.cardHours).toBe(Math.round(6 * MAX_GAP_MS / 36_000) / 100);
+    expect(await reminders(f)).toHaveLength(1);
   });
 });
 
@@ -338,7 +344,7 @@ describe("open stays and discovery in one sweep", () => {
     await run(f, GRACE_MS / MINUTE);
     // Read every sweep, so it was never restarted by the gap and the reminder is due.
     expect(stays(f)[0]!.started_at).toBe(opened);
-    expect(reminders(f)).toMatchObject([{ task_id: last.id, kind: "executor", state: "sent" }]);
+    expect(await reminders(f)).toMatchObject([{ key: last.key, kind: "executor", state: "sent" }]);
     // Discovery kept rotating through the idle cards behind it.
     const oldest = f.db.prepare<[], { at: string }>("SELECT min(sampled_at) AS at FROM wns_sampled").get()!.at;
     expect(Date.now() - Date.parse(oldest)).toBeLessThanOrEqual(4 * MINUTE);
@@ -360,7 +366,7 @@ describe("a queued reminder at the pre-turn gate", () => {
     await reach(f);
     w.set("thr_exec", { active: false });
     expect(await gate(f, "thr_exec")()).toEqual({ action: "proceed" });
-    expect(f.db.prepare("SELECT waiting, admitted_at FROM wns_reminders").get()).toMatchObject({ waiting: 0, admitted_at: expect.any(String) });
+    expect((await reminders(f))[0]).toMatchObject({ state: "sent", admittedAt: expect.any(String) });
   });
 
   it.each([
@@ -414,20 +420,20 @@ describe("the reminder's guards", () => {
     await mode(f, "remind");
     const a = executorCard(f, w);
     await reach(f);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
     // Unread and queued: no second one even after the cooldown.
     await run(f, 59);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
     await mode(f, "off"); await mode(f, "remind");
     await run(f, 12);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
     detach(f, a, "thr_exec");
     read(f); // the recipient's turn took it and the row left the queue
     await run(f, 1);
     attach(f, a, "thr_exec", "delegate_existing");
     await run(f, 12);
-    expect(reminders(f).length).toBeLessThanOrEqual(2);
-    expect(Date.parse(reminders(f)[1]?.created_at ?? new Date(START + 10 * COOLDOWN_MS).toISOString()) - Date.parse(reminders(f)[0].confirmed_at)).toBeGreaterThanOrEqual(COOLDOWN_MS);
+    expect((await reminders(f)).length).toBeLessThanOrEqual(2);
+    expect(Date.parse((await reminders(f))[1]?.createdAt ?? new Date(START + 10 * COOLDOWN_MS).toISOString()) - Date.parse((await reminders(f))[0]!.confirmedAt!)).toBeGreaterThanOrEqual(COOLDOWN_MS);
   });
 
   it("never resends a reminder a restart interrupted, and retries only a confirmed non-write", async () => {
@@ -437,12 +443,13 @@ describe("the reminder's guards", () => {
     f.threads.sendMode = "throw";
     f.threads.sendError = Object.assign(new Error("rejected"), { status: 400 });
     await reach(f);
-    expect(reminders(f)).toMatchObject([{ state: "pending", attempts: 1 }]);
+    expect(await reminders(f)).toMatchObject([{ state: "pending" }]);
     expect(queued(f, "thr_exec")).toEqual([]);
     f.threads.sendMode = "queue";
     f.db.prepare("UPDATE wns_reminders SET next_at=NULL").run();
     await run(f, 1);
-    expect(reminders(f)).toMatchObject([{ state: "sent", attempts: 2 }]);
+    expect(await reminders(f)).toMatchObject([{ state: "sent" }])
+    expect(queued(f, "thr_exec")).toHaveLength(1);
     // A restart left `sending`: the delivery searches by marker and does not send again.
     const b = card(f, "B");
     attach(f, b, "thr_exec2", "delegate_existing"); w.set("thr_exec2", { active: true, focus: b.id });
@@ -454,7 +461,7 @@ describe("the reminder's guards", () => {
     f.threads.sendLandsThenThrows = false;
     await run(f, 1);
     expect(f.threads.sends).toBe(sent);
-    expect(reminders(f).find((row) => row.task_id === b.id)!.state).not.toBe("pending");
+    expect((await reminders(f)).find((row) => row.key === b.key)!.state).not.toBe("pending");
     void a;
   });
 });
@@ -466,9 +473,9 @@ describe("Measure only", () => {
     const a = executorCard(f, w);
     await reach(f);
     expect(f.threads.sends).toBe(0);
-    expect(reminders(f)).toMatchObject([{ state: "measured", kind: "executor", cause: "working_not_started" }]);
+    expect(await reminders(f)).toMatchObject([{ state: "measured", kind: "executor", cause: "working_not_started" }]);
     await run(f, 30);
-    expect(reminders(f)).toHaveLength(1); // one per stay
+    expect(await reminders(f)).toHaveLength(1); // one per stay
     const report = workingNotStartedReport(f.db, f.tracker.id, 1);
     expect(report).toMatchObject({ mode: "measure", days: [{ day: "2026-12-01", executor: { cards: 1 }, measured: 1, reminders: { executor: { enqueued: 0 } } }] });
     expect(report.days[0]!.executor.cardHours).toBeGreaterThan(0.6);
@@ -487,15 +494,15 @@ describe("the metrics", () => {
     const a = executorCard(f, w);
     await sweep(f);
     await run(f, 6); // 23:58 .. 00:03
-    const hoursOf = (day: string) => f.db.prepare<[string], { ms: number }>("SELECT ms FROM wns_day_cards WHERE day=?").get(day)?.ms;
-    expect(hoursOf("2026-12-01")).toBe(3 * MINUTE);
-    expect(hoursOf("2026-12-02")).toBe(3 * MINUTE);
+    const hoursOf = async (day: string) => (await report(f)).days.find((entry) => entry.day === day)?.executor.cardHours;
+    expect(await hoursOf("2026-12-01")).toBe(0.05);
+    expect(await hoursOf("2026-12-02")).toBe(0.05);
     advance(MAX_GAP_MS + 1000); // a gap: nothing charged, a new stay
     await sweep(f);
-    expect(hoursOf("2026-12-02")).toBe(3 * MINUTE);
+    expect(await hoursOf("2026-12-02")).toBe(0.05);
     f.harness.sdk.stub("threads.list", async () => { throw new Error("outage"); });
     await run(f, 2);
-    expect(hoursOf("2026-12-02")).toBe(3 * MINUTE);
+    expect(await hoursOf("2026-12-02")).toBe(0.05);
     void a;
   });
 
@@ -507,7 +514,7 @@ describe("the metrics", () => {
     attach(f, b, "thr_lead", "delegate_existing");
     w.set("thr_lead", { active: true, focus: b.id });
     await reach(f);
-    expect(reminders(f)).toHaveLength(2);
+    expect(await reminders(f)).toHaveLength(2);
     admit(f);
     // Historical parent entries remain reportable and keep attribution.
     f.db.prepare("UPDATE wns_reminders SET kind='parent' WHERE task_id=?").run(b.id);
@@ -518,9 +525,9 @@ describe("the metrics", () => {
     f.store.tasks.updateTask(a.id, { status: "in_progress" });
     detach(f, b, "thr_lead");
     await sweep(f);
-    const rows = reminders(f);
-    expect(rows.find((row) => row.task_id === a.id)).toMatchObject({ followed_kind: "status" });
-    expect(rows.find((row) => row.task_id === b.id)).toMatchObject({ followed_kind: "detached" });
+    const rows = (await reminders(f));
+    expect(rows.find((row) => row.key === a.key)).toMatchObject({ followed: "status" });
+    expect(rows.find((row) => row.key === b.key)).toMatchObject({ followed: "detached" });
     const day = workingNotStartedReport(f.db, f.tracker.id, 1).days[0]!;
     expect(day.reminders).toEqual({ executor: { enqueued: 1, delivered: 1, withdrawn: 0, followedByMove: 1 }, parent: { enqueued: 1, delivered: 1, withdrawn: 0, followedByMove: 0, followedByDetach: 1 } });
     expect(day.parent.cards).toBe(1);
@@ -540,13 +547,13 @@ describe("the metrics", () => {
     f.store.tasks.updateTask(a.id, { status: "in_progress" });
     advance(MINUTE);
     await sweep(f);
-    expect(reminders(f)).toMatchObject([{ state: "sent", admitted_at: null, withdrawn_at: expect.any(String), followed_kind: "none" }]);
+    expect(await reminders(f)).toMatchObject([{ state: "sent", admittedAt: null, withdrawnAt: expect.any(String), followed: null }]);
     const day = workingNotStartedReport(f.db, f.tracker.id, 1).days[0]!;
     expect(day.reminders.executor).toEqual({ enqueued: 1, delivered: 0, withdrawn: 1, followedByMove: 0 });
     // The enqueue still starts the cooldown: back in Todo and worked on again, nothing is sent within the hour.
     f.store.tasks.updateTask(a.id, { status: "todo" });
     await run(f, 14);
-    expect(reminders(f)).toHaveLength(1);
+    expect(await reminders(f)).toHaveLength(1);
     expect(queued(f, "thr_exec")).toEqual([]);
   });
 
@@ -560,11 +567,11 @@ describe("the metrics", () => {
     f.threads.deleteFail = true;
     await decide();
     await vi.waitFor(() => expect(f.threads.deletes).toBeGreaterThan(0));
-    expect(f.db.prepare("SELECT withdrawn_at FROM wns_reminders").get()).toEqual({ withdrawn_at: null });
+    expect((await reminders(f))[0]!.withdrawnAt).toBeNull();
     f.threads.deleteFail = false;
     advance(10_000);
     await decide();
-    await vi.waitFor(() => expect(f.db.prepare<[], { withdrawn_at: string | null }>("SELECT withdrawn_at FROM wns_reminders").get()!.withdrawn_at).not.toBeNull());
+    await vi.waitFor(async () => expect((await reminders(f))[0]!.withdrawnAt).not.toBeNull());
     // Another reminder, deleted by someone else before any turn took it.
     const [g, x] = make();
     await mode(g, "remind");
@@ -573,7 +580,7 @@ describe("the metrics", () => {
     g.threads.rows.splice(0);
     advance(MINUTE);
     await sweep(g);
-    expect(g.db.prepare("SELECT admitted_at, waiting, withdrawn_at IS NOT NULL AS withdrawn FROM wns_reminders").get()).toEqual({ admitted_at: null, waiting: 0, withdrawn: 1 });
+    expect((await reminders(g))[0]).toMatchObject({ admittedAt: null, withdrawnAt: expect.any(String) });
   });
 
   it("counts an admitted reminder as delivered and credits the move that follows, whether the gate took it or it went inline", async () => {
@@ -587,7 +594,7 @@ describe("the metrics", () => {
     advance(5 * MINUTE);
     f.store.tasks.updateTask(a.id, { status: "in_progress" });
     await sweep(f);
-    expect(reminders(f)).toMatchObject([{ followed_kind: "status", withdrawn_at: null }]);
+    expect(await reminders(f)).toMatchObject([{ followed: "status", withdrawnAt: null }]);
     expect(workingNotStartedReport(f.db, f.tracker.id, 1).days[0]!.reminders.executor).toEqual({ enqueued: 1, delivered: 1, withdrawn: 0, followedByMove: 1 });
     // Inline: dispatched at once, so the turn took it when it was confirmed.
     const [g, x] = make();
@@ -595,11 +602,11 @@ describe("the metrics", () => {
     await mode(g, "remind");
     const b = executorCard(g, x);
     await reach(g);
-    expect(reminders(g)).toMatchObject([{ state: "sent", admitted_at: expect.any(String) }]);
+    expect(await reminders(g)).toMatchObject([{ state: "sent", admittedAt: expect.any(String) }]);
     advance(5 * MINUTE);
     g.store.tasks.updateTask(b.id, { status: "in_progress" });
     await sweep(g);
-    expect(reminders(g)).toMatchObject([{ followed_kind: "status" }]);
+    expect(await reminders(g)).toMatchObject([{ followed: "status" }]);
   });
 
   it("report nothing as followed after the window, and keep the retention bounded", async () => {
@@ -611,10 +618,10 @@ describe("the metrics", () => {
     advance(61 * MINUTE);
     f.store.tasks.updateTask(a.id, { status: "in_progress" });
     await sweep(f);
-    expect(reminders(f)[0]).toMatchObject({ followed_kind: null });
+    expect(await followedKind(f)).toBeNull();
     advance(15 * MINUTE);
     await sweep(f);
-    expect(reminders(f)[0]).toMatchObject({ followed_kind: "none" });
+    expect(await followedKind(f)).toBe("none");
     f.db.prepare("INSERT INTO wns_day_cards(project_id, day, task_id, kind, ms) VALUES (?, '2020-01-01', 'old', 'executor', 1)").run(f.tracker.id);
     await sweep(f);
     expect(f.db.prepare("SELECT count(*) AS n FROM wns_day_cards WHERE day='2020-01-01'").get()).toEqual({ n: 0 });

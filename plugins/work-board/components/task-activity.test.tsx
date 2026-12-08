@@ -15,15 +15,18 @@ it("shows counts, sessions, failure and terminal warning", () => {
   expect(badge.getAttribute("aria-label")).toContain("Worker (Worker): Working");
   expect(badge.getAttribute("aria-label")).toContain("Linked thread failed");
   expect(badge.getAttribute("aria-label")).toContain("work continues");
-  expect(badge.getAttribute("aria-busy")).toBe("true");
+  expect(badge.getAttribute("aria-label")).toMatch(/^Working · 2\/5/);
   // Accessibility requirement (prefers-reduced-motion) not otherwise observable in jsdom.
   expect(container.querySelector("svg.motion-reduce\\:animate-none")).not.toBeNull();
   expect(container.querySelectorAll("svg")).toHaveLength(3);
   expect(container.querySelectorAll('[data-state="destructive"]')).toHaveLength(1);
 });
 it.each([["attached", "Assigned"], ["abandoned", "Abandoned"], ["error", "Error"], ["waiting-owner", "Waiting for owner"], ["queued", "Queued"]] as const)("renders static %s", (state, label) => {
-  render(<TaskActivityIndicator activity={{ ...base, state, terminalWarning: false, hasFailure: false }} />);
-  expect(screen.getByText(label).getAttribute("aria-busy")).toBeNull();
+  const { container } = render(<TaskActivityIndicator activity={{ ...base, state, terminalWarning: false, hasFailure: false }} />);
+  expect(screen.getByText(label).getAttribute("aria-label")).toMatch(new RegExp(`^${label}`));
+  expect(screen.queryByText(/^Working/)).toBeNull();
+  // No spinner on a static state (the same documented reduced-motion selector as above).
+  expect(container.querySelector("svg.motion-reduce\\:animate-none")).toBeNull();
 });
 it("omits absent and never-worked activity", () => {
   const { container, rerender } = render(<TaskActivityIndicator />);

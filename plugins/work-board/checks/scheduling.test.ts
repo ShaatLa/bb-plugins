@@ -21,7 +21,7 @@ describe("scheduling", () => {
     await f.service.runDue();
     await f.service.runDue();
     expect(f.runs()).toBe(1);
-    expect(f.state().nextRun).toBeGreaterThan(Date.now() + 4 * 60_000);
+    expect(f.status().nextRun).toBeGreaterThan(Date.now() + 4 * 60_000);
     f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.nextRun', ?)").run(Date.now() - 6 * 5 * 60_000);
     await f.service.runDue();
     await f.service.runDue();
@@ -110,7 +110,7 @@ describe("scheduling", () => {
     const delays: number[] = [];
     for (let i = 0; i < 6; i++) {
       await f.tick();
-      delays.push(Math.round((f.state().refreshRetryAt - Date.now()) / 60_000));
+      delays.push(Math.round((f.status().refreshRetryAt! - Date.now()) / 60_000));
       f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.refreshRetryAt', ?)").run(Date.now() - 1);
     }
     expect(delays).toEqual([10, 20, 40, 60, 60, 60]);
@@ -125,8 +125,7 @@ describe("scheduling", () => {
     f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.refreshRetryAt', ?)").run(Date.now() - 1);
     await f.tick();
     expect(f.runs()).toBe(1);
-    expect(f.state()).toMatchObject({ refreshFailures: 0 });
-    expect(f.state().refreshRetryAt).toBeUndefined();
+    expect(f.status()).toMatchObject({ refreshFailures: 0, refreshRetryAt: null });
   });
 
 
@@ -135,12 +134,12 @@ describe("scheduling", () => {
     const f = await make({ timeoutSeconds: 1 });
     f.script("sleep 30");
     await f.tick();
-    expect(f.state()).toMatchObject({ exitCode: 2, failureStage: "script", error: expect.stringContaining("timed out") });
+    expect(f.status()).toMatchObject({ exitCode: 2, failureStage: "script", error: expect.stringContaining("timed out") });
     f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.lastFailure', json('null'))").run();
     f.configure({ timeoutSeconds: 120 }); // only the first step is about the timeout; a loaded machine needs time to write 1.5 MB
     f.script("head -c 1500000 /dev/zero | tr '\\0' a");
     await f.tick(); // the first failure is delivered; a different failure notifies again
-    expect(f.state()).toMatchObject({ exitCode: 2, failureStage: "script", error: expect.stringContaining("exceeds 1 MB") });
+    expect(f.status()).toMatchObject({ exitCode: 2, failureStage: "script", error: expect.stringContaining("exceeds 1 MB") });
     expect(ticks(f).map((t) => t.script_failed)).toEqual([1, 1]);
   });
 
@@ -196,7 +195,7 @@ describe("stats and status", () => {
     f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.bbProjectId', 'proj_other')").run();
     f.harness.realtimeSignals.length = 0;
     await f.tick();
-    expect(f.state().error).toMatch(/State belongs to/);
+    expect(f.status().error).toMatch(/State belongs to/);
     expect(count("settings:changed")).toBe(1);
     expect(count("projects:changed")).toBe(0);
     // Explicit changes keep the wide channel: config set, the UI's enabled switch, reset (retry: its own tests).

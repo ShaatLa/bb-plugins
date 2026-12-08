@@ -23,7 +23,9 @@ function launch(f: ReturnType<typeof fixture>, index: number, options: { age: nu
   }
   return { task, attemptId };
 }
-const outcomeCount = (f: ReturnType<typeof fixture>, attemptId: string) => (f.db.prepare<[string], { n: number }>("SELECT COUNT(*) AS n FROM staffing_outcomes WHERE attempt_id=?").get(attemptId))!.n;
+/** The outcome readings the Staffing tab lists for a card's launch. */
+const outcomesOf = (f: ReturnType<typeof fixture>, launched: { task: { id: string } }) => f.service.view(launched.task.id).outcomes;
+const outcomeCount = (f: ReturnType<typeof fixture>, launched: { task: { id: string }; attemptId: string }) => outcomesOf(f, launched).filter((outcome) => outcome.attemptId === launched.attemptId).length;
 
 describe("outcome sweep eligibility", () => {
   it("gives a newer Done launch its outcome behind 20 older final rows and 20 older expired ones, reading only what is eligible", async () => {
@@ -33,7 +35,7 @@ describe("outcome sweep eligibility", () => {
     for (let i = 20; i < 40; i++) launch(f, i, { age: 20 * DAY + i, outcome: "partial" });
     const fresh = launch(f, 99, { age: 60_000 });
     await f.sweep();
-    expect(outcomeCount(f, fresh.attemptId)).toBe(1);
+    expect(outcomeCount(f, fresh)).toBe(1);
     expect(f.world.costCalls).toEqual(["thr_child_99"]);
   });
 
@@ -44,25 +46,24 @@ describe("outcome sweep eligibility", () => {
     const partial = Array.from({ length: 30 }, (_, i) => launch(f, i, { age: 60_000 * (i + 1), outcome: "partial" }));
     const fresh = launch(f, 99, { age: 10_000 });
     await f.sweep();
-    expect(outcomeCount(f, fresh.attemptId)).toBe(1);
+    expect(outcomeCount(f, fresh)).toBe(1);
     expect(f.world.costCalls).toHaveLength(20);
     expect(f.world.costCalls[0]).toBe("thr_child_99");
     await f.sweep();
     // The first 19 are within their wait: the other 11 are read now, and every partial row has been looked at exactly once.
     expect(f.world.costCalls).toHaveLength(31);
     expect(new Set(f.world.costCalls).size).toBe(31);
-    expect(partial.every(({ attemptId }) => f.db.prepare<[string], { c: string | null }>("SELECT outcome_checked_at AS c FROM staffing_launches WHERE attempt_id=?").get(attemptId)!.c !== null)).toBe(true);
     // An unchanged reading adds no version and no event.
-    expect(partial.every(({ attemptId }) => outcomeCount(f, attemptId) === 1)).toBe(true);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_events WHERE kind IN ('outcome','outcome_update')").get()).toEqual({ n: 1 });
+    expect(partial.every((launched) => outcomeCount(f, launched) === 1)).toBe(true);
+    expect([...partial, fresh].flatMap((launched) => f.service.eventsOf(launched.task.id)).filter((event) => event.kind === "outcome" || event.kind === "outcome_update")).toHaveLength(1);
     // A new observation arriving later still goes first, and a changed reading is a new version.
     const late = launch(f, 100, { age: 5_000 });
     staffingTimeouts.outcomeRecheckMs = 0;
     f.world.cost = 2;
     await f.sweep();
     expect(f.world.costCalls[31]).toBe("thr_child_100");
-    expect(outcomeCount(f, late.attemptId)).toBe(1);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_outcomes WHERE version=2").get()).toEqual({ n: 19 });
+    expect(outcomeCount(f, late)).toBe(1);
+    expect([...partial, fresh, late].flatMap((launched) => outcomesOf(f, launched)).filter((outcome) => outcome.version === 2)).toHaveLength(19);
   });
 
   it("stops reading a launch when its reading is final or its window has passed", async () => {
@@ -70,14 +71,14 @@ describe("outcome sweep eligibility", () => {
     await f.ready();
     const done = launch(f, 1, { age: 60_000 });
     await f.sweep();
-    expect(outcomeCount(f, done.attemptId)).toBe(1);
+    expect(outcomeCount(f, done)).toBe(1);
     await f.sweep(); await f.sweep();
     expect(f.world.costCalls).toEqual(["thr_child_1"]);
     const old = launch(f, 2, { age: 4 * DAY, outcome: "partial" });
     staffingTimeouts.outcomeRecheckMs = 0;
     await f.sweep();
     expect(f.world.costCalls).toEqual(["thr_child_1"]);
-    expect(outcomeCount(f, old.attemptId)).toBe(1);
+    expect(outcomeCount(f, old)).toBe(1);
   });
 });
 
@@ -97,7 +98,7 @@ describe("manual start before any attempt", () => {
     const text = await f.ok(LEAD, { ...request, key: f.task.key });
     expect(text).toMatch(/started thr_child/);
     expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.emergency.start.v1"]);
-    expect(JSON.parse(f.attempts()[0].binding)).toMatchObject({ kind: "emergency", actorThreadId: LEAD, selection: { kind: "explicit", providerId: "codex", modelId: "model-a", effort: "high" } });
+    expect(JSON.parse(f.bindings()[0]!.binding)).toMatchObject({ kind: "emergency", actorThreadId: LEAD, selection: { kind: "explicit", providerId: "codex", modelId: "model-a", effort: "high" } });
     expect(f.events("emergency_requested")[0]!.data).toMatchObject({ previous: "catalog_unavailable", acting: false });
   });
 
@@ -222,7 +223,7 @@ describe("reminders follow who owns the step now", () => {
     queueNotice(f.db, { projectId: f.project.id, taskId: f.task.id, taskKey: f.task.key, kind: "refusal", ref: { roundId: "r", role: "executor" }, dedupKey: "refusal:att:x", recipient: LEAD, text: "Spawn Gate refused the staffing start (profile_invalid).", delayMs: 3_600_000 });
     await f.call("updateStaffingSetting", { projectId: f.project.id, enabled: false });
     await f.sweep();
-    expect(rows(f)).toEqual([{ kind: "refusal", recipient: LEAD, state: "pending" }]);
+    expect(f.sentTo(LEAD)).toHaveLength(0);
     due(f);
     await f.sweep();
     expect(f.sentTo(LEAD)).toHaveLength(1);

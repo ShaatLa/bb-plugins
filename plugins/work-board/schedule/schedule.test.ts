@@ -26,7 +26,7 @@ describe("setting a start", () => {
     const f = fixture();
     f.world.start = async () => { throw rpcError("handler_error", 'builder.py exited 1: {"reasonCode":"missing_required_sections"}\nno scope'); };
     await expect(f.schedule()).rejects.toThrow(/refuses these arguments \(missing_required_sections\)/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
     expect(f.events()).toEqual([]);
   });
 
@@ -46,7 +46,7 @@ describe("setting a start", () => {
     await expect(f.schedule("+1m")).rejects.toThrow(/at least 2 minutes ahead/);
     await expect(f.schedule("2099-01-01T02:00:00")).rejects.toThrow(/Cannot read the start time/);
     expect(parseStartTime("2099-01-01T02:00:00+03:00")).toBe("2098-12-31T23:00:00.000Z");
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
   });
 
   it("fails closed when the policy cannot be read: no schedule, no preset fallback", async () => {
@@ -56,7 +56,7 @@ describe("setting a start", () => {
     await expect(f.schedule("+10m", f.gate)).rejects.toThrow(/could not read the Spawn Gate launch policy/);
     f.world.configFail = false; f.world.listFail = true;
     await expect(f.schedule("+10m", f.viaPreset)).rejects.toThrow(/could not read the Spawn Gate launch policy/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
   });
 
   it("fails closed on an unknown method for immediate and scheduled starts", async () => {
@@ -66,7 +66,7 @@ describe("setting a start", () => {
     const manual = await f.run(["start", f.task.key]);
     expect(manual.stderr).toMatch(/could not read the Spawn Gate launch policy/i);
     expect(manual.exitCode).not.toBe(0);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
     expect(f.world.starts).toHaveLength(0);
     expect(f.world.spawned).toHaveLength(0);
   });
@@ -74,8 +74,9 @@ describe("setting a start", () => {
   it("allows one active start per card and points to change", async () => {
     const f = fixture();
     await f.schedule();
+    const first = f.start()!.id;
     await expect(f.schedule()).rejects.toThrow(/schedule change or schedule cancel/);
-    expect(f.rows()).toHaveLength(1);
+    expect(f.start()!.id).toBe(first); // no second start was stored
   });
 
   it("refuses a closed card and a project without a manager for the owner", async () => {
@@ -121,7 +122,7 @@ describe("launching", () => {
     f.due(undefined, scheduled.id);
     await f.sweep();
     expect(f.world.starts.slice(2)).toEqual([{ ...scheduledExpected, dryRun: true }, { ...scheduledExpected, dryRun: false }]);
-    expect(f.row(scheduled.id)).toMatchObject({ state: "launched", thread_id: "thr_launched" });
+    expect(await f.info(scheduled.id)).toMatchObject({ state: "launched", threadId: "thr_launched" });
     expect(f.world.spawned).toHaveLength(0);
   });
 
@@ -133,12 +134,12 @@ describe("launching", () => {
     vi.setSystemTime(base + 9 * MINUTE);
     await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    expect(f.row().state).toBe("scheduled");
+    expect((await f.info())!.state).toBe("scheduled");
     vi.setSystemTime(base + 10 * MINUTE + 1000);
     await f.sweep();
     const real = f.world.starts.filter((call) => !call.dryRun);
     expect(real).toEqual([{ projectId: "proj_example", parentThreadId: "thr_setter", args: ["--card", f.task.key, "--role", "impl"], dryRun: false }]);
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_launched", attached: 1 });
+    expect(f.start()).toMatchObject({ state: "launched", threadId: "thr_launched", attached: true });
     expect(f.events()).toEqual(["scheduled", "launching", "launched"]);
     expect(f.comments().some((text) => text.includes("Scheduled start launched thr_launched"))).toBe(true);
     expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_launched")).toBe(true);
@@ -155,8 +156,8 @@ describe("launching", () => {
     expect(f.world.spawned).toHaveLength(1);
     expect(f.world.spawned[0]!.parentThreadId).toBe("thr_setter");
     expect(f.world.spawned[0]!.prompt).toContain("Run the focused tests.");
-    expect(f.world.spawned[0]!.prompt).toContain(markerOf(f.row().launch_id));
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_spawned_1", attached: 1 });
+    expect(f.world.spawned[0]!.prompt).toContain(markerOf(f.start()!.launchId!));
+    expect(f.start()).toMatchObject({ state: "launched", threadId: "thr_spawned_1", attached: true });
     expect(f.events()).toEqual(["scheduled", "launching", "launched"]);
   });
 
@@ -164,12 +165,12 @@ describe("launching", () => {
     const f = fixture();
     await f.schedule("+10m");
     await f.call("changeScheduledStart", { taskId: f.task.id, at: "+3h", actor: "thr_setter" });
-    expect(new Date(f.row().start_at).getTime()).toBeGreaterThan(Date.now() + 2 * HOUR);
+    expect(new Date(f.start()!.startAt).getTime()).toBeGreaterThan(Date.now() + 2 * HOUR);
     f.due();
     await f.call("cancelScheduledStart", { taskId: f.task.id, reason: "not tonight", actor: "thr_setter" });
     await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    expect(f.row().state).toBe("canceled");
+    expect(f.start()!.state).toBe("canceled");
     expect(f.events()).toEqual(["scheduled", "changed", "canceled"]);
     expect(f.comments().at(-1)).toContain("canceled by thr_setter: not tonight");
   });
@@ -180,7 +181,7 @@ describe("launching", () => {
     f.store.tasks.updateTask(f.task.id, { status: "done" });
     f.due();
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "canceled", error: expect.stringContaining("closed") });
+    expect(f.start()).toMatchObject({ state: "canceled", error: expect.stringContaining("closed") });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
   });
 
@@ -190,10 +191,9 @@ describe("launching", () => {
     f.world.start = async (input) => { if (input.dryRun) return { dryRun: true }; throw rpcError("handler_error", 'Provider pace meets or exceeds 1.25 for claude-code. {"reasonCode":"over_pace"}'); };
     f.due();
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "refused", reason_code: "over_pace" });
+    expect(await f.info()).toMatchObject({ state: "refused", reasonCode: "over_pace" });
     expect(f.comments().filter((text) => text.includes("refused"))).toHaveLength(1);
-    expect(f.notices()).toEqual([{ state: "sent", recipient: "thr_setter", kind: "refused" }]);
-    expect(f.to("thr_setter")).toHaveLength(1);
+    expect(f.to("thr_setter")).toEqual([expect.stringMatching(/was refused and nothing was started/)]); // one refusal notice, delivered to the setter
     expect(f.to("thr_setter")[0]).toContain("was refused and nothing was started");
     await f.sweep(); await f.sweep();
     expect(f.to("thr_setter")).toHaveLength(1);
@@ -208,7 +208,7 @@ describe("launching", () => {
     f.due();
     await f.sweep();
     // The archived setter's own parent takes the launch (and is saved as its parent) and the notice alike.
-    expect(f.row().parent_thread_id).toBe("thr_parent");
+    expect((await f.info())!.parentThreadId).toBe("thr_parent");
     expect(f.to("thr_parent")).toHaveLength(1);
     expect(f.to("thr_parent")[0]).toContain("You get this because thr_setter is archived or gone.");
     const g = fixture();
@@ -226,8 +226,8 @@ describe("launching", () => {
     f.world.start = async (input) => { if (input.dryRun) return { dryRun: true }; throw rpcError("transport_error", "request timed out"); };
     f.due();
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "unknown", error: expect.stringContaining("timed out") });
-    expect(f.notices()).toMatchObject([{ kind: "unknown", state: "sent" }]);
+    expect(await f.info()).toMatchObject({ state: "unknown", error: expect.stringContaining("timed out") });
+    expect(f.to("thr_setter")).toEqual([expect.stringMatching(/has an unknown outcome/)]);
     expect(f.comments().some((text) => text.includes("outcome unknown"))).toBe(true);
     await f.sweep(); await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(1);
@@ -236,7 +236,7 @@ describe("launching", () => {
     await g.schedule("+10m");
     g.world.start = async (input) => { if (input.dryRun) return { dryRun: true }; throw rpcError("handler_error", "HTTP 502: bad gateway"); };
     g.due(); await g.sweep();
-    expect(g.row().state).toBe("unknown");
+    expect((await g.info())!.state).toBe("unknown");
   });
 
   it("does not double the period when the error already ends with one", async () => {
@@ -245,7 +245,7 @@ describe("launching", () => {
     f.world.start = async (input) => { if (input.dryRun) return { dryRun: true }; throw rpcError("handler_error", "HTTP 409: This project checkout has no usable git branch."); };
     f.due();
     await f.sweep();
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
     const [text] = f.to("thr_setter");
     expect(text).toContain("unknown outcome: HTTP 409: This project checkout has no usable git branch. A session may exist");
     expect(text).not.toContain("..");
@@ -267,10 +267,10 @@ describe("launching", () => {
     let fail = true;
     f.harness.sdk.stub("threads.get", async (args: { threadId: string }) => { if (fail && args.threadId === "thr_launched") throw new Error("not ready"); return real(args); });
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "launched", attached: 0 });
+    expect(f.start()).toMatchObject({ state: "launched", attached: false });
     fail = false;
     await f.sweep();
-    expect(f.row().attached).toBe(1);
+    expect(f.start()!.attached).toBe(true);
     expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_launched")).toBe(true);
   });
 });
@@ -282,11 +282,11 @@ describe("the launch policy at launch time", () => {
     f.due(new Date(Date.now() - MINUTE).toISOString());
     f.world.configFail = true;
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "scheduled", policy_error: expect.stringContaining("could not read") });
+    expect(await f.info()).toMatchObject({ state: "scheduled", policyError: expect.stringContaining("could not read") });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
     f.world.configFail = false;
     await f.sweep();
-    expect(f.row().state).toBe("launched");
+    expect((await f.info())!.state).toBe("launched");
   });
 
   it("gives up with a refusal when the policy is still unreadable 30 minutes after the start time", async () => {
@@ -295,8 +295,8 @@ describe("the launch policy at launch time", () => {
     f.due(new Date(Date.now() - POLICY_GIVE_UP_MS - MINUTE).toISOString());
     f.world.configFail = true;
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "refused", error: expect.stringContaining("unreadable") });
-    expect(f.notices()).toHaveLength(1);
+    expect(await f.info()).toMatchObject({ state: "refused", error: expect.stringContaining("unreadable") });
+    expect(f.to("thr_setter")).toEqual([expect.stringMatching(/was refused and nothing was started/)]);
   });
 
   it("refuses, spawning nothing, when the project turned Spawn Gate on after a preset schedule, or off after a gate schedule", async () => {
@@ -305,13 +305,13 @@ describe("the launch policy at launch time", () => {
     await f.schedule("+10m", f.viaPreset);
     f.world.installed = true;
     f.due(); await f.sweep();
-    expect(f.row()).toMatchObject({ state: "refused", error: expect.stringContaining("launch policy changed") });
+    expect(await f.info()).toMatchObject({ state: "refused", error: expect.stringContaining("launch policy changed") });
     expect(f.world.spawned).toHaveLength(0);
     const g = fixture();
     await g.schedule("+10m", g.gate);
     g.world.method = "instruction";
     g.due(); await g.sweep();
-    expect(g.row().state).toBe("refused");
+    expect((await g.info())!.state).toBe("refused");
     expect(g.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
   });
 });
@@ -323,7 +323,7 @@ describe("restart and crash safety", () => {
     expect(recoverScheduledStarts(f.db)).toBe(0);
     f.due();
     await f.sweep();
-    expect(f.row().state).toBe("launched");
+    expect((await f.info())!.state).toBe("launched");
   });
 
   it("turns a launching row into unknown at startup and never relaunches it", async () => {
@@ -331,13 +331,13 @@ describe("restart and crash safety", () => {
     await f.schedule("+10m");
     f.due();
     claimDue(f.db, new Date().toISOString());
-    expect(f.row().state).toBe("launching");
+    expect((await f.info())!.state).toBe("launching");
     expect(recoverScheduledStarts(f.db)).toBe(1);
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
     await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    expect(f.row().state).toBe("unknown");
-    expect(f.notices()).toMatchObject([{ kind: "unknown" }]);
+    expect((await f.info())!.state).toBe("unknown");
+    expect(f.to("thr_setter")).toEqual([expect.stringMatching(/has an unknown outcome/)]);
   });
 
   it("reconciles a preset start by its marker: exactly one child, and two concurrent starts each find only their own", async () => {
@@ -349,16 +349,16 @@ describe("restart and crash safety", () => {
     f.due(undefined, f.task.id); f.due(undefined, other.id);
     claimDue(f.db, new Date().toISOString()); claimDue(f.db, new Date().toISOString());
     recoverScheduledStarts(f.db);
-    const mine = f.row(f.task.id), theirs = f.row(other.id);
+    const mine = f.start(f.task.id)!, theirs = f.start(other.id)!;
     expect([mine.state, theirs.state]).toEqual(["unknown", "unknown"]);
     const created = Date.now();
     f.world.children.push({ id: "thr_mine", parentThreadId: "thr_setter", createdAt: created }, { id: "thr_theirs", parentThreadId: "thr_setter", createdAt: created }, { id: "thr_unrelated", parentThreadId: "thr_setter", createdAt: created });
-    f.threads.dispatch(`Seed ${markerOf(mine.launch_id)}`, "thr_mine");
-    f.threads.dispatch(`Seed ${markerOf(theirs.launch_id)}`, "thr_theirs");
+    f.threads.dispatch(`Seed ${markerOf(mine.launchId!)}`, "thr_mine");
+    f.threads.dispatch(`Seed ${markerOf(theirs.launchId!)}`, "thr_theirs");
     f.threads.dispatch("An unrelated first prompt", "thr_unrelated");
     await f.sweep();
-    expect(f.row(f.task.id)).toMatchObject({ state: "launched", thread_id: "thr_mine" });
-    expect(f.row(other.id)).toMatchObject({ state: "launched", thread_id: "thr_theirs" });
+    expect(await f.info(f.task.id)).toMatchObject({ state: "launched", threadId: "thr_mine" });
+    expect(await f.info(other.id)).toMatchObject({ state: "launched", threadId: "thr_theirs" });
     expect(f.events(f.task.id)).toContain("reconciled");
     expect(f.store.tasks.listTaskThreads(f.task.id).some((link) => link.threadId === "thr_mine")).toBe(true);
   });
@@ -367,7 +367,7 @@ describe("restart and crash safety", () => {
     const f = fixture();
     f.world.installed = false;
     await f.schedule("+10m", f.viaPreset);
-    expect(f.row().parent_thread_id).toBe("thr_setter");
+    expect((await f.info())!.parentThreadId).toBe("thr_setter");
     // The setter is archived before the launch: the session goes under its live parent.
     f.threads.threads.set("thr_setter", { archived: true, parent: "thr_parent" });
     f.world.spawnLoseResponse = true;
@@ -375,13 +375,13 @@ describe("restart and crash safety", () => {
     await f.sweep();
     expect(f.world.spawned).toHaveLength(1);
     expect(f.world.spawned[0]!.parentThreadId).toBe("thr_parent");
-    expect(f.row()).toMatchObject({ state: "unknown", parent_thread_id: "thr_parent" });
+    expect(await f.info()).toMatchObject({ state: "unknown", parentThreadId: "thr_parent" });
     // The spawned session exists under that parent, carrying the marker in its first prompt.
     f.world.children.push({ id: "thr_spawned_1", parentThreadId: "thr_parent", createdAt: Date.now() });
     f.threads.dispatch(f.world.spawned[0]!.prompt, "thr_spawned_1");
     expect(recoverScheduledStarts(f.db)).toBe(0);
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_spawned_1", attached: 1 });
+    expect(f.start()).toMatchObject({ state: "launched", threadId: "thr_spawned_1", attached: true });
     expect(f.events()).toContain("reconciled");
   });
 
@@ -392,7 +392,7 @@ describe("restart and crash safety", () => {
     f.due();
     await f.sweep();
     expect(f.world.starts.filter((call) => !call.dryRun).map((call) => call.parentThreadId)).toEqual(["thr_parent"]);
-    expect(f.row()).toMatchObject({ state: "launched", parent_thread_id: "thr_parent" });
+    expect(await f.info()).toMatchObject({ state: "launched", parentThreadId: "thr_parent" });
   });
 
   it("leaves a Spawn Gate start unknown: no marker, nothing is guessed from threads", async () => {
@@ -403,7 +403,7 @@ describe("restart and crash safety", () => {
     recoverScheduledStarts(f.db);
     f.world.children.push({ id: "thr_maybe", parentThreadId: "thr_setter", createdAt: Date.now() });
     await f.sweep();
-    expect(f.row().state).toBe("unknown");
+    expect((await f.info())!.state).toBe("unknown");
   });
 
   it("resolves an unknown start by hand and blocks a new schedule until then", async () => {
@@ -415,7 +415,7 @@ describe("restart and crash safety", () => {
     await expect(f.schedule()).rejects.toThrow(/resolve the previous start first/);
     await expect(f.call("resolveScheduledStart", { taskId: f.task.id, notLaunched: true, actor: "thr_stranger" })).rejects.toThrow(/Only the setter/);
     await f.call("resolveScheduledStart", { taskId: f.task.id, launchedThreadId: "thr_found", actor: "thr_setter" });
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_found", attached: 1 });
+    expect(f.start()).toMatchObject({ state: "launched", threadId: "thr_found", attached: true });
     expect(f.events()).toContain("resolved");
     // Not-launched frees the card for a new schedule.
     const g = fixture();
@@ -434,7 +434,7 @@ describe("cancel and change against the claim", () => {
     expect(claimed?.state).toBe("launching");
     await expect(f.call("cancelScheduledStart", { taskId: f.task.id, actor: "thr_setter" })).rejects.toThrow(/already in progress; cancel is no longer possible/);
     await expect(f.call("changeScheduledStart", { taskId: f.task.id, at: "+1h", actor: "thr_setter" })).rejects.toThrow(/already in progress; change is no longer possible/);
-    expect(f.row().state).toBe("launching");
+    expect((await f.info())!.state).toBe("launching");
   });
 
   it("finds nothing to claim when the cancel or the change committed first, and calls no RPC", async () => {
@@ -463,9 +463,13 @@ describe("recording and permissions", () => {
     const before = { logs: logs(), comments: f.comments("%").length };
     f.db.exec("CREATE TRIGGER boom BEFORE INSERT ON scheduled_start_notices BEGIN SELECT RAISE(ABORT, 'injected'); END");
     expect(() => recordOutcome(f.db, claimed.id, "launching", { state: "refused", error: "nope" })).toThrow(/injected/);
-    expect(f.row().state).toBe("launching");
+    expect((await f.info())!.state).toBe("launching");
     expect({ logs: logs(), comments: f.comments("%").length }).toEqual(before);
-    expect(f.notices()).toHaveLength(0);
+    // The notice insert is what failed: nothing was left behind for a sweep to deliver.
+    f.db.exec("DROP TRIGGER boom");
+    await f.sweep();
+    expect(f.to("thr_setter")).toEqual([]);
+    expect((await f.info())!.state).toBe("launching");
   });
 
   it("lets the setter, the manager and the owner change and cancel, and refuses a stranger", async () => {
@@ -476,7 +480,7 @@ describe("recording and permissions", () => {
     await f.call("changeScheduledStart", { taskId: f.task.id, at: "+1h", actor: MANAGER });
     await f.call("changeScheduledStart", { taskId: f.task.id, at: "+2h", actor: "owner" });
     await f.call("cancelScheduledStart", { taskId: f.task.id, actor: "thr_setter" });
-    expect(f.row().state).toBe("canceled");
+    expect(f.start()!.state).toBe("canceled");
   });
 
   it("exposes the start in the card meta and the log RPC", async () => {

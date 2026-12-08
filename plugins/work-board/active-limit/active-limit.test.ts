@@ -35,7 +35,12 @@ const withLead = (f: F, title: string, status: "in_progress" | "in_review" | "in
 };
 const keys = (f: F, facts?: Map<string, CardWork>, verified = true) => computeOccupancy(f.db, f.tracker.id, facts, verified).holders.map((holder) => holder.key);
 const idle = (): CardWork => ({ working: false, interaction: false, inactive: new Set(), complete: true });
+/** The start-queue reminders the manager was actually sent. */
+const startReminders = (f: F) => f.threads.requests.filter((request: { threadId: string; text: string }) => request.threadId === MANAGER && /start queue/.test(request.text)).length;
 const audit = (f: F) => listAudit(f.db, f.tracker.id, 100).reverse();
+/** What the owner sees for a card in the active-card limit view: a launch still held (`reserved` or `unknown`) shows as a reservation; a settled one (attached to its session or released) does not. */
+const holder = async (f: F, task: { id: string }) => (await f.call("getActiveCardLimit", { projectId: f.tracker.id })).holders.find((entry: { taskId: string }) => entry.taskId === task.id);
+const reservation = async (f: F, task: { id: string }) => { const entry = await holder(f, task); return entry?.reservation ? { state: entry.reservation as string, id: entry.reservationId as string } : null; };
 describe("what holds a slot", () => {
   it("is off without a limit and counts an idle available lead", () => {
     const f = fixture();
@@ -212,8 +217,8 @@ describe("Spawn Gate and the latest gate checks", () => {
     await f.schedule("+10m", f.gate);
     f.due();
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "scheduled" });
-    expect(f.row().attempted_at).toBeNull();
+    expect(await f.info()).toMatchObject({ state: "scheduled" });
+    expect(f.start()!.attemptedAt).toBeNull();
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
     // Turning it off frees them.
     expect(await f.call("updateActiveCardLimit", { projectId: f.tracker.id, limit: null, expectedRevision: 1 })).toMatchObject({ status: "saved" });
@@ -239,7 +244,8 @@ describe("Spawn Gate and the latest gate checks", () => {
     f.harness.sdk.stub("threads.list", async () => { f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" }); return []; });
     f.threads.threads.set("thr_target", {});
     await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_target" })).rejects.toThrow(/Overview approval is required/);
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual([{ state: "released" }]);
+    expect(await holder(f, card)).toBeUndefined();
+    expect(await f.call("getActiveCardLimit", { projectId: f.tracker.id })).toMatchObject({ count: 0, pending: 0, holders: [] });
     expect(computeOccupancy(f.db, f.tracker.id).count).toBe(0);
   });
 });
@@ -311,7 +317,7 @@ describe("starts at the limit", () => {
     await expect(f.call("startNow", { taskId: next.id, launch: f.viaAgent, actor: "owner" })).rejects.toThrow(new RegExp(`^project_active_card_limit: ${next.key} cannot take a new active-card slot: 1 of 1 .*queue add ${next.key} --start`));
     await settle();
     expect(f.world.spawned).toHaveLength(0);
-    expect(f.rows().filter((row) => row.task_id === next.id)).toHaveLength(0);
+    expect(f.start(next.id)).toBeUndefined();
     expect(audit(f).find((entry) => entry.outcome === "refused")).toMatchObject({ taskKey: next.key, occupancy: 1, limit: 1, path: "manual start" });
     // The card already holding the slot starts through the same path.
     await f.call("startNow", { taskId: held.task.id, launch: f.viaAgent, actor: "owner" });
@@ -335,15 +341,15 @@ describe("starts at the limit", () => {
     f.due();
     await f.sweep();
     await f.sweep();
-    expect(f.row()).toMatchObject({ state: "scheduled" });
-    expect(f.row().attempted_at).toBeNull();
-    expect(f.row().policy_error).toMatch(/^project_active_card_limit:/);
+    expect(await f.info()).toMatchObject({ state: "scheduled" });
+    expect(f.start()!.attemptedAt).toBeNull();
+    expect((await f.info())!.policyError).toMatch(/^project_active_card_limit:/);
     expect(f.world.spawned).toHaveLength(0);
     expect(audit(f).filter((entry) => entry.outcome === "held")).toHaveLength(1);
     await setLimit(f, 2);
     await f.sweep();
     expect(f.world.spawned).toHaveLength(1);
-    expect(f.row()).toMatchObject({ state: "launched" });
+    expect(await f.info()).toMatchObject({ state: "launched" });
     expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
   });
 
@@ -355,21 +361,21 @@ describe("starts at the limit", () => {
     f.world.spawnFail = Object.assign(new Error("host unavailable"), { code: "host_unavailable" });
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
     // A plain failure may have started something: the slot stays held, as unknown.
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ state: "unknown" });
+    expect(await reservation(f, card)).toMatchObject({ state: "unknown" });
     await expect(f.call("delegate", { taskId: other.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_limit:/);
     // The owner resolves the unknown outcome, and the next launch goes through and replaces the reservation by its session.
-    const id = (f.db.prepare("SELECT id FROM active_card_reservations WHERE task_id=?").get(card.id) as { id: string }).id;
+    const id = (await reservation(f, card))!.id;
     // A stale or foreign action never frees a start: another card's id and a launch still in flight are refused; only the exact unknown one is released.
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: other.id, reservationId: id })).rejects.toThrow(/not on this card/);
     f.db.prepare("UPDATE active_card_reservations SET state='reserved' WHERE id=?").run(id);
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/still in flight/);
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE id=?").get(id)).toEqual({ state: "reserved" });
+    expect(await reservation(f, card)).toEqual({ state: "reserved", id });
     f.db.prepare("UPDATE active_card_reservations SET state='unknown' WHERE id=?").run(id);
     await f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id });
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: id })).rejects.toThrow(/already released/);
     f.world.spawnFail = undefined;
     await f.call("delegate", { taskId: other.id, presetId: f.preset.id });
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(other.id)).toEqual({ state: "attached" });
+    expect(await reservation(f, other)).toBeNull();
     // The session now exists: its working link, not the reservation, is the hold, so the slot is never counted twice.
     f.db.prepare("UPDATE task_threads SET live_status='working' WHERE task_id=?").run(other.id);
     expect(computeOccupancy(f.db, f.tracker.id).holders).toMatchObject([{ key: other.key, reasons: ["work"] }]);
@@ -381,12 +387,12 @@ describe("starts at the limit", () => {
     const card = f.card("Retried", "todo");
     f.world.spawnLoseResponse = true;
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
-    const before = f.db.prepare("SELECT id, state, thread_id, updated_at FROM active_card_reservations WHERE task_id=?").all(card.id);
-    expect(before).toMatchObject([{ state: "unknown", thread_id: null }]);
+    const before = await reservation(f, card);
+    expect(before).toMatchObject({ state: "unknown" });
     // A retry carries no attempt id: the same card and path prove nothing, so it is refused and nothing is spawned.
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow(/^project_active_card_launch_unresolved: .* of unknown outcome/);
     expect(f.world.spawned).toHaveLength(1);
-    expect(f.db.prepare("SELECT id, state, thread_id, updated_at FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual(before);
+    expect(await reservation(f, card)).toEqual(before);
     expect(computeOccupancy(f.db, f.tracker.id).count).toBe(1);
   });
 
@@ -397,14 +403,14 @@ describe("starts at the limit", () => {
     for (const id of ["thr_a", "thr_b"]) f.threads.threads.set(id, {});
     f.threads.sendMode = "throw";
     await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_a" })).rejects.toThrow();
-    const before = f.db.prepare("SELECT id, state, thread_id FROM active_card_reservations WHERE task_id=?").all(card.id);
-    expect(before).toEqual([expect.objectContaining({ state: "unknown", thread_id: "thr_a" })]);
+    const before = await reservation(f, card);
+    expect(before).toMatchObject({ state: "unknown" });
     f.threads.sendMode = "inline";
     const sends = f.threads.sends;
     await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_b" })).rejects.toThrow(/launch_unresolved/);
     expect(f.threads.sends).toBe(sends);
     expect(f.store.tasks.getTaskThreadByThreadId(card.id, "thr_b")).toBeUndefined();
-    expect(f.db.prepare("SELECT id, state, thread_id FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual(before);
+    expect(await reservation(f, card)).toEqual(before);
   });
 
   it("does not release an earlier unknown launch when a later attempt is refused by the Overview gate", async () => {
@@ -420,7 +426,7 @@ describe("starts at the limit", () => {
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
     f.store.tasks.updateProject(f.tracker.id, { requireRecapApproval: "on" });
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").all(card.id)).toEqual([{ state: "unknown" }]);
+    expect(await reservation(f, card)).toMatchObject({ state: "unknown" });
   });
 
   it("gives two concurrent fresh launches of one card a single reservation: one proceeds, the other is refused", async () => {
@@ -430,8 +436,8 @@ describe("starts at the limit", () => {
     const results = await Promise.allSettled([1, 2].map(() => f.call("delegate", { taskId: card.id, presetId: f.preset.id })));
     expect(results.map((result) => result.status).sort()).toEqual(["fulfilled", "rejected"]);
     expect(f.world.spawned).toHaveLength(1);
-    expect(f.db.prepare("SELECT count(*) AS n FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ n: 1 });
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(card.id)).toEqual({ state: "attached" });
+    expect(await reservation(f, card)).toBeNull();
+    expect(String((results.find((r) => r.status === "rejected") as PromiseRejectedResult).reason)).toMatch(/^.*project_active_card_launch_unresolved: .*still in flight/);
   });
 
   it("resolves an unknown launch only by evidence of that launch: a roleless or unrelated link never releases it", async () => {
@@ -440,14 +446,14 @@ describe("starts at the limit", () => {
     const card = f.card("Unknown", "todo");
     f.world.spawnLoseResponse = true;
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id })).rejects.toThrow();
-    const state = () => f.db.prepare("SELECT state, thread_id FROM active_card_reservations WHERE task_id=?").get(card.id);
+    const state = () => reservation(f, card);
     // The response was lost: the launch may have started a session, so it is unknown, never a confirmed no-start.
-    expect(state()).toMatchObject({ state: "unknown", thread_id: null });
+    expect(await state()).toMatchObject({ state: "unknown" });
     await sweepActiveLimits(f.bb, f.store);
     // An unrelated roleless attach of some other session, then a lead of another origin: neither is evidence.
     f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_other", presetName: "Attached", title: "o", liveStatus: "working", linkOrigin: "manual" });
     await sweepActiveLimits(f.bb, f.store);
-    expect(state()).toMatchObject({ state: "unknown", thread_id: null });
+    expect(await state()).toMatchObject({ state: "unknown" });
     expect(computeOccupancy(f.db, f.tracker.id).holders.map((holder) => holder.reasons).flat()).toContain("reservation");
   });
 
@@ -458,22 +464,22 @@ describe("starts at the limit", () => {
     f.threads.threads.set("thr_target", {});
     f.threads.sendMode = "throw";
     await expect(f.call("delegateToThread", { taskId: card.id, threadId: "thr_target" })).rejects.toThrow();
-    const row = () => f.db.prepare("SELECT state, thread_id FROM active_card_reservations WHERE task_id=?").get(card.id);
-    expect(row()).toEqual({ state: "unknown", thread_id: "thr_target" });
+    const row = () => reservation(f, card);
+    expect(await row()).toMatchObject({ state: "unknown" });
     // A manual attach of the same session is a reference, not this dispatch.
     f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: "thr_target", presetName: "Attached", title: "t", liveStatus: "idle", linkOrigin: "manual" });
     await sweepActiveLimits(f.bb, f.store);
-    expect(row()).toMatchObject({ state: "unknown" });
+    expect(await row()).toMatchObject({ state: "unknown" });
     f.db.prepare("UPDATE task_threads SET link_origin='delegate_existing' WHERE task_id=?").run(card.id);
     await sweepActiveLimits(f.bb, f.store);
-    expect(row()).toMatchObject({ state: "attached" });
+    expect(await row()).toBeNull();
     const other = f.card("Gone", "todo");
     f.threads.threads.set("thr_gone", {});
     await expect(f.call("delegateToThread", { taskId: other.id, threadId: "thr_gone" })).rejects.toThrow();
     f.db.prepare("UPDATE active_card_reservations SET state='unknown' WHERE task_id=?").run(other.id);
     f.threads.threads.set("thr_gone", { archived: true });
     await sweepActiveLimits(f.bb, f.store);
-    expect(f.db.prepare("SELECT state FROM active_card_reservations WHERE task_id=?").get(other.id)).toEqual({ state: "released" });
+    expect(await holder(f, other)).toBeUndefined();
   });
 
   it("refuses an attach with a role that starts work, but not a roleless reference or a session that already exists in Spawn Gate's attach", async () => {
@@ -521,7 +527,7 @@ describe("the start queue", () => {
     // The queue display, the reminder sweep and a role promotion all decide on the same host facts as occupancy.
     const display = (await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting.reason;
     await sweepStartQueues(f.bb, undefined, Date.now, f.store);
-    const reminders = (f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get() as { n: number }).n;
+    const reminders = startReminders(f);
     const promotion = await f.call("updateTaskThreadRole", { taskId: promoted.id, threadId: "thr_c", role: "lead", expected: { role: null, historicalLead: false } }).then(() => "admitted", (error: Error) => error.message);
     return { display, reminders, promotion, count: computeOccupancy(f.db, f.tracker.id, undefined, true).count };
   };
@@ -551,13 +557,13 @@ describe("the start queue", () => {
     expect(await reason()).toBe("project_limit");
     await sweepStartQueues(f.bb);
     await sweepStartQueues(f.bb);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get()).toEqual({ n: 0 });
+    expect(startReminders(f)).toBe(0);
     expect(audit(f).filter((entry) => entry.outcome === "held" && entry.taskKey === head.key)).toHaveLength(1);
     f.store.tasks.updateTask(held.task.id, { status: "done" });
     expect(await reason()).toBe("capacity_full");
     machine(0);
     await sweepStartQueues(f.bb);
-    expect(f.db.prepare("SELECT count(*) AS n FROM task_start_reminders").get()).toEqual({ n: 1 });
+    expect(startReminders(f)).toBe(1);
     expect(audit(f).map((entry) => entry.outcome)).toContain("resumed");
   });
 });

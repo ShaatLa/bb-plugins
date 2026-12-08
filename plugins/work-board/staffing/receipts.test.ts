@@ -4,7 +4,9 @@ import { supersedeForScope } from "./store";
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 const states = (f: ReturnType<typeof fixture>) => f.attempts().map((attempt) => attempt.state);
-const launches = (f: ReturnType<typeof fixture>) => f.db.prepare<[], any>("SELECT attempt_id, thread_id, attachment FROM staffing_launches ORDER BY rowid").all();
+/** The started sessions the Staffing tab lists for the card: one per role that has a launch. */
+const launches = (f: ReturnType<typeof fixture>) => f.service.view(f.task.id).rounds.flatMap((round) => round.roles).flatMap((role) => role.launch ? [{ attempt_id: role.launch.attemptId, thread_id: role.launch.threadId, attachment: role.launch.attachment }] : []);
+const roleStates = (f: ReturnType<typeof fixture>) => f.service.view(f.task.id).rounds.flatMap((round) => round.roles).map((role) => role.state);
 const lost = () => { throw rpcError("transport_error", "lost"); };
 
 /** An agreed role whose start answer is lost: the attempt is in progress and Spawn Gate may or may not know it. */
@@ -95,7 +97,7 @@ describe("settlement re-reads the attempt and checks the answer", () => {
     expect(launches(f)).toEqual([{ attempt_id: attempt.attempt_id, thread_id: "thr_first", attachment: "confirmed" }]);
     f.service.settleOutcome(attempt.attempt_id, started("thr_second"));
     expect(launches(f).map((row) => row.thread_id)).toEqual(["thr_first"]);
-    expect(f.db.prepare<[], any>("SELECT thread_id FROM staffing_attempts").get()).toEqual({ thread_id: "thr_first" });
+    expect(f.attempts().map((row) => row.thread_id)).toEqual(["thr_first"]);
     await f.sweep();
     expect(f.sentTo(f.MANAGER).filter((text) => /second child/.test(text))).toHaveLength(1);
   });
@@ -139,7 +141,7 @@ describe("settlement re-reads the attempt and checks the answer", () => {
     await f.sweep();
     expect(states(f)).toEqual(["started"]);
     expect(launches(f)).toHaveLength(1);
-    expect(f.db.prepare("SELECT state FROM staffing_roles").all()).toEqual([{ state: "started" }]);
+    expect(roleStates(f)).toEqual(["started"]);
     // A new round for the same role cannot start a second child while the first is not attached.
     f.world.answer = undefined;
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "executor", reason: "Again" }] });

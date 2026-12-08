@@ -18,10 +18,11 @@ const host = (f: Fixture, states: Record<string, "archived" | "missing" | "error
     return { id: threadId, status: "idle", archivedAt: states[threadId] === "archived" ? 1 : null, deletedAt: null, parentThreadId: null, projectId: "proj_example", title: "t" } as never;
   });
 const role = async (f: Fixture) => (await f.call("getStaffing", { taskId: f.task.id }) as StaffingView).rounds[0]!.roles[0]!;
-const roundRevision = (f: Fixture) => f.db.prepare<[], { revision: number }>("SELECT revision FROM staffing_rounds WHERE state='open'").get()!.revision;
+const openRound = (f: Fixture) => f.service.view(f.task.id).rounds.find((round) => round.state === "open")!;
+const roundRevision = (f: Fixture) => openRound(f).revision;
 const detach = (f: Fixture, thread: string) => f.db.prepare("DELETE FROM task_threads WHERE thread_id=?").run(thread);
 /** Attempts of the open round only: a start of an earlier round is not the new launch. */
-const newAttempts = (f: Fixture) => f.attempts().filter((attempt) => attempt.round_id === f.db.prepare<[], { id: string }>("SELECT id FROM staffing_rounds WHERE state='open'").get()!.id);
+const newAttempts = (f: Fixture) => openRound(f).roles.flatMap((role) => role.attempts);
 const noticeStates = (f: Fixture) => f.db.prepare<[], { state: string }>("SELECT state FROM staffing_notices WHERE kind='holder_variant' ORDER BY created_at").all().map((row) => row.state);
 const states = (f: Fixture) => f.attempts().map((attempt) => attempt.state);
 const retry = (f: Fixture, caller = LEAD) => f.act(caller, { action: "retry", key: f.task.key, role: "executor", reason: REASON });

@@ -16,7 +16,7 @@ afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispos
 type Db = Fixture["db"];
 const rows = (db: Db) => db.prepare<[], Record<string, any>>("SELECT * FROM checks_notice_attempts ORDER BY started_at, rowid").all();
 const ticks = (db: Db) => db.prepare<[], Record<string, any>>("SELECT * FROM checks_ticks ORDER BY at, rowid").all();
-const pending = (f: Fixture) => f.delivery()?.report_id as string | null;
+const pending = (f: Fixture) => f.status().pending?.reportId ?? null;
 const coded = (code: string, status: number) => Object.assign(new Error(code), { code, status });
 const archive = (f: Fixture) => f.threads.threads.set(MANAGER, { archived: true });
 const recover = (f: Fixture) => f.threads.threads.set(MANAGER, {});
@@ -31,7 +31,7 @@ const unknownReport = async (f: Fixture) => {
   f.threads.sendMode = "throw"; f.threads.sendError = undefined;
   await f.tick();
   await f.tick();
-  expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+  expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
   f.threads.sendMode = "queue";
 };
 /** A service restart: the old runner stops, a new one reads the same database. */
@@ -129,7 +129,7 @@ describe("immediate success", () => {
     expect([last.delivered, last.notices]).toEqual([1, 1]);
     expect(f.state().lastFailure).toEqual(expect.objectContaining({ fingerprint: expect.any(String) }));
     expect("manager" in f.state().lastFailure).toBe(mode !== "unset");
-    expect(f.state()).toMatchObject({ deliveryError: null, receipt: { mode: "notice" } });
+    expect(f.status()).toMatchObject({ deliveryError: null, lastDelivery: { receipt: { mode: "notice" } } });
   });
 
   it("counts per tick: the failed delivery on its staged tick, the notice on the tick that accepts it", async () => {
@@ -165,9 +165,9 @@ describe("crash and lost reply", () => {
   it("replays a row stopped before its first call, and the reply that creates the item is accepted at once", async () => {
     const f = await make();
     await stagePending(f);
-    const staged = f.delivery()!;
+    const staged = f.status().pending!;
     f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
-      .run("att_example", f.tracker.id, staged.report_id, staged.pending_tick, BB_PROJECT, MANAGER, new Date().toISOString());
+      .run("att_example", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, MANAGER, new Date().toISOString());
     recover(f);
     expect(f.control.hub.calls).toHaveLength(0);
     await f.tick();
@@ -211,7 +211,7 @@ describe("crash and lost reply", () => {
     expect(rows(f.db)).toMatchObject([{ outcome: "sending", notice_id: null }]);
     expect(pending(f)).toBeTruthy();
     expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null });
-    expect(f.state().receipt).toBeUndefined();
+    expect(f.status().lastDelivery?.receipt ?? null).toBeNull();
     f.control.hub.after = undefined;
     await f.tick();
     expect(rows(f.db)).toMatchObject([{ outcome: "accepted", notice_id: "ans_example1" }]);
@@ -233,7 +233,6 @@ describe("crash and lost reply", () => {
     expect(after.lastFailure).toBeUndefined(); // the quiet run before it ended the earlier episode, and the failed acceptance recorded nothing
     expect([after.deliveredTo, after.deliveredReportId, after.deliveredTickId, after.deliveredAt]).toEqual([prior.deliveredTo, prior.deliveredReportId, prior.deliveredTickId, prior.deliveredAt]);
     expect(f.db.prepare("SELECT committed, pending_snapshot FROM checks_delivery").get()).toEqual({ committed: null, pending_snapshot: null });
-    expect(ticks(f.db).at(-1)).toMatchObject({ delivered: 0, notices: 0 });
     expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 1, notices: 0 });
     expect(rows(f.db)).toMatchObject([{ outcome: "sending" }]);
     expect(f.control.hub.items.size).toBe(1);
@@ -247,7 +246,7 @@ describe("crash and lost reply", () => {
     expect(f.control.hub.items.size).toBe(1);
     expect(f.threads.sends).toBe(1); // only the first report ever reached the manager
     expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null });
-    expect(f.state()).toMatchObject({ receipt: { mode: "notice" }, deliveredTo: "agent-hub", deliveryError: null });
+    expect(f.status()).toMatchObject({ lastDelivery: { receipt: { mode: "notice" }, to: "agent-hub" }, deliveryError: null });
     expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 2, notices: 1 });
   });
 
@@ -258,12 +257,12 @@ describe("crash and lost reply", () => {
     await expect(f.tick()).rejects.toThrow(/insert failed/);
     expect(rows(f.db)).toHaveLength(0);
     expect(f.control.hub.calls).toHaveLength(0);
-    expect(f.state().fallbackReason ?? null).toBeNull();
-    expect(f.state().managerError ?? null).toBeNull();
+    expect(f.status().fallbackReason).toBeNull();
+    expect(f.status().managerError).toBeNull();
     f.db.exec("DROP TRIGGER block_insert");
     await f.tick();
     expect(rows(f.db)).toMatchObject([{ outcome: "accepted" }]);
-    expect(f.state().fallbackReason).toBeTruthy();
+    expect(f.status().fallbackReason).toBeTruthy();
   });
 
   it("counts every delivery of a tick: one recovered notice and a second report staged and accepted on the same tick", async () => {
@@ -312,7 +311,6 @@ describe("replays that prove nothing", () => {
     expect(ticks(next.db)[0]).toMatchObject({ delivery_unknown: 1, delivery_failed: 0 });
     expect(f.pushes).toHaveLength(1);
     // The terminal diagnostic is saved with the outcome, not after it.
-    expect(JSON.parse((next.db.prepare("SELECT value FROM checks_state").get() as { value: string }).value).deliveryError).toContain("Agent Hub may already have it");
     expect(next.service.status(f.tracker.id)).toMatchObject({ awaitingRetry: true, blocked: expect.stringContaining("Retry"), deliveryError: expect.stringContaining("Agent Hub may already have it") });
     await next.tick(); // an unknown row is replayed as late evidence: nothing is counted or pushed again
     expect(f.control.hub.calls.length - calls).toBe(2);
@@ -326,7 +324,7 @@ describe("replays that prove nothing", () => {
     expect(f.threads.sends).toBe(1);
     expect(f.threads.text(f.threads.rows[0]!)).toContain("Check failed");
     expect(next.db.prepare("SELECT report_id FROM checks_delivery").get()).toEqual({ report_id: null });
-    expect(next.db.prepare("SELECT outcome FROM checks_attempts").all()).toEqual([{ outcome: "queued" }]);
+    expect(next.service.status(f.tracker.id)).toMatchObject({ lastDelivery: { receipt: { mode: "queued" } } });
   });
 
   it("keeps the row sending, uncounted and unpushed when the terminal state save fails, then ends as unknown once", async () => {
@@ -341,13 +339,13 @@ describe("replays that prove nothing", () => {
     expect(rows(f.db)).toMatchObject([{ outcome: "sending", passes: 4 }]);
     expect(ticks(f.db).reduce((sum, t) => sum + t.delivery_unknown, 0)).toBe(0);
     expect(f.pushes).toHaveLength(0);
-    expect(f.state().deliveryError ?? "").not.toContain("Agent Hub may already have it");
+    expect(f.status().deliveryError ?? "").not.toContain("Agent Hub may already have it");
     f.db.exec("DROP TRIGGER block_terminal");
     await f.tick();
     expect(rows(f.db)).toMatchObject([{ outcome: "unknown", passes: 5 }]);
     expect(ticks(f.db).reduce((sum, t) => sum + t.delivery_unknown, 0)).toBe(1);
     expect(f.pushes).toHaveLength(1);
-    expect(f.state().deliveryError).toContain("Agent Hub may already have it");
+    expect(f.status().deliveryError).toContain("Agent Hub may already have it");
   });
 
   it("applies the pass bound and the span bound independently", async () => {
@@ -466,13 +464,13 @@ describe("the manager route stays untouched", () => {
     f.threads.sendMode = "inline"; f.threads.acceptInline = false;
     await f.tick();
     await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "sending" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "sending" });
     expect(rows(f.db)).toHaveLength(0);
     const g = await make();
     g.threads.sendMode = "throw"; g.threads.sendError = undefined;
     await g.tick();
     await g.tick();
-    expect(g.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(g.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
     expect(rows(g.db)).toHaveLength(0);
     expect(f.control.hub.calls).toHaveLength(0);
     expect(g.control.hub.calls).toHaveLength(0);
@@ -506,7 +504,6 @@ describe("late manager evidence and a notice", () => {
     expect(rows(f.db)).toMatchObject([{ outcome: "sending" }]);
     land(f, first);
     await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
     expect(rows(f.db)).toMatchObject([{ outcome: "superseded" }]);
     expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null }); // a failed run has no candidate to promote
     expect(f.service.status(f.tracker.id)).toMatchObject({ lastDelivery: { receipt: { mode: "queued" } }, stats: { deliveries: 1, notices: 0 } });
@@ -527,7 +524,7 @@ describe("reset and status", () => {
     await f.service.setEnabled(f.tracker.id, false);
     f.service.reset(f.tracker.id);
     expect(rows(f.db)).toHaveLength(0);
-    expect(f.attempts()).toHaveLength(0);
+    expect(f.attempts()).toHaveLength(0); // reset deletes the stored attempts: the table is the subject
   });
 
   it("serves a notice receipt and a legacy manager receipt through the status schema, the JSON and the text of the CLI", async () => {

@@ -181,8 +181,7 @@ function TaskCard({
     <div
       ref={cardRef}
       data-task-key={task.key}
-      aria-current={highlighted ? "true" : undefined}
-      data-state={isWaitingOnOwner ? "warning" : undefined}
+      data-state={[isWaitingOnOwner && "warning", highlighted && "highlighted"].filter(Boolean).join(" ") || undefined}
       title={task.title}
       onPointerDown={onPointerDown}
       onClick={onClick}

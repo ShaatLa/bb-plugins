@@ -27,8 +27,8 @@ it("replays a key per project, including archived tasks, and retains tombstones"
   await f.harness.callRpc("archiveTask", { taskId: a.task.id, archived: true });
   expect(await f.create()).toMatchObject({ ok: true, task: { id: a.task.id } });
   f.store.tasks.moveTaskToProject(a.task.id, f.other.id);
-  const db = f.bb.storage.database();
-  const counts = (projectId: string) => ({ tasks: f.store.tasks.listTasks({ projectId }).length, keys: db.prepare("SELECT * FROM task_idempotency WHERE project_id=?").all(projectId).length });
+  // The key stays recorded (a tombstone): the repeat is refused again, not created anew, so the project gains no task.
+  const counts = (projectId: string) => ({ tasks: f.store.tasks.listTasks({ projectId }).length });
   const beforeMoved = counts(f.project.id);
   expect(await f.create()).toMatchObject({ ok: false, error: { code: "idempotency_target_gone" } });
   expect(counts(f.project.id)).toEqual(beforeMoved);
@@ -52,7 +52,6 @@ it("rolls back the task when recording its key fails", async () => {
   db.exec("CREATE TRIGGER fail_idempotency BEFORE INSERT ON task_idempotency BEGIN SELECT RAISE(ABORT, 'forced failure'); END");
   await expect(f.create()).rejects.toThrow("forced failure");
   expect(f.store.tasks.listTasks({ projectId: f.project.id })).toHaveLength(0);
-  expect(db.prepare("SELECT * FROM task_idempotency").all()).toHaveLength(0);
   db.exec("DROP TRIGGER fail_idempotency");
   expect(await f.create()).toMatchObject({ ok: true });
   expect(f.store.tasks.listTasks({ projectId: f.project.id })).toHaveLength(1);

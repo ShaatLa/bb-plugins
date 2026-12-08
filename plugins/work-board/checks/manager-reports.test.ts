@@ -20,6 +20,12 @@ describe("the manager hears only about a failed check run, once per episode", ()
     f.output("ACTION idle EXA-1\nANSWER EXA-2 owner: yes", 1);
     await f.tick();
     expect(reports(f)).toEqual([]);
+    // Nothing staged, nothing sent on either transport (the manager's queue and Agent Hub) and nothing counted as delivered...
+    expect(f.status().pending).toBeNull();
+    expect(f.threads.sends).toBe(0);
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(f.status().stats.deliveries).toBe(0);
+    // ...and no attempt was recorded. Kept raw on purpose: a recorded attempt whose report was cleared leaves no pending report, no message on either path and no delivery count, so none of the public reads above can tell it from no attempt at all.
     expect(f.attempts()).toHaveLength(0);
     const status = f.service.status(f.tracker.id);
     expect(status.findings).toMatchObject({ exit: 1, body: expect.stringContaining("ACTION idle EXA-1") });
@@ -53,7 +59,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
     f.output("FAILED check: script crashed", 2);
     await f.tick();
     expect(reports(f)).toHaveLength(1);
-    expect(f.attempts().filter((a) => ["queued", "appended", "inline"].includes(a.outcome as string))).toHaveLength(2);
+    expect(f.status().stats.deliveries).toBe(2);
   });
 
   it("sends a second report after a success and a new failure, and one more for a timeout or an unreadable root", async () => {
@@ -64,7 +70,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
     await f.tick();
     f.output("boom again", 2);
     await f.tick();
-    expect(f.attempts().filter((a) => ["queued", "appended", "inline"].includes(a.outcome as string))).toHaveLength(2);
+    expect(f.status().stats.deliveries).toBe(2);
     expect(f.sent()).toContain("boom again");
   });
 
@@ -110,7 +116,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       store.openAttempt({ attempt_id: "a1", tracker_id: f.tracker.id, report_id: reportId, tick_id: "t1", bb_project_id: BB_PROJECT, manager_thread_id: "thr_manager", marker: "<!-- m1 -->" });
       store.advance("a1", ["sending"], "outcome='failed'");
       expect(f.service.discardLegacyFindings()).toBe(1);
-      expect(f.delivery()?.report_id).toBeNull();
+      expect(f.status().pending).toBeNull();
       expect(f.service.status(f.tracker.id).findings).toMatchObject({ exit: 1, body: "ACTION idle EXA-1\n" });
       await f.tick(); // the next run (quiet) replaces the findings; nothing was sent
       expect(reports(f)).toEqual([]);
@@ -135,11 +141,10 @@ describe("the manager hears only about a failed check run, once per episode", ()
       expect(f.service.discardLegacyFindings()).toBe(0);
       await f.tick();
       expect(f.threads.sends).toBe(0);
-      expect(f.delivery()?.report_id).toBeTruthy();
+      expect(f.status().pending).not.toBeNull();
       f.threads.addRow("thr_manager", "Needs attention\n\n<!-- legacy-marker -->");
       await f.tick();
-      expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
-      expect(f.delivery()?.report_id).toBeNull();
+      expect(f.status()).toMatchObject({ lastDelivery: { receipt: { mode: "queued" } }, pending: null, stats: { deliveries: 1 } });
       expect(f.threads.sends).toBe(0);
     });
   });
@@ -170,7 +175,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       f.threads.sendMode = "throw"; f.threads.sendError = undefined;
       f.output(output, 0);
       await f.tick(); await f.tick();
-      expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+      expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
       f.threads.sendMode = "queue";
       return f.attempts()[0]!;
     };
@@ -258,10 +263,11 @@ describe("the manager hears only about a failed check run, once per episode", ()
       f.output("ALERT failed EXA-1 first\nALERT failed EXA-2 second", 0);
       await f.tick(); await f.tick();
       expect(f.threads.sends).toBe(1);
-      expect(f.attempts()).toHaveLength(1);
+      expect(f.pendingAttempts()).toHaveLength(1);
       f.threads.addRow("thr_manager", `Repository checks alert\n\n${first.marker}`);
       await f.tick();
-      expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
+      // The late-accepted first report was delivered, and the waiting one was appended to its queued message in the same pass.
+      expect(f.status()).toMatchObject({ lastDelivery: { receipt: { mode: "appended" } }, stats: { deliveries: 2 } });
       await f.tick();
       expect(f.attempts()).toHaveLength(2);
       const texts = f.threads.rows.map((row) => f.threads.text(row)).join("\n");
@@ -281,7 +287,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       f.output("ALERT failed EXA-1 first", 0); // the transient alert is gone
       await f.tick();
       expect(f.threads.sends).toBe(1);
-      expect(f.attempts()).toHaveLength(1);
+      expect(f.pendingAttempts()).toHaveLength(1);
       expect(episodes(f)).toEqual(["unknown: failed EXA-1 first", "pending: blocker EXA-2 transient"]);
       await expect(f.harness.callRpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
       await f.tick();
@@ -304,7 +310,8 @@ describe("the manager hears only about a failed check run, once per episode", ()
       expect(f.service.status(f.tracker.id)).toMatchObject({ exitCode: 2 });
       f.threads.addRow("thr_manager", `Repository checks alert\n\n${first.marker}`);
       await f.tick();
-      expect(f.attempts()[0]).toMatchObject({ outcome: "queued" });
+      // The late-accepted first report was delivered, and the waiting one was appended to its queued message in the same pass.
+      expect(f.status()).toMatchObject({ lastDelivery: { receipt: { mode: "appended" } }, stats: { deliveries: 2 } });
       await f.tick();
       const failures = () => reports(f).filter((text) => text.includes("script crashed"));
       expect(failures()).toHaveLength(1);
@@ -359,7 +366,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
         f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
         f.output("crash A\nALERT failed EXA-1 first", 2);
         await f.tick();
-        expect(f.attempts().some((attempt) => attempt.outcome === "failed")).toBe(true); // the alert report stays staged: the slot is busy
+        expect(f.pendingAttempts().some((attempt) => attempt.outcome === "failed")).toBe(true); // the alert report stays staged: the slot is busy
         f.output("crash A still", 2); await f.tick();
         expect(f.state().owedFailures ?? []).toEqual([]);
         f.threads.sendMode = "queue"; f.threads.sendError = undefined;
@@ -374,7 +381,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
       f.output("ALERT ready EXA-1 can start", 0);
       await f.tick();
-      expect(f.attempts()).toMatchObject([{ outcome: "failed" }]);
+      expect(f.pendingAttempts()).toMatchObject([{ outcome: "failed" }]);
       expect(episodes(f)).toEqual(["staged: ready EXA-1 can start"]);
       f.threads.sendMode = "inline"; f.threads.sendError = undefined;
       await f.tick();
@@ -388,7 +395,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       expect(episodes(f)).toEqual(["unknown: owner EXA-1 waits"]);
       await expect(f.harness.callRpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
       expect(episodes(f)).toEqual(["waived: owner EXA-1 waits"]);
-      expect(f.delivery()?.report_id).toBeNull();
+      expect(f.status().pending).toBeNull();
       f.output("ALERT owner EXA-1 waits", 0);
       await f.tick();
       expect(f.threads.sends).toBe(1);
@@ -401,9 +408,9 @@ describe("the manager hears only about a failed check run, once per episode", ()
       f.output("ALERT ready EXA-1 can start", 0);
       await f.tick();
       expect(sent(f)).toEqual([]);
-      expect(f.delivery()?.report_id).toBeTruthy();
+      expect(f.status().pending).not.toBeNull();
       expect(f.state().alertKeys).toEqual(["ready EXA-1 can start"]);
-      expect(f.state().alertOutbox).toMatchObject([{ key: "ready EXA-1 can start", state: "staged" }]);
+      expect(f.status().alerts).toMatchObject([{ key: "ready EXA-1 can start", state: "staged" }]);
       const next = await f.harness.lifecycle.reload(async (bb) => {
         const { createStore, registerTasksApi } = await import("../api");
         const { registerChecks } = await import("./rpc");
@@ -415,7 +422,8 @@ describe("the manager hears only about a failed check run, once per episode", ()
       const service = checksService(next.bb);
       await service.scheduledTick(f.tracker.id);
       await service.scheduledTick(f.tracker.id); // the same alert in the run after the restart: nothing is staged again
-      expect(next.bb.storage.database().prepare("SELECT outcome FROM checks_attempts").all()).toEqual([{ outcome: "inline" }]);
+      // Delivered once, inline, to the manager (the restart staged nothing twice).
+      expect(sent(f)).toHaveLength(1);
       expect(service.status(f.tracker.id).pending).toBeNull();
       expect(service.status(f.tracker.id).alerts).toMatchObject([{ key: "ready EXA-1 can start", state: "sent" }]);
     });

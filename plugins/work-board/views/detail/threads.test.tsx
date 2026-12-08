@@ -157,7 +157,6 @@ it("shows a failed thread card clearly in the task detail", async () => {
   ] }) }) });
   await slot.findByRole("button", { name: "Open thread Broken worker" });
   const card = document.querySelector('[data-thread-status="failed"]')!;
-  expect(card.getAttribute("data-thread-status")).toBe("failed");
   expect(card.textContent).toContain("Failed");
   expect(card.textContent).toContain("· failed");
 });

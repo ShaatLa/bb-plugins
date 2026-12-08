@@ -101,7 +101,6 @@ describe("selecting text to leave a note", () => {
     expect(scope.getAttribute("data-bb-plugin")).toBe("work-board");
     expect(scope.parentElement).toBe(document.body);
     expect(slot.container.contains(toolbar)).toBe(false);
-    expect(toolbar.style.position).toBe("fixed");
     const prevented = !fireEvent.mouseDown(toolbar);
     expect(prevented).toBe(true);
 

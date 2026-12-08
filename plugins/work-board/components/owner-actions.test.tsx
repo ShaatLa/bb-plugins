@@ -84,10 +84,8 @@ describe("waiting question surfaces", () => {
       expect(slot.queryByRole("button", { name: "Executor" })).toBeNull();
       expect(ownerCard.textContent).not.toContain("Waiting on you");
       await waitFor(() =>
-        expect(
-          ownerCard.matches('[data-state="warning"]') ||
-            ownerCard.querySelector('[data-state="warning"]') !== null,
-        ).toBe(true),
+        // A list row carries the state on its own "Open" button (the row's data-state belongs to its context menu); a board card carries it itself.
+        expect((surface === "list" ? ownerCard.querySelector(`button[aria-label^="Open ${owner.key}"]`) : ownerCard)?.matches('[data-state~="warning"]')).toBe(true),
       );
       fireEvent.click(slot.getByRole("button", { name: "Waiting on me" }));
       await waitFor(() =>

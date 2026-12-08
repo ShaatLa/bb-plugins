@@ -39,9 +39,8 @@ it("excludes Planning and ongoing epics from the samples", async () => {
   const end = Date.now(), start = end - 2 * 3600_000, work = start - 8 * 3600_000;
   db.prepare("UPDATE pause_log SET at=? WHERE project_id=? AND event='mode'").run(new Date(work).toISOString(), project.id);
   for (let at = work; at < end; at += 600_000) samplePauses(bb, at);
-  expect(db.prepare("SELECT in_scope FROM pause_samples WHERE task_id=? LIMIT 1").get(task.id)).toEqual({ in_scope: 0 });
-  expect(db.prepare("SELECT in_scope FROM pause_samples WHERE task_id=? LIMIT 1").get(epic.id)).toEqual({ in_scope: 0 });
   expect(store.tasks.staleStatusObservations(project.id, [task.id])[0]).toMatchObject({ inScope: false });
+  expect(store.tasks.staleStatusObservations(project.id, [epic.id])[0]).toMatchObject({ inScope: false });
   expect(store.tasks.staleStatusObservations(project.id, [progress.id])[0]).toMatchObject({ inScope: true, signals: { no_active_thread: { present: true } } });
   await harness.dispose();
 });

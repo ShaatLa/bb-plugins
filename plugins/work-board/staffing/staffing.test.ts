@@ -198,7 +198,7 @@ describe("claims", () => {
     await f.agreeOn();
     await f.sweep();
     const [attempt] = f.attempts();
-    expect(attempt.protocol).toBe(1);
+    expect(f.bindings()[0]!.protocol).toBe(1);
     await expect(f.harness.callRpc("staffing.claim.get.v2", { attemptId: attempt.attempt_id }, peer))
       .resolves.toEqual({ status: "missing" });
   });

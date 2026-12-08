@@ -12,7 +12,8 @@ const make = async (fields: Record<string, unknown> = {}) => {
 beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; checksTuning.lateSearchMs = 0; });
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); cleanTempDirs(); });
 
-const delivered = (f: Fixture) => f.attempts().filter((a) => ["queued", "appended", "inline"].includes(a.outcome as string)).length;
+/** Accepted deliveries so far, as the status counts them (at the tick that delivered each). */
+const delivered = (f: Fixture) => f.status().stats.deliveries;
 /** Runs one tick with this script output and reports how many deliveries it added. */
 const step = async (f: Fixture, text: string, code = 0, candidate: string | null = null) => {
   f.output(text, code, candidate);
@@ -56,13 +57,13 @@ describe("change detection", () => {
     f.control.remote = "file:///nonexistent/example";
     await f.tick();
     expect(f.runs()).toBe(0);
-    expect(f.state()).toMatchObject({ exitCode: 2, failureStage: "refresh", refreshFailures: 1 });
+    expect(f.status()).toMatchObject({ exitCode: 2, failureStage: "refresh", refreshFailures: 1 });
     expect(f.threads.text(f.threads.rows[0]!)).toContain("Checkout refresh failed");
     f.control.remote = f.repo.url;
     f.control.projectFail = true;
     f.db.prepare("UPDATE checks_state SET value = json_remove(value, '$.refreshRetryAt')").run();
     await f.tick();
-    expect(f.state()).toMatchObject({ failureStage: "refresh", refreshFailures: 2 });
+    expect(f.status()).toMatchObject({ failureStage: "refresh", refreshFailures: 2 });
   });
 });
 

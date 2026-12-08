@@ -133,11 +133,14 @@ export function fixture() {
   };
   const enable = () => f.call("updateStaffingSetting", { projectId: project.id, enabled: true });
   const sweep = () => service.sweep();
-  const attempts = () => db.prepare<[], any>("SELECT * FROM staffing_attempts ORDER BY rowid").all();
+  /** The attempts of the card as `getStaffing` lists them (the owner's Staffing tab), oldest first, with the snake_case names the tests use. */
+  const attempts = () => service.view(task.id).rounds.flatMap((round) => round.roles.flatMap((role) => role.attempts.map((attempt) => ({ attempt_id: attempt.attemptId, kind: attempt.kind, state: attempt.state, reason_code: attempt.reasonCode, thread_id: attempt.threadId, attachment: attempt.attachment, role: role.role, created_at: attempt.createdAt })))).sort((a, b) => a.created_at < b.created_at ? -1 : a.created_at > b.created_at ? 1 : 0);
+  /** The stored claim of each attempt (binding, protocol, expected digest, launch receipt): what Spawn Gate is later handed and must echo, kept only where those values themselves are asserted. */
+  const bindings = () => db.prepare<[], { attempt_id: string; binding: string; protocol: number; expected_digest: string | null; receipt: string | null }>("SELECT attempt_id, binding, protocol, expected_digest, receipt FROM staffing_attempts ORDER BY rowid").all();
   const events = (kind?: string) => (service.eventsOf(task.id)).filter((event) => !kind || event.kind === kind);
   const sentTo = (threadId: string) => threads.requests.filter((request) => request.threadId === threadId && /staffing|launch roles|profile/i.test(request.text)).map((request) => request.text);
   /** Ready for staffing: linked, planning on, plan approved, a lead and a planner attached, a manager configured, the setting on. */
   // The startup pass is let through first, so it cannot run in the middle of a test.
   const ready = async () => { await service.sweep(); plan(); attach(LEAD, "lead"); attach(PLANNER, "planner"); await enable(); };
-  return { ...f, world, started, service, task, project, card, attach, plan, act, ok, agreeOn, enable, sweep, attempts, events, sentTo, ready, MANAGER, vi, run: (args: string[]) => harness.runCli(args), claim: (attemptId: string, caller: Record<string, unknown> = GATE) => harness.callRpc("staffing.claim.get.v1", { attemptId }, { experimental_caller: caller } as never) as Promise<any> };
+  return { ...f, world, started, service, task, project, card, attach, plan, act, ok, agreeOn, enable, sweep, attempts, bindings, events, sentTo, ready, MANAGER, vi, run: (args: string[]) => harness.runCli(args), claim: (attemptId: string, caller: Record<string, unknown> = GATE) => harness.callRpc("staffing.claim.get.v1", { attemptId }, { experimental_caller: caller } as never) as Promise<any> };
 }

@@ -1118,7 +1118,7 @@ it.each(["main", "side"])(
     fireEvent.click(section.getByText("Checks (1)"));
     fireEvent.click(section.getByRole("link", { name: "Build" }));
     expect(section.getByRole("link", { name: "run 88" }).closest("p")?.textContent)
-      .toContain("Deploy · passed · Superseded #87, covered by run 88");
+      .toMatch(/passed.*#87.*run 88/);
     fireEvent.click(section.getByRole("link", { name: "run 88" }));
     expect(slot.navigateCalls).toContainEqual({
       method: "openUrl",

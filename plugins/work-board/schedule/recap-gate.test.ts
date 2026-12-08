@@ -39,13 +39,13 @@ describe("scheduled and immediate starts under the Overview gate", () => {
     await f.sweep();
     await f.sweep();
     expect(launches(f)).toHaveLength(0);
-    expect(f.row()).toMatchObject({ state: "scheduled", attempted_at: null });
-    expect(f.row().policy_error).toMatch(/presses Approve on Overview r1/);
+    expect(f.start()).toMatchObject({ state: "scheduled", attemptedAt: null });
+    expect((await f.info())!.policyError).toMatch(/presses Approve on Overview r1/);
     expect(f.events()).toEqual(["scheduled"]);
     g.approve();
     await f.sweep();
     expect(launches(f)).toHaveLength(1);
-    expect(f.row()).toMatchObject({ state: "launched", thread_id: "thr_launched" });
+    expect(await f.info()).toMatchObject({ state: "launched", threadId: "thr_launched" });
   });
 
   it.each(["planner", "critic", "scout", "plan-review", "impl"])("holds a preset start and leaves a %s builder start alone", async (role) => {
@@ -58,7 +58,7 @@ describe("scheduled and immediate starts under the Overview gate", () => {
     vi.setSystemTime(base + 11 * 60_000);
     await f.sweep();
     expect(f.world.spawned).toHaveLength(0);
-    expect(f.row()).toMatchObject({ state: "scheduled" });
+    expect(await f.info()).toMatchObject({ state: "scheduled" });
     const other = fixture();
     vi.useFakeTimers({ toFake: ["Date"] });
     await other.schedule("+10m", { kind: "gate", args: ["--card", "{key}", "--role", role] });
@@ -79,8 +79,8 @@ describe("scheduled and immediate starts under the Overview gate", () => {
     };
     vi.setSystemTime(base + 11 * 60_000);
     await f.sweep();
-    expect(f.row().state).toBe("scheduled");
-    expect(f.notices()).toEqual([]);
+    expect((await f.info())!.state).toBe("scheduled");
+    expect(f.to("thr_setter")).toEqual([]); // the held start tells nobody
   });
 
   it("refuses an immediate start before anything is claimed, and starts after the Approve", async () => {
@@ -88,7 +88,7 @@ describe("scheduled and immediate starts under the Overview gate", () => {
     const g = gated(f);
     g.prepare();
     await expect(f.call("startNow", { taskId: f.task.id, launch: executorGate, actor: "thr_setter" })).rejects.toThrow(/presses Approve on Overview r1/);
-    expect(f.rows()).toHaveLength(0);
+    expect(f.start()).toBeUndefined();
     expect(launches(f)).toHaveLength(0);
     g.approve();
     await f.call("startNow", { taskId: f.task.id, launch: executorGate, actor: "thr_setter" });
@@ -106,12 +106,12 @@ describe("queues under the Overview gate", () => {
     expect(executorHead(f.db, f.tracker.id, EXEC)).toBeUndefined();
     expect((await queueWaitingFor(f.bb, [card.id])).get(card.id)).toMatchObject({ reason: "recap_approval" });
     await expect(f.call("startNow", { taskId: card.id, launch: { kind: "thread" }, actor: MANAGER })).rejects.toThrow(/presses Approve on Overview r1/);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM queue_starts").get()).toEqual({ n: 0 });
     expect(f.threads.requests.filter((request) => request.threadId === EXEC)).toHaveLength(0);
     g.approve();
     expect(executorHead(f.db, f.tracker.id, EXEC)?.taskId).toBe(card.id);
-    await f.call("startNow", { taskId: card.id, launch: { kind: "thread" }, actor: MANAGER });
-    expect(f.db.prepare("SELECT state FROM queue_starts").all()).toEqual([{ state: "sent" }]);
+    expect(await f.call("startNow", { taskId: card.id, launch: { kind: "thread" }, actor: MANAGER })).toMatchObject({ queueStart: { state: "sent", threadId: EXEC } });
+    // Delivered once the Overview is approved: the request reached the executor session.
+    expect(f.threads.requests.filter((request) => request.threadId === EXEC)).toHaveLength(1);
   });
 
   it("skips a held card as the head of the start queue and says why it waits", async () => {

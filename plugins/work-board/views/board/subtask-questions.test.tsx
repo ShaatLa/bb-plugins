@@ -382,7 +382,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
   expect((await slot.findByRole("button", { name: "Waiting on me" })).getAttribute("aria-pressed")).toBe("true");
   await waitFor(() => {
     const row = slot.container.querySelector(`[data-task-key="${owner.key}"]`);
-    expect(row?.matches('[data-state="warning"]') || row?.querySelector('[data-state="warning"]') !== null).toBe(true);
+    expect(({ list: row?.querySelector(`button[aria-label^="Open ${owner.key}"]`), kanban: row })[view as "list" | "kanban"]?.matches('[data-state~="warning"]')).toBe(true);
     if (view === "list") expect(row?.getAttribute("data-state")).toBe("closed");
     expect(row?.textContent).not.toContain("Waiting on you");
     const keys = [...slot.container.querySelectorAll("[data-task-key]")].map(el => el.getAttribute("data-task-key"));
@@ -394,7 +394,7 @@ it.each([["kanban", "manual"], ["list", "manual"], ["kanban", "priority"], ["lis
       expect(keys.indexOf(owner.key)).toBeLessThan(keys.indexOf(older.key));
     }
     const newerRow = slot.container.querySelector(`[data-task-key="${newer.key}"]`);
-    expect(newerRow?.matches('[data-state="warning"]') || newerRow?.querySelector('[data-state="warning"]') !== null).toBe(true);
+    expect(({ list: newerRow?.querySelector(`button[aria-label^="Open ${newer.key}"]`), kanban: newerRow })[view as "list" | "kanban"]?.matches('[data-state~="warning"]')).toBe(true);
   });
 });
 

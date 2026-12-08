@@ -187,7 +187,7 @@ describe("routing without a manager fallback", () => {
     await f.agreeOn("standard");
     f.db.prepare("DELETE FROM task_threads WHERE thread_id=?").run(LEAD);
     await f.sweep(); await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM staffing_notices WHERE kind='refusal'").get()).toEqual({ n: 0 });
+    expect(f.threads.requests.filter((request) => /refused/i.test(request.text))).toEqual([]);
     expect(decisions(f).map((row) => `${row.kind}:${row.role}:${row.reason}`)).toContain("refusal:executor:suppressed_no_lead");
   });
 });
@@ -218,7 +218,7 @@ describe("an uncertain or legacy delivery keeps its identity", () => {
     await f.ok(LEAD, { action: "declare", key: f.task.key, roles: [{ role: "executor", reason: "Work" }] });
     await f.sweep();
     f.db.prepare("DELETE FROM staffing_notices WHERE kind='lead_proposal'").run();
-    const round = f.db.prepare<[], any>("SELECT id FROM staffing_rounds").get().id;
+    const round = f.service.view(f.task.id).rounds[0]!.id;
     f.db.prepare("INSERT INTO staffing_notices(notice_id, project_id, task_id, task_key, setter, kind, ref, text, dedup_key, recipient, state, created_at) VALUES ('n_old', ?, ?, ?, 'Work Board', 'lead_proposal', '{}', 't', ?, 'thr_old_manager', ?, ?)")
       .run(f.project.id, f.task.id, f.task.key, `lead_proposal:${round}:executor:thr_old_manager`, state, new Date().toISOString());
     await f.sweep(); await f.sweep();
@@ -233,8 +233,8 @@ describe("an uncertain or legacy delivery keeps its identity", () => {
     await f.ok(PLANNER, { action: "propose", key: f.task.key, role: "executor", profile: "standard", reason: "Shared code" });
     await f.sweep();
     f.db.prepare("DELETE FROM staffing_notices").run();
-    const round = f.db.prepare<[], any>("SELECT id FROM staffing_rounds").get().id;
-    const revision = f.db.prepare<[], any>("SELECT revision FROM staffing_roles").get().revision;
+    const round = f.service.view(f.task.id).rounds[0]!.id;
+    const revision = f.service.view(f.task.id).rounds[0]!.roles[0]!.revision;
     f.db.prepare("INSERT INTO staffing_notices(notice_id, project_id, task_id, task_key, setter, kind, ref, text, dedup_key, recipient, state, created_at) VALUES ('n_old', ?, ?, ?, 'Work Board', 'mismatch', '{}', 't', ?, 'thr_old_lead', ?, ?)")
       .run(f.project.id, f.task.id, f.task.key, `mismatch:${round}:executor:${revision}:thr_old_lead`, state, new Date().toISOString());
     await f.sweep(); await f.sweep();

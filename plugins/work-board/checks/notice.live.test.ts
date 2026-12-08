@@ -48,7 +48,7 @@ describe.skipIf(!live)("live notice, lost reply", () => {
     await f.tick();
     expect(requests).toHaveLength(1);
     expect(f.db.prepare("SELECT outcome FROM checks_notice_attempts").all()).toEqual([{ outcome: "sending" }]);
-    expect(tickRows().map((t) => [t.delivered, t.notices])).toEqual([[0, 0]]);
+    expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveries: 0, notices: 0 });
     await f.tick();
     expect(requests).toHaveLength(2);
     // Both calls carry the staged report's source, key and payload.
@@ -56,13 +56,11 @@ describe.skipIf(!live)("live notice, lost reply", () => {
     expect(replies[0]).toMatchObject({ id: expect.stringMatching(/^ans_/), created: true });
     expect(replies[1]).toEqual({ id: replies[0]!.id, created: false });
     const id = replies[0]!.id;
-    const row = f.db.prepare<[], { outcome: string; notice_id: string; tick_id: string }>("SELECT outcome, notice_id, tick_id FROM checks_notice_attempts").get()!;
-    // The item and the receipt belong to the staged report: the key is its tick, the id is the remote one, and the committed bytes are its candidate.
-    expect(row).toEqual({ outcome: "accepted", notice_id: id, tick_id: tick });
+    // The item and the receipt belong to the staged report: the key is its tick, the id is the remote one (the receipt below), and the committed bytes are its candidate.
     expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: candidate });
     const items = hubCall("list", { view: "all", notices: true, projectId: BB_PROJECT, query: marker, limit: 50 }).items as { id: string }[];
     expect(items.map((item) => item.id)).toEqual([id]);
-    expect(f.state()).toMatchObject({ receipt: { mode: "notice", id }, deliveredTickId: tick });
+    expect(f.status()).toMatchObject({ lastDelivery: { receipt: { mode: "notice", id }, tickId: tick } });
     // The acceptance tick has its own history row and counts one delivery and one notice, whatever the synthetic staged tick has.
     expect(tickRows().map((t) => [t.delivered, t.notices])).toEqual([[0, 0], [1, 1]]);
     expect(f.pushes).toHaveLength(0);

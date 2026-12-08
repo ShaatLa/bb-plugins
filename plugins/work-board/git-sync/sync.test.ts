@@ -12,6 +12,7 @@ import {
   restoreProject,
 } from "../archive/storage";
 import { createGitSyncStore } from "./store";
+import { recordedPrAuthors } from "../review-gate/authors";
 import { createDependencyStore } from "../dependencies/store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
@@ -1047,10 +1048,10 @@ it("reads a requested PR in the foreground to its last enrichment while the back
     queueEntry = null;
     data.fail(project.id, data.links(task.id)[0]!, "failed earlier");
     await service.handlers.linkPr({ taskId: task.id, url, role: "related", part: null });
-    const events = () => host.bb.storage.database().prepare<[], { payload: string }>("SELECT payload FROM pr_events WHERE kind='queue_removed'").all();
-    await vi.waitFor(() => expect(events()).toHaveLength(1));
+    const events = async () => (await service.handlers.listPrEvents({ taskId: task.id, limit: 50 })).events.filter((entry) => entry.kind === "queue_removed");
+    await vi.waitFor(async () => expect(await events()).toHaveLength(1));
     // The timeline and the failed checks were read in the foreground too, so the removal carries its reason and checks.
-    expect(JSON.parse(events()[0]!.payload)).toMatchObject({ reason: "FAILED_CHECKS", failedChecks: ["lint"] });
+    expect((await events())[0]!.text).toMatch(/reason: FAILED CHECKS; failed: lint/);
     expect(data.snapshot(project.id, data.links(task.id)[0]!)).toMatchObject({ error: null, snapshot: { queueEntryId: null } });
   } finally {
     vi.unstubAllGlobals();
@@ -1883,7 +1884,7 @@ describe("automatic In Review follows a reviewable PR", () => {
     f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_author", title: "Worker", presetName: "Default", liveStatus: "working" });
     await f.poll("open", 1);
     await f.poll("merged", 1);
-    expect(f.bb.storage.database().prepare("SELECT thread_id FROM pr_author_evidence").all()).toEqual([]);
+    expect(recordedPrAuthors(f.bb.storage.database(), f.project.id, prIdentity({ repository: "example/service", number: 42 })).map((author) => author.thread)).toEqual([]);
   });
 });
 
@@ -2025,10 +2026,9 @@ it("shares manual sync admission across the verified manager tool and client RPC
   expect(JSON.stringify(await tool("thr_manager"))).toContain("2026-11-11T12:20:00.000Z");
   await expect(createGitSyncService(f.bb, f.store, f.client).handlers.syncGit({ projectId: f.project.id }))
     .rejects.toThrow("2026-11-11T12:20:00.000Z");
-  expect(db.prepare("SELECT caller_kind, thread_id FROM git_manual_syncs WHERE project_id=? ORDER BY started_at").all(f.project.id)).toEqual([
-    { caller_kind: "manager_tool", thread_id: "thr_manager" },
-    { caller_kind: "client", thread_id: null },
-  ]);
+  // The manager's audit lists the admitted starts (newest first): the verified tool call and the client call, and nothing for the refused ones.
+  const audited = JSON.parse(String(await f.harness.callAgentTool("work_board_sync_project", { project: "ABC", mode: "audit" }, { threadId: "thr_manager" } as never)));
+  expect(audited.entries.map((entry: { callerKind: string; threadId: string | null }) => [entry.callerKind, entry.threadId])).toEqual([["client", null], ["manager_tool", "thr_manager"]]);
 });
 
 it("stops a card refresh on a rate limit and keeps earlier successful observations", async () => {

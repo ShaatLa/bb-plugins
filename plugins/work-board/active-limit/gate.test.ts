@@ -43,13 +43,16 @@ function fixture() {
     f.world.installed = true;
     expect(saved.status).toBe("saved");
   };
-  const rows = () => f.db.prepare<[], any>("SELECT * FROM active_card_gate_attempts ORDER BY created_at, rowid").all();
-  const links = (taskId: string) => f.db.prepare<[string], any>("SELECT thread_id, role, link_origin FROM task_threads WHERE task_id=?").all(taskId);
+  /** The unresolved Spawn Gate attempts as the owner sees them (reserved, unknown, attachment pending); a settled one shows through the receipt a replay of its reserve returns. */
+  const rows = async () => (await call("getActiveCardLimit", { projectId: f.tracker.id }, null)).gateAttempts as { state: string; threadId: string | null; pendingReason: string | null; taskId: string }[];
+  const links = (taskId: string) => f.store.tasks.listTaskThreads(taskId).map((link) => ({ threadId: link.threadId, role: link.role }));
+  /** How each link of the card came to be: write-only provenance with no read path in the plugin, read only where the origin itself is the guarantee. */
+  const origins = (taskId: string) => f.db.prepare<[string], { link_origin: string }>("SELECT link_origin FROM task_threads WHERE task_id=?").all(taskId).map((row) => row.link_origin);
   const keys = () => computeOccupancy(f.db, f.tracker.id).holders.map((holder) => holder.key);
   const audit = () => listAudit(f.db, f.tracker.id, 100).reverse();
   const comments = (taskId: string) => f.store.tasks.listComments(taskId).length;
   hosts.set(CHILD, { status: "active" });
-  return { ...f, call, reserve, settle, limit, rows, links, keys, audit, comments, hosts, reads };
+  return { ...f, call, reserve, settle, limit, rows, links, origins, keys, audit, comments, hosts, reads };
 }
 
 describe("authentication", () => {
@@ -66,7 +69,7 @@ describe("authentication", () => {
       await expect(f.call(method, input, null)).rejects.toMatchObject({ code: "forbidden" });
       await expect(f.call(method, input, { kind: "plugin", pluginId: "other-plugin" })).rejects.toMatchObject({ code: "forbidden" });
     }
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
     f.reads.length = 0;
     expect(f.reads).toEqual([]);
   });
@@ -77,7 +80,7 @@ describe("authentication", () => {
     const card = f.card("Gated", "todo");
     await expect(f.reserve(card.id, { actor: "thr_setter" })).rejects.toThrow();
     await expect(f.reserve(card.id, { occupied: 0 })).rejects.toThrow();
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 });
 
@@ -87,10 +90,10 @@ describe("inspect", () => {
     await f.limit(1);
     const card = f.card("First", "todo");
     const other = f.card("Second", "todo");
-    const before = { audit: f.audit().length, rows: f.rows().length };
+    const before = { audit: f.audit().length, rows: (await f.rows()).length };
     const seen = await f.call("activeCards.inspect.v1", { taskId: card.id, bbProjectId: BB_PROJECT });
     expect(seen).toMatchObject({ status: "ok", taskId: card.id, workBoardProjectId: f.tracker.id, bbProjectId: BB_PROJECT, limit: 1, occupied: 0, admission: "available", verified: true });
-    expect({ audit: f.audit().length, rows: f.rows().length }).toEqual(before);
+    expect({ audit: f.audit().length, rows: (await f.rows()).length }).toEqual(before);
     await f.reserve(card.id);
     expect(await f.call("activeCards.inspect.v1", { taskId: other.id, bbProjectId: BB_PROJECT })).toMatchObject({ admission: "full", occupied: 1 });
     expect(await f.call("activeCards.inspect.v1", { taskId: card.id, bbProjectId: BB_PROJECT })).toMatchObject({ admission: "holds_slot" });
@@ -113,7 +116,7 @@ describe("reserve", () => {
     const f = fixture();
     const card = f.card("Off", "todo");
     expect(await f.reserve(card.id)).toMatchObject({ status: "off", taskId: card.id, revision: 0 });
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 
   it("gives the last slot to exactly one of two racing attempts", async () => {
@@ -124,7 +127,7 @@ describe("reserve", () => {
     const results = [ra, rb];
     expect(results.filter((r) => r.status === "reserved")).toHaveLength(1);
     expect(results.find((r) => r.status === "held")).toMatchObject({ reasonCode: "project_active_card_limit", occupied: 1, limit: 1, retryable: true });
-    expect(f.rows()).toHaveLength(1);
+    expect(await f.rows()).toHaveLength(1);
     expect(f.keys()).toHaveLength(1);
   });
 
@@ -137,7 +140,7 @@ describe("reserve", () => {
     f.store.tasks.updateTask(card.id, { status: "done" });
     await f.limit(null);
     expect(await f.reserve(card.id)).toEqual(first);
-    expect(f.rows()).toHaveLength(1);
+    expect(await f.rows()).toHaveLength(1);
   });
 
   it("refuses a retry that changes the binding and a launch id another attempt owns", async () => {
@@ -158,7 +161,7 @@ describe("reserve", () => {
     const card = f.card("Single", "todo");
     await f.reserve(card.id);
     expect(await f.reserve(card.id, { attemptId: "att_second" })).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
-    expect(f.rows()).toHaveLength(1);
+    expect(await f.rows()).toHaveLength(1);
   });
 
   it("gives a card that already holds a slot its own attempt without a second slot, and an exempt card the fence without a slot", async () => {
@@ -210,13 +213,13 @@ describe("reserve", () => {
     const card = f.card("Legacy", "todo");
     f.world.startV2 = async () => { throw new Error("socket closed"); };
     await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
-    expect(f.row(card.id)).toMatchObject({ state: "unknown" });
+    expect(await f.info(card.id)).toMatchObject({ state: "unknown" });
     f.db.prepare("UPDATE scheduled_starts SET launch_id=NULL WHERE task_id=?").run(card.id);
     expect(await f.reserve(card.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_launch_unresolved" });
     expect(await f.reserve(card.id, { attemptId: "att_other", workBoardLaunchId: "launch_x" })).toMatchObject({ status: "held" });
     // The row without an id is never the one being ignored, so the card keeps counting.
     expect(computeOccupancy(f.db, f.tracker.id, undefined, true, Date.now(), { ignoreLaunchId: "launch_x" }).holders.map((holder) => holder.key)).toEqual([card.key]);
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 
   it("refuses a role outside the catalog, a parent in another project and a missing card", async () => {
@@ -232,7 +235,7 @@ describe("reserve", () => {
     f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, projectId: BB_PROJECT, parentThreadId: null } as never));
     f.hosts.set(PARENT, { parent: null });
     expect(await f.reserve("01ARZ3NDEKTSV4RRFFQ69G5FAV")).toMatchObject({ status: "held", reasonCode: "card_ineligible" });
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 
   it("rechecks the link and role in the transaction after a host wait, so a relink or a removed role during the wait admits nothing", async () => {
@@ -247,7 +250,7 @@ describe("reserve", () => {
     f.store.tasks.updateProject(f.tracker.id, { linkedBbProjectId: "proj_relinked" });
     release();
     expect(await pending).toMatchObject({ status: "held", reasonCode: "scope_mismatch" });
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 
   it("does not drop a held slot after the card closes, moves or is deleted, and keeps the receipt", async () => {
@@ -259,7 +262,7 @@ describe("reserve", () => {
     f.store.tasks.updateTask(closing.id, { status: "done" });
     f.store.tasks.deleteTask(deleting.id);
     expect(f.keys().sort()).toEqual([closing.key, deleting.key].sort());
-    expect(f.rows()).toHaveLength(2);
+    expect(await f.rows()).toHaveLength(2);
     const other = f.card("Third", "todo");
     expect(await f.reserve(other.id)).toMatchObject({ status: "held", reasonCode: "project_active_card_limit", occupied: 2 });
     // A deleted card's receipt still answers an exact replay.
@@ -291,7 +294,9 @@ describe("settle", () => {
     await f.settle(ra.attemptId, ra.reservationId, "no_start");
     await f.settle(rb.attemptId, rb.reservationId, "child_confirmed", CHILD);
     for (const r of [ra, rb, rc]) expect(await f.settle(r.attemptId, r.reservationId, "no_start", CHILD)).toMatchObject({ status: "held", reasonCode: "attempt_conflict" });
-    expect(f.rows().map((row) => row.state)).toEqual(["released", "attached", "reserved"]);
+    // The settled ones answer their exact replay with their receipt; only the open one is still listed.
+    expect((await Promise.all([a, b, c].map((card) => f.reserve(card.id)))).map((receipt: any) => receipt.status)).toEqual(["released", "attached", "reserved"]);
+    expect((await f.rows()).map((row) => row.state)).toEqual(["reserved"]);
   });
 
   it("bounds a held message to the wire limit and keeps the pending prefix", async () => {
@@ -325,7 +330,8 @@ describe("settle", () => {
     const receipt = await f.reserve(card.id) as any;
     const done = await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD);
     expect(done).toMatchObject({ status: "attached", threadId: CHILD, slot: "new" });
-    expect(f.links(card.id)).toEqual([{ thread_id: CHILD, role: "executor", link_origin: "manual" }]);
+    expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: "executor" }]);
+    expect(f.origins(card.id)).toEqual(["manual"]);
     expect(f.keys()).toEqual([card.key]);
     const before = { comments: f.comments(card.id), audit: f.audit().length };
     f.reads.length = 0;
@@ -376,7 +382,7 @@ describe("settle", () => {
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true });
     f.hosts.set(CHILD, { missing: true });
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true });
-    expect(f.rows()[0]).toMatchObject({ state: "reserved", thread_id: null });
+    expect((await f.rows())[0]).toMatchObject({ state: "reserved", threadId: null });
     expect(f.links(card.id)).toEqual([]);
     expect(f.keys()).toEqual([card.key]);
   });
@@ -387,11 +393,13 @@ describe("settle", () => {
     const card = f.card("Discovered", "todo");
     const receipt = await f.reserve(card.id) as any;
     f.store.tasks.upsertTaskThread({ taskId: card.id, threadId: CHILD, presetName: "Discovered", title: "child", liveStatus: "working", linkOrigin: "discovery" });
-    expect(links(f, card.id)).toEqual([{ thread_id: CHILD, role: null, link_origin: "discovery" }]);
-    expect(f.rows()[0]).toMatchObject({ state: "reserved" });
+    expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: null }]);
+    expect(f.origins(card.id)).toEqual(["discovery"]);
+    expect((await f.rows())[0]).toMatchObject({ state: "reserved" });
     expect(f.keys()).toEqual([card.key]);
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "attached" });
-    expect(f.links(card.id)).toEqual([{ thread_id: CHILD, role: "executor", link_origin: "manual" }]);
+    expect(f.links(card.id)).toEqual([{ threadId: CHILD, role: "executor" }]);
+    expect(f.origins(card.id)).toEqual(["manual"]);
     expect(f.keys()).toEqual([card.key]);
     expect(listUnresolvedGateAttempts(f.db, f.tracker.id)).toEqual([]);
     const written = f.comments(card.id);
@@ -409,7 +417,7 @@ describe("settle", () => {
     await f.call("updateSessionRoles", { projectId: f.tracker.id, roles: catalog.roles.filter((role: { key: string }) => role.key !== "executor"), expectedRevision: catalog.revision }, null);
     const pending = await f.settle(receipt.attemptId, receipt.reservationId, "child_confirmed", CHILD) as any;
     expect(pending).toMatchObject({ status: "attachment_pending", threadId: CHILD });
-    expect(f.rows()[0].pending_reason).toMatch(/not one of the project's session roles/);
+    expect((await f.rows())[0]!.pendingReason).toMatch(/not one of the project's session roles/);
     expect(f.links(card.id)).toEqual([]);
     expect(f.keys()).toEqual([card.key]);
     f.hosts.set("thr_other_child", {});
@@ -423,7 +431,7 @@ describe("settle", () => {
     f.hosts.set(CHILD, { status: "active" });
     // A still-live child cannot be settled as stopped.
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_stopped", CHILD)).toMatchObject({ status: "held", reasonCode: "scope_mismatch", retryable: true });
-    expect(f.rows()[0].state).toBe("attachment_pending");
+    expect((await f.rows())[0]!.state).toBe("attachment_pending");
     // Once the host confirms the child is gone, the exact child releases it.
     f.hosts.set(CHILD, { archived: true });
     expect(await f.settle(receipt.attemptId, receipt.reservationId, "child_stopped", CHILD)).toMatchObject({ status: "released", threadId: CHILD });
@@ -449,7 +457,7 @@ describe("settle", () => {
     const ra = await f.reserve(a.id) as any, rb = await f.reserve(b.id) as any;
     expect(await f.settle(ra.attemptId, rb.reservationId, "child_confirmed", CHILD)).toMatchObject({ status: "held", reasonCode: "attempt_conflict" });
     expect(await f.settle(rb.attemptId, ra.reservationId, "no_start")).toMatchObject({ status: "held", reasonCode: "attempt_conflict" });
-    expect(f.rows().map((row) => row.state)).toEqual(["reserved", "reserved"]);
+    expect((await f.rows()).map((row) => row.state)).toEqual(["reserved", "reserved"]);
   });
 });
 
@@ -462,7 +470,7 @@ describe("Work Board starts beside a Spawn Gate attempt", () => {
     await f.reserve(card.id);
     await expect(f.call("startNow", { taskId: card.id, launch: f.viaAgent, actor: "thr_setter" }, null)).rejects.toThrow(/project_active_card_launch_unresolved/);
     await expect(f.call("delegate", { taskId: card.id, presetId: f.preset.id, parentThreadId: PARENT }, null)).rejects.toThrow(/project_active_card_launch_unresolved/);
-    expect(f.rows()).toHaveLength(1);
+    expect(await f.rows()).toHaveLength(1);
   });
 
   it("holds a new launch id on a card whose gate attempt is unresolved after a lost reply, and lets the same launch id recover", async () => {
@@ -472,15 +480,15 @@ describe("Work Board starts beside a Spawn Gate attempt", () => {
     const card = f.card("Lost", "todo");
     const start = await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null).catch((error: Error) => error);
     expect(start).not.toBeInstanceOf(Error);
-    const launching = f.row(card.id);
+    const launching = f.start(card.id)!;
     // Spawn Gate reserved under that launch id, then the reply was lost.
     f.db.prepare("UPDATE scheduled_starts SET state='launching' WHERE id=?").run(launching.id);
-    const receipt = await f.reserve(card.id, { attemptId: "att_launch", workBoardLaunchId: launching.launch_id }) as any;
+    const receipt = await f.reserve(card.id, { attemptId: "att_launch", workBoardLaunchId: launching.launchId }) as any;
     expect(receipt.status).toMatch(/reserved/);
     f.db.prepare("UPDATE scheduled_starts SET state='refused' WHERE id=?").run(launching.id);
     await expect(f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null)).rejects.toThrow(/project_active_card_launch_unresolved/);
     // The original launch id replays to its stored receipt.
-    expect(await f.reserve(card.id, { attemptId: "att_launch", workBoardLaunchId: launching.launch_id })).toEqual(receipt);
+    expect(await f.reserve(card.id, { attemptId: "att_launch", workBoardLaunchId: launching.launchId })).toEqual(receipt);
   });
 });
 
@@ -493,10 +501,11 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
     const live = f.world.starts.filter((call) => !call.dryRun);
     expect(live).toHaveLength(1);
-    expect(live[0]!.workBoardLaunchId).toBe(f.row(card.id).launch_id);
-    expect(f.row(card.id).launch_id).toBeTruthy();
-    expect(f.rows()).toHaveLength(0);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM active_card_reservations").get()).toEqual({ n: 0 });
+    expect(live[0]!.workBoardLaunchId).toBe(f.start(card.id)!.launchId);
+    expect(f.start(card.id)!.launchId).toBeTruthy();
+    expect(await f.rows()).toHaveLength(0);
+    // The launch itself holds the card; no Spawn Gate reservation stands beside it.
+    expect((await f.call("getActiveCardLimit", { projectId: f.tracker.id }, null)).holders.filter((entry: { reasons: string[] }) => entry.reasons.includes("reservation"))).toEqual([]);
   });
 
   it("lets Spawn Gate reserve for the stored launching row and refuses an external launch borrowing it", async () => {
@@ -514,7 +523,7 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     f.hosts.set(PARENT, { parent: null });
     await f.call("startNow", { taskId: card.id, launch: f.gate, actor: "thr_setter" }, null);
     expect(seen).toMatchObject({ status: "reserved", slot: "new" });
-    expect(f.rows()).toHaveLength(1);
+    expect(await f.rows()).toHaveLength(1);
     expect(f.keys()).toContain(card.key);
     expect(f.keys().filter((key) => key === card.key)).toHaveLength(1);
   });
@@ -545,14 +554,14 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     f.db.exec("CREATE TRIGGER no_launch_id AFTER UPDATE OF launch_id ON scheduled_starts BEGIN UPDATE scheduled_starts SET launch_id=NULL WHERE id=NEW.id; END; CREATE TRIGGER no_launch_id_insert AFTER INSERT ON scheduled_starts BEGIN UPDATE scheduled_starts SET launch_id=NULL WHERE id=NEW.id; END");
     const manual = f.card("Manual", "todo");
     await f.call("startNow", { taskId: manual.id, launch: f.gate, actor: "thr_setter" }, null);
-    expect(f.row(manual.id)).toMatchObject({ state: "refused", launch_id: null });
+    expect(f.start(manual.id)).toMatchObject({ state: "refused", launchId: null });
     const scheduled = f.card("Scheduled", "todo");
     await f.schedule("+10m", f.gate, "thr_setter", scheduled.id);
     f.due(undefined, scheduled.id);
     await f.sweep();
-    expect(f.row(scheduled.id)).toMatchObject({ state: "refused", launch_id: null });
+    expect(f.start(scheduled.id)).toMatchObject({ state: "refused", launchId: null });
     expect(f.world.starts.filter((call) => !call.dryRun)).toHaveLength(0);
-    expect(f.rows()).toHaveLength(0);
+    expect(await f.rows()).toHaveLength(0);
   });
 
   it("waits on a confirmed cap refusal from Spawn Gate and never retries as a plain start", async () => {
@@ -564,7 +573,7 @@ describe("Schedule/Start routed through Spawn Gate", () => {
     await f.schedule("+10m", f.gate, "thr_setter", card.id);
     f.due(undefined, card.id);
     await f.sweep();
-    expect(f.row(card.id)).toMatchObject({ state: "scheduled" });
+    expect(await f.info(card.id)).toMatchObject({ state: "scheduled" });
     const live = f.world.starts.filter((call) => !call.dryRun);
     expect(live).toHaveLength(1);
     expect(live[0]!.workBoardLaunchId).toBeTruthy();
@@ -595,15 +604,13 @@ describe("enablement and reconciliation", () => {
     expect(answer).toMatchObject({ requested: true, state: "held" });
     expect(f.world.reconciles).toEqual([{ attemptId: receipt.attemptId, reservationId: receipt.reservationId }]);
     expect(f.audit().some((entry) => entry.cause.includes("checked: no session"))).toBe(true);
-    expect(f.rows()[0].state).toBe("reserved");
+    expect((await f.rows())[0]!.state).toBe("reserved");
     await expect(f.call("requestGateReconciliation", { projectId: f.tracker.id, taskId: card.id, reservationId: "res_wrong", reason: "x" }, null)).rejects.toThrow(/not an unresolved one/);
     f.world.reconcile = async () => { throw new Error("socket closed"); };
     expect(await f.call("requestGateReconciliation", { projectId: f.tracker.id, taskId: card.id, reservationId: receipt.reservationId, reason: "again" }, null)).toMatchObject({ requested: false });
-    expect(f.rows()[0].state).toBe("reserved");
+    expect((await f.rows())[0]!.state).toBe("reserved");
     // The owner's release of a local launch never frees a gate attempt.
     await expect(f.call("releaseActiveCardReservation", { projectId: f.tracker.id, taskId: card.id, reservationId: receipt.reservationId }, null)).rejects.toThrow();
-    expect(f.rows()[0].state).toBe("reserved");
+    expect((await f.rows())[0]!.state).toBe("reserved");
   });
 });
-
-const links = (f: ReturnType<typeof fixture>, taskId: string) => f.links(taskId);

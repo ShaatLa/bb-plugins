@@ -81,11 +81,14 @@ describe("responsive list structure", () => {
   it("pins the task count outside the filter-chip scroller so it cannot wrap or scroll away", async () => {
     const slot = renderList();
     const count = await slot.findByText("1 task");
-    const filters = slot.getByRole("toolbar", { name: "Task filters" });
-    expect(filters.contains(count)).toBe(false);
     const sortChip = slot.getByRole("button", { name: /Sort/ });
-    expect(filters.contains(sortChip)).toBe(false);
     const statusChip = slot.getByRole("button", { name: "Status" });
-    expect(filters.contains(statusChip)).toBe(true);
+    // The chip scroller is the lowest container that holds the first and the last of the filter chips (a structural contract: the overflow itself is a visual class).
+    let chips = slot.getByRole("button", { name: /Waiting on me/ }).parentElement!;
+    const lastChip = slot.getByRole("button", { name: "Priority" });
+    while (!chips.contains(lastChip)) chips = chips.parentElement!;
+    expect(chips.contains(statusChip)).toBe(true);
+    expect(chips.contains(count)).toBe(false);
+    expect(chips.contains(sortChip)).toBe(false);
   });
 });

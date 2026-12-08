@@ -14,7 +14,7 @@ beforeEach(() => { receiptPolling.tries = 1; receiptPolling.delayMs = 0; checksT
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); cleanTempDirs(); });
 
 const accepted = (f: Fixture) => f.attempts().filter((a) => ["queued", "appended", "inline"].includes(a.outcome as string));
-const pendingId = (f: Fixture) => f.delivery()?.report_id as string | null;
+const pendingId = (f: Fixture) => f.status().pending?.reportId ?? null;
 /** A message that reaches the manager's queue without the plugin learning of it: the send whose response was lost. */
 const land = (f: Fixture, attempt: Record<string, unknown>, thread = attempt.manager_thread_id as string) => f.threads.addRow(thread, `Needs attention\n\n${attempt.marker}`);
 const unknownSend = (f: Fixture) => { f.threads.sendMode = "throw"; f.threads.sendError = undefined; };
@@ -58,7 +58,7 @@ describe("receipts", () => {
     const first = f.attempts()[0]!;
     expect(first).toMatchObject({ outcome: "sending", pending_since: expect.any(String) });
     await f.tick(); // no second attempt while the first may still be accepted
-    expect(f.attempts()).toHaveLength(1);
+    expect(f.pendingAttempts()).toHaveLength(1);
     expect(f.runs()).toBe(2); // the script keeps running on schedule; nothing is staged or sent while the slot is busy
     const request = f.threads.requestOnly(`Needs attention\n\n${first.marker}`);
     await f.tick();
@@ -75,14 +75,14 @@ describe("definite failure and uncertainty", () => {
     const f = await make();
     f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
     await f.tick();
-    expect(f.attempts()).toMatchObject([{ outcome: "failed" }]);
+    expect(f.pendingAttempts()).toMatchObject([{ outcome: "failed" }]);
     const staged = pendingId(f);
     expect(staged).toBeTruthy();
     expect(f.pushes).toHaveLength(1);
     expect(f.service.status(f.tracker.id)).toMatchObject({ managerError: expect.stringContaining("forbidden"), failureStage: "delivery" });
     f.threads.sendMode = "queue"; f.setManager("thr_second");
     await f.tick();
-    expect(f.attempts().at(-1)).toMatchObject({ outcome: "queued", manager_thread_id: "thr_second", report_id: staged });
+    expect(f.status().lastDelivery).toMatchObject({ to: "thr_second", reportId: staged, receipt: { mode: "queued" } });
     expect(f.runs()).toBe(1 + 1); // the pending report was delivered first, then the script ran again
   });
 
@@ -92,7 +92,7 @@ describe("definite failure and uncertainty", () => {
     await f.nextFailure("FAILED check: EXA-2 script crashed");
     f.threads.updateRejection = Object.assign(new Error("rejected"), { status });
     await f.tick();
-    expect(f.attempts().at(-1)).toMatchObject({ outcome: "failed" });
+    expect(f.pendingAttempts().at(-1)).toMatchObject({ outcome: "failed" });
     expect(f.pushes).toHaveLength(1);
     expect(pendingId(f)).toBeTruthy();
     f.threads.updateRejection = undefined;
@@ -108,16 +108,16 @@ describe("definite failure and uncertainty", () => {
     f.db.exec("CREATE TRIGGER fail_promote BEFORE UPDATE ON checks_delivery BEGIN SELECT RAISE(ABORT, 'disk full'); END");
     await expect(f.tick()).rejects.toThrow(/disk full/);
     expect(pendingId(f)).toBeTruthy();
-    expect(f.attempts()).toMatchObject([{ outcome: "sending" }]);
+    expect(f.pendingAttempts()).toMatchObject([{ outcome: "sending" }]);
     expect(f.state().lastFailure).toBeUndefined();
-    expect(f.state().deliveredAt).toBeUndefined();
+    expect(f.status().lastDelivery).toBeNull();
     expect(f.service.status(f.tracker.id)).toMatchObject({ error: expect.stringContaining("script crashed"), deliveryError: expect.stringContaining("disk full"), failureStage: "delivery" });
     // Disabled, the runner still drains the accepted report; the commit error it left goes with the acceptance.
     f.service.setEnabled(f.tracker.id, false);
     f.db.exec("DROP TRIGGER fail_promote");
     await f.tick();
     expect(f.threads.sends).toBe(1);
-    expect(accepted(f)).toHaveLength(1);
+    expect(f.status().stats.deliveries).toBe(1);
     expect(f.state().lastFailure).toMatchObject({ manager: MANAGER });
     expect(f.service.status(f.tracker.id)).toMatchObject({ pending: null, error: expect.stringContaining("script crashed"), deliveryError: null, failureStage: "script" });
   });
@@ -152,8 +152,6 @@ describe("definite failure and uncertainty", () => {
     const status = f.service.status(f.tracker.id);
     expect(status).toMatchObject({ blocked: "blocked: delivery unknown, Retry needed", awaitingRetry: true, failureStage: "delivery" });
     expect(status.stats).toMatchObject({ deliveryUnknown: 1, deliveryFailures: 0 });
-    const stagedTick = f.delivery()!.pending_tick;
-    expect(f.db.prepare("SELECT delivery_unknown FROM checks_ticks WHERE tick=?").get(stagedTick)).toEqual({ delivery_unknown: 1 });
     expect((await f.harness.runCli(["checks", "status", "--project", "CHK"])).stdout).toContain("blocked: delivery unknown, Retry needed");
   });
 
@@ -161,14 +159,14 @@ describe("definite failure and uncertainty", () => {
     const f = await make();
     unknownSend(f);
     await f.tick();
-    const stagedTick = f.delivery()!.pending_tick;
+    const stagedTick = f.status().pending!.tickId;
     f.db.exec("CREATE TRIGGER fail_count BEFORE UPDATE OF delivery_unknown ON checks_ticks BEGIN SELECT RAISE(ABORT, 'disk full'); END");
     await expect(f.tick()).rejects.toThrow(/disk full/);
-    expect(f.attempts()[0]).toMatchObject({ outcome: "sending" });
-    expect(f.db.prepare("SELECT delivery_unknown FROM checks_ticks WHERE tick=?").get(stagedTick)).toEqual({ delivery_unknown: 0 });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "sending" });
+    expect(f.service.status(f.tracker.id).stats).toMatchObject({ deliveryUnknown: 0 });
     f.db.exec("DROP TRIGGER fail_count");
     await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
     expect(f.service.stats(f.tracker.id, 1).deliveryUnknown).toBe(1);
   });
 
@@ -179,12 +177,12 @@ describe("definite failure and uncertainty", () => {
     f.threads.getGateOnce = new Promise((resolve) => { release = resolve; });
     const running = f.tick();
     try {
-      await vi.waitFor(() => expect(f.delivery()?.report_id).toBeTruthy(), { timeout: 30_000, interval: 20 });
+      await vi.waitFor(() => expect(f.status().pending).not.toBeNull(), { timeout: 30_000, interval: 20 });
       // Held at the manager lookup: what a restart here would read.
-      expect(f.state()).toMatchObject({ exitCode: 2, failureStage: "script", error: "boom\n" });
+      expect(f.status()).toMatchObject({ exitCode: 2, failureStage: "script", error: "boom\n" });
     } finally { release(); } // a failed assertion must not leave the tick held at the gate
     await running;
-    expect(f.state()).toMatchObject({ failureStage: "script", error: "boom\n" });
+    expect(f.status()).toMatchObject({ failureStage: "script", error: "boom\n" });
   });
 
   it("enters recovery on the stored thread after a lost write response, even after a manager change, and starts no second attempt", async () => {
@@ -197,8 +195,8 @@ describe("definite failure and uncertainty", () => {
     f.threads.eventReads.length = 0;
     await f.tick();
     // No evidence, the whole history read: the attempt concludes unknown; the other manager is never asked.
-    expect(f.attempts()).toHaveLength(1);
-    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(f.pendingAttempts()).toHaveLength(1);
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
     expect(new Set(f.threads.eventReads)).toEqual(new Set([MANAGER]));
     expect(f.threads.sends).toBe(1);
     expect(f.service.status(f.tracker.id).awaitingRetry).toBe(true);
@@ -218,11 +216,11 @@ describe("definite failure and uncertainty", () => {
     await f.tick();
     f.threads.eventsFail = true;
     for (let pass = 0; pass < 4; pass++) await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "sending" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "sending" });
     f.db.prepare("UPDATE checks_attempts SET recovery_cursor = json_set(recovery_cursor, '$.errors.since', ?)").run(new Date(Date.now() - 31 * 60_000).toISOString());
     await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown", error: expect.stringContaining("History unreadable") });
-    expect(f.delivery()).toMatchObject({ pending_body: "FAILED check: EXA-1 script crashed\n" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown", error: expect.stringContaining("History unreadable") });
+    expect(f.status().pending).toMatchObject({ raw: "FAILED check: EXA-1 script crashed\n" });
     // Retry is the one owner action; a late receipt of the old attempt wins if it arrives first.
     f.threads.eventsFail = false;
     land(f, f.attempts()[0]!);
@@ -241,7 +239,7 @@ describe("definite failure and uncertainty", () => {
     expect(f.threads.sends).toBe(1);
     expect(f.threads.rows).toHaveLength(1);
     expect(f.threads.text(f.threads.rows[0]!)).toContain(attempt.report_id as string);
-    expect(accepted(f)).toHaveLength(1);
+    expect(f.status().stats.deliveries).toBe(1);
     expect(f.service.status(f.tracker.id).lastDelivery).toMatchObject({ reportId: attempt.report_id });
   });
 
@@ -267,7 +265,7 @@ describe("definite failure and uncertainty", () => {
     await f.tick();
     expect(pendingId(f)).toBeNull();
     expect(f.service.status(f.tracker.id).lastDelivery).toMatchObject({ reportId: third.report_id });
-    expect(accepted(f).map((a) => a.report_id)).toHaveLength(3);
+    expect(f.status().stats.deliveries).toBe(3);
   });
 });
 
@@ -276,28 +274,29 @@ describe("retry", () => {
     unknownSend(f);
     await f.tick();
     await f.tick();
-    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" });
     f.threads.sendMode = "queue";
   };
 
   it("sends the exact pending bytes once after Retry, and the superseded attempt's late receipt is then a no-op", async () => {
     const f = await make();
     await unknownReport(f);
-    const staged = f.delivery()!;
+    const staged = f.status().pending!;
     const first = f.attempts()[0]!;
     const mark = f.harness.realtimeSignals.length;
     await expect(f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
     // An explicit command keeps the wide channel and never uses the settings-only one.
     expect(f.harness.realtimeSignals.slice(mark).map((signal: { channel: string }) => signal.channel)).toEqual(["projects:changed"]);
-    expect(f.attempts()[0]).toMatchObject({ outcome: "superseded" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "superseded" });
     await f.tick();
-    expect(accepted(f)).toMatchObject([{ report_id: staged.report_id, outcome: "queued" }]);
-    expect(f.threads.text(f.threads.rows[0]!)).toContain(staged.report_id as string);
+    expect(accepted(f)).toMatchObject([{ report_id: staged.reportId, outcome: "queued" }]);
+    expect(f.threads.text(f.threads.rows[0]!)).toContain(staged.reportId);
     const before = f.service.status(f.tracker.id).stats.deliveries;
     land(f, first, MANAGER);
     await f.tick();
+    expect(f.status().stats.deliveries).toBe(before);
+    // Kept raw: a late receipt that turned the superseded attempt into an accepted one would leave the delivery count alone, so only the attempt rows show it.
     expect(accepted(f)).toHaveLength(1);
-    expect(f.service.status(f.tracker.id).stats.deliveries).toBe(before);
   });
 
   it("lets the first confirmed receipt win, including the superseded attempt's, and ignores the retry's", async () => {
@@ -318,8 +317,9 @@ describe("retry", () => {
     expect(f.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null }); // a failed run has no candidate to promote
     land(f, retry);
     await f.tick();
+    expect(f.status().stats.deliveries).toBe(1);
+    // Kept raw, as above: the retry's late receipt must not turn a second attempt into an accepted one.
     expect(accepted(f)).toHaveLength(1);
-    expect(f.service.status(f.tracker.id).stats.deliveries).toBe(1);
   });
 
   it("delivers a one-shot finding the next run no longer prints", async () => {
@@ -352,13 +352,15 @@ describe("manager", () => {
     expect(staged).toBeTruthy();
     expect(f.pushes).toEqual([{ title: "Repository checks: manager unreachable", body: expect.stringMatching(/^proj_example: Error: Manager missing, archived or deleted/) }]);
     expect(f.threads.sends).toBe(0); // the live parent is not a fallback
-    expect(f.attempts()).toHaveLength(0);
+    expect(f.pendingAttempts()).toHaveLength(0);
     await f.tick();
     expect(f.runs()).toBe(2); // the script keeps running while a report is pending; the pending report is neither replaced nor resent
     expect(pendingId(f)).toBe(staged);
     f.setManager("thr_second");
     await f.tick();
-    expect(f.attempts()).toMatchObject([{ report_id: staged, manager_thread_id: "thr_second", outcome: "queued" }]);
+    expect(f.status().lastDelivery).toMatchObject({ to: "thr_second", reportId: staged, receipt: { mode: "queued" } });
+    expect(f.status().stats.deliveries).toBe(1);
+    expect(f.attempts()).toHaveLength(1); // kept raw: exactly one attempt row, so no earlier failed attempt hides behind the delivery
   });
 
   it("stores the push failure apart from the manager error", async () => {
@@ -374,22 +376,24 @@ describe("manager", () => {
     const f = await make();
     f.threads.threads.set(MANAGER, { archived: true });
     await f.tick();
-    const staged = f.delivery()!;
+    const staged = f.status().pending!;
     f.setManager(null);
     f.db.prepare("UPDATE checks_state SET value = json_set(value, '$.refreshRetryAt', ?) WHERE tracker_id = ?").run(Date.now() + 3_600_000, f.tracker.id);
     const pushes = f.pushes.length;
     await f.tick();
     expect(f.pushes).toHaveLength(pushes + 1);
     expect(f.runs()).toBe(1);
-    expect(f.attempts()).toHaveLength(0);
-    expect(f.delivery()).toMatchObject({ report_id: staged.report_id, pending_body: staged.pending_body });
+    expect(f.pendingAttempts()).toHaveLength(0);
+    expect(f.status().pending).toMatchObject({ reportId: staged.reportId, raw: staged.raw });
     expect(f.state().lastReport).toBeUndefined();
     f.setManager("thr_second"); f.threads.threads.set(MANAGER, {});
     await f.tick();
-    expect(f.attempts()).toMatchObject([{ report_id: staged.report_id, outcome: "queued", manager_thread_id: "thr_second" }]);
+    expect(f.status().lastDelivery).toMatchObject({ to: "thr_second", reportId: staged.reportId, receipt: { mode: "queued" } });
+    expect(f.status().stats.deliveries).toBe(1);
+    expect(f.attempts()).toHaveLength(1); // kept raw: exactly one attempt row
     // The refresh backoff does not delay the retry above, and it still governs the next run.
     expect(f.runs()).toBe(1);
-    expect(f.state().nextRun).toBe(f.state().refreshRetryAt);
+    expect(f.status().nextRun).toBe(f.status().refreshRetryAt);
   });
 
   it("starts no run while the manager is unset", async () => {
@@ -397,7 +401,7 @@ describe("manager", () => {
     f.setManager(null);
     await f.tick();
     expect(f.runs()).toBe(0);
-    expect(f.state().error).toMatch(/Manager is unset/);
+    expect(f.status().error).toMatch(/Manager is unset/);
     expect(f.pushes).toHaveLength(0);
   });
 
@@ -419,7 +423,7 @@ describe("manager", () => {
     await f.tick();
     expect(pendingId(f)).toBeNull();
     expect(f.state().lastFailure).toMatchObject({ manager: MANAGER });
-    expect(f.state().error).toMatch(/Manager is unset/);
+    expect(f.status().error).toMatch(/Manager is unset/);
   });
 
   it("notifies the new manager of the same finding after the old manager's delayed acceptance", async () => {
@@ -479,7 +483,7 @@ describe("restart and manual runs", () => {
     await f.started();
     await expect(f.service.manualRun(f.tracker.id)).rejects.toThrow(/already running/);
     await f.tick(); // a due tick coalesces into the active run
-    expect(f.state().tickId).toBeUndefined();
+    expect(f.status().tickId).toBeNull();
     await import("node:fs").then(({ writeFileSync }) => writeFileSync(go, ""));
     await expect(first).resolves.toMatchObject({ exitCode: 0, output: "done\n" });
   });

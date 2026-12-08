@@ -79,8 +79,11 @@ function setup(config: Record<string, unknown> = {}) {
     await events.drain();
   };
   const to = (threadId: string) => f.threads.requests.filter((request) => request.threadId === threadId).map((request) => request.text.split("\n\n")[1]!);
-  const deliveries = () => f.db.prepare<[], { kind: string; role: string; state: string; task_id: string; attempts: number; thread_id: string | null }>(
-    "SELECT e.kind, d.role, d.state, d.task_id, d.attempts, d.thread_id FROM pr_event_deliveries d JOIN pr_events e ON e.id=d.event_id ORDER BY d.created_at, d.role DESC").all();
+  /** The deployment messages the worker received: a success, or the end of the wait. */
+  const deployed = () => to("thr_worker").filter((text) => /succeeded with merge/.test(text));
+  const waitEnded = () => to("thr_worker").filter((text) => /stopped waiting\./.test(text));
+  /** The deliveries `listPrEvents` (RPC) and `bb work-board pr events` show for every card, oldest first, with the snake_case names the tests use. */
+  const deliveries = () => f.store.tasks.listProjects().flatMap((project) => f.store.tasks.listTasks({ projectId: project.id })).flatMap((task) => events.list(task.id, 500).map((entry) => ({ kind: entry.kind as string, role: entry.role, state: entry.state, task_id: task.id, attempts: entry.attempts, thread_id: entry.threadId, createdAt: entry.createdAt }))).sort((a, b) => (a.createdAt < b.createdAt ? -1 : a.createdAt > b.createdAt ? 1 : a.role < b.role ? 1 : -1)).map(({ createdAt: _createdAt, ...row }) => row);
   const waits = () => f.db.prepare<[], { state: string; deadline: string; kept: string; final_passes: number; found: string | null; baseline_at: string | null }>("SELECT * FROM pr_deploy_waits").all();
   /** Move the wait's deadline, as if the clock had passed it. */
   const deadline = (at: number) => f.db.prepare("UPDATE pr_deploy_waits SET deadline=?").run(new Date(at).toISOString());
@@ -90,7 +93,7 @@ function setup(config: Record<string, unknown> = {}) {
     await service.sweep([f.tracker.id]);
     await events.drain();
   };
-  const result = { ...f, client, service, events, card, sync, to, deliveries, waits, runs, deadline, sweep, set: (value: PrSnapshot) => { next = value; } };
+  const result = { ...f, client, service, events, card, sync, to, deployed, waitEnded, deliveries, waits, runs, deadline, sweep, set: (value: PrSnapshot) => { next = value; } };
   fixtures.push(result);
   return result;
 }
@@ -459,7 +462,7 @@ describe("post-merge deployment", () => {
     await f.events.drain();
     expect(f.to("thr_worker").at(-1)).toBe(`${task.key} · PR #7: Work Board saw no successful deploy run with merge ddddddd within 7 days; it stopped waiting.`);
     await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deploy_wait_ended'").get()).toEqual({ n: 1 });
+    expect(f.waitEnded()).toHaveLength(1);
   });
 
   it("finds a rerun that succeeded in the last minute before the deadline, after a restart", async () => {
@@ -717,7 +720,7 @@ describe("refresh first, capped sweep and early delivery", () => {
     expect(refreshedBeforeCompare).toEqual([1, 1, 1, 2]);
     expect(f.waits()).toMatchObject([{ state: "deployed" }]);
     await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deployed'").get()).toEqual({ n: 1 });
+    expect(f.deployed()).toHaveLength(1);
     expect(f.to("thr_worker").filter((text) => text.startsWith(`${task.key} · PR #7: deploy run`))).toEqual([`${task.key} · PR #7: deploy run 1 succeeded with merge ddddddd. Collect the deployment evidence, run the final check and close the card; Work Board does not close it.`]);
   });
 
@@ -2231,7 +2234,7 @@ describe("shared reads and quota deferral", () => {
     // The log names the quota deferral, apart from the sweep's own time budget.
     expect(f.harness.logEntries).toContainEqual(expect.objectContaining({ level: "info", message: expect.stringContaining("paused its GitHub requests (quota reserve reached) until") }));
     expect(f.harness.logEntries.filter((entry) => entry.level === "warn" && /deployment/.test(entry.message))).toEqual([]);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deploy_wait_ended'").get()).toEqual({ n: 0 });
+    expect(f.waitEnded()).toHaveLength(0);
     f.client.pushRuns.mockImplementation(list);
     await f.sweep();
     await f.sweep();
@@ -2380,9 +2383,9 @@ describe("post-merge deployment: workflow_dispatch runs", () => {
     expect(f.waits()).toMatchObject([{ state: "deployed", final_passes: 0 }]);
     expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101, workflow: "deploy" });
     // Neither the cancelled push nor the rerun's first listing produced a second message or an expiry.
-    expect(f.db.prepare("SELECT kind, COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended') GROUP BY kind").all()).toEqual([{ kind: "deployed", n: 1 }]);
+    expect({ deployed: f.deployed().length, ended: f.waitEnded().length }).toEqual({ deployed: 1, ended: 0 });
     await f.sweep();
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 1 });
+    expect(f.deployed().length + f.waitEnded().length).toBe(1);
   });
 
   it("settles once when a push run and a dispatch run both qualify, on the earlier completion", async () => {
@@ -2394,7 +2397,7 @@ describe("post-merge deployment: workflow_dispatch runs", () => {
     await f.sweep();
     expect(f.waits()).toMatchObject([{ state: "deployed" }]);
     expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 101 });
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deployed'").get()).toEqual({ n: 1 });
+    expect(f.deployed()).toHaveLength(1);
   });
 
   it("finds an earlier dispatch success for a wait whose saved push cursor is already past it, and keeps that cursor", async () => {
@@ -2455,12 +2458,12 @@ describe("post-merge deployment: workflow_dispatch runs", () => {
     expect(walkOf(f).dispatch.ranges).toEqual([]);
     expect(Date.parse(walkOf(f).dispatch.walkedTo)).toBeGreaterThanOrEqual(Date.parse(completed));
     expect(Date.parse(walkOf(f).push.walkedTo)).toBeLessThan(Date.parse(completed));
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 0 });
+    expect(f.deployed().length + f.waitEnded().length).toBe(0);
     // The next pass finishes the push range; only then do both streams pass the proof bound and the wait settles, once.
     await f.sweep();
     expect(f.waits()).toMatchObject([{ state: "deployed" }]);
     expect(JSON.parse(f.waits()[0]!.found!)).toMatchObject({ runId: 100 });
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind='deployed'").get()).toEqual({ n: 1 });
+    expect(f.deployed()).toHaveLength(1);
   });
 
   it("reads each event's listing once for waits that share a slice", async () => {
@@ -2491,7 +2494,7 @@ describe("post-merge deployment: workflow_dispatch runs", () => {
     // The push stream finished its range; the dispatch stream still holds the range it could not read.
     expect(walkOf(f).push.ranges).toEqual([]);
     expect(walkOf(f).dispatch.ranges).toHaveLength(1);
-    expect(f.db.prepare("SELECT COUNT(*) AS n FROM pr_events WHERE kind IN ('deployed', 'deploy_wait_ended')").get()).toEqual({ n: 0 });
+    expect(f.deployed().length + f.waitEnded().length).toBe(0);
     f.client.dispatchRuns.mockImplementation(list);
     await f.sweep();
     expect(f.waits()).toMatchObject([{ state: "deployed" }]);

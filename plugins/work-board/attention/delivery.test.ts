@@ -109,7 +109,8 @@ describe("claims", () => {
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
-    expect(f.attempts().map((a) => a.outcome)).toEqual(["unknown"]);
+    // Unknown and unresolved: only such an attempt is listed for the owner to decide.
+    expect((await settings(f)).unresolvedAttempts).toHaveLength(1);
     f.threads.sendMode = "queue";
     await f.service.drain();
     await f.service.drain();
@@ -149,7 +150,8 @@ describe("disposition", () => {
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
-    await f.call("resolveAttentionAttempt", { attemptId: f.attempts()[0].attempt_id, disposition: "waived_loss" });
+    await f.call("resolveAttentionAttempt", { attemptId: (await settings(f)).unresolvedAttempts[0].attemptId, disposition: "waived_loss" });
+    expect((await settings(f)).unresolvedAttempts).toEqual([]);
     f.threads.sendMode = "queue";
     await f.service.drain();
     expect(f.threads.sends).toBe(1);
@@ -180,7 +182,7 @@ describe("disposition", () => {
     f.makeEligible();
     f.threads.sendMode = "throw";
     await f.service.drain();
-    const attempt = f.attempts()[0].attempt_id;
+    const attempt = (await settings(f)).unresolvedAttempts[0].attemptId;
     const listed = async () => (await settings(f)).unresolvedAttempts.find((a: { attemptId: string }) => a.attemptId === attempt);
     expect((await listed()).canRetry).toBe(true);
     // One card is no longer stale: the other can still be sent.
@@ -189,7 +191,7 @@ describe("disposition", () => {
     f.store.tasks.updateTask(kept.id, { status: "todo" });
     expect((await listed()).canRetry).toBe(false);
     await expect(f.call("resolveAttentionAttempt", { attemptId: attempt, disposition: "retry" })).rejects.toThrow(/Nothing in this notice can be sent again/);
-    expect(f.attempts()[0].disposition).toBeNull();
+    expect(await listed()).toBeDefined(); // still undecided: the refused retry did not resolve it
     // Stale again, but its occurrences were retired by a switch off and on: still nothing to send again.
     f.store.tasks.updateTask(kept.id, { status: "in_progress" });
     await f.setMode("off");

@@ -27,44 +27,38 @@ async function reviewing(options: { dedicated?: boolean; extra?: Parameters<type
   const submit = (reviewer = REVIEWER, dedicated = options.dedicated ?? true) =>
     ok(["plan", "submit", "EXA-1", "--reviewer", reviewer, ...(dedicated ? ["--dedicated-reviewer"] : [])], AUTHOR);
   const approve = () => ok(["plan", "approve", "EXA-1", "--version", "1"], REVIEWER);
-  const state = () => f.bb.storage.database().prepare<[], { archive_state: string | null; dedicated_reviewer: number }>("SELECT archive_state, dedicated_reviewer FROM task_plan_reviews ORDER BY id DESC LIMIT 1").get()!;
-  return { f, task, ok, submit, approve, state };
+  return { f, task, ok, submit, approve };
 }
 
 describe("archiving a plan reviewer after approval", () => {
   it("archives the named reviewer (spawned as a child, attached by title, submitted as dedicated) on its first idle after approving", async () => {
-    const { f, task, submit, approve, state } = await reviewing();
+    const { f, task, submit, approve } = await reviewing();
     expect(f.origin(task.id, REVIEWER)).toEqual({ created_for_task: 0, link_origin: "discovery" });
     await submit();
-    expect(state()).toEqual({ archive_state: null, dedicated_reviewer: 1 });
     await approve();
-    expect(state().archive_state).toBe("pending");
     expect(f.world.archived).toEqual([]);
     await f.emit("thread.idle", REVIEWER);
     expect(f.world.archived).toEqual([REVIEWER]);
-    expect(state().archive_state).toBe("archived");
   });
 
   it("does nothing when the setting is off", async () => {
-    const { f, submit, approve, state } = await reviewing({ extra: { projectSettings: { archiveReviewerOnApproval: "off" } } });
+    const { f, submit, approve } = await reviewing({ extra: { projectSettings: { archiveReviewerOnApproval: "off" } } });
     await submit();
     await approve();
-    expect(state().archive_state).toBeNull();
     await f.emit("thread.idle", REVIEWER);
     expect(f.world.archived).toEqual([]);
   });
 
   it("never archives a reviewer submitted without the flag (a reused child or an existing session)", async () => {
-    const { f, submit, approve, state } = await reviewing({ dedicated: false });
+    const { f, submit, approve } = await reviewing({ dedicated: false });
     await submit();
     await approve();
     await f.emit("thread.idle", REVIEWER);
-    expect(state()).toEqual({ archive_state: null, dedicated_reviewer: 0 });
     expect(f.world.archived).toEqual([]);
   });
 
   it("keeps a reviewer that has another pending review", async () => {
-    const { f, ok, submit, approve, state } = await reviewing();
+    const { f, ok, submit, approve } = await reviewing();
     const second = f.card("Second plan");
     await ok(["plan", "set", second.id, "--body", PLAN, "--base-version", "0", "--summary", "Initial"], AUTHOR);
     await ok(["plan", "submit", second.id, "--reviewer", REVIEWER], AUTHOR);
@@ -72,7 +66,9 @@ describe("archiving a plan reviewer after approval", () => {
     await approve();
     await f.emit("thread.idle", REVIEWER);
     expect(f.world.archived).toEqual([]);
-    expect(state().archive_state).toBe("kept");
+    // Kept for good: a later idle does not archive it either.
+    await f.emit("thread.idle", REVIEWER);
+    expect(f.world.archived).toEqual([]);
   });
 
   it.each([
@@ -81,13 +77,15 @@ describe("archiving a plan reviewer after approval", () => {
     ["a Delegate preset named Auto attached", (f: ClosureFixture, other: { id: string }) => f.link(other, REVIEWER, { spawned: true, presetName: "Auto attached" })],
     ["a legacy link (no origin) to another open card", (f: ClosureFixture, other: { id: string }) => f.link(other, REVIEWER, { spawned: false, origin: null })],
   ])("never archives a reviewer with %s", async (_name, arrange) => {
-    const { f, submit, approve, state } = await reviewing();
+    const { f, submit, approve } = await reviewing();
     await submit();
     await approve();
     arrange(f, f.card("Card work"));
     await f.emit("thread.idle", REVIEWER);
     expect(f.world.archived).toEqual([]);
-    expect(state().archive_state).toBe("kept");
+    // Kept for good: a later idle does not archive it either.
+    await f.emit("thread.idle", REVIEWER);
+    expect(f.world.archived).toEqual([]);
   });
 
   it("keeps a reviewer whose link to the reviewed card carries no discovery origin", async () => {
@@ -115,7 +113,8 @@ describe("archiving a plan reviewer after approval", () => {
     await turn.f.emit("thread.active", REVIEWER);
     await turn.f.emit("thread.idle", REVIEWER);
     expect(turn.f.world.archived).toEqual([]);
-    expect(turn.state().archive_state).toBe("kept");
+    await turn.f.emit("thread.idle", REVIEWER);
+    expect(turn.f.world.archived).toEqual([]);
   });
 
   it("gives the unarchive hint for an archived reviewer and never unarchives anything, including after a rejected submit", async () => {

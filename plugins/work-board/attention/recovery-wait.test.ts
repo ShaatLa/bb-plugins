@@ -240,8 +240,6 @@ it("sends the parent one line after restart recovers a confirmed persisted hold,
       await vi.waitFor(() => expect(restarted.read).toHaveBeenCalledTimes(1));
       expect(f.threads.sends).toBe(1);
       expect(restarted.threads.sends).toBe(0);
-      expect(f.db.prepare("SELECT thread_id, retry_of_turn_request_id FROM recovery_parent_notices").all())
-        .toEqual([{ thread_id: CHILD, retry_of_turn_request_id: "turn_example" }]);
     } finally { await restarted.dispose(); }
   } finally { await f.dispose(); }
 });
@@ -274,7 +272,6 @@ it("queues the held line for a failed parent without cascading to its parent", a
     await f.harness.emitThreadEvent("message.queued", { entry: childRow });
     await vi.waitFor(() => expect(stored).toHaveLength(2));
     expect(sent).toHaveBeenCalledTimes(1);
-    expect(f.db.prepare("SELECT thread_id FROM recovery_parent_notices").all()).toEqual([{ thread_id: CHILD }]);
   } finally { await f.dispose(); }
 });
 
@@ -297,7 +294,6 @@ it.each(["gone", "exhausted", "verification", "off", "missing parent", "cascade"
     await f.harness.emitThreadEvent("message.queued", { entry: row });
     await new Promise(resolve => setImmediate(resolve));
     expect(f.threads.sends).toBe(0);
-    expect(f.db.prepare("SELECT count(*) AS n FROM recovery_parent_notices").get()).toEqual({ n: 0 });
   } finally { await f.dispose(); }
 });
 

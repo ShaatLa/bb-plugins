@@ -6,6 +6,7 @@ import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { resolveRoles } from "../shared/status-roles";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy";
 import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
+import { unfinishedPredecessors } from "../schedule/store";
 
 const harnesses: FakePluginHarness[] = [];
 afterEach(async () => {
@@ -50,10 +51,10 @@ describe("a project without a former system status", () => {
     const dependent = f.store.tasks.createTask({ projectId: f.project.id, title: "Dependent" });
     f.store.tasks.updateProject(f.project.id, { planning: "off" });
     f.bb.storage.database().prepare("INSERT INTO task_dependencies(task_id, blocking_task_id, created_at) VALUES (?,?,?)").run(dependent.id, blocker.id, new Date().toISOString());
-    const held = () => f.bb.storage.database().prepare(`SELECT 1 FROM task_dependencies d JOIN tasks t ON t.id=d.blocking_task_id WHERE d.task_id=? AND NOT ${"COALESCE(t.status = 'done', 0)"}`).get(dependent.id);
-    expect(held()).toBeTruthy();
+    const held = () => unfinishedPredecessors(f.bb.storage.database(), dependent.id).map((predecessor) => predecessor.key);
+    expect(held()).toEqual([blocker.key]);
     f.store.tasks.updateTask(blocker.id, { status: "done" });
-    expect(held()).toBeUndefined();
+    expect(held()).toEqual([]);
   });
 
   it("falls back to the first status for a new card without backlog, and has no canceled close without canceled", () => {

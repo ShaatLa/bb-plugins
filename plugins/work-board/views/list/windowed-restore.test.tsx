@@ -23,7 +23,13 @@ const original = {
   scrollHeight: Object.getOwnPropertyDescriptor(Element.prototype, "scrollHeight"),
   scrollTop: Object.getOwnPropertyDescriptor(Element.prototype, "scrollTop"),
 };
-const isScroller = (el: Element) => el.getAttribute("role") === "region" && el.getAttribute("aria-label") === "Task list";
+// The scroll area is the list body: the child of the list root that holds the rows and sits beside (not around) the Sort control.
+const sortButton = () => Array.from(document.querySelectorAll("button")).find((button) => /Sort/.test(button.getAttribute("aria-label") ?? button.textContent ?? ""));
+const isScroller = (el: Element) => {
+  const sort = sortButton();
+  return !!sort && el.tagName === "DIV" && !el.contains(sort) && !!el.parentElement?.contains(sort) && !!el.querySelector("[data-task-key], [data-status-group-header]");
+};
+const findScroller = (root: ParentNode) => Array.from(root.querySelectorAll("div")).find(isScroller)!;
 beforeEach(() => {
   Object.defineProperty(HTMLElement.prototype, "offsetHeight", { configurable: true, get(this: HTMLElement) { return this.hasAttribute("data-task-key") ? ROW : this.hasAttribute("data-status-group-header") ? HEADER : 0; } });
   Object.defineProperty(Element.prototype, "clientHeight", { configurable: true, get(this: Element) { return isScroller(this) ? VIEWPORT : 0; } });
@@ -61,7 +67,7 @@ describe("windowed list scroll restoration", () => {
   it("restores an offset deeper than the 60-row cold fallback", async () => {
     const first = renderList();
     await waitFor(() => expect(first.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
-    const scroller = () => first.getByRole("region", { name: "Task list" });
+    const scroller = () => findScroller(first.container);
     await waitFor(() => expect(first.container.querySelectorAll("[data-task-key]").length).toBeLessThan(60));
     const target = 8000;
     act(() => { scroller().scrollTop = target; scroller().dispatchEvent(new Event("scroll")); });
@@ -75,7 +81,7 @@ describe("windowed list scroll restoration", () => {
 
     const second = renderList();
     await waitFor(() => expect(second.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
-    const restored = () => second.getByRole("region", { name: "Task list" }).scrollTop;
+    const restored = () => findScroller(second.container).scrollTop;
     await waitFor(() => expect(restored()).toBeGreaterThanOrEqual(target - 200));
   });
 });

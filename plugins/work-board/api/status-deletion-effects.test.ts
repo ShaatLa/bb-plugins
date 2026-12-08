@@ -7,7 +7,7 @@ import { DEFAULT_TASK_STATUSES } from "../shared/statuses";
 import { resolveRoles } from "../shared/status-roles";
 import { evaluateThreadHealth } from "../shared/thread-health";
 import { getWorkflowPolicy, workflowPolicySchema } from "../shared/workflow-policy";
-import { isDoneIn } from "../db/status-sql";
+import { unfinishedPredecessors } from "../schedule/store";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => { for (const host of hosts.splice(0)) await host.harness.dispose(); });
@@ -33,13 +33,13 @@ describe("effects of a status deletion", () => {
     const closedCard = f.store.tasks.createTask({ projectId: f.project.id, title: "Shipped" });
     f.store.tasks.updateTask(closedCard.id, { status: "shipped" });
     f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id, created_at) VALUES (?,?,?)").run(dependent.id, blocker.id, new Date().toISOString());
-    const held = () => f.db.prepare(`SELECT 1 FROM task_dependencies d JOIN tasks b ON b.id=d.blocking_task_id WHERE d.task_id=? AND NOT ${isDoneIn("b")}`).get(dependent.id);
-    expect(held()).toBeTruthy();
+    const held = () => unfinishedPredecessors(f.db, dependent.id).map((predecessor) => predecessor.key);
+    expect(held()).toEqual([blocker.key]);
     expect(f.store.tasks.closures.currentId(closedCard.id)).not.toBeNull();
     f.store.tasks.updateProject(f.project.id, { statuses: listed("todo"), statusMoves: { todo: "done", shipped: "backlog" } });
     expect(getWorkflowPolicy(f.current()).closedStatuses).toEqual(["done", "canceled"]);
     expect(f.store.tasks.getTask(blocker.id)?.status).toBe("done");
-    expect(held()).toBeUndefined();
+    expect(held()).toEqual([]);
     // moved from a closed status to an open one: the closure is cleared
     expect(f.store.tasks.getTask(closedCard.id)?.status).toBe("backlog");
     expect(f.store.tasks.closures.currentId(closedCard.id)).toBeNull();
@@ -106,6 +106,8 @@ describe("pilot scope and stale-status scope", () => {
     const f = setup();
     f.store.tasks.updateProject(f.project.id, { workflowPolicy: workflowPolicySchema.parse({ doneStatus: null }) });
     const blocker = f.store.tasks.createTask({ projectId: f.project.id, title: "B", status: "done" });
-    expect(f.db.prepare(`SELECT 1 FROM tasks b WHERE b.id=? AND NOT ${isDoneIn("b")}`).get(blocker.id)).toBeTruthy();
+    const dependent = f.store.tasks.createTask({ projectId: f.project.id, title: "D" });
+    f.db.prepare("INSERT INTO task_dependencies(task_id, blocking_task_id, created_at) VALUES (?,?,?)").run(dependent.id, blocker.id, new Date().toISOString());
+    expect(unfinishedPredecessors(f.db, dependent.id).map((predecessor) => predecessor.key)).toEqual([blocker.key]);
   });
 });

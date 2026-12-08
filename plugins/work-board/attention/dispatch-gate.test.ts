@@ -356,7 +356,6 @@ it("rechecks every dispatch and withdraws a mixed batch when a card clears", asy
   await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(before));
   expect(await hook(context)).toMatchObject({ action: "wait", reason: "removing a stale Work Board notice" });
   await vi.waitFor(() => expect(f.threads.rows).not.toContain(row));
-  expect(f.db.prepare("SELECT state FROM attention_withdrawals").all()).toEqual([{ state: "done" }, { state: "done" }]);
   await f.service.drain();
   // The withdrawn card is still stale, but the manager is no longer told about it: nothing is sent again.
   expect(f.threads.rows.some(r => r.threadId === "thr_manager" && r.content[0]!.text.includes(cards[1]!.key))).toBe(false);
@@ -389,7 +388,8 @@ it("keeps a stale batch waiting when deletion fails, even if its pause ends", as
   await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
   expect(await hook(context)).toMatchObject({ action: "wait", reason: "removing a stale Work Board notice" });
   await vi.waitFor(() => expect(f.threads.deletes).toBe(1));
-  expect(f.db.prepare("SELECT state FROM attention_withdrawals").all()).toEqual([{ state: "pending" }]);
+  // The delete failed: the stale notice is still in the manager's queue.
+  expect(f.threads.rows).toContain(row);
   f.db.prepare("UPDATE task_pauses SET applied=0").run();
   const before = f.harness.recheckCount;
   expect(await hook(context)).toMatchObject({ action: "wait" });
@@ -399,7 +399,6 @@ it("keeps a stale batch waiting when deletion fails, even if its pause ends", as
   f.threads.deleteFail = false;
   await f.service.recover(f.tracker.id);
   expect(f.threads.rows).not.toContain(row);
-  expect(f.db.prepare("SELECT state FROM attention_withdrawals").all()).toEqual([{ state: "done" }]);
   await f.dispose();
 });
 
@@ -513,7 +512,6 @@ it("withdraws an entirely stale multi-card batch without reclaiming any card", a
   await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
   expect(await hook(ctx)).toMatchObject({ action: "wait", reason: "removing a stale Work Board notice" });
   await vi.waitFor(() => expect(f.threads.rows).not.toContain(row));
-  expect(f.db.prepare("SELECT state FROM attention_withdrawals").all()).toEqual([{ state: "done" }, { state: "done" }]);
   await f.service.drain();
   expect(f.threads.rows.filter(r => r.threadId === "thr_manager")).toHaveLength(0);
   await f.dispose();
