@@ -213,3 +213,20 @@ it.each([true, false])("shows the lead group only if a current lead exists (%s)"
   expect(caption.selectedOptions[0]!.textContent).toBe(hasLead ? "Active lead" : "No role");
   expect(slot.queryByText("None")).toBeNull();
 });
+
+it("lays every session row out in one list, whatever its status, role availability or lead state", async () => {
+  const failed = (threadId: string, title: string, role: string | null, extra = {}) => ({ ...link(threadId, title, role), liveStatus: "failed" as const, ...extra });
+  const threads = [
+    link("thr_wrk", "Working session", null),
+    failed("thr_fa1", "Failed lead", "lead"),
+    failed("thr_fa2", "Failed unknown", null, { roleAvailability: "unknown" as const }),
+    failed("thr_fa3", "Failed unavailable", null, { roleAvailability: "unavailable" as const }),
+    failed("thr_fa4", "Failed former lead", "lead", { historicalLead: true }),
+  ];
+  const slot = renderSlot({ component: Sessions }, { threads }, { rpc: { getSessionRoles: () => catalog } });
+  await slot.findByLabelText("Role of Working session");
+  const rows = slot.container.querySelectorAll("[data-thread-status]");
+  expect([...rows].map((row) => row.getAttribute("data-thread-status"))).toEqual(["failed", "working", "failed", "failed", "failed"]);
+  const list = rows[0]!.parentElement!;
+  expect([...list.children]).toEqual([...rows]);
+});

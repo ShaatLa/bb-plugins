@@ -62,6 +62,8 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
           {!task.archivedAt ? <IconButton label="Send to another thread" icon="Plus" onClick={() => setChoosing(true)} /> : null}
         </span>
       </div>
+      {/* One gap between all session rows, whatever their state or border. */}
+      <div className="flex flex-col gap-1">
       {orderedThreads.map((thread) => {
         const meta = THREAD_STATUS_META[thread.liveStatus];
         const title = thread.title || thread.threadId;
@@ -74,7 +76,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
             data-thread-status={thread.liveStatus}
             className={cn(
               "min-w-0 py-2",
-              isCurrentLead && "mb-1 border-b border-border",
+              isCurrentLead && "border-b border-border",
               thread.liveStatus === "failed" && "rounded border border-destructive/60 bg-destructive/5 px-1 text-destructive",
             )}
           >
@@ -105,6 +107,7 @@ export function TaskSessions({ task, threads, pullRequests, unavailableThreadIds
         <div title={lead.title} className="font-medium [overflow-wrap:anywhere]">{lead.title || lead.threadId}</div>
         <div className="[overflow-wrap:anywhere]">{lead.presetName} · retired ({lead.reason}) {formatRelativeTime(lead.retiredAt)}</div>
       </div>)}
+      </div>
       {roleError ? <p role="alert" className="py-1 text-destructive">{roleError}</p> : null}
       {choosing ? <ThreadChooserDialog kind="task" taskId={task.id} projectId={task.projectId} onClose={() => setChoosing(false)} /> : null}
     </section>
