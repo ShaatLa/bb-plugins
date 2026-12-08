@@ -107,11 +107,12 @@ describe("task view layout", () => {
     expect(queue.compareDocumentPosition(start) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     expect(start.compareDocumentPosition(paused) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
   });
-  it("breaks a long unbroken preset name inside the Sessions card", async () => {
+  it("truncates a long unbroken preset name to one line inside the Sessions card", async () => {
     const slot = render("main", true, false, false, task, [], `Preset${"x".repeat(80)}`);
     const sessions = await slot.findByRole("region", { name: "Sessions" });
-    const line = await within(sessions).findByText(/^Preset(x{80}) · attached/);
-    expect(line).toBeTruthy();
+    const line = await within(sessions).findByText(/^Preset(x{80})$/);
+    expect(line.className).toContain("truncate");
+    expect(line.className).toContain("min-w-0");
   });
   it("renders neither Queue nor Start on an archived task, and Sessions has no add and no detach", async () => {
     const slot = render("main", true, false, false, { ...task, archivedAt: "2026-07-16T00:00:00.000Z" });

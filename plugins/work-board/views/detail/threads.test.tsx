@@ -158,7 +158,7 @@ it("shows a failed thread card clearly in the task detail", async () => {
   await slot.findByRole("button", { name: "Open thread Broken worker" });
   const card = document.querySelector('[data-thread-status="failed"]')!;
   expect(card.textContent).toContain("Failed");
-  expect(card.textContent).toContain("· failed");
+  expect(card.querySelector('[title^="Failed "]')).toBeTruthy(); // the time of the last status change, beside the visible Failed text
 });
 
 it.each(["main", "side"])("opens named active workers from the %s properties rail", async (surface) => {
@@ -174,7 +174,7 @@ it.each(["main", "side"])("opens named active workers from the %s properties rai
   const rows = Array.from(rail.querySelectorAll("[data-thread-status]"));
   expect(rows).toHaveLength(2);
   expect(rows.map((row) => row.querySelector("button")?.textContent)).toEqual(["Correctness review", "QA verification"]);
-  for (const row of rows) expect(row.textContent).toMatch(/Attached · attached .+/);
+  for (const row of rows) expect(row.textContent).toMatch(/Working.*Attached.+/);
   fireEvent.click(await within(rail).findByRole("button", { name: "Open thread Correctness review" }));
   fireEvent.click(within(rail).getByRole("button", { name: "Open thread QA verification" }));
   expect(slot.navigateCalls).toEqual([
