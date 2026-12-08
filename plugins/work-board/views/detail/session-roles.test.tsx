@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor, within } from "@testing-library/react";
-import type { ComponentProps } from "react";
+import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { useState, type ComponentProps } from "react";
 import { afterEach, expect, it } from "vitest";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeTask, rpcInput } from "../../test-fixtures.js";
@@ -66,46 +66,85 @@ it("shows a refusal of a role change on the card", async () => {
   expect((await slot.findByRole("alert")).textContent).toContain("not one of");
 });
 
-it("edits the session roles in the settings with a revision-checked save", async () => {
-  const slot = renderSlot({ component: Settings }, {}, {
-    rpc: { getSessionRoles: () => catalog, updateSessionRoles: (input: unknown) => ({ ...catalog, roles: rpcInput(input).roles, revision: 3 }) },
-  });
+const writes = (slot: { rpcCalls: { method: string; input: unknown }[] }) => slot.rpcCalls.filter((call) => call.method === "updateSessionRoles");
+const settle = () => new Promise((resolve) => setTimeout(resolve, 20));
+/** A catalog store whose writes bump the revision, as the real one does. */
+function store(initial = catalog) {
+  const state = { current: initial };
+  return { state, rpc: { getSessionRoles: () => state.current, updateSessionRoles: (input: unknown) => (state.current = { ...state.current, roles: rpcInput(input).roles as typeof catalog.roles, revision: state.current.revision + 1 }) } };
+}
+
+it("saves a rename on blur or Enter, once, and writes nothing for an unchanged or invalid label", async () => {
+  const roles = store();
+  const slot = renderSlot({ component: Settings }, {}, { rpc: roles.rpc });
   const label = await slot.findByLabelText("Label of executor");
-  const save = slot.getByRole("button", { name: "Save roles" });
-  expect(save).toHaveProperty("disabled", true);
+  expect(slot.queryByRole("button", { name: /^Save/ })).toBeNull();
   fireEvent.change(label, { target: { value: "Implementer" } });
-  expect(slot.getByLabelText("Label of executor")).toHaveProperty("value", "Implementer");
+  expect(writes(slot)).toHaveLength(0); // typing alone saves nothing
+  fireEvent.blur(label);
+  await waitFor(() => expect(writes(slot)).toEqual([{ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 2, roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Implementer" }] } }]));
+  fireEvent.change(label, { target: { value: "Builder" } });
+  fireEvent.keyDown(label, { key: "Enter" });
+  fireEvent.blur(label); // the blur after Enter is not a second write
+  await waitFor(() => expect(writes(slot)).toHaveLength(2));
+  await settle();
+  expect(writes(slot)).toHaveLength(2);
+  expect(writes(slot)[1]!.input).toMatchObject({ expectedRevision: 3, roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Builder" }] });
+  fireEvent.blur(label);
+  fireEvent.change(label, { target: { value: "  Builder  " } }); // only spaces around the current label: shown trimmed, nothing written
+  fireEvent.blur(label);
+  await settle();
+  expect((label as HTMLInputElement).value).toBe("Builder");
+  fireEvent.change(label, { target: { value: "   " } });
+  fireEvent.blur(label);
+  expect((await slot.findByRole("alert")).textContent).toContain("1-64");
+  expect(label.getAttribute("aria-invalid")).toBe("true");
+  fireEvent.change(slot.getByLabelText("Label of lead"), { target: { value: "Chief" } }); // another row is not blocked by it
+  fireEvent.blur(slot.getByLabelText("Label of lead"));
+  await waitFor(() => expect(writes(slot)).toHaveLength(3));
+  expect(writes(slot)[2]!.input).toMatchObject({ roles: [{ key: "lead", label: "Chief" }, { key: "executor", label: "Builder" }] });
+});
+
+it("saves adding, removing and a keyboard move as they happen, with no Save button", async () => {
+  const roles = store();
+  const slot = renderSlot({ component: Settings }, {}, { rpc: roles.rpc });
+  await slot.findByLabelText("Label of executor");
   fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "Bad Key" } });
   expect(slot.getByRole("button", { name: "Add role" })).toHaveProperty("disabled", true);
   fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "auditor" } });
   fireEvent.change(slot.getByLabelText("New role label"), { target: { value: "Auditor" } });
   fireEvent.click(slot.getByRole("button", { name: "Add role" }));
+  await waitFor(() => expect(writes(slot)).toHaveLength(1));
+  expect(writes(slot)[0]!.input).toMatchObject({ expectedRevision: 2, roles: [{ key: "lead" }, { key: "executor" }, { key: "auditor", label: "Auditor" }] });
   fireEvent.click(slot.getByRole("button", { name: "Remove lead" }));
+  await waitFor(() => expect(writes(slot)).toHaveLength(2));
+  expect(writes(slot)[1]!.input).toMatchObject({ expectedRevision: 3, roles: [{ key: "executor" }, { key: "auditor" }] });
   fireEvent.keyDown(slot.getByRole("button", { name: /^Move auditor/ }), { key: "ArrowUp", altKey: true });
-  expect(save).toHaveProperty("disabled", false);
-  fireEvent.click(save);
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 2, roles: [{ key: "auditor", label: "Auditor" }, { key: "executor", label: "Implementer" }] } }));
+  await waitFor(() => expect(writes(slot)).toHaveLength(3));
+  expect(writes(slot)[2]!.input).toMatchObject({ expectedRevision: 4, roles: [{ key: "auditor" }, { key: "executor" }] });
+  expect(slot.queryByRole("button", { name: /^Save/ })).toBeNull();
 });
 
-it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the reordered list", async () => {
+it("reorders the settings roles by drag and drop and by Alt+Arrow, saving each move", async () => {
   const three = { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }, { key: "scout", label: "Scout" }], revision: 5, explicit: true };
-  const slot = renderSlot({ component: Settings }, {}, { rpc: { getSessionRoles: () => three, updateSessionRoles: (input: unknown) => ({ ...three, roles: rpcInput(input).roles, revision: 6 }) } });
+  const slot = renderSlot({ component: Settings }, {}, { rpc: store(three).rpc });
   await slot.findByLabelText("Label of lead");
   const order = () => Array.from(slot.container.querySelectorAll("[data-role-handle]")).map((node) => (node as HTMLElement).dataset.roleHandle);
   const handle = (key: string) => slot.getByRole("button", { name: new RegExp(`^Move ${key} `) });
   const row = (key: string) => handle(key).closest("li")!;
-  const said = () => slot.getByRole("status").textContent;
+  const said = () => slot.container.querySelector("p.sr-only")!.textContent;
   const dataTransfer = { effectAllowed: "", setData() {} };
   for (const li of slot.container.querySelectorAll("li")) li.getBoundingClientRect = () => ({ top: 0, height: 40 } as DOMRect);
   expect(slot.queryByRole("button", { name: "Move executor up" })).toBeNull();
   expect(handle("lead").getAttribute("aria-keyshortcuts")).toBe("Alt+ArrowUp Alt+ArrowDown");
-  const save = slot.getByRole("button", { name: "Save roles" });
   // Dropping on the lower half of the last row puts the role last; a drop at its own boundary changes nothing.
   fireEvent.dragStart(handle("lead"), { dataTransfer });
   fireEvent.dragOver(row("scout"), { clientY: 30, dataTransfer });
   expect(row("scout").getAttribute("data-state")).toBe("drop-after");
   fireEvent.drop(row("scout"), { dataTransfer });
   expect(order()).toEqual(["executor", "scout", "lead"]);
+  await waitFor(() => expect(writes(slot)).toHaveLength(1));
+  expect(writes(slot)[0]!.input).toMatchObject({ expectedRevision: 5, roles: [{ key: "executor" }, { key: "scout" }, { key: "lead" }] });
   fireEvent.dragStart(handle("lead"), { dataTransfer });
   fireEvent.dragOver(row("executor"), { clientY: 30, dataTransfer }); // the lower half of executor: between executor and scout
   fireEvent.drop(row("executor"), { dataTransfer });
@@ -115,6 +154,7 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   fireEvent.drop(row("executor"), { dataTransfer });
   expect(order()).toEqual(["executor", "lead", "scout"]);
   expect(slot.container.querySelector('[data-state="drop-before"], [data-state="drop-after"]')).toBeNull();
+  await waitFor(() => expect(writes(slot)).toHaveLength(2)); // the no-op drop wrote nothing
   // Keyboard: Alt+Up moves, announces and keeps focus; at the top it is a no-op.
   fireEvent.keyDown(handle("lead"), { key: "ArrowUp", altKey: true });
   expect(order()).toEqual(["lead", "executor", "scout"]);
@@ -126,9 +166,93 @@ it("reorders the settings roles by drag and drop and by Alt+Arrow, and saves the
   fireEvent.keyDown(handle("lead"), { key: "ArrowDown" }); // without Alt nothing moves
   expect(order()).toEqual(["lead", "executor", "scout"]);
   fireEvent.keyDown(handle("scout"), { key: "ArrowUp", altKey: true });
-  expect(save).toHaveProperty("disabled", false);
-  fireEvent.click(save);
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 5, roles: [{ key: "lead", label: "Lead" }, { key: "scout", label: "Scout" }, { key: "executor", label: "Executor" }] } }));
+  await waitFor(() => expect(writes(slot).at(-1)!.input).toMatchObject({ roles: [{ key: "lead" }, { key: "scout" }, { key: "executor" }] }));
+  expect(writes(slot)).toHaveLength(4);
+  expect(slot.queryByRole("button", { name: /^Save/ })).toBeNull();
+});
+
+it("asks before restoring the defaults, and saves them only when confirmed", async () => {
+  const roles = store();
+  const slot = renderSlot({ component: Settings }, {}, { rpc: roles.rpc });
+  await slot.findByLabelText("Label of executor");
+  fireEvent.click(slot.getByRole("button", { name: "Restore defaults" }));
+  expect(slot.getByRole("group", { name: "Restore default roles" }).textContent).toContain("replaces the whole list and its order");
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  await settle();
+  expect(writes(slot)).toHaveLength(0);
+  expect(slot.queryByRole("group", { name: "Restore default roles" })).toBeNull();
+  fireEvent.click(slot.getByRole("button", { name: "Restore defaults" }));
+  fireEvent.click(slot.getByRole("button", { name: "Replace roles" }));
+  await waitFor(() => expect(writes(slot)).toHaveLength(1));
+  expect(writes(slot)[0]!.input).toMatchObject({ expectedRevision: 2, roles: expect.arrayContaining([{ key: "planner", label: "Planner" }]) });
+});
+
+it("chains quick changes on the revision the last answer confirmed, and writes nothing for a change undone before the answer", async () => {
+  const roles = store();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const slot = renderSlot({ component: Settings }, {}, { rpc: { ...roles.rpc, updateSessionRoles: async (input: unknown) => { if (++calls === 1) await gate; return roles.rpc.updateSessionRoles(input); } } });
+  const label = await slot.findByLabelText("Label of executor");
+  fireEvent.change(label, { target: { value: "Implementer" } });
+  fireEvent.blur(label);
+  fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "auditor" } });
+  fireEvent.change(slot.getByLabelText("New role label"), { target: { value: "Auditor" } });
+  fireEvent.click(slot.getByRole("button", { name: "Add role" }));
+  fireEvent.click(slot.getByRole("button", { name: "Remove lead" }));
+  await settle();
+  expect(writes(slot)).toHaveLength(1); // one write in flight; the rest wait for its answer
+  release();
+  await waitFor(() => expect(writes(slot)).toHaveLength(2));
+  expect(writes(slot)[1]!.input).toEqual({ projectId: task.projectId, expectedRevision: 3, roles: [{ key: "executor", label: "Implementer" }, { key: "auditor", label: "Auditor" }] });
+  await waitFor(() => expect(slot.getByLabelText("Label of auditor")).toBeTruthy());
+});
+
+it("builds each action on the latest list when several run before a render", async () => {
+  const roles = store({ roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }, { key: "constructor", label: "Ctor" }], revision: 2, explicit: true });
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  let calls = 0;
+  const slot = renderSlot({ component: Settings }, {}, { rpc: { ...roles.rpc, updateSessionRoles: async (input: unknown) => { if (++calls === 1) await gate; return roles.rpc.updateSessionRoles(input); } } });
+  const label = await slot.findByLabelText("Label of executor");
+  const ctor = slot.getByLabelText("Label of constructor"); // a key that is also an inherited object property
+  const addKey = slot.getByLabelText("New role key");
+  const addLabel = slot.getByLabelText("New role label");
+  act(() => {
+    fireEvent.change(label, { target: { value: "Implementer" } });
+    fireEvent.change(ctor, { target: { value: "Builder" } });
+    fireEvent.blur(label); // a rename, a second rename, a removal, an addition and a move in one batch
+    fireEvent.blur(ctor);
+    fireEvent.click(slot.getByRole("button", { name: "Remove lead" }));
+    fireEvent.change(addKey, { target: { value: "auditor" } });
+    fireEvent.change(addLabel, { target: { value: "Auditor" } });
+  });
+  act(() => {
+    fireEvent.click(slot.getByRole("button", { name: "Add role" }));
+    fireEvent.keyDown(slot.getByRole("button", { name: /^Move constructor/ }), { key: "ArrowUp", altKey: true });
+  });
+  release();
+  await waitFor(() => expect(roles.state.current.revision).toBe(4));
+  expect(writes(slot).at(-1)!.input).toEqual({ projectId: task.projectId, expectedRevision: 3, roles: [{ key: "constructor", label: "Builder" }, { key: "executor", label: "Implementer" }, { key: "auditor", label: "Auditor" }] });
+  expect(writes(slot)).toHaveLength(2);
+});
+
+it("writes nothing more when quick changes end back on the list already in flight", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const roles = store();
+  const slot = renderSlot({ component: Settings }, {}, { rpc: { ...roles.rpc, updateSessionRoles: async (input: unknown) => { await gate; return roles.rpc.updateSessionRoles(input); } } });
+  const label = await slot.findByLabelText("Label of executor");
+  fireEvent.change(label, { target: { value: "Implementer" } });
+  fireEvent.blur(label);
+  fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "extra" } });
+  fireEvent.change(slot.getByLabelText("New role label"), { target: { value: "Extra" } });
+  fireEvent.click(slot.getByRole("button", { name: "Add role" }));
+  fireEvent.click(slot.getByRole("button", { name: "Remove extra" }));
+  release();
+  await waitFor(() => expect(roles.state.current.revision).toBe(3));
+  await settle();
+  expect(writes(slot)).toHaveLength(1);
 });
 
 it("lists a retired lead as a former lead with its reason, without a role picker or any action", async () => {
@@ -148,40 +272,213 @@ it("lists a retired lead as a former lead with its reason, without a role picker
   expect(slot.rpcCalls.filter((call) => call.method === "listTaskThreads")).toEqual([{ method: "listTaskThreads", input: { taskId: task.id, reconcile: false } }]);
 });
 
-it("keeps the owner's edits when the roles change elsewhere, pauses saving, and reloads only on request", async () => {
-  let current = { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }], revision: 2, explicit: true };
-  const slot = renderSlot({ component: Settings }, {}, {
-    rpc: { getSessionRoles: () => current, updateSessionRoles: () => { throw new Error("The session roles changed since they were read"); } },
-  });
-  await slot.findByLabelText("Label of executor");
-  fireEvent.change(slot.getByLabelText("Label of executor"), { target: { value: "Implementer" } });
-  await waitFor(() => expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", false));
-  // The manager saves another catalog meanwhile: the edits stay, saving pauses, and the page says why.
-  current = { roles: [{ key: "lead", label: "Boss" }, { key: "qa", label: "QA" }], revision: 3, explicit: true };
+it("takes an outside change into the editor while a rename is being typed, and keeps the rename on the revision it was made over", async () => {
+  const roles = store();
+  const slot = renderSlot({ component: Settings }, {}, { rpc: roles.rpc });
+  const label = await slot.findByLabelText("Label of executor");
+  fireEvent.change(label, { target: { value: "Implementer" } });
+  roles.state.current = { roles: [{ key: "lead", label: "Boss" }, { key: "executor", label: "Executor" }], revision: 3, explicit: true };
   await slot.emitRealtime("projects:changed", { projectId: task.projectId });
-  await waitFor(() => expect(slot.getByText(/changed elsewhere/)).toBeTruthy());
-  expect((slot.getByLabelText("Label of executor") as HTMLInputElement).value).toBe("Implementer");
-  expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", true);
-  expect(slot.rpcCalls.some((call) => call.method === "updateSessionRoles")).toBe(false);
-  // The explicit reload takes the current roles, discarding the edits.
-  fireEvent.click(slot.getByRole("button", { name: "Discard edits and reload" }));
   await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Boss"));
-  expect(slot.queryByLabelText("Label of executor")).toBeNull();
-  expect(slot.queryByText(/changed elsewhere/)).toBeNull();
-  expect(slot.getByRole("button", { name: "Save roles" })).toHaveProperty("disabled", true);
+  expect((label as HTMLInputElement).value).toBe("Implementer"); // the draft survives the new snapshot
+  fireEvent.blur(label);
+  await waitFor(() => expect(writes(slot)).toEqual([{ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 3, roles: [{ key: "lead", label: "Boss" }, { key: "executor", label: "Implementer" }] } }]));
+  // An outside change of the very row being typed is not overwritten.
+  fireEvent.change(label, { target: { value: "Mine" } });
+  roles.state.current = { roles: [{ key: "lead", label: "Boss" }, { key: "executor", label: "Theirs" }], revision: 9, explicit: true };
+  roles.state.current.roles[0]!.label = "Chief";
+  await slot.emitRealtime("projects:changed", { projectId: task.projectId });
+  await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Chief"));
+  fireEvent.blur(label);
+  expect((await slot.findByRole("alert")).textContent).toContain("changed elsewhere");
+  expect((label as HTMLInputElement).value).toBe("Theirs");
+  expect(writes(slot)).toHaveLength(1);
 });
 
-it("takes a catalog saved elsewhere into an untouched editor, and checks a save against the revision it was edited from", async () => {
-  let current = { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }], revision: 2, explicit: true };
-  const slot = renderSlot({ component: Settings }, {}, { rpc: { getSessionRoles: () => current, updateSessionRoles: (input: unknown) => ({ ...current, roles: rpcInput(input).roles, revision: 4 }) } });
-  await slot.findByLabelText("Label of executor");
-  current = { roles: [{ key: "lead", label: "Boss" }], revision: 3, explicit: true };
+it("shows a refused save at its row, reloads the winning catalog and never writes over it again", async () => {
+  const state = { current: { roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Executor" }], revision: 2, explicit: true } };
+  const slot = renderSlot({ component: Settings }, {}, {
+    rpc: { getSessionRoles: () => state.current, updateSessionRoles: () => { state.current = { roles: [{ key: "lead", label: "Boss" }, { key: "executor", label: "Executor" }], revision: 3, explicit: true }; throw new Error("The session roles changed since they were read"); } },
+  });
+  const label = await slot.findByLabelText("Label of executor");
+  fireEvent.change(label, { target: { value: "Implementer" } });
+  fireEvent.blur(label);
+  await waitFor(() => expect(slot.getAllByRole("alert").some((node) => node.id === "role-error-executor" && /changed since they were read/.test(node.textContent ?? ""))).toBe(true));
+  await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Boss"));
   await slot.emitRealtime("projects:changed", { projectId: task.projectId });
-  await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Boss")); // untouched: replaced without a prompt
-  fireEvent.change(slot.getByLabelText("Label of lead"), { target: { value: "Chief" } });
-  fireEvent.click(slot.getByRole("button", { name: "Save roles" }));
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateSessionRoles", input: { projectId: task.projectId, expectedRevision: 3, roles: [{ key: "lead", label: "Chief" }] } }));
+  await settle();
+  expect(writes(slot)).toHaveLength(1);
+  expect(slot.queryByRole("button", { name: "Reload roles" })).toBeNull();
 });
+
+it("keeps a refusal visible when the reload fails, writes nothing meanwhile, and offers Reload roles", async () => {
+  let reads = 0;
+  const slot = renderSlot({ component: Settings }, {}, {
+    rpc: { getSessionRoles: () => { if (++reads === 2) throw new Error("offline"); return { ...catalog, revision: reads === 1 ? 2 : 4 }; }, updateSessionRoles: () => { throw new Error("conflict"); } },
+  });
+  await slot.findByLabelText("Label of lead");
+  fireEvent.click(slot.getByRole("button", { name: "Restore defaults" })); // the confirmation stays open while the refusal arrives
+  fireEvent.click(slot.getByRole("button", { name: "Remove lead" }));
+  const reload = await slot.findByRole("button", { name: "Reload roles" });
+  const shown = (await slot.findAllByRole("alert")).map((node) => node.textContent).join(" ");
+  expect(shown).toMatch(/conflict/);
+  expect(shown).toMatch(/offline/);
+  expect(slot.getByLabelText("Label of executor")).toHaveProperty("disabled", true);
+  expect(slot.getByRole("button", { name: "Restore defaults" })).toHaveProperty("disabled", true);
+  expect(slot.getByRole("button", { name: "Replace roles" })).toHaveProperty("disabled", true);
+  expect(slot.getByRole("button", { name: /^Move executor/ })).toHaveProperty("disabled", true);
+  expect(slot.getByRole("button", { name: /^Move executor/ }).getAttribute("draggable")).toBe("false");
+  fireEvent.click(reload);
+  await waitFor(() => expect(slot.getByLabelText("Label of executor")).toHaveProperty("disabled", false));
+  expect(slot.queryByRole("button", { name: "Reload roles" })).toBeNull();
+  expect(writes(slot)).toHaveLength(1);
+});
+
+it("saves the role guidance on blur, keeps Enter for new lines, and never over a change seen elsewhere", async () => {
+  function Guidance() {
+    const [text, setText] = useState("base");
+    return <TasksRefreshProvider><button onClick={() => setText("changed")}>outside edit</button><SessionRolesSettings instructions={text} projectId={task.projectId} /></TasksRefreshProvider>;
+  }
+  const slot = renderSlot({ component: Guidance }, {}, { rpc: { getSessionRoles: () => catalog, updateProject: () => ({}) } });
+  const area = await slot.findByLabelText("Project role guidance");
+  const saves = () => slot.rpcCalls.filter((call) => call.method === "updateProject");
+  expect(slot.queryByRole("button", { name: "Save role guidance" })).toBeNull();
+  fireEvent.change(area, { target: { value: "base\nmore" } });
+  fireEvent.keyDown(area, { key: "Enter" });
+  expect(saves()).toHaveLength(0);
+  fireEvent.blur(area);
+  await waitFor(() => expect(saves()).toEqual([{ method: "updateProject", input: { projectId: task.projectId, sessionRoleInstructions: "base\nmore" } }]));
+  fireEvent.change(area, { target: { value: "é".repeat(600) } }); // 1,200 bytes
+  expect((await slot.findByRole("alert")).textContent).toContain("1,000");
+  fireEvent.blur(area);
+  await settle();
+  expect(saves()).toHaveLength(1);
+  fireEvent.change(area, { target: { value: "mine" } });
+  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
+  expect(await slot.findByText(/Guidance changed elsewhere/)).toBeTruthy();
+  fireEvent.blur(area);
+  await settle();
+  expect(saves()).toHaveLength(1);
+});
+
+it("shows what a delayed refusal left unconfirmed, drops the queued edit, reloads the winner and leaves no Failed or Retry", async () => {
+  const state = { current: catalog };
+  let rejectFirst!: () => void;
+  const gate = new Promise<void>((_resolve, reject) => { rejectFirst = () => reject(new Error("The session roles changed since they were read")); });
+  gate.catch(() => {});
+  const slot = renderSlot({ component: Settings }, {}, { rpc: { getSessionRoles: () => state.current, updateSessionRoles: async () => { await gate; return state.current; } } });
+  const label = await slot.findByLabelText("Label of executor");
+  fireEvent.change(label, { target: { value: "Implementer" } });
+  fireEvent.blur(label); // in flight
+  fireEvent.click(slot.getByRole("button", { name: "Remove lead" })); // pending behind it
+  state.current = { roles: [{ key: "lead", label: "Boss" }, { key: "executor", label: "Executor" }, { key: "qa", label: "QA" }], revision: 3, explicit: true };
+  rejectFirst();
+  await waitFor(() => expect((slot.getByLabelText("Label of lead") as HTMLInputElement).value).toBe("Boss"));
+  const alerts = slot.getAllByRole("alert").map((node) => node.textContent ?? "");
+  expect(alerts.some((text) => /changed since they were read/.test(text))).toBe(true); // the removal left the list unconfirmed: the error is at the list
+  expect(alerts.some((text) => /This change was not saved/.test(text))).toBe(true); // and the rename at its row
+  expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(slot.queryByText(/^Failed/)).toBeNull();
+  await slot.emitRealtime("projects:changed", { projectId: task.projectId });
+  await settle();
+  expect(writes(slot)).toHaveLength(1); // the pending snapshot was never sent
+  expect((slot.getByLabelText("Label of qa") as HTMLInputElement).value).toBe("QA");
+});
+
+it("drops a row's draft and error when the defaults are restored, when the role is removed and when it is gone from a new snapshot", async () => {
+  const roles = store({ roles: [{ key: "lead", label: "Lead" }, { key: "executor", label: "Old" }, { key: "scout", label: "Scout" }], revision: 2, explicit: true });
+  const slot = renderSlot({ component: Settings }, {}, { rpc: roles.rpc });
+  const field = (key: string) => slot.getByLabelText(`Label of ${key}`) as HTMLInputElement;
+  const invalid = (key: string) => { fireEvent.change(field(key), { target: { value: "   " } }); fireEvent.blur(field(key)); expect(field(key).getAttribute("aria-invalid")).toBe("true"); };
+  await slot.findByLabelText("Label of executor");
+  invalid("executor"); // restore defaults
+  fireEvent.click(slot.getByRole("button", { name: "Restore defaults" }));
+  fireEvent.click(slot.getByRole("button", { name: "Replace roles" }));
+  await waitFor(() => expect(field("executor").value).toBe("Executor"));
+  expect(field("executor").getAttribute("aria-invalid")).toBeNull();
+  await waitFor(() => expect(roles.state.current.revision).toBe(3));
+  invalid("scout"); // remove, then add the same key again
+  fireEvent.click(slot.getByRole("button", { name: "Remove scout" }));
+  await waitFor(() => expect(roles.state.current.revision).toBe(4));
+  fireEvent.change(slot.getByLabelText("New role key"), { target: { value: "scout" } });
+  fireEvent.change(slot.getByLabelText("New role label"), { target: { value: "Again" } });
+  fireEvent.click(slot.getByRole("button", { name: "Add role" }));
+  await waitFor(() => expect(field("scout").value).toBe("Again"));
+  expect(field("scout").getAttribute("aria-invalid")).toBeNull();
+  await waitFor(() => expect(roles.state.current.revision).toBe(5));
+  invalid("qa"); // removed elsewhere, then back from outside
+  roles.state.current = { ...roles.state.current, roles: roles.state.current.roles.filter((role) => role.key !== "qa"), revision: 6 };
+  await slot.emitRealtime("projects:changed", { projectId: task.projectId });
+  await waitFor(() => expect(slot.queryByLabelText("Label of qa")).toBeNull());
+  roles.state.current = { ...roles.state.current, roles: [...roles.state.current.roles, { key: "qa", label: "Back" }], revision: 7 };
+  await slot.emitRealtime("projects:changed", { projectId: task.projectId });
+  await waitFor(() => expect(field("qa").value).toBe("Back"));
+  expect(field("qa").getAttribute("aria-invalid")).toBeNull();
+});
+
+it("retries a failed guidance save with the current draft behind the same guards, and clears the failure on Reload guidance", async () => {
+  function Guidance() {
+    const [text, setText] = useState("base");
+    return <TasksRefreshProvider><button onClick={() => setText((current) => `${current}!`)}>outside edit</button><SessionRolesSettings instructions={text} projectId={task.projectId} /></TasksRefreshProvider>;
+  }
+  let fail = true;
+  const slot = renderSlot({ component: Guidance }, {}, { rpc: { getSessionRoles: () => catalog, updateProject: () => { if (fail) throw new Error("offline"); return {}; } } });
+  const saves = () => slot.rpcCalls.filter((call) => call.method === "updateProject");
+  const area = await slot.findByLabelText("Project role guidance");
+  fireEvent.change(area, { target: { value: "first" } });
+  fireEvent.blur(area);
+  fireEvent.click(await slot.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(saves()).toHaveLength(2)); // the retry still fails
+  fail = false;
+  fireEvent.change(area, { target: { value: "second" } });
+  fireEvent.click(await slot.findByRole("button", { name: "Retry" }));
+  await waitFor(() => expect(saves()).toHaveLength(3));
+  expect(saves()[2]!.input).toMatchObject({ sessionRoleInstructions: "second" });
+  await waitFor(() => expect(slot.queryByRole("button", { name: "Retry" })).toBeNull());
+  // After a seen outside change a failed save's Retry writes nothing and clears the failure.
+  fail = true;
+  fireEvent.change(area, { target: { value: "third" } });
+  fireEvent.blur(area);
+  const retry = await slot.findByRole("button", { name: "Retry" });
+  expect(saves()).toHaveLength(4);
+  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
+  fireEvent.click(retry);
+  await settle();
+  expect(saves()).toHaveLength(4);
+  expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
+  // Reload guidance drops a failure that was there when the outside change arrived.
+  fireEvent.click(slot.getByRole("button", { name: "Reload guidance" }));
+  fireEvent.change(area, { target: { value: "fifth" } });
+  fireEvent.blur(area);
+  await slot.findByRole("button", { name: "Retry" });
+  fireEvent.click(slot.getByRole("button", { name: "outside edit" }));
+  fireEvent.click(await slot.findByRole("button", { name: "Reload guidance" }));
+  expect(slot.queryByRole("button", { name: "Retry" })).toBeNull();
+  expect(saves()).toHaveLength(5);
+});
+
+it("keeps a write in flight with the project it was made for when the project changes", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => { release = resolve; });
+  const other = { roles: [{ key: "scout", label: "Scout" }], revision: 7, explicit: true };
+  function Switching() {
+    const [id, setId] = useState(task.projectId);
+    return <TasksRefreshProvider><button onClick={() => setId("proj_other")}>switch project</button><SessionRolesSettings instructions="" projectId={id} /></TasksRefreshProvider>;
+  }
+  const slot = renderSlot({ component: Switching }, {}, {
+    rpc: { getSessionRoles: (input: unknown) => (rpcInput(input).projectId === "proj_other" ? other : catalog), updateSessionRoles: async () => { await gate; return { ...catalog, revision: 3 }; } },
+  });
+  fireEvent.click(await slot.findByRole("button", { name: "Remove lead" }));
+  await waitFor(() => expect(writes(slot)).toHaveLength(1));
+  fireEvent.click(slot.getByRole("button", { name: "switch project" }));
+  await waitFor(() => expect((slot.getByLabelText("Label of scout") as HTMLInputElement).value).toBe("Scout"));
+  release();
+  await settle();
+  expect(writes(slot)).toHaveLength(1);
+  expect(writes(slot)[0]!.input).toMatchObject({ projectId: task.projectId });
+  expect(slot.queryByLabelText("Label of executor")).toBeNull();
+});
+
 
 it("puts the lead first, keeps the remaining order, and puts PR metadata below the full name", async () => {
   const title = "Example executor with a long title " + "LongToken".repeat(12);
