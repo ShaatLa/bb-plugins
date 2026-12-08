@@ -731,7 +731,7 @@ describe("review fixes", () => {
       expect(JSON.parse(f.attempts()[1].binding).aboveDefaultReason).toBeUndefined();
       expect(f.events("successor_requested")[0]!.data).toMatchObject({ previousAttemptId: first, reason: REASON, selection: { kind: "profile", profileKey: "light" }, staleAttachment: true });
       expect((await f.run(["staffing", "log", f.task.key])).stdout).toMatch(/successor_requested/);
-      // The role's agreement stays in the history, and the next call without a choice still reads it.
+      // The role's agreement stays in the history; a later call without a choice needs an explicit one, since the last launch did not use the agreement.
       expect(f.db.prepare("SELECT agreed_profile FROM staffing_roles WHERE role='executor'").get()).toEqual({ agreed_profile: "standard" });
       expect(f.db.prepare("SELECT COUNT(DISTINCT round_id) AS n FROM staffing_attempts").get()).toEqual({ n: 1 });
     });
