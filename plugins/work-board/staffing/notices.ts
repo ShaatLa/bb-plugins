@@ -2,6 +2,7 @@ import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { zoneOf } from "../queue/store";
+import { holderChecks } from "./fulfillment";
 import { boundPlannerOf, declareVerdict, isEnabled, now, openRound, participantsOf, roleChoice, roleRow, scopeEpoch, type Database } from "./store";
 
 /**
@@ -9,9 +10,9 @@ import { boundPlannerOf, declareVerdict, isEnabled, now, openRound, participants
  * and assigned session. A reminder waits its delay in `next_at`; one resolved or superseded before it is due is canceled, never sent.
  */
 type Row = NoticeRow & { notice_id: string; kind: string; ref: string; text: string; created_at: string };
-type Ref = { roundId?: string; role?: string; revision?: number; scopeEpoch?: number };
+type Ref = { roundId?: string; role?: string; revision?: number; scopeEpoch?: number; holders?: string };
 
-export const REMINDERS = ["declare", "lead_proposal", "planner_proposal", "setup", "mismatch", "v2_redeclare"];
+export const REMINDERS = ["declare", "lead_proposal", "planner_proposal", "setup", "mismatch", "v2_redeclare", "holder_variant"];
 
 /**
  * Whether a reminder no longer applies, read from the card's facts now: staffing is off, the card is closed or archived, the step was taken, the
@@ -32,6 +33,11 @@ export function staleNotice(db: Database, row: Pick<Row, "kind" | "ref" | "task_
   if (row.kind === "setup") return true;
   if (!round || round.id !== ref.roundId) return true;
   const role = roleRow(db, round.id, ref.role ?? "");
+  if (row.kind === "holder_variant") {
+    // Void once the role is no longer agreed at this revision, the holders left or changed, or the recipient is no longer the lead.
+    if (!role || role.state !== "agreed" || role.revision !== ref.revision || row.recipient !== p.lead) return true;
+    return holderChecks(db, row.task_id, role).filter((check) => check.verdict !== "match").map((check) => check.threadId).join(",") !== ref.holders;
+  }
   if (!role || role.state !== "waiting") return true;
   if (row.kind === "lead_proposal") return roleChoice(role, "lead") !== null || row.recipient !== p.lead;
   if (row.kind === "planner_proposal") return roleChoice(role, "planner") !== null || row.recipient !== boundPlannerOf(round, p);

@@ -50,10 +50,10 @@ const exported = (f: ReturnType<typeof fixture>) => captureStaffingProject(f.db,
 const strings = (value: unknown): string[] => { const out: string[] = []; JSON.stringify(value, (_k, v) => { if (typeof v === "string") out.push(v); return v; }); return out; };
 
 describe("the projection vocabulary", () => {
-  it("has exactly one entry per live event kind, with the claim as the only local-only kind", () => {
+  it("has exactly one entry per live event kind, with the claim and the two fulfilment events as the only local-only kinds", () => {
     expect(Object.keys(PROJECTIONS).sort()).toEqual([...EVENT_KINDS].sort());
-    expect(exportedKinds().filter((entry) => !entry.exported).map((entry) => entry.kind)).toEqual(["claim"]);
-    expect(EVENT_KINDS).toHaveLength(21);
+    expect(exportedKinds().filter((entry) => !entry.exported).map((entry) => entry.kind)).toEqual(["claim", "fulfillment_reopened", "fulfilled_retry_requested"]);
+    expect(EVENT_KINDS).toHaveLength(23);
   });
 
   it("projects a stored sample of every live kind, and a version of every outcome, into a record the schema accepts, with no peer text", () => {

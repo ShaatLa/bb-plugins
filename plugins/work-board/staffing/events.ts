@@ -32,7 +32,15 @@ export interface EventData {
   started: { attemptId: string; kind: string; profile: string | null; threadId: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null }; catalogRevision: string | null; fallbackReason: string | null; attachment: string };
   fallback: { attemptId: string; profile: string | null; reason: string; actual: { providerId: string; modelId: string; effort: string; tier?: string | null } };
   attachment: { attemptId: string; attachment: string };
-  fulfilled_elsewhere: { detail: string };
+  /** `holders` (local, never exported) are the sessions whose launch receipts were checked against the agreed variant when the role was counted. */
+  fulfilled_elsewhere: { detail: string; holders?: string[] };
+  /** A role counted as fulfilled by a session that provably ran another variant is agreed again. Local: never exported or imported. */
+  fulfillment_reopened: { detail: string; holders: string[] };
+  /**
+   * A lead or the manager asked to start the agreed variant after the matching holder left. `released` are the still-attached rows of holders the host showed
+   * gone: they stop holding the role while that very row stays as it was (a re-attachment makes a new row). Local: never exported or imported.
+   */
+  fulfilled_retry_requested: { reason: string; roleRevision: number; released: { threadId: string; linkId: string; attachedAt: string }[] };
   superseded: { cause: string; detail: string };
   outcome: { attemptId: string; version: number; cost: unknown; reviewRounds: unknown };
   outcome_update: { attemptId: string; version: number; cost: unknown; reviewRounds: unknown };
@@ -41,7 +49,7 @@ export type EventKind = keyof EventData;
 
 export const EVENT_KINDS = [
   "roles_declared", "planner_selected", "proposal", "mismatch", "match", "decision", "override", "retry", "claim", "hold", "refusal", "emergency_requested", "successor_requested",
-  "unknown", "started", "fallback", "attachment", "fulfilled_elsewhere", "superseded", "outcome", "outcome_update",
+  "unknown", "started", "fallback", "attachment", "fulfilled_elsewhere", "fulfillment_reopened", "fulfilled_retry_requested", "superseded", "outcome", "outcome_update",
 ] as const satisfies readonly EventKind[];
 // Compile-time: the list names every kind of the table.
 const complete: Exclude<EventKind, (typeof EVENT_KINDS)[number]> extends never ? true : never = true;

@@ -27,6 +27,8 @@ export function describeStaffingEvent(event: StaffingEvent): string {
     case "fallback": return `${role}Spawn Gate used another provider: ${data.reason}`;
     case "attachment": return `${role}attachment ${data.attachment}`;
     case "fulfilled_elsewhere": return `${role}already held by a live session; nothing started`;
+    case "fulfillment_reopened": return `${role}counted as fulfilled by a session that ran another variant; agreed again`;
+    case "fulfilled_retry_requested": return `${role}${event.actor} asked to start the agreed variant: ${data.reason}`;
     case "superseded": return `Round ended: ${data.detail ?? data.cause}`;
     case "outcome": case "outcome_update": return `${role}outcome v${data.version}: cost ${data.cost?.usd ?? "unavailable"}${data.cost?.partial ? " (partial)" : ""}; ${data.reviewRounds?.value} plan review rounds (whole card)`;
     default: return `${role}${event.kind}`;

@@ -22,7 +22,7 @@ function roleLine(role: StaffingRoleView): string {
   const planner = role.plannerProposal ? `planner ${role.plannerProposal.pair ? choiceLabel(role.plannerProposal.pair) : role.plannerProposal.profile}` : "planner -";
   const effective = role.effective ? `${role.effective.pair ? choiceLabel(role.effective.pair) : role.effective.profile} (${role.effective.how} by ${role.effective.by})` : "not agreed";
   const launched = role.launch ? ` · started ${role.launch.threadId} with ${tuple(role)}${role.launch.fallbackReason ? ` (fallback: ${role.launch.fallbackReason})` : ""}, attachment ${role.launch.attachment}, launch attempt ${role.launch.attemptId}${role.launch.successorOf ? `, successor of ${role.launch.successorOf.previousThreadId} (attempt ${role.launch.successorOf.previousAttemptId}): ${role.launch.successorOf.reason}` : ""}` : "";
-  return `  ${role.role} [r${role.revision}] ${role.state}: ${lead}, ${planner} → ${effective}${role.hold ? ` · held: ${role.hold.code}` : ""}${launched}`;
+  return `  ${role.role} [r${role.revision}] ${role.state}: ${lead}, ${planner} → ${effective}${role.hold ? ` · held: ${role.hold.code}` : ""}${launched}${role.hold ? `\n    ${role.hold.message}` : ""}`;
 }
 
 export function describeStaffing(view: StaffingView): string {

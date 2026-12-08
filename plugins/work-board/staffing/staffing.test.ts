@@ -156,14 +156,14 @@ describe("gates", () => {
     expect(f.attempts().map((attempt) => attempt.state)).toEqual(["started"]);
   });
 
-  it("records a role a live attachment already holds as fulfilled elsewhere and starts nothing", async () => {
+  it("keeps a role agreed while a live attachment without a launch receipt holds it, and starts nothing", async () => {
     const f = fixture();
     await f.ready();
     f.attach("thr_existing", "executor");
     await holds(f);
     expect(f.attempts()).toHaveLength(0);
-    expect(f.events("fulfilled_elsewhere")).toHaveLength(1);
-    expect((await f.call("getStaffing", { taskId: f.task.id })).rounds[0].roles[0].state).toBe("fulfilled");
+    expect(f.events("fulfilled_elsewhere")).toHaveLength(0);
+    expect((await f.call("getStaffing", { taskId: f.task.id })).rounds[0].roles[0]).toMatchObject({ state: "agreed", hold: { code: "role_filled" } });
   });
 
   it("holds while the lead is present but unavailable, then starts when it is back", async () => {

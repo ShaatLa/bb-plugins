@@ -21,6 +21,8 @@ import { staffingBindingV2, staffingOutcomeV2, type StaffingBindingV2, type Staf
 import { choiceFields, choiceLabel, staffingPair, type StaffingChoice, type StaffingPair } from "../shared/staffing-pair";
 import { attemptDigestV2, readCatalogV2, readOutcomeV2, startAttemptV2, verifyOutcomeV2 } from "./peer-v2";
 import { launchIdentity } from "./archive";
+import { allMatch, bindingChoice, fulfilmentProof, holderChecks, holderDiagnosis, markedHolders, releasedThreads, unresolvedChildren } from "./fulfillment";
+import { CARD_ROLE_LIVE } from "./fulfillment";
 import { assertSafeText, safeText } from "./secret-scan";
 import { cancelStaleNotices, drainStaffingNotices, noticeStatus, queueNotice, recordDecision, syncDeliveryDecisions, type Decision } from "./notices";
 import { childCost, heavyShareExceeded, isUnsupported, listProfiles, observeQuota, readOutcome, startAttempt, type StartMethod } from "./spawn";
@@ -40,7 +42,6 @@ export const staffingTimeouts = {
 export { StaffingError };
 const REMINDER_MS = 30 * 60_000;
 const OUTCOME_REFRESH_MS = 3 * 24 * 60 * 60_000;
-const CARD_ROLE_LIVE = "('starting','working','idle')";
 
 type Task = NonNullable<ReturnType<TasksApiStore["tasks"]["getTask"]>>;
 type Project = NonNullable<ReturnType<TasksApiStore["tasks"]["getProject"]>>;
@@ -77,7 +78,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   const planOf = (taskId: string) => db.prepare<[string], { version: number; state: string }>("SELECT version, state FROM task_plans WHERE task_id=?").get(taskId);
   /** A successor start may pass the stale attachment of the one session it replaces, and only that one, once the host showed it is gone. */
-  type Replaced = { previousThreadId: string; staleAttachment: boolean };
+  type Replaced = { previousThreadId: string; staleAttachment: boolean; alsoGone?: string[] };
   function syncHold(task: Task, project: Project, role: LaunchRole, replaced?: Replaced): Hold | null {
     if (task.archivedAt || isClosedStatus(project, task.status)) return { code: "stale_claim", message: "The card is archived, Done or canceled." };
     if (!isEnabled(db, project.id)) return { code: "staffing_disabled", message: "Staffing is off for this project." };
@@ -93,10 +94,19 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       if (startQueueHead(startQueueCards(db, project.id))?.taskId !== task.id) return { code: "queue_blocked", message: "The card is not at the head of the start queue." };
     }
     if (activeStart(db, task.id)) return { code: "queue_blocked", message: "The card has a scheduled start or one in flight." };
+    return roleOccupancy(task, role, replaced);
+  }
+  /**
+   * Whether the role is free: no conflicting launch evidence, no live holder, no child still to be resolved. Independent of every other gate, so a plan, queue or
+   * dependency hold never hides it. Sessions an explicit retry released, and the one a successor replaces, stop holding the role while their rows stay as seen.
+   */
+  function roleOccupancy(task: Task, role: LaunchRole, replaced?: Replaced): Hold | null {
     const conflict = db.prepare<[string, string]>("SELECT 1 FROM staffing_attempts WHERE task_id=? AND role=? AND reason_code='receipt_conflict' LIMIT 1").get(task.id, role);
     if (conflict) return { code: "role_filled", message: `Conflicting launch evidence for ${role} needs reconciliation.`, child: true };
-    const passed = replaced?.staleAttachment ? replaced.previousThreadId : "";
-    const holder = db.prepare<[string, string, string], { thread_id: string }>(`SELECT thread_id FROM task_threads WHERE task_id=? AND role=? AND live_status IN ${CARD_ROLE_LIVE} AND thread_id<>?`).get(task.id, role, passed);
+    const round = openRound(db, task.id);
+    const open = round && roleRow(db, round.id, role);
+    const passed = JSON.stringify([...(replaced?.staleAttachment ? [replaced.previousThreadId, ...(replaced.alsoGone ?? [])] : []), ...(open ? releasedThreads(db, task.id, open) : [])]);
+    const holder = db.prepare<[string, string, string], { thread_id: string }>(`SELECT thread_id FROM task_threads WHERE task_id=? AND role=? AND live_status IN ${CARD_ROLE_LIVE} AND thread_id NOT IN (SELECT value FROM json_each(?)) ORDER BY thread_id`).get(task.id, role, passed);
     if (holder) return { code: "role_filled", message: `${holder.thread_id} already holds the ${role} role on this card.` };
     // A child Spawn Gate confirmed for this role that is not attached yet (or whose attachment is unconfirmed) still fences it, in every round, until it is
     // resolved: attached, confirmed, or gone from the host. A second child must not start beside it.
@@ -319,8 +329,54 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     })();
   }
 
+  /**
+   * The explicit start of the agreed variant for a role counted as fulfilled: asked after the matching holder left, or when the old mark proves nothing. Every
+   * fact is read again in the transaction; a session still attached is passed only when the host showed it gone. Nothing here starts a session: the role is
+   * agreed again and the ordinary pass, with every gate and the occupancy check, does.
+   */
+  async function retryFulfilled(caller: string, input: Extract<StaffingToolInput, { action: "retry" }>, task: Task, project: Project, seenRound: RoundRow, seen: RoleRow) {
+    const deny = (code: string, text: string): never => refuse(`[${code}] ${text}`, code);
+    const holders = markedHolders(db, seenRound.id, seen.role) ?? [];
+    type Link = { id: string; attached_at: string };
+    // Only an attachment to this card in this role holds it: a former holder now attached in another role never blocks the retry.
+    const linkOf = (id: string) => db.prepare<[string, string, string], Link>("SELECT id, attached_at FROM task_threads WHERE task_id=? AND thread_id=? AND role=?").get(task.id, id, seen.role);
+    // Every marked holder that is still attached, whatever its status, is read on the host; the transaction checks the row is still the one that was read.
+    const seenLinks = new Map<string, { link: Link; host: "gone" | "live" | "unknown" }>();
+    for (const id of holders) { const link = linkOf(id); if (link) seenLinks.set(id, { link, host: await hostState(id) }); }
+    return db.transaction(() => {
+      const p = participants(task.id, project.id);
+      if (!leadActor(caller, p) && caller !== p.manager) return deny("not_authorized", "Only the current lead or the configured manager asks for a new attempt");
+      try { assertSafeText(input.reason, "reason"); } catch (error) { return deny("invalid_reason", errorMessage(error)); }
+      const round = openRound(db, task.id);
+      if (!round || round.id !== seenRound.id) return deny("round_changed", "The staffing round changed; read it again with bb work-board staffing show");
+      const row = roleRow(db, round.id, seen.role);
+      if (!row || row.state !== "fulfilled" || row.revision !== seen.revision) return deny("stale_revision", `The ${seen.role} role changed; read it again with bb work-board staffing show`);
+      if (openAttempt(db, task.id, row.role)) return deny("launch_in_flight", `A launch of the ${row.role} role is in flight or unresolved; wait for its outcome`);
+      const released: { threadId: string; linkId: string; attachedAt: string }[] = [];
+      for (const id of holders) {
+        const now = linkOf(id);
+        if (!now) continue;
+        const read = seenLinks.get(id);
+        if (!read || read.link.id !== now.id || read.link.attached_at !== now.attached_at) return deny("reattached", `${id} was attached to the card again while the host was read; nothing was changed, try again`);
+        if (read.host === "live") return deny("previous_session_live", `${id}, the session the role was counted for, is still attached and exists on the host: finish its handover and detach or archive it first`);
+        if (read.host !== "gone") return deny("host_unknown", `The host did not confirm that ${id} is gone, and it is still attached; nothing was changed, try again`);
+        released.push({ threadId: id, linkId: now.id, attachedAt: now.attached_at });
+      }
+      // Occupancy is read on its own: a plan, queue or dependency hold neither blocks the retry nor hides a live holder, a conflict or an unresolved child.
+      const gate = roleOccupancy(task, row.role, released.length ? { previousThreadId: released[0]!.threadId, staleAttachment: true, alsoGone: released.slice(1).map((entry) => entry.threadId) } : undefined);
+      if (gate) return deny(gate.child ? "role_unresolved" : "role_held", `The ${row.role} role is not free: ${gate.message}`);
+      db.prepare<[string, string]>("UPDATE staffing_roles SET state='agreed' WHERE round_id=? AND role=? AND state='fulfilled'").run(round.id, row.role);
+      bumpRole(db, round.id, row.role);
+      appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "fulfilled_retry_requested", actor: caller, data: { reason: input.reason, roleRevision: row.revision + 1, released } });
+      return { task, text: `${row.role} is agreed again; the agreed variant starts when every gate allows it.`, attempt: null as AttemptRow | null };
+    })();
+  }
+
   async function retry(caller: string, input: Extract<StaffingToolInput, { action: "retry" }>) {
     const { task, project } = target(input.key);
+    const seenRound = openRound(db, task.id);
+    const seenRole = seenRound && roleRow(db, seenRound.id, input.role);
+    if (seenRound && seenRole?.state === "fulfilled") return retryFulfilled(caller, input, task, project, seenRound, seenRole);
     const result = db.transaction(() => {
       const p = participants(task.id, project.id);
       if (!leadActor(caller, p) && caller !== p.manager) return refuse("Only the current lead or the configured manager asks for a new attempt");
@@ -390,13 +446,6 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         pair !== null && (typeof pair === "string" || !available.some((choice) => choice.strength === pair.strength && choice.efforts.includes(pair.effort))));
       return unusable ? "no_eligible_selection" : null;
     };
-  }
-
-  /** The profile or pair a launch's claim asked for; null for an explicit provider, model and effort. */
-  function bindingChoice(binding: ClaimBinding | StaffingBindingV2): StaffingChoice | null {
-    if (binding.kind === "automatic") return "profileKey" in binding ? binding.profileKey : binding.selection;
-    const chosen = binding.selection;
-    return chosen.kind === "profile" ? chosen.profileKey : chosen.kind === "pair" ? { strength: chosen.strength, effort: chosen.effort } : null;
   }
 
   type ManualSelection = { kind: "profile"; profileKey: string } | ({ kind: "pair" } & StaffingPair) | { kind: "explicit"; providerId: string; modelId: string; effort: string };
@@ -492,7 +541,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       const round = openRound(db, task.id) ?? refuse("There is no open staffing round", "no_open_round");
       assertRoundProtocol(project.id, round, protocol);
       const row = declaredRole(round, input.role);
-      if (row.state !== "started") refuse(`The ${input.role} role is ${row.state}, not started: a successor replaces the session of a started role.${row.state === "waiting" || row.state === "agreed" ? " Use propose, override or emergency to start it." : ""}`, "role_not_started");
+      if (row.state !== "started") refuse(`The ${input.role} role is ${row.state}, not started: a successor replaces the session of a started role.${row.state === "waiting" || row.state === "agreed" ? " Use propose, override or emergency to start it." : row.state === "fulfilled" ? " A fulfilled role was counted from a session of an earlier round and has no launch of this round to replace. If that session ran another variant than the agreed one, release the role (detach or archive the session) and the agreed variant starts by itself; once a matching holder is gone, call retry with a reason." : ""}`, "role_not_started");
       if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with bb work-board staffing show`, "stale_revision");
       const last = lastLaunch(db, round.id, row.role) ?? refuse(`The ${input.role} role has no confirmed launch to replace`, "no_previous_launch");
       if (last.attempt_id !== input.previousAttemptId) refuse(`The last confirmed launch of ${input.role} is attempt ${last.attempt_id}, not ${input.previousAttemptId}; read it again with bb work-board staffing show`, "stale_previous_attempt");
@@ -952,6 +1001,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
             // (Only an attempt of this round: an earlier round's attempt of the same role consumed nothing here.)
             if (latest && latest.round_id === row.round_id && latest.role_revision === row.revision && latest.state !== "superseded") continue;
             const gate = syncHold(task, project, row.role);
+            // A live holder fulfils the role only when its launch receipt confirms the agreed variant; any other holder leaves the role agreed (the view and a reminder say why).
             if (gate?.code === "role_filled" && !gate.child) { markFulfilled(task, row, gate.message); continue; }
             if (gate) continue;
             const p = participants(task.id, project.id);
@@ -962,6 +1012,8 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
               const fresh = roleRow(db, round.id, row.role);
               const current = openRound(db, task.id);
               if (!fresh || !current || current.id !== round.id || fresh.revision !== row.revision || fresh.state !== "agreed" || openAttempt(db, task.id, row.role)) return null;
+              // The role may have been held again while the parent was confirmed: the occupancy is read once more as the attempt is created.
+              if (syncHold(task, project, row.role)) return null;
               const choice = roleChoice(fresh, "agreed");
               const parent = parentOf(participants(task.id, project.id));
               if (!choice || !parent || (typeof choice === "string" ? 1 : 2) !== current.protocol || current.protocol !== protocolOf(project.id)) return null;
@@ -977,13 +1029,43 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     }
   }
 
+  /** Counts the role as fulfilled only when every live holder's launch receipt confirms the agreed variant, read again inside the transaction. */
   function markFulfilled(task: Task, row: RoleRow, detail: string) {
-    db.transaction(() => {
+    const done = db.transaction(() => {
+      const fresh = roleRow(db, row.round_id, row.role);
+      if (!fresh || fresh.state !== "agreed" || fresh.revision !== row.revision || openRound(db, task.id)?.id !== row.round_id) return false;
+      const checks = holderChecks(db, task.id, fresh);
+      if (!allMatch(checks)) return false;
       db.prepare<[string, string]>("UPDATE staffing_roles SET state='fulfilled' WHERE round_id=? AND role=? AND state='agreed'").run(row.round_id, row.role);
       bumpRound(db, row.round_id);
-      appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "fulfilled_elsewhere", actor: "Work Board", data: { detail } });
+      appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "fulfilled_elsewhere", actor: "Work Board", data: { detail, holders: checks.map((check) => check.threadId) } });
+      return true;
     })();
-    publish(task);
+    if (done) publish(task);
+  }
+
+  /** A role an older version counted as fulfilled by a session that provably ran another variant is agreed again, with its choice and inputs kept. */
+  function reopenMistaken() {
+    const rows = db.prepare<[], { round_id: string; task_id: string; role: LaunchRole }>(`SELECT x.round_id, r.task_id, x.role FROM staffing_roles x JOIN staffing_rounds r ON r.id=x.round_id
+      JOIN tasks t ON t.id=r.task_id JOIN staffing_projects p ON p.project_id=t.project_id WHERE r.state='open' AND x.state='fulfilled' AND p.enabled=1 AND t.archived_at IS NULL`).all();
+    for (const seen of rows) {
+      const task = store.tasks.getTask(seen.task_id);
+      const project = task && store.tasks.getProject(task.projectId);
+      if (!task || !project || task.archivedAt || isClosedStatus(project, task.status)) continue;
+      const done = db.transaction(() => {
+        const row = roleRow(db, seen.round_id, seen.role);
+        if (!row || row.state !== "fulfilled" || openRound(db, task.id)?.id !== seen.round_id) return false;
+        const proof = fulfilmentProof(db, task.id, row);
+        if (proof.state !== "wrong") return false;
+        db.prepare<[string, string]>("UPDATE staffing_roles SET state='agreed' WHERE round_id=? AND role=? AND state='fulfilled'").run(row.round_id, row.role);
+        bumpRole(db, row.round_id, row.role);
+        const bad = proof.checks.filter((check) => check.verdict === "mismatch");
+        appendEvent(db, { taskId: task.id, roundId: row.round_id, role: row.role, kind: "fulfillment_reopened", actor: "Work Board",
+          data: { detail: safeText(bad.map((check) => `${check.threadId} was launched as ${check.actual}`).join("; ")), holders: proof.checks.map((check) => check.threadId) } });
+        return true;
+      })();
+      if (done) publish(task);
+    }
   }
 
   /** Whether the thread is live on the host right now (a failed read counts as not live, and asks again on the next sweep). */
@@ -1047,6 +1129,19 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
           continue;
         }
         const planner = boundPlanner(round, p);
+        // One reminder per round, role, revision and holder set when a live holder is not confirmed to run the agreed variant.
+        for (const row of db.prepare<[string], RoleRow>("SELECT * FROM staffing_roles WHERE round_id=? AND state='agreed'").all(round.id)) {
+          const checks = holderChecks(db, task.id, row).filter((check) => check.verdict !== "match");
+          const gate = syncHold(task, project, row.role);
+          const text = holderDiagnosis(row, checks, alsoInTheWay(task, row, gate));
+          if (!text) continue;
+          const holders = checks.map((check) => check.threadId).join(",");
+          const identity = `holder_variant:${round.id}:${row.role}:${row.revision}:${holders}`;
+          // Only while the holder is what decides admission: another gate (or a fence) in the way says nothing the lead can act on yet.
+          if (!(gate?.code === "role_filled" && !gate.child)) { logDecision(task, { projectId, taskId: task.id, kind: "holder_variant", role: row.role, identity, reason: `suppressed_${gate?.code ?? "not_blocking"}` }); continue; }
+          if (lead) queueNotice(db, { ...common, kind: "holder_variant", ref: { roundId: round.id, role: row.role, revision: row.revision, holders }, dedupKey: identity, recipient: lead, text: `${task.key}: ${safeText(text)}` });
+          else if (noticeStatus(db, identity, "") !== "consumed") logDecision(task, { projectId, taskId: task.id, kind: "holder_variant", role: row.role, identity, reason: "suppressed_no_lead" });
+        }
         for (const row of db.prepare<[string], RoleRow>("SELECT * FROM staffing_roles WHERE round_id=? AND state='waiting'").all(round.id)) {
           const ref = { roundId: round.id, role: row.role, revision: row.revision };
           const none = (kind: string, identity: string, reason: string) => logDecision(task, { projectId, taskId: task.id, kind, role: row.role, identity, reason });
@@ -1136,13 +1231,14 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     const run = (chains.get(bb) ?? Promise.resolve()).then(async () => {
       await step("reconcile", reconcile);
       await step("fences", releaseFences);
+      await step("fulfilled marks", reopenMistaken);
       await step("launches", launches);
       await step("stale notices", () => cancelStaleNotices(db));
       await step("reminders", reminders);
       await step("v2 declarations", redeclareAfterCutover);
       await step("catalog notices", observeCatalogs);
       await step("outcomes", outcomes);
-      await step("notices", async () => { cancelStaleNotices(db); await drainStaffingNotices(bb); });
+      await step("notices", async () => { cancelStaleNotices(db); cancelUnadmittedHolderNotices(); await drainStaffingNotices(bb); });
       await step("delivery diagnostics", () => syncDeliveryDecisions(db));
     });
     chains.set(bb, run.catch(() => undefined));
@@ -1150,6 +1246,26 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   }
 
   // --- Reading and the setting ---
+
+  /** What stands in the way of a start besides the holders: another gate now, or a child that is not attached yet and fences the role. */
+  function alsoInTheWay(task: Task, row: RoleRow, gate: Hold | null): string[] {
+    const also: string[] = [];
+    if (gate && !(gate.code === "role_filled" && !gate.child)) also.push(`${gate.code}: ${gate.message}`);
+    const children = unresolvedChildren(db, task.id, row.role);
+    if (children.length && !gate?.child) also.push(`${children.join(", ")} was started for this role and is not attached yet; it fences the role until it is resolved.`);
+    return also;
+  }
+
+  /** A queued holder reminder is withdrawn while another gate, not the holder, decides whether the role can start. */
+  function cancelUnadmittedHolderNotices() {
+    const rows = db.prepare<[], { notice_id: string; task_id: string; ref: string }>("SELECT notice_id, task_id, ref FROM staffing_notices WHERE kind='holder_variant' AND state IN ('pending','failed_on_card')").all();
+    for (const row of rows) {
+      const task = store.tasks.getTask(row.task_id);
+      const project = task && store.tasks.getProject(task.projectId);
+      const gate = task && project ? syncHold(task, project, (JSON.parse(row.ref) as { role: LaunchRole }).role) : null;
+      if (!(gate?.code === "role_filled" && !gate.child)) db.prepare<[string]>("UPDATE staffing_notices SET state='canceled', next_at=NULL WHERE notice_id=?").run(row.notice_id);
+    }
+  }
 
   function view(taskId: string): StaffingView {
     const task = store.tasks.getTask(taskId) ?? refuse("Task not found");
@@ -1166,8 +1282,17 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         const what = attempt.state === "unknown" ? "has an unknown outcome; a session may exist and attempt " + attempt.attempt_id + " is reconciled by id" : attempt.state.replace("_", " ");
         return { code: attempt.reason_code ?? attempt.state, message: safeText(`Successor start ${what}${attempt.message && attempt.state !== "unknown" ? `: ${attempt.message}` : ""}`) };
       }
+      if (role.state === "fulfilled") {
+        const proof = fulfilmentProof(db, task.id, role);
+        return proof.state === "proven" ? null : { code: "fulfillment_unverified", message: proof.state === "wrong"
+          ? safeText(`A session counted for this role was launched as another variant (${proof.checks.filter((check) => check.verdict === "mismatch").map((check) => `${check.threadId}: ${check.actual}`).join("; ")}); the role is agreed again on the next pass.`)
+          : "The role was counted as fulfilled by an earlier session whose launched variant is not confirmed (no launch receipt for this card and role). Nothing starts by itself: once the role is free, the lead or the manager calls retry with a reason to start the agreed variant." };
+      }
       if (role.state !== "agreed") return null;
       const hold = syncHold(task, project, role.role);
+      // A live holder that is not confirmed to run the agreed variant is explained together with whatever else stands in the way of a start.
+      const bad = holderChecks(db, task.id, role).filter((check) => check.verdict !== "match");
+      if (bad.length) return { code: hold?.code ?? "role_filled", message: safeText(holderDiagnosis(role, bad, alsoInTheWay(task, role, hold))!) };
       if (hold) return { code: hold.code, message: hold.message };
       return attempt?.protocol === 2 && attempt.round_id === round.id && attempt.role_revision === role.revision &&
         (attempt.state === "cap_held" || attempt.state === "reason_held") && attempt.reason_code

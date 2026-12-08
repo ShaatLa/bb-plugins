@@ -312,6 +312,8 @@ export const PROJECTIONS: { [K in EventKind]: Projection<K> } = {
   fallback: (d) => ({ attemptId: d.attemptId, profile: d.profile, reason: cut(d.reason, REASON_MAX), actual: actualOf(d.actual) }),
   attachment: (d) => ({ attemptId: d.attemptId, attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),
   fulfilled_elsewhere: () => ({}),
+  fulfillment_reopened: "local",
+  fulfilled_retry_requested: "local",
   superseded: () => ({ cause: "scope_change" as const }),
   outcome: (d) => ({ attemptId: d.attemptId, version: 1 as const, cost: costOf(d.cost), reviewRounds: roundsOf(d.reviewRounds) }),
   outcome_update: (d) => ({ attemptId: d.attemptId, version: Math.max(2, Math.trunc(Number(d.version) || 2)), cost: costOf(d.cost), reviewRounds: roundsOf(d.reviewRounds) }),
