@@ -71,15 +71,22 @@ export function registerStaffing(bb: BbPluginApi, store: TasksApiStore) {
   });
   bb.agents.registerTool({
     name: STAFFING_TOOL,
-    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog selection per role (a profile in v1, a strength and effort pair in v2; see bb work-board staffing catalog KEY) with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start), successor (the current lead starts a logged replacement for a started role whose session is detached, archived, deleted or missing; it needs a reason, expectedRevision and previousAttemptId, goes through the same Spawn Gate admission and gates, and is refused while the previous session is still attached and live). The caller is the verified calling thread.",
+    description: "Staff a Work Board card's launch roles. The lead declares the roles (executor, designer, QA); the lead and the plan's planner each propose a Spawn Gate catalog selection per role (a profile in v1, a strength and effort pair in v2; see bb work-board staffing catalog KEY) with a short reason; equal proposals agree, otherwise the lead decides. Once agreed and every gate allows it, Work Board starts the session through Spawn Gate. Actions: declare, select_planner, propose, decide, override, retry, emergency (manual start after a blocked or refused automatic start), successor (the current lead starts a logged replacement for a started role whose session is detached, archived, deleted or missing; it needs a reason, expectedRevision and previousAttemptId, goes through the same Spawn Gate admission and gates, repeats the agreed selection unless a profile, pair or providerId, modelId and effort is given, and is refused while the previous session is still attached and live; a refusal starts with its [code]). The caller is the verified calling thread.",
     parameters: toolParameters,
     async execute(input, ctx) {
+      // `successor` is told apart before the arguments are parsed: only its refusals start with a `[code]`; the other actions keep their answers.
+      const successor = (input as { action?: unknown } | null)?.action === "successor";
+      const fail = (text: string, code?: string) => ({ content: [{ type: "text" as const, text: successor && code ? `[${code}] ${text}` : text }], isError: true });
       const caller = ctx?.threadId;
-      if (!caller?.startsWith("thr_")) return { content: [{ type: "text" as const, text: "No calling thread context; nothing was changed" }], isError: true };
+      if (!caller?.startsWith("thr_")) return fail("No calling thread context; nothing was changed", "missing_caller");
       const parsed = staffingToolInput.safeParse(Object.fromEntries(Object.entries(input).filter(([, value]) => value !== undefined)));
-      if (!parsed.success) return { content: [{ type: "text" as const, text: `Invalid input for ${(input as { action?: string }).action}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "value"}: ${issue.message}`).join("; ")}; nothing was changed` }], isError: true };
+      if (!parsed.success) return fail(`Invalid input for ${(input as { action?: string }).action}: ${parsed.error.issues.map((issue) => `${issue.path.join(".") || "value"}: ${issue.message}`).join("; ")}; nothing was changed`, "invalid_input");
       try { return await service.act(caller, parsed.data); } catch (error) {
-        return { content: [{ type: "text" as const, text: `${error instanceof StaffingError ? error.message : errorMessage(error)}; nothing was changed` }], isError: true };
+        if (error instanceof StaffingError) return fail(`${error.message}; nothing was changed`, error.code ?? "refused");
+        // An unexpected failure is not an expected refusal: no code, and after a possible admission nothing is said about the card staying unchanged.
+        return successor
+          ? fail(`Unexpected failure: ${errorMessage(error)}. The successor start may already have been requested; read bb work-board staffing show before repeating`)
+          : fail(`${errorMessage(error)}; nothing was changed`);
       }
     },
   });

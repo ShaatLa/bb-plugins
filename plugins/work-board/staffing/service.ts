@@ -15,7 +15,7 @@ import { firstReachable } from "../steer";
 import {
   claimBindingSchema, type BuilderInputs, type ClaimBinding, type HeldCode, type LaunchRole, type QuotaObservation, type SpawnOutcome, type StaffingToolInput, type StaffingView,
 } from "../shared/staffing";
-import { StaffingError, refuse } from "./errors";
+import { StaffingError, coded, refuse } from "./errors";
 import { staffingSettings } from "./settings";
 import { staffingBindingV2, staffingOutcomeV2, type StaffingBindingV2, type StaffingOutcomeV2 } from "../shared/staffing-v2";
 import { choiceFields, choiceLabel, staffingPair, type StaffingChoice, type StaffingPair } from "../shared/staffing-pair";
@@ -64,12 +64,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   function target(key: string, mustBeOpen = true) {
     const task = store.tasks.getTaskByKey(key) ?? store.tasks.getTask(key);
-    if (!task) return refuse(`Card ${key} was not found`);
+    if (!task) return refuse(`Card ${key} was not found`, "card_not_found");
     const project = store.tasks.getProject(task.projectId);
-    if (!project) return refuse(`Card ${key} has no project`);
-    if (!isEnabled(db, project.id)) return refuse(`Staffing is off for project ${project.prefix}; the owner turns it on in the project settings`);
-    if (!project.linkedBbProjectId) return refuse("The card's project is not linked to a bb project");
-    if (mustBeOpen && (task.archivedAt || isClosedStatus(project, task.status))) return refuse(`${task.key} is archived, Done or canceled`);
+    if (!project) return refuse(`Card ${key} has no project`, "project_not_found");
+    if (!isEnabled(db, project.id)) return refuse(`Staffing is off for project ${project.prefix}; the owner turns it on in the project settings`, "staffing_disabled");
+    if (!project.linkedBbProjectId) return refuse("The card's project is not linked to a bb project", "project_not_linked");
+    if (mustBeOpen && (task.archivedAt || isClosedStatus(project, task.status))) return refuse(`${task.key} is archived, Done or canceled`, "card_closed");
     return { task, project, bbProjectId: project.linkedBbProjectId };
   }
 
@@ -146,25 +146,26 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   function assertRoundProtocol(projectId: string, round: RoundRow, protocol: 1 | 2) {
     if (round.protocol !== protocol || protocolOf(projectId) !== protocol) {
-      refuse("Staffing mode changed while reading the selection; read the current round and try again");
+      refuse("Staffing mode changed while reading the selection; read the current round and try again", "protocol_changed");
     }
   }
 
   function mergeInputs(row: RoleRow, inputs: BuilderInputs | undefined, aboveDefaultReason: string | undefined) {
     const merged = inputs ?? inputsOf(row);
     if (merged) {
-      assertNoSecretsInValue(merged, "launch inputs");
+      coded("invalid_inputs", () => assertNoSecretsInValue(merged, "launch inputs"));
       // The base branch is the one input value an export carries.
-      if (merged.environment?.kind === "worktree") assertSafeText(merged.environment.baseBranch, "base branch");
+      const environment = merged.environment;
+      if (environment?.kind === "worktree") coded("invalid_inputs", () => assertSafeText(environment.baseBranch, "base branch"));
     }
-    if (aboveDefaultReason) assertNoSecretsInValue(aboveDefaultReason, "above-default reason");
+    if (aboveDefaultReason) coded("invalid_above_default_reason", () => assertNoSecretsInValue(aboveDefaultReason, "above-default reason"));
     return { inputs: merged, aboveDefaultReason: aboveDefaultReason ?? row.above_default_reason };
   }
   const saveInputs = (roundId: string, role: string, merged: ReturnType<typeof mergeInputs>) =>
     db.prepare<[string | null, string | null, string, string]>("UPDATE staffing_roles SET inputs=?, above_default_reason=? WHERE round_id=? AND role=?").run(merged.inputs ? JSON.stringify(merged.inputs) : null, merged.aboveDefaultReason, roundId, role);
 
   function declaredRole(round: RoundRow, role: string) {
-    return roleRow(db, round.id, role) ?? refuse(`${role} is not a declared role of this card's staffing round`);
+    return roleRow(db, round.id, role) ?? refuse(`${role} is not a declared role of this card's staffing round`, "role_not_declared");
   }
   const editable = (task: Task, row: RoleRow) => {
     if (row.state === "started" || row.state === "fulfilled" || row.state === "withdrawn") refuse(`The ${row.role} role is already ${row.state}`);
@@ -404,12 +405,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   function manualSelection(protocol: 1 | 2, input: { profile?: string | undefined; pair?: StaffingPair | undefined; providerId?: string | undefined; modelId?: string | undefined; effort?: string | undefined }, required: false): ManualSelection | undefined;
   function manualSelection(protocol: 1 | 2, input: { profile?: string | undefined; pair?: StaffingPair | undefined; providerId?: string | undefined; modelId?: string | undefined; effort?: string | undefined }, required: boolean): ManualSelection | undefined {
     const hasExplicit = input.providerId !== undefined || input.modelId !== undefined || input.effort !== undefined;
-    if (input.profile && (input.pair || hasExplicit)) refuse("Choose a profile key or an explicit provider, model and effort, not both");
-    if (input.pair && hasExplicit) refuse("Choose a strength and effort pair or an explicit provider, model and effort, not both");
-    if (protocol === 1 && input.pair || protocol === 2 && input.profile) refuse("The manual selection must use the current staffing protocol");
+    if (input.profile && (input.pair || hasExplicit)) refuse("Choose a profile key or an explicit provider, model and effort, not both", "invalid_selection");
+    if (input.pair && hasExplicit) refuse("Choose a strength and effort pair or an explicit provider, model and effort, not both", "invalid_selection");
+    if (protocol === 1 && input.pair || protocol === 2 && input.profile) refuse("The manual selection must use the current staffing protocol", "invalid_selection");
     if (!input.profile && !input.pair && !hasExplicit && !required) return undefined;
     if (!input.profile && !input.pair && !(input.providerId && input.modelId && input.effort))
-      refuse(protocol === 1 ? "Give a profile key, or all of providerId, modelId and effort" : "Give a strength and effort pair, or all of providerId, modelId and effort");
+      refuse(protocol === 1 ? "Give a profile key, or all of providerId, modelId and effort" : "Give a strength and effort pair, or all of providerId, modelId and effort", "invalid_selection");
     return input.profile ? { kind: "profile", profileKey: input.profile }
       : input.pair ? { kind: "pair", ...input.pair }
       : { kind: "explicit", providerId: input.providerId!, modelId: input.modelId!, effort: input.effort! };
@@ -478,53 +479,56 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     const { task, project } = target(input.key);
     const protocol = protocolOf(project.id);
     const requested = manualSelection(protocol, input, false);
-    assertSafeText(input.reason, "successor reason");
+    coded("invalid_reason", () => assertSafeText(input.reason, "successor reason"));
     // The host is read before the transaction; the transaction checks that the launch it was read for is still the role's last one.
     const seenRound = openRound(db, task.id);
     const seen = seenRound && lastLaunch(db, seenRound.id, input.role);
     const host = seen ? await hostState(seen.thread_id) : "unknown";
     const parentGate = await parentHold(parentOf(participants(task.id, project.id)));
-    if (parentGate) refuse(`The successor start is refused: ${parentGate.message}`);
+    if (parentGate) refuse(`The successor start is refused: ${parentGate.message}`, parentGate.code);
     const attempt = db.transaction(() => {
       const p = participants(task.id, project.id);
-      if (!leadActor(caller, p)) return refuse("Only the current lead starts a successor; the manager only while the card has no lead");
-      const round = openRound(db, task.id) ?? refuse("There is no open staffing round");
+      if (!leadActor(caller, p)) return refuse("Only the current lead starts a successor; the manager only while the card has no lead", "not_current_lead");
+      const round = openRound(db, task.id) ?? refuse("There is no open staffing round", "no_open_round");
       assertRoundProtocol(project.id, round, protocol);
       const row = declaredRole(round, input.role);
-      if (row.state !== "started") refuse(`The ${input.role} role is ${row.state}, not started: a successor replaces the session of a started role.${row.state === "waiting" || row.state === "agreed" ? " Use propose, override or emergency to start it." : ""}`);
-      if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with bb work-board staffing show`);
-      const last = lastLaunch(db, round.id, row.role) ?? refuse(`The ${input.role} role has no confirmed launch to replace`);
-      if (last.attempt_id !== input.previousAttemptId) refuse(`The last confirmed launch of ${input.role} is attempt ${last.attempt_id}, not ${input.previousAttemptId}; read it again with bb work-board staffing show`);
-      if (seen?.attempt_id !== last.attempt_id) refuse("The role's launch changed while the host was read; read it again with bb work-board staffing show and repeat");
-      if (attemptById(db, last.attempt_id)?.reason_code === "receipt_conflict") refuse(`Conflicting launch evidence for ${input.role} (attempt ${last.attempt_id}) needs reconciliation first; the barrier stays until it is resolved`);
+      if (row.state !== "started") refuse(`The ${input.role} role is ${row.state}, not started: a successor replaces the session of a started role.${row.state === "waiting" || row.state === "agreed" ? " Use propose, override or emergency to start it." : ""}`, "role_not_started");
+      if (row.revision !== input.expectedRevision) refuse(`The ${input.role} role changed (revision ${row.revision}, you read ${input.expectedRevision}); read it again with bb work-board staffing show`, "stale_revision");
+      const last = lastLaunch(db, round.id, row.role) ?? refuse(`The ${input.role} role has no confirmed launch to replace`, "no_previous_launch");
+      if (last.attempt_id !== input.previousAttemptId) refuse(`The last confirmed launch of ${input.role} is attempt ${last.attempt_id}, not ${input.previousAttemptId}; read it again with bb work-board staffing show`, "stale_previous_attempt");
+      if (seen?.attempt_id !== last.attempt_id) refuse("The role's launch changed while the host was read; read it again with bb work-board staffing show and repeat", "launch_changed");
+      if (attemptById(db, last.attempt_id)?.reason_code === "receipt_conflict") refuse(`Conflicting launch evidence for ${input.role} (attempt ${last.attempt_id}) needs reconciliation first; the barrier stays until it is resolved`, "receipt_conflict");
       const open = openAttempt(db, task.id, row.role);
-      if (open) refuse(open.state === "unknown" ? "An earlier launch of this role has an unknown outcome: reconcile it first (it may have started a session)"
-        : successorLink(db, open.attempt_id) ? `A successor start of this role is already in flight or held (attempt ${open.attempt_id}${open.reason_code ? `, ${open.reason_code}` : ""}); it goes on by itself under this attempt id when the barrier clears, so there is nothing to repeat`
-        : "A launch of this role is already in flight");
+      if (open) {
+        if (open.state === "unknown") refuse("An earlier launch of this role has an unknown outcome: reconcile it first (it may have started a session)", "outcome_unknown");
+        if (successorLink(db, open.attempt_id)) refuse(`A successor start of this role is already in flight or held (attempt ${open.attempt_id}${open.reason_code ? `, ${open.reason_code}` : ""}); it goes on by itself under this attempt id when the barrier clears, so there is nothing to repeat`, "successor_in_flight");
+        refuse("A launch of this role is already in flight", "launch_in_flight");
+      }
       const attached = db.prepare<[string, string], { id: string; attached_at: string; live_status: string }>("SELECT id, attached_at, live_status FROM task_threads WHERE task_id=? AND thread_id=?").get(task.id, last.thread_id);
       let staleAttachment = false;
       if (attached) {
-        if (host === "unknown") refuse(`The host did not say whether ${last.thread_id} still exists, and it is attached to ${task.key}: nothing proves it is gone, so nothing was started; try again`);
-        if (host === "live") refuse(`${last.thread_id}, the session that started the ${input.role} role, is still attached to ${task.key} (${attached.live_status}) and exists on the host. A successor replaces a session that is detached, archived, deleted or missing: after it hands its work off, detach or archive it, then call successor again`);
+        if (host === "unknown") refuse(`The host did not say whether ${last.thread_id} still exists, and it is attached to ${task.key}: nothing proves it is gone, so nothing was started; try again`, "host_unknown");
+        if (host === "live") refuse(`${last.thread_id}, the session that started the ${input.role} role, is still attached to ${task.key} (${attached.live_status}) and exists on the host. A successor replaces a session that is detached, archived, deleted or missing: after it hands its work off, detach or archive it, then call successor again`, "previous_session_live");
         staleAttachment = true;
       } else if ((last.attachment === "pending" || last.attachment === "unconfirmed") && last.fence_released_at === null) {
-        refuse(`${last.thread_id} was started for the ${input.role} role, but its attachment to ${task.key} was never confirmed (${last.attachment}), so detaching it does not show it is gone. Archive it: once the host confirms it is archived or gone, the next reconciliation pass clears this barrier, and then you call successor again`);
+        refuse(`${last.thread_id} was started for the ${input.role} role, but its attachment to ${task.key} was never confirmed (${last.attachment}), so detaching it does not show it is gone. Archive it: once the host confirms it is archived or gone, the next reconciliation pass clears this barrier, and then you call successor again`, "previous_attachment_unconfirmed");
       }
       const gate = syncHold(task, project, row.role, { previousThreadId: last.thread_id, staleAttachment });
-      if (gate) refuse(`The successor start is held by the same gates as any start (${gate.code}): ${gate.message}`);
-      // The role's agreed selection is the successor's only when the last launch actually used it; a launch started by hand with another one, or a role with
-      // no agreement, needs the same explicit choice as a manual start.
+      if (gate) refuse(`The successor start is held by the same gates as any start (${gate.code}): ${gate.message}`, gate.code);
+      // An explicit choice always wins and goes through the manual-start checks. Without one, the role's agreed selection is the successor's only when the
+      // last launch actually used it; a launch started by hand with another one, or a role with no agreement, needs its own choice.
       const agreed = roleChoice(row, "agreed");
       const previous = attemptById(db, last.attempt_id);
       const used = previous ? bindingChoice(previous.protocol === 2 ? staffingBindingV2.parse(JSON.parse(previous.binding)) : bindingOf(previous)) : null;
       const reuse = agreed !== null && used !== null && choiceLabel(used) === choiceLabel(agreed);
-      if (reuse && requested) refuse(`The last launch of the ${input.role} role used its agreed selection (${choiceLabel(agreed)}) and the successor starts with it: give no selection`);
-      const selection = reuse ? (typeof agreed === "string" ? { kind: "profile" as const, profileKey: agreed } : { kind: "pair" as const, ...agreed })
-        : requested ?? refuse(`${agreed === null ? "The role has no agreed selection" : "The last launch of the role did not use its agreed selection"}, so the successor needs its own: ${protocol === 1
-          ? "give a profile key, or all of providerId, modelId and effort" : "give a strength and effort pair, or all of providerId, modelId and effort"}`);
+      const hint = protocol === 1 ? "give a profile key, or all of providerId, modelId and effort" : "give a strength and effort pair, or all of providerId, modelId and effort";
+      const selection = requested ?? (reuse ? (typeof agreed === "string" ? { kind: "profile" as const, profileKey: agreed } : { kind: "pair" as const, ...agreed })
+        : refuse(`${agreed === null ? "The role has no agreed selection" : "The last launch of the role did not use its agreed selection"}, so the successor needs its own: ${hint}`, "selection_required"));
       const merged = mergeInputs(row, input.inputs, input.aboveDefaultReason);
-      const parent = parentOf(p) ?? refuse("There is no parent to own the session");
-      const created = claim(task, project, round, row, parent, { kind: "emergency", actorThreadId: caller, reason: input.reason, selection }, merged.inputs!, merged.aboveDefaultReason);
+      // A reason saved with the agreed selection covers that selection only; an explicit choice carries the reason of this call or none.
+      const aboveDefaultReason = requested ? input.aboveDefaultReason ?? null : merged.aboveDefaultReason;
+      const parent = parentOf(p) ?? refuse("There is no parent to own the session", "parent_unavailable");
+      const created = claim(task, project, round, row, parent, { kind: "emergency", actorThreadId: caller, reason: input.reason, selection }, merged.inputs!, aboveDefaultReason);
       appendEvent(db, { taskId: task.id, roundId: round.id, role: row.role, kind: "successor_requested", actor: caller, data: {
         attemptId: created.attempt_id, previousAttemptId: last.attempt_id, previousThreadId: last.thread_id, reason: input.reason, selection, acting: p.lead === null, roleRevision: row.revision, staleAttachment,
         attachedRow: attached ? { id: attached.id, attachedAt: attached.attached_at } : null,
@@ -538,14 +542,16 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   function describeOutcome(role: string, row: AttemptRow): string {
     if (successorLink(db, row.attempt_id)) {
       const again = "Fix the cause, then call work_board_staffing successor again with the current expectedRevision and previousAttemptId (bb work-board staffing show prints the role's revision and the launch attempt id; --json has both).";
+      // Every non-started answer starts with its code: Spawn Gate's or the local barrier's. The waiting and unknown answers keep their own instructions.
+      const tag = (code: string) => `[${code}] `;
       switch (row.state) {
         case "started": return `${role}: successor ${row.thread_id} started.`;
-        case "claimed": case "in_progress": return `${role}: the successor start is held pending a ready claim; it goes on under attempt ${row.attempt_id}, so do not call successor again.`;
-        case "cap_held": return `${role}: the successor start is held (${row.reason_code}): ${row.message}. It stays under attempt ${row.attempt_id} and is asked again when the barrier clears, so do not call successor again.`;
-        case "unknown": return `${role}: the successor outcome is unknown. A session may exist. Work Board reconciles attempt ${row.attempt_id} by that id and never starts a second one; do not call successor again.`;
-        case "superseded": return `${role}: the successor request ended before Spawn Gate read it: the card changed (the replaced session was attached again, the lead changed, or the role's launch moved on). Nothing was started. ${again}`;
-        case "offline_held": return `${role}: Spawn Gate is not reachable, so the successor start is held and the manager was told. Once it answers, call work_board_staffing successor again.`;
-        case "refused": case "reason_held": return `${role}: the successor start was refused before anything started (${row.reason_code}): ${row.message} ${again}`;
+        case "claimed": case "in_progress": return `${tag("claim_pending")}${role}: the successor start is held pending a ready claim; it goes on under attempt ${row.attempt_id}, so do not call successor again.`;
+        case "cap_held": return `${tag(row.reason_code ?? "held")}${role}: the successor start is held (${row.reason_code}): ${row.message}. It stays under attempt ${row.attempt_id} and is asked again when the barrier clears, so do not call successor again.`;
+        case "unknown": return `${tag("outcome_unknown")}${role}: the successor outcome is unknown. A session may exist. Work Board reconciles attempt ${row.attempt_id} by that id and never starts a second one; do not call successor again.`;
+        case "superseded": return `${tag("stale_claim")}${role}: the successor request ended before Spawn Gate read it: the card changed (the replaced session was attached again, the lead changed, or the role's launch moved on). Nothing was started. ${again}`;
+        case "offline_held": return `${tag("spawn_gate_unavailable")}${role}: Spawn Gate is not reachable, so the successor start is held and the manager was told. Once it answers, call work_board_staffing successor again.`;
+        case "refused": case "reason_held": return `${tag(row.reason_code ?? "refused")}${role}: the successor start was refused before anything started (${row.reason_code}): ${row.message} ${again}`;
         default: return `${role}: successor ${row.state}.`;
       }
     }

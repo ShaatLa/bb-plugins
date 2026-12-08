@@ -11,6 +11,7 @@ import { createPlanStore } from "../plans/store";
 import type { StaffingOutcomeV2 } from "../shared/staffing-v2";
 import { captureStaffingProject, restoreStaffing, staffingRecordProblem, type ArchiveStaffing } from "./archive";
 import { fixture, fixtures, INPUTS, LEAD, MANAGER, OTHER, PLANNER, rpcError } from "./fixture";
+import { STAFFING_TOOL } from "./index";
 
 afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 type Fixture = ReturnType<typeof fixture>;
@@ -129,7 +130,6 @@ describe("successor for a started role (v1)", () => {
     for (const caller of [PLANNER, OTHER, MANAGER]) expect((await ask(f, {}, caller)).refused).toBe(true);
     expect((await ask(f, { expectedRevision: revision(f) + 1 })).text).toMatch(/changed \(revision/);
     expect((await ask(f, { previousAttemptId: "attempt-not-the-last" })).text).toMatch(/last confirmed launch of executor is attempt/);
-    expect((await ask(f, { profile: "light" })).text).toMatch(/agreed selection/);
     expect((await ask(f, { reason: "   " })).refused).toBe(true);
     expect(f.attempts()).toHaveLength(1);
     f.db.prepare("DELETE FROM task_threads WHERE thread_id=?").run(LEAD);
@@ -695,10 +695,91 @@ describe("review fixes", () => {
       expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
     });
 
-    it("reuses the agreed selection after a manual start that happened to use it", async () => {
+    it("reuses the agreed selection after a manual start that happened to use it, and still accepts another one", async () => {
       const f = await startedByHand({ profile: "standard" });
-      expect((await ask(f, { profile: "light" })).text).toMatch(/used its agreed selection \(standard\)/);
       await ask(f).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(f.attempts()[2].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
+      const g = await startedByHand({ profile: "standard" });
+      await ask(g, { profile: "light" }).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(g.attempts()[2].binding).selection).toEqual({ kind: "profile", profileKey: "light" });
+    });
+
+    it("says which selection to pass, with a code, when the last launch did not use the agreed one", async () => {
+      const f = await startedByHand({ profile: "light" });
+      const none = await ask(f);
+      expect(none.text).toMatch(/^\[selection_required\] .*give a profile key, or all of providerId/);
+      expect(f.attempts()).toHaveLength(2);
+    });
+  });
+
+  describe("a successor with another selection after an agreed start", () => {
+    const agreedHeld = (f: Fixture) => (attemptId: string) => {
+      const binding = JSON.parse(f.attempts().find((attempt) => attempt.attempt_id === attemptId).binding);
+      return binding.aboveDefaultReason ? f.started(attemptId, "thr_successor") : held(attemptId, "above_default_reason_required");
+    };
+
+    it("starts a successor with another profile in the same round once the predecessor is archived, and logs the choice and the reason", async () => {
+      const f = await started();
+      host(f, { thr_child: "archived" });
+      f.db.prepare("UPDATE task_threads SET live_status='working'").run();
+      const first = lastLaunch(f).attempt_id;
+      const text = (await ask(f, { profile: "light" })).text;
+      expect(text).toMatch(/successor thr_successor started/);
+      expect(states(f)).toEqual(["started", "started"]);
+      expect(f.world.calls.map((call) => call.method)).toEqual(["staffing.start.v1", "staffing.emergency.start.v1"]);
+      expect(JSON.parse(f.attempts()[1].binding)).toMatchObject({ kind: "emergency", reason: REASON, selection: { kind: "profile", profileKey: "light" } });
+      expect(JSON.parse(f.attempts()[1].binding).aboveDefaultReason).toBeUndefined();
+      expect(f.events("successor_requested")[0]!.data).toMatchObject({ previousAttemptId: first, reason: REASON, selection: { kind: "profile", profileKey: "light" }, staleAttachment: true });
+      expect((await f.run(["staffing", "log", f.task.key])).stdout).toMatch(/successor_requested/);
+      // The role's agreement stays in the history, and the next call without a choice still reads it.
+      expect(f.db.prepare("SELECT agreed_profile FROM staffing_roles WHERE role='executor'").get()).toEqual({ agreed_profile: "standard" });
+      expect(f.db.prepare("SELECT COUNT(DISTINCT round_id) AS n FROM staffing_attempts").get()).toEqual({ n: 1 });
+    });
+
+    it("accepts an explicit provider, model and effort triple, and still repeats the agreed choice when none is given", async () => {
+      const f = await started();
+      detach(f);
+      await ask(f, { providerId: "codex", modelId: "model-b", effort: "medium" }).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
+      expect(f.events("successor_requested")[0]!.data).toMatchObject({ selection: { kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" } });
+      const g = await started();
+      detach(g);
+      await ask(g).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(g.attempts()[1].binding).selection).toEqual({ kind: "profile", profileKey: "standard" });
+    });
+
+    it("starts a v2 successor with another pair or an explicit triple", async () => {
+      const f = await startedV2();
+      detach(f);
+      await ask(f, { pair: { strength: "strong", effort: "medium" } }).then((next) => expect(next.text).toMatch(/successor thr_successor started/));
+      expect(JSON.parse(f.attempts()[1].binding).selection).toEqual({ kind: "pair", strength: "strong", effort: "medium" });
+      expect(f.events("successor_requested")[0]!.data).toMatchObject({ reason: REASON, selection: { kind: "pair", strength: "strong", effort: "medium" } });
+      const g = await startedV2();
+      detach(g);
+      await ask(g, { providerId: "codex", modelId: "model-b", effort: "medium" }).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(g.attempts()[1].binding).selection).toEqual({ kind: "explicit", providerId: "codex", modelId: "model-b", effort: "medium" });
+    });
+
+    it("needs a fresh aboveDefaultReason for a new choice above the default, even when the role saved one for its agreed choice", async () => {
+      const f = await started();
+      detach(f);
+      f.db.prepare("UPDATE staffing_roles SET above_default_reason='Saved reason for the agreed choice'").run();
+      f.world.answer = agreedHeld(f);
+      const none = await ask(f, { profile: "strong" });
+      expect(none.refused).toBe(false);
+      expect(none.text).toMatch(/^\[above_default_reason_required\] /);
+      expect(states(f)).toEqual(["started", "reason_held"]);
+      expect(JSON.parse(f.attempts()[1].binding).aboveDefaultReason).toBeUndefined();
+      expect(launchCount(f)).toBe(1);
+      await ask(f, { profile: "strong", aboveDefaultReason: "The handed-off work needs the stronger model" }).then((next) => expect(next.text).toMatch(/successor thr_successor started/));
+      expect(JSON.parse(f.attempts()[2].binding)).toMatchObject({ aboveDefaultReason: "The handed-off work needs the stronger model", selection: { kind: "profile", profileKey: "strong" } });
+      // Repeating the agreed choice keeps the reason saved with it.
+      const g = await started();
+      detach(g);
+      g.db.prepare("UPDATE staffing_roles SET above_default_reason='Saved reason for the agreed choice'").run();
+      g.world.answer = agreedHeld(g);
+      await ask(g).then((next) => expect(next.refused).toBe(false));
+      expect(JSON.parse(g.attempts()[1].binding).aboveDefaultReason).toBe("Saved reason for the agreed choice");
     });
   });
 
@@ -730,5 +811,128 @@ describe("review fixes", () => {
     const unknown = (await g.call("getStaffing", { taskId: g.task.id })).rounds[0]!.roles[0]!;
     expect(unknown.hold).toMatchObject({ code: "unknown", message: expect.stringMatching(/unknown outcome; a session may exist and attempt .* is reconciled by id/) });
     expect((await g.run(["staffing", "show", g.task.key])).stdout).toMatch(/held: unknown/);
+  });
+});
+
+describe("successor refusals carry a code", () => {
+  const code = (result: { text: string }) => /^\[([a-z_]+)\] /.exec(result.text)?.[1];
+  /** The real tool answer, so the prefix is checked where an agent reads it. */
+  const tool = async (f: Fixture, input: Record<string, unknown>, context: Record<string, unknown> = { threadId: LEAD }) => {
+    const result = await f.harness.callAgentTool(STAFFING_TOOL, input, context as never) as string | { content: { text: string }[]; isError?: boolean };
+    return typeof result === "string" ? { text: result, isError: false } : { text: result.content[0]!.text, isError: result.isError === true };
+  };
+  const secret = () => `ghp_${"A".repeat(36)}`;
+
+  it("tells successor before the arguments are parsed, and leaves the other actions alone", async () => {
+    const f = await started();
+    detach(f);
+    expect(await tool(f, { action: "successor", key: f.task.key, role: "executor" })).toMatchObject({ isError: true, text: expect.stringMatching(/^\[invalid_input\] Invalid input for successor: .*nothing was changed$/) });
+    expect(await tool(f, { action: "successor", key: f.task.key, role: "executor", reason: REASON, expectedRevision: 1, previousAttemptId: "x", inputs: INPUTS }, {})).toMatchObject({ isError: true, text: "[missing_caller] No calling thread context; nothing was changed" });
+    const other = await tool(f, { action: "retry", key: f.task.key });
+    expect(other.isError).toBe(true);
+    expect(other.text).toMatch(/^Invalid input for retry/);
+    expect((await tool(f, { action: "retry", key: f.task.key }, {})).text).toBe("No calling thread context; nothing was changed");
+    expect(f.attempts()).toHaveLength(1);
+  });
+
+  it("names every refusal of the service before anything is claimed, without echoing a rejected value", async () => {
+    const f = await started();
+    const live = await ask(f);
+    expect(code(live)).toBe("previous_session_live");
+    expect(live.refused).toBe(true);
+    detach(f);
+    const cases: [string, Record<string, unknown>, string?][] = [
+      ["not_current_lead", {}, PLANNER],
+      ["stale_revision", { expectedRevision: revision(f) + 1 }],
+      ["stale_previous_attempt", { previousAttemptId: "attempt-not-the-last" }],
+      ["invalid_selection", { profile: "light", providerId: "codex", modelId: "m", effort: "high" }],
+      ["invalid_selection", { providerId: "codex" }],
+      ["invalid_selection", { pair: { strength: "strong", effort: "high" } }],
+      ["invalid_reason", { reason: `Handoff ${secret()}` }],
+      ["invalid_inputs", { inputs: { task: `Use ${secret()}` } }],
+      ["invalid_above_default_reason", { aboveDefaultReason: `Because ${secret()}` }],
+    ];
+    for (const [expected, extra, caller] of cases) {
+      const result = await ask(f, extra, caller);
+      expect(code(result), expected).toBe(expected);
+      expect(result.refused).toBe(true);
+      expect(result.text).not.toContain(secret());
+    }
+    f.plan("in_review");
+    expect(code(await ask(f))).toBe("plan_not_approved");
+    f.plan();
+    f.attach("thr_other_executor", "executor", f.task.id, "working");
+    expect(code(await ask(f))).toBe("role_filled");
+    f.db.prepare("DELETE FROM task_threads WHERE thread_id='thr_other_executor'").run();
+    expect(f.attempts()).toHaveLength(1);
+    expect(f.events("successor_requested")).toHaveLength(0);
+
+    const waiting = fixture();
+    await waiting.ready();
+    await waiting.ok(LEAD, { action: "declare", key: waiting.task.key, roles: [{ role: "executor", reason: "Work" }] });
+    expect(code(await waiting.act(LEAD, { action: "successor", key: waiting.task.key, role: "executor", reason: REASON, expectedRevision: 1, previousAttemptId: "x", inputs: INPUTS }))).toBe("role_not_started");
+
+    const g = await started();
+    host(g, { thr_child: "error" });
+    expect(code(await ask(g))).toBe("host_unknown");
+  });
+
+  it("names an open attempt of the role", async () => {
+    const f = await started();
+    detach(f);
+    f.world.answer = (attemptId) => held(attemptId, "project_active_card_limit");
+    await ask(f);
+    expect(code(await ask(f))).toBe("successor_in_flight");
+    f.db.prepare("DELETE FROM staffing_events WHERE kind='successor_requested'").run();
+    expect(code(await ask(f))).toBe("launch_in_flight");
+    const g = await started();
+    detach(g);
+    g.world.answer = (attemptId) => ({ attemptId, status: "unknown", message: "The host did not answer." }) as never;
+    await ask(g);
+    expect(code(await ask(g))).toBe("outcome_unknown");
+  });
+
+  it("starts the answer after admission with Spawn Gate's code or the local barrier's, keeping the result status", async () => {
+    const f = await started();
+    detach(f);
+    f.world.answer = (attemptId) => refusal(attemptId, "profile_invalid");
+    const refused = await tool(f, { action: "successor", key: f.task.key, role: "executor", reason: REASON, expectedRevision: revision(f), previousAttemptId: lastLaunch(f).attempt_id, inputs: INPUTS });
+    expect(refused.isError).toBe(false);
+    expect(refused.text).toMatch(/^\[profile_invalid\] executor: the successor start was refused before anything started .*call work_board_staffing successor again/);
+    f.world.answer = (attemptId) => held(attemptId, "above_default_reason_required");
+    expect(code(await ask(f))).toBe("above_default_reason_required");
+    f.world.answer = (attemptId) => held(attemptId, "project_active_card_limit");
+    const capped = await ask(f);
+    expect(capped.text).toMatch(/^\[project_active_card_limit\] executor: the successor start is held .*do not call successor again/);
+
+    const g = await started();
+    detach(g);
+    g.world.answer = (attemptId) => ({ attemptId, status: "unknown", message: "The host did not answer." }) as never;
+    const unknown = await ask(g);
+    expect(unknown.refused).toBe(false);
+    expect(unknown.text).toMatch(/^\[outcome_unknown\] executor: the successor outcome is unknown\. A session may exist/);
+
+    const h = await started();
+    detach(h);
+    h.world.gateInstalled = false;
+    expect(code(await ask(h))).toBe("spawn_gate_unavailable");
+
+    const v2 = await startedV2();
+    detach(v2);
+    v2.world.beforeV2Claim = () => v2.attach("thr_child", "executor");
+    const superseded = await ask(v2);
+    expect(code(superseded)).toBe("stale_claim");
+    expect(launchCount(v2)).toBe(1);
+  });
+
+  it("does not present an unexpected failure as an expected refusal", async () => {
+    const f = await started();
+    detach(f);
+    f.vi.spyOn(f.store.tasks, "getTaskByKey").mockImplementation(() => { throw new Error("storage went away"); });
+    const result = await ask(f);
+    f.vi.restoreAllMocks();
+    expect(result.refused).toBe(true);
+    expect(result.text).toMatch(/^Unexpected failure: storage went away\. The successor start may already have been requested/);
+    expect(result.text).not.toMatch(/^\[|nothing was changed/);
   });
 });
