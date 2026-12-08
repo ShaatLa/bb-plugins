@@ -205,9 +205,11 @@ export function unlabel(text: string) {
   const body = tag && !/^[A-Z][A-Z0-9]*-\d+/.test(tag[1]!) ? rest.slice(tag[0].length) : rest;
   return text.startsWith('[bb system]') ? body.replace(/^@thread:thr_[\w-]+ (?:completed:?|failed\.?)[ \t]*/gm, '').trim() : body;
 }
+// The thread, plugin or script an update comes from; the header (and its timestamp) exists only with one.
+const incomingSource = (item: Item) => (item.trigger?.kind === 'system' ? noticeChildren(item.question).ids[0] : null) ?? item.trigger?.sourceId ?? null;
 function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
   const { threads } = experimental_useSidebarThreads(), trigger = item.trigger, system = trigger?.kind === 'system' ? noticeChildren(item.question) : null;
-  const source = system ? system.ids[0] ?? trigger?.sourceId ?? null : trigger?.sourceId ?? null, brand = usePluginBrand(trigger?.kind === 'plugin' ? source : null);
+  const source = incomingSource(item), brand = usePluginBrand(trigger?.kind === 'plugin' ? source : null);
   const thread = threads.find(t => t.id === source), projectId = thread?.projectId ?? item.projectId, title = thread?.displayTitle ?? thread?.title ?? trigger?.sourceTitle ?? source ?? '';
   const href = source ? `${projectId ? `/projects/${encodeURIComponent(projectId)}` : ''}/threads/${encodeURIComponent(source)}` : '';
   const mention = source ? { kind: 'thread' as const, threadId: source, label: title, ...(projectId ? { projectId } : {}) } : null, look = mention && experimental_describePromptMention(mention);
@@ -225,7 +227,7 @@ function IncomingHeader({ item, time }: { item: Item; time: ReactNode }) {
     : trigger?.kind === 'plugin' ? ['MessageSquare', <>{item.notice ? <span className="shrink-0 whitespace-pre text-muted-foreground" title="The manager could not take this report, so only you got it">Undelivered report from </span> : muted('Message from ')}<span className={`${experimental_describePromptMention({ kind: 'thread', threadId: source, label: brand?.name ?? source }).className} min-w-0 bg-surface-raised/50 font-normal whitespace-nowrap`}>{brand && <PluginIcon pluginId={brand.id} icon={brand.icon} className="size-3.5 shrink-0 self-center" />}<span className="truncate">{brand?.name ?? source}</span></span></>]
     // A tagged script waking its own thread: bb's automation icon.
     : trigger?.kind === 'other' ? ['Repeat', <span className="min-w-0 truncate whitespace-pre text-foreground/80">{source}</span>] : [null, null];
-  if (!body && !time) return null;
+  if (!body) return null;
   return <div data-update-caption className="flex min-w-0 items-center gap-2 px-2 text-sm leading-5">{icon && <Icon name={icon} aria-hidden className={`size-4 shrink-0 ${failures ? 'text-destructive' : 'text-muted-foreground'}`} />}{(body || time) && <span className="inline-flex min-w-0 max-w-full items-baseline overflow-hidden whitespace-nowrap">{body}{time && <span className="shrink-0 whitespace-pre text-muted-foreground [&_time]:text-sm">{body && ' · '}{time}</span>}</span>}</div>;
 }
 // A run of agent updates that ask nothing, collapsed like bb's "N threads updated" batch row, with a two-line preview of the
@@ -406,7 +408,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
   const agentText = 'w-full px-2 text-sm leading-relaxed';
   // An incoming message (not the owner's, not this agent's) is drawn as a quote under its header; the agent's reply to it is a separate agent message.
   const incoming = chat && item.kind === 'update' && !!item.trigger, quoteText = incoming ? incomingBody(item).trim() : '';
-  const bare = chat && item.kind === 'update' && !item.answer;
+  const bare = chat && item.kind === 'update' && !item.answer, hasHeader = item.kind === 'update' && !!incomingSource(item), hasQuote = !!(quoteText || item.question.trim());
   const iconProps = (text: string) => ({ 'aria-label': text, title: text, variant: 'ghost' as const, className: 'size-6 px-0 [&_[data-icon-root]]:size-[13px] [@media(hover:none)]:size-8' });
   // In the chat every clamped body (owner bubble, agent text, incoming quote) expands from this icon at the left of its message's action row.
   const expandButton = (clamped || expanded) && <Button size="sm" {...iconProps(expanded ? 'Show less' : 'Show more')} data-preserve-message-top aria-expanded={expanded} onClick={() => setExpanded(!expanded)}><Icon name={expanded ? 'ChevronUp' : 'ChevronDown'} aria-hidden /></Button>;
@@ -440,6 +442,8 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {item.status === 'deferred' && robot ? <>{agentBody(item.interim, item.interimSeq)}<span className="flex w-fit px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100"><button {...robotProps} title="Interim reply: the agent is still working and will report back"><RobotLoader className="h-8" label="Interim reply, work in progress" /></button></span></> : <>{/* Under "Answered below" that line already says this reply was not the answer, so the clock would only repeat it; once the
         question is settled (the owner marked it answered) the reply is the last word and nothing is owed. */}{part !== 'question' && !answeredHere && item.status !== 'answered' && <span title="Interim reply" className="flex w-fit px-2 text-muted-foreground"><Icon name="Clock" aria-label="Interim reply" className="size-3.5" /></span>}{agentBody(item.interim, item.interimSeq)}</>}</div>;
   if (chat && !compact && part !== 'answer' && closedQuestion(item)) return <ClosedQuestion item={item} time={time} />;
+  // Nothing to draw: no header, quote, reply, interim or failure.
+  if (chat && item.kind === 'update' && !hasHeader && !hasQuote && !item.answer && !item.interim && item.failedAt === null && item.interruptedAt == null) return null;
   return <li ref={card} data-item-id={item.id} data-paired={chat && !compact && paired ? true : undefined} data-pending-title={item.kind === 'for_me' && item.status === 'open' ? item.question : undefined} data-history-ids={part && group.map(member => part === 'answer' ? `${member.id}:answer` : member.id).join(' ')} className={compact ? 'group space-y-1.5 py-2' : chat ? `group space-y-3 py-5${paired ? ' pt-0' : ''}` : 'group space-y-3 rounded-xl border border-border-seam p-4'}>
     {!chat && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-2 text-xs text-muted-foreground">
       <h2 className="min-w-0 truncate text-sm font-medium text-foreground">{item.notice ? item.question : item.threadTitle ?? 'Untitled thread'}</h2>
@@ -458,7 +462,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     </div> : item.kind === 'update' ? <><IncomingHeader item={item} time={chat ? time : null} />
       {/* The quote has no header text: bb's [bb message from …] header, a notice's own line and a sender's leading [tag] are already in the header. */}
       {quoteText && <div data-agent-message className="ml-3 mr-2 border-l-2 sm:ml-8 border-border-seam pl-3 text-sm text-muted-foreground"><div ref={question} className={`break-words ${expanded ? '' : '[&_p]:my-0 line-clamp-3'}`}><AgentMarkdown content={quoteText} threadId={item.threadId} /></div></div>}
-      {chat && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
+      {chat && hasQuote && <div className={`flex items-center gap-0.5 px-1 ${rowFade}`}>{!hasHeader && bare && <span className="pr-1">{time}</span>}{expandButton}{wholeReply(quoteText || item.question, item.id, item.questionSeq)}{!placeholder && <MessageCopy small link text={messageLink(item.projectId, item.threadId, item.questionSeq)} />}</div>}
     </> : part === 'answer' ? <div className="ml-auto flex w-fit min-w-0 max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1">{group.map(echo)}</div> : <div className={`ml-auto flex ${inEdit ? 'w-full' : 'w-fit'} max-w-[85%] sm:max-w-[70%] flex-col items-end gap-1`}>
       {late?.map(echo)}
       {group.map(member => inEdit && member === item ? <div key={member.id} data-sent-message-inline-editor className="w-full"><SentEditor /></div> : <div key={member.id} className={`${userBubble} ${saved && member === item ? 'opacity-70' : ''}`}>{(shown => <>{shown.text && <div ref={member === item ? question : undefined} className={`whitespace-pre-wrap break-words ${expanded ? '' : 'line-clamp-6'}`}><InlineCommentText threadId={member.threadId} text={shown.text} prefixes={workBoard?.projects.map(p => p.prefix)} /></div>}{shown.files.length > 0 && <ItemAttachments attachments={[...shown.files]} projectId={member.projectId} />}</>)(saved && member === item ? { text: saved.text, files: saved.files } : { text: ownText(member.question), files: member.attachments })}</div>)}
@@ -504,7 +508,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     {part !== 'question' && askable && item.questions && <div className="px-2"><QuestionForm threadId={item.threadId} requireAny questions={item.questions} hidePrompt={item.questions.length === 1} onSubmit={answers => reply(undefined, answerText(item.questions!, answers))} {...(decline && dismiss ? { onCancel: () => act(async () => { for (const member of group) await rpc.call('setDismissed', { id: member.id, dismissed: true }); }), cancelLabel: dismiss[0] } : {})} />
       {item.recommendReason && <p className="pt-1 text-xs text-muted-foreground">{item.recommendReason}</p>}</div>}
     {part !== 'question' && item.notice && <NoticeActions item={item} />}
-    {part !== 'question' && <>{/* One action row for all agent text. An incoming message with no reply of its own has none: its own row has expand and its link. */}{!bare && <div className="flex items-center gap-2">{chat && item.kind === 'for_me' && <span className="pl-2">{time}</span>}<div className={`flex items-center gap-0.5 px-1 ${rowFade} has-[[role=menu]]:opacity-100`}>
+    {part !== 'question' && <>{/* One action row for all agent text. An incoming message with no reply of its own has none: its own row has expand and its link. */}{!bare && <div className="flex items-center gap-2">{chat && (item.kind === 'for_me' || (!hasHeader && item.kind === 'update')) && <span className="pl-2">{time}</span>}<div className={`flex items-center gap-0.5 px-1 ${rowFade} has-[[role=menu]]:opacity-100`}>
       {item.kind === 'for_me' && replyButton}
       {item.kind !== 'for_me' && item.answer && wholeReply(fullText || item.answer, last.id, item.answerSeq ?? item.questionSeq)}
       {(text => text && <MessageCopy small text={text} />)(fullText || item.answer || (item.kind === 'for_me' ? item.question : ''))}

@@ -1181,6 +1181,27 @@ it('opens a thread link from the chat in Agent Hub, while a bb-chat link and a m
   expect(list).toHaveBeenCalledWith(expect.objectContaining({ threadId: 'thr_two' }));
 });
 
+describe('incoming update without a sender', () => {
+  const render = async (extra: Partial<Item>) => {
+    const { ItemCard } = await import('./app');
+    return renderSlot({ component: () => <ul><ItemCard item={{ ...item, id: 'ans_upd', kind: 'update' as const, ...extra } as Item} chat /></ul> }, {}, {} as any);
+  };
+  it('draws no empty caption or lone link above the answer', async () => {
+    const slot = await render({ trigger: { kind: 'other', sourceId: null } as Item['trigger'], question: '', answer: 'Done.' });
+    expect(slot.getByText('Done.')).toBeTruthy();
+    expect(slot.container.querySelector('[data-update-caption]')).toBeNull();
+    expect(slot.getAllByRole('button', { name: 'Copy link' })).toHaveLength(1);
+    expect(slot.getByText('Just now')).toBeTruthy();
+  });
+  it('keeps the caption, quote and both links for a message from an agent', async () => {
+    const slot = await render({ trigger: { kind: 'agent', sourceId: 'thr_example', sourceTitle: 'Worker' } as Item['trigger'], question: '[bb message from thread:thr_example]\n\nHello', answer: 'Noted.' });
+    expect(slot.container.querySelector('[data-update-caption]')).toBeTruthy();
+    expect(slot.getByText('Hello')).toBeTruthy();
+    expect(slot.getByText('Noted.')).toBeTruthy();
+    expect(slot.getAllByRole('button', { name: 'Copy link' })).toHaveLength(2);
+  });
+});
+
 describe('failed turn error', () => {
   const render = async (extra: Partial<Item>, retryTurn = vi.fn(() => ({ ok: true }))) => {
     const { ItemCard } = await import('./app');
