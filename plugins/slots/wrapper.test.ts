@@ -5,21 +5,128 @@ import { gzipSync } from "node:zlib";
 import { createHash } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { execFileSync, spawn, spawnSync } from "node:child_process";
+import { execFileSync, spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 
 // A remote-run test uploads the whole worktree; on a loaded machine that exceeds the 5 s default.
 vi.setConfig({ testTimeout: 30000 });
 
 const dirs: string[] = [];
-afterEach(async () => { for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }); });
+afterEach(async () => { await reapFixtures(); for (const d of dirs.splice(0)) await rm(d, { recursive: true, force: true }); });
+
+// --- Fixture process harness: each slots-run.sh fixture owns one process group, and every group is reaped ---
+// The fixture runs under `launch` (its own detached group, registered before anything waits on it). Descendants that move
+// to another group are found through the PID/PPID/PGID tree before any signal. A group that may outlive its parent is
+// registered, so it is found even after the parent has exited: a fixture command that detaches itself on purpose appends
+// "<pid> <pgid>" to $SLOTS_TEST_REG, and the fake `terminal run` does it for the command the real runner moves into its own
+// group (the runner's setpgrp) before that command starts. Nothing is signaled by name, and never the group of this test
+// process. Without a usable `ps` the reaper still signals the root and registered groups.
+const fixtures = new Map<ChildProcess, string>(); // root child -> its registration file
+let regSeq = 0;
+let psBin = "ps", psTimeoutMs = 5000; // the process table query is bounded; a test may point these at a missing or hung ps
+// Prefixed to the command of a fake `terminal run` (see TRACK_COMMAND): registers that shell and its group.
+const REGISTER_SELF = `perl -e 'open F, ">>", $ENV{SLOTS_TEST_REG}; print F getppid(), " ", getpgrp(), $/'; `;
+/** Shell for a fake `terminal run`, before it runs the runner: a trailing `sh -c <text>` command registers its own group first. */
+const TRACK_COMMAND = `if [ -n "$SLOTS_TEST_PRELUDE" ]; then
+      t_n=$#; t1=; t2=; t3=
+      for t_a; do t3=$t2; t2=$t1; t1=$t_a; done
+      if [ "$t2" = -c ] && [ "$t3" = sh ]; then
+        t_i=0
+        for t_a; do t_i=$((t_i + 1)); if [ "$t_i" -eq "$t_n" ]; then set -- "$@" "$SLOTS_TEST_PRELUDE$t_a"; else set -- "$@" "$t_a"; fi; done
+        shift "$t_n"
+      fi
+    fi
+    `;
+function launch(args: string[], opts: SpawnOptions = {}) {
+  const reg = join(tmpdir(), `slots-fixture-${process.pid}-${++regSeq}.reg`); dirs.push(reg);
+  const child = spawn("sh", args, { ...opts, detached: true, env: { ...(opts.env ?? process.env), SLOTS_TEST_REG: reg, SLOTS_TEST_PRELUDE: REGISTER_SELF } });
+  fixtures.set(child, reg);
+  return child;
+}
+type Proc = { pid: number; ppid: number; pgid: number; zombie: boolean };
+/** The process table, or undefined where `ps` cannot run; the reaper then falls back to the registered groups alone. */
+const procTable = (): Proc[] | undefined => {
+  const ran = spawnSync(psBin, ["-axo", "pid=,ppid=,pgid=,stat="], { encoding: "utf8", timeout: psTimeoutMs, killSignal: "SIGKILL", maxBuffer: 32 << 20 });
+  const out = ran.error || ran.status !== 0 ? undefined : ran.stdout;
+  return out === undefined ? undefined : out.split("\n").flatMap(line => {
+    const [pid, ppid, pgid, stat] = line.trim().split(/\s+/);
+    return stat && [pid, ppid, pgid].every(n => Number.isInteger(Number(n))) ? [{ pid: +pid, ppid: +ppid, pgid: +pgid, zombie: stat.startsWith("Z") }] : [];
+  });
+};
+// EPERM means the group exists but cannot be signaled (or only a zombie is left): not gone.
+const groupAlive = (pgid: number) => { try { process.kill(-pgid, 0); return true; } catch (e) { return (e as NodeJS.ErrnoException).code === "EPERM"; } };
+async function registered(reg: string) {
+  return (await readFile(reg, "utf8").catch(() => "")).split("\n").flatMap(line => { const [pid, pgid] = line.split(" ").map(Number); return pid > 0 && pgid > 0 ? [{ pid, pgid }] : []; });
+}
+/** The groups of these fixtures and every transitive descendant outside them, wherever it has moved. */
+async function ownedBy(roots: ChildProcess[]) {
+  const procs = procTable(), own = procs?.find(p => p.pid === process.pid)?.pgid;
+  const groups = new Set<number>(), mine = new Map<number, Proc>();
+  for (const child of roots) {
+    if (child.pid) groups.add(child.pid);
+    // A registered group counts while any live process is in it (its leader may be gone), or when there is no table.
+    for (const r of await registered(fixtures.get(child)!)) if (!procs || procs.some(p => p.pgid === r.pgid && !p.zombie)) groups.add(r.pgid);
+  }
+  groups.delete(own ?? -1);
+  for (let grew = true; procs && grew;) {
+    grew = false;
+    for (const p of procs) if (!mine.has(p.pid) && p.pid !== process.pid && !p.zombie && (groups.has(p.pgid) || mine.has(p.ppid))) { mine.set(p.pid, p); grew = true; }
+  }
+  for (const p of mine.values()) if (mine.has(p.pgid) && p.pgid !== own) groups.add(p.pgid); // a group led by a descendant is theirs too
+  return { mine, groups, table: procs !== undefined };
+}
+/** TERM, bounded wait, KILL for what is left, then confirm; idempotent. Throws if something outlives the KILL. */
+async function reap(roots: ChildProcess[]) {
+  const recorded = (await Promise.all(roots.map(c => registered(fixtures.get(c)!)))).flat();
+  if (!roots.some(c => c.pid && groupAlive(c.pid)) && !recorded.some(r => groupAlive(r.pgid))) return; // the common case: nothing left, no ps
+  const { mine, groups, table } = await ownedBy(roots); // taken while parents are alive, before any signal
+  // Still running: members of an owned group, or a recorded descendant of the same identity (pid and group).
+  const left = () => (table ? procTable() ?? [] : []).filter(p => mine.get(p.pid)?.pgid === p.pgid && !p.zombie);
+  const pending = () => [...groups].some(groupAlive) || left().length > 0;
+  const send = (signal: NodeJS.Signals) => {
+    for (const g of groups) try { process.kill(-g, signal); } catch { /* group gone */ }
+    for (const p of left()) if (!groups.has(p.pgid)) try { process.kill(p.pid, signal); } catch { /* already gone */ }
+  };
+  const settle = async (ms: number) => { for (const end = Date.now() + ms; pending() && Date.now() < end;) await sleep(20); };
+  if (!pending()) return;
+  send("SIGTERM"); await settle(1000);
+  send("SIGKILL"); await settle(2000);
+  if (pending()) throw new Error("fixture processes survived SIGKILL: " + [...groups].filter(groupAlive).map(g => `group ${g}`).concat(left().map(p => `pid ${p.pid}`)).join(" "));
+}
+async function reapFixtures() { const roots = [...fixtures.keys()]; try { await reap(roots); } finally { for (const c of roots) fixtures.delete(c); } }
+/** ESRCH for a pid or (negative) group, allowing the moment the kernel needs to reap an orphaned zombie. */
+const esrch = async (id: number) => { for (let i = 0; i < 300; i++) { try { process.kill(id, 0); } catch (e) { return (e as NodeJS.ErrnoException).code; } await sleep(10); } return "alive"; };
+const within = async <T,>(p: Promise<T>, ms: number): Promise<T | undefined> => {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try { return await Promise.race([p, new Promise<undefined>(resolve => { timer = setTimeout(() => resolve(undefined), ms); })]); } finally { clearTimeout(timer); }
+};
+type RunOptions = { cwd?: string; env?: NodeJS.ProcessEnv; input?: string; timeout?: number; encoding?: string };
+/** Run slots-run.sh (or any `sh` argument list) as a fixture: stdout/stderr collected, result at exit, bounded by `timeout`. */
+async function runSh(args: string[], { input = "", timeout = 60000, cwd, env }: RunOptions = {}) {
+  const child = launch(args, { cwd, env, stdio: ["pipe", "pipe", "pipe"] });
+  let stdout = "", stderr = "";
+  child.stdout!.setEncoding("utf8").on("data", d => { stdout += d; });
+  child.stderr!.setEncoding("utf8").on("data", d => { stderr += d; });
+  child.stdin!.on("error", () => {}); child.stdin!.end(input);
+  const closed = new Promise<true>(resolve => child.once("close", () => resolve(true)));
+  const exit = new Promise<{ status: number | null; signal: NodeJS.Signals | null }>((resolve, reject) => {
+    child.once("exit", (status, signal) => resolve({ status, signal })); child.once("error", reject);
+  });
+  try {
+    const done = await within(exit, timeout);
+    if (!done) throw new Error(`fixture still running after ${timeout} ms: ${args.slice(0, 1)}`);
+    // A grandchild holding the pipes must not hang the helper: give them a moment, then cut them and reap the group.
+    if (!(await within(closed, 2000))) { child.stdout!.destroy(); child.stderr!.destroy(); await reap([child]); }
+    return { ...done, stdout, stderr };
+  } catch (error) { await reap([child]); throw error; }
+}
 /** A command that waits until the log holds `count` heartbeats (at most 10 s), then runs `then`: a heartbeat cycle is slower on some hosts. */
 const waitLog = (count: number, then = ":") => `i=0; until [ "$(grep -c "slots heartbeat" "$LOG")" -ge ${count} ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; ${then}`;
 async function run(body: string, command: string, input = "", args: string[] = []) {
   const dir = await mkdtemp(join(tmpdir(), "slots-wrapper-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log");
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\n${body}\n`); await chmod(bb, 0o755);
-  const result = spawnSync("sh", ["./slots-run.sh", ...args, "--est", "1m", "--job", "test", "--", "sh", "-c", command], {
+  const result = await runSh(["./slots-run.sh", ...args, "--est", "1m", "--job", "test", "--", "sh", "-c", command], {
     cwd: import.meta.dirname, input, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 30000,
   });
   return { result, log: await readFile(log, "utf8") };
@@ -87,7 +194,7 @@ it.each([[false, "SIGTERM"], [true, "SIGTERM"], [false, "SIGINT"], [true, "SIGIN
   const dir = await mkdtemp(join(tmpdir(), "slots-signal-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log"), ready = join(dir, "ready"), go = join(dir, "go");
   await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n`); await chmod(bb, 0o755);
-  const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "" TERM INT; : > "$READY"; i=0; until [ -e "$GO" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; exit 7'], {
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'trap "" TERM INT; : > "$READY"; i=0; until [ -e "$GO" ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; exit 7'], {
     cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, READY: ready, GO: go, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore",
   });
   const exited = new Promise<number | null>((resolve, reject) => { child.once("exit", resolve); child.once("error", reject); });
@@ -111,14 +218,14 @@ it("falls back to pid liveness when ps is unavailable", async () => {
   const log = join(dir, "log");
   await writeFile(join(dir, "bb"), '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n');
   await chmod(join(dir, "bb"), 0o755); await writeFile(join(dir, "ps"), '#!/bin/sh\nexit 1\n'); await chmod(join(dir, "ps"), 0o755);
-  const result = spawnSync("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.1"], { cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000 });
+  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.1"], { cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000 });
   expect(result.status).toBe(0); expect(await readFile(log, "utf8")).toContain("slots heartbeat");
 });
 it("stops renewing after the wrapper is killed", async () => {
   const dir = await mkdtemp(join(tmpdir(), "slots-killed-")); dirs.push(dir);
   const bb = join(dir, "bb"), log = join(dir, "log");
   await writeFile(bb, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; esac\n'); await chmod(bb, 0o755);
-  const child = spawn("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.6"], { cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore" });
+  const child = launch(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sleep", "0.6"], { cwd: import.meta.dirname, detached: true, env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.02" }, stdio: "ignore" });
   for (let i = 0; i < 100; i++) { try { if ((await readFile(log, "utf8")).includes("heartbeat")) break; } catch {} await sleep(10); }
   const exited = new Promise(resolve => child.once("exit", resolve)); child.kill("SIGKILL"); await exited;
   await sleep(150); const before = await readFile(log, "utf8"); await sleep(150);
@@ -134,7 +241,7 @@ it("kills a heartbeat that ignores TERM after the polling deadline", async () =>
 });
 it.each([true, false])("cleans up around heartbeat %s", async hung => {
   const action = hung ? 'exec sleep 20' : 'exit 0';
-  const r = await run(`case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) echo "helper $$" >> "$LOG"; ${action} ;; esac`, 'while ! grep -q helper "$LOG"; do sleep 0.01; done');
+  const r = await run(`case $2 in acquire) echo "use use-1 lease lease-2 renew 1 local-host host_local" ;; heartbeat) echo "helper $$" >> "$LOG"; ${action} ;; esac`, 'i=0; until grep -q helper "$LOG" || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done');
   expect(r.result.status).toBe(0); expect(r.log.match(/slots done/g)).toHaveLength(1);
   for (const match of r.log.matchAll(/helper (\d+)/g)) expect(() => process.kill(Number(match[1]), 0)).toThrow();
 });
@@ -145,7 +252,7 @@ it("creates and removes its run directory inside TMPDIR", async () => {
   const bb = join(dir, "bb"), marker = join(dir, "marker");
   await writeFile(bb, '#!/bin/sh\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n');
   await chmod(bb, 0o755);
-  const result = spawnSync("sh", ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'find "$TMPDIR" -maxdepth 1 -type d -name "slots-run.*" > "$MARKER"'], {
+  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", 'find "$TMPDIR" -maxdepth 1 -type d -name "slots-run.*" > "$MARKER"'], {
     cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, TMPDIR: dir, PATH: `${dir}:${process.env.PATH}`, MARKER: marker, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 5000,
   });
   expect(result.status).toBe(0);
@@ -171,13 +278,13 @@ case "$1 $2" in
   "slots acquire") echo "use use-1 lease lease-2 renew 30 host host_example" ;;
   "file write") for a; do p=$a; done; cat > "$p" ;;
   "terminal run") shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift
-    HOME="$FAKE_HOME" "$@"; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
+    ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
 `); await chmod(bb, 0o755);
-  const run = (command: string) => spawnSync("sh", [join(import.meta.dirname, "slots-run.sh"), "--spill", "--est", "1m", "--job", "t", "--", "sh", "-c", command], {
+  const run = (command: string) => runSh([join(import.meta.dirname, "slots-run.sh"), "--spill", "--est", "1m", "--job", "t", "--", "sh", "-c", command], {
     cwd: join(repo, "pkg"), encoding: "utf8", timeout: 10000,
     env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, SLOTS_RUN_UPLOAD_DIR: dir, SLOTS_RUN_TEST_STEP: "0.01" } });
-  const first = run('pwd; ls -a ..; cat a.txt new.txt; [ -t 0 ] || echo no-tty; exit 7');
+  const first = await run('pwd; ls -a ..; cat a.txt new.txt; [ -t 0 ] || echo no-tty; exit 7');
   expect(first.status).toBe(7);
   expect(first.stdout).toContain("tracked"); expect(first.stdout).toContain("untracked"); expect(first.stdout).toContain("no-tty");
   expect(first.stdout).toMatch(/\.bb-slots\/work\/[0-9a-f]{16}\/pkg/);
@@ -188,12 +295,12 @@ esac
   // An unchanged worktree is not unpacked again; a changed one is, and drops a deleted file.
   const [mirror] = await readdir(join(home, ".bb-slots", "work")).then(names => names.filter(n => !n.includes(".")));
   await writeFile(join(home, ".bb-slots", "work", mirror, "pkg", "a.txt"), "edited in mirror");
-  expect(run("cat a.txt").stdout).toContain("edited in mirror");
+  expect((await run("cat a.txt")).stdout).toContain("edited in mirror");
   await rm(join(repo, "pkg", "new.txt"));
-  const third = run("ls; cat a.txt");
+  const third = await run("ls; cat a.txt");
   expect(third.status).toBe(0); expect(third.stdout).toContain("tracked"); expect(third.stdout).not.toContain("new.txt");
   // A command exit of 69 is not proof of setup failure.
-  expect(run("exit 69").status).toBe(69);
+  expect((await run("exit 69")).status).toBe(69);
   // The nonce marker immediately before the terminal trailer proves setup failed.
   await writeFile(bb, `#!/bin/sh
 case "$1 $2" in
@@ -203,13 +310,13 @@ case "$1 $2" in
     shift 8; echo "slots-run setup-failed $1"; echo "Terminal $id exited with code 69."; exit 69 ;;
 esac
 `);
-  const setupFailed = run("echo retried");
+  const setupFailed = await run("echo retried");
   expect(setupFailed.status).toBe(0); expect(setupFailed.stdout).toContain("retried");
   expect(setupFailed.stderr).toContain("retrying locally");
   // A failed copy proves that the command did not start and is retried here.
 
   await writeFile(bb, `#!/bin/sh\ncase "$1 $2" in "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;; "file write") cat >/dev/null; echo "Error: HTTP 404: Host not found" >&2; exit 1 ;; esac\n`);
-  const offline = run("true");
+  const offline = await run("true");
   expect(offline.status).toBe(0); expect(offline.stderr).toContain("could not copy the worktree to host_example");
 }, 30000);
 
@@ -218,7 +325,7 @@ it("queues locally outside a git worktree and never starts a remote copy", async
   const log = join(dir, "log"), bb = join(dir, "bb");
   await writeFile(bb, '#!/bin/sh\nprintf "%s\\n" "$*" >> "$LOG"\ncase $2 in acquire) exit 75 ;; esac\nexit 1\n');
   await chmod(bb, 0o755);
-  const result = spawnSync("sh", [join(import.meta.dirname, "slots-run.sh"), "--anywhere", "--est", "1m", "--job", "test", "--", "true"], {
+  const result = await runSh([join(import.meta.dirname, "slots-run.sh"), "--anywhere", "--est", "1m", "--job", "test", "--", "true"], {
     cwd: dir, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log }, timeout: 5000,
   });
   expect(result.status).toBe(75);
@@ -275,7 +382,7 @@ case "$1 $2" in
       }
       trap cancel_acquire TERM
       : > "$ACQUIRE_READY"
-      while :; do sleep 0.02; done
+      i=0; while [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done
     fi
     if [ -n "$TARGET_GRANT" ]; then
       if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
@@ -328,7 +435,7 @@ case "$1 $2" in
     esac ;;
   "file read")
     if [ -n "$RETURN_READY" ]; then
-      case $last in *.ret.meta) : > "$RETURN_READY"; while [ ! -e "$RETURN_RESUME" ]; do sleep 0.02; done ;; esac
+      case $last in *.ret.meta) : > "$RETURN_READY"; i=0; while [ ! -e "$RETURN_RESUME" ] && [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done ;; esac
     fi
     [ -z "$READ_FAIL" ] || case $last in *.ret.[0-9]*) exit 1 ;; esac; cat "$last" ;;
   "file remove") rm -f "$last" ;;
@@ -364,7 +471,7 @@ case "$1 $2" in
     if [ -n "$FAKE_HIDE_UNTRACKED" ]; then
       export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=status.showUntrackedFiles GIT_CONFIG_VALUE_0=no
     fi
-    HOME="$FAKE_HOME" "$@"; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
+    ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
 `;
 async function world(setup: Record<string, string> = {}) {
@@ -383,8 +490,8 @@ async function world(setup: Record<string, string> = {}) {
   const env = (extra: Record<string, string> = {}) => ({ ...process.env, PATH: `${bin}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, REPO: repo, SLOTS_RUN_UPLOAD_DIR: dir,
     SLOTS_RUN_TRASH: join(bin, "trash"), SLOTS_RUN_TEST_STEP: "0.01", ...extra });
   const args = (command: string, options: string[] = []) => [join(import.meta.dirname, "slots-run.sh"), "--anywhere", ...options, "--est", "1m", "--job", "t", "--", "sh", "-c", command];
-  const sh = (command: string, extra: Record<string, string> = {}) => spawnSync("sh", args(command), { cwd: repo, encoding: "utf8", timeout: 60000, env: env(extra) });
-  const start = (command: string, extra: Record<string, string> = {}) => spawn("sh", args(command), { cwd: repo, detached: true, env: env(extra), stdio: "ignore" });
+  const sh = (command: string, extra: Record<string, string> = {}) => runSh(args(command), { cwd: repo, encoding: "utf8", timeout: 60000, env: env(extra) });
+  const start = (command: string, extra: Record<string, string> = {}) => launch(args(command), { cwd: repo, detached: true, env: env(extra), stdio: "ignore" });
   const key = createHash("sha1").update(repo).digest("hex").slice(0, 16);
   return { dir, repo, home, key, args, env, mirror: join(home, ".bb-slots", "work", key), sh, start, log: () => readFile(log, "utf8"), read: (f: string) => readFile(join(repo, f), "utf8"), bin };
 }
@@ -402,7 +509,7 @@ const targetArgs = (w: Awaited<ReturnType<typeof world>>, command: string, host 
 it.each([false, true])("cancels a targeted queued acquire on wrapper-only SIGTERM (racing grant=%s)", async racingGrant => {
   const w = await world();
   const ready = join(w.dir, "acquire-queued"), cancelled = join(w.dir, "acquire-cancelled");
-  const child = spawn("sh", targetArgs(w, "exit 99"), {
+  const child = launch(targetArgs(w, "exit 99"), {
     cwd: w.repo, detached: true, stdio: "ignore",
     env: w.env({ ACQUIRE_READY: ready, ACQUIRE_CANCELLED: cancelled, ACQUIRE_RACE_GRANT: racingGrant ? targetGrant() : "" }),
   });
@@ -429,7 +536,7 @@ it.each([false, true])("cancels a targeted queued acquire on wrapper-only SIGTER
 it("cancels the queued acquire when SIGKILL orphans the targeted wrapper supervisor", async () => {
   const w = await world();
   const ready = join(w.dir, "acquire-queued"), cancelled = join(w.dir, "acquire-cancelled");
-  const child = spawn("sh", targetArgs(w, "exit 99"), {
+  const child = launch(targetArgs(w, "exit 99"), {
     cwd: w.repo, detached: true, stdio: "ignore",
     env: w.env({ ACQUIRE_READY: ready, ACQUIRE_CANCELLED: cancelled }),
   });
@@ -450,12 +557,12 @@ it("exits 130 on SIGINT during targeted file return after the remote command suc
   const w = await world();
   const ready = join(w.dir, "return-started"), resume = join(w.dir, "return-resume");
   const args = targetArgs(w, "mkdir -p out; echo remote > out/interrupt.txt; echo command-finished", "host_example", ["--git"]);
-  const child = spawn("sh", args, {
+  const child = launch(args, {
     cwd: w.repo, detached: true, env: w.env({ TARGET_GRANT: targetGrant(), RETURN_READY: ready, RETURN_RESUME: resume }),
   });
   let stdout = "", stderr = "";
-  child.stdout.on("data", data => { stdout += String(data); });
-  child.stderr.on("data", data => { stderr += String(data); });
+  child.stdout!.on("data", data => { stdout += String(data); });
+  child.stderr!.on("data", data => { stderr += String(data); });
   const result = exited(child);
   try {
     await waitFor(ready);
@@ -473,7 +580,7 @@ it("exits 130 on SIGINT during targeted file return after the remote command suc
 
 it("targets the local host with an explicit clock flag without opening a remote clock check", async () => {
   const w = await world();
-  const result = spawnSync("sh", targetArgs(w, "echo local-result", "host_local", ["--check-docker-clock", "--timeout", "8m"]), {
+  const result = await runSh(targetArgs(w, "echo local-result", "host_local", ["--check-docker-clock", "--timeout", "8m"]), {
     cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant("host_local", "use-21", "lease-22", "local") }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -487,7 +594,7 @@ it("targets the local host with an explicit clock flag without opening a remote 
 it("reports its targeted grant before copying and returns the job result under that use", async () => {
   const w = await world();
   const trace = join(w.dir, "remote.stderr");
-  const result = spawnSync("sh", ["-c", 'exec sh "$@" 2>"$GRANT_TRACE"', "sh", ...targetArgs(w, 'i=0; until [ -e "$GRANT_TRACE.heartbeat" ] || [ "$i" -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; mkdir -p out; echo remote-result; echo result > out/remote.txt', "host_example", ["--git"])], {
+  const result = await runSh(["-c", 'exec sh "$@" 2>"$GRANT_TRACE"', "sh", ...targetArgs(w, 'i=0; until [ -e "$GRANT_TRACE.heartbeat" ] || [ "$i" -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; mkdir -p out; echo remote-result; echo result > out/remote.txt', "host_example", ["--git"])], {
     cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), GRANT_TRACE: trace }), encoding: "utf8",
   });
   expect(result.status, await readFile(trace, "utf8")).toBe(0);
@@ -504,15 +611,15 @@ it.each(["neither", "local", "remote"])("tracks two targeted receipts and isolat
   const localReady = join(w.dir, "local-ready"), localStop = join(w.dir, "local-stop");
   const remoteReady = join(w.dir, "remote-ready"), remoteStop = join(w.dir, "remote-stop");
   const start = (command: string, hostId: string, grant: string, ready: string, stop: string, flags: string[] = []) => {
-    const child = spawn("sh", targetArgs(w, command, hostId, flags), {
+    const child = launch(targetArgs(w, command, hostId, flags), {
       cwd: w.repo, env: w.env({ TARGET_GRANT: grant, READY: ready, STOP: stop }), detached: true,
     });
     let stdout = "", stderr = "";
-    child.stdout.on("data", data => { stdout += String(data); });
-    child.stderr.on("data", data => { stderr += String(data); });
+    child.stdout!.on("data", data => { stdout += String(data); });
+    child.stderr!.on("data", data => { stderr += String(data); });
     return { child, stdout: () => stdout, stderr: () => stderr };
   };
-  const wait = ': > "$READY"; while [ ! -e "$STOP" ]; do sleep 0.02; done; ';
+  const wait = ': > "$READY"; i=0; while [ ! -e "$STOP" ] && [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done; ';
   const local = start(
     "trap 'exit 130' TERM; " + wait + "echo local-result > out/local.txt; echo local-result",
     "host_local", targetGrant("host_local", "use-21", "lease-22", "local"), localReady, localStop,
@@ -596,7 +703,7 @@ it.each([
   if (failure === "outside path") command = ""; // supply a literal path argument below
   const args = targetArgs(w, command, "host_example", flags);
   if (failure === "outside path") args.splice(args.indexOf("--") + 1, 3, "cat", "/etc/hosts");
-  const result = spawnSync("sh", args, { cwd: w.repo, env, encoding: "utf8" });
+  const result = await runSh(args, { cwd: w.repo, env, encoding: "utf8" });
   expect(result.status, result.stderr + result.stdout).toBe(69);
   expect(result.stdout).not.toContain("command-should-not-run");
   const log = await w.log();
@@ -611,7 +718,7 @@ it.each([
 
 it("runs the targeted remote Docker clock guard under the same use as the command", async () => {
   const w = await world();
-  const result = spawnSync("sh", targetArgs(w, "echo checked", "host_example", ["--git", "--check-docker-clock"]), {
+  const result = await runSh(targetArgs(w, "echo checked", "host_example", ["--git", "--check-docker-clock"]), {
     cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range 0 1000") }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -626,7 +733,7 @@ it("runs the targeted remote Docker clock guard under the same use as the comman
 
 it("cleans up the parsed use when a targeted grant names another host", async () => {
   const w = await world();
-  const result = spawnSync("sh", targetArgs(w, "exit 99"), {
+  const result = await runSh(targetArgs(w, "exit 99"), {
     cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant("host_other") }), encoding: "utf8",
   });
   expect(result.status).toBe(70);
@@ -637,7 +744,7 @@ it("cleans up the parsed use when a targeted grant names another host", async ()
 
 it("rejects conflicting wrapper placement before acquiring a targeted use", async () => {
   const w = await world();
-  const result = spawnSync("sh", targetArgs(w, "exit 99", "host_example", ["--local"]), {
+  const result = await runSh(targetArgs(w, "exit 99", "host_example", ["--local"]), {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status).toBe(64);
@@ -650,7 +757,7 @@ const clockCommand = 'if [ "$HOME" = "$FAKE_HOME" ]; then echo remote; else echo
 
 it.each([["across zero", "-1000 1000"], ["a VM wholly ahead within the limit", "5000 10000"], ["a VM wholly behind within the limit", "-10000 -5000"], ["a range exactly at +limit", "19000 20000"], ["a range exactly at -limit", "-20000 -19000"]])("runs remotely with %s", async (_case, range) => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+  const result = await runSh(w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(20), CLOCK_RESULT: clockResult(`clock-range ${range}`) }),
   });
   expect(result.status, result.stderr).toBe(0);
@@ -660,7 +767,7 @@ it.each([["across zero", "-1000 1000"], ["a VM wholly ahead within the limit", "
 
 it("runs remotely once when the opt-in Docker clock range fits the configured limit", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+  const result = await runSh(w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(7), CLOCK_RESULT: clockResult("clock-range -7000 7000") }),
   });
   expect(result.status, result.stderr).toBe(0);
@@ -686,7 +793,7 @@ it.each([
   ["malformed range", [], clockResult("clock-range 12 10"), "unknown: invalid clock range", false],
 ] as const)("falls back locally for %s without copying the worktree", async (_case, args, output, reason, timedOut) => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand + "; exit 7", ["--check-docker-clock", ...args]), {
+  const result = await runSh(w.args(clockCommand + "; exit 7", ["--check-docker-clock", ...args]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: output }),
   });
   expect(result.status, result.stderr).toBe(7);
@@ -706,7 +813,7 @@ it.each([
   ["explicitly local", ["--check-docker-clock", "--local", "--local-reason", "canvas-replay"]],
 ] as const)("skips the Docker check when %s", async (_case, args) => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, [...args]), { cwd: w.repo, encoding: "utf8", env: w.env() });
+  const result = await runSh(w.args(clockCommand, [...args]), { cwd: w.repo, encoding: "utf8", env: w.env() });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe(args.length ? "local\n" : "remote\n");
   expect(result.stderr).not.toContain("placement=local");
@@ -715,7 +822,7 @@ it.each([
 
 it.each(["unknown", "local-dependency"])("runs remotely when acquire ignores the %s local override", async reason => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--local", "--local-reason", reason]), {
+  const result = await runSh(w.args(clockCommand, ["--local", "--local-reason", reason]), {
     cwd: w.repo, encoding: "utf8", env: w.env(),
   });
   expect(result.status, result.stderr).toBe(0);
@@ -726,7 +833,7 @@ it.each(["unknown", "local-dependency"])("runs remotely when acquire ignores the
 
 it("treats an invalid configured clock limit as unknown before starting a terminal", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+  const result = await runSh(w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig("20") }),
   });
   expect(result.status, result.stderr).toBe(0);
@@ -738,7 +845,7 @@ it("treats an invalid configured clock limit as unknown before starting a termin
 it("closes the probe terminal and releases only the remote use when interrupted", async () => {
   const w = await world();
   const ready = join(w.dir, "clock-ready");
-  const child = spawn("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+  const child = launch(w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, detached: true, stdio: "ignore",
     env: w.env({ CLOCK_CONFIG: clockConfig(), CLOCK_READY: ready }),
   });
@@ -762,7 +869,7 @@ it("runs with a clean detached Git snapshot and its history, returning files wit
   git("-c", "user.email=test@example.test", "-c", "user.name=Example", "commit", "-qm", "third commit");
   const commits = git("rev-parse", "HEAD", "HEAD^");
   const script = 'git rev-parse HEAD HEAD^ && git status --porcelain && git show HEAD^:edit.txt && git rev-list --count HEAD && ! git rev-parse --verify --quiet refs/remotes/origin/main && test -z "$(git remote)" && : > .git/remote-only && mkdir -p out && echo report > out/new.txt';
-  const result = spawnSync("sh", w.args(script, ["--git"]), {
+  const result = await runSh(w.args(script, ["--git"]), {
     cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "512" }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -774,7 +881,7 @@ it("runs with a clean detached Git snapshot and its history, returning files wit
   expect(await w.read("out/new.txt")).toBe("report\n");
   expect(await exists(join(w.repo, ".git", "remote-only"))).toBe(false);
   expect(await exists(join(w.mirror + "-git", ".git"))).toBe(false);
-  const plain = w.sh('test ! -e .git && ! git rev-parse HEAD >/dev/null 2>&1');
+  const plain = await w.sh('test ! -e .git && ! git rev-parse HEAD >/dev/null 2>&1');
   expect(plain.status, plain.stderr).toBe(0);
 });
 
@@ -799,7 +906,7 @@ it("carries full merge history and the exact divergent origin/main without other
   git("merge", "--no-ff", "-qm", "Merge side", "merged-side");
   const expected = git("rev-parse", "HEAD", "HEAD~3", "HEAD^2", "refs/remotes/origin/main");
   expect(expected).toContain(side);
-  const result = spawnSync("sh", w.args(
+  const result = await runSh(w.args(
     'git rev-parse HEAD HEAD~3 HEAD^2 refs/remotes/origin/main && git rev-parse --is-shallow-repository && ' +
     'test ! -e .git/shallow && test ! -e .git/logs && test -z "$(git remote)" && ' +
     'test "$(git for-each-ref --format=\'%(refname)\')" = refs/remotes/origin/main && git status --porcelain',
@@ -828,7 +935,7 @@ it("preserves the advertised boundary of a shallow source checkout", async () =>
   await writeFile(boundary, expected + unrelated);
   const main = execFileSync("git", ["-C", shallow, "rev-parse", "HEAD^"], { encoding: "utf8" }).trim();
   execFileSync("git", ["-C", shallow, "update-ref", "refs/remotes/origin/main", main]);
-  const result = spawnSync("sh", w.args(
+  const result = await runSh(w.args(
     "git rev-parse --is-shallow-repository && git rev-list --count HEAD && git rev-parse refs/remotes/origin/main && cat .git/shallow",
     ["--git"],
   ), { cwd: shallow, env: w.env(), encoding: "utf8" });
@@ -848,7 +955,7 @@ it("falls back before upload when history is missing within the declared shallow
   await writeFile(join(w.repo, ".git/shallow"), git("rev-parse", "HEAD~2"));
   const absent = git("rev-parse", "HEAD^").trim();
   await rm(join(w.repo, ".git", "objects", absent.slice(0, 2), absent.slice(2)));
-  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe("local\n");
   expect(result.stderr).toContain("could not capture a standalone Git snapshot");
@@ -861,7 +968,7 @@ it("falls back before upload if origin/main is not a commit", async () => {
   const dir = join(w.repo, ".git", "refs/remotes/origin");
   await mkdir(dir, { recursive: true });
   await writeFile(join(dir, "main"), blob);
-  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe("local\n");
   expect(result.stderr).toContain("origin/main does not identify a commit");
@@ -878,7 +985,7 @@ if [ "$HOME" = "$FAKE_HOME" ]; then
 fi
 exec "${git}" "$@"
 `, { mode: 0o755 });
-  const result = spawnSync("sh", w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args(clockCommand, ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toContain("Git origin/main differs");
   expect(result.stdout.endsWith("local\n")).toBe(true);
@@ -899,7 +1006,7 @@ it("includes ignored files relative to the worktree root from a subdirectory", a
   git("config", "core.excludesFile", "/dev/null");
   await writeFile(join(w.repo, ".git/info/exclude"), ".bb/\n");
   await chmod(join(w.repo, ".bb/scripts/run me"), 0o755);
-  const fromPkg = (code: string, extra: string[]) => spawnSync("sh", w.args(code, ["--git", ...extra]), {
+  const fromPkg = (code: string, extra: string[]) => runSh(w.args(code, ["--git", ...extra]), {
     cwd: join(w.repo, "pkg"), env: w.env(), encoding: "utf8",
   });
   const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
@@ -912,7 +1019,7 @@ done
 exec "${tar}" "$@"
 `, { mode: 0o755 });
   const statusBefore = git("status", "--porcelain");
-  const result = fromPkg(
+  const result = await fromPkg(
     `test -z "$(git status --porcelain)" && '../.bb/scripts/run me' && test -f '../.bb/scripts/[literal]' &&
      test -f ../.bb/scripts/.hidden && test ! -e ../.bb/elsewhere.txt && test ! -e ../out/report.txt &&
      echo returned > '../.bb/scripts/[literal]' && rm ../out/gone.txt &&
@@ -930,7 +1037,7 @@ exec "${tar}" "$@"
   expect(await w.read(".bb/scripts/[literal]")).toBe("returned\n");
   expect(await w.read(".bb/scripts/.hidden")).toBe("mine\n");
   expect(git("status", "--porcelain")).toBe(statusBefore);
-  const again = fromPkg("test ! -e '../.bb/scripts/run me' && test ! -e '../.bb/scripts/[literal]'", []);
+  const again = await fromPkg("test ! -e '../.bb/scripts/run me' && test ! -e '../.bb/scripts/[literal]'", []);
   expect(again.status, again.stderr).toBe(0);
 });
 
@@ -973,7 +1080,7 @@ it.each([
     await writeFile(file, "");
     await truncate(file, 64 * 1024 * 1024 + 1);
   }
-  const result = spawnSync("sh", w.args("exit 99", options), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args("exit 99", options), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(64);
   expect(result.stderr).toContain("worktree root");
   expect(await exists(join(w.dir, "log"))).toBe(false);
@@ -985,7 +1092,7 @@ it.each([
 ])("rejects secret-like include %s directly and within a directory before acquire", async path => {
   const w = await world({ [path]: "fixture only" });
   for (const selector of [path, "out"]) {
-    const result = spawnSync("sh", w.args("exit 99", ["--git", "--include", selector]), {
+    const result = await runSh(w.args("exit 99", ["--git", "--include", selector]), {
       cwd: w.repo, env: w.env(), encoding: "utf8",
     });
     expect(result.status, result.stderr).toBe(64);
@@ -1000,7 +1107,7 @@ it("rejects an included symlink to a path outside the worktree before acquire", 
   const outside = join(w.dir, "outside.txt");
   await writeFile(outside, "fixture only");
   await symlink(outside, join(w.repo, "out", "outside-link"));
-  const result = spawnSync("sh", w.args("exit 99", ["--git", "--include", "out"]), {
+  const result = await runSh(w.args("exit 99", ["--git", "--include", "out"]), {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(64);
@@ -1010,7 +1117,7 @@ it("rejects an included symlink to a path outside the worktree before acquire", 
 
 it("validates an included file locally, then does not upload it for a local lease", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args("cat out/report.txt", ["--git", "--local", "--include", "out/report.txt"]), {
+  const result = await runSh(w.args("cat out/report.txt", ["--git", "--local", "--include", "out/report.txt"]), {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1021,7 +1128,7 @@ it("validates an included file locally, then does not upload it for a local leas
 it("accepts an empty include directory without materializing it remotely", async () => {
   const w = await world();
   await mkdir(join(w.repo, "out/empty"));
-  const result = spawnSync("sh", w.args("test ! -e out/empty", ["--git", "--include", "out/empty"]), {
+  const result = await runSh(w.args("test ! -e out/empty", ["--git", "--include", "out/empty"]), {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1030,7 +1137,7 @@ it("accepts an empty include directory without materializing it remotely", async
 
 it("preserves an edit made after staging and runs remotely with the staged included file", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args("cat out/report.txt; echo remote > out/report.txt", ["--git", "--include", "out/report.txt"]), {
+  const result = await runSh(w.args("cat out/report.txt; echo remote > out/report.txt", ["--git", "--include", "out/report.txt"]), {
     cwd: w.repo, env: w.env({ CHANGE_AT_UPLOAD: "out/report.txt" }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1041,7 +1148,7 @@ it("preserves an edit made after staging and runs remotely with the staged inclu
 
 it("falls back before upload if an included file changes after validation", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args("cat out/report.txt", ["--git", "--include", "out/report.txt"]), {
+  const result = await runSh(w.args("cat out/report.txt", ["--git", "--include", "out/report.txt"]), {
     cwd: w.repo, env: w.env({ CHANGE_INCLUDED: "out/report.txt" }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1064,7 +1171,7 @@ it("preserves staged and unstaged changes from a linked worktree with a split in
   await writeFile(join(worktree, "-untracked"), "untracked");
   const expected = git("rev-parse", "HEAD") + git("status", "--porcelain") + git("diff", "--cached", "--binary");
   const script = "git rev-parse HEAD && git status --porcelain && git diff --cached --binary";
-  const result = spawnSync("sh", w.args(script, ["--git"]), { cwd: worktree, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args(script, ["--git"]), { cwd: worktree, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stderr).toContain("running on host_example");
   expect(result.stdout).toBe(expected);
@@ -1074,7 +1181,7 @@ it("retries locally when a Git snapshot cannot be made", async () => {
   const w = await world();
   const unborn = join(w.dir, "unborn");
   execFileSync("git", ["init", "-q", unborn]);
-  const result = spawnSync("sh", w.args("printf '%s' \"$PWD\"", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args("printf '%s' \"$PWD\"", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(0);
   expect(result.stdout).toBe(unborn);
   expect(result.stderr).toContain("retrying locally");
@@ -1084,7 +1191,7 @@ it("retries locally when a Git snapshot cannot be made", async () => {
 
 it.each(["failed", "missing"])("cleans up a %s Git upload part and runs the command locally once", async badPart => {
   const w = await world();
-  const result = spawnSync("sh", w.args("printf '%s' \"$PWD\"; exit 7", ["--git"]), {
+  const result = await runSh(w.args("printf '%s' \"$PWD\"; exit 7", ["--git"]), {
     cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "512", FAKE_BAD_UPLOAD_PART: badPart }), encoding: "utf8",
   });
   expect(result.status, result.stderr + result.stdout).toBe(7);
@@ -1101,7 +1208,7 @@ it("retries locally before running the command when the mirror status differs", 
   const w = await world({ "untracked.txt": "untracked" });
   const git = (...args: string[]) => execFileSync("git", args, { cwd: w.repo, encoding: "utf8" });
   git("config", "status.showUntrackedFiles", "normal");
-  const result = spawnSync("sh", w.args("printf '%s' \"$PWD\"", ["--git"]), {
+  const result = await runSh(w.args("printf '%s' \"$PWD\"", ["--git"]), {
     cwd: w.repo, env: w.env({ FAKE_HIDE_UNTRACKED: "1" }), encoding: "utf8",
   });
   expect(result.status, result.stderr + result.stdout).toBe(0);
@@ -1112,7 +1219,7 @@ it("retries locally before running the command when the mirror status differs", 
 
 it.each([0, 3, 124, 130])("brings back new, changed and ignored files after the command exits %i", async code => {
   const w = await world();
-  const r = w.sh(`mkdir -p out/sub; echo new > newfile.txt; echo changed > edit.txt; echo fresh > out/report.txt; echo cov > out/sub/cov.txt; printf nonl; exit ${code}`);
+  const r = await w.sh(`mkdir -p out/sub; echo new > newfile.txt; echo changed > edit.txt; echo fresh > out/report.txt; echo cov > out/sub/cov.txt; printf nonl; exit ${code}`);
   expect(r.status).toBe(code); expect(r.stdout.trim()).toBe("nonl");
   expect(await w.read("newfile.txt")).toBe("new\n"); expect(await w.read("edit.txt")).toBe("changed\n");
   expect(await w.read("out/report.txt")).toBe("fresh\n"); expect(await w.read("out/sub/cov.txt")).toBe("cov\n");
@@ -1124,16 +1231,16 @@ it.each([0, 3, 124, 130])("brings back new, changed and ignored files after the 
 it("returns a same-size rewrite with a restored mtime and a regenerated identical ignored output", async () => {
   const w = await world();
   const cmd = 'cp -p edit.txt "$FAKE_HOME/ref"; printf ORIG > edit.txt; touch -r "$FAKE_HOME/ref" edit.txt; mkdir -p out; echo R > out/report.txt; touch -t 202001010000 out/report.txt';
-  expect(w.sh(cmd).status).toBe(0);
+  expect((await w.sh(cmd)).status).toBe(0);
   expect(await w.read("edit.txt")).toBe("ORIG"); expect(await w.read("out/report.txt")).toBe("R\n");
   await rm(join(w.repo, "out", "report.txt"));
-  const again = w.sh(cmd); expect(again.status).toBe(0);
+  const again = await w.sh(cmd); expect(again.status).toBe(0);
   expect(await w.read("out/report.txt")).toBe("R\n"); expect(again.stderr).toContain("brought back");
 }, 30000);
 
 it("keeps what changed here during the run and reports it", async () => {
   const w = await world();
-  const r = w.sh('mkdir -p out; echo remote > pkg/a.txt; echo remote > edit.txt; echo remote > out/report.txt; echo remote > newfile.txt; echo remote > fresh.txt;' +
+  const r = await w.sh('mkdir -p out; echo remote > pkg/a.txt; echo remote > edit.txt; echo remote > out/report.txt; echo remote > newfile.txt; echo remote > fresh.txt;' +
     ' echo mine > "$REPO/edit.txt"; rm "$REPO/pkg/a.txt"; rm "$REPO/out/report.txt"; mkdir "$REPO/out/report.txt"; echo mine > "$REPO/newfile.txt"; exit 5');
   expect(r.status).toBe(5);
   expect(await w.read("edit.txt")).toBe("mine\n"); expect(await w.read("newfile.txt")).toBe("mine\n");
@@ -1145,7 +1252,7 @@ it("keeps what changed here during the run and reports it", async () => {
 
 it("moves a file removed on the other machine to the Trash only if it is unchanged here", async () => {
   const w = await world({ "gone.txt": "g" });
-  const r = w.sh('rm pkg/a.txt edit.txt; echo mine > "$REPO/edit.txt"');
+  const r = await w.sh('rm pkg/a.txt edit.txt; echo mine > "$REPO/edit.txt"');
   expect(r.status).toBe(0);
   expect(await exists(join(w.repo, "pkg", "a.txt"))).toBe(false); expect((await readFile(join(w.dir, "trashed"), "utf8")).replace(/\.slots-run-[0-9a-f]+\//, "")).toBe(`${join(w.repo, "pkg", "a.txt")}\n`);
   expect(await readdir(join(w.repo, "pkg"))).toEqual([]);
@@ -1154,16 +1261,16 @@ it("moves a file removed on the other machine to the Trash only if it is unchang
 
 it("keeps a file edited here after the deletion check instead of trashing it", async () => {
   const w = await world();
-  const r = w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_AT_delmove: 'echo mine > "$FILE"' });
+  const r = await w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_AT_delmove: 'echo mine > "$FILE"' });
   expect(await w.read("pkg/a.txt")).toBe("mine\n"); expect(r.stderr).toContain("kept your local version of: pkg/a.txt"); expect(r.stderr).not.toContain("moved to Trash");
   expect(await exists(join(w.dir, "trashed"))).toBe(false); expect(await readdir(join(w.repo, "pkg"))).toEqual(["a.txt"]);
 }, 30000);
 
 it("restores a file when the Trash call fails, and keeps it beside a file created meanwhile", async () => {
   const w = await world();
-  const failed = w.sh("rm pkg/a.txt", { SLOTS_RUN_TRASH: "/usr/bin/false" });
+  const failed = await w.sh("rm pkg/a.txt", { SLOTS_RUN_TRASH: "/usr/bin/false" });
   expect(await w.read("pkg/a.txt")).toBe("tracked"); expect(failed.stderr).toContain("not applied: pkg/a.txt"); expect(await readdir(join(w.repo, "pkg"))).toEqual(["a.txt"]);
-  const raced = w.sh("rm pkg/a.txt", { SLOTS_RUN_TRASH: "/usr/bin/false", SLOTS_RUN_TEST_AT_delmove: 'echo mine > "$FILE"', SLOTS_RUN_TEST_AT_delplace: 'echo created > "$FILE"' });
+  const raced = await w.sh("rm pkg/a.txt", { SLOTS_RUN_TRASH: "/usr/bin/false", SLOTS_RUN_TEST_AT_delmove: 'echo mine > "$FILE"', SLOTS_RUN_TEST_AT_delplace: 'echo created > "$FILE"' });
   expect(await w.read("pkg/a.txt")).toBe("created\n"); expect(raced.stderr).toContain("(yours is .slots-run-");
   const kept = (await readdir(join(w.repo, "pkg"))).filter(f => f.startsWith(".slots-run-")); expect(kept).toHaveLength(1);
   expect(await readFile(join(w.repo, "pkg", kept[0], "a.txt"), "utf8")).toBe("mine\n");
@@ -1171,9 +1278,9 @@ it("restores a file when the Trash call fails, and keeps it beside a file create
 
 it("puts back or reports a file moved for deletion when its hash step throws", async () => {
   const w = await world();
-  const back = w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_THROW: "delhash" });
+  const back = await w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_THROW: "delhash" });
   expect(await w.read("pkg/a.txt")).toBe("tracked"); expect(back.stderr).toContain("not applied: pkg/a.txt"); expect(await readdir(join(w.repo, "pkg"))).toEqual(["a.txt"]);
-  const taken = w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_THROW: "delhash", SLOTS_RUN_TEST_AT_delplace: 'echo created > "$FILE"' });
+  const taken = await w.sh("rm pkg/a.txt", { SLOTS_RUN_TEST_THROW: "delhash", SLOTS_RUN_TEST_AT_delplace: 'echo created > "$FILE"' });
   expect(await w.read("pkg/a.txt")).toBe("created\n"); expect(taken.stderr).toContain("(yours is .slots-run-");
   const kept = (await readdir(join(w.repo, "pkg"))).filter(f => f.startsWith(".slots-run-")); expect(kept).toHaveLength(1);
   expect(await readFile(join(w.repo, "pkg", kept[0], "a.txt"), "utf8")).toBe("tracked");
@@ -1182,7 +1289,7 @@ it("puts back or reports a file moved for deletion when its hash step throws", a
 
 it("reports a new output that could not be written as not applied and says where it stays", async () => {
   const w = await world();
-  const r = w.sh("echo remote > newfile.txt", { SLOTS_RUN_TEST_THROW: "write" });
+  const r = await w.sh("echo remote > newfile.txt", { SLOTS_RUN_TEST_THROW: "write" });
   expect(await exists(join(w.repo, "newfile.txt"))).toBe(false); expect(r.stderr).not.toContain("kept your local version");
   expect(r.stderr).toContain("not applied: newfile.txt (the new content stays on host_example in ~/.bb-slots/work/");
   expect(await readFile(join(w.mirror, "newfile.txt"), "utf8")).toBe("remote\n"); expect(await leftovers(w)).toEqual([]);
@@ -1190,27 +1297,27 @@ it("reports a new output that could not be written as not applied and says where
 
 it("keeps an existing ignored file over SLOTS_RUN_BASELINE_MAX and writes a missing one", async () => {
   const w = await world();
-  const r = w.sh("mkdir -p out; echo remote > out/report.txt; echo remote > out/new.txt", { SLOTS_RUN_BASELINE_MAX: "1" });
+  const r = await w.sh("mkdir -p out; echo remote > out/report.txt; echo remote > out/new.txt", { SLOTS_RUN_BASELINE_MAX: "1" });
   expect(await w.read("out/report.txt")).toBe("old-ignored"); expect(await w.read("out/new.txt")).toBe("remote\n");
   expect(r.stderr).toContain("kept your local version of: out/report.txt");
 }, 30000);
 
 it("joins a multi-part result", async () => {
   const w = await world();
-  const r = w.sh("mkdir -p out; head -c 35000000 /dev/urandom > out/big.bin; echo x > small.txt");
+  const r = await w.sh("mkdir -p out; head -c 35000000 /dev/urandom > out/big.bin; echo x > small.txt");
   expect(r.status).toBe(0); expect((await stat(join(w.repo, "out", "big.bin"))).size).toBe(35000000);
   expect(await w.log()).toMatch(/file read .*\.ret\.[3]\n/);
 }, 60000);
 
 it("warns and keeps the exit code for a skipped, failed, missing or foreign result and a failed read", async () => {
   const w = await world();
-  const skipped = w.sh("echo remote-content-over-ten > newfile.txt; exit 3", { SLOTS_RUN_RETURN_MAX: "10" });
+  const skipped = await w.sh("echo remote-content-over-ten > newfile.txt; exit 3", { SLOTS_RUN_RETURN_MAX: "10" });
   expect(skipped.status).toBe(3); expect(skipped.stderr).toContain("SLOTS_RUN_RETURN_MAX"); expect(await exists(join(w.repo, "newfile.txt"))).toBe(false);
   for (const [meta, status, text] of [["", "failed", "packing failed"], ["none", "packed", "may not have come back"], ["nonce", "packed", "may not have come back"]]) {
-    const r = w.sh("exit 4", { FORGE: "-", FORGE_META: meta, FORGE_STATUS: status });
+    const r = await w.sh("exit 4", { FORGE: "-", FORGE_META: meta, FORGE_STATUS: status });
     expect(r.status).toBe(0); expect(r.stderr).toContain(text);
   }
-  const unread = w.sh("echo x > newfile.txt; exit 6", { READ_FAIL: "1" });
+  const unread = await w.sh("echo x > newfile.txt; exit 6", { READ_FAIL: "1" });
   expect(unread.status).toBe(6); expect(unread.stderr).toContain("could not read the files"); expect(await exists(join(w.repo, "newfile.txt"))).toBe(false);
 }, 30000);
 
@@ -1248,7 +1355,7 @@ it.each<[string, unknown[], string?]>([
 ])("rejects an archive with %s before writing anything and keeps the remote files", async (_label, entries, del) => {
   const w = await world(); const forged = join(w.dir, "forged.b64"), delFile = join(w.dir, "del.b64");
   await writeFile(forged, tarOf(entries as never)); await writeFile(delFile, Buffer.from(del ?? "").toString("base64"));
-  const r = w.sh("exit 2", { FORGE: forged, ...(del ? { FORGE_DEL: delFile } : {}) });
+  const r = await w.sh("exit 2", { FORGE: forged, ...(del ? { FORGE_DEL: delFile } : {}) });
   expect(r.status).toBe(0); expect(r.stderr).toContain("rejected the files from"); expect(r.stderr).toContain("nothing was written");
   expect(await exists(join(w.dir, "x"))).toBe(false); expect(await exists(join(w.repo, "ok.txt"))).toBe(false); expect(await exists(join("/tmp", "slots-evil-x"))).toBe(false);
   expect(await w.read("edit.txt")).toBe("orig"); expect((await readdir(w.dir)).filter(f => f.includes(".ret.")).length).toBe(del ? 3 : 2);
@@ -1259,13 +1366,13 @@ it("applies names with spaces and newlines", async () => {
   const w = await world();
   const forged = join(w.dir, "forged.b64");
   await writeFile(forged, tarOf([{ name: "a b.txt", data: "sp" }, { name: "n\nl.txt", data: "nl" }]));
-  w.sh("exit 0", { FORGE: forged });
+  await w.sh("exit 0", { FORGE: forged });
   expect(await w.read("a b.txt")).toBe("sp"); expect(await w.read("n\nl.txt")).toBe("nl");
 }, 30000);
 
 it("returns a worktree file named .slots-deleted next to a deletion", async () => {
   const w = await world();
-  const r = w.sh('echo mine > .slots-deleted; rm edit.txt');
+  const r = await w.sh('echo mine > .slots-deleted; rm edit.txt');
   expect(r.status).toBe(0); expect(r.stderr).not.toContain("rejected");
   expect(await w.read(".slots-deleted")).toBe("mine\n"); expect(await exists(join(w.repo, "edit.txt"))).toBe(false);
 }, 30000);
@@ -1277,7 +1384,7 @@ it.each([
 ])("never replaces a file created at the destination during %s", async (_label, extra, original) => {
   const w = await world(); const forged = join(w.dir, "forged.b64");
   await writeFile(forged, tarOf([{ name: "edit.txt", data: "remote" }]));
-  const r = w.sh("exit 0", { FORGE: forged, ...extra });
+  const r = await w.sh("exit 0", { FORGE: forged, ...extra });
   expect(await w.read("edit.txt")).toBe("created\n"); expect(r.stderr).toContain("your changed copy was left beside the original of: edit.txt (yours is .slots-run-");
   const kept = await leftovers(w); expect(kept).toHaveLength(1); expect(await readFile(join(w.repo, kept[0]), "utf8")).toBe(original);
 }, 30000);
@@ -1286,7 +1393,7 @@ it("restores a locally edited file by a no-replace link and the fallback copy", 
   for (const nolink of [false, true]) {
     const w = await world(); const forged = join(w.dir, "forged.b64");
     await writeFile(forged, tarOf([{ name: "edit.txt", data: "remote" }]));
-    const r = w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_tmp: 'echo mine > "$REPO/edit.txt"', ...(nolink ? { SLOTS_RUN_TEST_NOLINK: "1" } : {}) });
+    const r = await w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_tmp: 'echo mine > "$REPO/edit.txt"', ...(nolink ? { SLOTS_RUN_TEST_NOLINK: "1" } : {}) });
     expect(await w.read("edit.txt")).toBe("mine\n"); expect(r.stderr).toContain("kept your local version of: edit.txt"); expect(await leftovers(w)).toEqual([]);
   }
 }, 60000);
@@ -1294,7 +1401,7 @@ it("restores a locally edited file by a no-replace link and the fallback copy", 
 it.each(["hash", "unlink"])("reports the moved-aside original when its %s step fails", async step => {
   const w = await world(); const forged = join(w.dir, "forged.b64");
   await writeFile(forged, tarOf([{ name: "edit.txt", data: "remote" }]));
-  const r = w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_THROW: step });
+  const r = await w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_THROW: step });
   expect(await w.read("edit.txt")).toBe("remote"); expect(r.stderr).toContain("your changed copy was left beside the original of: edit.txt (yours is .slots-run-");
   const kept = await leftovers(w); expect(kept).toHaveLength(1); expect(await readFile(join(w.repo, kept[0]), "utf8")).toBe("orig");
 }, 30000);
@@ -1302,7 +1409,7 @@ it.each(["hash", "unlink"])("reports the moved-aside original when its %s step f
 it.each([[false, "directory restored"], [true, "empty directory created meanwhile"]])("rolls back a directory that replaced the file without replacing anything (%s)", async (race, _label) => {
   const w = await world(); const forged = join(w.dir, "forged.b64");
   await writeFile(forged, tarOf([{ name: "edit.txt", data: "remote" }]));
-  const r = w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_tmp: 'rm "$REPO/edit.txt"; mkdir "$REPO/edit.txt"; echo x > "$REPO/edit.txt/f"', ...(race ? { SLOTS_RUN_TEST_AT_place: 'mkdir "$REPO/edit.txt"' } : {}) });
+  const r = await w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_tmp: 'rm "$REPO/edit.txt"; mkdir "$REPO/edit.txt"; echo x > "$REPO/edit.txt/f"', ...(race ? { SLOTS_RUN_TEST_AT_place: 'mkdir "$REPO/edit.txt"' } : {}) });
   const kept = await leftovers(w);
   if (race) {
     expect(await readdir(join(w.repo, "edit.txt"))).toEqual([]); expect(r.stderr).toContain("your changed copy was left beside the original of: edit.txt");
@@ -1315,7 +1422,7 @@ it.each([[false, "directory restored"], [true, "empty directory created meanwhil
 it("keeps the moved-aside original when something wrote to it after it was checked", async () => {
   const w = await world(); const forged = join(w.dir, "forged.b64");
   await writeFile(forged, tarOf([{ name: "edit.txt", data: "remote" }]));
-  const r = w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_placed: 'echo late >> "$ASIDE"' });
+  const r = await w.sh("exit 0", { FORGE: forged, SLOTS_RUN_TEST_AT_placed: 'echo late >> "$ASIDE"' });
   expect(await w.read("edit.txt")).toBe("remote"); expect(r.stderr).toContain("your changed copy was left beside the original of: edit.txt");
   const kept = await leftovers(w); expect(kept).toHaveLength(1); expect(await readFile(join(w.repo, kept[0]), "utf8")).toBe("orig" + "late\n");
 }, 30000);
@@ -1323,8 +1430,8 @@ it("keeps the moved-aside original when something wrote to it after it was check
 it("keeps a file edited here while a large returned file is being written", async () => {
   const w = await world(); const forged = join(w.dir, "forged.b64"), size = 300_000_000;
   await writeFile(forged, tarOf([{ name: "edit.txt", data: "\0".repeat(size) }]));
-  const c = spawn("sh", w.args("exit 0"), { cwd: w.repo, env: w.env({ FORGE: forged, FORGE_BYTES: String(size) }), stdio: ["ignore", "ignore", "pipe"] });
-  let err = ""; c.stderr.on("data", d => { err += d; });
+  const c = launch(w.args("exit 0"), { cwd: w.repo, env: w.env({ FORGE: forged, FORGE_BYTES: String(size) }), stdio: ["ignore", "ignore", "pipe"] });
+  let err = ""; c.stderr!.on("data", d => { err += d; });
   for (let i = 0; i < 20000; i++) { if ((await readdir(w.repo)).some(f => f.startsWith(".slots-run-"))) break; await sleep(1); }
   await writeFile(join(w.repo, "edit.txt"), "mine");
   await exited(c);
@@ -1335,7 +1442,7 @@ it("keeps a file edited here while a large returned file is being written", asyn
 it("does not follow a symlinked directory in the worktree", async () => {
   const w = await world(); const outside = join(w.dir, "outside"); await mkdir(outside); await symlink(outside, join(w.repo, "out", "link"));
   const forged = join(w.dir, "forged.b64"); await writeFile(forged, tarOf([{ name: "out/link/x", data: "evil" }]));
-  const r = w.sh("exit 0", { FORGE: forged });
+  const r = await w.sh("exit 0", { FORGE: forged });
   expect(await exists(join(outside, "x"))).toBe(false); expect(r.stderr).toContain("not applied: out/link/x");
 }, 30000);
 
@@ -1351,7 +1458,7 @@ it("runs two runs from one worktree one after the other and releases the lock wh
   await waitFor(join(w.dir, "daemon"));
   process.kill(Number((await readFile(join(w.dir, "runner"), "utf8")).trim()), "SIGKILL");
   await exited(c);
-  const t0 = Date.now(); const d = w.sh("echo ok"); expect(d.status).toBe(0); expect(d.stdout).toBe("ok\n"); expect(Date.now() - t0).toBeLessThan(10000);
+  const t0 = Date.now(); const d = await w.sh("echo ok"); expect(d.status).toBe(0); expect(d.stdout).toBe("ok\n"); expect(Date.now() - t0).toBeLessThan(10000);
   for (const f of ["cmd", "daemon"]) { try { process.kill(Number((await readFile(join(w.dir, f), "utf8")).trim()), "SIGKILL"); } catch {} }
 }, 60000);
 
@@ -1369,13 +1476,13 @@ it("waits for a legacy directory lock, never removes it, and the sweep keeps loc
 
 it("forwards an interrupt to the command's process group and returns nothing", async () => {
   const w = await world(); const ready = join(w.dir, "ready"), got = join(w.dir, "got");
-  const c = w.start(`trap 'echo term > "${got}"; exit 0' TERM; echo x > partial.txt; : > "${ready}"; while :; do sleep 0.05; done`);
+  const c = w.start(`trap 'echo term > "${got}"; exit 0' TERM; echo x > partial.txt; : > "${ready}"; i=0; while [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.05; done`);
   await waitFor(ready); process.kill(-c.pid!, "SIGTERM");
   expect(await exited(c)).toBe(130);
   await waitFor(got);
   for (let i = 0; i < 500 && !(await readdir(w.dir)).some(f => f.endsWith(".ret.meta")); i++) await sleep(10); // the runner outlives the wrapper
   expect((await readdir(w.dir)).some(f => f.endsWith(".ret.meta"))).toBe(true); expect(await exists(join(w.repo, "partial.txt"))).toBe(false);
-  const next = w.sh("echo free"); expect(next.stdout).toBe("free\n"); // the lock is released
+  const next = await w.sh("echo free"); expect(next.stdout).toBe("free\n"); // the lock is released
 }, 60000);
 
 it("tells acquire why a heavy run stays local", async () => {
@@ -1386,9 +1493,9 @@ it("tells acquire why a heavy run stays local", async () => {
   expect((await run(bb, 'true')).log).not.toContain('--why');
   const w = await world();
   const wrapper = join(import.meta.dirname, "slots-run.sh");
-  const outside = spawnSync("sh", [wrapper, "--est", "1m", "--job", "t", "--", "cat", "/etc/hosts"], { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const outside = await runSh([wrapper, "--est", "1m", "--job", "t", "--", "cat", "/etc/hosts"], { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(outside.status, outside.stderr).toBe(0);
-  const notGit = spawnSync("sh", [wrapper, "--local", "--est", "1m", "--job", "t", "--", "true"], { cwd: w.dir, env: w.env(), encoding: "utf8" });
+  const notGit = await runSh([wrapper, "--local", "--est", "1m", "--job", "t", "--", "true"], { cwd: w.dir, env: w.env(), encoding: "utf8" });
   expect(notGit.status, notGit.stderr).toBe(0);
   const log = await w.log();
   expect(log).toContain("--place local --why outside-path");
@@ -1423,7 +1530,7 @@ it.each([
     : form === "link-slash" ? ["sh", "-c", 'cat "$1/execute=me.sh"', "sh", "link/"]
     : ["cat", form === "link" ? "./link/execute=me.sh" : file];
   const wrapper = join(import.meta.dirname, "slots-run.sh");
-  const result = spawnSync("sh", [wrapper, "--local", "--local-reason", "free text", "--job", "test", "--est", "1m", "--", ...command], {
+  const result = await runSh([wrapper, "--local", "--local-reason", "free text", "--job", "test", "--est", "1m", "--", ...command], {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1440,7 +1547,7 @@ it.each(["./pkg/run.sh", "./run-link.sh"])("keeps the worktree executable %s eli
   await chmod(join(w.repo, "pkg/run.sh"), 0o755);
   await symlink("pkg/run.sh", join(w.repo, "run-link.sh"));
   const wrapper = join(import.meta.dirname, "slots-run.sh");
-  const result = spawnSync("sh", [wrapper, "--anywhere", "--job", "test", "--est", "1m", "--", command, "pkg/.."], {
+  const result = await runSh([wrapper, "--anywhere", "--job", "test", "--est", "1m", "--", command, "pkg/.."], {
     cwd: w.repo, env: w.env(), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1462,7 +1569,7 @@ it.each([
   await symlink(target, alias);
   const path = join(target, "private-fixture.sh");
   await writeFile(path, "#!/bin/sh\nexit 0\n", { mode: 0o700 });
-  const result = spawnSync("sh", w.args(`${path} marker`), {
+  const result = await runSh(w.args(`${path} marker`), {
     cwd: w.repo, env: w.env({ [variable]: alias }), encoding: "utf8",
   });
   expect(result.status, result.stderr).toBe(0);
@@ -1476,7 +1583,7 @@ it.each([
 
 it("names the abandoned remote use when it retries locally", async () => {
   const w = await world();
-  const clock = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), {
+  const clock = await runSh(w.args(clockCommand, ["--check-docker-clock"]), {
     cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range 49000 101000") }),
   });
   expect(clock.status, clock.stderr).toBe(0);
@@ -1493,7 +1600,7 @@ it("names the abandoned remote use when it retries locally", async () => {
   expect(acquisitions.every(line => line.includes("--wrapper-version @SLOTS_WRAPPER_VERSION@"))).toBe(true);
   const unborn = join(w.dir, "unborn");
   execFileSync("git", ["init", "-q", unborn]);
-  const setup = spawnSync("sh", w.args("true", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });
+  const setup = await runSh(w.args("true", ["--git"]), { cwd: unborn, env: w.env(), encoding: "utf8" });
   expect(setup.status, setup.stderr).toBe(0);
   expect(await w.log()).toContain("--place local --why setup-failed --retry-of use-1");
 });
@@ -1504,7 +1611,7 @@ const exitWith = (code: number, output = "") => JSON.stringify({ observation: "e
 const resyncConfig = (value = "on") => JSON.stringify({ ok: true, data: { key: "dockerClockResync", value } });
 async function resync(extra: Record<string, string> = {}) {
   const w = await world();
-  const result = spawnSync("sh", w.args(clockCommand, ["--check-docker-clock"]), { cwd: w.repo, encoding: "utf8", env: w.env({
+  const result = await runSh(w.args(clockCommand, ["--check-docker-clock"]), { cwd: w.repo, encoding: "utf8", env: w.env({
     CLOCK_CONFIG: clockConfig(), RESYNC_CONFIG: resyncConfig(), CLOCK_RESULT: clockResult("clock-range 62000 64000"), CLOCK_RESULT2: clockResult("clock-range -1000 1000"),
     IDENT_RESULT: clockResult(`colima-vm default ${MID}`), STEP_RESULT: exitWith(0), ...extra }) });
   const log = await w.log();
@@ -1598,44 +1705,44 @@ it.skipIf(!hasFlock)("fences clock steps in the VM with its lock and a token mar
   const script = (name: string, token = TOKEN) => template(name).replaceAll("/var/lib/bb-slots", state).replaceAll(" /var/lib ", ` ${dir} `).replaceAll("/etc/machine-id", mid).replaceAll("-w 20", "-w 1")
     .replaceAll("__TOKEN__", token).replaceAll("__MID__", MID).replaceAll("__OFFSET__", "63000000");
   const env = (extra: Record<string, string> = {}) => ({ ...process.env, PATH: `${bin}:${process.env.PATH}`, SETS: sets, ...extra });
-  const run = (name: string, token = TOKEN, extra: Record<string, string> = {}) => spawnSync("sh", ["-c", script(name, token)], { env: env(extra), encoding: "utf8" });
+  const run = (name: string, token = TOKEN, extra: Record<string, string> = {}) => runSh(["-c", script(name, token)], { env: env(extra), encoding: "utf8" });
   const stepped = async () => (await readFile(sets, "utf8")).split("\n").filter(Boolean).length;
-  expect(run("CLOCK_VM_STEP").status).toBe(0);
+  expect((await run("CLOCK_VM_STEP")).status).toBe(0);
   expect(await readFile(sets, "utf8")).toBe("@1699999999.937000000\n");
   // A step paused after its check, still holding the lock, keeps the close from taking it.
-  const paused = spawn("sh", ["-c", script("CLOCK_VM_STEP")], { env: env({ PAUSE: pause }), stdio: "ignore" });
+  const paused = launch(["-c", script("CLOCK_VM_STEP")], { env: env({ PAUSE: pause }), stdio: "ignore" });
   await waitFor(pause);
-  const blocked = run("CLOCK_VM_CLOSE");
+  const blocked = await run("CLOCK_VM_CLOSE");
   expect(blocked.status).toBe(77); expect(blocked.stdout).not.toContain("closed");
   // The in-flight step finishes its date before any close can pass.
   expect(await exited(paused)).toBe(0);
   expect(await stepped()).toBe(2);
-  const closed = run("CLOCK_VM_CLOSE");
+  const closed = await run("CLOCK_VM_CLOSE");
   expect(closed.status).toBe(0); expect(closed.stdout.trim().split("\n").at(-1)).toBe(`closed ${TOKEN}`);
   // Every later step of the closed token leaves the clock alone, however long it was delayed.
   const before = await stepped();
-  expect(run("CLOCK_VM_STEP").status).toBe(75);
+  expect((await run("CLOCK_VM_STEP")).status).toBe(75);
   const yearAgo = new Date(Date.now() - 366 * 86_400_000);
   await utimes(join(state, `closed.${TOKEN}`), yearAgo, yearAgo); await utimes(join(state, "clock.lock"), yearAgo, yearAgo);
-  expect(run("CLOCK_VM_STEP").status).toBe(75);
+  expect((await run("CLOCK_VM_STEP")).status).toBe(75);
   expect(await stepped()).toBe(before);
   // Another VM: neither the step nor the close acts.
   await writeFile(mid, "fedcba9876543210fedcba9876543210\n");
-  expect(run("CLOCK_VM_STEP", "yyyyyyyyyyyyyyyyyyyyyyyy").status).toBe(79);
-  expect(run("CLOCK_VM_CLOSE", "yyyyyyyyyyyyyyyyyyyyyyyy").status).toBe(79);
+  expect((await run("CLOCK_VM_STEP", "yyyyyyyyyyyyyyyyyyyyyyyy")).status).toBe(79);
+  expect((await run("CLOCK_VM_CLOSE", "yyyyyyyyyyyyyyyyyyyyyyyy")).status).toBe(79);
   await writeFile(mid, MID + "\n");
   // The close makes the marker and both directory entries durable, and a failed sync is no close.
   const syncBin = join(dir, "sync-bin"), synced = join(dir, "synced");
   await mkdir(syncBin); await writeFile(join(syncBin, "sync"), `#!/bin/sh\necho "$*" >> "${synced}"\nexit \${SYNC_EXIT:-0}\n`); await chmod(join(syncBin, "sync"), 0o755);
-  const recorded = run("CLOCK_VM_CLOSE", "wwwwwwwwwwwwwwwwwwwwwwww", { PATH: `${syncBin}:${bin}:${process.env.PATH}` });
+  const recorded = await run("CLOCK_VM_CLOSE", "wwwwwwwwwwwwwwwwwwwwwwww", { PATH: `${syncBin}:${bin}:${process.env.PATH}` });
   expect(recorded.status).toBe(0);
   expect(await readFile(synced, "utf8")).toBe(`${join(state, "closed.wwwwwwwwwwwwwwwwwwwwwwww")} ${state} ${dir}\n`);
-  const failedSync = run("CLOCK_VM_CLOSE", "vvvvvvvvvvvvvvvvvvvvvvvv", { PATH: `${syncBin}:${bin}:${process.env.PATH}`, SYNC_EXIT: "1" });
+  const failedSync = await run("CLOCK_VM_CLOSE", "vvvvvvvvvvvvvvvvvvvvvvvv", { PATH: `${syncBin}:${bin}:${process.env.PATH}`, SYNC_EXIT: "1" });
   expect(failedSync.status).toBe(78); expect(failedSync.stdout).not.toContain("closed");
   // A marker that cannot be written is no close.
   await chmod(state, 0o555);
   try {
-    const readOnly = run("CLOCK_VM_CLOSE", "xxxxxxxxxxxxxxxxxxxxxxxx");
+    const readOnly = await run("CLOCK_VM_CLOSE", "xxxxxxxxxxxxxxxxxxxxxxxx");
     expect(readOnly.status).toBe(78); expect(readOnly.stdout).not.toContain("closed");
   } finally { await chmod(state, 0o755); }
 });
@@ -1659,7 +1766,7 @@ it.each([
 ])("records %s when the runner fails while %s and retries locally", async (step, _label, arrange) => {
   const w = await world();
   await arrange(w);
-  const result = spawnSync("sh", w.args("echo ran; exit 7", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8", timeout: 60000 });
+  const result = await runSh(w.args("echo ran; exit 7", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8", timeout: 60000 });
   expect(result.status, result.stderr + result.stdout).toBe(7);
   expect(result.stderr).toContain("retrying locally");
   const log = await w.log();
@@ -1669,7 +1776,7 @@ it.each([
 
 it("never records a setup step for a command that exits 69", async () => {
   const w = await world();
-  const result = spawnSync("sh", w.args("exit 69", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const result = await runSh(w.args("exit 69", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
   expect(result.status).toBe(69);
   expect(doneLines(await w.log())).toEqual(["slots done use-1 --outcome exit:69"]);
 });
@@ -1682,7 +1789,7 @@ it.each([
     const w = await world();
     const env = w.env({ ...(targeted ? { TARGET_GRANT: targetGrant() } : {}), ...mode, ...(stepText === undefined ? {} : { TARGET_SCROLL_STEP: stepText }) });
     const args = targeted ? targetArgs(w, "echo ran; exit 7", "host_example", ["--git"]) : w.args("echo ran; exit 7", ["--git"]);
-    const result = spawnSync("sh", args, { cwd: w.repo, env, encoding: "utf8" });
+    const result = await runSh(args, { cwd: w.repo, env, encoding: "utf8" });
     return { result, dones: doneLines(await w.log()) };
   };
   for (const targeted of [true, false]) {
@@ -1699,7 +1806,7 @@ it.each([
 it("repeats a done once without the step flag when the flagged done fails", async () => {
   const w = await world();
   await rm(join(w.repo, ".git", "refs", "heads"), { recursive: true }); await mkdir(join(w.repo, ".git", "refs", "heads"));
-  const result = spawnSync("sh", targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_FAIL: "1" }), encoding: "utf8" });
+  const result = await runSh(targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_FAIL: "1" }), encoding: "utf8" });
   expect(result.status).toBe(69);
   expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step git-snapshot", "slots done use-11 --outcome setup-failed"]);
 });
@@ -1708,8 +1815,61 @@ it("does not repeat a done that timed out", async () => {
   const w = await world();
   await rm(join(w.repo, ".git", "refs", "heads"), { recursive: true }); await mkdir(join(w.repo, ".git", "refs", "heads"));
   const started = Date.now();
-  const result = spawnSync("sh", targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_HANG: "1" }), encoding: "utf8" });
+  const result = await runSh(targetArgs(w, "echo no", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), DONE_STEP_HANG: "1" }), encoding: "utf8" });
   expect(result.status).toBe(69);
   expect(Date.now() - started).toBeLessThan(15000);
   expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step git-snapshot"]);
+});
+
+// --- The fixture harness itself ---
+it("returns the exit status and output of a fixture unchanged", async () => {
+  const r = await runSh(["-c", "echo out; echo err >&2; exit 3"], { input: "ignored" });
+  expect(r).toMatchObject({ status: 3, stdout: "out\n", stderr: "err\n" });
+});
+it.each(["hangs", "exits early"])("leaves no fixture process behind when a fixture %s with a stdout holder that ignores TERM and a detached group", async mode => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-reap-")); dirs.push(dir);
+  const pids = join(dir, "pids");
+  const script = [
+    // The stdout holder: an exec'd helper records its own pid (`$$` of a bare subshell would be its parent's), ignores TERM, keeps stdout open.
+    `(trap '' TERM; exec sh -c 'echo "holder $$" >> "$PIDS"; exec sleep 600') &`,
+    // A descendant that moves to its own process group, registering itself before its useful command.
+    `(trap '' TERM; perl -e 'setpgrp(0, 0); open(my $f, ">>", $ENV{SLOTS_TEST_REG}) or die; print $f "$$ ", getpgrp(), "\\n"; close $f; open($f, ">>", $ENV{PIDS}) or die; print $f "detached $$\\n"; close $f; exec "sleep", "600"') &`,
+    mode === "hangs" ? "wait" : "sleep 0.3",
+  ].join("\n");
+  const started = Date.now();
+  const options = { env: { ...process.env, PIDS: pids }, timeout: 1500 };
+  if (mode === "hangs") await expect(runSh(["-c", script], options)).rejects.toThrow(/still running/);
+  else expect((await runSh(["-c", script], options)).status).toBe(0);
+  expect(Date.now() - started).toBeLessThan(8000);
+  const [child, reg] = [...fixtures].at(-1)!;
+  const registeredGroups = (await registered(reg)).map(r => r.pgid);
+  const recorded = Object.fromEntries((await readFile(pids, "utf8")).trim().split("\n").map(line => { const [name, pid] = line.split(" "); return [name, Number(pid)]; }));
+  // Three distinct identities: the fixture root, the stdout holder, the detached process.
+  expect(Object.keys(recorded).sort()).toEqual(["detached", "holder"]);
+  expect(new Set([child.pid, recorded.holder, recorded.detached]).size).toBe(3);
+  expect(registeredGroups).toEqual([recorded.detached]);
+  for (const pgid of [child.pid!, ...registeredGroups]) expect(await esrch(-pgid)).toBe("ESRCH");
+  expect(await esrch(recorded.holder)).toBe("ESRCH"); expect(await esrch(recorded.detached)).toBe("ESRCH");
+});
+// The real runner moves the command into its own group; once the command and the runner have exited, a daemon it left behind
+// is found only through the group the fake terminal registered before the command started.
+it.each(["ps", "no ps", "hung ps"])("reaps a daemon left in the runner's command group after the root exited (%s)", async mode => {
+  const w = await world();
+  const holder = join(w.dir, "holder"), fake = join(w.dir, "fake-ps");
+  const saved = { psBin, psTimeoutMs };
+  if (mode === "no ps") psBin = join(w.dir, "missing-ps");
+  if (mode === "hung ps") { await writeFile(fake, "#!/bin/sh\nexec sleep 600\n"); await chmod(fake, 0o755); psBin = fake; psTimeoutMs = 300; }
+  try {
+    const r = await w.sh(`(trap '' TERM; exec sh -c 'echo "$$" > "${holder}"; exec sleep 600' >/dev/null 2>&1 &); while [ ! -s "${holder}" ]; do sleep 0.01; done`);
+    expect(r.status, r.stderr).toBe(0);
+    const [child, reg] = [...fixtures].at(-1)!, pid = Number((await readFile(holder, "utf8")).trim());
+    expect(groupAlive(child.pid!)).toBe(false); // the root group is gone ...
+    expect(() => process.kill(pid, 0)).not.toThrow(); // ... and the daemon is not
+    const [group] = (await registered(reg)).map(x => x.pgid);
+    expect(group).not.toBe(child.pid); expect(group).toBeGreaterThan(0); expect(pid).not.toBe(group);
+    const started = Date.now();
+    await reapFixtures();
+    expect(Date.now() - started).toBeLessThan(6000);
+    expect(await esrch(pid)).toBe("ESRCH"); expect(await esrch(-group)).toBe("ESRCH");
+  } finally { psBin = saved.psBin; psTimeoutMs = saved.psTimeoutMs; }
 });
