@@ -32,7 +32,7 @@ import { ActivityContext, ActivityLabelContext, RobotLoader } from './robot-load
 import { WorkLog, ThreadPlan } from './work-log';
 import { useAgentActivity } from './activity';
 import { deliveryError } from './delivery';
-import { buildReplyMessage } from './reply-message';
+import { buildReplyMessage, extractLeadingQuote, quoteMatchesAsk } from './reply-message';
 import { uploadAttachment, Composer, localInput, SendButton, VOICE_BUSY } from './composer';
 import { keepKeyboard } from './keep-keyboard';
 import { EmptyState, useTransientText, type IconName } from './empty';
@@ -64,7 +64,8 @@ export function groupItems(items: Item[]) { const groups: Item[][] = []; for (co
 export const activityAt = (item: Item) => item.answeredAt ?? item.createdAt;
 // updates: a run of consecutive agent updates that ask nothing, shown as one collapsed group (UpdateGroup in app.tsx).
 // late: earlier questions answered by this same message (one reply resolving several), echoed above it instead of a second copy.
-export type Entry = { group: Item[]; part?: 'question' | 'answer'; updates?: true; late?: Item[] };
+// paired: the owner's answer shown right under the agent question it quotes, so no divider is drawn between them.
+export type Entry = { group: Item[]; part?: 'question' | 'answer'; updates?: true; late?: Item[]; paired?: true };
 const isSpawnGateUpdate = (item: Item) => item.kind === 'update' &&
   item.trigger?.kind === 'plugin' && item.trigger.sourceId === 'spawn-gate';
 const quietUpdate = ({ part, group }: Entry) => {
@@ -95,15 +96,29 @@ export function conversation(groups: Item[][], more: boolean, carried: Item[][] 
   // Only an owner's message can occupy both its creation and answer positions.
   // An answered agent question displays at its activity time, so its earlier
   // creation timestamp must not split an otherwise adjacent exchange.
-  const marks = groups.filter(group => rank(group) === 0).flatMap(([item]) =>
+  // An agent question the owner answered by quoting it (1 to 1, the latest one not after the answer) shows right above that
+  // answer, whatever the time its own answer was recorded at (after the reply was delivered); it never splits the answer.
+  const pairs = new Map<Item[], Item[]>(), taken = new Set<Item[]>();
+  for (const group of groups) {
+    // Not at the page edge: an owner's message carried to the earlier page leaves its question behind on this one.
+    const quote = group[0].kind === 'mine' && !(more && group[0].createdAt < floor) ? extractLeadingQuote(group[0].question)?.quote : undefined;
+    const match = quote ? groups.filter(other => other[0].kind === 'for_me' && !taken.has(other) && other[0].createdAt <= group[0].createdAt && quoteMatchesAsk(quote, other[0].question)).at(-1) : undefined;
+    if (match) { pairs.set(group, match); taken.add(match); }
+  }
+  const forMeOf = new Set(pairs.values());
+  const marks = groups.filter(group => rank(group) === 0 && !forMeOf.has(group)).flatMap(([item]) =>
     item.kind === 'mine' ? [item.createdAt, activityAt(item)] : [activityAt(item)],
   );
   const placed: [number, Entry][] = [], orphans: Item[][] = [];
   const ask = (group: Item[]) => { if (more && group[0].createdAt < floor) orphans.push(group); else placed.push([group[0].createdAt, { group, part: 'question' }]); };
   carried.forEach(ask);
   for (const group of groups) {
+    if (forMeOf.has(group)) continue;
     const asked = group[0].createdAt, at = activityAt(group.at(-1)!);
-    if (group[0].kind === 'mine' && group.at(-1)!.answer !== null && marks.some(mark => mark > asked && mark < at)) { ask(group); placed.push([at, { group, part: 'answer' }]); }
+    const split = group[0].kind === 'mine' && group.at(-1)!.answer !== null && marks.some(mark => mark > asked && mark < at);
+    const question = pairs.get(group);
+    if (question) placed.push([split ? asked : at, { group: question }]);
+    if (split) { ask(group); placed.push([at, { group, part: 'answer' }]); }
     else placed.push([joined(group) ?? at, { group }]);
   }
   // One message can answer an older question and a new one; it shows once, under the new question, echoing the older one.
@@ -115,7 +130,8 @@ export function conversation(groups: Item[][], more: boolean, carried: Item[][] 
   }
   const entries: Entry[] = [];
   const canGroup = (entry: Entry) => quietUpdate(entry) && !inlineUpdates?.has(entry.group[0]!.id);
-  for (const [, entry] of placed.sort((a, b) => a[0] - b[0] || rank(a[1].group) - rank(b[1].group))) { const prev = entries.at(-1); if (groupUpdates && prev && canGroup(entry) && (prev.updates || canGroup(prev)) && !entry.group.some(item => item.id === from)) entries[entries.length - 1] = { group: [...prev.group, ...entry.group], updates: true }; else entries.push(entry); }
+  const order = (group: Item[]) => forMeOf.has(group) ? -1 : rank(group);
+  for (const [, placedEntry] of placed.sort((a, b) => a[0] - b[0] || order(a[1].group) - order(b[1].group))) { const prev = entries.at(-1), entry: Entry = placedEntry.part !== 'answer' && prev && pairs.get(placedEntry.group) === prev.group ? { ...placedEntry, paired: true } : placedEntry; if (groupUpdates && prev && canGroup(entry) && (prev.updates || canGroup(prev)) && !entry.group.some(item => item.id === from)) entries[entries.length - 1] = { group: [...prev.group, ...entry.group], updates: true }; else entries.push(entry); }
   // Once the chat has gone quiet its latest message does not hide in a collapsed group: a final report after a run of updates
   // stays in full view. While work goes on, the updates still flying in stay collapsed.
   const tail = entries.at(-1);
@@ -470,11 +486,11 @@ function HistoryPage({ threadId, cursor, index, depth, receive, unread = 0 }: { 
 }
 // Recomputed groups are fresh arrays over mostly unchanged items, so rows compare their items, not the arrays.
 const sameItems = (a: Item[], b: Item[]) => a === b || (a.length === b.length && a.every((item, i) => item === b[i]));
-type RowProps = { group: Item[]; part?: Entry['part']; updates?: true; late?: Item[]; live: boolean; lit: boolean; reveal: string | null; autoOpen?: boolean; isNew: boolean; settled: boolean; onJump: (id: string) => void };
-const HistoryRow = memo(function HistoryRow({ group, part, updates, late, live, lit, reveal, autoOpen, isNew, settled, onJump }: RowProps) {
+type RowProps = { group: Item[]; part?: Entry['part']; updates?: true; late?: Item[]; paired?: true; live: boolean; lit: boolean; reveal: string | null; autoOpen?: boolean; isNew: boolean; settled: boolean; onJump: (id: string) => void };
+const HistoryRow = memo(function HistoryRow({ group, part, updates, late, paired, live, lit, reveal, autoOpen, isNew, settled, onJump }: RowProps) {
   const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)];
-  return <>{isNew && <li data-new className="border-b-0 flex items-center gap-3 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}<div data-history-ids={ids.join(' ')} data-flash={lit || undefined} className={`rounded-md transition-colors duration-[1500ms] ${lit ? 'bg-surface-recessed' : ''}`}>{updates ? <UpdateGroup items={group} reveal={reveal} autoOpen={autoOpen}>{member => <ItemCard item={member} chat autoRead={settled} seenOnly replyToOwn={false} />}</UpdateGroup> : <ItemCard item={group.at(-1)!} members={group.length > 1 ? group : undefined} part={part} late={late} live={live} onJump={onJump} chat autoRead={settled} seenOnly replyToOwn={false} />}</div></>;
-}, (a, b) => sameItems(a.group, b.group) && sameItems(a.late ?? [], b.late ?? []) && a.part === b.part && a.updates === b.updates && a.live === b.live && a.lit === b.lit && a.reveal === b.reveal && a.autoOpen === b.autoOpen && a.isNew === b.isNew && a.settled === b.settled && a.onJump === b.onJump);
+  return <>{isNew && <li data-new className="border-b-0 flex items-center gap-3 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}<div data-history-ids={ids.join(' ')} data-flash={lit || undefined} data-paired={paired || undefined} className={`rounded-md transition-colors duration-[1500ms] ${lit ? 'bg-surface-recessed' : ''}`}>{updates ? <UpdateGroup items={group} reveal={reveal} autoOpen={autoOpen}>{member => <ItemCard item={member} chat autoRead={settled} seenOnly replyToOwn={false} />}</UpdateGroup> : <ItemCard item={group.at(-1)!} members={group.length > 1 ? group : undefined} part={part} paired={paired} late={late} live={live} onJump={onJump} chat autoRead={settled} seenOnly replyToOwn={false} />}</div></>;
+}, (a, b) => sameItems(a.group, b.group) && sameItems(a.late ?? [], b.late ?? []) && a.part === b.part && a.paired === b.paired && a.updates === b.updates && a.live === b.live && a.lit === b.lit && a.reveal === b.reveal && a.autoOpen === b.autoOpen && a.isNew === b.isNew && a.settled === b.settled && a.onJump === b.onJump);
 // The conversation history; memoised so composer typing, polls and sidebar updates in Inbox do not re-render every card.
 export const History = memo(function History({ threadId, groups, autoOpenKeys, launchBrief, flash, markId, settled, onJump }: { threadId?: string; groups: Entry[]; autoOpenKeys?: Set<string>; launchBrief?: string; flash: string | null; markId: string | null; settled: boolean; onJump: (id: string) => void }) {
   // Rows the agent adds at the end once the chat has loaded slide in; earlier pages and the owner's own sends do not.
@@ -485,10 +501,10 @@ export const History = memo(function History({ threadId, groups, autoOpenKeys, l
   useEffect(() => { if (groups.length && (!threadId || groups[0]!.group[0]?.threadId === threadId)) seen.current = new Set([...(seen.current ?? []), ...keys]); });
   // The scroll bar sits inside the column's right edge; the right inset gives its width back, so both sides read 1rem.
   const asks = groups.flatMap(({ group }) => group).filter(item => item.kind === 'for_me').map(item => item.question);
-  return <AskQuestionsContext.Provider value={asks}><ul className="divide-y divide-border-seam pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>:has(+[data-new])]:border-b-0" aria-label="History">{launchBrief && <li data-spawn-brief className="space-y-1 py-3">
+  return <AskQuestionsContext.Provider value={asks}><ul className="divide-y divide-border-seam pl-4 pr-[max(0px,calc(1rem-var(--scrollbar,0px)))] [&>:has(+[data-new])]:border-b-0 [&>:has(+[data-paired])]:border-b-0" aria-label="History">{launchBrief && <li data-spawn-brief className="space-y-1 py-3">
     <div className="text-xs text-muted-foreground">From Spawn Gate</div>
     <div className="break-words text-sm text-foreground"><Markdown content={launchBrief} /></div>
-  </li>}{groups.map(({ group, part, updates, late }, i) => { const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)], lit = flash !== null && ids.includes(flash); const row = <HistoryRow key={keys[i]} {...{ group, part, updates, late, lit, settled, onJump }} live={i === groups.length - 1} reveal={lit ? flash : null} autoOpen={!!updates && !!autoOpenKeys?.has(group[0]!.id)} isNew={part !== 'question' && group.some(member => member.id === markId)} />; if (i > lastSeen && group.at(-1)!.kind !== 'mine') animated.current.add(keys[i]!); return animated.current.has(keys[i]!) ? <Reveal key={keys[i]} show>{row}</Reveal> : row; })}</ul></AskQuestionsContext.Provider>;
+  </li>}{groups.map(({ group, part, updates, late, paired }, i) => { const ids = [...group.map(member => part === 'answer' ? `${member.id}:answer` : member.id), ...(late ?? []).map(member => `${member.id}:answer`)], lit = flash !== null && ids.includes(flash); const row = <HistoryRow key={keys[i]} {...{ group, part, updates, late, paired, lit, settled, onJump }} live={i === groups.length - 1} reveal={lit ? flash : null} autoOpen={!!updates && !!autoOpenKeys?.has(group[0]!.id)} isNew={part !== 'question' && group.some(member => member.id === markId)} />; if (i > lastSeen && group.at(-1)!.kind !== 'mine') animated.current.add(keys[i]!); return animated.current.has(keys[i]!) ? <Reveal key={keys[i]} show>{row}</Reveal> : row; })}</ul></AskQuestionsContext.Provider>;
 });
 // Compact relative time, like chat lists: now, 5m, 3h, 2d.
 export const ago = (at: number) => { const m = Math.max(0, Math.floor((Date.now() - at) / 60000)); return m < 1 ? 'now' : m < 60 ? `${m}m` : m < 1440 ? `${Math.floor(m / 60)}h` : `${Math.floor(m / 1440)}d`; };

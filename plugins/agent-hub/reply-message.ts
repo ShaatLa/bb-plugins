@@ -34,3 +34,13 @@ export function formatWholeMessageQuote(text: string, ref?: { threadId: string; 
   if (fence) excerpt += '\n' + fence;
   return excerpt + '\n…' + (ref ? ` @thread:${ref.threadId}${ref.seq != null ? `#msg=${ref.seq}` : ''}` : '');
 }
+
+// The leading '> ' block of a quote reply: its text without the markers, and the block's length in the message.
+export function extractLeadingQuote(text: string) {
+  const block = /^(?:>.*(?:\r?\n|$))+/.exec(text)?.[0];
+  if (!block) return null;
+  const quote = block.split(/\r?\n/).map(line => line.replace(/^> ?/, '')).join('\n').trim();
+  return quote ? { quote, length: block.length } : null;
+}
+// shortcut: matches by text (exact, or a quote of at least 10 characters inside a question), as the stored answer carries no link to its question; upgrade if ingest records one.
+export const quoteMatchesAsk = (quote: string, askQuestion: string) => askQuestion.trim() === quote || (quote.length >= 10 && askQuestion.includes(quote));

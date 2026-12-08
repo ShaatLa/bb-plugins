@@ -811,6 +811,21 @@ it('keeps Reply on agent questions in the thread side panel', async () => {
   expect(slot.queryByText('Still open?')).toBeNull();
 });
 
+it('shows an answered agent question above the owner\'s quoting answer without a divider between them', async () => {
+  const { AgentHubPanel } = await import('./app');
+  const ask = { ...item, id: 'ans_ask', kind: 'for_me' as const, status: 'replied' as const, question: 'Ship it today?', answer: 'Yes', answerSeq: null, createdAt: 10, answeredAt: 105 };
+  const mine = { ...item, id: 'ans_mine', status: 'waiting' as const, question: '> Ship it today?\n\nYes', answer: null, answerSeq: null, createdAt: 100, answeredAt: null };
+  const slot = renderSlot({ component: () => <AgentHubPanel threadId="thr_one" /> }, {}, { rpc: { pools: () => ({ pools: [] }), list: () => ({ items: [mine, ask], nextCursor: null }) } });
+  await slot.findByText('Ship it today?');
+  const rows = Array.from(document.querySelectorAll('ul[aria-label="Answers"] > li[data-item-id]'));
+  expect(rows.map(row => row.getAttribute('data-item-id'))).toEqual(['ans_ask', 'ans_mine']);
+  expect(rows[0]!.hasAttribute('data-paired')).toBe(false);
+  expect(rows[1]!.hasAttribute('data-paired')).toBe(true);
+  expect(rows[1]!.className).toContain('pt-0');
+  // divide-y draws its line under a row; the list drops the one above the paired answer.
+  expect(document.querySelector('ul[aria-label="Answers"]')!.className).toContain('[&>:has(+[data-paired])]:border-b-0');
+});
+
 it('pool note Enter sends its entry after saving; Shift+Enter does not', async () => {
   const { Pools } = await import('./inbox');
   const poolUpdate = vi.fn(() => ({ revision: 1 }));

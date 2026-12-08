@@ -606,6 +606,26 @@ it('puts a message that joined the turn answering the owner right after the owne
   const replied = { ...joined, id:'ans_replied', answer:'Steer reply', answeredAt:done.answeredAt };
   expect(shape(conversation([[done], [replied]] as any, false, [], true, null, false).entries)).toEqual(['ans_mine', 'ans_replied']);
 });
+it('puts an answered agent question right above the owner\'s quoting answer and never splits the answer by its answered time', async () => {
+  const { conversation } = await import('./inbox');
+  // The question is recorded as answered after the delivered reply was created, so its time is later than the reply's.
+  const ask = { ...base, id:'ans_ask', kind:'for_me' as const, status:'replied' as const, question:'Ship it today?', answer:'Yes', answerSeq:null, createdAt:10, answeredAt:105 };
+  const mine = { ...base, id:'ans_mine', turnId:'turn-1', status:'waiting', question:'> Ship it today?\n\nYes', answer:null, answerSeq:null, createdAt:100, answeredAt:null };
+  const shape = (entries: any[]) => entries.map(e => `${e.part ?? ''}${e.group.map((i: any) => i.id).join('+')}${e.paired ? '!' : ''}`);
+  expect(shape(conversation([[ask], [mine]] as any, false, [], false, null, false).entries)).toEqual(['ans_ask', 'ans_mine!']);
+  const done = { ...mine, status:'answered', answer:'Done', answerSeq:9, answeredAt:200 };
+  expect(shape(conversation([[ask], [done]] as any, false, [], true, null, false).entries)).toEqual(['ans_ask', 'ans_mine!']);
+  // An unrelated message between the owner's answer and the reply splits the answer, but not at the question's time.
+  const other = { ...between, id:'ans_other', createdAt:150, answeredAt:150 };
+  expect(shape(conversation([[ask], [done], [other]] as any, false, [], true, null, false).entries)).toEqual(['ans_ask', 'questionans_mine!', 'ans_other', 'answerans_mine']);
+  expect(shape(conversation([[ask], [other], [done]] as any, false, [], true, null, false).entries)).toEqual(['ans_ask', 'questionans_mine!', 'ans_other', 'answerans_mine']);
+  // At the page edge (earlier pages exist) an owner's message carried back leaves its question here, so they do not pair.
+  const edge = { ...between, id:'ans_edge', createdAt:150, answeredAt:150 };
+  expect(shape(conversation([[edge], [ask], [done]] as any, true, [], true, null, false).entries)).toEqual(['ans_ask', 'ans_edge', 'answerans_mine']);
+  // A quote of another question does not pair.
+  const stranger = { ...mine, question:'> Something else entirely\n\nYes' };
+  expect(shape(conversation([[ask], [stranger]] as any, false, [], false, null, false).entries)).toEqual(['ans_mine', 'ans_ask']);
+});
 it('keeps a message that joined the owner\'s turn at its own time when other messages came after the question, so the New divider is not far above them', async () => {
   const { conversation } = await import('./inbox');
   const mine = { ...base, id:'ans_mine', turnId:'turn-1', status:'answered', answer:'Answer', answerSeq:9, createdAt:asked, answeredAt:asked + 9 * minute, readAt:1 };

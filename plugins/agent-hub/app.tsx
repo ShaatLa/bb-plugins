@@ -1,4 +1,4 @@
-import { formatWholeMessageQuote } from './reply-message';
+import { extractLeadingQuote, formatWholeMessageQuote, quoteMatchesAsk } from './reply-message';
 import { spawnGateMessageBody } from './spawn-gate-message';
 import { DesktopNotifier } from './desktop-notifier';
 import { useQuestionStack } from './question-stack';
@@ -155,13 +155,10 @@ export const RefreshContext = createContext<(() => void) | null>(null);
 export type Answering = { answered: ReadonlyMap<string, string>; failed: ReadonlyMap<string, string>; answer: (id: string, text: string) => void; fail: (id: string, error: string) => void };
 // The conversation's agent questions: the owner's answer message quotes its question, which the chat already shows above it.
 export const AskQuestionsContext = createContext<readonly string[]>([]);
-// shortcut: matches by text (exact, or a quote of at least 10 characters inside a question), as the stored answer carries no link to its question; upgrade if ingest records one.
 export function stripMatchingAskQuote(text: string, askQuestions: readonly string[]) {
-  const block = /^(?:>.*(?:\r?\n|$))+/.exec(text)?.[0];
-  if (!block) return text;
-  const quote = block.split(/\r?\n/).map(line => line.replace(/^> ?/, '')).join('\n').trim();
-  if (!quote || !askQuestions.some(q => q.trim() === quote || (quote.length >= 10 && q.includes(quote)))) return text;
-  return text.slice(block.length).replace(/^(?:[ \t]*\r?\n)+/, '');
+  const found = extractLeadingQuote(text);
+  if (!found || !askQuestions.some(q => quoteMatchesAsk(found.quote, q))) return text;
+  return text.slice(found.length).replace(/^(?:[ \t]*\r?\n)+/, '');
 }
 export const AnsweringContext = createContext<Answering | null>(null);
 export { WorkBoardContext, useWorkBoardQuery } from './task-links';
@@ -321,7 +318,7 @@ function FailedTurnError({ title, reason, onRetry }: { title?: string | null; re
     {detail && open && <div className="mt-1.5 whitespace-pre-wrap break-words rounded-md border border-border-seam px-3 py-2 font-mono text-xs text-muted-foreground">{reason}</div>}
   </div>;
 }
-export function ItemCard({ item, members, late, live = true, chat = false, markable = !chat, autoRead = false, seenOnly = false, replyToOwn = true, part, onJump, compact = false, open }: { item: Item; members?: Item[]; late?: Item[]; live?: boolean; chat?: boolean; markable?: boolean; autoRead?: boolean; seenOnly?: boolean; replyToOwn?: boolean; part?: 'question' | 'answer'; onJump?: (id: string) => void; compact?: boolean; open?: { href: string; label: string; onClick?: () => void } }) {
+export function ItemCard({ item, members, late, live = true, chat = false, markable = !chat, autoRead = false, seenOnly = false, replyToOwn = true, part, paired, onJump, compact = false, open }: { item: Item; members?: Item[]; late?: Item[]; live?: boolean; chat?: boolean; markable?: boolean; autoRead?: boolean; seenOnly?: boolean; replyToOwn?: boolean; part?: 'question' | 'answer'; paired?: boolean; onJump?: (id: string) => void; compact?: boolean; open?: { href: string; label: string; onClick?: () => void } }) {
   const rpc = useRpc<AgentHubRpcContract>();
   // Agent Hub's own writes refresh through the server's realtime invalidation; a reply goes to bb's thread, so it refreshes here.
   const refresh = useContext(RefreshContext) ?? experimental_useRpcRefresh().refresh;
@@ -443,7 +440,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
       {item.status === 'deferred' && robot ? <>{agentBody(item.interim, item.interimSeq)}<span className="flex w-fit px-2 text-muted-foreground opacity-60 transition-opacity hover:opacity-100 has-[[aria-expanded=true]]:opacity-100"><button {...robotProps} title="Interim reply: the agent is still working and will report back"><RobotLoader className="h-8" label="Interim reply, work in progress" /></button></span></> : <>{/* Under "Answered below" that line already says this reply was not the answer, so the clock would only repeat it; once the
         question is settled (the owner marked it answered) the reply is the last word and nothing is owed. */}{part !== 'question' && !answeredHere && item.status !== 'answered' && <span title="Interim reply" className="flex w-fit px-2 text-muted-foreground"><Icon name="Clock" aria-label="Interim reply" className="size-3.5" /></span>}{agentBody(item.interim, item.interimSeq)}</>}</div>;
   if (chat && !compact && part !== 'answer' && closedQuestion(item)) return <ClosedQuestion item={item} time={time} />;
-  return <li ref={card} data-item-id={item.id} data-pending-title={item.kind === 'for_me' && item.status === 'open' ? item.question : undefined} data-history-ids={part && group.map(member => part === 'answer' ? `${member.id}:answer` : member.id).join(' ')} className={compact ? 'group space-y-1.5 py-2' : chat ? 'group space-y-3 py-5' : 'group space-y-3 rounded-xl border border-border-seam p-4'}>
+  return <li ref={card} data-item-id={item.id} data-paired={chat && !compact && paired ? true : undefined} data-pending-title={item.kind === 'for_me' && item.status === 'open' ? item.question : undefined} data-history-ids={part && group.map(member => part === 'answer' ? `${member.id}:answer` : member.id).join(' ')} className={compact ? 'group space-y-1.5 py-2' : chat ? `group space-y-3 py-5${paired ? ' pt-0' : ''}` : 'group space-y-3 rounded-xl border border-border-seam p-4'}>
     {!chat && <div className="flex flex-wrap items-baseline gap-x-2 gap-y-0.5 px-2 text-xs text-muted-foreground">
       <h2 className="min-w-0 truncate text-sm font-medium text-foreground">{item.notice ? item.question : item.threadTitle ?? 'Untitled thread'}</h2>
       {item.projectName && <span>{item.projectName}</span>}
@@ -618,7 +615,7 @@ function Page({ threadId, view, projectId, query, cursor, orphans }: { threadId?
     {result.data && <>
       {!cursor && !items.length && <EmptyState icon={emptyCopy[view][0]} title={emptyCopy[view][1]}>{query ? 'Nothing matches this search.' : emptyCopy[view][2]}</EmptyState>}
       {chronological && more}
-      <AskQuestionsContext.Provider value={asks}><ul aria-label="Answers" className={chronological ? 'divide-y divide-border-seam [&>:has(+[data-new])]:border-b-0' : 'space-y-3'}>{entries.map(({ group, part, updates, late }) => { const item = group[0], card = (member: Item) => <ItemCard item={member} part={part} late={updates ? undefined : late} onJump={jump} chat={chronological} markable autoRead={chronological && view === 'all'} replyToOwn={!threadId} />; return <Fragment key={part === 'answer' ? `${item.id}:answer` : item.id}>{chronological && part !== 'question' && group.some(member => member.id === firstUnread.current) && <li data-new className="flex items-center gap-3 border-b-0 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}{updates ? <UpdateGroup items={group}>{card}</UpdateGroup> : card(item)}</Fragment>; })}</ul></AskQuestionsContext.Provider>
+      <AskQuestionsContext.Provider value={asks}><ul aria-label="Answers" className={chronological ? 'divide-y divide-border-seam [&>:has(+[data-new])]:border-b-0 [&>:has(+[data-paired])]:border-b-0' : 'space-y-3'}>{entries.map(({ group, part, updates, late, paired }) => { const item = group[0], card = (member: Item) => <ItemCard item={member} part={part} paired={paired} late={updates ? undefined : late} onJump={jump} chat={chronological} markable autoRead={chronological && view === 'all'} replyToOwn={!threadId} />; return <Fragment key={part === 'answer' ? `${item.id}:answer` : item.id}>{chronological && part !== 'question' && group.some(member => member.id === firstUnread.current) && <li data-new className="flex items-center gap-3 border-b-0 py-2 text-xs font-medium text-muted-foreground"><span className="h-px flex-1 bg-border" />New<span className="h-px flex-1 bg-border" /></li>}{updates ? <UpdateGroup items={group}>{card}</UpdateGroup> : card(item)}</Fragment>; })}</ul></AskQuestionsContext.Provider>
       {!chronological && more}
     </>}
   </>;
