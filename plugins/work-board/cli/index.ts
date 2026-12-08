@@ -5,6 +5,7 @@ import { newestOpenQuestion, waitingOnOwner } from "../shared/waiting-on-owner";
 import { heldLine, placeChecks } from "../shared/check-flow";
 import { createGithubClient, githubToken } from "../git-sync/github";
 import { waitForPrCi } from "../git-sync/ci-wait";
+import { createPrWaitLog, createRunMeter } from "../git-sync/pr-wait-metrics";
 import { gitSyncConfigSchema } from "../shared/git-sync";
 import { advisoryText } from "../shared/task-advisories";
 import { openPlanDebt, pendingLookupsOf, unsentNoticesOf } from "../plan-debt/store";
@@ -1251,16 +1252,34 @@ export function registerTasksCli(
               throw new PluginCliError(`--head needs the full 40-character SHA, got "${input.options.head}"`, { code: "sha_not_full", hint: 'Pass --head "$(git rev-parse HEAD)".' });
             const signal = ctx.signal ?? new AbortController().signal;
             let token: { at: number; value: Promise<string | undefined> } | undefined;
-            const client = createGithubClient({ signal, token: () => {
+            const meter = createRunMeter();
+            const client = createGithubClient({ signal, observe: meter.observe, token: () => {
               if (!token || Date.now() - token.at > 60_000) token = { at: Date.now(), value: githubToken(signal) };
               return token.value;
             } });
             const ignored = new Set<string>(input.options["ignore-context"] ?? []);
+            const linked: string[] = [], owners: string[] = [];
             for (const project of await listProjects(domain)) {
               const config = gitSyncConfigSchema.parse((await domain.getGitSyncConfig({ projectId: project.id })).config);
-              if (config.repositories.some((repository) => repository.toLowerCase() === match[1]!.toLowerCase())) config.prWaitIgnoredChecks.forEach((name) => ignored.add(name));
+              if (config.repositories.some((repository) => repository.toLowerCase() === match[1]!.toLowerCase())) { config.prWaitIgnoredChecks.forEach((name) => ignored.add(name)); owners.push(project.id); }
+              if (ctx.projectId && project.linkedBbProjectId === ctx.projectId) linked.push(project.id);
             }
-            const result = await waitForPrCi(client, { repository: match[1]!, number: Number(match[2]), head, timeoutMs: input.options.timeout, ignored: [...ignored] }, signal);
+            // Request accounting for the manager: the tracker project of this session, else the one project owning the repository.
+            const log = createPrWaitLog((message) => bb.log.info(message), linked.length === 1 ? { project: linked[0]!, projectSource: "context", thread: ctx.threadId ?? null, bbProject: ctx.projectId ?? null }
+              : owners.length === 1 ? { project: owners[0]!, projectSource: "repository", thread: ctx.threadId ?? null, bbProject: ctx.projectId ?? null }
+              : { project: null, projectSource: "undetermined", thread: ctx.threadId ?? null, bbProject: ctx.projectId ?? null }, meter);
+            log.start();
+            let outcome = "error";
+            let result: Awaited<ReturnType<typeof waitForPrCi>>;
+            try {
+              result = await waitForPrCi(client, { repository: match[1]!, number: Number(match[2]), head, timeoutMs: input.options.timeout, ignored: [...ignored], onPoll: log.poll, scope: log.scope }, signal);
+              outcome = result.verdict;
+            } catch (error) {
+              if (signal.aborted) outcome = "aborted";
+              throw error;
+            } finally {
+              log.end(outcome);
+            }
             const from = head ? "--head" : "the PR head";
             return {
               exitCode: result.exitCode,

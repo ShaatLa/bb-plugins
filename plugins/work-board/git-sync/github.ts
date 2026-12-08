@@ -8,6 +8,7 @@ import {
   type GitSyncConfig,
   type PrSnapshot,
 } from "../shared/git-sync";
+import type { RequestObservation } from "./pr-wait-metrics";
 import { createQuotaGuard, type Priority, type QuotaGuard } from "./quota";
 import { CACHE_BODY_BYTES, CACHE_MAX_AGE, type GithubHttpCache } from "./http-cache";
 import { assertNoSecretsInValue } from "../shared/secret-guard";
@@ -168,6 +169,8 @@ export function createGithubClient(options: {
   priority?: Priority;
   guard?: QuotaGuard;
   persistentCache?: GithubHttpCache;
+  /** Reports every attempt actually sent (never a refused admission or a cache hit); used only by `pr wait`. */
+  observe?: (event: RequestObservation) => void;
 }) {
   const cached = new Map<string, MemoryPair>();
   const cacheRequests = new Map<string, { inFlight: number; newest: symbol }>();
@@ -204,6 +207,9 @@ export function createGithubClient(options: {
     const scope = createHash("sha256").update(token ?? "anonymous").digest("hex");
     const quota = `${scope}:${path === "/graphql" ? "graphql" : "core"}`;
     const get = body === undefined;
+    const observe = (kind: RequestObservation["kind"], at: number) => {
+      try { options.observe?.({ kind, path, at, authenticated: Boolean(token) }); } catch { /* Measuring must not change a request. */ }
+    };
     const url = new URL(`${GITHUB_ORIGIN}${path}`);
     if (url.origin !== GITHUB_ORIGIN || url.username || url.password) throw new GithubError(502, "Unexpected GitHub URL");
     const projection = get && token && !requestOptions?.referenceText && options.persistentCache
@@ -236,6 +242,8 @@ export function createGithubClient(options: {
         const admitted = await guard.acquire(quota, priority, signal);
         if (!admitted.ok) throw new GithubDeferred(admitted.until, admitted.reason);
         requestCount++;
+        const sentAt = Date.now();
+        observe("sent", sentAt);
         const hop = AbortSignal.any([signal, AbortSignal.timeout(20_000)]);
         let response: Response;
         try {
@@ -256,11 +264,12 @@ export function createGithubClient(options: {
           }), new Promise<never>((_, reject) => hop.addEventListener("abort", () => reject(hop.reason), { once: true }))]);
         } catch (error) {
           admitted.done();
+          observe("unknown", sentAt);
           throw error;
         }
         const authenticatedConditional = Boolean(token && conditional);
         admitted.done(response, authenticatedConditional);
-        if (response.status === 304 && authenticatedConditional) authenticatedNotModified++;
+        if (response.status === 304 && authenticatedConditional) { authenticatedNotModified++; observe("not-modified", sentAt); }
         signal.throwIfAborted();
 
         if (response.status === 304 && get) {

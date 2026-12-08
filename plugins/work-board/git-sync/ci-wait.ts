@@ -1,4 +1,5 @@
 import { setTimeout as sleep } from "node:timers/promises";
+import type { PrWaitPollRecord } from "./pr-wait-metrics";
 import { GithubError, type CiState, type RequiredRule } from "./github";
 
 /** The exit-code contract agents rely on; do not renumber. */
@@ -90,16 +91,33 @@ export type CiWaitResult = CiVerdict & { url: string; sha: string; waitedMs: num
 /** Poll a PR until its required checks give a verdict for one head, or the timeout passes. */
 export async function waitForPrCi(
   client: { ciState(repository: string, number: number): Promise<CiState> },
-  input: { repository: string; number: number; head?: string; timeoutMs: number; ignored?: readonly string[] },
+  input: { repository: string; number: number; head?: string; timeoutMs: number; ignored?: readonly string[]; onPoll?: (poll: PrWaitPollRecord) => void; scope?: <T>(seq: number, run: () => T) => T },
   signal: AbortSignal,
   clock: { now: () => number; sleep: (ms: number, signal: AbortSignal) => Promise<unknown> } = { now: Date.now, sleep: (ms, s) => sleep(ms, undefined, { signal: s }) },
 ): Promise<CiWaitResult> {
   const started = clock.now();
   let expected = input.head, matched = false, headAt = started, failures = 0, last = "starting", url = "", sha = input.head ?? "";
+  let seq = 0;
+  // One poll is one `ciState` read; it is reported even when it fails or is cancelled.
+  async function poll() {
+    const from = clock.now(), number = ++seq;
+    let outcome: PrWaitPollRecord["outcome"] = "interrupted";
+    try {
+      const read = () => client.ciState(input.repository, input.number);
+      const state = await (input.scope ? input.scope(number, read) : read());
+      outcome = "ok";
+      return state;
+    } catch (error) {
+      outcome = signal.aborted ? "interrupted" : "error";
+      throw error;
+    } finally {
+      try { input.onPoll?.({ seq: number, from, to: clock.now(), outcome }); } catch { /* Measuring must not change the wait. */ }
+    }
+  }
   const done = (result: CiVerdict): CiWaitResult => ({ ...result, url, sha, waitedMs: clock.now() - started, last });
   for (;;) {
     try {
-      const state = await client.ciState(input.repository, input.number);
+      const state = await poll();
       url = state.url;
       const head = assessCiHead(state.headSha, expected, matched, clock.now() - started);
       if ("exitCode" in head) return done(head);
