@@ -617,9 +617,11 @@ Other machines are checked on their probe readings (memory free, load below `rem
 
 Remote runs return the command’s exit code; exit 69 indicates bb cannot determine the outcome.
 
-## Docker health on the BB server Mac
+## Docker health of each machine
 
-Docker health is off by default. Configure native fields one at a time through
+Docker health is off by default. The fields below configure the BB server Mac;
+other machines are configured by `dockerHealthRemote` (see
+"Other machines"). Configure native fields one at a time through
 `bb plugin config slots set <key> <value>`. Start with `dockerHealthMode observe`
 and an available Slots observer. In observe mode, `bb slots log --json` records
 one `docker-health` sample per minute and reports when a hold would have applied.
@@ -638,7 +640,9 @@ clears Docker health holds at the next check.
   Docker Desktop socket at `~/.docker/run/docker.sock` or the explicit Colima
   profile socket at `~/.colima/<profile>/docker.sock`, with the home path expanded.
 - `dockerHealthTestPrefix` limits inventory checks to test container names
-  starting with this prefix. An empty prefix disables container checks. An old
+  starting with this prefix. An empty prefix disables container checks: the
+  inventory is then unknown (`disabled`), never a clean list, and it cannot
+  clear an active stale-container hold. An old
   container has existed for at least 24 hours. Containers marked with a live
   `bb.slots.lease` or `bb.slots.use` are excluded. For an unlabelled container,
   two consecutive observations without active heavy or service leases or any
@@ -655,6 +659,58 @@ leases and heartbeats continue. Managers coordinate any restart once both
 Slots work and any Docker work outside Slots have drained. Slots never restarts
 Docker or removes containers. Unknown readings neither trigger holds nor clear
 existing ones. File-table pressure and stale containers recover independently.
+
+### Other machines
+
+Each machine in `remoteHosts` can be checked through its Slots host entry,
+with no lease, SSH command or `slots-run` involved. Set
+`dockerHealthRemote` to `host_id=mode:profile[:prefix]` entries, comma-separated,
+for example `host_example=observe:default,host_example2=hold:default:ci-`. `mode` is
+`off`, `observe` or `hold`; `profile` is the machine's Colima profile, whose Unix
+socket `~/.colima/<profile>/docker.sock` is read under that machine's own home
+directory (nothing else is accepted); `prefix` replaces `dockerHealthTestPrefix`
+for that machine. A machine in `remoteHosts` without an entry is `off`. Start
+with `observe`; the operator turns on `hold` after coordinating with whoever
+runs measurements, because a hold keeps new heavy work off that machine. The
+thresholds and hysteresis are shared with this Mac.
+
+Every minute, in parallel and at most one request per machine, the host entry
+reads the macOS file table and lists old test containers with the first
+executable Docker CLI of `/opt/homebrew/bin/docker` and `/usr/local/bin/docker`
+(the host daemon's `PATH` is not used). The two signals are independent: a
+known empty inventory stays `[]` when the file table is unknown, and a known
+file table stays known when Docker is missing. A hold is per machine: two fresh
+bad readings hold new heavy work on that machine only, existing leases, uses
+and heartbeats continue, and two fresh good readings release it. A hold
+requested without an available observer runs as `observe` with the reason in
+status and audit, and an active hold survives losing the observer. Removing a
+machine from `remoteHosts`, setting its mode to `off` or removing its entry
+clears its Docker state, hold and delivery state through one `mode: off` audit
+event. A late probe answer never restores cleared state.
+
+`bb slots status --json` lists `dockerHosts`: this Mac and every machine in
+`remoteHosts`, each with `requested` and effective `mode`, `holding`, and `files`
+and `containers` as `known` (value and time) or `unknown` with a code and the last
+known time. A reading older than two intervals is `unknown` with `expired`.
+Unknown codes: `cli-missing`, `socket-missing`, `command-failed`, `timeout`,
+`unsupported-entry` (the machine runs an older Slots), `unreachable`,
+`unsupported-platform`, `invalid-sample`, `expired`, `disabled` and `pending`.
+`containers` counts old test containers; `0` is a clean inventory, never
+unknown. The panel and `bb slots status` print one line per machine while any
+machine uses the feature. In `bb slots log --json`, each `docker-health`
+sample event of a machine (including one where a requested hold ran as observe
+because there was no observer) says whether a probe answer was `received`, the
+old-container count in `containers` and the reason code of each unknown signal.
+The follow-up events that are not samples, such as `off` and a delivery update,
+carry no `received`. Notices and their repeat limits are per machine and
+recipient.
+
+A signal that was not known within two intervals before a sample starts its
+confirmation series over (file table and inventory separately, with the
+unlabelled-container memory); an active hold stays until two fresh good readings.
+
+This does not detect pressure inside the Linux VM, and a missing Docker socket
+is not a diagnosis of every `setup-failed` run.
 
 This feature measures the macOS system table (`kern.num_files` against
 `kern.maxfiles`). A bounded, one-off descriptor count may help attribute a

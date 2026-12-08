@@ -5,6 +5,7 @@ import { mkdtemp, rm, readFile, writeFile, mkdir, readdir, realpath } from "node
 import { join } from "node:path";
 import { tmpdir } from "node:os";
 import { createServer } from "node:net";
+import { experimental_PluginRpcCallError as RpcCallError } from "@get-bb/plugin-sdk";
 import { register, formatNotification } from "./server.js";
 import { DiskStore, parseMemoryPressure, parseMeminfo, parseSince, probePort } from "./runtime.js";
 import { DEFAULT_SETTINGS, SLOTS_CHANGED, type StatusView, type Result, type RequestOutcome } from "./contract.js";
@@ -15,14 +16,14 @@ import type { Invoke } from "./server.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"]) {
+async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"], extra: { settings?: Record<string, number | string>; runtime?: NonNullable<Parameters<typeof register>[1]> } = {}) {
   const path = dir ?? await mkdtemp(join(tmpdir(), "slots-test-"));
   if (!dir) cleanups.push(() => rm(path, { recursive: true, force: true }));
   if (storedConfig) await new DiskStore(path).saveConfig(storedConfig);
   let now = Date.parse("2026-11-07T12:00:00Z");
   const threads = new Map(["a", "b", "child"].map(id => [id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: "env", ...(id === "child" ? { parentThreadId: "a" } : {}) })]));
   const send = vi.fn(async () => ({ threadId: "a" }));
-  const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], sdk: {
+  const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], ...(extra.settings ? { settings: extra.settings } : {}), sdk: {
     hosts: { get: async () => ({ ...makeHostResponse({ id: "local", name: "Work laptop" }), connectMachineId: null, threadStorageRootPath: null }) },
     system: { config: async () => ({ primaryHostId: "local" }) },
     environments: { get: async () => ({ hostId: "local" }) },
@@ -33,7 +34,7 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
   const metrics = vi.fn(async () => ({ memFreePct: 75, load1: 1 }));
   let mono = 0;
   const presence = vi.fn(async (_hostId: string): Promise<RawPresence> => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8 }));
-  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono, watchCollector };
+  const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono, watchCollector, ...extra.runtime };
   const { invoke } = await register(host.bb, runtime);
   cleanups.push(() => host.harness.lifecycle.dispose());
   async function configure(values: Record<string, number | string>) {
@@ -306,6 +307,15 @@ it.each([0, 1, 4])("pluralizes CLI capacity and pool status for %s slots", capac
   expect(renderResult("setCapacity", { ok: true, data: { capacity } }, false).stdout).toBe(`Capacity ${capacity} ${noun}`);
   expect(renderResult("status", { ok: true, data: { pools: [{ pool: "heavy", capacity, leases: [], queue: [] }], titles: {} } }, false).stdout)
     .toBe(`heavy · 0/${capacity} ${noun} held · 0 queued`);
+});
+
+it("renders each machine's Docker health in the CLI status, with unknown parts and their reasons", () => {
+  const host = { remote: false, requested: "observe", mode: "observe", holding: false, reasons: [], checkedAt: 1, note: null, delivery: null } as const;
+  const data = { pools: [{ pool: "heavy", hostId: "a", capacity: 1, leases: [], queue: [] }, { pool: "heavy", hostId: "b", capacity: 1, leases: [], queue: [] }], titles: {}, localHostId: "a",
+    dockerHosts: [{ ...host, hostId: "a", files: { state: "known", value: { used: 5, limit: 100 }, at: 1 }, containers: { state: "known", value: 0, at: 1 } },
+      { ...host, hostId: "b", remote: true, files: { state: "unknown", code: "timeout", lastAt: null }, containers: { state: "unknown", code: "timeout", lastAt: null } }] };
+  expect(renderResult("status", { ok: true, data }, false).stdout?.split("\n").filter(line => line.includes("Docker")))
+    .toEqual(["  Docker health · observe · files 5/100 · test containers 0 old", "  Docker health · observe · files unknown (timeout) · test containers unknown (timeout)"]);
 });
 
 it.each([
@@ -1629,4 +1639,266 @@ it("answers local-model readiness over RPC and CLI without touching state, and i
   expect(await rpc({ hostId: "local", device: "M9" })).toStrictEqual(not("unknown_device")); // device precedes mode
   await expect(h.harness.behavior.callAgentTool("slots_localModelReadiness", {})).rejects.toThrow();
   const admin = await h.invoke("settingsRead", {}); expect(admin.ok).toBe(true);
+});
+
+describe("Docker health of other machines", () => {
+  const probeCode = (code: string) => Object.assign(new Error("host call failed"), { code });
+  const ok = (files: { used: number; limit: number } | null, containers: { id: string; slot: string | null }[] | null, codes: { files?: string; containers?: string } = {}) =>
+    ({ files, filesUnknown: files ? null : codes.files ?? "command-failed", containers, containersUnknown: containers ? null : codes.containers ?? "command-failed" });
+  async function dockerSetup(settings: Record<string, string> = {}) {
+    const answers = new Map<string, unknown>();
+    const answerFor = (hostId: string) => {
+      const answer = answers.get(hostId);
+      if (answer instanceof Error) throw answer;
+      return answer as never;
+    };
+    const dockerProbe = vi.fn(async (hostId: string, _input: { profile: string; prefix: string }, _signal: AbortSignal) => answerFor(hostId));
+    const h = await setup(undefined, undefined, undefined, undefined, { settings: { dockerHealthRemote: "host_a=observe:default,host_b=hold:default:ci-", dockerHealthTestPrefix: "shared-", ...settings }, runtime: { dockerProbe } });
+    await h.configure({ remoteHosts: "host_a=2,host_b=2", observerThreadId: "b" });
+    const hosts = async () => (await h.view()).dockerHosts!;
+    const host = async (id: string) => (await hosts()).find(entry => entry.hostId === id)!;
+    let elapsed = 0;
+    const advance = (ms: number) => { elapsed += ms; h.advance(ms); };
+    /** One cycle of the service on a fresh clock; resolves once every enabled machine has applied its answer. */
+    const next = async (enabled: string[] = ["host_a", "host_b"]) => {
+      advance(60_000);
+      const service = h.harness.behavior.runService("docker-health");
+      try { await vi.waitFor(async () => { for (const id of enabled) expect((await host(id)).checkedAt).toBe(Date.parse("2026-11-07T12:00:00Z") + elapsed); }); }
+      finally { service.controller.abort(); await service.done; }
+    };
+    /** The next probe of `deferredHost` waits until released, then answers `answer`; every other call answers as usual. */
+    const defer = (deferredHost: string, answer: unknown) => {
+      let release!: () => void, started = false, settled = false;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      dockerProbe.mockImplementation(async (hostId: string) => {
+        if (hostId !== deferredHost || started) return answerFor(hostId);
+        started = true; await gate; settled = true;
+        return answer as never;
+      });
+      return { started: () => started, settled: () => settled, release: () => { release(); } };
+    };
+    const logged = async () => (await h.invoke("log", { limit: 100 }) as { data: { events: { type: string; hostId?: string; reason?: string; files?: unknown; dockerHealth?: { mode: string; files?: { used: number } | null } }[] } }).data.events.filter(e => e.type === "docker-health");
+    return { ...h, advance, answers, dockerProbe, hosts, host, next, defer, logged };
+  }
+  const clean = ok({ used: 20, limit: 100 }, []);
+  const bad = ok({ used: 80, limit: 100 }, []);
+
+  it("probes every machine on its own with its own profile and prefix, and shows each unknown part with its reason", async () => {
+    const h = await dockerSetup();
+    h.answers.set("host_a", probeCode("unknown_method"));
+    h.answers.set("host_b", ok({ used: 20, limit: 100 }, null, { containers: "cli-missing" }));
+    await h.next();
+    expect(h.dockerProbe).toHaveBeenCalledTimes(2);
+    expect(h.dockerProbe).toHaveBeenCalledWith("host_a", { profile: "default", prefix: "shared-" }, expect.any(AbortSignal));
+    expect(h.dockerProbe).toHaveBeenCalledWith("host_b", { profile: "default", prefix: "ci-" }, expect.any(AbortSignal));
+    const [local, a, b] = await h.hosts();
+    expect(local).toMatchObject({ hostId: "local", remote: false, requested: "off", files: { state: "unknown", code: "disabled" }, containers: { state: "unknown", code: "disabled" } });
+    expect(a).toMatchObject({ remote: true, requested: "observe", files: { state: "unknown", code: "unsupported-entry", lastAt: null }, containers: { state: "unknown", code: "unsupported-entry" } });
+    expect(b).toMatchObject({ requested: "hold", files: { state: "known", value: { used: 20, limit: 100 } }, containers: { state: "unknown", code: "cli-missing" } });
+    // A valid empty inventory is known even when the file table is not.
+    h.answers.set("host_b", ok(null, [], { files: "command-failed" }));
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ files: { state: "unknown", code: "command-failed", lastAt: expect.any(Number) }, containers: { state: "known", value: 0 } });
+    const log = await h.invoke("log", { hostId: "host_b", limit: 20 }) as { ok: true; data: { events: { type: string; hostId: string; dockerHealth?: Record<string, unknown> }[] } };
+    expect(log.data.events.filter(e => e.type === "docker-health").map(e => e.dockerHealth)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ received: true, containers: 0, filesUnknown: "command-failed" }),
+      expect.objectContaining({ received: true, files: { used: 20, limit: 100 }, containers: null, containersUnknown: "cli-missing" }),
+    ]));
+    const unreachable = (await h.invoke("log", { hostId: "host_a", limit: 20 }) as typeof log).data.events.find(e => e.type === "docker-health");
+    expect(unreachable?.dockerHealth).toMatchObject({ received: false, filesUnknown: "unsupported-entry" });
+  });
+
+  it("holds and recovers one machine while the other keeps working, and a stale reading is unknown but keeps the hold", async () => {
+    const h = await dockerSetup();
+    h.answers.set("host_a", clean); h.answers.set("host_b", bad);
+    await h.next();
+    expect((await h.host("host_b")).holding).toBe(false);
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ mode: "hold", holding: true, reasons: ["file-table"] });
+    expect(await h.host("host_a")).toMatchObject({ holding: false, files: { state: "known" } });
+    // The notice names the held machine only.
+    await vi.waitFor(() => expect(h.send).toHaveBeenCalledWith(expect.objectContaining({ threadId: "b", input: [expect.objectContaining({ text: expect.stringContaining("`host_b`") })] })));
+    expect(JSON.stringify(h.send.mock.calls)).not.toContain("hold on `host_a`");
+    // An unknown reading resets the series and does not release the hold.
+    h.answers.set("host_b", probeCode("transport_error"));
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ holding: true, files: { state: "unknown", code: "unreachable" } });
+    h.answers.set("host_b", clean);
+    await h.next();
+    expect((await h.host("host_b")).holding).toBe(true);
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ holding: false, files: { state: "known", value: { used: 20, limit: 100 } } });
+    // No cycle for over two intervals: the last reading is no longer fresh.
+    h.advance(121_000);
+    expect(await h.host("host_b")).toMatchObject({ files: { state: "unknown", code: "expired" }, containers: { state: "unknown", code: "expired" } });
+  });
+
+  it("keeps a hold when the observer is lost, and observes only while there is none before a hold", async () => {
+    const h = await dockerSetup();
+    h.threads.delete("b");
+    h.answers.set("host_a", clean); h.answers.set("host_b", bad);
+    await h.next(); await h.next();
+    expect(await h.host("host_b")).toMatchObject({ requested: "hold", mode: "observe", holding: false, reasons: ["file-table"], note: expect.stringContaining("reachable observer") });
+    const first = (await h.invoke("log", { hostId: "host_b", limit: 5 }) as { data: { events: { reason?: string }[] } }).data.events.find(e => e.reason);
+    expect(first?.reason).toContain("observer");
+    h.threads.set("b", makeThreadResponse({ id: "b", title: "Title b", environmentId: "env" }));
+    await h.next(); await h.next();
+    expect(await h.host("host_b")).toMatchObject({ mode: "hold", holding: true });
+    h.threads.delete("b");
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ mode: "hold", holding: true });
+  });
+
+  it("keeps a previously effective hold mode when the observer is lost before any hold reason is active", async () => {
+    const h = await dockerSetup({ dockerHealthRemote: "host_a=hold:default,host_b=hold:default" });
+    h.answers.set("host_a", clean); h.answers.set("host_b", clean);
+    await h.next();
+    expect(await h.host("host_b")).toMatchObject({ mode: "hold", holding: false });
+    h.threads.delete("b");
+    h.answers.set("host_b", bad);
+    await h.next(); await h.next();
+    // host_b held while the observer was reachable, so it stays a hold; no hold reason had been active yet.
+    expect(await h.host("host_b")).toMatchObject({ requested: "hold", mode: "hold", holding: true });
+    // A host that never had an effective hold stays in observe until the observer is back.
+    h.harness.behavior.setSettings({ dockerHealthRemote: "host_a=hold:default,host_b=hold:default,host_c=hold:default" });
+    await h.configure({ remoteHosts: "host_a=2,host_b=2,host_c=2" });
+    h.answers.set("host_c", bad);
+    await h.next(["host_c"]); await h.next(["host_c"]);
+    expect(await h.host("host_c")).toMatchObject({ requested: "hold", mode: "observe", holding: false, reasons: ["file-table"] });
+    h.harness.behavior.setSettings({ dockerHealthRemote: "host_a=hold:default,host_b=off:default,host_c=hold:default" });
+    await h.next(["host_c"]);
+    expect(await h.host("host_b")).toMatchObject({ requested: "off", mode: "off", holding: false });
+  });
+
+  /** Starts a cycle, waits until host_b's probe is in flight and returns it with a way to finish the cycle. */
+  async function inFlight(h: Awaited<ReturnType<typeof dockerSetup>>, deferral: ReturnType<Awaited<ReturnType<typeof dockerSetup>>["defer"]>) {
+    h.advance(60_000);
+    const service = h.harness.behavior.runService("docker-health");
+    await vi.waitFor(() => expect(deferral.started()).toBe(true));
+    return { finish: async () => {
+      deferral.release();
+      await vi.waitFor(() => expect(deferral.settled()).toBe(true));
+      await new Promise(resolve => setTimeout(resolve, 50));
+      service.controller.abort(); await service.done;
+    } };
+  }
+
+  it("drops host_b's late answer when host_b leaves remoteHosts: nothing is applied or logged, and the next cycle clears it", async () => {
+    const h = await dockerSetup();
+    h.answers.set("host_a", clean); h.answers.set("host_b", bad);
+    await h.next(); await h.next();
+    expect(await h.host("host_b")).toMatchObject({ holding: true });
+    const before = (await h.logged()).filter(e => e.hostId === "host_b").length;
+    const deferral = h.defer("host_b", clean);
+    const cycle = await inFlight(h, deferral);
+    await h.configure({ remoteHosts: "host_a=2" });
+    await cycle.finish();
+    const after = (await h.logged()).filter(e => e.hostId === "host_b");
+    expect(after).toHaveLength(before);
+    expect(after.some(e => e.dockerHealth?.files?.used === 20)).toBe(false);
+    expect((await h.hosts()).map(entry => entry.hostId)).toEqual(["local", "host_a"]);
+    expect((await h.view()).dockerHealth?.host_b).toBeUndefined();
+    // The next cycle clears the removed machine's state with one audit event, and still nothing from the late answer.
+    h.advance(60_000);
+    const sweep = h.harness.behavior.runService("docker-health");
+    try { await vi.waitFor(async () => expect(await h.logged()).toContainEqual(expect.objectContaining({ hostId: "host_b", dockerHealth: { mode: "off" }, reason: "Machine removed from remoteHosts" }))); } finally { sweep.controller.abort(); await sweep.done; }
+    expect((await h.logged()).filter(e => e.hostId === "host_b").some(e => e.dockerHealth?.files?.used === 20)).toBe(false);
+  });
+
+  it("drops host_b's late answer when its dockerHealthRemote entry changes: it is neither applied nor logged, and the new entry is probed next", async () => {
+    const h = await dockerSetup();
+    h.answers.set("host_a", clean); h.answers.set("host_b", bad);
+    await h.next(); await h.next();
+    const checked = (await h.host("host_b")).checkedAt;
+    const before = (await h.logged()).filter(e => e.hostId === "host_b").length;
+    const deferral = h.defer("host_b", clean);
+    const cycle = await inFlight(h, deferral);
+    h.harness.behavior.setSettings({ dockerHealthRemote: "host_a=observe:default,host_b=hold:alt:ci-" });
+    await cycle.finish();
+    expect(await h.host("host_b")).toMatchObject({ checkedAt: checked, holding: true });
+    const after = (await h.logged()).filter(e => e.hostId === "host_b");
+    expect(after).toHaveLength(before);
+    expect(after.some(e => e.dockerHealth?.files?.used === 20)).toBe(false);
+    h.dockerProbe.mockClear();
+    h.answers.set("host_b", bad);
+    await h.next();
+    expect(h.dockerProbe).toHaveBeenCalledWith("host_b", { profile: "alt", prefix: "ci-" }, expect.any(AbortSignal));
+  });
+
+  it("clears a machine's Docker state when it loses its setting, and shows a machine without an entry as off and unknown", async () => {
+    const h = await dockerSetup();
+    h.answers.set("host_a", bad); h.answers.set("host_b", bad);
+    await h.next(); await h.next();
+    h.harness.behavior.setSettings({ dockerHealthRemote: "host_a=observe:default" });
+    h.advance(60_000);
+    const service = h.harness.behavior.runService("docker-health");
+    try { await vi.waitFor(async () => expect(await h.logged()).toContainEqual(expect.objectContaining({ hostId: "host_b", dockerHealth: { mode: "off" }, reason: "Docker health setting removed" }))); } finally { service.controller.abort(); await service.done; }
+    expect(await h.host("host_b")).toMatchObject({ requested: "off", mode: "off", holding: false, files: { state: "unknown", code: "disabled" } });
+    expect((await h.view()).dockerHealth?.host_b).toBeUndefined();
+    // Losing every entry clears host_a through the same transition.
+    h.harness.behavior.setSettings({ dockerHealthRemote: "" });
+    h.advance(60_000);
+    const again = h.harness.behavior.runService("docker-health");
+    try { await vi.waitFor(async () => expect((await h.view()).dockerHealth?.host_a).toBeUndefined()); } finally { again.controller.abort(); await again.done; }
+    expect(await h.logged()).toContainEqual(expect.objectContaining({ hostId: "host_a", dockerHealth: { mode: "off" }, reason: "Docker health setting removed" }));
+  });
+
+  it("tells an SDK host-call timeout from a transport failure, an old entry and an invalid answer", async () => {
+    const h = await dockerSetup({ dockerHealthRemote: "host_a=observe:default" });
+    const cases: [unknown, string][] = [
+      [RpcCallError.from({ code: "timeout", message: "Host plugin call failed", status: 408 }), "timeout"],
+      [RpcCallError.from({ message: "Host plugin call timed out after 5000ms" }), "timeout"],
+      [Object.assign(new Error("The operation was aborted due to timeout"), { name: "TimeoutError" }), "timeout"],
+      [RpcCallError.from({ code: "transport_error", message: "Host is not connected" }), "unreachable"],
+      [RpcCallError.from({ code: "unknown_method", message: "Unknown method dockerHealth" }), "unsupported-entry"],
+      [RpcCallError.from({ code: "invalid_output", message: "Output does not match" }), "invalid-sample"],
+    ];
+    for (const [rejection, code] of cases) {
+      h.answers.set("host_a", rejection);
+      await h.next(["host_a"]);
+      expect(await h.host("host_a")).toMatchObject({ files: { state: "unknown", code }, containers: { state: "unknown", code } });
+    }
+  });
+
+  it("reads an empty prefix as an unknown inventory and keeps an existing stale-container hold", async () => {
+    const h = await dockerSetup({ dockerHealthRemote: "host_a=hold:default" });
+    const stale = ok({ used: 20, limit: 100 }, [{ id: "a".repeat(64), slot: "lease-gone" }]);
+    h.answers.set("host_a", stale);
+    await h.next(["host_a"]); await h.next(["host_a"]);
+    expect(await h.host("host_a")).toMatchObject({ holding: true, reasons: ["stale-container"], containers: { state: "known", value: 1 } });
+    h.harness.behavior.setSettings({ dockerHealthTestPrefix: "" });
+    h.answers.set("host_a", ok({ used: 20, limit: 100 }, null, { containers: "disabled" }));
+    await h.next(["host_a"]); await h.next(["host_a"]); await h.next(["host_a"]);
+    expect(h.dockerProbe).toHaveBeenLastCalledWith("host_a", { profile: "default", prefix: "" }, expect.any(AbortSignal));
+    expect(await h.host("host_a")).toMatchObject({ holding: true, reasons: ["stale-container"], files: { state: "known" }, containers: { state: "unknown", code: "disabled" } });
+  });
+
+  it("applies the same rule on this Mac: an empty prefix is an unknown inventory that does not clear a hold", async () => {
+    const dockerSample = vi.fn(async () => ({ files: { used: 20, limit: 100 }, containers: [{ id: "a".repeat(64), slot: "lease-gone" }] as { id: string; slot: string | null }[] | null, unknown: undefined as { containers?: "disabled" } | undefined }));
+    const h = await setup(undefined, undefined, undefined, undefined, { settings: { dockerHealthMode: "hold" }, runtime: { dockerSample } });
+    await h.configure({ observerThreadId: "b" });
+    const cycle = async () => { h.advance(60_000); const service = h.harness.behavior.runService("docker-health"); try { await vi.waitFor(() => expect(dockerSample).toHaveBeenCalledTimes(cycles)); await new Promise(resolve => setTimeout(resolve, 50)); } finally { service.controller.abort(); await service.done; } };
+    let cycles = 1;
+    await cycle(); cycles = 2; await cycle();
+    expect((await h.view()).dockerHosts![0]).toMatchObject({ hostId: "local", holding: true, reasons: ["stale-container"] });
+    dockerSample.mockImplementation(async () => ({ files: { used: 20, limit: 100 }, containers: null, unknown: { containers: "disabled" } }));
+    for (cycles = 3; cycles <= 5; cycles++) await cycle();
+    expect((await h.view()).dockerHosts![0]).toMatchObject({ holding: true, reasons: ["stale-container"], containers: { state: "unknown", code: "disabled" } });
+  });
+
+  it("reports a probe that does not answer within 5 seconds as a timeout and sends one request per machine per cycle", async () => {
+    const h = await dockerSetup({ dockerHealthRemote: "host_a=observe:default" });
+    h.dockerProbe.mockImplementation(() => new Promise<never>(() => {}));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      h.advance(60_000);
+      const service = h.harness.behavior.runService("docker-health");
+      await vi.waitFor(() => expect(h.dockerProbe).toHaveBeenCalledTimes(1));
+      await vi.advanceTimersByTimeAsync(5001);
+      vi.useRealTimers();
+      await vi.waitFor(async () => expect((await h.host("host_a")).files).toMatchObject({ state: "unknown", code: "timeout" }));
+      service.controller.abort(); await service.done;
+    } finally { vi.useRealTimers(); }
+    expect(h.dockerProbe).toHaveBeenCalledTimes(1);
+  });
 });

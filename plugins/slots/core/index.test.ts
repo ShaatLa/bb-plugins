@@ -1608,3 +1608,55 @@ describe("service pool", () => {
   });
 
 });
+
+describe("Docker health hold on another machine", () => {
+  const setup = () => harness({
+    primaryHostId: "h",
+    hosts: { r: { ...structuredClone(DEFAULT_SETTINGS), capacities: { heavy: 2, "local-model": 0 }, gated: false, connected: true, tools: ["node"] } },
+  });
+  const read = (h: ReturnType<typeof setup>, hostId: string, used: number, mode: "observe" | "hold" = "hold") => h.send({
+    type: "dockerHealth", hostId,
+    health: evaluateDocker(h.state.hosts[hostId]?.dockerHealth, mode, { files: { used, limit: 100 }, containers: [] }, 70, 60, new Set(), 0, true),
+  });
+  const targeted = (h: ReturnType<typeof setup>, threadId: string) =>
+    h.send({ type: "acquire", threadId, hostId: "h", targetHostId: "r", pool: "heavy", job: "suite", estMs: minute });
+
+  it("holds new work on that machine only, keeps its queue order and live uses, and releases after two good readings", () => {
+    const h = setup();
+    h.open();
+    h.sample(50, 1, "r");
+    const existing = targeted(h, "existing").result as { data: { useId: string } };
+    expect(h.state.leases).toMatchObject([{ hostId: "r" }]);
+    read(h, "r", 80); read(h, "r", 80);
+    expect(h.state.hosts.r.dockerHealth?.fileTable.active).toBe(true);
+    expect(h.state.hosts.h?.dockerHealth).toBeUndefined();
+    expect(targeted(h, "first").result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    expect(targeted(h, "second").result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    // The other machine and an existing use are untouched.
+    h.request("other"); h.open();
+    expect(h.state.leases.map(l => [l.hostId, l.holderThreadId])).toContainEqual(["h", "other"]);
+    expect(h.send({ type: "heartbeatUse", threadId: "existing", useId: existing.data.useId }).result).toMatchObject({ ok: true });
+    const reload = apply(stateSchema.parse(h.state), { type: "restored" }, { now: h.now, settings: h.settings });
+    expect(reload.state.hosts.r.dockerHealth?.fileTable.active).toBe(true);
+    // Unknown neither clears the hold nor starts recovery.
+    h.send({ type: "dockerHealth", hostId: "r", health: evaluateDocker(h.state.hosts.r.dockerHealth, "hold", { files: null, containers: null }, 70, 60, new Set(), 0, true) });
+    expect(h.state.hosts.r.dockerHealth?.fileTable.active).toBe(true);
+    read(h, "r", 10);
+    expect(h.state.requests.map(r => r.threadId)).toEqual(["first", "second"]);
+    read(h, "r", 10);
+    expect(h.state.requests.map(r => r.threadId)).toEqual(["second"]);
+    expect(h.state.leases.filter(l => l.hostId === "r").map(l => l.holderThreadId)).toEqual(["existing", "first"]);
+  });
+
+  it("clears one machine's Docker state and hold with the off transition and audits it for that machine", () => {
+    const h = setup();
+    h.open();
+    h.sample(50, 1, "r");
+    read(h, "r", 80); read(h, "r", 80);
+    expect(targeted(h, "waiting").result).toMatchObject({ ok: true, data: { kind: "queued" } });
+    const off = h.send({ type: "dockerHealth", hostId: "r", event: { mode: "off" }, reason: "Docker health disabled" });
+    expect(h.state.hosts.r.dockerHealth).toBeUndefined();
+    expect(off.effects.flatMap(e => e.type === "audit" && e.event.type === "docker-health" ? [[e.event.type, e.event.hostId, e.event.dockerHealth?.mode]] : [])).toEqual([["docker-health", "r", "off"]]);
+    expect(h.state.leases.map(l => [l.hostId, l.holderThreadId])).toEqual([["r", "waiting"]]);
+  });
+});

@@ -3,6 +3,7 @@ import { act, cleanup, fireEvent, within } from "@testing-library/react";
 import { afterEach, expect, test, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { DEFAULT_SETTINGS, SLOTS_CHANGED, type AuditEvent, type StatusView } from "./contract";
+import type { DockerHostView } from "./docker-health";
 
 // jsdom has no scrollIntoView; the bb Select calls it on open.
 Element.prototype.scrollIntoView ??= () => {};
@@ -647,6 +648,22 @@ test("each machine's heavy section shows whether the owner is away and why", asy
   await switchMachine(slot, "Build box");
   const remote = slot.container.querySelector("section")!;
   expect(within(remote).getByText("Away 23 min: 2 more heavy jobs allowed")).toBeTruthy();
+});
+
+test("each machine's heavy section shows its Docker health with every unknown part named, and nothing while the feature is unused", async () => {
+  const view = machines(true);
+  const unused: DockerHostView = { hostId: "laptop", remote: false, requested: "off", mode: "off", holding: false, reasons: [], checkedAt: null, note: null, delivery: null,
+    files: { state: "unknown", code: "disabled", lastAt: null }, containers: { state: "unknown", code: "disabled", lastAt: null } };
+  const quiet = render(() => ({ ok: true, data: { ...view, dockerHosts: [unused, { ...unused, hostId: "remote", remote: true }] } }));
+  await quiet.findByRole("button", { name: "Build box" });
+  expect(quiet.queryByText(/Docker health/)).toBeNull();
+  quiet.unmount();
+  const data: StatusView = { ...view, dockerHosts: [unused, { ...unused, hostId: "remote", remote: true, requested: "observe", mode: "observe",
+    files: { state: "known", value: { used: 5, limit: 100 }, at: 1 }, containers: { state: "unknown", code: "cli-missing", lastAt: null } }] };
+  const slot = render(() => ({ ok: true, data }));
+  expect(await slot.findByText("Docker health · off · files unknown (disabled) · test containers unknown (disabled)")).toBeTruthy();
+  await switchMachine(slot, "Build box");
+  expect(await slot.findByText("Docker health · observe · files 5/100 · test containers unknown (cli-missing)")).toBeTruthy();
 });
 
 test("summary tiles add up every machine that can take work and every model device", async () => {

@@ -1,6 +1,7 @@
 import { wrapperRefusal, type AcquireClient } from "./wrapper-version.js";
 import { placementTime } from "./placement-time.js";
-import { dockerSample, dockerDesktopDescriptors, evaluateDocker, dockerHealthModes, dockerHealthReasons, DOCKER_HEALTH_INTERVAL, DOCKER_HEALTH_REMINDER, DOCKER_HEALTH_RETRY, type DockerHealth } from "./docker-health.js";
+import { dockerSample, dockerDesktopDescriptors, dockerHostView, evaluateDocker, dockerHealthModes, dockerHealthReasons, withObservation, DOCKER_HEALTH_INTERVAL, DOCKER_HEALTH_REMINDER, DOCKER_HEALTH_RETRY, type DockerHealth, type DockerHealthMode, type DockerSample, type DockerUnknownCode } from "./docker-health.js";
+import { slotsHostContract, type DockerProbe } from "./host-contract.js";
 import { randomInt } from "node:crypto";
 import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
 import * as os from "node:os";
@@ -13,7 +14,7 @@ import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, visiblePlaceEven
 import { apply, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
-import { inputs, parseObserverEvents, parseRemoteHosts, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
+import { inputs, parseObserverEvents, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { registerCli } from "./cli.js";
 
@@ -36,6 +37,8 @@ export interface Runtime {
   monotonic: () => number;
   /** One machine's presence probe; defaults to this plugin's host entry on that machine. */
   presence?: (hostId: string) => Promise<RawPresence>;
+  /** One machine's Docker health probe; defaults to this plugin's host entry on that machine. */
+  dockerProbe?: (hostId: string, input: { profile: string; prefix: string }, signal: AbortSignal) => Promise<DockerProbe>;
 }
 export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient) => Promise<Result<unknown>>;
 
@@ -103,6 +106,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     dockerHealthRecoverPct: { type: "number", label: "Docker file-table recovery threshold (%)", default: 60, experimental_schema: z.number().positive().lt(100) },
     dockerHealthSocket: { type: "string", label: "Local Docker Unix socket path", default: "" },
     dockerHealthTestPrefix: { type: "string", label: "Docker test container name prefix", default: "", experimental_schema: z.string().regex(/^[A-Za-z0-9_.-]*$/).max(64) },
+    dockerHealthRemote: { type: "string", label: "Docker health of other machines (host ID=mode:Colima profile[:test prefix])", default: "", experimental_schema: dockerRemoteSchema },
     dockerHealthManagers: { type: "string", label: "Docker health project managers (project ID=thread ID)", default: "", experimental_schema: z.string().regex(/^(?:proj_[A-Za-z0-9_-]+=thr_[A-Za-z0-9_-]+(?:,proj_[A-Za-z0-9_-]+=thr_[A-Za-z0-9_-]+)*)?$/) },
   } satisfies Record<string, PluginSettingDescriptor>;
   const nativeSettings = bb.settings.define({ ...dockerSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
@@ -503,7 +507,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         }
         const now = runtime.now();
         placeEvents = placeEvents.filter(event => event.at >= now - DAY);
-        return { ok: true, data: { ...snapshot, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        // A machine that left remoteHosts drops out at once, before the docker-health cycle clears its state.
+        if (snapshot.dockerHealth) snapshot.dockerHealth = Object.fromEntries(Object.entries(snapshot.dockerHealth).filter(([id]) => id === localHostId || Object.hasOwn(settings.hosts, id)));
+        const dockerTargetList = dockerTargets(native);
+        const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
+          .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
+        return { ok: true, data: { ...snapshot, dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
@@ -671,16 +680,19 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     if (settings.watchPolicy !== "off") await serial(initialize).catch(error => bb.log.warn(`Slots watcher initialization: ${String(error)}`));
     await watcher.start(signal);
   } });
-  function dockerWork() {
-    const leases = state.leases.filter(lease => lease.hostId === localHostId && lease.pool !== "local-model");
-    const requests = state.requests.filter(request => request.hostId === localHostId && request.pool === "heavy");
+  function dockerWork(hostId: string) {
+    const leases = state.leases.filter(lease => lease.hostId === hostId && lease.pool !== "local-model");
+    const requests = state.requests.filter(request => request.hostId === hostId && request.pool === "heavy");
     return { leases, requests };
   }
 
+  /** Retry times of failed deliveries by host and recipient: one host's failure never delays another's. */
   const dockerFailedDelivery = new Map<string, number>();
+  const failedKey = (hostId: string, id: string) => `${hostId}\n${id}`;
+  const clearFailed = (hostId: string) => { for (const key of dockerFailedDelivery.keys()) if (key.startsWith(`${hostId}\n`)) dockerFailedDelivery.delete(key); };
 
-  async function notifyDocker(health: DockerHealth, signal: AbortSignal) {
-    const { leases, requests } = dockerWork();
+  async function notifyDocker(hostId: string, health: DockerHealth, signal: AbortSignal, current: () => boolean) {
+    const { leases, requests } = dockerWork(hostId);
     const managers = new Map((native.dockerHealthManagers ?? "").split(",").filter(Boolean).map(entry => {
       const [project, thread] = entry.split("=");
       return [project, thread] as const;
@@ -700,7 +712,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (manager && (await byId(manager))?.projectId === owner.projectId) targets.add(manager);
     }));
     if (!targets.size && settings.observerThreadId && await byId(settings.observerThreadId)) targets.add(settings.observerThreadId);
-    if (signal.aborted || native.dockerHealthMode !== "hold") return health;
+    if (signal.aborted || !current()) return health;
     const now = runtime.now();
     const drained = leases.length === 0;
     const recipients = { ...health.recipients };
@@ -708,16 +720,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await Promise.all([...targets].map(async id => {
       const previous = recipients[id];
       if (previous && !(drained && !previous.drained) && now - previous.at < DOCKER_HEALTH_REMINDER) return;
-      const retryAt = dockerFailedDelivery.get(id);
+      const retryAt = dockerFailedDelivery.get(failedKey(hostId, id));
       if (retryAt !== undefined && now < retryAt) { failed = true; return; }
       if (!await byId(id)) {
         failed = true;
-        dockerFailedDelivery.set(id, now + DOCKER_HEALTH_RETRY);
+        dockerFailedDelivery.set(failedKey(hostId, id), now + DOCKER_HEALTH_RETRY);
         return;
       }
       const files = health.files ? `${health.files.used}/${health.files.limit} open file entries on macOS` : "macOS file-table reading unavailable";
       const text = [
-        `Docker health hold on \`${localHostId}\` (${dockerHealthReasons(health).join(", ")}).`,
+        `Docker health hold on \`${hostId}\` (${dockerHealthReasons(health).join(", ")}).`,
         `${files}. This reading alone does not establish that Docker caused file pressure.`,
         `${leases.length} active Slots heavy/service leases and ${requests.length} queued heavy requests.`,
         "Verify that Docker work outside Slots has also drained before coordinating any restart. Slots does not restart Docker or remove containers.",
@@ -725,14 +737,130 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       try {
         await sendOrAppend(bb, { threadId: id, text, guard: call => deadline(call, 2500) });
         recipients[id] = { at: now, drained };
-        dockerFailedDelivery.delete(id);
+        dockerFailedDelivery.delete(failedKey(hostId, id));
       } catch (error) {
         failed = true;
-        dockerFailedDelivery.set(id, now + DOCKER_HEALTH_RETRY);
+        dockerFailedDelivery.set(failedKey(hostId, id), now + DOCKER_HEALTH_RETRY);
         bb.log.warn(`Slots Docker health notification failed for ${id}: ${String(error)}`);
       }
     }));
     return { ...health, recipients, drained, delivery: !Object.keys(recipients).length ? "nobody-notified" : failed ? "partial" : "notified" } as const;
+  }
+
+  /** This Mac (its own settings) and the configured machines (host_id=mode:profile[:prefix]); a machine outside remoteHosts or without an entry has no target. */
+  interface DockerTarget { hostId: string; remote: boolean; requested: DockerHealthMode; socket: string; prefix: string; profile: string; entry: string }
+  function dockerTargets(config: typeof native): DockerTarget[] {
+    const remote = parseDockerRemote(config.dockerHealthRemote ?? "");
+    return [
+      { hostId: localHostId, remote: false, requested: config.dockerHealthMode as DockerHealthMode, socket: config.dockerHealthSocket ?? "", prefix: config.dockerHealthTestPrefix ?? "", profile: "", entry: "" },
+      ...Object.keys(settings.hosts).flatMap(hostId => {
+        const entry = remote.get(hostId);
+        return entry ? [{ hostId, remote: true, requested: entry.mode, socket: "", prefix: entry.prefix ?? config.dockerHealthTestPrefix ?? "", profile: entry.profile, entry: entry.entry }] : [];
+      }),
+    ];
+  }
+  let dockerClient: ReturnType<typeof bb.hosts.experimental_client<typeof slotsHostContract>> | undefined;
+  const dockerProbeCall = runtime.dockerProbe ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("dockerHealth", input, { hostId, timeoutMs: 5000, signal }));
+  /** The SDK reports a host-call timeout as a failed call (an unrecognized server code arrives as `unknown_error` with `serverCode`, or as an abort), so a timeout is told by its code, status or name; every other transport failure is unreachable. */
+  function classifyProbeError(error: unknown, signal: AbortSignal): DockerUnknownCode {
+    const e = (error ?? {}) as { code?: unknown; serverCode?: unknown; status?: unknown; name?: unknown; message?: unknown };
+    const label = [e.code, e.serverCode, e.name].filter((v): v is string => typeof v === "string").join(" ");
+    if (error instanceof DeadlineError || signal.aborted || e.status === 408 || e.status === 504 || /timeout|timed[ -]?out|ETIMEDOUT|AbortError/i.test(label) || (typeof e.message === "string" && /timed[ -]?out/i.test(e.message))) return "timeout";
+    if (e.code === "unknown_method") return "unsupported-entry";
+    if (e.code === "invalid_output" || e.code === "invalid_response" || e.code === "non_json_result") return "invalid-sample";
+    return "unreachable";
+  }
+  /** One request per machine per cycle, 5 s at most; an answer or the reason there is none. */
+  async function remoteDockerSample(target: DockerTarget, signal: AbortSignal): Promise<DockerSample & { received: boolean }> {
+    const controller = new AbortController();
+    const stop = () => controller.abort();
+    signal.addEventListener("abort", stop, { once: true });
+    try {
+      const probe = await deadline(dockerProbeCall(target.hostId, { profile: target.profile, prefix: target.prefix }, controller.signal), 5000);
+      return { files: probe.files, containers: probe.containers, received: true, unknown: { ...(probe.filesUnknown ? { files: probe.filesUnknown } : {}), ...(probe.containersUnknown ? { containers: probe.containersUnknown } : {}) } };
+    } catch (error) {
+      const code = classifyProbeError(error, controller.signal);
+      return { files: null, containers: null, received: false, unknown: { files: code, containers: code } };
+    } finally { controller.abort(); signal.removeEventListener("abort", stop); }
+  }
+
+  /** One machine's Docker health cycle. The probe runs outside the queue; its answer is applied under it only while the configuration and the machine's entry are the ones the cycle started with. */
+  async function dockerStep(target: DockerTarget, config: typeof native, thresholds: { enter: number; recover: number }, validThresholds: boolean, signal: AbortSignal) {
+    const { hostId } = target;
+    const current = () => native === config && !signal.aborted && (!target.remote || dockerTargets(native).some(other => other.hostId === hostId && other.entry === target.entry));
+    const enabled = target.requested !== "off";
+    if (!enabled && !(initialized && state.hosts[hostId]?.dockerHealth)) return;
+    const start = await serial(async () => {
+      await initialize();
+      const h = state.hosts[hostId];
+      return { idle: !dockerWork(hostId).leases.length, grant: h?.lastDockerLeaseGrant ?? 0, prior: h?.dockerHealth };
+    });
+    if (!enabled) {
+      await serial(async () => {
+        if (current() && state.hosts[hostId]?.dockerHealth) {
+          await transition({ type: "dockerHealth", hostId, event: { mode: "off" }, reason: "Docker health disabled" });
+          clearFailed(hostId);
+        }
+      });
+      return;
+    }
+    const mode = target.requested;
+    const observer = settings.observerThreadId ? await lookup(settings.observerThreadId).catch(() => null) : null;
+    const canHold = start.prior?.mode === "hold" || observer && !observer.archivedAt && !observer.deletedAt && observer.status !== "stopping";
+    const effectiveMode = mode === "hold" && canHold ? "hold" : "observe";
+    const result: DockerSample & { received?: boolean } = target.remote ? await remoteDockerSample(target, signal)
+      : await (runtime.dockerSample ?? dockerSample)(target.socket, target.prefix, runtime.now(), signal);
+    const next = await serial(async () => {
+      if (!current()) return;
+      const h = state.hosts[hostId];
+      const prior = h?.dockerHealth;
+      const live = new Set(dockerWork(hostId).leases.flatMap(lease => [lease.id, ...(lease.uses ?? []).map(use => use.id)]));
+      const lastGrant = h?.lastDockerLeaseGrant ?? 0;
+      const note = mode === "hold" && !canHold ? "Hold requires a reachable observer; observing only" : null;
+      const health = withObservation(evaluateDocker(prior, effectiveMode, result, thresholds.enter, thresholds.recover, live, lastGrant, start.idle && start.grant === lastGrant, runtime.now()),
+        prior, result, result.received ?? true, runtime.now(), note);
+      const reasons = dockerHealthReasons(health);
+      const outcome = note ?? (reasons.length ? effectiveMode === "observe" ? "Would hold" : "Holding new heavy work" : "Sample");
+      const thresholdWarning = validThresholds ? null
+        : `Recovery threshold must be lower than the hold threshold; using ${thresholds.recover}% / ${thresholds.enter}%`;
+      const healthWithWarning = { ...health, thresholdWarning };
+      const reason = thresholdWarning ? `${outcome}. ${thresholdWarning}` : outcome;
+      const observed = health.observed!;
+      await transition({ type: "dockerHealth", hostId, health: healthWithWarning, reason, event: {
+        mode: effectiveMode, files: result.files, reasons, received: observed.received, containers: observed.staleCount,
+        ...(observed.filesUnknown ? { filesUnknown: observed.filesUnknown } : {}), ...(observed.containersUnknown ? { containersUnknown: observed.containersUnknown } : {}),
+      } });
+      return healthWithWarning;
+    });
+    if (next && (next.mode !== "hold" || !dockerHealthReasons(next).length)) clearFailed(hostId);
+    if (next?.mode === "hold" && dockerHealthReasons(next).length) {
+      const notified = await notifyDocker(hostId, next, signal, () => current() && target.requested === "hold");
+      // The Docker Desktop descriptor count exists only on this Mac.
+      const attribution = !target.remote && next.fileTable.active && !start.prior?.fileTable.active
+        ? await (runtime.dockerDesktopDescriptors ?? dockerDesktopDescriptors)(target.socket, signal)
+        : next.vmDescriptors;
+      await serial(async () => {
+        if (!current()) return;
+        await transition({ type: "dockerHealth", hostId, health: { ...notified, vmDescriptors: attribution },
+          ...(notified.delivery !== next.delivery || attribution !== next.vmDescriptors ? {
+            event: { mode: "hold", files: next.files, reasons: dockerHealthReasons(next) },
+            reason: `${notified.delivery}${attribution === null ? "" : ` · Docker Desktop VM: ${attribution} numeric descriptors`}`,
+          } : {}) });
+      });
+    }
+  }
+
+  /** A machine that left remoteHosts or lost its Docker entry gets the same off transition as a disabled one: state, hold and delivery are cleared and the audit records it. */
+  async function dockerSweep(config: typeof native, signal: AbortSignal) {
+    await serial(async () => {
+      if (native !== config || signal.aborted) return;
+      const targets = dockerTargets(config);
+      for (const hostId of Object.keys(state.hosts)) {
+        if (hostId === localHostId || !state.hosts[hostId].dockerHealth || targets.some(target => target.hostId === hostId)) continue;
+        await transition({ type: "dockerHealth", hostId, event: { mode: "off" }, reason: Object.hasOwn(settings.hosts, hostId) ? "Docker health setting removed" : "Machine removed from remoteHosts" });
+        clearFailed(hostId);
+      }
+    });
   }
 
   bb.background.service("docker-health", { async start(signal) {
@@ -740,61 +868,16 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     while (!signal.aborted) {
       try {
         const config = native;
-        const mode = config.dockerHealthMode;
         const enter = config.dockerHealthEnterPct ?? 70, recover = config.dockerHealthRecoverPct ?? 60;
         const validThresholds = recover < enter;
         if (validThresholds) thresholds = { enter, recover };
-        const enabled = mode === "observe" || mode === "hold";
-        if (enabled || initialized && state.hosts[localHostId]?.dockerHealth) {
-          const start = await serial(async () => {
-            await initialize();
-            const h = state.hosts[localHostId];
-            return { idle: !dockerWork().leases.length, grant: h?.lastDockerLeaseGrant ?? 0, prior: h?.dockerHealth };
-          });
-          if (!enabled) {
-            await serial(async () => {
-              if (native === config && state.hosts[localHostId]?.dockerHealth)
-                await transition({ type: "dockerHealth", hostId: localHostId, event: { mode: "off" }, reason: "Docker health disabled" });
-            });
-          } else {
-            const observer = settings.observerThreadId ? await lookup(settings.observerThreadId).catch(() => null) : null;
-            const canHold = start.prior?.mode === "hold" || observer && !observer.archivedAt && !observer.deletedAt && observer.status !== "stopping";
-            const effectiveMode = mode === "hold" && canHold ? "hold" : "observe";
-            const result = await (runtime.dockerSample ?? dockerSample)(config.dockerHealthSocket ?? "", config.dockerHealthTestPrefix ?? "", runtime.now(), signal);
-            const next = await serial(async () => {
-              if (native !== config || signal.aborted) return;
-              const h = state.hosts[localHostId];
-              const prior = h?.dockerHealth;
-              const live = new Set(dockerWork().leases.flatMap(lease => [lease.id, ...(lease.uses ?? []).map(use => use.id)]));
-              const lastGrant = h?.lastDockerLeaseGrant ?? 0;
-              const health = evaluateDocker(prior, effectiveMode, result, thresholds.enter, thresholds.recover, live, lastGrant, start.idle && start.grant === lastGrant);
-              const reasons = dockerHealthReasons(health);
-              const outcome = mode === "hold" && !canHold ? "Hold requires a reachable observer; observing only"
-                : reasons.length ? effectiveMode === "observe" ? "Would hold" : "Holding new heavy work" : "Sample";
-              const thresholdWarning = validThresholds ? null
-                : `Recovery threshold must be lower than the hold threshold; using ${thresholds.recover}% / ${thresholds.enter}%`;
-              const healthWithWarning = { ...health, thresholdWarning };
-              const reason = thresholdWarning ? `${outcome}. ${thresholdWarning}` : outcome;
-              await transition({ type: "dockerHealth", hostId: localHostId, health: healthWithWarning, event: { mode: effectiveMode, files: result.files, reasons }, reason });
-              return healthWithWarning;
-            });
-            if (next && (next.mode !== "hold" || !dockerHealthReasons(next).length)) dockerFailedDelivery.clear();
-            if (next?.mode === "hold" && dockerHealthReasons(next).length) {
-              const notified = await notifyDocker(next, signal);
-              const attribution = next.fileTable.active && !start.prior?.fileTable.active
-                ? await (runtime.dockerDesktopDescriptors ?? dockerDesktopDescriptors)(config.dockerHealthSocket ?? "", signal)
-                : next.vmDescriptors;
-              await serial(async () => {
-                if (native !== config || signal.aborted) return;
-                await transition({ type: "dockerHealth", hostId: localHostId, health: { ...notified, vmDescriptors: attribution },
-                  ...(notified.delivery !== next.delivery || attribution !== next.vmDescriptors ? {
-                    event: { mode: "hold", files: next.files, reasons: dockerHealthReasons(next) },
-                    reason: `${notified.delivery}${attribution === null ? "" : ` · Docker Desktop VM: ${attribution} numeric descriptors`}`,
-                  } : {}) });
-              });
-            }
-          }
+        if (initialized || dockerTargets(config).some(target => target.requested !== "off")) {
+          await serial(initialize);
+          await dockerSweep(config, signal);
         }
+        // Machines in parallel and outside the queue: a slow or unreachable one never delays another's probe.
+        await Promise.all(dockerTargets(config).map(target => dockerStep(target, config, thresholds, validThresholds, signal)
+          .catch(error => { if (!signal.aborted) bb.log.warn(`Slots Docker health ${target.hostId}: ${String(error)}`); })));
       } catch (error) {
         if (!signal.aborted) bb.log.warn(`Slots Docker health: ${String(error)}`);
       }

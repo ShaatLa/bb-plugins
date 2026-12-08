@@ -6,7 +6,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
+import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
@@ -16,6 +16,19 @@ function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
 }
 
 
+/** A docker-health audit event: whether a probe answer arrived, and each signal known or unknown with its code. */
+function dockerAuditParts(d: NonNullable<AuditEvent["dockerHealth"]>) {
+  return [
+    ...(d.received === undefined ? [] : [d.received ? "probe received" : "no probe answer"]),
+    ...(d.files ? [`files ${d.files.used}/${d.files.limit}`] : d.files === null ? [`files unknown${d.filesUnknown ? ` (${d.filesUnknown})` : ""}`] : []),
+    ...(d.containers === undefined ? [] : [d.containers === null ? `containers unknown${d.containersUnknown ? ` (${d.containersUnknown})` : ""}` : d.containers === 0 ? "containers clean" : `${d.containers} old containers`]),
+  ];
+}
+/** The server's per-machine view; an older server's status falls back to the raw health. */
+function dockerLines(view: StatusView, hostId: string) {
+  if (view.dockerHosts) return dockerHostLine(view, hostId) ? [`  ${dockerHostLine(view, hostId)}`] : [];
+  return view.dockerHealth?.[hostId] ? [dockerHealthLine(view.dockerHealth[hostId])] : [];
+}
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
 const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
 /** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
@@ -50,7 +63,7 @@ function humanOutput(method: string, data: unknown): string {
         `${p.pool}${p.hostId !== view.localHostId ? ` · ${view.leaseHosts?.[p.hostId]?.name ?? p.hostId}` : ""}${p.pool === "local-model" ? ` · ${p.device ?? "this Mac"}` : ""} · ${p.leases.length}/${plural(p.capacity, "slot")} held · ${p.queue.length} queued`,
         ...(p.mode ? [`  ${p.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : p.mode.reason === "model-running" ? `Local model running · with model ${p.mode.withModel} · high ${p.mode.high}` : `Model hold over · heavy back to ${p.mode.high}`}`] : []),
         ...(p.presence ? [`  ${presenceText(p.presence)}`] : []),
-        ...(p.pool === "heavy" && view.dockerHealth?.[p.hostId] ? [dockerHealthLine(view.dockerHealth[p.hostId])] : []),
+        ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
       ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : [])].join("\n");
@@ -59,7 +72,7 @@ function humanOutput(method: string, data: unknown): string {
       const { events } = data as { events: AuditEvent[] };
       return events.length ? events.map(e => [new Date(e.at).toISOString(), e.type, e.pool, e.requestId, e.leaseId,
         e.threadId, e.useId, e.port, e.clock ? `clock ${e.clock.result}${e.clock.stepState && e.clock.stepState !== "none" ? ` step ${e.clock.stepState}` : ""}${e.clock.beforeUs ? ` ${e.clock.beforeUs.join("..")}` : ""}${e.clock.afterUs ? ` → ${e.clock.afterUs.join("..")} µs` : e.clock.beforeUs ? " µs" : ""}` : undefined, e.placement ? `${e.placement} ${e.placeReason}${e.avoidable ? " avoidable" : ""}${e.retryOf ? ` retry of ${e.retryOf}` : ""}` : undefined, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
-        e.dockerHealth?.files ? `files ${e.dockerHealth.files.used}/${e.dockerHealth.files.limit}` : e.dockerHealth?.files === null ? "files unknown" : undefined,
+        ...(e.dockerHealth ? [`docker ${e.dockerHealth.mode}${e.hostId ? ` ${e.hostId}` : ""}`, ...dockerAuditParts(e.dockerHealth)] : []),
         e.reason ? line(e.reason) : undefined].filter(v => v !== undefined).join(" · ")).join("\n") : "No events.";
     }
     case "release": case "revoke": {

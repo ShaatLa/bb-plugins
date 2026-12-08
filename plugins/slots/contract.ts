@@ -1,4 +1,4 @@
-import type { DockerHealth } from "./docker-health.js";
+import type { DockerHealth, DockerHostView, DockerUnknownCode } from "./docker-health.js";
 export const SLOTS_CHANGED = "slots.changed";
 
 /** Wire and persistence contract. All times and durations are milliseconds. */
@@ -160,7 +160,8 @@ export interface AuditEvent extends PlacementEvidence {
   setupStep?: SetupStep;
   placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
   clock?: ClockRecord;
-  dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[] };
+  /** `received` is true when a probe answer arrived (its unknown signals are then that host's own), false when none did; absent on mode events. `containers` is the old-container count: 0 is a clean inventory, null unknown. */
+  dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[]; received?: boolean; containers?: number | null; filesUnknown?: DockerUnknownCode; containersUnknown?: DockerUnknownCode };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
@@ -248,6 +249,19 @@ export interface PoolSnapshot {
 export interface PresenceView { away: boolean; idleMinutes: number | null; media?: string[]; extra: number; reason: string }
 /** Panel and CLI line, e.g. `Away 23 min: +2 heavy` or `Present: media playing (audio)`. */
 export const presenceText = (p: PresenceView) => p.away ? `Away ${p.idleMinutes ?? 0} min${p.reason === "display asleep" ? " (display asleep)" : ""}: ${p.extra} more heavy job${p.extra === 1 ? "" : "s"} allowed` : `Present: ${p.reason}`;
+/** Panel and CLI line of one machine's Docker health, e.g. `Docker health · observe · files 13752/491520 · test containers 0 old · would hold: stale-container`. */
+export function dockerHostText(h: DockerHostView): string {
+  const signal = <T,>(value: DockerHostView["files"] | DockerHostView["containers"], known: (v: T) => string) => value.state === "known" ? known(value.value as T) : `unknown (${value.code})`;
+  const mode = h.requested === h.mode || h.requested === "off" ? h.mode : `${h.mode} (${h.requested} requested)`;
+  return ["Docker health", mode,
+    `files ${signal<{ used: number; limit: number }>(h.files, v => `${v.used}/${v.limit}`)}`,
+    `test containers ${signal<number>(h.containers, v => `${v} old`)}`,
+    ...(h.reasons.length ? [`${h.holding ? "holding" : "would hold"}: ${h.reasons.join(", ")}`] : []),
+    ...(h.delivery ? [h.delivery] : []), ...(h.note ? [h.note] : [])].join(" · ");
+}
+/** The machine's Docker health line, once any machine uses the feature (then off machines show too); undefined while it is unused everywhere. */
+export const dockerHostLine = (view: Pick<StatusView, "dockerHosts">, hostId: string) =>
+  view.dockerHosts?.some(h => h.requested !== "off" || h.holding) ? view.dockerHosts.filter(h => h.hostId === hostId).map(dockerHostText)[0] : undefined;
 /** Runs a later local retry replaced; they are left out of every count and of the page. */
 export const voidedRuns = (events: AuditEvent[]) => new Set(events.flatMap(e => e.type === "place" && e.retryOf ? [e.retryOf] : []));
 export interface StatusSnapshot {
@@ -257,6 +271,8 @@ export interface StatusSnapshot {
 }
 /** What the `status` RPC returns: the engine snapshot plus server-resolved display data. */
 export interface StatusView extends StatusSnapshot {
+  /** Docker health of this Mac and every configured machine, each signal known and fresh or explicitly unknown. */
+  dockerHosts?: DockerHostView[];
   /** Thread id -> title for every holder, owner and requester in the snapshot. */
   watcher?: WatchDiagnostics;
   titles: Record<string, string>;

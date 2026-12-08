@@ -160,6 +160,14 @@ Configure `deviceHosts` as `device=host_id` entries to link registered model dev
 
 A queued model blocks new heavy grants on candidate machines while their device slot is free and existing heavy work drains. Once the model starts, heavy work is capped at the with-model capacity. After `modelHoldMinutes` (default 60) from grant, heavy capacity returns to its ordinary value even if the model is still running. Existing leases are never revoked.
 
+### Docker health
+
+`bb slots status --json` lists `dockerHosts`: this Mac and every machine in `remoteHosts`,
+each signal (`files`, `containers`) known or explicitly `unknown` with a reason code. While a
+machine's Docker health holds, new heavy work (queued, targeted or ordinary) waits or goes to
+another machine; leases already granted continue. `unknown` never means healthy, and a reading
+older than two minutes is `expired`.
+
 ### Owner away: extra heavy capacity
 
 Every sampler tick (15 s) Slots probes each machine through its host entry: input idle time (`HIDIdleTime`), whether the display is asleep, and media assertions (`pmset -g assertions`). A machine is away after `awayMinutes` (default 10) without keyboard or mouse input, or with its display asleep, and with no media playing: any `coreaudiod` audio context, a "Playing audio" assertion, or any display-sleep assertion except a headless render's "Capturing". A failed or unparsable probe counts as present.

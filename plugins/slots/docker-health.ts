@@ -1,5 +1,5 @@
 import { execFile } from "node:child_process";
-import { lstat } from "node:fs/promises";
+import { access, constants, lstat } from "node:fs/promises";
 import { homedir, userInfo } from "node:os";
 import { basename, join } from "node:path";
 import { promisify } from "node:util";
@@ -13,12 +13,22 @@ export const DOCKER_HEALTH_REMINDER = 30 * DOCKER_HEALTH_INTERVAL;
 const STALE_AGE = 24 * 60 * DOCKER_HEALTH_INTERVAL;
 const runFile = promisify(execFile);
 
-async function command(file: string, args: string[], signal: AbortSignal, timeout = 2000, maxBuffer = 1024 * 1024) {
+/** Closed set of reasons a signal is unknown; the first eight come from a probe, the last three are derived when a status is built. */
+export const dockerUnknownCodes = ["cli-missing", "socket-missing", "command-failed", "timeout", "unsupported-entry", "unreachable", "unsupported-platform", "invalid-sample", "expired", "disabled", "pending"] as const;
+export type DockerUnknownCode = typeof dockerUnknownCodes[number];
+type Run = { out: string } | { code: DockerUnknownCode };
+
+async function run(file: string, args: string[], signal: AbortSignal, timeout = 2000, maxBuffer = 1024 * 1024): Promise<Run> {
   try {
-    return (await runFile(file, args, { timeout, maxBuffer, signal, encoding: "utf8" })).stdout;
-  } catch {
-    return null;
+    return { out: (await runFile(file, args, { timeout, maxBuffer, signal, encoding: "utf8" })).stdout };
+  } catch (error) {
+    const failure = error as { code?: unknown; killed?: boolean; name?: string };
+    return { code: failure.code === "ENOENT" ? "cli-missing" : (failure.killed && failure.code !== "ERR_CHILD_PROCESS_STDIO_MAXBUFFER") || failure.name === "AbortError" || signal.aborted ? "timeout" : "command-failed" };
   }
+}
+async function command(file: string, args: string[], signal: AbortSignal, timeout = 2000, maxBuffer = 1024 * 1024) {
+  const result = await run(file, args, signal, timeout, maxBuffer);
+  return "out" in result ? result.out : null;
 }
 
 export interface FileTable {
@@ -32,6 +42,8 @@ export interface TestContainer {
 export interface DockerSample {
   files: FileTable | null;
   containers: TestContainer[] | null;
+  /** Why a null signal is null; absent on samples that predate it (read as command-failed). */
+  unknown?: { files?: DockerUnknownCode; containers?: DockerUnknownCode };
 }
 
 export function parseFileTable(output: string | null): FileTable | null {
@@ -53,39 +65,58 @@ function socketKind(socket: string) {
   if (socket.startsWith(colimaPrefix) && /^[A-Za-z0-9_-]+\/docker\.sock$/.test(socket.slice(colimaPrefix.length))) return "colima";
 }
 
-async function containers(socket: string, prefix: string, now: number, signal: AbortSignal): Promise<TestContainer[] | null> {
-  if (!prefix) return [];
-  if (!socketKind(socket) || !(await lstat(socket).catch(() => null))?.isSocket()) return null;
-  const args = ["--host", `unix://${socket}`, "container"];
-  const list = await command("docker", [...args, "ls", "--all", "--no-trunc", "--filter", `name=${prefix}`, "--format", "{{.ID}}"], signal);
-  if (list === null) return null;
-  const ids = list.trim().split("\n").filter(Boolean);
-  if (!ids.length) return [];
-  if (ids.length > 200 || ids.some(id => !/^[0-9a-f]{64}$/.test(id))) return null;
-  const template = '[{{json .Id}},{{json .Name}},{{json .Created}},{{json (index .Config.Labels "bb.slots.lease")}},{{json (index .Config.Labels "bb.slots.use")}}]';
-  const inspect = await command("docker", [...args, "inspect", "--format", template, ...ids], signal);
-  if (!inspect || inspect.trim().split("\n").length !== ids.length) return null;
-  const old: TestContainer[] = [];
-  for (const line of inspect.trim().split("\n")) {
-    let record: unknown;
-    try { record = JSON.parse(line); } catch { return null; }
-    const parsed = containerRecord.safeParse(record);
-    if (!parsed.success) return null;
-    const [id, name, created, lease, use] = parsed.data;
-    const age = now - Date.parse(created);
-    if (!Number.isFinite(age)) return null;
-    if (name.slice(1).startsWith(prefix) && age >= STALE_AGE) old.push({ id, slot: use || lease || null });
-  }
-  return old;
+/** Fixed absolute Docker CLI locations on a remote macOS host; its daemon's PATH is not trusted. */
+export const REMOTE_DOCKER_CLI = ["/opt/homebrew/bin/docker", "/usr/local/bin/docker"] as const;
+async function resolveCli(candidates: readonly string[]) {
+  for (const candidate of candidates) if (!candidate.startsWith("/") || await access(candidate, constants.X_OK).then(() => true, () => false)) return candidate;
+  return null;
 }
 
-export async function dockerSample(socket: string, prefix: string, now: number, signal: AbortSignal): Promise<DockerSample> {
-  if (process.platform !== "darwin") return { files: null, containers: null };
-  const [files, old] = await Promise.all([
-    command("/usr/sbin/sysctl", ["-n", "kern.num_files", "kern.maxfiles"], signal).then(parseFileTable),
-    containers(socket, prefix, now, signal),
+async function containers(socket: string, prefix: string, now: number, signal: AbortSignal, cliCandidates: readonly string[]): Promise<{ list: TestContainer[] } | { code: DockerUnknownCode }> {
+  // No prefix means no inventory was asked for: unknown, never a clean list (so it can neither raise nor clear an incident).
+  if (!prefix) return { code: "disabled" };
+  if (!socketKind(socket) || !(await lstat(socket).catch(() => null))?.isSocket()) return { code: "socket-missing" };
+  const docker = await resolveCli(cliCandidates);
+  if (!docker) return { code: "cli-missing" };
+  const args = ["--host", `unix://${socket}`, "container"];
+  const list = await run(docker, [...args, "ls", "--all", "--no-trunc", "--filter", `name=${prefix}`, "--format", "{{.ID}}"], signal);
+  if (!("out" in list)) return list;
+  const ids = list.out.trim().split("\n").filter(Boolean);
+  if (!ids.length) return { list: [] };
+  if (ids.length > 200 || ids.some(id => !/^[0-9a-f]{64}$/.test(id))) return { code: "invalid-sample" };
+  const template = '[{{json .Id}},{{json .Name}},{{json .Created}},{{json (index .Config.Labels "bb.slots.lease")}},{{json (index .Config.Labels "bb.slots.use")}}]';
+  const inspect = await run(docker, [...args, "inspect", "--format", template, ...ids], signal);
+  if (!("out" in inspect)) return inspect;
+  if (!inspect.out || inspect.out.trim().split("\n").length !== ids.length) return { code: "invalid-sample" };
+  const old: TestContainer[] = [];
+  for (const line of inspect.out.trim().split("\n")) {
+    let record: unknown;
+    try { record = JSON.parse(line); } catch { return { code: "invalid-sample" }; }
+    const parsed = containerRecord.safeParse(record);
+    if (!parsed.success) return { code: "invalid-sample" };
+    const [id, name, created, lease, use] = parsed.data;
+    const age = now - Date.parse(created);
+    if (!Number.isFinite(age)) return { code: "invalid-sample" };
+    if (name.slice(1).startsWith(prefix) && age >= STALE_AGE) old.push({ id, slot: use || lease || null });
+  }
+  return { list: old };
+}
+
+/** `cli` lists Docker CLI candidates in order: a bare name resolves through PATH (the BB server), absolute paths must be executable (remote hosts). */
+export async function dockerSample(socket: string, prefix: string, now: number, signal: AbortSignal, cli: readonly string[] = ["docker"]): Promise<DockerSample> {
+  if (process.platform !== "darwin") return { files: null, containers: null, unknown: { files: "unsupported-platform", containers: "unsupported-platform" } };
+  const [table, inventory] = await Promise.all([
+    run("/usr/sbin/sysctl", ["-n", "kern.num_files", "kern.maxfiles"], signal),
+    containers(socket, prefix, now, signal, cli),
   ]);
-  return { files, containers: old };
+  const files = "out" in table ? parseFileTable(table.out) : null;
+  return {
+    files, containers: "list" in inventory ? inventory.list : null,
+    unknown: {
+      ...(files ? {} : { files: "out" in table ? "invalid-sample" as const : table.code === "cli-missing" ? "command-failed" as const : table.code }),
+      ...("code" in inventory ? { containers: inventory.code } : {}),
+    },
+  };
 }
 
 export async function dockerDesktopDescriptors(socket: string, signal: AbortSignal): Promise<number | null> {
@@ -113,6 +144,17 @@ export async function dockerDesktopDescriptors(socket: string, signal: AbortSign
 }
 
 const reason = z.enum(["file-table", "stale-container"]);
+const unknownCode = z.enum(dockerUnknownCodes);
+/** What the latest probe answer said; `*At` is the last time that signal was known. */
+export const dockerObservedSchema = z.object({
+  at: z.number(),
+  received: z.boolean(),
+  filesAt: z.number().nullable(), filesUnknown: unknownCode.nullable(),
+  containersAt: z.number().nullable(), containersUnknown: unknownCode.nullable(),
+  /** Old test containers in the last known inventory; 0 is a clean inventory, null is unknown. */
+  staleCount: z.number().nullable(),
+});
+export type DockerObserved = z.infer<typeof dockerObservedSchema>;
 const streak = z.object({ bad: z.number(), good: z.number(), active: z.boolean() });
 export const dockerHealthSchema = z.object({
   mode: z.enum(["observe", "hold"]),
@@ -124,6 +166,9 @@ export const dockerHealthSchema = z.object({
   containers: z.array(z.string()),
   vmDescriptors: z.number().nullable(),
   thresholdWarning: z.string().nullable().optional(),
+  /** Why a requested hold runs as observe. */
+  note: z.string().nullable().optional(),
+  observed: dockerObservedSchema.optional(),
   recipients: z.record(z.string(), z.object({ at: z.number(), drained: z.boolean() })),
   drained: z.boolean(),
   delivery: z.enum(["pending", "notified", "partial", "nobody-notified"]),
@@ -154,11 +199,20 @@ export function evaluateDocker(
   liveSlots: ReadonlySet<string>,
   lastGrant: number,
   idleDuringProbe: boolean,
+  now?: number,
 ): DockerHealth {
-  const base: DockerHealth = prior?.mode === mode ? prior : {
+  const start: DockerHealth = prior?.mode === mode ? prior : {
     mode, files: null, fileTable: emptyStreak(), stale: emptyStreak(),
     previousUnlabelled: [], previousGrant: null, containers: [], vmDescriptors: null,
     recipients: {}, drained: false, delivery: "pending",
+  };
+  // A signal not known within two intervals before this sample is expired: its confirmation series (and the unlabelled-container memory) start over, an active incident stays.
+  const expired = (at: number | null | undefined) => now !== undefined && at != null && now - at > 2 * DOCKER_HEALTH_INTERVAL;
+  const filesExpired = expired(start.observed?.filesAt), inventoryExpired = expired(start.observed?.containersAt);
+  const base: DockerHealth = {
+    ...start,
+    ...(filesExpired ? { fileTable: { ...start.fileTable, bad: 0, good: 0 } } : {}),
+    ...(inventoryExpired ? { stale: { ...start.stale, bad: 0, good: 0 }, previousUnlabelled: [], previousGrant: null } : {}),
   };
   const percentage = sample.files ? sample.files.used / sample.files.limit * 100 : null;
   const fileTable = advance(base.fileTable, percentage === null ? "unknown" : percentage >= enter ? "bad" : percentage < recover ? "good" : "unknown");
@@ -182,5 +236,55 @@ export function evaluateDocker(
       : [],
     ...(!fileTable.active ? { vmDescriptors: null } : {}),
     ...(!fileTable.active && !stale.active ? { recipients: {}, drained: false, delivery: "pending" as const } : {}),
+  };
+}
+
+/** Records one probe answer on the evaluated health: per-signal last-known times and unknown codes. */
+export function withObservation(health: DockerHealth, prior: DockerHealth | undefined, sample: DockerSample, received: boolean, at: number, note: string | null): DockerHealth {
+  const before = prior?.observed;
+  const staleCount = sample.containers ? sample.containers.length : null;
+  return {
+    ...health, note,
+    observed: {
+      at, received,
+      filesAt: sample.files ? at : before?.filesAt ?? null, filesUnknown: sample.files ? null : sample.unknown?.files ?? "command-failed",
+      containersAt: sample.containers ? at : before?.containersAt ?? null, containersUnknown: sample.containers ? null : sample.unknown?.containers ?? "command-failed",
+      staleCount,
+    },
+  };
+}
+
+export type DockerSignalView<T> = { state: "known"; value: T; at: number } | { state: "unknown"; code: DockerUnknownCode; lastAt: number | null };
+/** One machine's Docker health as status shows it; every signal is known and fresh or explicitly unknown. */
+export interface DockerHostView {
+  hostId: string; remote: boolean;
+  /** What the operator configured and what runs now (observe while a requested hold lacks an observer). */
+  requested: DockerHealthMode; mode: DockerHealthMode;
+  holding: boolean; reasons: DockerHealthReason[];
+  files: DockerSignalView<FileTable>; containers: DockerSignalView<number>;
+  /** When the latest probe answer was applied; null before the first. */
+  checkedAt: number | null;
+  /** Why a requested hold runs as observe, or a threshold warning; null when there is none. */
+  note: string | null;
+  /** How the hold notice went; null unless holding. */
+  delivery: DockerHealth["delivery"] | null;
+}
+
+export function dockerHostView(hostId: string, remote: boolean, requested: DockerHealthMode, health: DockerHealth | undefined, now: number): DockerHostView {
+  const seen = health?.observed;
+  const fresh = !!seen && now - seen.at <= 2 * DOCKER_HEALTH_INTERVAL;
+  const signal = <T,>(value: T | null, at: number | null | undefined, code: DockerUnknownCode | null | undefined): DockerSignalView<T> => {
+    if (requested === "off" || !health) return { state: "unknown", code: requested === "off" ? "disabled" : "pending", lastAt: null };
+    if (value !== null && at != null && fresh && at === seen!.at) return { state: "known", value, at };
+    return { state: "unknown", code: !seen ? "pending" : !fresh ? "expired" : code ?? "command-failed", lastAt: at ?? null };
+  };
+  const reasons = dockerHealthReasons(health);
+  return {
+    hostId, remote, requested, mode: health?.mode ?? "off",
+    holding: health?.mode === "hold" && reasons.length > 0, reasons,
+    files: signal(health?.files ?? null, seen?.filesAt, seen?.filesUnknown),
+    containers: signal(seen?.staleCount ?? null, seen?.containersAt, seen?.containersUnknown),
+    checkedAt: seen?.at ?? null, note: [health?.note, health?.thresholdWarning].filter(Boolean).join(" · ") || null,
+    delivery: health?.mode === "hold" && reasons.length ? health.delivery : null,
   };
 }

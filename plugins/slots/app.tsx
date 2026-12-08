@@ -7,7 +7,7 @@ import { LoadingSkeleton, Skeleton } from "./components/ui/skeleton";
 import { plural } from "./lib/plural";
 import { cn } from "./lib/utils";
 import type { AuditEvent, Lease, PlaceReason, PlacementSummary, PoolSnapshot, StatusView } from "./contract";
-import { DEFAULT_SETTINGS, presenceText, voidedRuns } from "./contract";
+import { DEFAULT_SETTINGS, dockerHostLine, presenceText, voidedRuns } from "./contract";
 import { SlotsSettings } from "./settings";
 import { useStatus } from "./use-status";
 
@@ -219,6 +219,7 @@ function StatusContent({ view, now }: { view: StatusView; now: number }) {
       </div>
       {pool.pool === "local-model" && pool.queue.length > 0 && (() => { const machine = pool.device ? view.deviceHosts?.[pool.device] : pool.hostId; const heavyPool = view.pools.find(p => p.pool === "heavy" && p.hostId === machine); return heavyPool?.mode?.reason === "model-queued" ? <p className="text-xs text-muted-foreground">Waiting for heavy jobs here to drop to {heavyPool.mode.withModel}</p> : null; })()}
       {pool.presence && <p className="text-xs text-muted-foreground">{presenceText(pool.presence)}</p>}
+      {pool.pool === "heavy" && dockerHostLine(view, pool.hostId) && <p className="text-xs text-muted-foreground">{dockerHostLine(view, pool.hostId)}</p>}
       {pool.mode && <p className="text-xs text-muted-foreground">{pool.mode.reason === "model-queued" ? "No new heavy jobs: local model queued" : pool.mode.reason === "model-running" ? `Local model running · ${pool.leases.length} of ${pool.capacity} (normally ${pool.mode.high})` : `Local model running over ${view.modelHoldMinutes ?? 60} min: back to ${plural(pool.mode.high, "heavy job")}`}</p>}
       {pool.leases.length > 0 && <ul className="divide-y divide-border border-t border-border">{pool.leases.map(lease => {
         const elapsed = Math.max(0, now - lease.grantedAt), over = elapsed > lease.estMs;
