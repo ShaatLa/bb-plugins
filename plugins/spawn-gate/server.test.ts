@@ -744,7 +744,8 @@ it("retains daily A/B totals and admission evidence across scheduled cleanup and
   vi.useFakeTimers({ now: new Date("2026-12-07T08:00:00.000Z") });
   const h = await setup();
   const db = h.database();
-  const addEvent = db.prepare("INSERT INTO gate_experiment_events VALUES (?, ?, 'A', 'TEST-1', 1, 'success', 'thr_child')");
+  const addEvent = db.prepare(`INSERT INTO gate_experiment_events (timestamp, projectId, arm, card, planPartRequested, reason, childThreadId)
+    VALUES (?, ?, 'A', 'TEST-1', 1, 'success', 'thr_child')`);
   // Simulate the existing schema before the projection was introduced.
   db.exec("DROP TRIGGER gate_experiment_daily_insert; DROP TABLE gate_experiment_daily; DELETE FROM gate_metrics_migrations;");
   addEvent.run("2026-11-07T07:59:59.999Z", PROJECT);
@@ -814,4 +815,34 @@ it("resumes a batched retention pass after a failure without replacing its last 
   await vi.advanceTimersByTimeAsync(86_400_000);
   expect(db.prepare("SELECT count(*) AS count FROM gate_refusal_events").get()).toEqual({ count: 0 });
   expect(status()).toMatchObject({ deleted: expect.stringContaining('"gate_refusal_events":1') });
+});
+
+it("writes the staffed success a swallowed write missed, once, at the time the ledger saw the child", async () => {
+  const h = await setup();
+  const db = h.database();
+  const seen = "2026-12-01T10:00:00.000Z";
+  // A child the ledger bound before its event was written: one with a first-seen time, one from before the column existed.
+  const launch = db.prepare(`INSERT INTO active_card_launches_v1
+    (local_id, attempt_id, task_id, bb_project_id, parent_thread_id, role, request_digest, card_key, source_branch, source_commit, phase, child_id, child_at)
+    VALUES (?, ?, 'task_one', ?, 'thr_parent', 'executor', 'digest', 'EXA-1', 'main', ?, 'attached', ?, ?)`);
+  const marker = db.prepare("INSERT INTO gate_staffed_experiment_v1 VALUES (?, ?, ?, 'EXA-1', 1, ?, NULL)");
+  launch.run("staffing:seen", "seen", PROJECT, "a".repeat(40), "thr_seen", seen);
+  launch.run("staffing-v2:old", "old", PROJECT, "a".repeat(40), "thr_old", null);
+  marker.run("staffing:seen", PROJECT, "B", 7);
+  marker.run("staffing-v2:old", PROJECT, "A", null);
+  marker.run("staffing:held", PROJECT, "A", null);
+  const read = () => h.harness.behavior.callRpc("report", { projectId: PROJECT, from: "2026-01-01", to: "2099-01-01", events: true }) as Promise<{
+    experimentEvents?: { timestamp: string; childThreadId: string | null; arm: string; inlineBriefBytes?: number }[];
+    projects: { experimentArms?: unknown[] }[];
+  }>;
+  await h.reload();
+  const report = await read();
+  const events = report.experimentEvents!;
+  expect(events.map(event => [event.childThreadId, event.arm])).toEqual([["thr_old", "A"], ["thr_seen", "B"]]);
+  expect(events.find(event => event.childThreadId === "thr_seen")).toMatchObject({ timestamp: seen, inlineBriefBytes: 7, launchKind: "staffed" });
+  expect(events.find(event => event.childThreadId === "thr_old")!.timestamp).not.toBe(seen);
+  // An attempt with no child is untouched, and a second pass adds nothing.
+  await h.reload();
+  expect((await read()).experimentEvents).toHaveLength(2);
+  expect(h.database().prepare("SELECT attempt_key FROM gate_staffed_experiment_v1 WHERE recordedAt IS NULL").all()).toEqual([{ attempt_key: "staffing:held" }]);
 });

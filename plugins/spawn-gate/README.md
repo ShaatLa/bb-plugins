@@ -215,6 +215,23 @@ and keeps the existing brief. B includes the pinned reference and the
 `--task` routing text. The report groups real starts and refusals by arm
 and whether the flag was supplied. Set the role to `''` to turn assignment off.
 
+Work Board staffing launches in Card mode join the same experiment. A staffed
+launch without `--plan-part` is assigned too and records
+`planPartRequested: false`. Group B keeps the staffed launch's explicit
+boundary and consumers, and replaces only the main task text. Each staffing
+attempt writes at most one event, when its child is confirmed or when a
+refusal is confirmed to have started nothing. Replays, holds and unknown
+outcomes write none. Staffed events carry `launchKind: "staffed"`, and group B
+adds `inlineBriefBytes`. Compare staffed groups on those events alone, and
+mark the start of a run by the UTC time you install this version: events
+before that time belong to the earlier direct-launch pilot. When a window
+starts or ends inside a UTC day, filter the events from `report --events
+--json` by `timestamp` over the exact half-open interval, and check the totals
+by `arm` and `planPartRequested`. Raw events live 30 days, so export them
+after the 14 days end and within 30 days of the run's start. Round that
+deadline down to the start of the first UTC day of the query when the boundary
+days must be complete.
+
 ## Start command and RPC
 
 ```sh
@@ -450,6 +467,9 @@ At startup and once a day, Spawn Gate removes raw report events older than
 days. The plan-part experiment summary uses those daily totals.
 `report --events` includes the individual events still within raw retention.
 `coverageStartedAt` is the original start of metric collection.
+
+The per-attempt group and one-time event key of a staffed launch are kept, so
+a replay after cleanup cannot add its event again.
 
 The same pass removes expired tokens and their token metadata. Thread
 admissions, their experiment arms, and launch and staffing replay records

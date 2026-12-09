@@ -151,7 +151,17 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
-  const ledger = createActiveCardLedger(db);
+  const metrics = await createMetrics(bb, db);
+  const ledger = createActiveCardLedger(db, metrics.recordStaffedSuccess);
+  // A child the ledger bound but whose staffed event never landed (a swallowed write failure) gets it here.
+  const staffedChildren = db.prepare<[], { key: string; childId: string; at: string | null }>(`
+    SELECT m.attempt_key AS key, l.child_id AS childId, l.child_at AS at
+    FROM gate_staffed_experiment_v1 m JOIN active_card_launches_v1 l ON l.local_id = m.attempt_key
+    WHERE m.recordedAt IS NULL AND l.child_id IS NOT NULL ORDER BY m.rowid LIMIT 200`);
+  const recoverStaffedEvents = () => {
+    try { for (const { key, childId, at } of staffedChildren.all()) metrics.recordStaffedSuccess(key, childId, at); }
+    catch { bb.log.warn("Could not recover staffed experiment events"); }
+  };
   const enrollment = createCardEnrollment(db, resolveSource, policy);
   const proofs = createCardProofs(db, ledger);
   const recovery = createActiveCardRecovery(bb, ledger);
@@ -160,7 +170,6 @@ Use the configured workflow. Changing gate settings to get a child started chang
       throw Object.assign(new Error("This method requires Work Board."), { code: "forbidden" });
     }
   };
-  const metrics = await createMetrics(bb, db);
   const admitted = db.prepare("SELECT 1 FROM admissions WHERE thread = ?");
   const remember = db.prepare("INSERT OR IGNORE INTO admissions VALUES (?)");
   const removeToken = db.prepare("DELETE FROM tokens WHERE digest = ?");
@@ -513,6 +522,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
   const recoveryStop = new AbortController();
   let scanning = false;
   async function recoverOutstanding() {
+    recoverStaffedEvents();
     if (scanning || recoveryStop.signal.aborted) return;
     scanning = true;
     try {

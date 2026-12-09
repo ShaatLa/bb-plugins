@@ -4,6 +4,7 @@ import type { createActiveCardLedger } from "./active-card-ledger";
 import { tmpdir } from "node:os";
 import { validateTuple } from "./profiles";
 import { StaffingRefusal } from "./staffing";
+import { StaffingV2Hold } from "./staffing-v2";
 import { staffingArgs, staffingTier, type StaffedLaunch } from "./staffed-launch";
 import { spawn } from "node:child_process";
 import { access, constants, mkdir, mkdtemp, realpath, rm, stat, writeFile } from "node:fs/promises";
@@ -172,7 +173,8 @@ export async function readProcessInstructions(source: ProcessSource, path: strin
   return text;
 }
 
-export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent, recordSelection }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>, builderOwnerNotices?: BuilderOwnerNotices) {
+export function createStart(bb: BbPluginApi, mint: (request: { projectId: string; parentThreadId: string; brief: string; experiment?: ExperimentAssignment; activeCardAttemptId?: string; verifiedCardAdmission?: boolean }) => Promise<{ prompt: string; token: string }>, policy: (id: string) => { method: string; script: string; remote: string; branch: string; machine: string; modelTiers: ModelTiers; templateFile: string; planPartExperimentRole?: string }, revoke: (token: string) => void, { record, recordRoleGrantEvent, recordSelection, assignStaffedExperiment, recordStaffedSuccess, recordStaffedRefusal }: Pick<Awaited<ReturnType<typeof createMetrics>>, "record" | "recordRoleGrantEvent" | "recordSelection">
+    & Partial<Pick<Awaited<ReturnType<typeof createMetrics>>, "assignStaffedExperiment" | "recordStaffedSuccess" | "recordStaffedRefusal">>, resolveSource: ResolveProcessSource, paceThreshold = async () => defaultPaceThreshold, ledger?: ReturnType<typeof createActiveCardLedger>, builderOwnerNotices?: BuilderOwnerNotices) {
   const activeCards = createActiveCards(bb.sdk);
   const controller = new AbortController();
   bb.onDispose(() => controller.abort());
@@ -186,6 +188,9 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
     let tracked = false, enteredMint = false, reason = "request_error";
     let sourceCommit: string | null = null;
     let experiment: ExperimentAssignment | undefined;
+    // The staffed group lives in its own per-attempt journal; the shared record() below only sees direct launches.
+    const staffedKey = staffed && `${staffed.protocol === 2 ? "staffing-v2" : "staffing"}:${staffed.binding.attemptId}`;
+    let attemptId: string | undefined;
     const diagnostics: { stderr: string; exitCode?: number | null } = { stderr: "" };
     const operation = async () => {
       signal.throwIfAborted();
@@ -304,9 +309,15 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             showCard: key => showWorkBoardCard(env, key, signal),
             checkCard: primary ? (card, role, required) => checkCard(card, role, env, required) : undefined,
             showPlanPart: (key, version, part) => readWorkBoard(env, ["plan", "show", key, "--version", String(version), "--section=" + part, "--json"], signal),
-            planPartExperimentRole: staffed ? undefined : rules.planPartExperimentRole,
+            planPartExperimentRole: rules.planPartExperimentRole,
             staffed: staffed ? { brief: staffed.binding.builderInputs.brief, planVersion: staffed.binding.builderInputs.planPart?.planVersion } : undefined,
-            onAssignment: assignment => { experiment = assignment; },
+            onAssignment: assignment => {
+              experiment = assignment;
+              if (staffedKey && !request.dryRun) {
+                const inline = staffed.binding.builderInputs.brief;
+                assignStaffedExperiment?.(staffedKey, request.projectId, assignment, inline === undefined ? 0 : Buffer.byteLength(inline, "utf8"));
+              }
+            },
           });
           card = await render(request.args, true);
           if (staffed && card.tierExplicitlyAllowed) {
@@ -644,7 +655,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       signal.throwIfAborted();
       const common = { projectId: request.projectId, parentThreadId: request.parentThreadId, sourceBranch, sourceCommit,
         ...(host ? { hostId: host.id } : {}), ...(providerPace ? { providerPace } : {}),
-        ...(experiment ? { experimentArm: experiment.arm } : {}) };
+        ...(experiment && !staffed ? { experimentArm: experiment.arm } : {}) };
       const recordMissingRoleGrants = () => {
         if (missingRoleGrants) recordRoleGrantEvent({
           ...missingRoleGrants, projectId: request.projectId, operation: mode, sourceCommit: common.sourceCommit,
@@ -665,7 +676,6 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       signal.throwIfAborted();
       if (staffed?.protocol === 2) await staffed.beforeReserve?.();
       reason = "admission_error";
-      let attemptId: string | undefined;
       let reservationId: string | null = null;
       let wireAttemptId: string | undefined;
       if (ledger && cardScope && refreshCard) {
@@ -730,7 +740,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       const admission = await mint({
         projectId: request.projectId, parentThreadId: request.parentThreadId,
         brief: marker ? `${build.brief}\n\n${marker}` : build.brief,
-        ...(attemptId ? { activeCardAttemptId: attemptId } : {}), ...(experiment ? { experiment } : {}),
+        ...(attemptId ? { activeCardAttemptId: attemptId } : {}), ...(experiment && !staffed ? { experiment } : {}),
         ...(source?.cardAdmissionRequired ? { verifiedCardAdmission: true } : {}),
       }).catch(async error => {
         await settleNoStart("dispatching");
@@ -760,6 +770,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       }
       recordMissingRoleGrants();
       if (attemptId && !ledger?.recordChild(attemptId, threadId)) throw new Error("Could not save active card child");
+      if (staffedKey) recordStaffedSuccess?.(staffedKey, threadId);
       if (confirmedPlacement?.environmentId) {
         const environmentId = confirmedPlacement.environmentId;
         const observed = await Promise.resolve().then(() => bb.sdk.environments.get({ environmentId,
@@ -786,16 +797,24 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
       if (staffed) staffed.hooks.attached(result?.status === "attached");
       return { dryRun: false as const, ...common, threadId, ...(result ? { attachment: result } : {}) };
     };
+    const isHold = (error: unknown) => error instanceof StaffingV2Hold ||
+      (error instanceof StartRefusal && (error.reasonCode.startsWith("project_active_card_") || error.reasonCode === "quota_unavailable" ||
+        ["reason_required", "builder:reason_required"].includes(error.reasonCode)));
+    const startedOrUnknown = () => {
+      const row = attemptId ? ledger?.get(attemptId) : undefined;
+      if (!row) return enteredMint;
+      return row.childId !== null || ["dispatching", "unknown", "child_confirmed", "attached"].includes(row.phase);
+    };
     const next = (queues.get(request.projectId) ?? Promise.resolve()).catch(() => {}).then(operation);
     queues.set(request.projectId, next);
     try {
       const result = await next;
       const pace = result.dryRun ? undefined : result.providerPace;
-      record(request.projectId, mode, "success", pace || experiment ? {
+      record(request.projectId, mode, "success", pace || (experiment && !staffed) ? {
         fallback: pace?.fallback, override: pace?.override,
         ...(!result.dryRun && pace?.notice ? { paceNotice: { ...pace.notice, childThreadId: result.threadId } } : {}),
         paceReadings: pace?.providers.flatMap(({ providerId, sourceKind }) => sourceKind ? [{ providerId, sourceKind }] : []),
-        ...(experiment && !result.dryRun ? { experiment, childThreadId: result.threadId } : {}),
+        ...(experiment && !staffed && !result.dryRun ? { experiment, childThreadId: result.threadId } : {}),
         parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
       } : undefined);
       return result;
@@ -814,8 +833,12 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         record(request.projectId, mode, signal.aborted ? "cancelled" : reason, {
           parentThreadId: request.parentThreadId, sourceCommit, card: builderCard(request.args),
           stderr: firstCode ? JSON.stringify({ reasonCode: firstCode }) : null,
-          ...(experiment && !request.dryRun ? { experiment } : {}),
+          ...(experiment && !staffed && !request.dryRun ? { experiment } : {}),
         });
+        // Only a confirmed no-start counts as a refusal; a hold or an unknown outcome records nothing.
+        if (staffedKey && experiment && !request.dryRun && !signal.aborted && !isHold(error) && !startedOrUnknown()) {
+          recordStaffedRefusal?.(staffedKey, reason);
+        }
       }
       if (authorityRefusal && !enteredMint && !signal.aborted) {
         if (staffed) throw new StaffingRefusal("gate_refused", `${error.reasonCode}: ${error.message}`);

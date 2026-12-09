@@ -258,3 +258,62 @@ it("assigns by canonical task ID and applies B routing only for opted-in plan-pa
     ...options, showCard: async () => '{"ok":false,"error":{"code":"task_not_found"}}',
   })), "invalid_brief_path", "absolute path");
 });
+
+it("assigns a staffed launch by the same rule and keeps its routing in the treatment brief", async () => {
+  const assignments: unknown[] = [];
+  const inline = "Read /tmp/example/evidence.md";
+  const staffedTask = [...base, "--boundary", "Only the reader", "--consumers", "The CLI", "--reason", "Needs depth"];
+  const part = [...staffedTask, "--plan-part", "Build"];
+  const options = (id: string, extra: Partial<CardContext> = {}): Partial<CardContext> => ({
+    planPartExperimentRole: "reader", showCard: async () => planCard(id), showPlanPart,
+    staffed: { brief: inline, planVersion: 3 }, onAssignment: assignment => assignments.push(assignment),
+    readTemplate: async () => template({ ...rules, roles: { ...rules.roles, reader: { ...rules.roles.reader, aboveTiers: ["mid"] } } },
+      body), ...extra,
+  });
+  // Without an experiment role, the staffed brief is the old one.
+  const old = (await buildFromCard(context(part, { ...options("task_a"), planPartExperimentRole: undefined, onAssignment: undefined }))).build.brief;
+  const a = (await buildFromCard(context(part, options("task_b")))).build.brief;
+  expect(a).toBe(old);
+  expect(a).toContain("## Task\nRead /tmp/example/evidence.md");
+  expect(a).toContain("bb work-board plan show EXA-1 --version 3 --section 'Build'");
+  const b = (await buildFromCard(context(part, options("task_a")))).build.brief;
+  expect(b).toContain("## Task\n## Approved plan part\nRead this approved plan section before starting:\n    bb work-board plan show EXA-1 --version 3 --section 'Build'\n\n## Routing\nRead the change");
+  expect(b).not.toContain(inline);
+  expect(b).toContain("## Boundary\nOnly the reader");
+  expect(b).toContain("Needs depth");
+  expect(b).toContain("Read your role: /srv/process/docs/roles/reader.md");
+  expect(assignments).toEqual([
+    { arm: "A", card: "EXA-1", planPartRequested: true }, { arm: "B", card: "EXA-1", planPartRequested: true },
+  ]);
+  // A staffed launch with no plan part is assigned and keeps the same brief in both groups.
+  const plain = (await buildFromCard(context(staffedTask, { ...options("task_a"), planPartExperimentRole: undefined, staffed: { brief: inline } }))).build.brief;
+  for (const id of ["task_a", "task_b"]) {
+    expect((await buildFromCard(context(staffedTask, { ...options(id), staffed: { brief: inline } }))).build.brief).toBe(plain);
+  }
+  expect(assignments.slice(2)).toEqual([
+    { arm: "B", card: "EXA-1", planPartRequested: false }, { arm: "A", card: "EXA-1", planPartRequested: false },
+  ]);
+  // A card without an approved plan, or another role, is not assigned.
+  await buildFromCard(context(staffedTask, options("task_a", { staffed: { brief: inline }, showCard: async () => planCard("task_a", { state: "draft", version: 1, approvedVersion: null }) })));
+  await buildFromCard(context([...staffedTask.slice(0, 3), "executor", ...staffedTask.slice(4)], options("task_a")));
+  expect(assignments).toHaveLength(4);
+});
+
+it("checks taskRoles against the original staffed text in both groups", async () => {
+  const marker = "review PR 12";
+  // The task-role rule names reader, so the launching role is lead.
+  const argsFor = (task: string) => ["--card", "EXA-1", "--role", "lead", "--tier", "mid", "--effort", "medium", "--task", task, "--plan-part", "Build"];
+  const part = argsFor("Read the change");
+  const run = (id: string, staffed: CardContext["staffed"], task = "Read the change") => buildFromCard(context(
+    argsFor(task), { planPartExperimentRole: "lead", showCard: async () => planCard(id), showPlanPart, staffed }));
+  for (const id of ["task_a", "task_b"]) {
+    // The marker only in the inline brief, or only in the task, is refused whichever group applies.
+    await refusal(run(id, { brief: marker, planVersion: 3 }), "role_required", "--role reader");
+    await refusal(run(id, { brief: undefined, planVersion: 3 }, marker), "role_required", "--role reader");
+    expect((await run(id, { brief: "Read the change", planVersion: 3 })).build.brief).toContain("Read the change");
+  }
+  // Plan text is never part of the check: a marker in the plan part does not refuse B.
+  const marked = async (key: string, version: number, section: string) => (await showPlanPart(key, version, section)).replace("Private", marker);
+  expect((await buildFromCard(context(part, { planPartExperimentRole: "lead", showCard: async () => planCard("task_a"), showPlanPart: marked,
+    staffed: { brief: "Read the change", planVersion: 3 } }))).build.brief).toContain("## Routing");
+});

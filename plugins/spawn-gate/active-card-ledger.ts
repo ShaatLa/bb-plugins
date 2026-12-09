@@ -38,20 +38,30 @@ export interface ActiveCardRecord {
   childId: string | null;
   dispatchAt: string | null;
   marker: string | null;
+  /** When this process first recorded the child; null for rows written before the column existed. */
+  childAt: string | null;
 }
 
-export function createActiveCardLedger(db: Database) {
+/**
+ * `onChild` runs in the same transaction as the child binding, with the time the ledger first saw the child.
+ * It must be idempotent and never block the ledger: a failure leaves the child bound, and the caller's
+ * recovery pass over `childEvidence` writes whatever the callback missed.
+ */
+export function createActiveCardLedger(db: Database, onChild: (localId: string, childId: string, at: string | null) => void = () => {}) {
   db.exec(`CREATE TABLE IF NOT EXISTS active_card_launches_v1 (
     local_id TEXT PRIMARY KEY, attempt_id TEXT NOT NULL, task_id TEXT NOT NULL, bb_project_id TEXT NOT NULL,
     parent_thread_id TEXT NOT NULL, role TEXT NOT NULL, work_board_launch_id TEXT UNIQUE,
     request_digest TEXT NOT NULL, card_key TEXT NOT NULL, source_branch TEXT NOT NULL, source_commit TEXT NOT NULL, phase TEXT NOT NULL, reservation_id TEXT UNIQUE, token_digest TEXT UNIQUE,
     child_id TEXT, dispatch_at TEXT, marker TEXT
   );`);
+  if (!db.prepare<[], { name: string }>("PRAGMA table_info(active_card_launches_v1)").all().some(column => column.name === "child_at")) {
+    db.exec("ALTER TABLE active_card_launches_v1 ADD COLUMN child_at TEXT");
+  }
   const select = `SELECT local_id AS localId, attempt_id AS attemptId, task_id AS taskId,
     bb_project_id AS bbProjectId, parent_thread_id AS parentThreadId, role,
     work_board_launch_id AS workBoardLaunchId, request_digest AS requestDigest, card_key AS cardKey, source_branch AS sourceBranch, source_commit AS sourceCommit,
     phase, reservation_id AS reservationId,
-    token_digest AS tokenDigest, child_id AS childId, dispatch_at AS dispatchAt, marker FROM active_card_launches_v1`;
+    token_digest AS tokenDigest, child_id AS childId, dispatch_at AS dispatchAt, marker, child_at AS childAt FROM active_card_launches_v1`;
   const get = db.prepare<[string], ActiveCardRecord>(`${select} WHERE local_id = ?`);
   const insert = db.prepare(`INSERT OR IGNORE INTO active_card_launches_v1
     (local_id, attempt_id, task_id, bb_project_id, parent_thread_id, role, work_board_launch_id,
@@ -76,9 +86,18 @@ export function createActiveCardLedger(db: Database) {
     WHERE local_id = ? AND phase IN ('off', 'reserved')`);
   const token = db.prepare(`UPDATE active_card_launches_v1 SET token_digest = ?
     WHERE local_id = ? AND phase = 'dispatching' AND token_digest IS NULL`);
-  const child = db.prepare(`UPDATE active_card_launches_v1 SET phase = 'child_confirmed', child_id = ?
+  const child = db.prepare(`UPDATE active_card_launches_v1 SET phase = 'child_confirmed', child_id = ?,
+      child_at = COALESCE(child_at, ?)
     WHERE local_id = ? AND phase IN ('dispatching', 'unknown', 'child_confirmed')
       AND (child_id IS NULL OR child_id = ?)`);
+  const notify = (localId: string, childId: string) => {
+    try { onChild(localId, childId, get.get(localId)?.childAt ?? null); } catch { /* Telemetry never blocks a launch. */ }
+  };
+  const bindChild = db.transaction((localId: string, childId: string) => {
+    const changed = child.run(childId, new Date().toISOString(), localId, childId).changes === 1;
+    if (changed) notify(localId, childId);
+    return changed;
+  });
   const unknown = db.prepare(`UPDATE active_card_launches_v1 SET phase = 'unknown'
     WHERE local_id = ? AND phase = 'dispatching'`);
   const byToken = db.prepare<[string], ActiveCardRecord>(`${select} WHERE token_digest = ?`);
@@ -107,7 +126,8 @@ export function createActiveCardLedger(db: Database) {
     },
     consume: (digest: string, threadId: string) => {
       const row = byToken.get(digest);
-      if (row && !child.run(threadId, row.localId, threadId).changes && row.childId !== threadId) {
+      if (!row) return;
+      if (!bindChild(row.localId, threadId) && row.childId !== threadId) {
         throw new Error("Active card dispatch is bound to another child or already released");
       }
     },
@@ -117,7 +137,7 @@ export function createActiveCardLedger(db: Database) {
         source.sourceBranch, source.sourceCommit, localId).changes === 1,
     claimDispatch: (attemptId: string, dispatchAt: string, marker: string) => claim.run(dispatchAt, marker, attemptId).changes === 1,
     recordToken: (attemptId: string, digest: string) => token.run(digest, attemptId).changes === 1,
-    recordChild: (attemptId: string, childId: string) => child.run(childId, attemptId, childId).changes === 1,
+    recordChild: (attemptId: string, childId: string) => bindChild(attemptId, childId),
     markUnknown: (attemptId: string) => unknown.run(attemptId).changes === 1,
   };
 }

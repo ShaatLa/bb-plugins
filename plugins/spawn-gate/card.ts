@@ -202,6 +202,7 @@ export async function buildFromCard(context: CardContext) {
     }
   }
   const treatment = arm === "B" && args.planPart !== undefined;
+  const direct = treatment && !context.staffed;
   const roleRules = { ...own(rules.roles, "*"), ...own(rules.roles, args.role) };
   const { providerId } = resolveTier(context.tiers, args.tier);
   if (roleRules.tiers && !roleRules.tiers.includes(args.tier) && !roleRules.tiers.includes(`${args.tier}:${args.effort}`)) {
@@ -242,7 +243,8 @@ export async function buildFromCard(context: CardContext) {
   const values: Record<string, string> = {
     card: args.card, role: args.role, tier: args.tier, Tier: args.tier[0].toUpperCase() + args.tier.slice(1), tierLevel: above ? "above" : "default",
     effort: args.effort, parent: context.parentThreadId, task: planTask ?? task,
-    consumers: treatment ? "" : args.consumers, boundary: treatment ? "" : args.boundary, reason: treatment ? "" : args.reason,
+    // A staffed B launch keeps its explicit routing fields: the claim binds them to the card.
+    consumers: direct ? "" : args.consumers, boundary: direct ? "" : args.boundary, reason: direct ? "" : args.reason,
     // shortcut: Done is the status id "done"; read the project's done role if a project renames it.
     dependencies: blockers.length ? blockers.map(item => `- ${item.key}: ${item.status}${item.status === "done" ? "" : " (not done: this work waits on it)"}`).join("\n") : "none",
     roleFile, processRoot: context.processRoot,
@@ -254,7 +256,8 @@ export async function buildFromCard(context: CardContext) {
   const title = fill(rules.title, { ...values, task: args.task.split("\n", 1)[0] }).replace(/\s+/g, " ").trim().slice(0, 200);
   const rendered = renderBrief(body, values);
   const extra = planTask ?? reference;
-  const brief = arm !== "A" && extra && !rendered.includes(extra)
+  // A staffed A launch keeps the reference it always carried; the suppression applies to direct launches only.
+  const brief = (arm !== "A" || context.staffed) && extra && !rendered.includes(extra)
     ? rendered.trimEnd() + "\n\n" + extra + "\n"
     : rendered;
   const permission = args.permissionMode ?? provider?.permissionMode;

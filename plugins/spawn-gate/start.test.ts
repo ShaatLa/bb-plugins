@@ -12,6 +12,10 @@ import { type ProcessSource, type ResolveProcessSource } from "./process-source"
 import { builderEnvironment, createStart, startV2 } from "./start";
 import { registerWorkBoardOwnerTool } from "./work-board-owners";
 import type { StaffedLaunch } from "./staffed-launch";
+import { createStaffing, StaffingRefusal } from "./staffing";
+import { createStaffingV2 } from "./staffing-v2";
+import { bindingV2 } from "./staffing-v2-wire";
+import { createQuotaHoldNotices } from "./quota-hold-notices";
 import { workBoardBuilderPath } from "./work-board";
 import { createBuilderOwnerNotices } from "./work-board-owner-notices";
 
@@ -60,13 +64,13 @@ async function fixture(resolveSource: ResolveProcessSource = async () => null, e
   const policy = { method: "script", script: "builder.py", remote: "", branch: "", machine: "", modelTiers: {} as Record<string, string>, templateFile: "" };
   const revoke = vi.fn();
   const metrics = await createMetrics(bb, bb.storage.database());
-  const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database()) : undefined;
+  const ledger = enforceActiveCards ? createActiveCardLedger(bb.storage.database(), metrics.recordStaffedSuccess) : undefined;
   const builderNotices = createBuilderOwnerNotices(bb, bb.storage.database(), () => "thr_owner");
   const start = createStart(scoped, mint, () => policy, revoke, metrics, resolveSource, undefined, ledger, builderNotices);
   registerGateCli(scoped, { start, report: metrics.report, configGet: vi.fn(), configSet: vi.fn(), readInstructions: vi.fn() });
   const request = { projectId: "proj_example", parentThreadId: "thr_parent", args: [] };
   const v2 = (overrides: Partial<Parameters<typeof start>[0]> = {}) => startV2(start, { ...request, ...overrides });
-  return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, builderNotices, report: metrics.report };
+  return { root, repo, git, write, first, start, v2, request, mint, spawn, revoke, policy, bb, harness, builderNotices, ledger, report: metrics.report };
 }
 it("loads the verified commit from a real process clone even after its checkout moves", async () => {
   let source: ProcessSource | null = null;
@@ -2043,4 +2047,220 @@ it("refuses an enrolled Script launch without a declared card before mint", asyn
   }
   expect(f.mint).not.toHaveBeenCalled();
   expect(f.spawn).not.toHaveBeenCalled();
+});
+
+// The A/B task IDs: task_a falls in group B and task_b in group A.
+async function staffedExperiment(taskId: "task_a" | "task_b", inline = "Read /tmp/example/évidence.md") {
+  const f = await recapFixture("card", { quotaLimits: { codex: 95 }, requireCardParentRole: true }, true, true,
+    "{task}\n\n## Boundary\n{boundary}\n\n## Consumers\n{consumers}");
+  const card = { ...f.card, task: { ...f.card.task, id: taskId } };
+  await f.setCard(card);
+  f.harness.sdk.stub("system.config", async () => ({ primaryHostId: "host_example" }));
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "account-pool", enabled: true }, { id: "work-board", enabled: true }] }));
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({
+    id: f.request.parentThreadId, projectId: f.request.projectId, environmentId: "env_example", parentThreadId: "thr_ancestor",
+  }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId: "host_example" }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  const primary = { providerId: "codex", modelId: "example-model", effort: "medium" };
+  f.harness.sdk.stub("providers.models", async () => ({
+    models: [{ id: primary.modelId, reasoningDiscovery: "known", supportedReasoningEfforts: [{ reasoningEffort: "medium" }] }],
+  }));
+  const state = { reserve: "off" as "off" | "held", spawnFails: false, claim: undefined as unknown };
+  f.harness.sdk.stub("plugins.callRpc", async ({ pluginId, method, input }: { pluginId: string; method: string; input: { key?: string; attemptId?: string } }) => {
+    if (pluginId === "account-pool") return { routing: { codex: true, claude: true }, parent: null, accepting: false, accounts: [] };
+    if (method === "listTaskThreads") return { taskThreads: [{ taskId: card.task.id, threadId: f.request.parentThreadId, role: "lead", historicalLead: false }] };
+    if (input?.key === "manager") return { projectId: card.project.id, values: { manager: null } };
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "staffing.claim.get.v1" || method === "staffing.claim.get.v2") return state.claim;
+    if (method === "staffing.capabilities.v2") return { protocol: 2, methods: ["staffing.claim.get.v2"] };
+    if (method === "activeCards.inspect.v1") return { taskId: card.task.id, workBoardProjectId: card.project.id,
+      bbProjectId: f.request.projectId, status: "ok", limit: null, occupied: 0, revision: 0, verified: true, admission: "off" };
+    if (method === "activeCards.reserve.v1") return state.reserve === "held"
+      ? { status: "held", reasonCode: "project_active_card_limit", message: "Full.", retryable: true, occupied: 1, limit: 1 }
+      : { status: "off", attemptId: input.attemptId, taskId: card.task.id, workBoardProjectId: card.project.id, bbProjectId: f.request.projectId, revision: 0 };
+    if (method === "taskThreadsAttach") return { threadId: "thr_child" };
+    throw new Error("Plugin unavailable");
+  });
+  const spawn = f.spawn;
+  spawn.mockImplementation(async () => {
+    if (state.spawnFails) throw new Error("transport lost");
+    return makeThreadResponse({ id: "thr_child" });
+  });
+  const hooks = { beforeAdmission: vi.fn(async (_launch: unknown) => {}), child: vi.fn(), attached: vi.fn() };
+  const binding = (attemptId: string, extra: Record<string, unknown> = {}) => ({
+    attemptId, projectId: f.request.projectId, taskId: card.task.id, roundId: "round_example", roundRevision: 1,
+    role: "executor" as const, parentThreadId: f.request.parentThreadId, kind: "automatic" as const, profileKey: "standard",
+    builderInputs: { task: "Build the change", brief: inline, boundary: "Only the example", consumers: "The CLI",
+      planPart: { selector: "Build", planVersion: 3 }, ...extra },
+  });
+  const launch = (attemptId: string, extra: Record<string, unknown> = {}, override: Partial<StaffedLaunch> = {}): StaffedLaunch =>
+    ({ binding: binding(attemptId, extra), selected: { revision: "catalog-example", primary, equivalents: [] }, hooks, ...override }) as StaffedLaunch;
+  const events = async () => (await f.report({ events: true })).experimentEvents ?? [];
+  const markers = () => f.bb.storage.database().prepare("SELECT attempt_key, recordedAt FROM gate_staffed_experiment_v1").all();
+  return { ...f, card, state, hooks, binding, launch, events, markers, primary };
+}
+
+it.each([
+  { taskId: "task_a" as const, arm: "B" as const, part: true },
+  { taskId: "task_b" as const, arm: "A" as const, part: true },
+  { taskId: "task_a" as const, arm: "B" as const, part: false },
+  { taskId: "task_b" as const, arm: "A" as const, part: false },
+])("assigns a staffed launch to $arm (plan part: $part) and records exactly one event once its child is confirmed", async ({ taskId, arm, part }) => {
+  const f = await staffedExperiment(taskId);
+  const extra = part ? {} : { planPart: undefined };
+  const launch = f.launch("attempt_example", extra);
+  // Holds before admission start nothing, however often they repeat.
+  f.state.reserve = "held";
+  for (let attempt = 0; attempt < 3; attempt++) {
+    await expect(f.start(f.request, undefined, true, launch)).rejects.toMatchObject({ reasonCode: "project_active_card_limit" });
+  }
+  expect(await f.events()).toEqual([]);
+  expect(f.markers()).toEqual([{ attempt_key: "staffing:attempt_example", recordedAt: null }]);
+  f.state.reserve = "off";
+  await expect(f.start(f.request, undefined, true, launch)).resolves.toMatchObject({ threadId: "thr_child" });
+  const inlineBytes = Buffer.byteLength("Read /tmp/example/évidence.md");
+  expect(inlineBytes).toBeGreaterThan("Read /tmp/example/évidence.md".length);
+  expect(await f.events()).toEqual([{
+    timestamp: expect.any(String), projectId: f.request.projectId, arm, card: "EXA-1", planPartRequested: part, reason: "success",
+    childThreadId: "thr_child", launchKind: "staffed", ...(arm === "B" ? { inlineBriefBytes: inlineBytes } : {}),
+  }]);
+  // A repeat finds the child and records nothing more.
+  await expect(f.start(f.request, undefined, true, launch)).rejects.toThrow("already has a child");
+  expect(await f.events()).toHaveLength(1);
+  expect(f.spawn).toHaveBeenCalledOnce();
+  const { brief, experiment } = f.mint.mock.calls[0][0] as { brief: string; experiment?: unknown };
+  expect(experiment).toBeUndefined();
+  const treated = arm === "B" && part;
+  expect(brief.includes("## Routing\nBuild the change")).toBe(treated);
+  expect(brief.includes("Read /tmp/example/évidence.md")).toBe(!treated);
+  expect(brief).toContain("## Boundary\nOnly the example");
+  expect(brief).toContain("## Consumers\nThe CLI");
+  expect(brief.includes("plan show EXA-1 --version 3 --section 'Build'")).toBe(part);
+  const report = await f.report({ events: true });
+  expect(report.projects[0].experimentArms).toEqual([{ arm, planPartRequested: part, starts: 1, refusals: 0 }]);
+});
+
+it("keeps the group-A staffed brief identical to the brief of a launch outside the experiment", async () => {
+  const f = await staffedExperiment("task_b");
+  const dry = () => f.start({ ...f.request, dryRun: true }, undefined, true, f.launch("attempt_dry"));
+  const inside = await dry();
+  Object.assign(f.policy, { planPartExperimentRole: "" });
+  const outside = await dry();
+  expect(inside.dryRun && outside.dryRun && inside.build.brief).toBe(outside.dryRun && outside.build.brief);
+  expect(await f.events()).toEqual([]);
+  expect(f.markers()).toEqual([]);
+});
+
+it("records a confirmed no-start refusal once and counts it in the group totals", async () => {
+  const f = await staffedExperiment("task_a");
+  f.hooks.beforeAdmission.mockRejectedValue(new StaffingRefusal("stale_claim", "The claim changed."));
+  await expect(f.start(f.request, undefined, true, f.launch("attempt_refused"))).rejects.toMatchObject({ code: "stale_claim" });
+  expect(await f.events()).toEqual([expect.objectContaining({
+    arm: "B", reason: "admission_error", childThreadId: null, launchKind: "staffed", inlineBriefBytes: expect.any(Number),
+  })]);
+  expect(f.mint).not.toHaveBeenCalled();
+  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "B", planPartRequested: true, starts: 0, refusals: 1 }]);
+});
+
+it("counts a launch whose reply was lost and an unknown launch found later, each once", async () => {
+  const f = await staffedExperiment("task_b");
+  f.hooks.child.mockImplementation(() => { throw new Error("reply lost"); });
+  await expect(f.start(f.request, undefined, true, f.launch("attempt_lost"))).rejects.toThrow("reply lost");
+  expect(await f.events()).toEqual([expect.objectContaining({ reason: "success", childThreadId: "thr_child", arm: "A" })]);
+  // Its attachment is still pending; settle it so the same card can launch again.
+  expect(f.ledger!.transition("staffing:attempt_lost", "child_confirmed", "attached")).toBe(true);
+  f.state.spawnFails = true;
+  const unknown = f.launch("attempt_unknown");
+  await expect(f.start(f.request, undefined, true, unknown)).rejects.toThrow("transport lost");
+  expect(await f.events()).toHaveLength(1);
+  // Reconciliation later confirms the child: the one event appears, and confirming again adds nothing.
+  expect(f.ledger!.recordChild("staffing:attempt_unknown", "thr_found")).toBe(true);
+  expect(f.ledger!.recordChild("staffing:attempt_unknown", "thr_found")).toBe(true);
+  expect((await f.events()).map(event => event.childThreadId)).toEqual(["thr_found", "thr_child"]);
+  // A replay of the old attempt after the release keeps its group and writes no second row.
+  f.bb.storage.database().exec("DELETE FROM gate_experiment_events");
+  f.ledger!.recordChild("staffing:attempt_unknown", "thr_found");
+  expect(await f.events()).toEqual([]);
+  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "A", planPartRequested: true, starts: 2, refusals: 0 }]);
+});
+
+it("separates staffed events from direct launches that share a day", async () => {
+  const f = await staffedExperiment("task_a");
+  await f.start(f.request, undefined, true, f.launch("attempt_mixed"));
+  await f.start({ ...f.request, args: f.argsFor("executor", true) });
+  const events = await f.events();
+  expect(events.map(event => [event.launchKind, event.inlineBriefBytes])).toEqual([[undefined, undefined], ["staffed", expect.any(Number)]]);
+  expect(events.filter(event => event.launchKind === "staffed")).toHaveLength(1);
+  expect((await f.report({})).projects[0].experimentArms).toEqual([{ arm: "B", planPartRequested: true, starts: 2, refusals: 0 }]);
+  expect(f.mint.mock.calls[1][0]).toMatchObject({ experiment: { arm: "B", card: "EXA-1", planPartRequested: true } });
+});
+
+const workBoardCaller = () => ({
+  experimental_caller: { kind: "plugin" as const, pluginId: "work-board" },
+  experimental_signal: new AbortController().signal,
+});
+
+it("records one staffed event through the real v1 handler across a hold, a repeat and a restart", async () => {
+  const f = await staffedExperiment("task_a");
+  const db = f.bb.storage.database();
+  const launch = f.launch("attempt_v1");
+  f.state.claim = { status: "ready", binding: launch.binding };
+  const open = () => createStaffing(f.bb, db, async (binding, hooks, signal) => {
+    await f.start(f.request, signal, true, { binding, hooks, selected: launch.selected } as StaffedLaunch);
+  });
+  const input = { attemptId: "attempt_v1" };
+  f.state.reserve = "held";
+  const held = await open().start("automatic", input, workBoardCaller());
+  expect(held).toMatchObject({ status: "held", reasonCode: "project_active_card_limit" });
+  expect(await f.events()).toEqual([]);
+  f.state.reserve = "off";
+  const started = await open().start("automatic", input, workBoardCaller());
+  expect(started).toMatchObject({ status: "started", threadId: "thr_child" });
+  expect(await open().start("automatic", input, workBoardCaller())).toEqual(started);
+  expect(await f.events()).toEqual([expect.objectContaining({ arm: "B", reason: "success", childThreadId: "thr_child", launchKind: "staffed" })]);
+  expect(f.spawn).toHaveBeenCalledOnce();
+});
+
+it("records one staffed event through the real v2 handler, including a lost response and a restart", async () => {
+  const f = await staffedExperiment("task_b");
+  const db = f.bb.storage.database();
+  const launch = f.launch("attempt_v2");
+  const { profileKey: _unused, ...fields } = launch.binding as typeof launch.binding & { profileKey: string };
+  const claim = bindingV2.parse({ ...fields, kind: "automatic", selection: { strength: "strong", effort: "high" } });
+  f.state.claim = { status: "ready", binding: claim };
+  let loseReply = true;
+  const open = () => createStaffingV2(f.bb, db, async (binding, hooks, signal) => {
+    await f.start(f.request, signal, true, {
+      protocol: 2, binding, tier: "standard", selected: launch.selected,
+      hooks: {
+        async beforeAdmission(result, placement) {
+          await hooks.beforeAdmission({ actual: { ...result.actual, familyKey: null }, catalogRevision: null,
+            selectionReason: "Test", expectedHostId: placement?.hostId, expectedEnvironmentId: placement?.environmentId });
+        },
+        child: (threadId, placement) => hooks.child({ threadId, hostId: placement?.hostId ?? null, environmentId: placement?.environmentId ?? null }),
+        attached: confirmed => hooks.attached(confirmed ? "confirmed" : "unconfirmed"),
+      },
+    } as StaffedLaunch);
+    if (loseReply) throw new Error("reply lost");
+  }, createQuotaHoldNotices(f.bb, db), () => true, () => false);
+  const input = { attemptId: "attempt_v2" };
+  const first = await open().start("automatic", input, workBoardCaller());
+  expect(first).toMatchObject({ status: "started", threadId: "thr_child" });
+  loseReply = false;
+  expect(await open().start("automatic", input, workBoardCaller())).toEqual(first);
+  expect(await open().outcome(input, workBoardCaller())).toEqual(first);
+  expect(await f.events()).toEqual([expect.objectContaining({ arm: "A", reason: "success", childThreadId: "thr_child", launchKind: "staffed" })]);
+  expect(f.spawn).toHaveBeenCalledOnce();
+});
+
+it("keeps a bound child and its first-seen time when the staffed event write fails", async () => {
+  const f = await staffedExperiment("task_b");
+  const db = f.bb.storage.database();
+  db.exec("CREATE TRIGGER fail_staffed_event BEFORE INSERT ON gate_experiment_events BEGIN SELECT RAISE(ABORT, 'fixture failure'); END");
+  await expect(f.start(f.request, undefined, true, f.launch("attempt_swallowed"))).resolves.toMatchObject({ threadId: "thr_child" });
+  expect(await f.events()).toEqual([]);
+  expect(f.ledger!.get("staffing:attempt_swallowed")).toMatchObject({ childId: "thr_child", childAt: expect.any(String) });
+  expect(f.markers()).toEqual([{ attempt_key: "staffing:attempt_swallowed", recordedAt: null }]);
+  // The server's recovery pass writes the missing event from this row (see the server test).
 });

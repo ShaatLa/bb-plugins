@@ -391,6 +391,49 @@ A successful start has `reason: "success"` and its child's thread ID.
 Failures after assignment have a reason and a null child ID. Dry runs and
 refusals before assignment are excluded from the experiment counts and events.
 
+#### Staffed launches in the experiment
+
+Automatic and emergency Work Board staffing launches (v1 and v2) in Card mode
+join the experiment by the same rule: the exact `planPartExperimentRole`, a
+confirmed card and a current approved plan. The group never depends on the
+provider variant or on how many times one attempt is replayed. A staffed
+launch without a plan part still gets a group, with `planPartRequested: false`
+and the same brief in both groups.
+
+- A keeps the staffed brief byte for byte, including the appended reference
+  to the selected plan part.
+- B replaces the main task text with the pinned plan reference and the bound
+  task under `Routing`, like a direct B launch. Unlike a direct B launch it
+  keeps the explicit `boundary`, `consumers` and above-default reason in
+  their fields, and the role grants, title and environment. The inline
+  brief the claim carries is not repeated. Boundaries that exist only inside
+  that inline text are not carried over.
+- The `taskRoles` check reads the claim's task and inline brief (the task
+  when there is no brief) before any replacement, so both groups are checked
+  on the same text. Plan text is never part of the check.
+
+The group is saved per staffing attempt before the launch is sent and is not
+recomputed on a replay. Each attempt writes at most one event, under a key
+tied to that attempt:
+
+- one `success` event with the child's ID when the child is confirmed, whether
+  the reply reached the sender, a restart intervened or reconciliation found
+  the child later;
+- one event with the refusal reason and a null child ID after a confirmed
+  refusal that started nothing;
+- no event for dry runs, for holds before admission (however often they
+  repeat) or for an outcome that is still unknown.
+
+Attempts already dispatched before this behavior existed get no group
+afterwards.
+
+Events of staffed launches carry `launchKind: "staffed"`. Each staffed B event
+also carries `inlineBriefBytes`, the UTF-8 length of the claim's inline brief
+(0 when there was none); the text itself is never stored. Direct launches and
+older events have neither field. To compare groups of staffed launches only,
+select events with `launchKind == "staffed"`; `experimentArms` stays the
+shared daily total of every launch.
+
 | reasonCode | retryable | When |
 | --- | --- | --- |
 | `invalid_builder_config` | false | No Project Instructions source, no `templateFile` or no model tiers |
