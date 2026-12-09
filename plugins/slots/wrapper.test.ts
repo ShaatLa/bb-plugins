@@ -38,6 +38,9 @@ const TRACK_COMMAND = `if [ -n "$SLOTS_TEST_PRELUDE" ]; then
       fi
     fi
     `;
+/** Shell for a fake `terminal run`, after its `--` is shifted off: the nonce and the upload path of the runner arguments, past the loader's own (`sh -c LOADER sh rc pc rsum psum <rc + pc chunks>`). */
+const NONCE_ARG = '$(shift $((8 + $5 + $6)); echo "$5")';
+const UPLOAD_ARG = '$(shift $((8 + $5 + $6)); echo "$4")';
 function launch(args: string[], opts: SpawnOptions = {}) {
   const reg = join(tmpdir(), `slots-fixture-${process.pid}-${++regSeq}.reg`); dirs.push(reg);
   const child = spawn("sh", args, { ...opts, detached: true, env: { ...(opts.env ?? process.env), SLOTS_TEST_REG: reg, SLOTS_TEST_PRELUDE: REGISTER_SELF } });
@@ -311,7 +314,7 @@ case "$1 $2" in
   "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;;
   "slots run") echo "${REG_ID} host_local" ;;
   "file write") cat >/dev/null ;;
-  "terminal run") shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift; shift 8; echo "slots-run setup-failed $1"; echo "Terminal $id exited with code 69."; exit 69 ;;
+  "terminal run") shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift; echo "slots-run setup-failed ${NONCE_ARG}"; echo "Terminal $id exited with code 69."; exit 69 ;;
 esac
 `);
   const result = await w.run("echo retried");
@@ -490,7 +493,7 @@ case "$1 $2" in
   "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;;
   "file write") cat >/dev/null ;;
   "terminal run") shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift
-    shift 8; echo "slots-run setup-failed $1"; echo "Terminal $id exited with code 69."; exit 69 ;;
+    echo "slots-run setup-failed ${NONCE_ARG}"; echo "Terminal $id exited with code 69."; exit 69 ;;
 esac
 `);
   const setupFailed = await run("echo retried");
@@ -641,10 +644,22 @@ case "$1 $2" in
       fi
       [ "$1" = --id ] && id=$2; shift
     done; shift
-    if [ -n "$TARGET_SCROLL" ]; then printf 'slots-run setup-failed %s%s\\n' "$9" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" > "$LOG.target-scroll"; exit 69; fi
-    if [ -n "$TARGET_DIRECT" ]; then printf 'slots-run setup-failed %s%s\\nTerminal %s exited with code 69.\\n' "$9" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" "$id"; exit 69; fi
+    # The BB Terminal boundary: an argument over 10000 characters or a command over 256 elements is refused with an HTTP 400 before anything starts.
+    if [ "$#" -gt 256 ]; then echo "Error: HTTP 400: too many arguments" >&2; exit 1; fi
+    shape_max=0
+    for a; do len=$(printf %s "$a" | wc -c | tr -d ' '); [ "$len" -le "$shape_max" ] || shape_max=$len; done
+    echo "$# $shape_max" >> "$LOG.shape"
+    if [ -n "$TERMINAL_REFUSE" ]; then echo "Error: HTTP 400: refused" >&2; exit 1; fi
+    if [ "$shape_max" -gt 10000 ]; then echo "Error: HTTP 400: argument is longer than 10000 characters" >&2; exit 1; fi
+    if [ -n "$TAMPER" ]; then
+      n=$#; i=0
+      for a; do i=$((i + 1)); if [ "$i" -eq 9 ]; then if [ "$TAMPER" = short ]; then a=\${a%?}; else a=X$a; fi; fi; set -- "$@" "$a"; done
+      shift "$n"
+    fi
+    if [ -n "$TARGET_SCROLL" ]; then printf 'slots-run setup-failed %s%s\\n' "${NONCE_ARG}" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" > "$LOG.target-scroll"; exit 69; fi
+    if [ -n "$TARGET_DIRECT" ]; then printf 'slots-run setup-failed %s%s\\nTerminal %s exited with code 69.\\n' "${NONCE_ARG}" "\${TARGET_SCROLL_STEP:+ $TARGET_SCROLL_STEP}" "$id"; exit 69; fi
     if [ -n "$FORGE" ]; then
-      r=\${8%.b64}.ret; n=$9; [ "$FORGE_META" != nonce ] || n=wrong
+      u=${UPLOAD_ARG}; r=\${u%.b64}.ret; n=${NONCE_ARG}; [ "$FORGE_META" != nonce ] || n=wrong
       if [ "$FORGE_META" != none ]; then
         [ "$FORGE" = - ] || cp "$FORGE" "$r.1"
         d=0; [ -z "$FORGE_DEL" ] || { cp "$FORGE_DEL" "$r.del"; d=1; }
@@ -2424,4 +2439,99 @@ it("keeps the copy while an orphan of the command holds the lock after the runne
     await sleep(300);
     expect(await cleanInput("use-1", w.home)).toBe("removed");
   } finally { try { process.kill(Number((await readFile(pidFile, "utf8")).trim()), "SIGKILL"); } catch { /* already gone */ } }
+});
+
+// --- BB Terminal refuses an argument over 10000 characters and a command over 256 elements, so RUNNER and PL travel as bounded chunks ---
+const slotsRunSource = () => readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+/** The text of a single-quoted shell variable of slots-run.sh (RUNNER, PL), final newline included. */
+const embeddedScript = async (name: string) => {
+  const found = new RegExp(`^${name}='([\\s\\S]*?\\n)'$`, "m").exec(await slotsRunSource());
+  if (!found) throw new Error(`${name} not found in slots-run.sh`);
+  return found[1];
+};
+const terminalShapes = async (w: Awaited<ReturnType<typeof world>>) => (await readFile(join(w.dir, "log.shape"), "utf8").catch(() => "")).split("\n").filter(Boolean).map(line => { const [count, longest] = line.split(" ").map(Number); return { count, longest }; });
+const terminalArgs = (w: Awaited<ReturnType<typeof world>>, script: string, ...rest: string[]) =>
+  [join(import.meta.dirname, "slots-run.sh"), "--anywhere", "--est", "1m", "--job", "t", "--", "sh", "-c", script, "sh", ...rest];
+const lines = (log: string, start: string) => log.split("\n").filter(line => line.startsWith(start));
+
+it("sends every terminal argument under 9000 bytes and rebuilds RUNNER and PL byte for byte", async () => {
+  const [runner, pl] = [await embeddedScript("RUNNER"), await embeddedScript("PL")];
+  expect(runner.endsWith("\n")).toBe(true); expect(pl.endsWith("\n")).toBe(true);
+  const w = await world();
+  // The runner is started as `sh -c <text> sh <key> ... <PL>`: this shim on PATH keeps its text and its PL argument, then runs the real shell.
+  await writeFile(join(w.bin, "sh"), `#!/bin/sh\nif [ "$1" = -c ]; then case $2 in *"cleanup_mirror()"*) printf %s "$2" > "$SHIM_OUT.runner"; printf %s "\${10}" > "$SHIM_OUT.pl" ;; esac; fi\nexec /bin/sh "$@"\n`);
+  await chmod(join(w.bin, "sh"), 0o755);
+  const result = await runSh(terminalArgs(w, "echo ran; exit 3"), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ SHIM_OUT: join(w.dir, "shim") }) });
+  expect(result.status, result.stderr).toBe(3); expect(result.stdout).toBe("ran\n");
+  expect(await readFile(join(w.dir, "shim.runner"), "utf8")).toBe(runner);
+  expect(await readFile(join(w.dir, "shim.pl"), "utf8")).toBe(pl);
+  const shapes = await terminalShapes(w);
+  expect(shapes).toHaveLength(1);
+  expect(shapes[0].longest).toBeLessThan(9000); expect(shapes[0].count).toBeLessThanOrEqual(256);
+});
+
+it("keeps command arguments separate and exact, including empty ones, newlines and shell metacharacters, and returns status and files", async () => {
+  const w = await world();
+  const awkward = ["", "two\nlines", "$(touch pwned) ; | & * ? \\ ' \" `x`", "-n", " spaced  out ", "x".repeat(8000)];
+  const script = 'printf "%s\\n" "$#"; for a; do printf "<%s>\\n" "$a"; done; echo changed > edit.txt; exit 7';
+  const result = await runSh(terminalArgs(w, script, ...awkward), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env() });
+  expect(result.status, result.stderr).toBe(7);
+  expect(result.stdout).toBe([`${awkward.length}`, ...awkward.map(a => `<${a}>`)].join("\n") + "\n");
+  expect(await w.read("edit.txt")).toBe("changed\n");
+  expect(await exists(join(w.repo, "pwned"))).toBe(false);
+  expect((await terminalShapes(w))[0].longest).toBeLessThan(9000 + 1000); // the 8000-byte argument is the longest
+});
+
+it("starts a Git run with a carried input through the chunked runner", async () => {
+  const w = await inputWorld();
+  const file = await w.put("data/a.txt", "carried\n");
+  const result = await w.run([file], ["sh", "-c", 'cat "$1"; printf "<%s>" "$2"', "sh", file, ""]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout.trimEnd()).toBe("carried\n<>");
+  const shapes = await terminalShapes(w);
+  expect(shapes).toHaveLength(1);
+  expect(shapes[0].longest).toBeLessThan(9000); expect(shapes[0].count).toBeLessThanOrEqual(256);
+});
+
+it.each(["flip", "short"])("never runs a partial runner (%s) and ends with the nonce marker, so the run is retried here", async tamper => {
+  const w = await world();
+  const result = await runSh(terminalArgs(w, "echo ran-here"), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ TAMPER: tamper }) });
+  expect(result.status, result.stderr).toBe(0);
+  // The refusal and the nonce marker come back as the remote output, then the command runs here, once.
+  expect(result.stdout).toMatch(/^slots-run: (could not rebuild the runner script|the runner script did not arrive intact)\nslots-run setup-failed [a-z0-9]{24}\nran-here\n$/);
+  expect(result.stderr).toContain("remote setup failed before the command started; retrying locally");
+  expect(await exists(join(w.home, ".bb-slots"))).toBe(false); // RUNNER never started on the other machine
+  const log = await w.log();
+  expect(lines(log, "terminal run ")).toHaveLength(1); expect(log).toContain("--place local --why setup-failed --retry-of use-1");
+});
+
+const tooBig = [["one argument over 10000 bytes", ["x".repeat(10001)]], ["more arguments than a terminal command may hold", Array.from({ length: 240 }, (_, i) => `a${i}`)]] as const;
+it.each(tooBig)("retries locally before any file is copied or terminal started for %s", async (_label, extra) => {
+  const w = await world();
+  const result = await runSh(terminalArgs(w, 'echo "ran-here $#"', ...extra), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env() });
+  expect(result.status, result.stderr).toBe(0); expect(result.stdout).toBe(`ran-here ${extra.length}\n`);
+  expect(result.stderr).toMatch(/slots-run: (command argument \d+ has 10001 bytes, over the 10000 the terminal on host_example|the command has \d+ arguments; with the runner it would be \d+ elements, over the 256 the terminal on host_example)/);
+  expect(result.stderr).toContain("remote setup failed before the command started; retrying locally");
+  const log = await w.log();
+  expect(log).not.toMatch(/terminal run|file write/);
+  expect(log).toContain("--place local --why setup-failed --retry-of use-1");
+});
+
+it.each(tooBig)("stops on an explicit target host before any file is copied or terminal started for %s", async (_label, extra) => {
+  const w = await world();
+  const [script, , ...rest] = terminalArgs(w, "echo must-not-run", ...extra);
+  const result = await runSh([script, "--target-host", "host_example", ...rest], { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ TARGET_GRANT: targetGrant() }) });
+  expect(result.status).toBe(69); expect(result.stdout).toBe("");
+  expect(result.stderr).toContain("remote setup failed; stopping on target host_example");
+  expect(await w.log()).not.toMatch(/terminal run|file write/);
+});
+
+it("keeps an ambiguous refusal of the BB Terminal call as before: one call, status 69, no new attempt", async () => {
+  const w = await world();
+  const result = await runSh(terminalArgs(w, "echo must-not-run"), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ TERMINAL_REFUSE: "1" }) });
+  expect(result.status).toBe(69); expect(result.stdout).not.toContain("must-not-run");
+  expect(result.stderr).toContain("failed to start or lost its machine");
+  const log = await w.log();
+  expect(lines(log, "terminal run ")).toHaveLength(1);
+  expect(log).not.toContain("--place local");
 });

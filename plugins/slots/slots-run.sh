@@ -438,6 +438,43 @@ printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\ninput=%s\n" "
 [ "$dirty" = 0 ] && printf %s "$hash" >"$m.hash"
 exit "$rc"
 '
+# BB Terminal rejects an argument over 10000 characters and a command over 256 elements, and RUNNER and PL together are longer than one argument.
+# So both travel as base64 chunks of at most CHUNK_CHARS characters (a multiple of 4), and this short loader puts them back, checks them against
+# their SHA-1 and runs RUNNER with the same arguments as before, PL included, in the same process. Its arguments are
+# <runner chunk count> <PL chunk count> <RUNNER sha1> <PL sha1> <chunks...> <the RUNNER arguments without PL...>. It holds no single quote.
+# Nothing partial is ever run: any failure ends with the setup-failed marker of the nonce, which the wrapper retries locally.
+LOADER='
+rc=$1 pc=$2 rsum=$3 psum=$4; shift 4
+n=$((rc + pc)) nonce= i=0
+for a; do i=$((i + 1)); [ "$i" -ne "$((n + 5))" ] || nonce=$a; done
+bad() { echo "slots-run: $1" >&2; [ -z "$nonce" ] || echo "slots-run setup-failed $nonce"; exit 69; }
+[ "$#" -ge "$((n + 6))" ] || bad "the runner arguments are incomplete"
+rb= pb= i=0
+for a; do
+  i=$((i + 1))
+  if [ "$i" -le "$rc" ]; then rb=$rb$a; elif [ "$i" -le "$n" ]; then pb=$pb$a; else break; fi
+done
+shift "$n"
+# The trailing x keeps the final newlines through the command substitution.
+runner=$(printf %s "$rb" | base64 -d && echo x) || bad "could not rebuild the runner script"
+runner=${runner%x}
+pl=$(printf %s "$pb" | base64 -d && echo x) || bad "could not rebuild the helper script"
+pl=${pl%x}
+[ "$(printf %s "$runner" | shasum | cut -c1-40)" = "$rsum" ] || bad "the runner script did not arrive intact"
+[ "$(printf %s "$pl" | shasum | cut -c1-40)" = "$psum" ] || bad "the helper script did not arrive intact"
+key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6; shift 6
+exec sh -c "$runner" sh "$key" "$rel" "$hash" "$upload" "$nonce" "$retmax" "$pl" "$@"
+'
+CHUNK_CHARS=8000
+TERMINAL_ARG_MAX=10000
+TERMINAL_ARGS_MAX=256
+# pack_script <text>: sets packed_chunks (the base64 of the text, one chunk per line), packed_count and packed_sum (its SHA-1).
+pack_script() {
+  packed_sum=$(printf %s "$1" | shasum | cut -c1-40)
+  packed_chunks=$(printf %s "$1" | base64 | tr -d '\n\r' | fold -w "$CHUNK_CHARS")
+  packed_count=$(printf '%s\n' "$packed_chunks" | wc -l | tr -d ' ')
+  [ -n "$packed_sum" ] && [ -n "$packed_chunks" ] && [ "${packed_count:-0}" -gt 0 ]
+}
 # Validate user selections before acquire, then copy only the same regular files into a private staging tree.
 INCLUDE_JS='
 const fs = require("node:fs"), path = require("node:path");
@@ -1383,6 +1420,27 @@ CLOCK_PROBE
   return 1
 }
 
+# terminal_command_fits <chunk count> <command arguments...>: the command line BB Terminal gets is sh -c LOADER sh, 4 loader arguments, the chunks,
+# 13 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
+terminal_command_fits() {
+  chunk_total=$1; shift
+  elements=$((4 + 4 + chunk_total + 13 + $#))
+  if [ "$elements" -gt "$TERMINAL_ARGS_MAX" ]; then
+    echo "slots-run: the command has $# arguments; with the runner it would be $elements elements, over the $TERMINAL_ARGS_MAX the terminal on $host accepts" >&2
+    return 1
+  fi
+  fit_index=0
+  for fit_arg; do
+    fit_index=$((fit_index + 1))
+    fit_size=$(printf %s "$fit_arg" | wc -c | tr -d ' ')
+    if [ "$fit_size" -gt "$TERMINAL_ARG_MAX" ]; then
+      echo "slots-run: command argument $fit_index has $fit_size bytes, over the $TERMINAL_ARG_MAX the terminal on $host accepts" >&2
+      return 1
+    fi
+  done
+  return 0
+}
+
 remote_exec() {
   root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "slots-run: the lease is on $host, but this directory is not in a git worktree" >&2; return 69; }
   here=$(pwd -P)
@@ -1416,7 +1474,24 @@ remote_exec() {
       echo "slots-run: could not stage the declared --input ($late)" >&2; setup_step=input-stage; retry=1; return 69
     fi
     input_carry=1
+    # The command sees the copy's folder in place of each declared path it named; the placeholder is expanded on the other machine.
+    idx=0 n=$#
+    while [ "$idx" -lt "$n" ]; do
+      idx=$((idx + 1)); a=$1; shift
+      [ ! -f "$dir/argrw-$idx" ] || a=$(cat "$dir/argrw-$idx")
+      set -- "$@" "$a"
+    done
   fi
+  # BB Terminal would refuse this command with an HTTP 400 after the files were already copied: decide here, before anything is written on the other machine.
+  if ! pack_script "$RUNNER"; then
+    echo "slots-run: could not pack the runner script for $host" >&2; setup_step=archive; retry=1; return 69
+  fi
+  runner_chunks=$packed_chunks runner_count=$packed_count runner_sum=$packed_sum
+  if ! pack_script "$PL"; then
+    echo "slots-run: could not pack the helper script for $host" >&2; setup_step=archive; retry=1; return 69
+  fi
+  pl_chunks=$packed_chunks pl_count=$packed_count pl_sum=$packed_sum
+  if ! terminal_command_fits $((runner_count + pl_count)) "$@"; then retry=1; return 69; fi
   (cd "$root" && git ls-files -z -o -i --exclude-standard) >"$dir/ignored" 2>/dev/null || : >"$dir/ignored"
   # What each returnable path looks like now; a returned file overwrites only a local copy that still matches this.
   node -e "$BASE_JS" "$root" "$dir/files" "$dir/ignored" "$dir/base.json" "${SLOTS_RUN_BASELINE_MAX:-536870912}" "$dir/include-stage" "$dir/include-files" 2>/dev/null || rm -f "$dir/base.json"
@@ -1464,15 +1539,8 @@ remote_exec() {
   if [ -n "$input_carry" ]; then
     iuse=$use ilease=$lease
     echo "slots-run: carrying ${input_files:-0} read-only input file(s), ${input_bytes:-0} bytes, to ${name:-$host}; writes to the copy are not returned, so write results in the worktree; the copy is removed after the run" >&2
-    # The command sees the copy's folder in place of each declared path it named; the placeholder is expanded on the other machine.
-    idx=0 n=$#
-    while [ "$idx" -lt "$n" ]; do
-      idx=$((idx + 1)); a=$1; shift
-      [ ! -f "$dir/argrw-$idx" ] || a=$(cat "$dir/argrw-$idx")
-      set -- "$@" "$a"
-    done
   fi
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$RUNNER" sh "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$PL" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
   code=$?
   if [ -n "$interrupted" ]; then bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"; return 130; fi
   # bb prints no status line for exit 0: the captured output is the result, no terminal lookup.
