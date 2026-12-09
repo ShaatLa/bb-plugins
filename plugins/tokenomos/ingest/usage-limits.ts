@@ -22,6 +22,14 @@ export type LimitAccount = {
   sourceScopes?: ScopedSource[];
 };
 export type Source = { pluginId: string; resourceId: string };
+export type Reading = Pick<LimitAccount, 'status' | 'message' | 'observedAt' | 'windows'>;
+/** The account with another reading of it: its route metadata (sources, scopes, host, label) stays, and it is no longer stale. */
+export const withReading = (account: LimitAccount, reading: Reading): LimitAccount => {
+  const { stale: _stale, ...base } = account;
+  return { ...base, status: reading.status, message: reading.message, observedAt: reading.observedAt, windows: reading.windows };
+};
+/** Both accounts are reported by the same sources, in the same scopes. */
+export const sameSources = (a: LimitAccount, b: LimitAccount) => JSON.stringify([a.source, a.sources, a.sourceScopes]) === JSON.stringify([b.source, b.sources, b.sourceScopes]);
 type ScopedSource = Source & { scope: { kind: 'shared' } | { kind: 'host'; hostId: string } | null };
 export type CallRpc = (pluginId: string, method: string, input: unknown, signal: AbortSignal) => Promise<unknown>;
 export type Discover = (method: string) => Promise<{ pluginId: string }[]>;
@@ -166,19 +174,45 @@ export function createLimitCollector(discover: Discover, callRpc: CallRpc, selfI
     }
     return out;
   };
-  return Object.assign(collect, { state: (): CollectorState => ({ good: [...lastGood], keys: [...knownKeys] }) });
+  /**
+   * One source's reading of an account, asked afresh (`refresh: true`). Returns the account with that reading only when
+   * it is a newer successful one than the one held; anything else (failure, unchanged reading) is null and changes nothing.
+   */
+  const refresh = async (account: LimitAccount, signal: AbortSignal, now = Date.now()): Promise<LimitAccount | null> => {
+    const { source, accountId } = account;
+    if (!source || !accountId) return null;
+    const got = resourceSchema.parse(await callRpc(source.pluginId, GET, { resourceId: source.resourceId, refresh: true }, signal));
+    // The account is the one the source reports now, by the rules a collection uses (reported key, else the key known
+    // for the resource, else the resource itself). A resource reassigned or reauthenticated in flight is not this account.
+    const resource = `${source.pluginId}\0${source.resourceId}`;
+    if (`${account.providerId}\0${got.accountKey ?? knownKeys.get(resource) ?? resource}` !== accountId) return null;
+    const last = lastGood.get(accountId)?.account;
+    if (last && !sameSources(last, account)) return null;
+    const held = Math.max(account.observedAt ?? -Infinity, last?.observedAt ?? -Infinity);
+    if (got.usage.status !== 'ok' || typeof got.observedAt !== 'number' || !Number.isFinite(got.observedAt) || got.observedAt <= held) return null;
+    const plan = source.pluginId !== POOL && got.usage.planLabel ? got.usage.planLabel : account.plan;
+    const full = withMissing(accountId, { ...withReading(account, { status: 'ok', message: got.usage.message ?? null, observedAt: got.observedAt, windows: windowsOf(got.usage) }),
+      plan, planId: got.usage.plan?.id ?? account.planId, multiplier: got.usage.plan?.multiplier ?? account.multiplier }, now);
+    lastGood.set(accountId, { at: now, account: full });
+    return full;
+  };
+  return Object.assign(collect, { state: (): CollectorState => ({ good: [...lastGood], keys: [...knownKeys] }), refresh });
+}
+
+function windowsOf(u: z.infer<typeof resourceSchema>['usage']): LimitWindow[] {
+  return (u.windows ?? []).map((w, i) => {
+    const resetsAt = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
+    // Sources lowercase a model family after the separator ("Weekly · fable"); names are capitalized as bb writes them.
+    const label = w.label.replace(/(^|· )(\p{Ll})/gu, (_, sep: string, c: string) => sep + c.toUpperCase());
+    return { id: w.id ?? `${i}:${label}`, label, kind: w.kind ?? 'custom', usedPercent: w.usedPercent, resetsAt: Number.isFinite(resetsAt) ? resetsAt : null, model: w.model ?? null };
+  });
 }
 
 function toAccount(r: z.infer<typeof listSchema>['resources'][number], got: z.infer<typeof resourceSchema>): LimitAccount {
   const u = got.usage;
   return {
     providerId: r.providerId, label: r.label, host: hostOf(r), plan: u.planLabel ?? null, planId: u.plan?.id ?? null, multiplier: u.plan?.multiplier ?? null, status: u.status, message: u.message ?? null, observedAt: got.observedAt ?? null,
-    windows: (u.windows ?? []).map((w, i) => {
-      const resetsAt = w.resetsAt ? Date.parse(w.resetsAt) : NaN;
-      // Sources lowercase a model family after the separator ("Weekly · fable"); names are capitalized as bb writes them.
-      const label = w.label.replace(/(^|· )(\p{Ll})/gu, (_, sep: string, c: string) => sep + c.toUpperCase());
-      return { id: w.id ?? `${i}:${label}`, label, kind: w.kind ?? 'custom', usedPercent: w.usedPercent, resetsAt: Number.isFinite(resetsAt) ? resetsAt : null, model: w.model ?? null };
-    }),
+    windows: windowsOf(u),
   };
 }
 

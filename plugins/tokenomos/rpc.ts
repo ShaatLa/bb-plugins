@@ -1,7 +1,7 @@
 import { experimental_PluginRpcRefusal, type BbPluginApi, type JsonValue, type PluginBbSdk, type PluginRpcHandlers } from '@get-bb/plugin-sdk';
 import { z } from 'zod';
 import type { Database } from 'better-sqlite3';
-import { rpcContract } from './contract.js';
+import { rpcContract, type limitsGetInput } from './contract.js';
 import { parseOverrides, type Overrides } from './pricing/price.js';
 import * as read from './store/read.js';
 import { watchlist, wakeCost } from './store/context';
@@ -9,8 +9,9 @@ import { prune } from './store/prune.js';
 import { REFERENCE_MODELS, SETTINGS, type SettingKey } from './settings.js';
 import { resolveModel } from './pricing/price.js';
 import { blendedPace, DEFAULT_HEAVY_MODELS, exactSpend, historyComplete, parseHeavy, previousPace, RECENT, recentRate, track, windowLength, windowPace, windowUsage, type Tracked } from './store/limits.js';
-import { createLimitCollector, windowKey, type CollectorState, type LimitAccount } from './ingest/usage-limits.js';
-import { quotaRoom } from './ingest/quota-room.js';
+import { createLimitCollector, sameSources, windowKey, withReading, type CollectorState, type LimitAccount } from './ingest/usage-limits.js';
+import { readPool, scoreRoom } from './ingest/quota-room.js';
+import { createForcedReads } from './ingest/room-refresh.js';
 
 export type Settings = { rawRetentionDays: number; rollupRetentionDays: number; referenceModel: string; includeOutsideBb: boolean; priceOverrides: string; contextWatchTokens?:number; heavyModels?: string; heavyTargetPercent?: number; language?: string };
 export type SettingsHandle = { get(): Promise<Settings>; experimental_set(values: Partial<Settings>): Promise<unknown> };
@@ -77,8 +78,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
   const refreshLimits = () => limitPending ??= Promise.all([collectLimitsNow(), refreshMachines()]).then(([accounts]) => {
     if (!db.open) return; // A background refresh can finish after the plugin database closes.
     const had = limitCache !== undefined;
-    limitCache = { at: Date.now(), accounts };
-    trackReadings(accounts, limitCache.at);
+    // A collection that started before a targeted read can finish after it: the newer reading stays, on the collection's own route data.
+    const held = new Map((limitCache?.accounts ?? []).map(a => [a.accountId, a]));
+    limitCache = { at: Date.now(), accounts: accounts.map(a => { const h = held.get(a.accountId); return h && !h.stale && h.observedAt !== null && h.observedAt > (a.observedAt ?? -Infinity) && h.source?.pluginId === a.source?.pluginId && h.source?.resourceId === a.source?.resourceId ? withReading(a, h) : a; }) };
+    trackReadings(limitCache.accounts, limitCache.at);
     if (accounts.length) save(LAST_LIMITS, { ...limitCache, ...collectLimitsNow.state() });
     if (had) bb.rpc.experimental_invalidate(['usage']);
   }, () => { limitCache ??= { at: Date.now(), accounts: [] }; }).finally(() => { limitPending = undefined; });
@@ -112,14 +115,60 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
     const saved = savedModels()?.filter(m => resolveModel(m.model));
     return saved?.length ? saved : REFERENCE_MODELS.map(model => ({ model, label: model, provider: null }));
   };
+  // A room query asks for a score now: stale or just-reset numbers get one bounded chance to be replaced before it
+  // is answered. The whole path, route read included, has this long; what is still unproven is unknown.
+  const ROOM_BUDGET_MS = 2_000, READ_TIMEOUT_MS = 8_000;
+  const until = async <T>(p: Promise<T>, ms: number) => {
+    let timer: unknown;
+    try { return await Promise.race([p, new Promise<undefined>(resolve => { timer = setTimeout(resolve, Math.max(0, ms)); })]); } finally { clearTimeout(timer as number); }
+  };
+  // A newer reading of one account enters the cache as a new snapshot, onto the account as the cache holds it now:
+  // an older or equal reading never replaces it, and neither does one read from sources the account no longer has.
+  const applyReading = (asked: LimitAccount, fresh: LimitAccount) => {
+    if (!db.open || !limitCache) return;
+    const held = limitCache.accounts.find(a => a.accountId === fresh.accountId);
+    if (!held || !sameSources(held, asked) || held.observedAt !== null && held.observedAt >= (fresh.observedAt ?? -Infinity) && !held.stale) return;
+    const merged = withReading(held, fresh);
+    limitCache = { at: limitCache.at, accounts: limitCache.accounts.map(a => a === held ? merged : a) };
+    trackReadings([merged], Date.now());
+    save(LAST_LIMITS, { ...limitCache, ...collectLimitsNow.state() });
+    bb.rpc.experimental_invalidate(['usage']);
+  };
+  const forcedRead = createForcedReads(async account => {
+    const fresh = await collectLimitsNow.refresh(account, AbortSignal.timeout(READ_TIMEOUT_MS));
+    if (fresh) applyReading(account, fresh);
+  });
+  const roomSnapshot = async (hostId: string, queries: NonNullable<z.infer<typeof limitsGetInput>['roomFor']>, start: number) => {
+    const deadline = start + ROOM_BUDGET_MS;
+    await until(machinesKnown ??= refreshMachines(), deadline - Date.now());
+    // As for any reader, a snapshot a minute old starts the ordinary collection; it is not started more often.
+    // With no snapshot at all there is nothing to judge, so the first collection is awaited, within the budget.
+    if (!limitCache) await until(refreshLimits(), deadline - Date.now());
+    else if (Date.now()-limitCache.at>=60_000) void refreshLimits();
+    // Out of budget already: pooled routes stay unverified rather than read the pool with no time to do it.
+    const left = deadline - Date.now();
+    const pool = left > 0 ? await readPool(sdk, hostId, selfHost, queries, Math.min(5_000, left)) : null;
+    for (;;) {
+      const now = Date.now(), { needs } = scoreRoom(pool, hostId, queries, limitCache?.accounts ?? [], now);
+      if (!needs.length || now >= deadline) break;
+      // A collection already running may bring the reading; a stale mark alone is no reason to force one.
+      const waits = needs.flatMap(({ account, need }) => forcedRead(account, need, now) ?? []);
+      if (limitPending) waits.push(limitPending);
+      if (!waits.length) break;
+      await until(Promise.race(waits), deadline - now);
+    }
+    // The last whole snapshot, judged once more at the moment of answering. With no collection finished within the
+    // budget (a cold start) that is an empty snapshot: no accounts, and every score unknown.
+    return { pool, all: limitCache?.accounts ?? [], now: Date.now() };
+  };
   /**
    * Limit windows with pace and forecast, everything derived as of `asOf`, when the percent was measured. A long window
    * with its previous window's reading projects that pace blended with the burn since the reset. Without one, the last
    * week's spend converts to percent only when it is the account's alone and complete: the provider's only account, usage outside bb counted, healthy and
    * complete history, all priced, at least 3% used. Otherwise a steady window projects its own average.
    */
-  const computeLimits = async (hostId?: string) => {
-    const o = await options(), heavy = parseHeavy(o.heavyModels ?? DEFAULT_HEAVY_MODELS), all = await limitAccounts(), t = tracked();
+  const computeLimits = async (hostId?: string, fixed?: { all: LimitAccount[]; now: number }) => {
+    const o = { ...await options(), ...fixed && { now: fixed.now } }, heavy = parseHeavy(o.heavyModels ?? DEFAULT_HEAVY_MODELS), all = fixed?.all ?? await limitAccounts(), t = tracked();
     const rawFloor = Math.ceil((o.now - o.rawRetentionDays * 86_400_000) / 3_600_000) * 3_600_000;
     const perProvider = new Map<string, number>();
     for (const a of all) perProvider.set(a.providerId, (perProvider.get(a.providerId) ?? 0) + 1);
@@ -167,8 +216,10 @@ export function registerRpc(bb: BbPluginApi, db: Database, settings: SettingsHan
           windows: a.windows.map(({ asOf: _a, lengthMs: _l, method: _m, reason: _r, spend: _sp, ...w }) => w) })) };
     },
     'limits.get': async i => {
-      const { o, accounts, all } = await computeLimits(i.hostId);
-      const roomScores = i.roomFor && i.hostId ? await quotaRoom(sdk, i.hostId, selfHost, i.roomFor, all) : undefined;
+      const start = Date.now(), { hostId, roomFor } = i;
+      const room = hostId && roomFor ? await roomSnapshot(hostId, roomFor, start) : undefined;
+      const { o, accounts } = await computeLimits(hostId, room);
+      const roomScores = room && hostId && roomFor ? scoreRoom(room.pool, hostId, roomFor, room.all, room.now).scores : undefined;
       return { version: 1 as const, now: o.now, ...(roomScores ? { roomScores } : {}), accounts: accounts.map(a => ({
         accountId: a.accountId ?? `${a.providerId}\0${a.label}`, providerId: a.providerId, label: a.label, plan: a.plan, host: a.host ?? null,
         source: a.source ?? null, sources: a.sources ?? [], status: a.status, message: a.message, observedAt: a.observedAt, stale: !!a.stale,

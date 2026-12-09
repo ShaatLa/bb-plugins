@@ -29,10 +29,10 @@ const accountSchema = z.object({
 });
 type PoolAccount = z.infer<typeof accountSchema>;
 
-async function readPool(sdk: PluginBbSdk, hostId: string, selfHost: string | null, queries: Query[]) {
+export async function readPool(sdk: PluginBbSdk, hostId: string, selfHost: string | null, queries: Query[], timeoutMs: number) {
   if (hostId !== selfHost || !queries.some(q => q.route === 'pooled' && poolProvider(q.providerId))) return null;
   try {
-    const signal = AbortSignal.timeout(5_000);
+    const signal = AbortSignal.timeout(timeoutMs);
     const [rawStatus, rawRows] = await Promise.all([
       sdk.plugins.callRpc({ pluginId: POOL, method: 'status.get', input: null, outputSchema: z.unknown(), signal }),
       sdk.plugins.callRpc({ pluginId: POOL, method: 'account.list', input: null, outputSchema: z.unknown(), signal }),
@@ -47,7 +47,9 @@ async function readPool(sdk: PluginBbSdk, hostId: string, selfHost: string | nul
   }
 }
 
-function routableAccounts(value: Awaited<ReturnType<typeof readPool>>, provider: PoolProvider, now: number): PoolAccount[] | null {
+type Pool = Awaited<ReturnType<typeof readPool>>;
+
+function routableAccounts(value: Pool, provider: PoolProvider, now: number): PoolAccount[] | null {
   if (!value?.status.routing[provider]) return null;
   const rows: PoolAccount[] = [];
   const ids = new Set<string>();
@@ -92,14 +94,18 @@ function applies(query: Query, window: LimitWindow): boolean | null {
   return null;
 }
 
-function measure(account: LimitAccount, query: Query, now: number) {
+/** Why a measurement is missing for a reason only a newer observation can cure. */
+export type Need = { kind: 'stale' } | { kind: 'age' } | { kind: 'reset'; windows: { resetsAt: number; lengthMs: number }[] };
+type Row = { score: number; windows: Score['windows'][number][]; observedAt: number; validUntil: number };
+
+function measure(account: LimitAccount, query: Query, now: number): Row | { need: Need } | null {
   const observedAt = account.observedAt;
-  if (!account.accountId || account.status !== 'ok' || account.stale || observedAt === null ||
-      !Number.isFinite(observedAt) || observedAt > now || now - observedAt >= MAX_AGE) return null;
+  if (!account.accountId || account.status !== 'ok' || observedAt === null || !Number.isFinite(observedAt) || observedAt > now) return null;
   const accountId = createHash('sha256').update(account.accountId).digest('hex');
   let validUntil = observedAt + MAX_AGE;
   const seen = new Set<string>();
   const windows: { score: number; evidence: Score['windows'][number] }[] = [];
+  const over: { resetsAt: number; lengthMs: number }[] = [];
   for (const window of account.windows) {
     const applicable = applies(query, window);
     if (applicable === false) continue;
@@ -107,15 +113,22 @@ function measure(account: LimitAccount, query: Query, now: number) {
     const key = windowKey(window);
     const lengthMs = windowLength(window.kind, window.label);
     if (applicable === null || window.stale || seen.has(key) || !lengthMs || !Number.isFinite(lengthMs) ||
-        resetsAt === null || !Number.isFinite(resetsAt) || resetsAt <= now || resetsAt - lengthMs > observedAt ||
+        resetsAt === null || !Number.isFinite(resetsAt) || resetsAt - lengthMs > observedAt ||
         !Number.isFinite(usedPercent) || usedPercent < 0 || usedPercent > 100) return null;
     seen.add(key);
+    // A window that reset after the reading is a freshness gap; every other fault stays unknown.
+    if (resetsAt <= now) { over.push({ resetsAt, lengthMs }); continue; }
     validUntil = Math.min(validUntil, resetsAt);
     const remaining = Math.max(resetsAt - now, Math.min(60_000, lengthMs));
     windows.push({ score: (1 - usedPercent / 100) / (remaining / lengthMs),
       evidence: { accountId, key, usedPercent, observedAt, resetsAt, lengthMs } });
   }
-  if (!windows.length) return null;
+  if (!windows.length && !over.length) return null;
+  // A reset or an age past the limit is a reason a newer reading can be asked for, whether or not the held one is
+  // stale; a stale mark with neither is only a wait for the ordinary collection.
+  if (over.length) return { need: { kind: 'reset', windows: over } };
+  if (now - observedAt >= MAX_AGE) return { need: { kind: 'age' } };
+  if (account.stale) return { need: { kind: 'stale' } };
   const score = Math.min(...windows.map(w => w.score));
   return { score, windows: windows.filter(w => w.score === score).map(w => w.evidence), observedAt, validUntil };
 }
@@ -134,10 +147,13 @@ function directAccounts(accounts: LimitAccount[], hostId: string) {
   return candidates;
 }
 
-export async function quotaRoom(sdk: PluginBbSdk, hostId: string, selfHost: string | null, queries: Query[], accounts: LimitAccount[]) {
-  const pool = await readPool(sdk, hostId, selfHost, queries);
-  const now = Date.now();
-  return queries.map((query): Score => {
+/**
+ * Scores for the queries from one snapshot at one `now`, and the accounts whose reading alone left a query unknown:
+ * only where a newer observation is the single thing missing (no other fault in the pool or its windows).
+ */
+export function scoreRoom(pool: Pool, hostId: string, queries: Query[], accounts: LimitAccount[], now: number) {
+  const needs: { account: LimitAccount; need: Need }[] = [];
+  const scores = queries.map((query): Score => {
     const identity = { hostId, ...query };
     const unknown = (reasonCode: Extract<Score, { state: 'unknown' }>['reasonCode'], coverage: Coverage = unverifiedCoverage): Score => ({
       ...identity, state: 'unknown', score: null, reasonCode, observedAt: null, validUntil: null, coverage, windows: [],
@@ -171,9 +187,12 @@ export async function quotaRoom(sdk: PluginBbSdk, hostId: string, selfHost: stri
       subscriptions = direct;
     }
     const measured = subscriptions.map(account => measure(account, query, now));
-    const valid = measured.filter(row => row !== null);
+    const valid = measured.filter((row): row is Row => row !== null && !('need' in row));
     const coverage = { usable, paidKeys, measured: valid.length };
-    if (valid.length !== measured.length) return unknown('incomplete_windows', coverage);
+    if (valid.length !== measured.length) {
+      if (measured.every(row => row !== null)) measured.forEach((row, i) => { if (row && 'need' in row) needs.push({ account: subscriptions[i], need: row.need }); });
+      return unknown('incomplete_windows', coverage);
+    }
     return {
       ...identity, state: 'known', reasonCode: null, coverage,
       score: valid.reduce((sum, account) => sum + account.score, 0) / valid.length,
@@ -182,4 +201,5 @@ export async function quotaRoom(sdk: PluginBbSdk, hostId: string, selfHost: stri
       windows: valid.flatMap(account => account.windows),
     };
   });
+  return { scores, needs };
 }
