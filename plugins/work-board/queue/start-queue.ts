@@ -118,7 +118,7 @@ export async function startQueueWaiting(bb: BbPluginApi, projectId: string, stor
   }
   const capacity = await hostCapacity(bb, projectId);
   const host = capacity.hostName ?? capacity.hostId ?? "the host";
-  const capacityText = capacity.state === "unknown" ? `capacity unknown: ${capacity.reason}` : capacity.state === "full" ? `capacity full on ${host} (${room(capacity)})` : `${host} has room (${room(capacity)})`;
+  const capacityText = capacity.state === "unknown" ? `machine capacity unknown: ${capacity.reason}` : capacity.state === "full" ? `machine capacity full on ${host} (${room(capacity)} threads)` : `machine capacity: ${host} has room (${room(capacity)} threads)`;
   let waiting: Waiting;
   if (row) { const line = reminderLine(row); waiting = { reason: line.reason, detail: `${line.detail}; ${capacityText}` }; }
   else if (capacity.state !== "free") waiting = { reason: capacity.state === "full" ? "capacity_full" : "capacity_unknown", detail: capacityText };

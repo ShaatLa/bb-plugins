@@ -1,7 +1,8 @@
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { executorHolderRoles } from "../config/executor-holder-roles";
-import { computeOccupancy, readWorkFacts, type Occupancy, type WorkFacts } from "./occupancy";
+import { workerAttachmentSql } from "../activity/qualification";
+import { computeOccupancy, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
 import { openGateAttemptOf } from "./gate-store";
 import { getLimit, insertReservation, openReservationOf, recordAudit, settleAttempt, type Reservation } from "./store";
 
@@ -47,7 +48,7 @@ export type Admission =
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
  * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card and an epic are not admitted work.
  */
-export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Admission {
+export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: OccupancyOptions = {}): Admission {
   const card = cardOf(db, taskId);
   if (!card) return { kind: "off" };
   const { limit } = getLimit(db, card.project_id);
@@ -79,7 +80,11 @@ export function admit(db: Database, input: { taskId: string; path: AdmissionPath
   }
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
   if (result.kind === "full") {
-    if (input.tolerate) return { kind: "admitted", occupancy: result.occupancy, reservation: null };
+    // A session that already exists cannot be refused, so a card it newly puts over the limit is recorded: the slot's origin is then this attach.
+    if (input.tolerate) {
+      recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: "attach", actor: input.actor, outcome: "admitted", occupancy: result.occupancy.count + 1, limit: result.limit, cause: `a session that already exists was attached over the limit (${holdText(result.occupancy.count, result.limit)}); it cannot be refused` });
+      return { kind: "admitted", occupancy: result.occupancy, reservation: null };
+    }
     const { occupancy, limit } = result;
     queueMicrotask(() => { try { recordAudit(db, { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, path: input.path, actor: input.actor, outcome: "refused", occupancy: occupancy.count, limit, cause: holdText(occupancy.count, limit) }); } catch { /* the database may be closed */ } });
     throw new ProjectLimitRefusal(card.key, occupancy.count, limit);
@@ -163,8 +168,12 @@ export function admitRole(db: Database, input: { taskId: string; role: string | 
   admit(db, { taskId: input.taskId, path: "role change", actor: `${input.actor} (${input.path})`, tolerate: input.path === "Spawn Gate RPC", facts: input.host?.facts, verified: input.host?.verified });
 }
 
-/** The pause-ending reasons that give the card its slot back. A takeover or a turn that already began is work that exists, and is counted and recorded rather than held. */
-const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_change"]);
+/**
+ * The pause-ending reasons that give the card its slot back under ordinary admission. A takeover is one of them: its pause end sits in the same transaction as the write of the thread that took
+ * over, so declining to end the pause at a full limit never fails or interrupts that write; a card that thread already works on holds its slot and is not held. A turn that already began is held
+ * earlier, by `turnStartCheck`, before it starts, and what gets through is recorded by `noteReturned`.
+ */
+const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_change", "takeover"]);
 
 /**
  * A paused card that would resume without a slot stays paused until ordinary admission, unless it still holds a confirmed delivery slot. `ending` are the pauses about
@@ -200,4 +209,122 @@ export function precheckGateStart(db: Database, input: { taskId: string; facts?:
   if (unresolved) throw new LaunchUnresolvedRefusal(card.key, unresolved.state as "reserved" | "unknown" | "attachment_pending");
   const result = inspectAdmission(db, input.taskId, input.facts, input.verified);
   if (result.kind === "full") throw new ProjectLimitRefusal(card.key, result.occupancy.count, result.limit);
+}
+
+/** The input of a dispatch is the owner's own only when the host says a user wrote it and no thread sent it. Text, actor names and plugin origin prove nothing. */
+export const isOwnerInput = (row: { initiator?: string | undefined; senderThreadId?: string | null | undefined }): boolean => row.initiator === "user" && row.senderThreadId === null;
+
+/** The links that do card work: the current lead (even one promoted from an inherited parent link), or a worker. Never a manager, a bare parent reference or a retired lead. The check and the pause-ending loop share it. */
+export const cardWorkLinkSql = (alias: string) => `((${alias}.role='lead' AND ${alias}.historical_lead=0) OR ${workerAttachmentSql(alias)})`;
+
+interface TurnCard { taskId: string; projectId: string; key: string; worker: boolean }
+
+/**
+ * The cards of `threadId` that a new turn on it would take off a manual or background pause (the pauses `endPauses` ends for `turn_started`), in a project with a limit. Only links that do card work
+ * qualify (`cardWorkLinkSql`: a current lead or a worker, never a manager, a bare inherited parent link or a retired lead); the dispatch gate's pause-ending loop uses the same qualification.
+ * A card another applied pause keeps paused is not one; a card that only has an unapplied pause gives nothing back.
+ */
+function turnCards(db: Database, threadId: string, marked: readonly string[] = []): TurnCard[] {
+  const now = new Date().toISOString();
+  const paused = db.prepare<[string, string], { task_id: string; project_id: string; key: string; worker: number }>(
+    `SELECT DISTINCT x.task_id, t.project_id, p.prefix || '-' || t.number AS key, ${workerAttachmentSql("x")} AS worker
+     FROM task_threads x JOIN tasks t ON t.id=x.task_id JOIN projects p ON p.id=t.project_id JOIN project_active_card_limits l ON l.project_id=t.project_id AND l.card_limit IS NOT NULL
+     WHERE x.thread_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND ${cardWorkLinkSql("x")}
+       AND EXISTS (SELECT 1 FROM task_pauses a WHERE a.task_id=t.id AND a.signal IN ('manual','background') AND a.applied=1)
+       AND NOT EXISTS (SELECT 1 FROM task_pauses o WHERE o.task_id=t.id AND o.applied=1 AND (o.until IS NULL OR o.until>?) AND o.signal<>'held' AND o.signal NOT IN ('manual','background'))`)
+    .all(threadId, now).map((row) => ({ taskId: row.task_id, projectId: row.project_id, key: row.key, worker: Boolean(row.worker) }));
+  if (!marked.length) return paused;
+  // A marked card (its claim was settled, and the dispatch that carried it is seen again) is judged like a return from a pause: it needs a slot if the count no longer holds it.
+  const again = db.prepare<[string, string], { task_id: string; project_id: string; key: string }>(
+    `SELECT t.id AS task_id, t.project_id, p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id JOIN project_active_card_limits l ON l.project_id=t.project_id AND l.card_limit IS NOT NULL
+     WHERE t.id IN (SELECT value FROM json_each(?)) AND t.archived_at IS NULL AND t.type<>'epic'
+       AND EXISTS (SELECT 1 FROM task_threads x WHERE x.task_id=t.id AND x.thread_id=? AND ${cardWorkLinkSql("x")})`).all(JSON.stringify(marked), threadId)
+    .map((row) => ({ taskId: row.task_id, projectId: row.project_id, key: row.key, worker: true }));
+  const seen = new Set(paused.map((card) => card.taskId));
+  return [...paused, ...again.filter((card) => !seen.has(card.taskId))];
+}
+
+/** How long after a claim settled a dispatch pass that was already running may still show its deferred row. */
+const MARK_GRACE_MS = 60_000;
+
+/**
+ * The cards whose settled claim this dispatch carries. A settled claim leaves a local mark (card, thread, the queued row ids or the inline claim's window; it holds no slot) because the host hides
+ * rows while a hook pass runs and restores the same ids on `wait`, so a sweep can misread a hidden row as a delivered one. When the same rows come back through the gate, the card is checked like a
+ * return from a pause: not counted and no slot free means wait. A queued mark matches by row id (overlap, not the exact group); an inline mark matches a row created inside the claim's window.
+ */
+export function markedCards(db: Database, threadId: string, rows: readonly { id: string; createdAt: number }[]): string[] {
+  if (!rows.length) return [];
+  const ids = new Set(rows.map((row) => row.id));
+  return db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string; settled_at: string }>("SELECT task_id, dispatch_key, claimed_at, settled_at FROM active_card_turn_marks WHERE thread_id=?").all(threadId)
+    .filter((mark) => mark.dispatch_key.startsWith("queued:")
+      ? mark.dispatch_key.slice(7).split(",").some((id) => ids.has(id))
+      : rows.some((row) => row.createdAt >= Date.parse(mark.claimed_at) - 5_000 && row.createdAt <= Date.parse(mark.settled_at) + MARK_GRACE_MS))
+    .map((mark) => mark.task_id);
+}
+
+/** The projects a turn on `threadId` could return cards to: the host facts are read for them before the transaction. */
+export const turnProjects = (db: Database, threadId: string, marked: readonly string[] = []): string[] => [...new Set(turnCards(db, threadId, marked).map((card) => card.projectId))];
+
+/** The thread events that mark a turn as started or accepted: the baseline of a claim and the evidence that settles it. */
+export const TURN_EVENTS = ["turn/input/accepted", "turn/started"] as const;
+
+export interface TurnHold { projectId: string; occupied: number; limit: number; keys: string[] }
+
+/**
+ * Whether a new turn on `threadId` may return its paused cards to the count now. Read inside the transaction that would end the pauses, so a second turn for the last slot sees
+ * the first one's cards. The card that already holds a slot (a working session, a reservation) is not new; the turn is held when the cards it newly returns would put the project over
+ * its limit. Nothing is written.
+ */
+export function turnStartCheck(db: Database, threadId: string, host: (projectId: string) => { facts?: WorkFacts | undefined; verified?: boolean | undefined } = () => ({}), marked: readonly string[] = []): TurnHold | null {
+  const byProject = new Map<string, TurnCard[]>();
+  for (const card of turnCards(db, threadId, marked)) byProject.set(card.projectId, [...(byProject.get(card.projectId) ?? []), card]);
+  for (const [projectId, cards] of byProject) {
+    const { facts, verified } = host(projectId);
+    const resumed = new Set(cards.map((card) => card.taskId));
+    const before = computeOccupancy(db, projectId, facts, verified);
+    const after = computeOccupancy(db, projectId, facts, verified, Date.now(), { resumed, working: new Set(cards.filter((card) => card.worker).map((card) => card.taskId)) });
+    const held = new Set(before.holders.map((holder) => holder.taskId));
+    const gained = after.holders.filter((holder) => !held.has(holder.taskId) && resumed.has(holder.taskId));
+    if (gained.length && after.limit !== null && after.count > after.limit) return { projectId, occupied: before.count, limit: after.limit, keys: gained.map((holder) => holder.key) };
+  }
+  return null;
+}
+
+/**
+ * Call after `turnStartCheck` passed and before the pauses end, in the same transaction: the cards the turn returns are claimed, keyed to the dispatch (the queued rows' ids, so a retry or
+ * replay of the same rows finds its own claim and takes nothing more; an inline dispatch has no id and is keyed by its thread) and to `baselineSeq`, the newest turn event of the thread read
+ * before the dispatch. A second dispatch or a Spawn Gate reserve counts a claimed card even when the host snapshot does not show it (an inactive lead, a worker that is not the lead, a session
+ * not started yet). Only `settleTurnClaims` removes it, on evidence.
+ */
+export function claimTurnCards(db: Database, threadId: string, dispatchKey: string, baselineSeq: number, marked: readonly string[] = [], nowMs = Date.now()): void {
+  const at = new Date(nowMs).toISOString();
+  for (const card of turnCards(db, threadId, marked)) {
+    db.prepare<[string]>("DELETE FROM active_card_turn_marks WHERE task_id=?").run(card.taskId);
+    db.prepare<[string, string, string, string, number, string]>("INSERT INTO active_card_turn_claims(task_id, project_id, thread_id, dispatch_key, baseline_seq, claimed_at) VALUES (?,?,?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET thread_id=excluded.thread_id, dispatch_key=excluded.dispatch_key, baseline_seq=excluded.baseline_seq, claimed_at=excluded.claimed_at, quiet_since=NULL WHERE active_card_turn_claims.dispatch_key<>excluded.dispatch_key OR active_card_turn_claims.thread_id<>excluded.thread_id")
+      .run(card.taskId, card.projectId, threadId, dispatchKey, baselineSeq, at);
+  }
+}
+
+/** The text a held turn shows. The message and the pause stay; the same attempt is judged again when it is retried. */
+export const turnHoldText = (hold: TurnHold) => `${LIMIT_CODE}: ${hold.keys.join(", ")} would take a new active-card slot and ${hold.occupied} of ${hold.limit} are in use in this project. The message stays queued and the card stays paused until a slot frees or the owner writes directly`;
+
+/**
+ * Records, once, that pauses ending (a turn that started, a takeover, a status change) gave `taskId` a slot with no admission: the one origin the card's slot has. Call inside the
+ * transaction that ends them, before the rows are deleted. Nothing is held here; it is the trail of a return that bypasses `resumeHold`.
+ */
+export function noteReturned(db: Database, taskId: string, ending: readonly string[], reason: string, actor: string, note?: string): boolean {
+  // A replaced pause is followed at once by its successor: the card never leaves the paused state.
+  if ((RESUME_REASONS.has(reason) && reason !== "takeover") || reason === "replaced") return false;
+  const card = cardOf(db, taskId);
+  if (!card || card.type === "epic" || card.archived) return false;
+  const { limit } = getLimit(db, card.project_id);
+  if (limit === null) return false;
+  const now = new Date().toISOString();
+  const others = db.prepare<[string, string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
+  if (others.length) return false;
+  const before = computeOccupancy(db, card.project_id, undefined, true, Date.now(), { paused: new Set([taskId]) });
+  const after = computeOccupancy(db, card.project_id, undefined, true, Date.now(), { resumed: new Set([taskId]) });
+  if (before.holders.some((holder) => holder.taskId === taskId) || !after.holders.some((holder) => holder.taskId === taskId)) return false;
+  return recordAudit(db, { projectId: card.project_id, taskId, taskKey: card.key, path: reason.replace(/_/g, " "), actor, outcome: "resumed", occupancy: after.count, limit,
+    cause: `a pause ended (${reason.replace(/_/g, " ")}${note ? `, ${note}` : ""}) and the card took its slot back without a new admission${after.count > limit ? `; ${holdText(after.count, limit)}` : ""}` });
 }

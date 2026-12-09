@@ -9,7 +9,10 @@ import { holdText } from "./admission";
 import { readGateCapability } from "./gate";
 import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
-import { computeOccupancy, readWorkFacts } from "./occupancy";
+import { computeOccupancy, readWorkFacts, type WorkFacts } from "./occupancy";
+import { TURN_EVENTS } from "./admission";
+import { isClosedIn } from "../db/status-sql";
+import { observeHolds } from "./origin";
 import { searchAttentionMarker } from "../steer";
 import { bindReservation, expireReservation, getLimit, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
@@ -45,9 +48,11 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const { facts, verified } = await readWorkFacts(bb, store, projectId);
       const occupancy = computeOccupancy(db, projectId, facts, verified);
       const reservations = new Map(db.prepare<[string], { id: string; task_id: string; state: "reserved" | "unknown" }>("SELECT id, task_id, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId).map((row) => [row.task_id, row] as const));
+      const origins = observeHolds(db, projectId, occupancy.holders, verified);
+      const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=?").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
       return {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt,
-        holders: occupancy.holders.map((holder) => ({ ...holder, ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
+        holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: await enablement(bb, store, projectId),
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         audit: listAudit(db, projectId, 20),
@@ -101,6 +106,24 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       } catch (error) {
         return { requested: false, state: null, message: `Spawn Gate could not reconcile it now (${errorMessage(error)}); the slot stays held.` };
       }
+    },
+    /** The owner's release of a turn claim that no evidence settled, by the claim's own identity (`dispatchKey` and `claimedAt`, as the menu read them): a stale click never frees a newer claim. Logged. */
+    releaseTurnClaim({ projectId, taskId, dispatchKey, claimedAt }: { projectId: string; taskId: string; dispatchKey: string; claimedAt: string }) {
+      requireProject(projectId);
+      // The same mark a timed release leaves, in the same transaction as the identity-checked deletion: the rows of that dispatch are judged again when they come back through the gate.
+      const released = db.transaction(() => {
+        const claim = db.prepare<[string, string, string, string], { thread_id: string }>("SELECT thread_id FROM active_card_turn_claims WHERE project_id=? AND task_id=? AND dispatch_key=? AND claimed_at=?").get(projectId, taskId, dispatchKey, claimedAt);
+        if (!claim) return 0;
+        db.prepare<[string, string, string, string]>("DELETE FROM active_card_turn_claims WHERE project_id=? AND task_id=? AND dispatch_key=? AND claimed_at=?").run(projectId, taskId, dispatchKey, claimedAt);
+        db.prepare<[string, string, string, string, string, string]>("INSERT OR REPLACE INTO active_card_turn_marks(task_id, project_id, thread_id, dispatch_key, claimed_at, settled_at) VALUES (?,?,?,?,?,?)").run(taskId, projectId, claim.thread_id, dispatchKey, claimedAt, new Date().toISOString());
+        return 1;
+      })();
+      if (released) {
+        recordAudit(db, { projectId, taskId, taskKey: store.tasks.getTask(taskId)?.key ?? null, path: "owner app", actor: "owner", outcome: "reservation_released", occupancy: null, limit: getLimit(db, projectId).limit, cause: "a turn claim was released by the owner" });
+        publishProjectsChanged(bb, projectId);
+        wakeQueues(bb, store);
+      }
+      return { released };
     },
     /**
      * The owner's release of one launch whose outcome stayed unknown, by its exact id. A launch still in flight (`reserved`), an already resolved one, or an id of
@@ -179,6 +202,79 @@ function trackOverage(db: Database, projectId: string, count: number): void {
   }
 }
 
+/** The host counts a session as running while it is active, provisioning, starting or stopping (the SDK's own `RUNNING_RUNTIME_STATUSES`, which also names the thread status `starting` and `stopping`). */
+const RUNNING = new Set(["active", "provisioning", "starting", "stopping"]);
+const isRunning = (thread: { status: string; runtime?: { displayStatus?: string } | undefined }) => RUNNING.has(thread.status) || RUNNING.has(thread.runtime?.displayStatus ?? "");
+
+/** How long a turn claim must go on seeing nothing of its dispatch before its slot is given back. The owner's practical limit (plan v8): the host does not bound a dispatch's hidden time. */
+export const TURN_CLAIM_QUIET_MS = 5 * 60_000;
+
+/**
+ * A turn claim (a paused card the dispatch gate let a turn return) is given back only on one of three things, never on an event: the session can no longer start (archived, deleted or gone), the
+ * owner releases it (by the claim's identity), or the claim has been observed quiet for five minutes in a row.
+ * A pass observes quiet when every read is verified (the host facts, the thread, the events, the queue) and: the session is not running (active, provisioning, starting or stopping), no row of the dispatch is visibly queued (a queued claim matches
+ * its original row ids, other rows never count; an inline claim conservatively matches rows created at or after `claimed_at` minus 5 s, `failed_exhausted` rows aside), and no turn event is newer than the
+ * last one seen (so a short turn between two observations, a compaction included, is counted). Anything else resets the clock to zero: work, a returning row, a new turn event, an unverified or failed
+ * read, or the gate seeing the rows again. The first quiet pass starts the clock, so the slot is given back by the first pass at least five minutes after it. The claim and a working session of the
+ * same card are one slot. An accepted turn, even above the baseline, never releases the claim by itself. Release deletes the claim only while its identity and its clock are still those that were read, and
+ * leaves a local mark (the card, the thread, the queued row ids or the inline window; it holds no slot): when the same rows come back through the gate the card is checked like a return from a pause, so at
+ * a full limit the retry waits, direct owner input passes, and a free slot claims it again. Marks go with a closed or archived card and a gone thread.
+ * Residual race (the host does not bound the time rows stay hidden): a dispatch already past our gate that stays in sending for more than five minutes may still start with its card uncounted.
+ */
+export async function settleTurnClaims(bb: BbPluginApi, db: Database, projectId: string, readFacts: () => Promise<{ facts: WorkFacts; verified: boolean }>, nowMs = Date.now()): Promise<void> {
+  type Claim = { task_id: string; thread_id: string; dispatch_key: string; claimed_at: string; baseline_seq: number; quiet_since: string | null };
+  const claims = db.prepare<[string], Claim>("SELECT task_id, thread_id, dispatch_key, claimed_at, baseline_seq, quiet_since FROM active_card_turn_claims WHERE project_id=?").all(projectId);
+  const isGone = (threadId: string) => bb.sdk.threads.get({ threadId }).then((thread) => thread.archivedAt != null || thread.deletedAt != null, (error: unknown) => {
+    if (typeof error === "object" && error !== null && "code" in error && error.code === "thread_not_found") return true;
+    throw error;
+  });
+  const keyOf = (taskId: string) => db.prepare<[string], { key: string }>("SELECT p.prefix || '-' || t.number AS key FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.id=?").get(taskId)?.key ?? null;
+  const identity = "task_id=? AND dispatch_key=? AND claimed_at=?";
+  const reset = (claim: Claim, seq: number) => db.prepare<[number, string, string, string]>(`UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE ${identity}`).run(seq, claim.task_id, claim.dispatch_key, claim.claimed_at);
+  const release = (claim: Claim, why: string, requireClock: boolean) => {
+    const removed = db.transaction(() => {
+      const done = requireClock
+        ? db.prepare<[string, string, string, string | null]>(`DELETE FROM active_card_turn_claims WHERE ${identity} AND quiet_since IS ?`).run(claim.task_id, claim.dispatch_key, claim.claimed_at, claim.quiet_since).changes
+        : db.prepare<[string, string, string]>(`DELETE FROM active_card_turn_claims WHERE ${identity}`).run(claim.task_id, claim.dispatch_key, claim.claimed_at).changes;
+      if (done) db.prepare<[string, string, string, string, string, string]>("INSERT OR REPLACE INTO active_card_turn_marks(task_id, project_id, thread_id, dispatch_key, claimed_at, settled_at) VALUES (?,?,?,?,?,?)").run(claim.task_id, projectId, claim.thread_id, claim.dispatch_key, claim.claimed_at, new Date(nowMs).toISOString());
+      return done;
+    })();
+    if (removed) recordAudit(db, { projectId, taskId: claim.task_id, taskKey: keyOf(claim.task_id), path: "turn claim", actor: "Work Board", outcome: "reservation_released", occupancy: null, limit: getLimit(db, projectId).limit, cause: why });
+  };
+  let host: { verified: boolean } | null = null;
+  for (const claim of claims) {
+    try {
+      if (await isGone(claim.thread_id)) { release(claim, `the session ${claim.thread_id} can no longer start, so its turn claim ended`, false); continue; }
+      host ??= await readFacts().catch(() => ({ verified: false }));
+      const newest = async () => (await bb.sdk.threads.events.list({ threadId: claim.thread_id, types: [...TURN_EVENTS], order: "desc", limit: "1" }))[0]?.seq ?? 0;
+      const first = await newest();
+      const thread = await bb.sdk.threads.get({ threadId: claim.thread_id });
+      const queue = await bb.sdk.threads.queuedMessages.list({ threadId: claim.thread_id });
+      const last = await newest();
+      const ids = new Set(claim.dispatch_key.startsWith("queued:") ? claim.dispatch_key.slice(7).split(",") : []);
+      const rows = queue.filter((row) => row.state !== "failed_exhausted" && (ids.size ? ids.has(row.id) : row.createdAt >= Date.parse(claim.claimed_at) - 5_000));
+      const quiet = host.verified && !isRunning(thread) && rows.length === 0 && first === last && last <= claim.baseline_seq;
+      if (!quiet) { reset(claim, Math.max(first, last)); continue; }
+      if (claim.quiet_since === null) { db.prepare<[string, string, string, string]>(`UPDATE active_card_turn_claims SET quiet_since=? WHERE ${identity} AND quiet_since IS NULL`).run(new Date(nowMs).toISOString(), claim.task_id, claim.dispatch_key, claim.claimed_at); continue; }
+      if (nowMs - Date.parse(claim.quiet_since) >= TURN_CLAIM_QUIET_MS) release(claim, `its turn claim was observed quiet for ${TURN_CLAIM_QUIET_MS / 60_000} minutes in a row (no work, no row of the dispatch, no new turn)`, true);
+    } catch (error) {
+      // An unknown read resets the clock: it is never counted as quiet.
+      reset(claim, 0);
+      bb.log.warn(`Turn claim of ${claim.task_id} could not be checked: ${errorMessage(error)}`);
+    }
+  }
+  await pruneTurnMarks(bb, db, projectId, isGone);
+}
+
+/** A mark goes with its card (closed or archived) and with its thread (archived, deleted or gone). */
+async function pruneTurnMarks(bb: BbPluginApi, db: Database, projectId: string, isGone: (threadId: string) => Promise<boolean>): Promise<void> {
+  db.prepare<[string]>(`DELETE FROM active_card_turn_marks WHERE project_id=? AND task_id NOT IN (SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.archived_at IS NULL AND NOT ${isClosedIn("t")})`).run(projectId);
+  for (const mark of db.prepare<[string], { task_id: string; thread_id: string }>("SELECT task_id, thread_id FROM active_card_turn_marks WHERE project_id=?").all(projectId)) {
+    try { if (await isGone(mark.thread_id)) db.prepare<[string]>("DELETE FROM active_card_turn_marks WHERE task_id=?").run(mark.task_id); }
+    catch (error) { bb.log.warn(`Turn mark of ${mark.task_id} could not be checked: ${errorMessage(error)}`); }
+  }
+}
+
 const chains = new WeakMap<BbPluginApi, Promise<unknown>>();
 /** Reconciles reservations and tracks overage for every project that has a limit, an overage or an open reservation. One pass at a time; failures are logged. */
 export function sweepActiveLimits(bb: BbPluginApi, store: TasksApiStore): Promise<void> {
@@ -190,7 +286,12 @@ export function sweepActiveLimits(bb: BbPluginApi, store: TasksApiStore): Promis
       try {
         const { facts, verified } = await readWorkFacts(bb, store, projectId);
         // An unverified host read neither starts nor clears an overage record.
-        if (verified) trackOverage(db, projectId, computeOccupancy(db, projectId, facts, verified).count);
+        await settleTurnClaims(bb, db, projectId, async () => ({ facts, verified }));
+        if (verified) {
+          const occupancy = computeOccupancy(db, projectId, facts, verified);
+          observeHolds(db, projectId, occupancy.holders, verified);
+          trackOverage(db, projectId, occupancy.count);
+        }
       } catch (error) { bb.log.warn(`Active-card limit of ${projectId} could not be checked: ${errorMessage(error)}`); }
     }
   }).catch((error: unknown) => bb.log.warn(`Active-card limit sweep failed: ${errorMessage(error)}`));

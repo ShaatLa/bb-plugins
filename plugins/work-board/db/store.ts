@@ -1777,7 +1777,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       const current = requireTask(id);
       const status = input.status ?? current.status;
       if (input.closerThreadId && !getTaskThreadByThreadId(id, input.closerThreadId) && !db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND thread_id=? AND signal='manual'").get(id, input.closerThreadId))
-        endPauses(db, id, "takeover", input.closerThreadId);
+        // A card this write closes holds no slot, so the takeover is not held for want of one.
+        endPauses(db, id, isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", input.closerThreadId);
       const type = input.type ?? current.type;
       validateTaskStatus(current.projectId, status, current.key);
       // The gate reads the resulting type: converting an epic and moving it in one update is judged as the task it becomes.
@@ -1809,7 +1810,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (status !== current.status) {
         const actor = input.closerThreadId ?? "owner";
         const linked = actor === "owner" || Boolean(getTaskThreadByThreadId(id, actor)) || Boolean(db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND thread_id=? AND signal='manual'").get(id, actor));
-        endPauses(db, id, linked ? "status_change" : "takeover", actor);
+        endPauses(db, id, linked || isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", actor);
       }
       queueStatusGate(current, status, input.statusLog);
       trackClosure(current, status, input.closerThreadId, relocation?.source);
@@ -2113,7 +2114,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (input.status !== task.status) {
         const actor = input.closerThreadId ?? "owner";
         const linked = actor === "owner" || Boolean(getTaskThreadByThreadId(id, actor)) || Boolean(db.prepare<[string, string]>("SELECT 1 FROM task_pauses WHERE task_id=? AND thread_id=? AND signal='manual'").get(id, actor));
-        endPauses(db, id, linked ? "status_change" : "takeover", actor);
+        endPauses(db, id, linked || isClosedStatus(requireProject(task.projectId), input.status) ? "status_change" : "takeover", actor);
       }
       queueStatusGate(task, input.status, input.statusLog);
       trackClosure(task, input.status, input.closerThreadId);

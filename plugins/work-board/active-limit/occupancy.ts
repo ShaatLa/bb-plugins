@@ -15,9 +15,12 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
  * - `work`: a qualifying working or starting session (verified focus), or a legacy worker doing card work;
  * - `reservation`: an admitted launch whose session does not exist yet;
  * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
- * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown).
+ * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown);
+ * - `turn`: a paused card whose pause a turn just ended (the dispatch gate let it through), until positive evidence settles it: the host counts the card by its own facts after the turn was accepted, or the session can no longer start (or the owner releases it).
  */
-export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr";
+export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr" | "turn";
+
+
 
 export interface SlotHolder { taskId: string; key: string; title: string; status: string; reasons: SlotReason[] }
 
@@ -64,6 +67,12 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
   }
 }
 
+/**
+ * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work
+ * (a turn is about to start on a session of it). `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
+ */
+export interface OccupancyOptions { paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean }
+
 const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick));
 
 /**
@@ -71,7 +80,7 @@ const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick)
  * read it and reserve in the same local transaction. Not counted: closed or archived cards, epics, manager-only
  * or inherited parent attachments, historical leads, and a card that only waits on the owner.
  */
-export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: { paused?: ReadonlySet<string>; ignoreLaunchId?: string } = {}): Occupancy {
+export function computeOccupancy(db: Database, projectId: string, facts?: WorkFacts, verified = true, nowMs = Date.now(), options: OccupancyOptions = {}): Occupancy {
   const now = new Date(nowMs).toISOString();
   const cards = db.prepare<[string], { id: string; key: string; title: string; status: string }>(
     `SELECT t.id, p.prefix || '-' || t.number AS key, t.title, t.status FROM tasks t JOIN projects p ON p.id=t.project_id
@@ -97,6 +106,9 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
      WHERE t.project_id=? AND json_extract(l.payload,'$.confirmed')=1 AND COALESCE(json_extract(l.payload,'$.excluded'),0)=0 AND json_extract(l.payload,'$.role')='delivers'
        AND (s.payload IS NULL OR s.error IS NOT NULL OR json_extract(s.payload,'$.state') NOT IN ('merged','closed'))`).all(projectId), (row) => row.task_id);
 
+  // A turn the dispatch gate let through, whose session the host may not show yet: persisted in the same transaction that ended the pause, so a second dispatch or a reserve sees it.
+  const claimed = options.ignoreClaims ? new Set<string>() : idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_turn_claims WHERE project_id=?").all(projectId), (row) => row.task_id);
+
   const holders: SlotHolder[] = [];
   for (const card of cards) {
     const reasons: SlotReason[] = [];
@@ -106,13 +118,15 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
     if (seen?.working || ((!seen || !seen.complete) && localWork.has(card.id))) reasons.push("work");
     const lead = leads.get(card.id);
-    const isPaused = paused.has(card.id) || Boolean(options.paused?.has(card.id));
+    const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
+    if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
+    if (!isPaused && claimed.has(card.id)) reasons.push("turn");
     if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
     else if (lead && !seen?.inactive.has(lead)) reasons.push("lead");
     // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
     const ownerWait = waitingOwner.has(card.id) || Boolean(seen?.complete && seen.interaction && !seen.working);
     // An open delivery is outstanding work beside the owner's input: it keeps the slot.
-    if (ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work")) {
+    if (ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn")) {
       const index = reasons.indexOf("lead");
       if (index >= 0) reasons.splice(index, 1);
     }

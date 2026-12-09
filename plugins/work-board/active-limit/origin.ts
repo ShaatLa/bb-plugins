@@ -1,0 +1,75 @@
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import type { SlotHolder } from "./occupancy";
+import { getLimit } from "./store";
+
+type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+
+/** Where a card's current slot came from: the recorded event, with its time. Null when no single recorded event explains it. */
+export interface SlotOrigin { path: string; at: string; cause: string }
+
+const ACQUIRING = "('admitted','resumed')";
+
+/** What the records show for one card inside the window between two reads. */
+interface Window { acquiring: SlotOrigin[]; answers: SlotOrigin[]; changed: boolean; leadBefore: boolean }
+
+function windowOf(db: Database, taskId: string, from: string, to: string): Window {
+  const acquiring = db.prepare<[string, string, string], { at: string; path: string; cause: string }>(`SELECT at, path, cause FROM active_card_audit WHERE task_id=? AND outcome IN ${ACQUIRING} AND at>=? AND at<=? ORDER BY id`).all(taskId, from, to)
+    .map((entry) => ({ path: entry.path, at: entry.at, cause: entry.cause }));
+  const answered = "(COALESCE(json_array_length(q.payload,'$.selectedOptionIds'),0)>0 OR COALESCE(json_extract(q.payload,'$.answerText'),'')<>'')";
+  const live = "json_extract(q.payload,'$.supersededBy') IS NULL AND json_extract(q.payload,'$.withdrawnAt') IS NULL";
+  // Only an answer to a question that was already open at the previous read can have released the card at that read and given the slot back now.
+  const answers = db.prepare<[string, string, string, string], { at: string }>(
+    `SELECT json_extract(q.payload,'$.updatedAt') AS at FROM task_questions q WHERE q.task_id=? AND ${live} AND ${answered} AND json_extract(q.payload,'$.updatedAt')>=? AND json_extract(q.payload,'$.updatedAt')<=? AND json_extract(q.payload,'$.createdAt')<?`)
+    .all(taskId, from, to, from).map((answer) => ({ path: "owner answer", at: answer.at, cause: "the owner answered the question the card was waiting on, so it counts again; no admission is involved" }));
+  // Anything else that can release or hand over a slot between two reads: a pause start or end, a question opened, a new lead. (An answer to an older question is read as `answers`.)
+  const count = (sql: string, ...args: string[]) => (db.prepare<string[], { n: number }>(sql).get(...args)?.n ?? 0) > 0;
+  const changed = count("SELECT COUNT(*) AS n FROM pause_log WHERE task_id=? AND event IN ('start','end') AND at>=? AND at<=?", taskId, from, to)
+    || count("SELECT COUNT(*) AS n FROM task_questions q WHERE q.task_id=? AND json_extract(q.payload,'$.createdAt')>=? AND json_extract(q.payload,'$.createdAt')<=?", taskId, from, to)
+    || count("SELECT COUNT(*) AS n FROM lead_tenure WHERE task_id=? AND started_at>=? AND started_at<=?", taskId, from, to);
+  const leadBefore = count("SELECT COUNT(*) AS n FROM lead_tenure WHERE task_id=? AND started_at<?", taskId, from);
+  return { acquiring, answers, changed, leadBefore };
+}
+
+/**
+ * Matches each holder with the event that gave it its slot, never with an older launch. The holders are watched between reads (the sweep and the menu): a card that is new since
+ * the last read took its slot inside that window, and the origin is the one admission-trail entry (an admission, a return without admission, an attach over the limit) recorded in it.
+ * An owner's answer is the origin only when nothing else explains the slot: the card was open on a question at the previous read, the lead was already there, the card has no reason to
+ * hold besides its lead, and no pause, question or lead change happened in the window. A card that was a holder at the previous read keeps its origin only if the window shows no event that
+ * could have released and re-taken the slot; a new admission-trail entry replaces it, anything ambiguous leaves it unknown ("path unknown"). Only a verified read of the host is used: an
+ * unverified one could drop a card and bring it back as new. Local to this machine; nothing here is exported.
+ */
+export function observeHolds(db: Database, projectId: string, holders: readonly SlotHolder[], verified: boolean, nowIso = new Date().toISOString()): Map<string, SlotOrigin | null> {
+  const origins = new Map<string, SlotOrigin | null>();
+  const state = getLimit(db, projectId);
+  const read = db.prepare<[string], { holds_read_at: string | null }>("SELECT holds_read_at FROM project_active_card_limits WHERE project_id=?").get(projectId);
+  const rows = new Map(db.prepare<[string], { task_id: string; origin_path: string | null; origin_at: string | null; origin_cause: string | null }>("SELECT task_id, origin_path, origin_at, origin_cause FROM active_card_holds WHERE project_id=?").all(projectId).map((row) => [row.task_id, row] as const));
+  const of = (row?: { origin_path: string | null; origin_at: string | null; origin_cause: string | null }): SlotOrigin | null => row?.origin_path ? { path: row.origin_path, at: row.origin_at ?? "", cause: row.origin_cause ?? "" } : null;
+  if (state.limit === null || !read || !verified) { for (const holder of holders) origins.set(holder.taskId, of(rows.get(holder.taskId))); return origins; }
+  const previous = read.holds_read_at;
+  const store = (taskId: string, origin: SlotOrigin | null) => db.prepare<(string | null)[]>("UPDATE active_card_holds SET origin_path=?, origin_at=?, origin_cause=? WHERE project_id=? AND task_id=?").run(origin?.path ?? null, origin?.at ?? null, origin?.cause ?? null, projectId, taskId);
+  db.transaction(() => {
+    const now = new Set(holders.map((holder) => holder.taskId));
+    for (const taskId of rows.keys()) if (!now.has(taskId)) db.prepare<[string, string]>("DELETE FROM active_card_holds WHERE project_id=? AND task_id=?").run(projectId, taskId);
+    for (const holder of holders) {
+      const window = previous ? windowOf(db, holder.taskId, previous, nowIso) : null;
+      if (rows.has(holder.taskId)) {
+        let origin = of(rows.get(holder.taskId));
+        if (window && window.acquiring.length) origin = window.acquiring.length === 1 ? window.acquiring[0]! : null;
+        else if (window?.changed || (window && window.answers.length)) origin = null;
+        if (JSON.stringify(origin) !== JSON.stringify(of(rows.get(holder.taskId)))) store(holder.taskId, origin);
+        origins.set(holder.taskId, origin);
+        continue;
+      }
+      let origin: SlotOrigin | null = null;
+      if (window) {
+        const alone = window.acquiring.length === 0 && window.answers.length === 1 && !window.changed && window.leadBefore && holder.reasons.length === 1 && holder.reasons[0] === "lead";
+        if (window.acquiring.length === 1 && window.answers.length === 0) origin = window.acquiring[0]!;
+        else if (alone) origin = window.answers[0]!;
+      }
+      db.prepare<(string | null)[]>("INSERT INTO active_card_holds(project_id, task_id, since, origin_path, origin_at, origin_cause) VALUES (?,?,?,?,?,?)").run(projectId, holder.taskId, nowIso, origin?.path ?? null, origin?.at ?? null, origin?.cause ?? null);
+      origins.set(holder.taskId, origin);
+    }
+    db.prepare<[string, string]>("UPDATE project_active_card_limits SET holds_read_at=? WHERE project_id=?").run(nowIso, projectId);
+  })();
+  return origins;
+}

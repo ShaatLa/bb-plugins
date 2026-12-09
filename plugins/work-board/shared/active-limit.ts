@@ -10,8 +10,12 @@ export const activeCardLimitSchema = z.number().int().min(1).max(ACTIVE_CARD_LIM
 
 const holderSchema = z.object({
   taskId: ulid, key: z.string(), title: z.string(), status: z.string(),
-  reasons: z.array(z.enum(["lead", "work", "reservation", "delivery", "open_pr"])),
+  reasons: z.array(z.enum(["lead", "work", "reservation", "delivery", "open_pr", "turn"])),
   reservation: z.enum(["reserved", "unknown"]).optional(), reservationId: z.string().optional(),
+  /** The recorded event that gave the card its slot; null when none explains it ("path unknown"). */
+  origin: z.object({ path: z.string(), at: z.string(), cause: z.string() }).strict().nullable(),
+  /** The identity of the turn claim holding the slot, for the owner's release. */
+  turnClaim: z.object({ dispatchKey: z.string(), claimedAt: z.string() }).strict().optional(),
 }).strict();
 
 export const activeLimitMethods = {
@@ -34,6 +38,11 @@ export const activeLimitMethods = {
   requestGateReconciliation: {
     input: z.object({ projectId: ulid, taskId: ulid, reservationId: z.string().min(1).max(64), reason: z.string().trim().min(1).max(300) }).strict(),
     output: z.object({ requested: z.boolean(), state: z.string().nullable(), message: z.string() }).strict(),
+  },
+  // The owner's release of a turn claim that nothing settled, by card.
+  releaseTurnClaim: {
+    input: z.object({ projectId: ulid, taskId: ulid, dispatchKey: z.string().min(1), claimedAt: z.string().min(1) }).strict(),
+    output: z.object({ released: z.number().int().min(0) }).strict(),
   },
   releaseActiveCardReservation: {
     input: z.object({ projectId: ulid, taskId: ulid, reservationId: z.string().min(1) }).strict(),

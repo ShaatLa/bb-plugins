@@ -778,7 +778,7 @@ describe("a queued digest and the per-stay ledger", () => {
     // The real input starts a turn, which ends pauses in a transaction; it fails, and the gate answers wait.
     // The failure is injected into the pause bookkeeping's own read, so it hits however the transactions around it are ordered.
     const prepare = f.db.prepare.bind(f.db) as (sql: string) => unknown;
-    const failing = vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => { if (sql.includes("SELECT DISTINCT task_id FROM task_threads")) throw new Error("pause bookkeeping failed"); return prepare(sql); }) as never);
+    const failing = vi.spyOn(f.db, "prepare").mockImplementation(((sql: string) => { if (sql.includes("SELECT DISTINCT x.task_id FROM task_threads x")) throw new Error("pause bookkeeping failed"); return prepare(sql); }) as never);
     expect(await decide(context())).toMatchObject({ action: "wait" });
     failing.mockRestore();
     expect(f.db.prepare("SELECT admitted_at, waiting FROM queue_digests").get()).toEqual({ admitted_at: null, waiting: 1 });

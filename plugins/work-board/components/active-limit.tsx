@@ -11,7 +11,7 @@ import { useTasksNavigation } from "../shell/routes.js";
 import { SettingsCard } from "../views/settings-card.js";
 import { LimitInputRow } from "./limit-input-row";
 
-const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR" } as const;
+const REASON_TEXT = { lead: "lead", work: "working", reservation: "start reserved", delivery: "start in flight", open_pr: "open PR", turn: "turn starting" } as const;
 
 /** The server's count, holders and the one write the settings page and the top bar share; the write is checked against the revision it was read at. */
 function useActiveLimit(projectId: string) {
@@ -51,7 +51,8 @@ function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) 
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
       {data.holders.map((holder) => {
         const content = <>
-          <span className="min-w-0 truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
+          <span className="min-w-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
+            <span className="block text-muted-foreground" title={holder.origin?.cause}>{holder.origin ? `Slot taken: ${holder.origin.path}, ${new Date(holder.origin.at).toLocaleString()}` : "Path unknown"}</span></span>
           <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
         </>;
         return <li key={holder.taskId}>
@@ -127,6 +128,12 @@ export function ActiveLimitSettings({ projectId }: { projectId: string }) {
             <div key={holder.taskId} className="flex items-center justify-between gap-2 text-xs">
               <span>{holder.key}: a launch has an unknown outcome and keeps its slot.</span>
               <Button size="sm" variant="outline" className="h-6" onClick={() => void rpc.call("releaseActiveCardReservation", { projectId, taskId: holder.taskId, reservationId: holder.reservationId! }).then(() => query.refresh())}>Release {holder.key}</Button>
+            </div>
+          ))}
+          {data.holders.filter((holder) => holder.reasons.includes("turn") && holder.turnClaim).map((holder) => (
+            <div key={`turn-${holder.taskId}`} className="flex items-center justify-between gap-2 text-xs">
+              <span>{holder.key}: a turn was let through and keeps its slot until the host shows it.</span>
+              <Button size="sm" variant="outline" className="h-6" onClick={() => void rpc.call("releaseTurnClaim", { projectId, taskId: holder.taskId, dispatchKey: holder.turnClaim!.dispatchKey, claimedAt: holder.turnClaim!.claimedAt }).then(() => query.refresh())}>Release {holder.key}</Button>
             </div>
           ))}
           {data.gateAttempts.length ? (

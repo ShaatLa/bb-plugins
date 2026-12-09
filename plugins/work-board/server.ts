@@ -62,7 +62,7 @@ export default async function plugin(bb: BbPluginApi) {
   registerTasksApi(bb, store);
   bb.background.schedule("plan-iteration-notices", "* * * * *", () => drainIterationNotices(bb));
   registerAttention(bb);
-  registerDispatchGate(bb);
+  registerDispatchGate(bb, store);
   registerQueue(bb, store);
   registerWorkingNotStarted(bb, store);
   registerChecks(bb);

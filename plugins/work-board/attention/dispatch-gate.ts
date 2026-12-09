@@ -1,4 +1,8 @@
 import type { BbPluginApi, MessageDispatchHookContext, MessageDispatchHookDecision } from "@get-bb/plugin-sdk";
+import { randomUUID } from "node:crypto";
+import type { TasksApiStore } from "../api";
+import { cardWorkLinkSql, claimTurnCards, isOwnerInput, markedCards, TURN_EVENTS, readFactsIfLimited, turnHoldText, turnProjects, turnStartCheck, type TurnHold } from "../active-limit/admission";
+import { recordAudit } from "../active-limit/store";
 import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
 import { EXECUTOR_MARKER_PREFIX, isExecutorReminderText } from "../steer";
@@ -53,7 +57,7 @@ export function reminderCard(db: Database, text: string): { valid: true; taskId:
  * cards, so a reminder, which may arrive long after it was sent, never clears one. The recovery gate runs only after
  * stale notices have been handled and before any pause is ended.
  */
-export function registerDispatchGate(bb: BbPluginApi): void {
+export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore): void {
   const db = bb.storage.database();
   const passes = new Map<string, number>();
   const deleting = new Set<string>();
@@ -218,10 +222,49 @@ export function registerDispatchGate(bb: BbPluginApi): void {
     // The digest was judged before the recovery wait above; it must still hold when the turn is let through.
     if (digests.some((digest) => digest.current && !digest.current())) return { action: "wait", reason: "Work Board is checking a reminder again", sendAt: Date.now() + 30_000 };
     if (real && ctx.attempt === "start-turn") {
+      // A turn takes a paused card back into the project's count with no admission. Only the owner's own input is let through at a full limit: every row must be judged by its host
+      // metadata, and one confirmed owner row lets the whole group through in its order. Anything else waits, with its message and the pause kept, until a slot is free.
+      const owner = ctx.queuedMessages.length ? ctx.queuedMessages.some(isOwnerInput) : isOwnerInput(ctx);
+      const hosts = new Map<string, Awaited<ReturnType<typeof readFactsIfLimited>>>();
+      // Cards whose settled claim these very rows carried (the host hid the rows during a pass and restored them on wait): judged again like a return from a pause.
+      const marked = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
+      const projects = turnProjects(db, ctx.thread.id, marked);
+      if (!owner && hostStore) for (const projectId of projects) hosts.set(projectId, await readFactsIfLimited(bb, hostStore, projectId));
+      // A claim of this thread whose own dispatch is still being held (another hook keeps its rows queued) is refreshed by identity on every pass: the newest turn event is read before the
+      // hook answers, so an unrelated turn that ran while the rows waited can never settle the claim. A queued claim matches its row ids; an inline claim that was deferred became a row created
+      // after the claim was written.
+      const rowsKey = ctx.queuedMessages.length ? `queued:${ctx.queuedMessages.map((row) => row.id).sort().join(",")}` : null;
+      const claimsSeenAgain = () => db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE thread_id=?").all(ctx.thread.id)
+        .filter((claim) => claim.dispatch_key === rowsKey || (claim.dispatch_key.startsWith("inline:") && ctx.queuedMessages.some((row) => row.createdAt >= Date.parse(claim.claimed_at) - 5_000)));
+      const pendingClaims = claimsSeenAgain();
+      // The newest turn event of the thread before this dispatch: the claim settles only on a turn accepted after it. Unreadable events mean the claim could never be judged, so the turn waits.
+      let baseline = 0;
+      if (projects.length || pendingClaims.length || marked.length) {
+        try { baseline = (await bb.sdk.threads.events.list({ threadId: ctx.thread.id, types: [...TURN_EVENTS], order: "desc", limit: "1" }))[0]?.seq ?? 0; }
+        catch (error) { bb.log.warn(`Turn claim baseline unreadable for ${ctx.thread.id}: ${errorMessage(error)}`); return { action: "wait", reason: "Work Board cannot read the thread's turn history", sendAt: Date.now() + 30_000 }; }
+      }
+      // The dispatch's trusted identity: the queued rows' ids (a retry or replay carries the same ones); an inline dispatch has none and is identified by its thread.
+      // An inline dispatch has no id and is never replayed by the core, so each one is its own dispatch: it replaces an older claim of the card and brings its own baseline.
+      const dispatchKey = ctx.queuedMessages.length ? `queued:${ctx.queuedMessages.map((row) => row.id).sort().join(",")}` : `inline:${ctx.thread.id}:${randomUUID()}`;
+      let hold: TurnHold | null = null;
       db.transaction(() => {
-        for (const { task_id } of db.prepare<[string], { task_id: string }>("SELECT DISTINCT task_id FROM task_threads WHERE thread_id=?").all(ctx.thread.id))
-          endPauses(db, task_id, "turn_started", ctx.thread.id);
+        // Marks and claims are read again here: a sweep may have released a claim while the events were being read, and a replay must not pass unchecked.
+        const markedNow = markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })));
+        if (!owner && (hold = turnStartCheck(db, ctx.thread.id, (projectId) => hosts.get(projectId) ?? {}, markedNow))) return;
+        for (const claim of claimsSeenAgain()) db.prepare<[number, string, string, string]>("UPDATE active_card_turn_claims SET baseline_seq=MAX(baseline_seq, ?), quiet_since=NULL WHERE task_id=? AND dispatch_key=? AND claimed_at=?").run(baseline, claim.task_id, claim.dispatch_key, claim.claimed_at);
+        claimTurnCards(db, ctx.thread.id, dispatchKey, baseline, markedNow);
+        // The same links the check judged: in a project with a limit only a current lead or a worker takes its card back, never a manager, an inherited parent link or a retired lead.
+        for (const { task_id } of db.prepare<[string], { task_id: string }>(
+          `SELECT DISTINCT x.task_id FROM task_threads x JOIN tasks t ON t.id=x.task_id LEFT JOIN project_active_card_limits l ON l.project_id=t.project_id
+           WHERE x.thread_id=? AND (l.card_limit IS NULL OR ${cardWorkLinkSql("x")})`).all(ctx.thread.id))
+          endPauses(db, task_id, "turn_started", ctx.thread.id, undefined, owner ? "the owner's own input" : "input from another session");
       })();
+      const held = hold as TurnHold | null;
+      if (held) {
+        recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
+          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; the message and the pause stay until a slot frees`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}` });
+        return { action: "wait", reason: turnHoldText(held), sendAt: Date.now() + 30_000 };
+      }
     }
     // Last, so that anything above that throws (the gate then answers wait) never leaves a digest marked admitted.
     if (digests.some((digest) => !digest.reminder)) markDigestsAdmitted(bb, digests.filter((digest) => !digest.reminder).map((digest) => digest.id));
@@ -241,7 +284,11 @@ export function registerDispatchGate(bb: BbPluginApi): void {
       const reminder = ctx.queuedMessages.length
         ? ctx.queuedMessages.some((row) => protectedNotice(rowText(row), row.originPluginId))
         : protectedNotice(ctx.input.text, ctx.originPluginId);
-      return reminder ? { action: "wait", reason: "Work Board cannot check a reminder", sendAt: Date.now() + 30_000 } : { action: "proceed" };
+      if (reminder) return { action: "wait", reason: "Work Board cannot check a reminder", sendAt: Date.now() + 30_000 };
+      // A start-turn that could take a paused card back into a project with a limit is not let through unchecked: the capacity could not be read, so it waits like any other held turn.
+      let limited = false;
+      try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })))).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
+      return limited ? { action: "wait", reason: "Work Board cannot check the project's active-card capacity", sendAt: Date.now() + 30_000 } : { action: "proceed" };
     }
   });
 }

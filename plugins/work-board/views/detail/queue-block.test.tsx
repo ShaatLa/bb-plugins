@@ -31,13 +31,13 @@ beforeEach(() => {
   };
 });
 afterEach(cleanup);
-const waitingHead = { reason: "capacity_full", detail: "capacity full on Example Mac (8 of 8 active)", readAt: "2026-11-29T10:00:00.000Z" } as const;
+const waitingHead = { reason: "capacity_full", detail: "machine capacity full on Example Mac (8 of 8 active threads)", readAt: "2026-11-29T10:00:00.000Z" } as const;
 
 it("shows the start-queue place and why the card waits, with the time the capacity was read", async () => {
   render(<QueueBlock taskId="t0" projectId="proj_t" queue={{ kind: "start", threadId: null, position: 1, waiting: waitingHead }} />);
   const section = await screen.findByRole("region", { name: "Queue" });
   await waitFor(() => expect(section.textContent).toContain("Start queue · 1 of 2"));
-  expect(section.textContent).toMatch(/capacity full.*Example Mac \(8 of 8 active\).*read /i);
+  expect(section.textContent).toMatch(/capacity full.*Example Mac \(8 of 8 active threads\).*read /i);
   expect(section.textContent).not.toMatch(/thr_|Name of/);
 });
 

@@ -280,11 +280,11 @@ describe("head and waiting reasons", () => {
     const [a, b] = [f.card("A", "todo"), f.card("B", "todo")];
     await startAdd(f, a); await startAdd(f, b);
     cli.total = 8; resetCapacityCache();
-    expect((await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting).toMatchObject({ reason: "capacity_full", detail: "capacity full on Example Mac (8 of 8 active)" });
+    expect((await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting).toMatchObject({ reason: "capacity_full", detail: "machine capacity full on Example Mac (8 of 8 active threads)" });
     cli.project = "fail"; resetCapacityCache();
     expect(await waiting(f)).toEqual({ [a.key]: "capacity_unknown", [b.key]: "behind_head" });
     cli.project = "ok"; cli.total = 5; resetCapacityCache();
-    expect((await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting).toMatchObject({ reason: "ready", detail: "ready — Example Mac has room (5 of 8 active)" });
+    expect((await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting).toMatchObject({ reason: "ready", detail: "ready — machine capacity: Example Mac has room (5 of 8 active threads)" });
     await sweep(f);
     expect((await f.call("queueList", { projectId: f.tracker.id, start: true })).queues[0].entries[0].waiting.reason).toBe("reminded");
     f.db.prepare("DELETE FROM task_start_reminders").run();

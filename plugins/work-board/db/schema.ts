@@ -1994,6 +1994,34 @@ export const MIGRATIONS = [
      state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0, recipient TEXT,
      attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT
    );`,
+  // Where each card's current slot came from, observed by the sweep and the limit read (local, never exported). `origin_*` stay empty when no recorded event explains the slot.
+  `CREATE TABLE active_card_holds (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     task_id TEXT NOT NULL,
+     since TEXT NOT NULL,
+     origin_path TEXT,
+     origin_at TEXT,
+     origin_cause TEXT,
+     PRIMARY KEY (project_id, task_id)
+   );
+   ALTER TABLE project_active_card_limits ADD COLUMN holds_read_at TEXT;
+   CREATE TABLE active_card_turn_claims (
+     task_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     thread_id TEXT NOT NULL,
+     dispatch_key TEXT NOT NULL,
+     baseline_seq INTEGER NOT NULL,
+     claimed_at TEXT NOT NULL,
+     quiet_since TEXT
+   );
+   CREATE TABLE active_card_turn_marks (
+     task_id TEXT PRIMARY KEY,
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     thread_id TEXT NOT NULL,
+     dispatch_key TEXT NOT NULL,
+     claimed_at TEXT NOT NULL,
+     settled_at TEXT NOT NULL
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

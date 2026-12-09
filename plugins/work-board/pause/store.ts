@@ -5,7 +5,7 @@ import { isClosedStatus } from "../shared/workflow-policy";
 import { createUlid } from "../db/store";
 import { transitionExecutors } from "./executor";
 import { MAX_PAUSE_MS } from "../shared/pause";
-import { noteResume, resumeHold } from "../active-limit/admission";
+import { noteResume, noteReturned, resumeHold } from "../active-limit/admission";
 import { resumedBody } from "./auto-comments";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -28,14 +28,16 @@ function comment(db: Database, taskId: string, body: string, at: string) {
   db.prepare<[string, string, string, string]>("INSERT INTO comments(id, task_id, kind, author_name, body, created_at) VALUES (?, ?, 'system', 'Work Board', ?, ?)").run(createUlid(), taskId, body, at);
 }
 /** Call inside the transaction of the action ending the pause. */
-export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean }): number {
+export function endPauses(db: Database, taskId: string, reason: PauseEndReason, actor: string, filter?: { signal?: string; threadId?: string; autoOnly?: boolean }, note?: string): number {
   const rows = db.prepare<[string], PauseRow>("SELECT * FROM task_pauses WHERE task_id=?").all(taskId)
     .filter(row => (filter?.signal ? row.signal === filter.signal : filter?.autoOnly ? row.source === "auto" : row.signal === "manual" || row.signal === "background") && (!filter?.threadId || row.thread_id === filter.threadId));
   if (!rows.length) return 0;
   // A card that would resume without a free project slot stays paused until ordinary admission (a manual resume is refused by its caller).
   const hold = rows.some(row => row.applied && row.signal !== "held") ? resumeHold(db, taskId, rows.map(row => row.id), reason) : null;
   if (hold) { if (reason !== "resume") noteResume(db, taskId, hold); return 0; }
-  if (reason !== "resume") noteResume(db, taskId, null);
+  // One trail entry for one return: a takeover that was held and now goes through is written once, by the return, not again as a resume.
+  const returned = rows.some(row => row.applied && row.signal !== "held") && noteReturned(db, taskId, rows.map(row => row.id), reason, actor, note);
+  if (reason !== "resume" && !returned) noteResume(db, taskId, null);
   const task = context(db, taskId);
   const at = new Date().toISOString();
   const threads = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND thread_id<>? AND live_status NOT IN ('completed','failed')").all(taskId, actor).map(row => row.thread_id);
