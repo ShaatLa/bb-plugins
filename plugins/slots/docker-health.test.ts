@@ -1,6 +1,6 @@
 import { describe, expect, it } from "vitest";
 import { homedir } from "node:os";
-import { dockerHealthReasons, dockerHealthSchema, dockerHostView, dockerSample, evaluateDocker, parseFileTable, withObservation, DOCKER_HEALTH_INTERVAL, type DockerSample } from "./docker-health.js";
+import { dockerHealthReasons, dockerHealthSchema, dockerHostView, dockerSample, evaluateDocker, parseInspect, parseFileTable, withObservation, DOCKER_HEALTH_INTERVAL, type DockerHostView, type DockerSample } from "./docker-health.js";
 import { dockerHostLine } from "./contract.js";
 import { dockerRemoteSchema, parseDockerRemote } from "./schemas.js";
 
@@ -46,7 +46,14 @@ describe("Docker health", () => {
       expect(view).toMatchObject({ remote: true, files: { state: "unknown", code: "command-failed", lastAt: null }, containers: { state: "known", value: 0, at } });
       const cli = dockerHostView("host_example", true, "observe", observe({ files: { used: 5, limit: 100 }, containers: null, unknown: { containers: "cli-missing" } }), at + 1);
       expect(cli).toMatchObject({ files: { state: "known", value: { used: 5, limit: 100 } }, containers: { state: "unknown", code: "cli-missing" } });
-      expect(dockerHostLine({ dockerHosts: [cli] }, "host_example")).toBe("Docker health · observe · files 5/100 · test containers unknown (cli-missing)");
+      expect(dockerHostLine({ dockerHosts: [cli] }, "host_example")).toBe("Docker health · observe · files 5/100 · test containers unknown (cli-missing) · Container inventory unknown does not by itself hold heavy runs");
+      // Same unknown inventory: no explanation while holding, with the inventory known, requested off, or disabled.
+      const line = (patch: Partial<DockerHostView>) => dockerHostLine({ dockerHosts: [{ ...cli, ...patch }] }, "host_example");
+      expect(line({ holding: true, reasons: ["file-table"] })).toBe("Docker health · observe · files 5/100 · test containers unknown (cli-missing) · holding: file-table");
+      expect(line({ containers: { state: "known", value: 0, at } })).toBe("Docker health · observe · files 5/100 · test containers 0 old");
+      expect(line({ containers: { state: "unknown", code: "disabled", lastAt: null } })).toBe("Docker health · observe · files 5/100 · test containers unknown (disabled)");
+      const off = dockerHostView("host_other", true, "off", undefined, at);
+      expect(dockerHostLine({ dockerHosts: [cli, off] }, "host_other")).toBe("Docker health · off · files unknown (disabled) · test containers unknown (disabled)");
     });
 
     it("keeps the last-known time, and treats a reading older than two intervals as expired", () => {
@@ -123,6 +130,15 @@ describe("Docker health", () => {
       expect(dockerHealthReasons(unknown)).toEqual(["stale-container"]);
       expect(dockerHealthReasons(step(unknown, { files: { used: 10, limit: 100 }, containers: null, unknown: { containers: "disabled" } }, 3 * I))).toEqual(["stale-container"]);
     });
+  });
+
+  it("reads an unlabelled container from the real inspect shape as a known inventory", () => {
+    const id = "a".repeat(64), now = Date.parse("2026-01-10T00:00:00Z"), created = "2026-01-01T00:00:00Z";
+    const line = (lease: string | null, use: string | null) => JSON.stringify([id, "/ci-db", created, lease, use]);
+    expect(parseInspect(line(null, null), 1, "ci-", now)).toEqual({ list: [{ id, slot: null }] });
+    expect(parseInspect(line("lease-1", null), 1, "ci-", now)).toEqual({ list: [{ id, slot: "lease-1" }] });
+    expect(parseInspect(line("lease-1", "use-1"), 1, "ci-", now)).toEqual({ list: [{ id, slot: "use-1" }] });
+    expect(parseInspect(JSON.stringify([id, "/ci-db", created, 5, null]), 1, "ci-", now)).toEqual({ code: "invalid-sample" });
   });
 
   it.runIf(process.platform === "darwin")("names the missing Docker socket as the inventory reason and an empty prefix as a disabled inventory", async () => {

@@ -257,7 +257,9 @@ export function dockerHostText(h: DockerHostView): string {
     `files ${signal<{ used: number; limit: number }>(h.files, v => `${v.used}/${v.limit}`)}`,
     `test containers ${signal<number>(h.containers, v => `${v} old`)}`,
     ...(h.reasons.length ? [`${h.holding ? "holding" : "would hold"}: ${h.reasons.join(", ")}`] : []),
-    ...(h.delivery ? [h.delivery] : []), ...(h.note ? [h.note] : [])].join(" · ");
+    ...(h.delivery ? [h.delivery] : []), ...(h.note ? [h.note] : []),
+    // Only the Docker health effect of an unknown inventory; an active hold shows its own reason instead.
+    ...(h.containers.state === "unknown" && h.containers.code !== "disabled" && h.requested !== "off" && !h.holding ? ["Container inventory unknown does not by itself hold heavy runs"] : [])].join(" · ");
 }
 /** The machine's Docker health line, once any machine uses the feature (then off machines show too); undefined while it is unused everywhere. */
 export const dockerHostLine = (view: Pick<StatusView, "dockerHosts">, hostId: string) =>

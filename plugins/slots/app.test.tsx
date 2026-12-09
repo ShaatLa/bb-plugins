@@ -663,7 +663,7 @@ test("each machine's heavy section shows its Docker health with every unknown pa
   const slot = render(() => ({ ok: true, data }));
   expect(await slot.findByText("Docker health · off · files unknown (disabled) · test containers unknown (disabled)")).toBeTruthy();
   await switchMachine(slot, "Build box");
-  expect(await slot.findByText("Docker health · observe · files 5/100 · test containers unknown (cli-missing)")).toBeTruthy();
+  expect(await slot.findByText("Docker health · observe · files 5/100 · test containers unknown (cli-missing) · Container inventory unknown does not by itself hold heavy runs")).toBeTruthy();
 });
 
 test("summary tiles add up every machine that can take work and every model device", async () => {

@@ -315,7 +315,7 @@ it("renders each machine's Docker health in the CLI status, with unknown parts a
     dockerHosts: [{ ...host, hostId: "a", files: { state: "known", value: { used: 5, limit: 100 }, at: 1 }, containers: { state: "known", value: 0, at: 1 } },
       { ...host, hostId: "b", remote: true, files: { state: "unknown", code: "timeout", lastAt: null }, containers: { state: "unknown", code: "timeout", lastAt: null } }] };
   expect(renderResult("status", { ok: true, data }, false).stdout?.split("\n").filter(line => line.includes("Docker")))
-    .toEqual(["  Docker health · observe · files 5/100 · test containers 0 old", "  Docker health · observe · files unknown (timeout) · test containers unknown (timeout)"]);
+    .toEqual(["  Docker health · observe · files 5/100 · test containers 0 old", "  Docker health · observe · files unknown (timeout) · test containers unknown (timeout) · Container inventory unknown does not by itself hold heavy runs"]);
 });
 
 it.each([

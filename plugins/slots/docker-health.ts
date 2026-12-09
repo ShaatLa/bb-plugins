@@ -55,7 +55,7 @@ export function parseFileTable(output: string | null): FileTable | null {
 
 const containerRecord = z.tuple([
   z.string().regex(/^[0-9a-f]{64}$/), z.string(), z.string(),
-  z.string(), z.string(),
+  z.string().nullable(), z.string().nullable(),
 ]);
 
 function socketKind(socket: string) {
@@ -87,9 +87,14 @@ async function containers(socket: string, prefix: string, now: number, signal: A
   const template = '[{{json .Id}},{{json .Name}},{{json .Created}},{{json (index .Config.Labels "bb.slots.lease")}},{{json (index .Config.Labels "bb.slots.use")}}]';
   const inspect = await run(docker, [...args, "inspect", "--format", template, ...ids], signal);
   if (!("out" in inspect)) return inspect;
-  if (!inspect.out || inspect.out.trim().split("\n").length !== ids.length) return { code: "invalid-sample" };
+  return parseInspect(inspect.out, ids.length, prefix, now);
+}
+
+/** One JSON line per container; a container without a label reports null, which means no lease/use. */
+export function parseInspect(out: string, count: number, prefix: string, now: number): { list: TestContainer[] } | { code: DockerUnknownCode } {
+  if (!out || out.trim().split("\n").length !== count) return { code: "invalid-sample" };
   const old: TestContainer[] = [];
-  for (const line of inspect.out.trim().split("\n")) {
+  for (const line of out.trim().split("\n")) {
     let record: unknown;
     try { record = JSON.parse(line); } catch { return { code: "invalid-sample" }; }
     const parsed = containerRecord.safeParse(record);

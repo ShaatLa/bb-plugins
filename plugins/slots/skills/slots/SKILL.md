@@ -145,7 +145,12 @@ the changed key. `bb slots config` without a key lists every value. Every operat
 supports `--json`. Other sessions read settings with `slots_configGet` (optional `key`) or `bb slots config get`. The manager's `slots_config` tool accepts `operation` (`get`, `set`,
 `unset`, or `show` to list all), plus `key` and `value`; with a key it returns
 `{key, value, default, max?, set}`.
-Configuration is plugin-owned; `bb plugin config slots` no longer applies.
+Configuration is plugin-owned; `bb plugin config slots` no longer applies to these settings.
+The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`) are the exception:
+read them with `bb plugin config slots` and write them with
+`bb plugin config slots set <key> <value>`, for example
+`bb plugin config slots set dockerHealthRemote host_example=observe:default`.
+`bb slots config` and `slots_config` stay for the settings Slots manages itself.
 The optional load watch warns heuristically at checkout level when processes
 use many cores without a heavy slot; small runs do not need a slot.
 

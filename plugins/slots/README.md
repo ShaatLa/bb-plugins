@@ -468,7 +468,7 @@ hosts. Clear disables the observer without changing event preferences.
 Only the grouped editor is shown: Machine Slots no longer defines host-rendered
 settings descriptors. Configuration lives in atomic `config.json` beside `state.json`,
 with only explicitly set keys. Defaults and maxima continue to follow the machine.
-`bb plugin config slots` no longer applies; use `bb slots config` or `slots_config`.
+`bb plugin config slots` no longer applies to settings Slots manages itself; use `bb slots config` or `slots_config` for those. The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`) are the exception: read them with `bb plugin config slots` and write them with `bb plugin config slots set <key> <value>`.
 
 The frontend RPCs `settingsRead` and `settingsWrite` return values, defaults,
 maxima and explicitly set keys. Writes accept a partial `values` object and/or
@@ -622,7 +622,8 @@ Remote runs return the command’s exit code; exit 69 indicates bb cannot determ
 Docker health is off by default. The fields below configure the BB server Mac;
 other machines are configured by `dockerHealthRemote` (see
 "Other machines"). Configure native fields one at a time through
-`bb plugin config slots set <key> <value>`. Start with `dockerHealthMode observe`
+`bb plugin config slots set <key> <value>` (read them with `bb plugin config slots`;
+`bb slots config` does not manage them). Start with `dockerHealthMode observe`
 and an available Slots observer. In observe mode, `bb slots log --json` records
 one `docker-health` sample per minute and reports when a hold would have applied.
 Collect at least 24 hours including the usual load peak. Check for missing
@@ -669,7 +670,9 @@ for example `host_example=observe:default,host_example2=hold:default:ci-`. `mode
 `off`, `observe` or `hold`; `profile` is the machine's Colima profile, whose Unix
 socket `~/.colima/<profile>/docker.sock` is read under that machine's own home
 directory (nothing else is accepted); `prefix` replaces `dockerHealthTestPrefix`
-for that machine. A machine in `remoteHosts` without an entry is `off`. Start
+for that machine. For example,
+`bb plugin config slots set dockerHealthRemote host_example=observe:default`.
+A machine in `remoteHosts` without an entry is `off`. Start
 with `observe`; the operator turns on `hold` after coordinating with whoever
 runs measurements, because a hold keeps new heavy work off that machine. The
 thresholds and hysteresis are shared with this Mac.
