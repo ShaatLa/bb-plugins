@@ -19,7 +19,7 @@ const app = await loadPluginApp(() => import("../../app"));
 afterEach(cleanup);
 const settle = (ms = 300) => new Promise((resolve) => setTimeout(resolve, ms));
 
-async function mount(options: { enabled?: boolean; history?: boolean; imported?: boolean } = {}) {
+async function mount(options: { enabled?: boolean; history?: boolean; imported?: boolean; titles?: Record<string, string> } = {}) {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: { list: async () => [], get: async () => { throw new Error("host unavailable"); } }, providers: { list: async () => [] } } });
   const store = createStore(bb);
   registerTasksApi(bb, store);
@@ -31,7 +31,7 @@ async function mount(options: { enabled?: boolean; history?: boolean; imported?:
   if (options.history) seed(db, task.id, options.imported === true);
   const rpc: Record<string, (input: unknown) => Promise<unknown>> = {};
   for (const method of Object.keys(tasksRpcContract)) rpc[method] = (input) => harness.callRpc(method as never, input as never);
-  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc: rpc as never });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc: rpc as never, sdk: { threads: { list: async (query?: { threadIds?: readonly string[] }) => (query?.threadIds ?? []).filter((id) => options.titles?.[id] !== undefined).map((id) => ({ id, title: options.titles![id] })) } } as never });
   return { slot, harness, task, dispose: async () => { cleanup(); await harness.dispose(); } };
 }
 
@@ -129,6 +129,34 @@ describe("the Staffing tab", () => {
     fireEvent.mouseDown(t.slot.getByRole("tab", { name: "Activity" }), { button: 0 });
     await t.slot.findByText("Ordinary progress");
     expect(t.slot.queryByText(/proposal by/)).toBeNull();
+    await t.dispose();
+  });
+
+  it("shows thread titles instead of ids, with the full title in the tooltip and the id when a title is unknown", async () => {
+    const longTitle = "Implement the staffing summary for the example card with extra detail";
+    const t = await mount({ enabled: true, history: true, titles: { thr_lead: "Example lead", thr_manager: "Example manager", thr_child: longTitle } });
+    fireEvent.mouseDown(await t.slot.findByRole("tab", { name: "Staffing" }), { button: 0 });
+    const panel = await t.slot.findByRole("tabpanel", { name: "Staffing" });
+    await within(panel).findAllByText("Example lead");
+    const events = within(panel).getByLabelText("Round 2 events").textContent ?? "";
+    expect(events).toContain("Example manager declared executor");
+    expect(events).toContain("lead proposal by Example lead");
+    expect(events).toContain("planner proposal by thr_planner"); // no title known: the id stays
+    expect(events).not.toContain("thr_lead");
+    const executor = within(panel).getByLabelText("Role executor");
+    expect(executor.textContent).toMatch(/Lead:.*light.*\(Example lead\)/);
+    expect(executor.textContent).toMatch(/Planner:.*\(thr_planner\)/);
+    const started = within(within(executor).getByTestId("staffing-launch")).getByRole("button");
+    expect(started.textContent).toBe("Implement the staffing summary for the…");
+    expect(started.querySelector("span")!.getAttribute("title")).toBe(longTitle);
+    expect(within(within(panel).getByTestId("staffing-round-2")).getByText(/Round 2 · .*declared by/).textContent).toContain("declared by Example manager");
+    // Every name opens its thread: one in an event line, and one whose title is unknown.
+    const eventList = within(panel).getByLabelText("Round 2 events");
+    fireEvent.click(within(eventList).getAllByRole("button", { name: "Example lead" })[0]!);
+    fireEvent.click(within(eventList).getAllByRole("button", { name: "thr_planner" })[0]!);
+    expect(t.slot.navigateCalls).toEqual([{ method: "toThread", threadId: "thr_lead" }, { method: "toThread", threadId: "thr_planner" }]);
+    expect(within(eventList).getAllByRole("button", { name: "Example lead" })[0]!.getAttribute("title")).toBe("Example lead");
+    expect(within(eventList).queryByRole("button", { name: "Work Board" })).toBeNull();
     await t.dispose();
   });
 
