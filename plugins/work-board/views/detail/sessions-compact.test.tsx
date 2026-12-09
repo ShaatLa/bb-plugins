@@ -21,13 +21,15 @@ type Link = ReturnType<typeof link>;
 const catalog = { roles: [{ key: "lead", label: "Lead" }, { key: "reader", label: "Reader" }, { key: "critic", label: "Critic" }], revision: 1, explicit: true };
 const model = (threadId: string) => ({ model: `model-${threadId}`, reasoningLevel: "high", permissionMode: "auto", serviceTier: "default", source: "client/turn/start" });
 
-function Sessions({ threads, retired = [], current = task }: { threads: Link[]; retired?: object[]; current?: typeof task }) {
-  return <TasksRefreshProvider><TaskSessions task={current} threads={threads} unavailableThreadIds={[]} /><span data-retired={retired.length} /><button type="button">After</button></TasksRefreshProvider>;
+const pullRequest = { url: "https://github.com/acme/bb/pull/12", number: 12, title: "Ship the PR pill", state: "merged" as const, updatedAt: "2026-07-16T10:00:00.000Z", threadIds: ["thr_1"] };
+function Sessions({ threads, retired = [], current = task, pullRequests }: { threads: Link[]; retired?: object[]; current?: typeof task; pullRequests?: (typeof pullRequest)[] }) {
+  return <TasksRefreshProvider><TaskSessions task={current} threads={threads} pullRequests={pullRequests} unavailableThreadIds={[]} /><span data-retired={retired.length} /><button type="button">After</button></TasksRefreshProvider>;
 }
-const mount = (threads: Link[], options: { retired?: object[]; task?: typeof task; rolesLoading?: boolean; defaults?: (args: { threadId: string; signal?: AbortSignal }) => unknown } = {}) => {
+const mount = (threads: Link[], options: { retired?: object[]; task?: typeof task; pullRequests?: (typeof pullRequest)[]; rolesLoading?: boolean; defaults?: (args: { threadId: string; signal?: AbortSignal }) => unknown } = {}) => {
   const defaultExecutionOptions = vi.fn(options.defaults ?? (async ({ threadId }: { threadId: string }) => model(threadId)));
-  const slot = renderSlot({ component: Sessions }, { threads, retired: options.retired, current: options.task }, {
+  const slot = renderSlot({ component: Sessions }, { threads, retired: options.retired, current: options.task, pullRequests: options.pullRequests }, {
     sdk: { threads: { defaultExecutionOptions } } as never,
+    openUrl: () => true,
     rpc: { getSessionRoles: () => (options.rolesLoading ? new Promise(() => {}) : catalog), listTaskThreads: () => ({ taskThreads: threads, retiredLeads: options.retired ?? [] }) },
   });
   return { slot, defaultExecutionOptions };
@@ -36,7 +38,7 @@ const retiredLead = (n: number) => ({ id: `01HZZZZZZZZZZZZZZZZZZR${String(n).pad
 const settle = () => act(() => new Promise<void>((resolve) => setTimeout(resolve, 30)));
 const opens = (slot: { queryAllByRole: (role: string, options: object) => HTMLElement[] }) => slot.queryAllByRole("button", { name: /^Open thread/ }).map((button) => button.getAttribute("aria-label"));
 
-it("shows one line per session: role, visible status, short title, model and time, with the full title in the tooltip", async () => {
+it("shows two lines per session: role and status, then model, short title and time, with the full title in the tooltip", async () => {
   const { slot } = mount([link(1, "EXA-12 Reader: Inspect logs", "reader", "working")]);
   const open = await slot.findByRole("button", { name: "Open thread EXA-12 Reader: Inspect logs" });
   expect(open.textContent).toBe("Inspect logs");
@@ -47,10 +49,34 @@ it("shows one line per session: role, visible status, short title, model and tim
   expect(row.textContent).toMatch(/\d\d?\/\d\d?\/\d{4}|ago|just now/);
   expect(row.querySelectorAll("p, br, [class*=whitespace-normal]")).toHaveLength(0);
   expect(open.className).toContain("truncate");
+  // The first line holds the role and the state; the second the model, the title and the time.
+  const [state, detail] = [...row.querySelectorAll<HTMLElement>("[data-session-line]")];
+  expect(row.querySelectorAll("[data-session-line]")).toHaveLength(2);
+  expect(state!.getAttribute("data-session-line")).toBe("state");
+  expect(state!.querySelector("select")).toBeTruthy();
+  expect(state!.textContent).toContain("Working");
+  expect(state!.contains(open)).toBe(false);
+  expect(detail!.getAttribute("data-session-line")).toBe("detail");
+  expect(detail!.contains(open)).toBe(true);
+  expect(detail!.textContent).toMatch(/^model-thr_1 · high.*(\d\d?\/\d\d?\/\d{4}|ago|just now)$/);
+  expect(detail!.querySelector("select")).toBeNull();
+  // The role has room for its whole label: it is not held to a fixed narrow box.
+  expect((state!.querySelector("select") as HTMLElement).className).not.toMatch(/w-\[4\.5rem\]/);
   // Keyboard focus shows the full title.
   fireEvent.keyDown(document.body, { key: "Tab" });
   act(() => open.focus());
   expect((await slot.findAllByText("EXA-12 Reader: Inspect logs")).some((node) => node.closest("[role=tooltip], [data-radix-popper-content-wrapper]"))).toBe(true);
+});
+
+it("keeps the pull request pill reachable after the title, in the original tab order, and opens it", async () => {
+  const { slot } = mount([link(1, "Alpha", "reader", "working")], { pullRequests: [pullRequest] });
+  const pill = (await slot.findByRole("link", { name: "Pull request #12: Ship the PR pill (Merged)" })) as HTMLAnchorElement;
+  const open = slot.getByRole("button", { name: "Open thread Alpha" });
+  expect(pill.closest("[data-session-pill]")!.parentElement).toBe(open.closest("[data-thread-status]")); // a row's own child: shown at the right of the first line, last in the tab order
+  expect(open.compareDocumentPosition(pill) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(pill.href).toBe("https://github.com/acme/bb/pull/12");
+  fireEvent.click(pill);
+  expect(slot.navigateCalls).toContainEqual({ method: "openUrl", url: "https://github.com/acme/bb/pull/12" });
 });
 
 it.each([["starting", "Starting"], ["working", "Working"], ["idle", "Idle"], ["completed", "Completed"], ["failed", "Failed"]] as const)("names the %s status in visible text beside its dot", async (status, label) => {
@@ -77,8 +103,9 @@ it("gives the failed row the usual inner space and bleeds its box outward, so it
   const classes = (row: HTMLElement) => row.className.split(/\s+/);
   expect(classes(failed)).toEqual(expect.arrayContaining(["px-2", "-mx-2", "border", "rounded"]));
   expect(classes(failed)).not.toContain("px-1");
-  // The one-line layout is unchanged: the same flex row, with the same truncation as a sibling.
-  expect(classes(failed)).toEqual(expect.arrayContaining(["flex", "min-w-0", "items-center", "gap-1.5"]));
+  // The two-line layout is the same as a sibling's: a column of the same lines.
+  expect(classes(failed)).toEqual(expect.arrayContaining(["flex", "min-w-0", "flex-col"]));
+  expect(failed.querySelectorAll("[data-session-line]")).toHaveLength(2);
   expect(classes(sibling).some((name) => /^(-mx|px)-/.test(name))).toBe(false);
 });
 

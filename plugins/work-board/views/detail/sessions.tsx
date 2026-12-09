@@ -19,6 +19,8 @@ import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../ses
 
 const REACTIVATE = "__reactivate-lead";
 const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead" ? (thread.historicalLead ? "Former lead" : "Active lead") : label);
+/** The role's box on the first line: as wide as its name needs, never more than the line's larger part, so the status stays beside it at narrow widths. */
+const ROLE_BOX = "min-w-0 max-w-[65%] shrink";
 const noRoleLabel = (availability?: RoleAvailability) => availability ? rolelessLabel(availability) : "No role";
 
 /** The role of one attached session, set from the project's roles; a role removed from them stays visible, marked, until corrected. */
@@ -37,7 +39,7 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
   };
   const picker = (
     <select aria-label={`Role of ${thread.title || thread.threadId}`} value={thread.role ?? ""} disabled={busy || readOnly} onChange={(event) => void change(event.target.value)}
-      className={cn("block h-6 truncate rounded bg-transparent pr-1 text-xs text-muted-foreground enabled:cursor-pointer enabled:hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", readOnly ? "pointer-events-none w-full" : "w-[4.5rem] max-w-[30%] shrink-0")}>
+      className={cn("block h-6 truncate rounded bg-transparent pr-1 text-xs text-muted-foreground enabled:cursor-pointer enabled:hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", readOnly ? "pointer-events-none w-full" : cn(ROLE_BOX, "w-auto"))}>
       <option value="">{noRoleLabel(thread.roleAvailability)}</option>
       {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
       {/* The slot's holder reads Active lead and a replaced lead Former lead, from the stored fact: there is no second, plain Lead badge. */}
@@ -54,7 +56,7 @@ function FullRoleName({ text, children }: { text: string; children: ReactNode })
   return (
     <Tooltip>
       <TooltipTrigger asChild>
-        <span tabIndex={0} className="block w-[4.5rem] max-w-[30%] shrink-0 rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring">{children}</span>
+        <span tabIndex={0} className={cn(ROLE_BOX, "block rounded focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring")}>{children}</span>
       </TooltipTrigger>
       <TooltipContent>{text}</TooltipContent>
     </Tooltip>
@@ -91,7 +93,10 @@ function holdProps(ctx: RowContext, id: string, open = false) {
 const disclosureButton = "flex w-full items-center gap-1.5 rounded py-1 text-left text-muted-foreground hover:text-foreground focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring";
 const Chevron = ({ open }: { open: boolean }) => <Icon name="ChevronRight" aria-hidden className={cn("size-3.5 shrink-0 transition-transform motion-reduce:transition-none", open && "rotate-90")} />;
 
-/** One session on one line: role, status, title, model, time and the pull request. The long values truncate; the full title is in the tooltip. */
+/**
+ * One session on two lines. First: role and status. Second: model, title and time. The long values truncate; the full title is in the tooltip.
+ * The pull request pill is last in the row's order, so the tab order stays role, title, pull request, and sits at the right of the first line.
+ */
 function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ctx: RowContext; current?: boolean; nested?: boolean }) {
   const openThread = useOpenThread();
   const meta = THREAD_STATUS_META[thread.liveStatus];
@@ -101,6 +106,9 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
   const model = useSessionModel(ctx.store, thread.threadId, thread.liveStatus);
   const failed = thread.liveStatus === "failed";
   const time = formatRelativeTime(failed ? thread.updatedAt : thread.attachedAt);
+  const pullRequest = ctx.pullRequests?.find((pr) => pr.threadIds.includes(thread.threadId));
+  const unavailable = ctx.unavailableThreadIds.includes(thread.threadId);
+  const hasPill = pullRequest !== undefined || unavailable;
   return (
     <div
       role={current ? "group" : undefined}
@@ -108,28 +116,37 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
       data-thread-status={thread.liveStatus}
       {...holdProps(ctx, thread.threadId)}
       className={cn(
-        "flex min-w-0 items-center gap-1.5 py-1.5",
+        "relative flex min-w-0 flex-col gap-0.5 py-1.5",
         current && "border-b border-border",
         // px-2 is the inner space of the other highlighted rows; -mx-2 lets the box bleed into the section padding so the text stays on the sibling rows' and heading's edge.
         failed && "-mx-2 rounded border border-destructive/60 bg-destructive/5 px-2 text-destructive",
       )}
     >
-      {ctx.roles
-        ? <RolePicker task={ctx.task} thread={thread} roles={ctx.roles} onError={ctx.setRoleError} />
-        : <FullRoleName text={thread.role ? roleLabel(thread, thread.role) : noRoleLabel(thread.roleAvailability)}><span className="block truncate text-muted-foreground">{thread.role ? roleLabel(thread, thread.role) : noRoleLabel(thread.roleAvailability)}</span></FullRoleName>}
-      <span className={cn("inline-flex shrink-0 items-center gap-1 whitespace-nowrap", meta.textClassName)}>
-        <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", meta.dotClassName)} />{meta.label}
-      </span>
-      <Tooltip>
-        <TooltipTrigger asChild>
-          <button type="button" aria-label={`Open thread ${title}`} className="min-w-0 flex-auto truncate text-left font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring" onClick={() => openThread(thread.threadId)}>{shown}</button>
-        </TooltipTrigger>
-        <TooltipContent>{title}</TooltipContent>
-      </Tooltip>
-      {/* While the model is unread or unreadable, the preset's name stands in; it claims nothing about the current model. */}
-      <span className="min-w-0 shrink-[4] truncate text-muted-foreground" title={model ? undefined : "Preset"}>{model ?? thread.presetName}</span>
-      <span className={cn("shrink-0 whitespace-nowrap", !failed && "text-muted-foreground")} title={`${failed ? "Failed" : "Attached"} ${time}`}>{time}</span>
-      <ThreadPullRequestPill pullRequest={ctx.pullRequests?.find((pr) => pr.threadIds.includes(thread.threadId))} unavailable={ctx.unavailableThreadIds.includes(thread.threadId)} />
+      <div data-session-line="state" className={cn("flex min-h-6 min-w-0 items-center gap-1.5", hasPill && "pr-16")}>
+        {ctx.roles
+          ? <RolePicker task={ctx.task} thread={thread} roles={ctx.roles} onError={ctx.setRoleError} />
+          : <FullRoleName text={thread.role ? roleLabel(thread, thread.role) : noRoleLabel(thread.roleAvailability)}><span className="block truncate text-muted-foreground">{thread.role ? roleLabel(thread, thread.role) : noRoleLabel(thread.roleAvailability)}</span></FullRoleName>}
+        <span className={cn("inline-flex shrink-0 items-center gap-1 whitespace-nowrap", meta.textClassName)}>
+          <span aria-hidden className={cn("size-1.5 shrink-0 rounded-full", meta.dotClassName)} />{meta.label}
+        </span>
+      </div>
+      <div data-session-line="detail" className="flex min-w-0 items-center gap-1.5">
+        {/* While the model is unread or unreadable, the preset's name stands in; it claims nothing about the current model. */}
+        <span className="min-w-0 max-w-[60%] shrink-0 truncate text-muted-foreground" title={model ? model : "Preset"}>{model ?? thread.presetName}</span>
+        <Tooltip>
+          <TooltipTrigger asChild>
+            <button type="button" aria-label={`Open thread ${title}`} className="min-w-0 flex-auto truncate text-left font-medium hover:underline focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring" onClick={() => openThread(thread.threadId)}>{shown}</button>
+          </TooltipTrigger>
+          <TooltipContent>{title}</TooltipContent>
+        </Tooltip>
+        <span className={cn("shrink-0 whitespace-nowrap", !failed && "text-muted-foreground")} title={`${failed ? "Failed" : "Attached"} ${time}`}>{time}</span>
+      </div>
+      {hasPill ? (
+        // Centred on the first line (min-h-6 below the row's top padding); a failed row's box is padded by px-2, so the pill keeps inside it.
+        <span data-session-pill className={cn("absolute top-[1.125rem] flex -translate-y-1/2 items-center", failed ? "right-2" : "right-0")}>
+          <ThreadPullRequestPill pullRequest={pullRequest} unavailable={unavailable} />
+        </span>
+      ) : null}
     </div>
   );
 }
