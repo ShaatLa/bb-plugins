@@ -5,6 +5,7 @@ import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type Pl
 import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
+import type { OrphanReport } from "./orphans.js";
 import type { LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
@@ -41,6 +42,16 @@ function inputTransportLines(summary: PlacementSummary, name: (hostId: string) =
 /** Input copies whose use ended and whose removal is retrying or spent. */
 const inputStagingLines = (view: StatusView) => view.inputStaging?.length
   ? [`Input copies not yet removed: ${view.inputStaging.length}`, ...view.inputStaging.slice(0, 10).map(r => `  ${r.useId} · ${view.leaseHosts?.[r.hostId]?.name ?? r.hostId} · ${r.status === "pending" ? "cleanup pending" : "retrying"}${r.code ? ` · ${r.code}` : ""} · ${r.attempts} failed attempts`)] : [];
+/** e.g. `host_example · mode report · registered 12 · clean 9 · live 1 · would stop 1 · unknown 0 · probe 40 ms`, then up to 100 candidate rows. */
+export function orphanLines(report: OrphanReport): string[] {
+  const hosts = Object.entries(report.hosts);
+  if (!hosts.length) return [`Orphan sweep · mode ${report.mode} · no registered runs`];
+  return hosts.flatMap(([hostId, h]) => [
+    `${hostId} · orphan sweep ${report.mode} · registered ${h.registered} · checked ${h.counters.checked} · clean ${h.counters.clean} · live ${h.counters.live} · waiting for launcher ${h.counters.waitLauncher} · would stop ${h.counters.wouldStop} · unknown ${h.counters.unknown} · expired ${h.counters.expired}${h.overflow ? ` · registry full ${h.overflow}` : ""} · probe ${h.probeMs} ms${h.clock ? ` · clock ${h.clock.skewMs >= 0 ? "+" : ""}${h.clock.skewMs} ms (at most ${h.clock.worstMs} ms off${h.clock.trusted ? "" : ", not trusted: checks on this machine stay unknown"})` : ""}`,
+    ...h.candidates.map(r => `  ${r.verdict} · ${r.threadId} · ${r.useId} · ${r.members} process${r.members === 1 ? "" : "es"} in ${r.groups} group${r.groups === 1 ? "" : "s"} · ${r.reason} · ${r.confidence}${r.nextCheckAt ? ` · next ${new Date(r.nextCheckAt).toISOString()}` : ""}`),
+    ...(h.skipped ? [`  ${h.skipped} more not shown`] : []),
+  ]);
+}
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
 const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
 /** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
@@ -78,7 +89,7 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
-      ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
+      ]), ...(view.orphans && Object.values(view.orphans.hosts).some(h => h.registered) ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
     }
     case "log": {
       const { events } = data as { events: AuditEvent[] };
@@ -97,6 +108,11 @@ function humanOutput(method: string, data: unknown): string {
     case "port": return `Port ${(data as { port: number }).port}`;
     case "prioritize": return `${(data as SlotRequest).id} priority ${(data as SlotRequest).priority}`;
     case "setCapacity": return `Capacity ${plural((data as { capacity: number }).capacity, "slot")}`;
+    case "runRegister": {
+      const r = data as { regId: string | null; hostId?: string; reason?: string };
+      return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
+    }
+    case "orphans": return orphanLines(data as OrphanReport).join("\n");
     case "clock": {
       const outcome = data as { kind?: string; token?: string; canStep?: boolean; reason?: string } | null;
       return !outcome ? "Done." : outcome.kind === "held" ? `held ${outcome.token} canStep ${outcome.canStep}` : outcome.kind === "refused" ? `refused: ${outcome.reason}` : outcome.kind ?? "Done.";
@@ -438,6 +454,13 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return renderResult("clock", await call("clockEnd", { ...base, result: o.result, stepState: o["step-state"], ...(before ? { beforeUs: before } : {}), ...(after ? { afterUs: after } : {}),
           ...(o.offset !== undefined ? { offsetUs: Number(o.offset) } : {}), ...(o.detail ? { detail: o.detail.slice(0, 200) } : {}) }, c), json);
       } }),
+    run: cliCommand({ summary: "slots-run internals: `register --use <id>` prints a one-time registration id for the launcher, or `none <reason>`", options: { json, thread, use: { type: "string", description: "Use ID" }, host: { type: "string", description: "Machine the command runs on (remote runs); must be the lease's machine" } },
+      positionals: [{ name: "operation", description: "register", required: true }],
+      async run(i, c) {
+        if (i.positionals.operation !== "register" || !i.options.use) return renderResult("runRegister", { ok: false, error: { code: "invalid-input", message: "usage: run register --use <id>" } }, !!i.options.json);
+        return renderResult("runRegister", await call("runRegister", { threadId: i.options.thread, useId: i.options.use, ...(i.options.host ? { hostId: i.options.host } : {}) }, c), !!i.options.json);
+      } }),
+    orphans: cliCommand({ summary: "Orphan sweep report: processes of finished slots-run uses found per host (report only unless stop mode is on)", options: { json }, async run(i, c) { return renderResult("orphans", await call("orphans", {}, c, false), !!i.options.json); } }),
     placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
       async run(i, c) {
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;

@@ -8,6 +8,9 @@ import { parseAssertions, parseDisplay, parseIdle } from "./presence.js";
 import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
 import { cleanInput } from "./input-cleaner.js";
+import { realDeps, snapshot } from "./orphans-host.js";
+
+const orphanDeps = realDeps();
 
 const run = async (file: string, args: string[]) => (await promisify(execFile)(file, args, { timeout: 4000, maxBuffer: 1 << 20 })).stdout;
 const DISPLAY = 'ObjC.import("CoreGraphics"); $.CGDisplayIsAsleep($.CGMainDisplayID())';
@@ -25,6 +28,7 @@ export default experimental_defineHostEntry({
       ]);
       return { idleSeconds, displayAsleep, media, memFreePct: readings?.memFreePct ?? null, load1: readings?.load1 ?? null, cores: Math.max(1, availableParallelism?.() ?? cpus().length) };
     },
+    procSnapshot: input => snapshot(orphanDeps, input),
     async dockerHealth({ profile, prefix }) {
       const sample = await dockerSample(join(homedir(), ".colima", profile, "docker.sock"), prefix, Date.now(), AbortSignal.timeout(4500), REMOTE_DOCKER_CLI);
       return {

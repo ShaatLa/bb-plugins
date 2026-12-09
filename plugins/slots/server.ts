@@ -16,6 +16,9 @@ import { decidePresence, presenceHostContract, type Presence, type RawPresence }
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
+import { createOrphanManager, type HostApi } from "./orphan-manager.js";
+import type { OrphanMode } from "./orphans.js";
+import { realpath } from "node:fs/promises";
 import { registerCli } from "./cli.js";
 
 export function formatNotification(message: import("./contract.js").NotificationMessage): string {
@@ -37,6 +40,9 @@ export interface Runtime {
   monotonic: () => number;
   /** One machine's presence probe; defaults to this plugin's host entry on that machine. */
   presence?: (hostId: string) => Promise<RawPresence>;
+  /** Process probe, signal and cleanup of one machine; default is this plugin's host entry on it. */
+  orphanHost?: HostApi;
+  orphanSleep?: (ms: number) => Promise<void>;
   /** One machine's Docker health probe; defaults to this plugin's host entry on that machine. */
   dockerProbe?: (hostId: string, input: { profile: string; prefix: string }, signal: AbortSignal) => Promise<DockerProbe>;
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
@@ -113,7 +119,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     dockerHealthRemote: { type: "string", label: "Docker health of other machines (host ID=mode:Colima profile[:test prefix])", default: "", experimental_schema: dockerRemoteSchema },
     dockerHealthManagers: { type: "string", label: "Docker health project managers (project ID=thread ID)", default: "", experimental_schema: z.string().regex(/^(?:proj_[A-Za-z0-9_-]+=thr_[A-Za-z0-9_-]+(?:,proj_[A-Za-z0-9_-]+=thr_[A-Za-z0-9_-]+)*)?$/) },
   } satisfies Record<string, PluginSettingDescriptor>;
-  const nativeSettings = bb.settings.define({ ...dockerSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
+  const orphanSettings = {
+    orphanMode: { type: "select", label: "Orphan sweep", description: "report (default): find processes of finished slots-run uses and only report them; off: no registrations or checks. This release never stops a process or removes a file.", options: ["off", "report"], default: "report" },
+  } satisfies Record<string, PluginSettingDescriptor>;
+  const nativeSettings = bb.settings.define({ ...dockerSettings, ...orphanSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
   let native = await nativeSettings.get();
   nativeSettings.onChange(next => { native = next; bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }); });
   const defaults = Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as SettingValues;
@@ -282,6 +291,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await flushPlaces();
     await markEndedInputs(runtime.now());
     kickInputs();
+    await orphans.sync();
     if (changed) bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
     return change.result;
   }
@@ -365,6 +375,29 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       throw error;
     }
   }
+  let orphanClient: ReturnType<typeof bb.hosts.experimental_client<typeof slotsHostContract>> | undefined;
+  const hostClient = () => (orphanClient ??= bb.hosts.experimental_client({ contract: slotsHostContract }));
+  const orphanHost: HostApi = runtime.orphanHost ?? {
+    snapshot: (hostId, input, signal) => hostClient().call("procSnapshot", input, { hostId, timeoutMs: 8000, signal }),
+  };
+  const orphans = createOrphanManager({
+    dir: store.dir, now: runtime.now, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
+    mode: () => (native.orphanMode ?? "report") as OrphanMode,
+    state: () => state, lookup, host: orphanHost,
+    audit: event => store.audit(event), publish: () => bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }),
+    warn: message => bb.log.warn(message),
+    notify: async (threadId, text) => { try { await sendOrAppend(bb, { threadId, text, guard: deadline }); } catch (error) { bb.log.warn(`Slots orphan notify ${threadId} failed: ${String(error)}`); } },
+    cwdRoots: async (threadId, hostId) => {
+      if (hostId !== localHostId) return {};
+      const storage = await realpath(join(dataDir, "thread-storage", threadId)).catch(() => undefined);
+      const thread = await lookup(threadId).catch(() => null);
+      const environmentId = (thread as { environmentId?: string | null } | null)?.environmentId;
+      const envPath = environmentId ? await deadline(bb.sdk.environments.get({ environmentId })).then(e => (e as { path?: string | null }).path ?? undefined, () => undefined) : undefined;
+      // lsof reports real paths, so both roots are compared as real paths.
+      const env = envPath ? await realpath(envPath).catch(() => undefined) : undefined;
+      return { storage, env };
+    },
+  });
   async function checkThread(threadId: string) {
     const thread = await lookup(threadId);
     if (!thread || thread.deletedAt || thread.archivedAt) {
@@ -391,6 +424,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       persisted.add(placeKey(event));
       if (event.type === "place" && (event.at >= runtime.now() - DAY || event.retryOf)) remember(event);
     }
+    await orphans.load();
     await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
     const ids = new Set([...(settings.observerThreadId ? [settings.observerThreadId] : []), ...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId)]);
     // Owners first: a dead child must never return a lease to a dead owner.
@@ -589,8 +623,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
           .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
         const spentInputs = inputRecords.filter(r => r.status !== "staged");
-        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
+      if (method === "runRegister") return { ok: true, data: await orphans.register(p.threadId, p.useId, p.hostId) };
+      if (method === "orphans") return { ok: true, data: orphans.report([localHostId, ...Object.keys(settings.hosts)]) };
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
       if (method === "placement") {
@@ -720,12 +756,13 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     grant: "Manager only: grant a queued request out of order; capacity and the machine check still apply. Other agents must not call it.",
     setCapacity: "Manager only: persist a pool's capacity; live leases are kept. Other agents must not call it.",
     log: "Read audit events (since, limit 1–1000). Read-only.",
+    orphans: "Read the orphan-sweep report: per machine, processes left by finished slots-run uses (counters and at most 100 candidate rows). Report only; it never stops anything for you.",
     placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h; projectId limits it to one BB project and reports the runs with no recorded project separately). Read-only.",
     clockRelease: "Manager only: release a machine's Docker clock hold (hostId, reason) after checking by hand that no clock step can still run there. Other agents must not call it.",
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
@@ -753,6 +790,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await initialize();
     if (settings.observerThreadId === thread.id) await changeObserver(null, settings.observerEvents.join(","), true);
     await transition({ type: "threadEnded", threadId: thread.id, reason: event === "thread.archived" ? "archived" : "deleted" });
+    await orphans.threadEnded(thread.id);
   }));
   bb.events.on("thread.active", ({ thread }) => serial(async () => {
     await initialize();
@@ -980,6 +1018,14 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       await sleep(DOCKER_HEALTH_INTERVAL, undefined, { signal }).catch(() => {});
     }
   } });
+  bb.background.service("orphans", { async start(signal) {
+    while (!signal.aborted) {
+      try {
+        if ((native.orphanMode ?? "report") !== "off") { await serial(initialize); await orphans.sync(); void orphans.runDue().catch(error => { if (!signal.aborted) bb.log.warn(`Slots orphan sweep: ${String(error)}`); }); }
+      } catch (error) { if (!signal.aborted) bb.log.warn(`Slots orphan sweep: ${String(error)}`); }
+      await sleep(5000, undefined, { signal }).catch(() => {});
+    }
+  } });
   bb.background.service("sampler", { async start(signal) {
     let lastSample = -Infinity;
     let lastTick = -Infinity;
@@ -1050,5 +1096,5 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     }
   } });
   bb.onDispose(async () => { disposed = true; watcher.dispose(); titles.clear(); await queue; });
-  return { invoke };
+  return { invoke, orphans };
 }

@@ -35,7 +35,7 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
   let mono = 0;
   const presence = vi.fn(async (_hostId: string): Promise<RawPresence> => ({ idleSeconds: 0, displayAsleep: false, media: [], memFreePct: 75, load1: 1, cores: 8 }));
   const runtime = { cores: () => machine.cores, totalMemory: () => machine.totalMemory, store: new DiskStore(path), now: () => now, metrics, presence, monotonic: () => mono, watchCollector, ...extra.runtime };
-  const { invoke } = await register(host.bb, runtime);
+  const { invoke, orphans } = await register(host.bb, runtime);
   cleanups.push(() => host.harness.lifecycle.dispose());
   async function configure(values: Record<string, number | string>) {
     const result = await invoke("settingsWrite", { values });
@@ -55,7 +55,7 @@ async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024
     try { await vi.waitFor(async () => expect(await done()).toBe(true)); }
     finally { service.controller.abort(); await service.done; }
   }
-  return { ...host, invoke, view, request, grant, threads, send, metrics, presence, samplerPass, path, runtime, configure, advance: (ms: number) => { now += ms; }, advanceMono: (ms: number) => { mono += ms; } };
+  return { ...host, invoke, orphans, view, request, grant, threads, send, metrics, presence, samplerPass, path, runtime, configure, advance: (ms: number) => { now += ms; }, advanceMono: (ms: number) => { mono += ms; } };
 }
 it("parses macOS/Linux memory and duration/ISO log bounds", () => {
   expect(parseMemoryPressure("System-wide memory free percentage: 24%\n")).toBe(24);
@@ -2093,5 +2093,113 @@ describe("carried input copies", () => {
     expect(JSON.stringify(refused)).toContain("Folder 2 is not a dedicated staging folder");
     expect(JSON.stringify(refused)).not.toContain("stage-ab");
     expect(await t.h.invoke("config", { operation: "get", key: "inputTransport" })).toMatchObject({ ok: true, data: { value: "on", default: "off" } });
+  });
+});
+
+describe("orphan sweep", () => {
+  const idle = { snapshot: vi.fn(async () => ({ at: 0, uid: 501, complete: true, selfChain: [], rows: [], proofs: [] })) };
+  const orphanSetup = (extra: { settings?: Record<string, number | string> } = {}) => setup(undefined, undefined, undefined, undefined, { ...extra, runtime: { orphanHost: idle, orphanSleep: async () => {} } });
+  async function use(h: Awaited<ReturnType<typeof setup>>, threadId = "a") {
+    await h.grant(threadId);
+    const acquired = await h.invoke("acquire", { threadId, hostId: "local", pool: "heavy", job: "suite", estMs: 60000 });
+    if (!acquired.ok) throw new Error(acquired.error.message);
+    return (acquired.data as { useId: string }).useId;
+  }
+  it("registers only the granted use of the asking thread, once, and answers CLI and status", async () => {
+    const h = await orphanSetup(); const useId = await use(h);
+    expect(await h.invoke("runRegister", { threadId: "b", useId })).toMatchObject({ ok: true, data: { regId: null, reason: "not-granted" } });
+    const first = await h.invoke("runRegister", { threadId: "a", useId });
+    expect(first).toMatchObject({ ok: true, data: { regId: expect.stringMatching(/^reg-[a-z0-9]{24}$/), hostId: "local" } });
+    expect(await h.invoke("runRegister", { threadId: "a", useId })).toEqual(first);
+    const cli = await h.harness.behavior.runCli(["run", "register", "--use", useId], { threadId: "a" });
+    expect(cli.stdout).toMatch(/^reg-[a-z0-9]{24} local$/);
+    const status = await h.view();
+    expect(status.orphans).toMatchObject({ mode: "report", hosts: { local: { registered: 1, candidates: [] } } });
+    expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("local · orphan sweep report · registered 1");
+    expect((await h.harness.behavior.runCli(["run", "register"], { threadId: "a" })).exitCode).toBe(1);
+  });
+  it("keeps the registration through an archive while the lease returns and the port is freed", async () => {
+    const h = await orphanSetup(); const useId = await use(h);
+    await h.invoke("runRegister", { threadId: "a", useId });
+    expect(await h.invoke("port", { threadId: "a", hostId: "local" })).toMatchObject({ ok: true });
+    await h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("a")! });
+    const view = await h.view();
+    expect(view.pools[0].leases).toHaveLength(0); expect(view.ports).toHaveLength(0);
+    const saved = JSON.parse(await readFile(join(h.path, "runs.json"), "utf8"));
+    expect(saved.entries).toHaveLength(1);
+    expect(saved.entries[0]).toMatchObject({ threadId: "a", useId, endedAt: expect.any(Number), nextCheckAt: expect.any(Number) });
+    expect(JSON.stringify(saved)).not.toMatch(/argv|cwd|"env"/);
+  });
+  it("a lease with a registered use cannot be transferred; after the use ends the transfer works and the registration stays", async () => {
+    const h = await orphanSetup(); const useId = await use(h);
+    await h.invoke("runRegister", { threadId: "a", useId });
+    expect(await h.invoke("transfer", { threadId: "a", toThreadId: "child" })).toMatchObject({ ok: false, error: { code: "in-use" } });
+    expect(await h.invoke("done", { threadId: "a", useId })).toMatchObject({ ok: true });
+    expect(await h.invoke("transfer", { threadId: "a", toThreadId: "child" })).toMatchObject({ ok: true });
+    const saved = JSON.parse(await readFile(join(h.path, "runs.json"), "utf8"));
+    expect(saved.entries[0]).toMatchObject({ useId, endedAt: expect.any(Number) });
+  });
+  it("probes only after the end, and an old host entry without the method is unknown, never success", async () => {
+    const calls: string[] = [];
+    const old = { snapshot: vi.fn(async () => { calls.push("snapshot"); throw Object.assign(new Error("no method"), { code: "unknown_method" }); }) };
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: old, orphanSleep: async () => {} } });
+    const useId = await use(h);
+    const { data } = await h.invoke("runRegister", { threadId: "a", useId }) as { data: { regId: string } };
+    await h.orphans.runDue(); expect(calls).toEqual([]);
+    await h.invoke("done", { threadId: "a", useId }); await h.invoke("release", { threadId: "a", all: true });
+    h.advance(61_000); await h.orphans.runDue();
+    expect(calls).toEqual(["snapshot"]);
+    expect(h.orphans.find(data.regId)).toMatchObject({ lastVerdict: "unknown", reason: "host-entry-old", nextCheckAt: expect.any(Number) });
+  });
+  describe("remote machine", () => {
+    const probed: string[] = [];
+    const behavior = { failure: "" };
+    const remoteHost = { snapshot: vi.fn(async (hostId: string) => {
+      probed.push(hostId);
+      if (behavior.failure) throw Object.assign(new Error(behavior.failure), { code: behavior.failure });
+      return { at: 0, uid: 501, complete: true, selfChain: [], rows: [], proofs: [] };
+    }) };
+    async function remoteUse() {
+      probed.length = 0; behavior.failure = "";
+      const h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: remoteHost, orphanSleep: async () => {} } });
+      h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+      await h.configure({ remoteHosts: "host_example=2", gateSamples: 1 });
+      await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+      const acquired = await h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job: "suite", estMs: 60000, targetHostId: "host_example" });
+      if (!acquired.ok) throw new Error(acquired.error.message);
+      return { h, useId: (acquired.data as { useId: string }).useId };
+    }
+    it("binds a remote registration to the machine of its lease: the named host must be the lease's host", async () => {
+      const { h, useId } = await remoteUse();
+      expect(await h.invoke("runRegister", { threadId: "a", useId, hostId: "local" })).toMatchObject({ ok: true, data: { regId: null, reason: "host-mismatch" } });
+      expect(await h.invoke("runRegister", { threadId: "a", useId, hostId: "host_unknown" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+      expect(h.orphans.entries).toHaveLength(0);
+      const named = await h.invoke("runRegister", { threadId: "a", useId, hostId: "host_example" });
+      expect(named).toMatchObject({ ok: true, data: { regId: expect.stringMatching(/^reg-[a-z0-9]{24}$/), hostId: "host_example" } });
+      expect(await h.invoke("runRegister", { threadId: "b", useId, hostId: "host_example" })).toMatchObject({ ok: true, data: { regId: null, reason: "not-granted" } });
+      const cli = await h.harness.behavior.runCli(["run", "register", "--use", useId, "--host", "host_example"], { threadId: "a" });
+      expect(cli.stdout).toMatch(/^reg-[a-z0-9]{24} host_example$/);
+      expect(h.orphans.entries).toHaveLength(1);
+    });
+    it("probes the remote machine, not this one, once its use has ended", async () => {
+      const { h, useId } = await remoteUse();
+      await h.invoke("runRegister", { threadId: "a", useId, hostId: "host_example" });
+      await h.invoke("done", { threadId: "a", useId }); await h.invoke("release", { threadId: "a", all: true });
+      h.advance(61_000); await h.orphans.runDue();
+      expect(probed).toEqual(["host_example"]);
+      expect((await h.view()).orphans?.hosts.host_example).toMatchObject({ registered: 1, counters: { clean: 0, unknown: 1 } });
+    });
+    it.each([["unknown_method", "host-entry-old"], ["timeout", "probe-timeout"], ["unreachable", "probe-failed"]])("an unsupported or unavailable machine (%s) is unknown (%s), never clean, and is tried again later", async (failure, reason) => {
+      const { h, useId } = await remoteUse();
+      const { data } = await h.invoke("runRegister", { threadId: "a", useId, hostId: "host_example" }) as { data: { regId: string } };
+      await h.invoke("done", { threadId: "a", useId }); await h.invoke("release", { threadId: "a", all: true });
+      behavior.failure = failure; h.advance(61_000); await h.orphans.runDue();
+      expect(h.orphans.find(data.regId)).toMatchObject({ lastVerdict: "unknown", reason, phase: "issued" });
+      expect(h.orphans.find(data.regId)!.nextCheckAt).toBe(h.runtime.now() + 120_000);
+    });
+  });
+  it("off mode gives no registration", async () => {
+    const h = await orphanSetup({ settings: { orphanMode: "off" } }); const useId = await use(h);
+    expect(await h.invoke("runRegister", { threadId: "a", useId })).toMatchObject({ ok: true, data: { regId: null, reason: "off" } });
   });
 });

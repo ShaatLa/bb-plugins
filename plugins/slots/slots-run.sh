@@ -78,8 +78,68 @@ if ($mode eq "ilist") {
   while (my $l = <STDIN>) { chomp $l; exit 1 if $l !~ m{^in(/|$)} || $l =~ m{(^|/)\.\.(/|$)}; }
   exit 0;
 }
-if ($mode eq "exec") {
+if ($mode eq "execsup") {
+  # execsup <registration id> <wrapper pid> <command>: a registered local run. This process leads a group of its own and writes
+  # the proof of that group; then it runs the command as its child and stays beside it. It relays the status of the command (or the
+  # signal that ended it), and if the wrapper disappears it ends this group, for a SIGKILL of the own group of the wrapper reaches
+  # neither this group nor the command. It only ever signals the group it leads.
+  my ($reg, $wrapper) = (shift @ARGV, shift @ARGV);
+  my %num = (HUP => 1, INT => 2, QUIT => 3, TERM => 15);
+  my $got = "";
+  $SIG{$_} = sub { $got ||= $_[0] } for keys %num;
+  # A wrapper that is already gone started nothing, and nothing is started for it.
+  exit 1 unless defined $wrapper && $wrapper =~ /^[0-9]+$/ && getppid() == $wrapper;
   setpgrp(0, 0);
+  exit 1 unless getpgrp(0) == $$;
+  if ($reg =~ /^reg-[a-z0-9]{24}$/) { eval {
+    local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC"; # the host reads these start times as UTC
+    my $lstart = sub { my $s = `ps -o lstart= -p $_[0] 2>/dev/null`; $s =~ s/^\s+|\s+$//g; $s =~ s/\s+/ /g; die "no start\n" unless length $s; $s };
+    my $base = "$ENV{HOME}/.bb-slots"; my $runs = "$base/runs";
+    mkdir $base, 0700; mkdir $runs, 0700;
+    my $json = sprintf("{\"regId\":\"%s\",\"uid\":%d,\"leaderPid\":%d,\"leaderStart\":\"%s\",\"pgid\":%d,\"launcherPid\":%d,\"launcherStart\":\"%s\",\"createdAt\":%d}", $reg, $<, $$, $lstart->($$), $$, $wrapper, $lstart->($wrapper), time() * 1000);
+    open(my $o, ">", "$runs/$reg.json.tmp") or die "proof\n"; print {$o} $json; close $o or die "proof\n";
+    rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "proof\n";
+  }; }
+  exit(128 + $num{$got}) if $got;
+  my $pid = fork();
+  if (!defined $pid) { print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127; }
+  if (!$pid) {
+    $SIG{$_} = "DEFAULT" for keys %num;
+    { no warnings; exec { $ARGV[0] } @ARGV; }
+    print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
+  }
+  # A signal that landed while the command was being forked may have missed it: pass it on once.
+  kill $got, $pid if $got;
+  my ($lost, $st) = (0, undef);
+  until (defined $st) {
+    my $r = eval { local $SIG{ALRM} = sub { die "tick\n" }; alarm 1; my $w = waitpid($pid, 0); $st = $? if $w == $pid; alarm 0; $w };
+    alarm 0;
+    $st = 255 << 8 if defined $r && $r < 0;
+    next if defined $st;
+    next unless getppid() != $wrapper;
+    # The wrapper is gone: the command must not go on without it. Ask, then insist.
+    if (!$lost) { $lost = time; kill "-TERM", $$; } elsif (time - $lost >= 3) { kill "-KILL", $$; }
+  }
+  kill "-KILL", $$ if $lost;
+  my $sig = $st & 127;
+  if ($sig) { $SIG{$_} = "DEFAULT" for keys %num; kill $sig, $$; sleep 1; exit 128 + $sig; }
+  exit($st >> 8);
+}
+if ($mode eq "exec" || $mode eq "execreg") {
+  # execreg <registration id> <command>: the same, and the proof of a registered run is written first, on this machine,
+  # for the group this process now leads. A failure to write it just leaves the run unregistered; the command still runs.
+  my $reg = $mode eq "execreg" ? shift @ARGV : "";
+  setpgrp(0, 0);
+  if ($reg =~ /^reg-[a-z0-9]{24}$/) { eval {
+    local $ENV{LC_ALL} = "C"; local $ENV{TZ} = "UTC"; # the host reads these start times as UTC
+    my $lstart = sub { my $s = `ps -o lstart= -p $_[0] 2>/dev/null`; $s =~ s/^\s+|\s+$//g; $s =~ s/\s+/ /g; die "no start\n" unless length $s; $s };
+    my ($me, $up) = ($$, getppid());
+    my $base = "$ENV{HOME}/.bb-slots"; my $runs = "$base/runs";
+    mkdir $base, 0700; mkdir $runs, 0700;
+    my $json = sprintf("{\"regId\":\"%s\",\"uid\":%d,\"leaderPid\":%d,\"leaderStart\":\"%s\",\"pgid\":%d,\"launcherPid\":%d,\"launcherStart\":\"%s\",\"createdAt\":%d}", $reg, $<, $me, $lstart->($me), getpgrp(0), $up, $lstart->($up), time() * 1000);
+    open(my $o, ">", "$runs/$reg.json.tmp") or die "proof\n"; print {$o} $json; close $o or die "proof\n";
+    rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "proof\n";
+  }; }
   $SIG{INT} = "DEFAULT"; $SIG{QUIT} = "DEFAULT";
   { no warnings; exec { $ARGV[0] } @ARGV; }
   print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
@@ -192,7 +252,7 @@ die "unknown mode $mode\n";
 # run the command as a child, then pack what it wrote. The mirror holds only uploaded files when the command starts,
 # so every other file afterwards, and every uploaded file whose content changed, came from the command.
 RUNNER='
-key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts=$9; shift 9
+key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts=$9 reg=${10}; shift 10
 # A carried input copy: the use it belongs to, its lease, the placeholder the arguments use for its folder, and its uploaded archive. All empty without --input.
 iuse=$1 ilease=$2 itoken=$3 ifile=$4; shift 4
 base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key ret=${upload%.b64}.ret
@@ -340,7 +400,9 @@ rm -f "$m.hash"
 cmdpid=
 fwd() { kill -s "$1" -- "-$cmdpid" 2>/dev/null || kill -s "$1" "$cmdpid" 2>/dev/null; }
 trap "fwd HUP" HUP; trap "fwd INT" INT; trap "fwd TERM" TERM
-"$perl" -e "$pl" exec "$@" </dev/null 9>&- &
+if [ -n "$reg" ]; then "$perl" -e "$pl" execreg "$reg" "$@" </dev/null 9>&- &
+else "$perl" -e "$pl" exec "$@" </dev/null 9>&- &
+fi
 cmdpid=$!
 wait "$cmdpid"; rc=$?
 while kill -0 "$cmdpid" 2>/dev/null; do wait "$cmdpid"; rc=$?; done
@@ -1410,7 +1472,7 @@ remote_exec() {
       set -- "$@" "$a"
     done
   fi
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$RUNNER" sh "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$PL" "$gitmode" "$upload_parts" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$RUNNER" sh "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$PL" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
   code=$?
   if [ -n "$interrupted" ]; then bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"; return 130; fi
   # bb prints no status line for exit 0: the captured output is the result, no terminal lookup.
@@ -1845,8 +1907,43 @@ start=$(ps -o lstart= -p "$$" 2>/dev/null) || start=
   done
 ) & loop=$!
 }
+# register_run [host]: asks Slots for a one-time registration id for this use; a remote run names its host, which Slots checks
+# against the lease. Without an id (an older Slots, the sweep off, an unsupported host, a failed call) the command runs exactly
+# as before and is never reported.
+reg=
+register_run() {
+  reg=
+  [ -n "$use" ] || return 0
+  # A local run on a terminal keeps the plain run (see run_grouped) and writes no proof, so it is not registered either.
+  [ -n "$1" ] || [ ! -t 0 ] || return 0
+  out=$(bb slots run register --use "$use" ${1:+--host "$1"} 2>/dev/null) || return 0
+  read -r first _ <<EOF_REG
+$out
+EOF_REG
+  case $first in reg-????????????????????????) case ${first#reg-} in *[!a-z0-9]*) ;; *) reg=$first ;; esac ;; esac
+  return 0
+}
+# A registered local command runs under a small supervisor (perl, mode execsup) that leads a process group of its own, so the
+# whole run can be told apart later. Signals sent to this wrapper are forwarded to that group; if this wrapper is killed
+# outright, the supervisor notices and ends the group. A terminal on stdin keeps the plain run: a background group could not read it.
+run_grouped() {
+  perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl) || { "$@"; return; }
+  gpid= gsig=
+  fwd_group() { interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
+  trap "fwd_group HUP" HUP; trap "fwd_group INT" INT; trap "fwd_group TERM" TERM
+  "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&0 &
+  gpid=$!
+  # A signal that came before the supervisor was known is passed on now.
+  [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
+  wait "$gpid"; grc=$?
+  while kill -0 "$gpid" 2>/dev/null; do wait "$gpid"; grc=$?; done
+  gpid=
+  trap interrupt INT TERM HUP
+  return "$grc"
+}
 run_local() {
   if [ -n "$gitmode" ] || [ -n "$clock_fallback" ]; then echo "slots-run: placement=local" >&2; fi
+  if [ -n "$reg" ] && [ ! -t 0 ]; then run_grouped "$@"; return; fi
   "$@"
 }
 if [ -n "$target_host" ] && [ -n "$interrupted" ]; then exit 130; fi
@@ -1868,8 +1965,8 @@ if [ -n "$host" ] && [ -n "$check_clock" ]; then
   [ -z "$interrupted" ] || exit 130
 fi
 if [ -n "$clock_fallback" ]; then status=69
-elif [ -n "$host" ]; then remote_run "$@"; status=$?
-else run_local "$@"; status=$?
+elif [ -n "$host" ]; then register_run "$host"; remote_run "$@"; status=$?
+else register_run; run_local "$@"; status=$?
 fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
@@ -1888,6 +1985,7 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   acquire || exit $?
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   start_heartbeat
+  register_run
   run_local "$@"; status=$?
 fi
 exit "$status"

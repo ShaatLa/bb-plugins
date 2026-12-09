@@ -1,4 +1,5 @@
 import type { DockerHealth, DockerHostView, DockerUnknownCode } from "./docker-health.js";
+import type { OrphanReport } from "./orphans.js";
 export const SLOTS_CHANGED = "slots.changed";
 
 /** Wire and persistence contract. All times and durations are milliseconds. */
@@ -174,7 +175,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan";
 export interface AuditEvent extends PlacementEvidence {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -194,6 +195,8 @@ export interface AuditEvent extends PlacementEvidence {
   clock?: ClockRecord;
   /** `received` is true when a probe answer arrived (its unknown signals are then that host's own), false when none did; absent on mode events. `containers` is the old-container count: 0 is a clean inventory, null unknown. */
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[]; received?: boolean; containers?: number | null; filesUnknown?: DockerUnknownCode; containersUnknown?: DockerUnknownCode };
+  /** `orphan`: one decision of the orphan sweep; `reason` and `outcome` repeat result and stage. No cwd, env or argv. */
+  orphan?: { regId: string; stage: string; result: string; pgid?: number; members?: number };
   /** `place` of an avoidable run: its job and the preferred host's free heavy slots then (for the daily digest). */
   job?: string; preferFree?: number;
 }
@@ -337,6 +340,8 @@ export interface StatusView extends StatusSnapshot {
   placementDay?: PlacementSummary;
   /** Input copies on other machines not yet confirmed removed (their use ended and the cleanup is retrying or spent). */
   inputStaging?: InputRecord[];
+  /** Latest orphan-sweep report per host: counters and at most 100 candidate rows each. */
+  orphans?: OrphanReport;
 }
 export interface SlotsError {
   code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use";
@@ -394,6 +399,9 @@ export type LocalModelReadiness = { state: "ready"; reasonCode: null } | { state
 export type DenyReason = "capacity" | "heavy_drain" | "gate_closed";
 export type ProbeOutcome = { ready: true } | { ready: false; reason: DenyReason | "unknown_device" | "manual_grant" };
 export interface RpcMethods {
+  /** slots-run only: a one-time registration id for the granted use; the launcher proves it on its host. `regId` is null when no cleanup right is given. */
+  runRegister: { input: { threadId: string; useId: string; hostId?: string }; output: Result<{ regId: string | null; hostId?: string; reason?: string }> };
+  orphans: { input: Record<string, never>; output: Result<OrphanReport> };
   localModelReadiness: { input: { hostId: string; device: string }; output: Result<LocalModelReadiness> };
   settingsRead: { input: Record<string, never>; output: Result<SettingsFormView> };
   config: { input: { operation?: "show" | "get" | "set" | "unset"; key?: SettingKey; value?: number | string; callerThreadId?: string }; output: Result<SettingsFormView | SettingView> };

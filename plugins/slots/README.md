@@ -618,6 +618,85 @@ Other machines are checked on their probe readings (memory free, load below `rem
 
 Remote runs return the command’s exit code; exit 69 indicates bb cannot determine the outcome.
 
+## Orphan sweep: processes of finished `slots-run` uses (report only)
+
+`slots-run` asks Slots for a one-time registration id for its use (`bb slots run register --use <id>`). A run on another
+machine names that machine (`--host`), and Slots accepts it only if it is the machine of the use's lease and a host Slots
+leases on. The command then starts through a launcher (the runner's own `perl` on the remote machine, the wrapper's on this
+one) as the leader of its own process group, and the launcher first writes a small proof file on the machine that runs it
+(`~/.bb-slots/runs/<id>.json`: uid, leader pid and start time, group id, launcher pid and start time, all start times in UTC;
+no cwd, environment or arguments). One use has one registration; asking again returns the same one. Anything that stops the registration (an older Slots, the sweep off, an unsupported or unavailable machine, a
+refused or failed call, a proof that cannot be written) leaves the command running exactly as before; it is just never
+reported. Placement, the command's exit status and the signals it receives do not depend on a registration. A local command
+run from a terminal (stdin is a tty) is not given a group and is not registered. On this machine the launcher is a small
+supervisor that leads the group and runs the command as its child; it passes on the command's exit status or the signal that
+ended it, and the wrapper's HUP, INT and TERM reach the whole group as before. A registered command never outlives its
+wrapper: if the wrapper is killed outright (for example a SIGKILL to its own process group, which does not reach the
+command's group) the supervisor notices within about a second, sends TERM to its group and KILL three seconds later. It
+signals only the group it leads, and a wrapper that is already gone when the supervisor starts means the command is never
+started. The remote machine needs this plugin's host entry (the same one
+that serves presence and Docker health); without it the check is `unknown`, never clean.
+
+Checks are per registration, not a periodic sweep of machines. One minute after the use ends (release, expiry) a check
+reads that machine's process table through the plugin's host entry (`procSnapshot`, read only: only the proof files of the run
+and of other runs still waiting for theirs, each checked on its own, so a malformed or old file costs only its own run and the
+number of files on disk never matters; the bound launcher is looked up by pid, even if its proof file is gone). The check starts one
+full minute after the later of the use's end and its lease's end (a lease that ends while a probe runs, or a use that ends
+during it, postpones the check instead of judging a snapshot that may predate the end). A lease estimate reached
+while the use still runs gives one probe-only check. While leftovers or unknowns remain, it repeats after 2, 4, 8, 16, 32,
+then 60 minutes, until the group is gone or the evidence expires (7 days, then only an expired-evidence report). The
+schedule is saved in `runs.json` next to the state, survives a reload and is deduplicated per registration. The registry is
+separate from requests and leases, is not touched by an archived or deleted thread and holds at most 10 000 registrations
+per host (the overflow is counted and shown). An unavailable host or an old host entry is `unknown`, never success.
+A proof that is missing or malformed after the end is retried at the normal backoff and, after three such checks, leaves the run
+`unbound` (never reported as clean); a proof that merely could not be read (permissions, I/O error) is `unknown: proof-unreadable`
+and is retried until the evidence expires. Hosts are checked independently: a machine that does not answer holds back only its own
+runs (three probes at a time, the rest of its round waits a minute without being counted), and never a check on another machine.
+A leader that the process table shows started outside the window between the registration and the end of the use is not the run's
+leader, whatever its proof says (`unknown: leader-outside-window`).
+
+`bb slots orphans [--json]` and `bb slots status` show, per host, the registered runs, counters (clean, live, waiting for the launcher,
+would stop, unknown, expired, pending; each run is in exactly one of them), the probe time and at most 100 candidate rows (the rest is counted). `would-stop` is only the decision a
+later stage would take: the thread is explicitly archived or deleted in BB (idle, a failed lookup or a missing record never
+count), the use and lease are no longer accounted, and the launcher is confirmed gone (pid **and** start time) or ten
+minutes of continuous archived/deleted confirmation have passed. A shared group, a reused pid, a mixed session, the host's own
+process tree, an unconfirmed member or an incomplete snapshot is `unknown`; a peer's group counts as shared only while that peer's recorded leader is still the live process. A probe that is
+`unknown` breaks the archived/deleted confirmation, which then starts over. Groups and members counted for `would-stop` are
+only those without a conflict. A group a descendant moved into (setsid) is
+counted only if it was recorded while its parent was alive. A live thread gets one notice per run. The native setting
+`orphanMode` is `report` (default) or `off` (no registrations or checks). Decisions are audited as `orphan` events (host,
+thread, bounded identifiers, stage, result; 14 days, `bb slots log`).
+
+What the report can and cannot see. It sees the registered group (the command's own process group), and a descendant that
+moved into another group (setsid, setpgrp) only if a check recorded that group while its parent was still alive in the
+same process snapshot; it is then reported with the run. A descendant that left the group and was never recorded, a process
+reparented to init before any check, and any process without a registration (a manual worktree, spill folders) never
+appear, and an empty report does not mean the machine has no stray processes. The proof file is written and read by the
+same user, so another process of that user could forge or delete it. It is evidence for a report, not an enforcement
+boundary, and nothing here may be used to decide an action without a further, separately reviewed stage.
+
+Clocks. Start times on a machine are compared with times of Slots (the registration, the end of the use). Every probe measures the
+host's clock against this one, using the time the host stamped its snapshot between the start and the end of the call: the estimate
+and the worst case it could be off by (the longer the call, the larger the worst case) are shown per host in `bb slots orphans` and
+in `--json` (`clock: { skewMs, worstMs, trusted }`). If the worst case is more than 3 seconds the host's snapshot is not used: its
+checks are `unknown: clock-uncertain` and are retried at the normal backoff, never clean and never `would-stop`. Within the bound,
+five seconds of slack in the comparisons covers the one-second resolution of a process start time. This neither changes where
+work is placed nor how Docker clocks are judged; it is only a guard on this report.
+
+Retained files. A proof file stays on its machine after the run: this release never deletes files. Slots reads a file for at
+most 8 days, so an old one is ignored, but it is not removed, and the folder `~/.bb-slots/runs` grows by one small file per
+registered run until someone clears it. Registry pruning only drops Slots' own records (clean after a day, the rest a week after
+their evidence expires) and does not clean those files. A later stage that is allowed to remove files has to decide how.
+
+Limits that stay for a later stage that acts. (1) On macOS the session id of `ps` does not tell sessions apart (it is zero or
+the same for most processes), so a group that mixes sessions is not detected there; Linux has real session ids. (2) A daemon
+that a command starts and that another run shares (a build server, a Docker or language server) may live in the registered
+group or be reparented to init; the report cannot tell that someone else is using it, so it only reports it as a candidate, and
+anything that signals a process must first prove the process is not shared. (3) A run whose command left the group before any
+check recorded it, and any run that was never registered, stay invisible.
+
+This release sends no signal, removes no file and changes no lease or port.
+
 ## Docker health of each machine
 
 Docker health is off by default. The fields below configure the BB server Mac;

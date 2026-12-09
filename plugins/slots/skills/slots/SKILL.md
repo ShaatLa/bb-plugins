@@ -172,6 +172,13 @@ Configure `deviceHosts` as `device=host_id` entries to link registered model dev
 
 A queued model blocks new heavy grants on candidate machines while their device slot is free and existing heavy work drains. Once the model starts, heavy work is capped at the with-model capacity. After `modelHoldMinutes` (default 60) from grant, heavy capacity returns to its ordinary value even if the model is still running. Existing leases are never revoked.
 
+### Orphan sweep
+
+`slots-run` registers each use, local or on another machine, and launches the command in its own process group;
+`bb slots orphans` shows, per host, what remains after finished runs. It only reports: nothing is stopped or removed. It
+sees the run's own group and groups recorded while their parent was alive; an unrecorded escapee and any unregistered process
+never appear, and the same-user proof file is evidence, not an enforcement boundary.
+
 ### Docker health
 
 `bb slots status --json` lists `dockerHosts`: this Mac and every machine in `remoteHosts`,
