@@ -1,4 +1,4 @@
-import { PATH_CLASSES, PATH_TRIGGERS } from "./contract.js";
+import { PATH_CLASSES, PATH_TRIGGERS, INPUT_REPORTS, INPUT_REFUSALS, INPUT_CLASSES } from "./contract.js";
 import { slotsVersion, type AcquireClient } from "./wrapper-version.js";
 import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
@@ -29,6 +29,18 @@ function dockerLines(view: StatusView, hostId: string) {
   if (view.dockerHosts) return dockerHostLine(view, hostId) ? [`  ${dockerHostLine(view, hostId)}`] : [];
   return view.dockerHealth?.[hostId] ? [dockerHealthLine(view.dockerHealth[hostId])] : [];
 }
+/** Carried inputs of a report window, then the copies still not confirmed removed per machine. */
+function inputTransportLines(summary: PlacementSummary, name: (hostId: string) => string): string[] {
+  const t = summary.inputTransport;
+  if (!t) return [];
+  const refused = Object.entries(t.refused).map(([reason, n]) => `${reason} ${n}`).join(", ");
+  return [`Carried inputs: ${t.staged} staged (${t.files} files, ${t.bytes} bytes) · refused ${refused || "none"} · modified and discarded ${t.modifiedDiscarded} · check unknown ${t.checkUnknown} · cleaned ${t.cleaned} · cleanup retries ${t.cleanupRetries} · cleanup pending ${t.cleanupPending}`,
+    ...Object.entries(t.remaining).map(([host, n]) => `  not yet removed on ${name(host)}: ${n.confirmed} confirmed present, ${n.unknown} presence unknown`),
+    ...(t.remainingComplete ? [] : ["  copies still there at the end of this window are only partly known: the audit keeps 14 days"])];
+}
+/** Input copies whose use ended and whose removal is retrying or spent. */
+const inputStagingLines = (view: StatusView) => view.inputStaging?.length
+  ? [`Input copies not yet removed: ${view.inputStaging.length}`, ...view.inputStaging.slice(0, 10).map(r => `  ${r.useId} · ${view.leaseHosts?.[r.hostId]?.name ?? r.hostId} · ${r.status === "pending" ? "cleanup pending" : "retrying"}${r.code ? ` · ${r.code}` : ""} · ${r.attempts} failed attempts`)] : [];
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
 const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
 /** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
@@ -66,13 +78,14 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
-      ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : [])].join("\n");
+      ]), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
     }
     case "log": {
       const { events } = data as { events: AuditEvent[] };
       return events.length ? events.map(e => [new Date(e.at).toISOString(), e.type, e.pool, e.requestId, e.leaseId,
         e.threadId, e.useId, e.port, e.clock ? `clock ${e.clock.result}${e.clock.stepState && e.clock.stepState !== "none" ? ` step ${e.clock.stepState}` : ""}${e.clock.beforeUs ? ` ${e.clock.beforeUs.join("..")}` : ""}${e.clock.afterUs ? ` → ${e.clock.afterUs.join("..")} µs` : e.clock.beforeUs ? " µs" : ""}` : undefined, e.placement ? `${e.placement} ${e.placeReason}${e.avoidable ? " avoidable" : ""}${e.retryOf ? ` retry of ${e.retryOf}` : ""}` : undefined, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
         ...(e.dockerHealth ? [`docker ${e.dockerHealth.mode}${e.hostId ? ` ${e.hostId}` : ""}`, ...dockerAuditParts(e.dockerHealth)] : []),
+        e.type === "input" ? `${e.outcome}${e.files !== undefined ? ` ${e.files} files ${e.bytes ?? 0} bytes` : ""}` : undefined,
         e.reason ? line(e.reason) : undefined].filter(v => v !== undefined).join(" · ")).join("\n") : "No events.";
     }
     case "release": case "revoke": {
@@ -108,6 +121,7 @@ function humanOutput(method: string, data: unknown): string {
       }
       // Counts above are the project's only; what has no recorded project is shown apart, never added in.
       const unknown = summary.project ? [`Unknown project, not counted above: ${summary.project.unknown.runs} runs, ${minutes(summary.project.unknown.slotMs)} measured slot-minutes, ${summary.project.unknown.unmeasuredStarts} unmeasured starts`] : [];
+      detail.push(...inputTransportLines(summary, host => host));
       if (!summary.time) return [runs, ...detail, ...unknown].join("\n");
       const time = summary.time;
       return `${[runs, ...detail].join("\n")}\nMeasured slot-minutes: ${minutes(time.slotMs)}, avoidable: ${minutes(time.avoidableSlotMs)} (${time.measuredIntervals} intervals, ${time.unmeasuredStarts} unmeasured starts)${unknown.map(row => `\n${row}`).join("")}`;
@@ -166,13 +180,14 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       { name: "operation", description: "show (alias get), set or unset; with a key, only that key is returned", required: false },
       { name: "key", description: "Setting name", required: false },
       { name: "value", description: "New value", required: false },
-    ], async run(i) {
+    ], async run(i, ctx) {
       if (i.options.project) {
         const op = i.positionals.operation ?? "get", key = i.positionals.key, value = i.positionals.value;
         if ((key && key !== "placement") || !projectGet || !projectSet || !["get", "show", "set"].includes(op) || (op === "set" && (key !== "placement" || (value !== "auto" && value !== "local")))) return { exitCode: 1, stdout: "Use config get placement or config set placement auto|local --project <id>" };
         try { const result = op === "set" ? await projectSet(i.options.project, value as "auto" | "local") : await projectGet(i.options.project); return { exitCode: 0, stdout: i.options.json ? JSON.stringify(result) : `placement = ${result.placement}` }; } catch (error) { return { exitCode: 1, stdout: String(error) }; }
       }
-      return renderResult("config", await invoke("config", { operation: i.positionals.operation ?? "show", ...(i.positionals.key ? { key: i.positionals.key } : {}), ...(i.positionals.value !== undefined ? { value: i.positionals.value } : {}) }), !!i.options.json); } }),
+      const operation = i.positionals.operation ?? "show";
+      return renderResult("config", await invoke("config", { operation, ...(i.positionals.key ? { key: i.positionals.key } : {}), ...(i.positionals.value !== undefined ? { value: i.positionals.value } : {}), ...(ctx.threadId && !i.positionals.key && (operation === "show" || operation === "get") ? { callerThreadId: ctx.threadId } : {}) }), !!i.options.json); } }),
     observer: cliCommand({ summary: "Show or change the observer and event filter", options: {
       json, thread: { type: "string", description: "New observer thread ID" },
       self: { type: "boolean", description: "Make the calling thread the observer" },
@@ -355,6 +370,16 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome, ...(step !== undefined ? { setupStep: step } : {}) });
       if (!result.ok && result.error.code === "not-found") return { exitCode: 0, stdout: i.options.json ? JSON.stringify(result) : "Done." };
       return renderResult("done", result, !!i.options.json);
+    } }),
+    input: cliCommand({ summary: "slots-run only: record what a run did with a declared --input (staged, refused, modified-discarded, check-unknown)", options: { json, thread,
+      use: { type: "string", required: true, description: "Use ID" }, event: { type: "enum", values: INPUT_REPORTS, required: true, description: "What happened" },
+      files: { type: "integer", min: 0, max: 1000, description: "Files carried (staged)" }, bytes: { type: "integer", min: 0, max: 10485760, description: "Bytes carried (staged)" },
+      class: { type: "string", description: `Root classes of the carried inputs, comma-separated: ${INPUT_CLASSES.join(", ")} (staged)` },
+      reason: { type: "enum", values: INPUT_REFUSALS, description: "Why the input stays local (refused)" } },
+    async run(i, c) {
+      const o = i.options, classes = o.class === undefined ? undefined : o.class.split(",").filter(Boolean);
+      return renderResult("input", await call("input", { threadId: o.thread, useId: o.use, event: o.event, ...(o.files !== undefined ? { files: o.files } : {}), ...(o.bytes !== undefined ? { bytes: o.bytes } : {}),
+        ...(classes ? { classes } : {}), ...(o.reason ? { reason: o.reason } : {}) }, c), !!o.json);
     } }),
     wrapper: cliCommand({ summary: "Print the slots-run shell wrapper", options: {}, async run() {
       if (process.platform === "win32") return { exitCode: 1, stdout: "slots-run requires macOS or Linux" };

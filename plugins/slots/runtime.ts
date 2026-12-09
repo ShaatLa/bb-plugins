@@ -78,6 +78,16 @@ export class DiskStore {
     await writeFile(join(this.dir, "config.json.tmp"), JSON.stringify({ version: 1, values }), { mode: 0o600 });
     await rename(join(this.dir, "config.json.tmp"), join(this.dir, "config.json"));
   }
+  /** The input copies Slots still has to remove; kept beside state.json so one restart or crash loses none. */
+  async loadInputs(): Promise<unknown[]> {
+    try { const value = JSON.parse(await readFile(join(this.dir, "input-staging.json"), "utf8")); return Array.isArray(value) ? value : []; }
+    catch (error) { if ((error as NodeJS.ErrnoException).code === "ENOENT") return []; throw error; }
+  }
+  async saveInputs(records: unknown[]) {
+    await mkdir(this.dir, { recursive: true });
+    await writeFile(join(this.dir, "input-staging.json.tmp"), JSON.stringify(records), { mode: 0o600 });
+    await rename(join(this.dir, "input-staging.json.tmp"), join(this.dir, "input-staging.json"));
+  }
   async audit(event: AuditEvent) {
     await mkdir(this.dir, { recursive: true });
     await appendFile(join(this.dir, `${new Date(event.at).toISOString().slice(0, 10)}.jsonl`), JSON.stringify(event) + "\n", { mode: 0o600 });
@@ -107,6 +117,12 @@ export class DiskStore {
       const key = placeKey(event);
       if ((event.type === "place" || (withEnds && event.type === "place-end")) && !seen.has(key)) { seen.add(key); result.push(event); }
     }
+    return result;
+  }
+  /** Every retained `input` event, oldest first. */
+  async inputs(now: number): Promise<AuditEvent[]> {
+    const result: AuditEvent[] = [];
+    for await (const event of this.events(now, '"type":"input"')) if (event.type === "input") result.push(event);
     return result;
   }
   /** Every retained `clock-resync` event, oldest first. */

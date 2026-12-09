@@ -16,17 +16,17 @@ import type { Invoke } from "./server.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
-async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"], extra: { settings?: Record<string, number | string>; runtime?: NonNullable<Parameters<typeof register>[1]> } = {}) {
+async function setup(dir?: string, machine = { cores: 18, totalMemory: 64 * 1024 ** 3 }, storedConfig?: Record<string, number | string>, watchCollector?: NonNullable<Parameters<typeof register>[1]>["watchCollector"], extra: { settings?: Record<string, number | string>; runtime?: NonNullable<Parameters<typeof register>[1]>; dataDir?: string } = {}) {
   const path = dir ?? await mkdtemp(join(tmpdir(), "slots-test-"));
   if (!dir) cleanups.push(() => rm(path, { recursive: true, force: true }));
   if (storedConfig) await new DiskStore(path).saveConfig(storedConfig);
   let now = Date.parse("2026-11-07T12:00:00Z");
-  const threads = new Map(["a", "b", "child"].map(id => [id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: "env", ...(id === "child" ? { parentThreadId: "a" } : {}) })]));
+  const threads = new Map(["a", "b", "child", "far"].map(id => [id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: id === "far" ? "env-far" : "env", ...(id === "child" ? { parentThreadId: "a" } : {}) })]));
   const send = vi.fn(async () => ({ threadId: "a" }));
   const host = createFakePluginHost({ pluginId: "slots", agentSkillIds: ["slots"], ...(extra.settings ? { settings: extra.settings } : {}), sdk: {
     hosts: { get: async () => ({ ...makeHostResponse({ id: "local", name: "Work laptop" }), connectMachineId: null, threadStorageRootPath: null }) },
-    system: { config: async () => ({ primaryHostId: "local" }) },
-    environments: { get: async () => ({ hostId: "local" }) },
+    system: { config: async () => ({ primaryHostId: "local", ...(extra.dataDir ? { dataDir: extra.dataDir } : {}) }) },
+    environments: { get: async ({ environmentId }: { environmentId: string }) => ({ hostId: environmentId === "env-far" ? "host_example" : "local" }) },
     threads: { get: async ({ threadId }: { threadId: string }) => {
       const t = threads.get(threadId); if (!t) throw Object.assign(new Error("missing"), { status: 404 }); return t;
     }, send },
@@ -1900,5 +1900,198 @@ describe("Docker health of other machines", () => {
       service.controller.abort(); await service.done;
     } finally { vi.useRealTimers(); }
     expect(h.dockerProbe).toHaveBeenCalledTimes(1);
+  });
+});
+
+describe("carried input copies", () => {
+  type Cleanup = (hostId: string, input: { useId: string }) => Promise<{ result: import("./contract.js").InputCleanupResult }>;
+  async function inputSetup(cleanup: Cleanup, transport = "on", dir?: string) {
+    const inputCleanup = vi.fn(cleanup);
+    const h = await setup(dir, undefined, undefined, undefined, { runtime: { inputCleanup }, dataDir: "/srv/bb-data" });
+    h.harness.sdk.stub("hosts.list", async () => [makeHostResponse({ id: "local" }), makeHostResponse({ id: "host_example", status: "connected" })] as never);
+    await h.configure({ remoteHosts: "host_example=3", gateSamples: 1, inputTransport: transport });
+    await h.samplerPass(async () => (await h.view()).gates.host_example?.latest?.passed === true);
+    const use = async (host = "host_example", job = "suite") => {
+      const result = await h.invoke("acquire", { hostId: "local", threadId: "a", pool: "heavy", job, estMs: 60000, targetHostId: host });
+      if (!result.ok) throw new Error(result.error.message);
+      return (result.data as { useId: string }).useId;
+    };
+    const report = (useId: string, extra: Record<string, unknown>) => h.invoke("input", { threadId: "a", useId, ...extra } as never);
+    const stage = (useId: string) => report(useId, { event: "staged", files: 3, bytes: 120, classes: ["thread-storage"] });
+    const events = async () => {
+      const result = await h.invoke("log", { limit: 1000 });
+      return result.ok ? (result.data as { events: { type: string; outcome?: string; reason?: string; useId?: string; files?: number }[] }).events.filter(e => e.type === "input") : [];
+    };
+    return { h, inputCleanup, use, stage, report, events };
+  }
+  it("names where BB keeps the caller's thread storage, only for a thread on this host", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }));
+    const shown = async (caller?: string) => ((await t.h.invoke("config", { operation: "show", ...(caller ? { callerThreadId: caller } : {}) } as never)) as { data: { threadStorage?: string } }).data.threadStorage;
+    expect(await shown("a")).toBe("/srv/bb-data/thread-storage/a");
+    expect(await shown()).toBeUndefined();
+    expect(await shown("nobody")).toBeUndefined();
+    expect(await shown("far")).toBeUndefined();
+    expect(((await t.h.invoke("config", { operation: "show", key: "loadMax", callerThreadId: "a" } as never)) as { data: object }).data).not.toHaveProperty("threadStorage");
+    const cli = await t.h.harness.behavior.runCli(["config", "show", "--json"], { threadId: "a" });
+    expect(JSON.parse(cli.stdout!)).toMatchObject({ ok: true, data: { threadStorage: "/srv/bb-data/thread-storage/a" } });
+  });
+  /** Any state change starts the cleanups that are due; a heartbeat is the smallest one. */
+  const tick = (h: Awaited<ReturnType<typeof setup>>) => h.invoke("heartbeat", { threadId: "a" });
+
+  it("records the copy before answering and refuses it when transport is off, on this Mac, or for another report kind", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }), "off");
+    const id = await t.use();
+    expect(await t.stage(id)).toMatchObject({ ok: false, error: { message: expect.stringContaining("off") } });
+    await t.h.configure({ inputTransport: "on" });
+    expect(await t.report(id, { event: "check-unknown" })).toMatchObject({ ok: false, error: { message: expect.stringContaining("staged input") } });
+    expect(await t.report(id, { event: "refused" })).toMatchObject({ ok: false });
+    expect(await t.report(id, { event: "staged", files: 1, bytes: 1, reason: "limit" })).toMatchObject({ ok: false });
+    expect(await t.stage("use-999")).toMatchObject({ ok: false, error: { message: expect.stringContaining("not found") } });
+    const local = await t.use("local", "local run");
+    await t.h.invoke("gate", { hostId: "local", threadId: "a" });
+    expect(await t.stage(local)).toMatchObject({ ok: false, error: { message: expect.stringContaining("another machine") } });
+    expect(await t.stage(id)).toMatchObject({ ok: true });
+    expect(JSON.stringify(await t.events())).not.toMatch(/\/|argv|path/);
+    expect(await t.events()).toContainEqual(expect.objectContaining({ outcome: "staged", useId: id, files: 3, reason: "thread-storage" }));
+    expect((await t.h.view()).inputStaging).toBeUndefined();
+  });
+
+  it("removes the copy once its use is done, and records one cleaned event", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }));
+    const id = await t.use(); await t.stage(id);
+    expect(t.inputCleanup).not.toHaveBeenCalled();
+    await t.h.invoke("done", { threadId: "a", useId: id });
+    await vi.waitFor(() => expect(t.inputCleanup).toHaveBeenCalledWith("host_example", { useId: id }, expect.anything()));
+    await vi.waitFor(async () => expect((await t.events()).map(e => e.outcome)).toEqual(["staged", "cleaned"]));
+    expect((await t.h.view()).inputStaging).toBeUndefined();
+  });
+
+  it("keeps cleaning after the operator turns transport off, and when the lease is released instead of done", async () => {
+    const t = await inputSetup(async () => ({ result: "absent" }));
+    const id = await t.use(); await t.stage(id);
+    await t.h.configure({ inputTransport: "off" });
+    await t.h.invoke("release", { threadId: "a", all: true });
+    await vi.waitFor(async () => expect((await t.events()).map(e => e.outcome)).toEqual(["staged", "cleaned"]));
+  });
+
+  it("retries after 1, 5 and 15 minutes, then stays pending in status and the report until the next remote run on that machine", async () => {
+    let answer: "locked" | "unreachable" | "removed" = "locked";
+    const t = await inputSetup(async () => { if (answer === "unreachable") throw Object.assign(new Error("offline"), { code: "host_unreachable" }); return { result: answer }; });
+    const id = await t.use(); await t.stage(id);
+    await t.h.invoke("done", { threadId: "a", useId: id });
+    const calls = () => t.inputCleanup.mock.calls.length;
+    await vi.waitFor(() => expect(calls()).toBe(1));
+    const attempts = (n: number) => vi.waitFor(async () => expect((await t.h.view()).inputStaging?.[0]).toMatchObject({ useId: id, attempts: n }));
+    await attempts(1);
+    expect((await t.h.view()).inputStaging).toEqual([expect.objectContaining({ status: "cleanup", code: "locked" })]);
+    await tick(t.h); expect(calls()).toBe(1);
+    for (const [step, ms] of [60_000, 300_000, 900_000].entries()) {
+      const k = step + 2;
+      if (k === 4) answer = "unreachable";
+      t.h.advance(ms - 1000); await tick(t.h); expect(calls()).toBe(k - 1);
+      t.h.advance(1000); await tick(t.h); expect(calls()).toBe(k);
+      await attempts(k);
+    }
+    await vi.waitFor(async () => expect((await t.h.view()).inputStaging).toEqual([expect.objectContaining({ status: "pending", attempts: 4, code: "unreachable" })]));
+    expect((await t.events()).map(e => e.outcome)).toEqual(["staged", "cleanup-retry", "cleanup-retry", "cleanup-retry", "cleanup-pending"]);
+    const view = await t.h.invoke("status", {}); expect(JSON.stringify(view)).toContain("pending");
+    const report = (await t.h.invoke("placement", {})) as { data: { inputTransport: { cleanupPending: number; cleanupRetries: number; remaining: Record<string, { confirmed: number; unknown: number }> } } };
+    expect(report.data.inputTransport).toMatchObject({ cleanupPending: 1, cleanupRetries: 3, remaining: { host_example: { confirmed: 0, unknown: 1 } } });
+    t.h.advance(3_600_000); await tick(t.h); expect(calls()).toBe(4); // nothing retries a spent record by itself
+    answer = "removed";
+    await t.h.samplerPass(async () => (await t.h.view()).gates.host_example?.latest?.at === t.h.runtime.now()); // a fresh reading, or the run would only queue
+    await t.use("host_example", "next run"); // a run granted on that machine reconciles its spent records first
+    await vi.waitFor(async () => expect((await t.h.view()).inputStaging).toBeUndefined());
+    expect((await t.events()).at(-1)).toMatchObject({ outcome: "cleaned" });
+  });
+
+  it("does not touch a live use or a neighbour, and a record survives a restart until the machine confirms", async () => {
+    const t = await inputSetup(async () => ({ result: "locked" }));
+    const first = await t.use(), second = await t.use("host_example", "neighbour");
+    await t.stage(first); await t.stage(second);
+    await t.h.invoke("done", { threadId: "a", useId: first });
+    await vi.waitFor(async () => expect((await t.h.view()).inputStaging?.[0]).toMatchObject({ useId: first, attempts: 1 }));
+    expect(t.inputCleanup).toHaveBeenCalledTimes(1);
+    expect(t.inputCleanup).toHaveBeenCalledWith("host_example", { useId: first }, expect.anything());
+    const dir = t.h.path;
+    await t.h.harness.lifecycle.dispose();
+    const next = await inputSetup(async () => ({ result: "removed" }), "on", dir);
+    expect((await next.h.view()).inputStaging).toEqual([expect.objectContaining({ useId: first, status: "cleanup", attempts: 1 })]);
+    next.h.advance(61_000); await tick(next.h);
+    await vi.waitFor(() => expect(next.inputCleanup).toHaveBeenCalledWith("host_example", { useId: first }, expect.anything()));
+    expect(next.inputCleanup).not.toHaveBeenCalledWith("host_example", { useId: second }, expect.anything());
+  });
+
+  it("cleans a copy whose use ended while Slots was down, on the next start", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }));
+    const id = await t.use(); await t.stage(id);
+    const dir = t.h.path;
+    await t.h.harness.lifecycle.dispose();
+    const inputCleanup = vi.fn(async () => ({ result: "removed" as const }));
+    const gone = await setup(dir, undefined, undefined, undefined, { runtime: { inputCleanup } });
+    gone.threads.delete("a");
+    await gone.view(); // the start finds the thread gone and drops its use
+    await vi.waitFor(() => expect(inputCleanup).toHaveBeenCalledWith("host_example", { useId: id }, expect.anything()));
+  });
+
+  it("accepts an empty declared folder: a staged copy of no files is recorded and cleaned like any other", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }));
+    const id = await t.use();
+    expect(await t.report(id, { event: "staged", files: 0, bytes: 0, classes: ["approved-root"] })).toMatchObject({ ok: true });
+    await t.h.invoke("done", { threadId: "a", useId: id });
+    await vi.waitFor(async () => expect((await t.events()).map(e => e.outcome)).toEqual(["staged", "cleaned"]));
+  });
+
+  it("reads saved records strictly: an unreadable, foreign-shaped or repeated record is dropped and never handed to the cleaner", async () => {
+    const first = await inputSetup(async () => ({ result: "removed" }));
+    const dir = first.h.path; await first.h.harness.lifecycle.dispose();
+    const good = { useId: "use-7", leaseId: "lease-1", hostId: "host_example", threadId: "a", files: 1, bytes: 1, at: 1000, status: "cleanup", attempts: 0, nextAt: 0 };
+    await writeFile(join(dir, "input-staging.json"), JSON.stringify([
+      { ...good, useId: "use-1;touch x" }, { ...good, useId: "use-8", extra: true }, { ...good, useId: "use-9", hostId: 5 }, { ...good, useId: "use-10", status: "gone" },
+      { ...good, useId: "use-11", files: -1 }, "text", null, good, { ...good, files: 2 },
+    ]));
+    const t = await inputSetup(async () => ({ result: "removed" }), "on", dir);
+    await tick(t.h);
+    await vi.waitFor(() => expect(t.inputCleanup).toHaveBeenCalledTimes(1));
+    expect(t.inputCleanup).toHaveBeenCalledWith("host_example", { useId: "use-7" }, expect.anything());
+    expect(JSON.stringify((await t.h.view()).inputStaging ?? [])).not.toContain("touch");
+  });
+
+  it("retries spent records fairly: five that stay locked cannot starve the sixth", async () => {
+    const first = await inputSetup(async () => ({ result: "removed" }));
+    const dir = first.h.path; await first.h.harness.lifecycle.dispose();
+    const spent = (n: number) => ({ useId: `use-${100 + n}`, leaseId: "lease-1", hostId: "host_example", threadId: "a", files: 1, bytes: 1, at: 1000 + n, status: "pending", attempts: 4, code: "locked" });
+    await writeFile(join(dir, "input-staging.json"), JSON.stringify([1, 2, 3, 4, 5, 6].map(spent)));
+    const t = await inputSetup(async (_host, { useId }) => ({ result: useId === "use-106" ? "removed" : "locked" }), "on", dir);
+    const reconcile = async () => {
+      await t.h.samplerPass(async () => (await t.h.view()).gates.host_example?.latest?.at === t.h.runtime.now());
+      await t.use("host_example", "next run");
+    };
+    t.h.advance(1000);
+    await reconcile();
+    await vi.waitFor(() => expect(t.inputCleanup).toHaveBeenCalledTimes(5));
+    expect(t.inputCleanup).not.toHaveBeenCalledWith("host_example", { useId: "use-106" }, expect.anything());
+    await vi.waitFor(async () => expect((await t.h.view()).inputStaging?.filter(r => r.attempts === 5)).toHaveLength(5));
+    t.h.advance(1000);
+    await reconcile();
+    await vi.waitFor(() => expect(t.inputCleanup).toHaveBeenCalledWith("host_example", { useId: "use-106" }, expect.anything()));
+    await vi.waitFor(async () => expect((await t.h.view()).inputStaging?.map(r => r.useId)).not.toContain("use-106"));
+  });
+
+  it("reports through the CLI, keeps the tool surface closed, and validates the operator settings", async () => {
+    const t = await inputSetup(async () => ({ result: "removed" }));
+    const id = await t.use();
+    const cli = await t.h.harness.behavior.runCli(["input", "--use", id, "--event", "staged", "--files", "3", "--bytes", "120", "--class", "thread-storage", "--json"], { threadId: "a" });
+    expect(cli.exitCode).toBe(0);
+    const bad = await t.h.harness.behavior.runCli(["input", "--use", id, "--event", "refused", "--reason", "everything", "--json"], { threadId: "a" });
+    expect(bad.exitCode).not.toBe(0);
+    await expect(t.h.harness.behavior.callAgentTool("slots_input", { useId: id, event: "staged" })).rejects.toThrow();
+    for (const [key, value, ok] of [["inputTransport", "maybe", false], ["inputTransport", "on", true], ["inputRoots", "relative/dir", false], ["inputRoots", "/srv/a/../b", false], ["inputRoots", "/", false], ["inputRoots", "/srv/slots-inputs,/data/in", true], ["inputRoots", process.env.HOME ?? "/Users/x", false], ["inputRoots", "/tmp", false], ["inputRoots", "/srv/.hidden/in", false], ["inputRoots", "/srv/slots-inputs,/opt", false]] as const)
+      expect((await t.h.invoke("config", { operation: "set", key, value })).ok, `${key}=${value}`).toBe(ok);
+    const refused = await t.h.invoke("config", { operation: "set", key: "inputRoots", value: "/srv/stage-ab,/tmp" });
+    expect(refused.ok).toBe(false);
+    expect(JSON.stringify(refused)).toContain("Folder 2 is not a dedicated staging folder");
+    expect(JSON.stringify(refused)).not.toContain("stage-ab");
+    expect(await t.h.invoke("config", { operation: "get", key: "inputTransport" })).toMatchObject({ ok: true, data: { value: "on", default: "off" } });
   });
 });

@@ -46,7 +46,7 @@ finish_use() {
   done
 }
 # Closed codes of the phase that failed before the command started; the RUNNER marker and `done --setup-step` use the same list.
-SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd'
+SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd input-stage'
 # setup_marker <line>: true for this run's setup-failed marker. Sets setup_step to its code, or empty for an old or unrecognized form.
 setup_marker() {
   marker_rest=${1#"slots-run setup-failed $nonce"}
@@ -63,8 +63,19 @@ PL='
 use strict; use warnings; use Digest::SHA; use Fcntl qw(:flock);
 my $mode = shift @ARGV;
 if ($mode eq "lock") {
-  open(my $f, ">&=", 9) or die "fd 9: $!\n";
-  flock($f, LOCK_EX) or die "flock: $!\n";
+  my $n = @ARGV ? $ARGV[0] : 9;
+  open(my $f, ">&=", $n) or do { print STDERR "fd $n: $!\n"; exit 1 };
+  flock($f, LOCK_EX) or do { print STDERR "flock: $!\n"; exit 1 };
+  # With a path (the input lock): it must still be the file at that path, and a cleaner fence in it (exit 3) means the copy was already removed.
+  if (defined $ARGV[1]) {
+    my @a = stat($f); my @b = lstat($ARGV[1]);
+    unless (@a && @b && !-l _ && -f _ && $a[0] == $b[0] && $a[1] == $b[1]) { print STDERR "the lock file was replaced\n"; exit 1 }
+    exit 3 if $a[7] > 0;
+  }
+  exit 0;
+}
+if ($mode eq "ilist") {
+  while (my $l = <STDIN>) { chomp $l; exit 1 if $l !~ m{^in(/|$)} || $l =~ m{(^|/)\.\.(/|$)}; }
   exit 0;
 }
 if ($mode eq "exec") {
@@ -129,6 +140,52 @@ if ($mode eq "diff") {
   print $n "status=$status\ncount=" . scalar(@chg) . "\nbytes=$bytes\ndirty=$dirty\n"; close $n or die;
   exit 0;
 }
+# The carried inputs: a complete walk (hidden files, empty folders and links included) and a per-entry record, so a change of any kind shows.
+sub iwalk {
+  my ($root, $cb) = @_;
+  my $rec; $rec = sub {
+    my ($rel) = @_;
+    my $dir = length $rel ? "$root/$rel" : $root;
+    opendir(my $h, $dir) or die "opendir\n";
+    my @n = sort grep { $_ ne "." && $_ ne ".." } readdir $h;
+    closedir $h;
+    for my $n (@n) {
+      my $r = length $rel ? "$rel/$n" : $n; my $p = "$root/$r";
+      my @s = lstat($p) or die "lstat\n";
+      my $t = -l _ ? "l" : -d _ ? "d" : -f _ ? "f" : "o";
+      $cb->($r, $t, $s[2] & 07777);
+      $rec->($r) if $t eq "d";
+    }
+  };
+  $rec->("");
+}
+sub ientry {
+  my ($p, $t, $mode) = @_;
+  if ($t eq "l") { my $l = readlink($p); return "l:" . (defined $l ? $l : "?") }
+  if ($t eq "f") { my $h = eval { my $d = Digest::SHA->new(256); $d->addfile($p, "b"); $d->hexdigest }; return "f:" . (defined $h ? $h : "?") . ":$mode" }
+  return "$t:$mode";
+}
+if ($mode eq "isnap") {
+  my $n = 0;
+  open(my $o, ">", $a2) or die "$a2: $!\n"; binmode $o;
+  iwalk($m, sub { my ($r, $t, $mo) = @_; die "limit\n" if ++$n > 5000; print $o "$r\0", ientry("$m/$r", $t, $mo), "\0" });
+  close $o or die "$a2: $!\n"; exit 0;
+}
+if ($mode eq "icheck") {
+  my %old;
+  my $res = eval {
+    open(my $i, "<", $a2) or die "manifest\n"; binmode $i;
+    { local $/ = "\0"; while (defined(my $r = <$i>)) { my $e = <$i>; die "manifest\n" unless defined $e; chomp $r; chomp $e; $old{$r} = $e } }
+    close $i;
+    my ($same, $n) = (1, 0);
+    # The baseline never holds more than 5000 entries, so more than that now proves the command added some.
+    iwalk($m, sub { my ($r, $t, $mo) = @_; die "over\n" if ++$n > 5000; my $e = ientry("$m/$r", $t, $mo); $same = 0 if !exists $old{$r} || $old{$r} ne $e; delete $old{$r} });
+    $same = 0 if %old;
+    $same;
+  };
+  $res = 0 if !defined $res && ($@ // "") eq "over\n";
+  print !defined $res ? "unknown" : $res ? "same" : "changed", "\n"; exit 0;
+}
 die "unknown mode $mode\n";
 '
 # Runs on the other machine: lock the mirror for the whole run, refresh it, install dependencies when a lockfile changed,
@@ -136,6 +193,8 @@ die "unknown mode $mode\n";
 # so every other file afterwards, and every uploaded file whose content changed, came from the command.
 RUNNER='
 key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts=$9; shift 9
+# A carried input copy: the use it belongs to, its lease, the placeholder the arguments use for its folder, and its uploaded archive. All empty without --input.
+iuse=$1 ilease=$2 itoken=$3 ifile=$4; shift 4
 base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key ret=${upload%.b64}.ret
 perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl)
 legacy=
@@ -152,6 +211,7 @@ remove_upload() {
 }
 fail() {
   remove_upload
+  [ -z "$ifile" ] || rm -f "$ifile"
   if [ -n "$legacy" ]; then rm -f "$m.tgz" "$m.new.raw"; fi
   echo "slots-run: $1" >&2; echo "slots-run setup-failed $nonce${setup_step:+ $setup_step}"; exit 69
 }
@@ -221,7 +281,7 @@ setup_step=mirror-index
 if [ -z "$gitmode" ]; then remove_upload; fi
 touch "$m"
 find "$base" -mindepth 1 -maxdepth 1 -mtime +7 ! -name "*.flock" ! -name "*.lock" ! -name "$key*" -exec rm -rf {} + 2>/dev/null
-find "$(dirname "$upload")" -maxdepth 1 \( -name "bb-slots-*.ret.*" -o -name "bb-slots-*.b64.part.*" \) -mtime +1 -exec rm -rf {} + 2>/dev/null
+find "$(dirname "$upload")" -maxdepth 1 \( -name "bb-slots-*.ret.*" -o -name "bb-slots-*.b64.part.*" -o -name "bb-slots-*.in.b64" \) -mtime +1 -exec rm -rf {} + 2>/dev/null
 "$perl" -e "$pl" clean "$m" "$m.manifest" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
 setup_step=git-verify
 if [ -n "$gitmode" ]; then
@@ -244,6 +304,34 @@ if [ -n "$gitmode" ]; then
     cmp -s "$m/.git/slots-actual" "$m/.git/slots-status" || fail "Git HEAD, parents or status differ from the local snapshot"
   rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status"
 fi
+# The input copy lives outside the mirror, under its own use. Its flock (fd 8) is held by this shell and by the command, which inherits it,
+# so a cleaner that cannot take the lock never deletes a copy something may still read. The server removes the copy after the use ends.
+if [ -n "$iuse" ]; then
+  setup_step=input-stage
+  case $iuse in use-[0-9]*) case ${iuse#use-} in *[!0-9]*) fail "invalid input use id" ;; esac ;; *) fail "invalid input use id" ;; esac
+  istage_root=$HOME/.bb-slots/input-staging istage=$istage_root/$iuse
+  (umask 077; mkdir -p "$istage_root") || fail "cannot create $istage_root"
+  ( : >>"$istage.lock" ) 2>/dev/null || fail "could not open the input lock for $iuse"
+  exec 8>>"$istage.lock"
+  "$perl" -e "$pl" lock 8 "$istage.lock"
+  case $? in 0) ;; 3) fail "the input copy for $iuse was already removed" ;; *) fail "could not lock the input copy for $iuse" ;; esac
+  # Fences of removed copies are small; old ones with no copy beside them go.
+  for f in "$istage_root"/use-*.lock; do
+    [ -f "$f" ] && [ ! -d "${f%.lock}" ] && [ -n "$(find "$f" -mtime +7 2>/dev/null)" ] && rm -f "$f"
+  done
+  (umask 077; mkdir "$istage") || fail "input copy folder for $iuse exists or cannot be created"
+  printf "use=%s\nlease=%s\n" "$iuse" "$ilease" >"$istage/owner.tmp" && mv "$istage/owner.tmp" "$istage/owner" || fail "could not record the owner of the input copy"
+  base64 -d <"$ifile" >"$istage/in.tgz" && rm -f "$ifile" &&
+    tar tzf "$istage/in.tgz" | "$perl" -e "$pl" ilist &&
+    tar xzf "$istage/in.tgz" -C "$istage" && rm -f "$istage/in.tgz" || fail "could not unpack the input copy"
+  "$perl" -e "$pl" isnap "$istage/in" "$istage/manifest.tmp" && mv "$istage/manifest.tmp" "$istage/manifest" || fail "could not record the input copy"
+  n=$#
+  while [ "$n" -gt 0 ]; do
+    a=$1; shift
+    case $a in *"$itoken"*) a=${a%%"$itoken"*}$istage${a#*"$itoken"} ;; esac
+    set -- "$@" "$a"; n=$((n - 1))
+  done
+fi
 setup_step=remote-cwd
 mkdir -p "$m/$rel" && cd "$m/$rel" || { echo "slots-run setup-failed $nonce $setup_step"; exit 69; }
 setup_step=
@@ -257,6 +345,12 @@ cmdpid=$!
 wait "$cmdpid"; rc=$?
 while kill -0 "$cmdpid" 2>/dev/null; do wait "$cmdpid"; rc=$?; done
 trap - HUP INT TERM
+# Before anything is cleaned: did the command change the input copy? Still under its lock.
+input=none
+if [ -n "$iuse" ]; then
+  input=$("$perl" -e "$pl" icheck "$istage/in" "$istage/manifest" 2>/dev/null) || input=unknown
+  case $input in same|changed|unknown) ;; *) input=unknown ;; esac
+fi
 status=failed count=0 bytes=0 parts=0 dirty=1 del=0
 if "$perl" -e "$pl" diff "$m" "$m.snap" "$ret" "$retmax" 2>/dev/null; then
   status=$(sed -n "s/^status=//p" "$ret.info"); count=$(sed -n "s/^count=//p" "$ret.info")
@@ -278,7 +372,7 @@ if "$perl" -e "$pl" diff "$m" "$m.snap" "$ret" "$retmax" 2>/dev/null; then
   fi
 fi
 rm -rf "$ret.info" "$ret.list" "$ret.delraw" "$ret.tar" "$ret.tgz" "$ret".p.*
-printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\n" "$nonce" "$status" "$count" "$bytes" "$parts" "$del" >"$ret.meta.tmp" && mv "$ret.meta.tmp" "$ret.meta"
+printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\ninput=%s\n" "$nonce" "$status" "$count" "$bytes" "$parts" "$del" "$input" >"$ret.meta.tmp" && mv "$ret.meta.tmp" "$ret.meta"
 [ "$dirty" = 0 ] && printf %s "$hash" >"$m.hash"
 exit "$rc"
 '
@@ -370,6 +464,216 @@ try {
   }
 } catch (error) {
   console.error("slots-run: --include uses paths relative to the worktree root: " + error.message);
+  process.exitCode = 1;
+}
+'
+# Validate each --input, plan the argument rewrite, copy the used inputs into a private staging tree and check that copy. Phases: check, stage, verify.
+INPUT_JS='
+const fs = require("node:fs"), path = require("node:path"), crypto = require("node:crypto");
+const [temp, phase] = process.argv.slice(1);
+const cwd = process.cwd();
+const token = process.env.SLOTS_INPUT_TOKEN || "";
+const maxFiles = Math.min(1000, Number(process.env.SLOTS_RUN_INPUT_MAX_FILES) || 1000);
+const maxBytes = Math.min(10485760, Number(process.env.SLOTS_RUN_INPUT_MAX_BYTES) || 10485760);
+const maxEntries = 4000;
+const write = (name, text) => fs.writeFileSync(path.join(temp, name), text);
+class Refusal extends Error { constructor(code, message) { super(message); this.code = code; } }
+const refuse = (code, message) => { throw new Refusal(code, message); };
+const label = JSON.stringify;
+let enabled = false, approved = [], bound = "";
+try {
+  const data = JSON.parse(fs.readFileSync(path.join(temp, "input-config"), "utf8")).data;
+  enabled = data.values.inputTransport === "on";
+  approved = String(data.values.inputRoots || "").split(",").map(item => item.trim()).filter(Boolean);
+  // Where BB keeps this caller thread storage, from the server (its data folder and the thread the CLI call came from); empty when it cannot say.
+  bound = typeof data.threadStorage === "string" ? data.threadStorage : "";
+} catch {}
+// An operator folder is for staging copies only: never a bare or shallow folder, a hidden or secret-like name, the home or a temporary
+// folder (or a parent of one), BB data or the folder of all sessions, nor a Git checkout. The server checks the same rule when the setting is written.
+const rootPart = part => part.startsWith(".") || /\.(pem|key|p12|pfx|keystore|jks)$/.test(part.toLowerCase()) || /secret|passw(or)?d|credential|api[-_]?key|private[-_]?key|(^|[^a-z])token([^a-z]|$)/.test(part.toLowerCase());
+const within = (inner, outer) => inner === outer || inner.startsWith(outer + "/");
+const realOf = file => { try { return fs.realpathSync(file); } catch { return undefined; } };
+let sessions = "";
+function rootBad(item) {
+  if (!path.isAbsolute(item) || path.resolve(item) !== item || /[\x00-\x1f\x7f]/.test(item) || item.split("/").length < 3 || realOf(item) !== item) return true;
+  if (item.split("/").some(part => part && rootPart(part))) return true;
+  const home = process.env.HOME;
+  for (const anchor of ["/tmp", "/var/tmp", "/var/folders", home, process.env.TMPDIR]) if (anchor) for (const form of new Set([anchor, realOf(anchor)])) if (form && within(form, item)) return true;
+  for (const anchor of [home && path.join(home, ".bb"), sessions]) if (anchor) for (const form of new Set([anchor, realOf(anchor)])) if (form && (within(form, item) || within(item, form))) return true;
+  for (let dir = item; ; dir = path.dirname(dir)) { if (fs.existsSync(path.join(dir, ".git"))) return true; if (dir === "/") break; }
+  return false;
+}
+// Where the export folder of the caller may be named: the lexical spelling of its thread storage is an alias of the real one, mapped before any check below it.
+const aliases = [];
+const canon = abs => { for (const [from, to] of aliases) if (within(abs, from)) return to + abs.slice(from.length); return abs; };
+// The caller own export folder, confirmed by the BB server (the same real folder as its data folder, thread-storage and this thread) and by the thread
+// context (the folder is named after the thread); with no answer from the server there is no automatic folder. The operator-approved folders are checked on their own.
+function trustedRoots() {
+  const list = [];
+  const storage = process.env.BB_THREAD_STORAGE, id = process.env.BB_THREAD_ID;
+  if (storage && id) {
+    try {
+      const real = fs.realpathSync(storage);
+      if (path.isAbsolute(bound) && fs.realpathSync(bound) === real && path.basename(real) === id && path.basename(path.dirname(real)) === "thread-storage") {
+        list.push({ root: path.join(real, "slots-inputs"), cls: "thread-storage" });
+        sessions = path.dirname(real);
+        if (path.resolve(storage) !== real) aliases.push([path.resolve(storage), real]);
+      }
+    } catch {}
+  }
+  for (const item of approved) if (!rootBad(item)) list.push({ root: item, cls: "approved-root" });
+  return list;
+}
+const secretLike = (lower, stat) => lower === ".env" || lower.startsWith(".env.") || /\.(pem|key|p12|pfx|keystore|jks)$/.test(lower) ||
+  ["credentials", "credentials.json", "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519", ".npmrc", ".netrc"].includes(lower) ||
+  (lower === "secrets" && stat.isDirectory()) || /secret|passw(or)?d|credential|api[-_]?key|private[-_]?key|(^|[^a-z])token([^a-z]|$)/.test(lower);
+// One component or entry: a link, a secret-like name, a hidden name (Git metadata and tool configuration included) or a special file is never carried.
+function vet(name, stat, shown) {
+  if (/[\x00-\x1f\x7f]/.test(name)) refuse("unsafe-source", "control character in a name");
+  if (stat.isSymbolicLink()) refuse("symlink", "symbolic link at " + label(shown));
+  if (secretLike(name.toLowerCase(), stat)) refuse("credential", "secret-like name at " + label(shown));
+  if (name.startsWith(".")) refuse("unsafe-source", "hidden name at " + label(shown));
+  if (!stat.isFile() && !stat.isDirectory()) refuse("unsafe-source", "not a regular file or folder: " + label(shown));
+  if (stat.isFile() && stat.nlink > 1n) refuse("symlink", "hard link at " + label(shown));
+}
+const identity = stat => [stat.dev, stat.ino, stat.size, stat.mode, stat.mtimeNs, stat.ctimeNs].map(String).join(":");
+const lstat = file => { try { return fs.lstatSync(file, { bigint: true }); } catch { return refuse("unsafe-source", "missing or unreadable: " + label(file)); } };
+function locate(choice, roots) {
+  if (!choice || /[\x00-\x1f\x7f]/.test(choice) || choice.split("/").includes("..")) refuse("unsafe-source", "invalid path " + label(choice));
+  const abs = canon(path.resolve(cwd, choice));
+  const hit = roots.find(item => abs.startsWith(item.root + "/"));
+  if (!hit) refuse("not-export", "not inside your slots-inputs folder in thread storage or an approved input folder: " + label(choice));
+  const top = lstat(hit.root);
+  if (top.isSymbolicLink() || !top.isDirectory()) refuse("symlink", "export folder is not a plain folder");
+  let current = hit.root, stat = top;
+  const parts = abs.slice(hit.root.length + 1).split("/");
+  parts.forEach((part, index) => {
+    current = path.join(current, part); stat = lstat(current); vet(part, stat, current);
+    if (index < parts.length - 1 && !stat.isDirectory()) refuse("unsafe-source", "parent is not a folder at " + label(current));
+  });
+  return { abs, cls: hit.cls, stat };
+}
+// Every entry of one input, sorted, with its identity; counts files and bytes against the limits.
+function collect(abs, stat, totals) {
+  const entries = [];
+  const visit = (rel, file, st) => {
+    if (entries.length >= maxEntries) refuse("limit", "more than " + maxEntries + " entries");
+    if (st.isDirectory()) {
+      entries.push({ rel, type: "d", mode: Number(st.mode & 0o777n), sig: identity(st) });
+      for (const child of fs.readdirSync(file).sort()) { const childFile = path.join(file, child); const childStat = lstat(childFile); vet(child, childStat, childFile); visit(rel + "/" + child, childFile, childStat); }
+      return;
+    }
+    totals.files++; totals.bytes += Number(st.size);
+    if (totals.files > maxFiles || totals.bytes > maxBytes) refuse("limit", "limit is " + maxFiles + " files and " + maxBytes + " bytes combined");
+    entries.push({ rel, type: "f", size: Number(st.size), mode: Number(st.mode & 0o777n), sig: identity(st) });
+  };
+  visit(path.basename(abs), abs, stat);
+  return entries;
+}
+const outputOption = /^(o|out|output|outdir|out-dir|output-dir|output-file|report|report-file|report-dir)$/;
+const optionName = option => option.replace(/^-+/, "");
+function plan() {
+  const roots = trustedRoots();
+  const declared = [...new Set(fs.readFileSync(path.join(temp, "input-args"), "utf8").split("\0").slice(0, -1))];
+  const found = declared.map(choice => locate(choice, roots));
+  // One export per tree: a declared path inside another declared folder rides with it.
+  const unique = found.filter((item, index) => found.findIndex(other => other.abs === item.abs) === index)
+    .filter(item => !found.some(other => other.abs !== item.abs && other.stat.isDirectory() && item.abs.startsWith(other.abs + "/")));
+  const argv = fs.readFileSync(path.join(temp, "argv0"), "utf8").split("\0").slice(0, -1);
+  const used = new Set(), rewrites = new Map();
+  argv.forEach((arg, index) => {
+    const forms = [{ value: arg, option: null }];
+    const m = index > 0 ? /^(--?[A-Za-z][^=]*)=(.*)$/.exec(arg) : null;
+    if (m) forms.push({ value: m[2], option: m[1] });
+    for (const form of forms) {
+      if (!form.value.includes("/") || form.value.split("/").includes("..")) continue;
+      const abs = canon(path.resolve(cwd, form.value));
+      const k = unique.findIndex(item => abs === item.abs || abs.startsWith(item.abs + "/"));
+      if (k < 0) continue;
+      // An output or report is refused whether or not it exists yet: a report not written so far lies under a declared folder too.
+      if ((form.option && outputOption.test(optionName(form.option))) || (index > 0 && !form.option && outputOption.test(optionName(argv[index - 1])) && argv[index - 1].startsWith("-") && !argv[index - 1].includes("="))) refuse("output", "argument " + (index + 1) + " is an output or report option; results must be written inside the worktree");
+      // Exactly named but not there: nothing to read, so it is a place to write (the output case), never an opaque string.
+      if (abs !== unique[k].abs) { try { fs.lstatSync(abs); } catch (error) { refuse(error && error.code === "ENOENT" ? "output" : "unsafe-source", error && error.code === "ENOENT" ? "argument " + (index + 1) + " names a path under a declared folder that does not exist; results must be written inside the worktree" : "an argument path under a declared folder cannot be checked"); } }
+      used.add(k);
+      rewrites.set(index + 1, (form.option ? form.option + "=" : "") + token + "/in/" + k + "/" + path.basename(unique[k].abs) + abs.slice(unique[k].abs.length));
+      break;
+    }
+  });
+  // A declared input named inside a longer argument (a shell or interpreter string, a joined list, a flag glued to its path) is never rewritten and never parsed:
+  // refuse it, so the run keeps its arguments and stays local. Only an exact argument, executable or --option=value is rewritten.
+  const named = arg => unique.some(item => {
+    for (let at = arg.indexOf(item.abs); at >= 0; at = arg.indexOf(item.abs, at + 1)) { const next = arg[at + item.abs.length]; if (next === undefined || !/[A-Za-z0-9_.-]/.test(next)) return true; }
+    return arg.split(/[\s\x27"`=:,;|&()<>]+/).some(token => token.includes("/") && [canon(path.resolve(cwd, token))].some(abs => abs === item.abs || abs.startsWith(item.abs + "/")));
+  });
+  argv.forEach((arg, index) => { if (!rewrites.has(index + 1) && named(arg)) refuse("shell-string", "a declared input is named inside an argument that is not exactly its path, which is never rewritten"); });
+  return { unique, used, rewrites, classes: [...new Set(unique.filter((item, k) => used.has(k)).map(item => item.cls))] };
+}
+function snapshot(p) {
+  const totals = { files: 0, bytes: 0 };
+  const trees = [...p.used].sort((a, b) => a - b).map(k => ({ k, abs: p.unique[k].abs, entries: collect(p.unique[k].abs, p.unique[k].stat, totals) }));
+  return { trees, totals };
+}
+function hashFile(file) {
+  const h = crypto.createHash("sha256"), fd = fs.openSync(file, "r"), buffer = Buffer.alloc(1 << 20);
+  try { for (let n; (n = fs.readSync(fd, buffer, 0, buffer.length, null)) > 0;) h.update(buffer.subarray(0, n)); } finally { fs.closeSync(fd); }
+  return h.digest("hex");
+}
+function copyTree(tree, stageRoot, sums) {
+  for (const entry of tree.entries) {
+    const source = path.join(path.dirname(tree.abs), entry.rel), destination = path.join(stageRoot, "in", String(tree.k), entry.rel);
+    const stat = lstat(source);
+    if (identity(stat) !== entry.sig) refuse("unsafe-source", "an input changed after it was checked");
+    if (entry.type === "d") { fs.mkdirSync(destination, { recursive: true, mode: 0o700 }); continue; }
+    const fd = fs.openSync(source, fs.constants.O_RDONLY | fs.constants.O_NOFOLLOW | fs.constants.O_NONBLOCK);
+    try {
+      if (identity(fs.fstatSync(fd, { bigint: true })) !== entry.sig) refuse("unsafe-source", "an input changed after it was checked");
+      const data = Buffer.alloc(entry.size);
+      let offset = 0;
+      while (offset < data.length) { const read = fs.readSync(fd, data, offset, data.length - offset, null); if (!read) refuse("unsafe-source", "an input was truncated"); offset += read; }
+      if (identity(fs.fstatSync(fd, { bigint: true })) !== entry.sig || identity(lstat(source)) !== entry.sig) refuse("unsafe-source", "an input changed while it was copied");
+      fs.mkdirSync(path.dirname(destination), { recursive: true, mode: 0o700 });
+      fs.writeFileSync(destination, data, { mode: entry.mode });
+      fs.chmodSync(destination, entry.mode);
+      sums["in/" + tree.k + "/" + entry.rel] = crypto.createHash("sha256").update(data).digest("hex");
+    } finally { fs.closeSync(fd); }
+  }
+}
+try {
+  if (phase === "check") {
+    if (!enabled) { write("input-state", "enabled=0\n"); process.exit(0); }
+    let state;
+    try {
+      const p = plan();
+      const shot = snapshot(p);
+      write("input-plan.json", JSON.stringify({ used: [...p.used], snapshot: shot.trees }));
+      for (const [index, value] of p.rewrites) write("argrw-" + index, value);
+      state = "enabled=1\nmatched=" + [...p.rewrites.keys()].join(" ") + "\nfiles=" + shot.totals.files + "\nbytes=" + shot.totals.bytes + "\nclasses=" + p.classes.join(",") + "\nunused=" + (p.unique.length - p.used.size) + "\n";
+    } catch (error) {
+      if (!(error instanceof Refusal)) throw error;
+      console.error("slots-run: --input not carried (" + error.code + "): " + error.message);
+      state = "enabled=1\nrefused=" + error.code + "\n";
+    }
+    write("input-state", state);
+  } else if (phase === "stage") {
+    const p = plan();
+    const shot = snapshot(p);
+    if (JSON.stringify(shot.trees) !== JSON.stringify(JSON.parse(fs.readFileSync(path.join(temp, "input-plan.json"), "utf8")).snapshot)) refuse("unsafe-source", "the inputs changed after they were checked");
+    const stageRoot = path.join(temp, "input-stage"), sums = {};
+    fs.mkdirSync(path.join(stageRoot, "in"), { recursive: true, mode: 0o700 });
+    for (const tree of shot.trees) copyTree(tree, stageRoot, sums);
+    write("input-sums.json", JSON.stringify(sums));
+  } else if (phase === "verify") {
+    const sums = JSON.parse(fs.readFileSync(path.join(temp, "input-sums.json"), "utf8"));
+    const root = path.join(temp, "input-stage");
+    const seen = new Set();
+    const walk = rel => { for (const name of fs.readdirSync(path.join(root, rel))) { const r = rel + "/" + name, st = fs.lstatSync(path.join(root, r)); if (st.isDirectory()) walk(r); else if (st.isFile()) seen.add(r); else refuse("unsafe-source", "unexpected entry in the staged copy"); } };
+    walk("in");
+    if (seen.size !== Object.keys(sums).length || [...seen].some(r => sums[r] !== hashFile(path.join(root, r)))) refuse("unsafe-source", "the staged copy differs from what was checked");
+  }
+} catch (error) {
+  // A refusal after the grant (a source that changed, a copy that fails its check) names its code for the wrapper to record.
+  if (error instanceof Refusal && phase !== "check") write("input-state", "enabled=1\nrefused=" + error.code + "\n");
+  console.error("slots-run: --input" + (error instanceof Refusal ? " not carried (" + error.code + "): " : ": ") + error.message);
   process.exitCode = 1;
 }
 '
@@ -572,8 +876,9 @@ return_interrupted() {
 bring_back() {
   ret=${upload%.b64}.ret
   if ! bb file read --host "$host" "$ret.meta" >"$dir/meta" 2>/dev/null || [ "$(sed -n 's/^nonce=//p' "$dir/meta")" != "$nonce" ]; then
-    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2; return
+    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2; input_after unknown; return
   fi
+  input_after "$(sed -n 's/^input=//p' "$dir/meta")"
   if return_interrupted; then return; fi
   rstatus=$(sed -n 's/^status=//p' "$dir/meta"); rcount=$(sed -n 's/^count=//p' "$dir/meta")
   rbytes=$(sed -n 's/^bytes=//p' "$dir/meta"); rparts=$(sed -n 's/^parts=//p' "$dir/meta"); rdel=$(sed -n 's/^del=//p' "$dir/meta")
@@ -709,6 +1014,24 @@ upload_git_archive() {
   if [ -n "$interrupted" ]; then remove_git_upload; return 1; fi
 }
 
+remove_input_upload() {
+  [ -z "$input_file" ] || bb file remove --yes --host "$host" "$input_file" >/dev/null 2>&1
+}
+# What the command did to a carried input copy: say so once and record it. The copy itself is removed by Slots when the use ends.
+input_after() {
+  [ -n "$input_carry" ] || return 0
+  input_carry=
+  case $1 in
+    same) ;;
+    changed)
+      echo "slots-run: Input changed on ${name:-$host}; changes discarded. Write results to the worktree" >&2
+      bb slots input --use "$use" --event modified-discarded >/dev/null 2>&1 || : ;;
+    *)
+      echo "slots-run: could not confirm whether the command changed the input copy on ${name:-$host}; any changes to it are not returned, and whether it changed is unknown. Write results to the worktree" >&2
+      bb slots input --use "$use" --event check-unknown >/dev/null 2>&1 || : ;;
+  esac
+  return 0
+}
 remove_git_upload() {
   part=$upload_parts
   while [ "$part" -gt 0 ]; do
@@ -1020,6 +1343,18 @@ remote_exec() {
          ! cat "$dir/worktree-files" "$dir/include-files" >"$dir/files"; then setup_step=include-stage; retry=1; return 69; fi
     fi
   fi
+  # Carried inputs: copy and check them here before anything is written on the other machine.
+  input_carry=
+  if [ -n "$input_plan" ]; then
+    if ! SLOTS_INPUT_TOKEN=$input_token node -e "$INPUT_JS" "$dir" stage ||
+       ! { COPYFILE_DISABLE=1 tar -cf "$dir/input.tar" -C "$dir/input-stage" in && node -e "$INPUT_JS" "$dir" verify; }; then
+      # A late refusal (the source changed, or the copy failed its check) is named in the audit and ends in the usual setup-failed local retry.
+      late=$(input_state refused); case $late in credential|symlink|not-export|limit|shell-string|output|unsafe-source) ;; *) late=unsafe-source ;; esac
+      bb slots input --use "$use" --event refused --reason "$late" >/dev/null 2>&1 || :
+      echo "slots-run: could not stage the declared --input ($late)" >&2; setup_step=input-stage; retry=1; return 69
+    fi
+    input_carry=1
+  fi
   (cd "$root" && git ls-files -z -o -i --exclude-standard) >"$dir/ignored" 2>/dev/null || : >"$dir/ignored"
   # What each returnable path looks like now; a returned file overwrites only a local copy that still matches this.
   node -e "$BASE_JS" "$root" "$dir/files" "$dir/ignored" "$dir/base.json" "${SLOTS_RUN_BASELINE_MAX:-536870912}" "$dir/include-stage" "$dir/include-files" 2>/dev/null || rm -f "$dir/base.json"
@@ -1038,19 +1373,44 @@ remote_exec() {
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
       echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; retry=1; return 69
     fi
+    if [ -n "$input_carry" ]; then
+      # Slots records the copy before the first remote write for it, so a crash after this point is cleaned up from that record.
+      if ! bb slots input --use "$use" --event staged --files "${input_files:-0}" --bytes "${input_bytes:-0}" --class "$input_classes" >/dev/null 2>"$dir/err"; then
+        echo "slots-run: Slots did not accept the input copy: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
+      fi
+      input_file=${upload%.b64}.in.b64
+      if ! { gzip -c "$dir/input.tar" | base64 >"$dir/input.b64"; } 2>"$dir/err" ||
+         ! bb file write --host "$host" --stdin "$input_file" <"$dir/input.b64" >/dev/null 2>"$dir/err"; then
+        remove_input_upload
+        echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
+      fi
+    fi
     upload_git_archive
   else
     hash=$(tar cf - -C "$root" -T "$dir/files" | shasum | cut -c1-40)
     tar czf - -C "$root" -T "$dir/files" | base64 | bb file write --host "$host" --stdin "$upload" >/dev/null 2>"$dir/err"
   fi
   if [ "$?" -ne 0 ]; then
+    remove_input_upload
     if [ -n "$gitmode" ] && [ -n "$interrupted" ]; then return 130; fi
     echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
   nonce=$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 24)
   name=$(bb machine show --json "$host" 2>/dev/null | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{process.stdout.write(JSON.parse(s).name||"")}catch{}})' 2>/dev/null)
   echo "slots-run: running on ${name:-$host}" >&2
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$RUNNER" sh "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$PL" "$gitmode" "$upload_parts" "$@" >"$dir/out" 2>&1
+  iuse= ilease=
+  if [ -n "$input_carry" ]; then
+    iuse=$use ilease=$lease
+    echo "slots-run: carrying ${input_files:-0} read-only input file(s), ${input_bytes:-0} bytes, to ${name:-$host}; writes to the copy are not returned, so write results in the worktree; the copy is removed after the run" >&2
+    # The command sees the copy's folder in place of each declared path it named; the placeholder is expanded on the other machine.
+    idx=0 n=$#
+    while [ "$idx" -lt "$n" ]; do
+      idx=$((idx + 1)); a=$1; shift
+      [ ! -f "$dir/argrw-$idx" ] || a=$(cat "$dir/argrw-$idx")
+      set -- "$@" "$a"
+    done
+  fi
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$RUNNER" sh "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$PL" "$gitmode" "$upload_parts" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
   code=$?
   if [ -n "$interrupted" ]; then bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"; return 130; fi
   # bb prints no status line for exit 0: the captured output is the result, no terminal lookup.
@@ -1100,7 +1460,8 @@ remote_exec() {
 remote_run() {
   known=
   remote_exec "$@"; rcode=$?
-  if [ -n "$known" ] && [ -z "$retry" ] && [ -z "$interrupted" ]; then bring_back; fi
+  if [ -n "$known" ] && [ -z "$retry" ] && [ -z "$interrupted" ]; then bring_back
+  elif [ -z "$retry" ] && [ -z "$interrupted" ]; then input_after unknown; fi
   return "$rcode"
 }
 trap 'cleanup "$?"' EXIT
@@ -1126,6 +1487,8 @@ while [ "$#" -gt 0 ]; do
     --git) gitmode=1; shift ;;
     --include) shift; [ "$#" -gt 0 ] || { echo "slots-run: --include needs a path relative to the worktree root" >&2; exit 64; }
       printf '%s\0' "$1" >>"$dir/include-args" || exit 70; shift ;;
+    --input) shift; [ "$#" -gt 0 ] || { echo "slots-run: --input needs a path" >&2; exit 64; }
+      printf '%s\0' "$1" >>"$dir/input-args" || exit 70; shift ;;
     --check-docker-clock) check_clock=1; shift ;;
     --needs) shift; [ "$#" -gt 0 ] || exit 64; needs=$1; shift ;;
     --pool|--job|--est|--priority|--timeout)
@@ -1149,6 +1512,33 @@ if [ -f "$dir/include-args" ]; then
     exit 64
   fi
   node -e "$INCLUDE_JS" "$include_root" "$dir" check || exit 64
+fi
+# --input: validate the declared files before acquire. Off, or refused for any reason, leaves the run to the ordinary outside-path rule with its arguments unchanged.
+input_enabled= input_refused= input_matched= input_plan= input_files= input_bytes= input_classes= input_file=
+input_token=@bb-slots-input-$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c 16)@
+input_state() { sed -n "s/^$1=//p" "$dir/input-state"; }
+if [ -f "$dir/input-args" ]; then
+  if [ "$pool" != heavy ] || [ -z "$gitmode" ] || ! git rev-parse --show-toplevel >/dev/null 2>&1; then
+    echo "slots-run: --input requires --git, the heavy pool and a Git worktree" >&2
+    exit 64
+  fi
+  printf '%s\0' "$@" >"$dir/argv0" || exit 70
+  bb slots config show --json >"$dir/input-config" 2>/dev/null || : >"$dir/input-config"
+  SLOTS_INPUT_TOKEN=$input_token node -e "$INPUT_JS" "$dir" check || printf 'enabled=1\nrefused=unsafe-source\n' >"$dir/input-state"
+  [ "$(input_state enabled)" != 1 ] || input_enabled=1
+  if [ -z "$input_enabled" ]; then
+    echo "slots-run: --input ignored: input transport is off (operator setting inputTransport); a path outside the worktree keeps the run local" >&2
+  else
+    input_refused=$(input_state refused)
+    if [ -n "$input_refused" ] && [ -n "$target_host" ]; then
+      echo "slots-run: not running on target $target_host: the declared input was not carried ($input_refused)" >&2
+      exit 69
+    fi
+    if [ -z "$input_refused" ]; then
+      input_matched=$(input_state matched)
+      [ -z "$(input_state unused)" ] || [ "$(input_state unused)" = 0 ] || echo "slots-run: a declared --input is not named by the command and is not carried" >&2
+    fi
+  fi
 fi
 command_name=${1##*/}
 case $command_name in
@@ -1198,15 +1588,19 @@ path_class() {
   echo other
 }
 
+outside_hint() {
+  echo "slots-run: keeping local because a command or argument names a path outside the worktree; write inside the worktree, use --include for an ignored in-tree input, or --input <path> for a read-only file in your thread-storage slots-inputs folder (operator opt-in)" >&2
+}
 root=$(git rev-parse --show-toplevel 2>/dev/null) || { root=; place=local; why=${why:-not-git}; echo "slots-run: keeping local because this directory is not in a git worktree; run from the project worktree to allow remote placement" >&2; }
 # Inspect the executable as well as arguments. A command without a path is resolved
 # through PATH on the selected machine, as before.
-first=1 path_trigger= detected_class=
+first=1 path_trigger= detected_class= idx=0
 if [ "$why" = not-git ]; then
   path_trigger=cwd
   detected_class=$(path_class "$(pwd -P)")
 fi
 for arg in "$@"; do
+  idx=$((idx + 1))
   path=$arg
   if [ "$first" != 1 ]; then
     case $path in /*|./*|../*|'~/'*) ;; *=*) path=${path#*=} ;; esac
@@ -1218,6 +1612,8 @@ for arg in "$@"; do
   fi
   path_is_command=$first
   first=0
+  # A declared input the command names exactly is carried, not outside the worktree.
+  case " $input_matched " in *" $idx "*) continue ;; esac
   case $path in
     '~/'*) path=$HOME/${path#\~/} ;;
     /*) ;;
@@ -1266,8 +1662,17 @@ for arg in "$@"; do
     detected_class=$(path_class "$path")
   fi
   place=local; why=${why:-outside-path}
-  echo "slots-run: keeping local because a command or argument names a path outside the worktree; write inside the worktree or use --include for an ignored in-tree input" >&2
+  outside_hint
 done
+# A declared input that cannot be carried keeps the run local under the ordinary outside-path rule, whether or not the detector saw the path.
+if [ -n "$input_refused" ] && [ -z "$why" ] && [ -z "$explicit_local" ]; then
+  place=local why=outside-path
+  [ -n "$path_trigger" ] || { path_trigger=argument; detected_class=unknown; }
+  outside_hint
+fi
+if [ -n "$input_matched" ]; then
+  input_plan=1 input_files=$(input_state files) input_bytes=$(input_state bytes) input_classes=$(input_state classes)
+fi
 acquire_cli() {
   set -- --pool "$pool" --job "$job" --est "$est" --wrapper-version "$wrapper_version"
   if [ "$pool" = heavy ] && [ -n "$command_name" ]; then set -- "$@" --command-name "$command_name"; fi
@@ -1412,6 +1817,7 @@ esac
 grant_marker "$grant_host"
 }
 acquire || exit $?
+[ -z "$input_refused" ] || bb slots input --use "$use" --event refused --reason "$input_refused" >/dev/null 2>&1 || :
 start_heartbeat() {
 start=$(ps -o lstart= -p "$$" 2>/dev/null) || start=
 (

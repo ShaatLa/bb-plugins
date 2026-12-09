@@ -7,6 +7,7 @@ import { metrics } from "./runtime.js";
 import { parseAssertions, parseDisplay, parseIdle } from "./presence.js";
 import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
+import { cleanInput } from "./input-cleaner.js";
 
 const run = async (file: string, args: string[]) => (await promisify(execFile)(file, args, { timeout: 4000, maxBuffer: 1 << 20 })).stdout;
 const DISPLAY = 'ObjC.import("CoreGraphics"); $.CGDisplayIsAsleep($.CGMainDisplayID())';
@@ -31,5 +32,6 @@ export default experimental_defineHostEntry({
         containers: sample.containers, containersUnknown: sample.containers ? null : sample.unknown?.containers ?? "command-failed",
       };
     },
+    async inputCleanup({ useId }) { return { result: await cleanInput(useId, homedir()) }; },
   },
 });

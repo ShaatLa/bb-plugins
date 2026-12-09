@@ -76,8 +76,38 @@ type PathCategory = Required<PathEvidence>;
 export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same-machine-timing", "owner-preview"];
 /** Placement reasons slots-run passes to acquire as `why`. */
 /** Closed codes of the preparation phase that failed before the wrapper's command started (`place-end` with outcome `setup-failed`). */
-export const SETUP_STEPS = ["git-snapshot", "include-stage", "archive", "upload", "mirror-init", "mirror-unpack", "dependencies", "mirror-index", "git-verify", "remote-cwd"] as const;
+export const SETUP_STEPS = ["git-snapshot", "include-stage", "archive", "upload", "mirror-init", "mirror-unpack", "dependencies", "mirror-index", "git-verify", "remote-cwd", "input-stage"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
+/** Why a declared `slots-run --input` is not carried to the other machine: the run then stays local with its arguments unchanged. */
+export const INPUT_REFUSALS = ["credential", "symlink", "not-export", "limit", "shell-string", "output", "unsafe-source"] as const;
+export type InputRefusal = (typeof INPUT_REFUSALS)[number];
+/** Roots a carried input may come from: the caller's own export folder in its thread storage, and folders the operator approved. */
+export const INPUT_CLASSES = ["thread-storage", "approved-root"] as const;
+/** Reported by slots-run (`input` RPC); the `input` audit event names one of these, or a cleanup step, in `outcome`. */
+export const INPUT_REPORTS = ["staged", "refused", "modified-discarded", "check-unknown"] as const;
+export type InputReport = (typeof INPUT_REPORTS)[number];
+export const INPUT_OUTCOMES = [...INPUT_REPORTS, "cleaned", "cleanup-retry", "cleanup-pending"] as const;
+/** What a cleanup of one use's input copy found; all but `removed` and `absent` leave the use's record pending. */
+export const INPUT_CLEANUP_RESULTS = ["removed", "absent", "locked", "owner-unconfirmed", "unsafe-path", "error"] as const;
+export type InputCleanupResult = (typeof INPUT_CLEANUP_RESULTS)[number];
+/** Codes of a pending record: a cleanup result, or why the machine could not be asked. */
+export const INPUT_PENDING_CODES = ["locked", "owner-unconfirmed", "unsafe-path", "error", "unreachable", "unsupported-entry", "timeout"] as const;
+export type InputPendingCode = (typeof INPUT_PENDING_CODES)[number];
+/** Codes that prove a directory is still there; the others leave its presence unknown. */
+export const INPUT_PRESENT_CODES: readonly InputPendingCode[] = ["locked", "owner-unconfirmed", "unsafe-path"];
+export const INPUT_LIMITS = { files: 1000, bytes: 10 * 1024 * 1024 } as const;
+/** Retry delays after a failed cleanup; once spent the record stays `pending` until the next remote run on that machine. */
+export const INPUT_CLEANUP_RETRY_MS = [60_000, 300_000, 900_000] as const;
+/** The server's record of one use's input copy on another machine; written before the first remote write, removed once the copy is confirmed gone. */
+export interface InputRecord {
+  useId: string; leaseId: string; hostId: string; threadId: string; projectId?: string;
+  files: number; bytes: number; at: number;
+  /** `staged`: its use is live; `cleanup`: the use ended and a cleanup is due or retrying; `pending`: retries spent. */
+  status: "staged" | "cleanup" | "pending";
+  attempts: number; nextAt?: number; code?: InputPendingCode;
+  /** When the last cleanup attempt ended; a machine's reconcile tries the longest-waiting records first. */
+  lastAt?: number;
+}
 export const WRAPPER_REASONS = ["flag", "not-git", "outside-path", "setup-failed", "docker-clock"] as const;
 export type WrapperReason = (typeof WRAPPER_REASONS)[number];
 /** A use's own local reason: the wrapper's, or the server's for a project policy or a plain local acquire. */
@@ -144,7 +174,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input";
 export interface AuditEvent extends PlacementEvidence {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -156,6 +186,8 @@ export interface AuditEvent extends PlacementEvidence {
   /** Whether this place event has per-use completion tracking. */
   timed?: true;
   outcome?: string;
+  /** `input` events: how many files and bytes were carried, never their names. */
+  files?: number; bytes?: number;
   /** Only on a `place-end` with outcome `setup-failed`; absent when the phase is unknown and on events recorded before it existed. */
   setupStep?: SetupStep;
   placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
@@ -190,6 +222,17 @@ export interface PlacementTime {
   /** Only with a project filter: shares of runs whose project is unknown (they are not in the totals above). */
   unknownProject?: { slotMs: number; unmeasuredStarts: number };
 }
+export interface InputTransportSummary {
+  staged: number; files: number; bytes: number;
+  /** Declared inputs that stayed local, by refusal reason. */
+  refused: Partial<Record<InputRefusal, number>>;
+  modifiedDiscarded: number; checkUnknown: number;
+  cleaned: number; cleanupRetries: number; cleanupPending: number;
+  /** Copies still there at the window's end (exclusive), by machine: `confirmed` proven present, `unknown` presence not established. */
+  remaining: Record<string, { confirmed: number; unknown: number }>;
+  /** False when the window ends before the retained history starts: copies opened or removed back then may be missing from `remaining`. */
+  remainingComplete: boolean;
+}
 /** Heavy runs counted from `place` events in [since, until); a run named by any retained `retryOf` is left out. */
 export interface PlacementSummary {
   since: number; until: number; total: number; avoidable: number;
@@ -207,6 +250,8 @@ export interface PlacementSummary {
     outcomes: Record<string, number>;
   };
   time?: PlacementTime;
+  /** Carried inputs in the window (`slots-run --input`); present once any `input` event exists. */
+  inputTransport?: InputTransportSummary;
   /** Only with a project filter: every count above is that project's; `unknown` is what has no recorded project, in the same window. */
   project?: { id: string; unknown: { runs: number; slotMs: number; unmeasuredStarts: number } };
   /** The preferred host in force at every counted run; absent when none was set or it changed within the window. */
@@ -290,6 +335,8 @@ export interface StatusView extends StatusSnapshot {
   leaseHosts?: Record<string, { pools: PoolName[]; name: string | null; tools?: string[] }>;
   /** Heavy runs of the last 24 hours. */
   placementDay?: PlacementSummary;
+  /** Input copies on other machines not yet confirmed removed (their use ended and the cleanup is retrying or spent). */
+  inputStaging?: InputRecord[];
 }
 export interface SlotsError {
   code: "invalid-input" | "not-found" | "forbidden" | "capacity" | "gate-closed" | "port-in-use" | "transferred" | "in-use";
@@ -334,10 +381,10 @@ export interface LogParams { since?: number; hostId?: string; limit?: number }
 /** Server implements these methods with boundary validation; these types have no SDK dependency. */
 export interface ObserverParams { threadId?: string; self?: boolean; toThreadId?: string; clear?: boolean; events?: string }
 export interface ObserverView { threadId: string | null; title: string | null; events: ObserverEvent[] }
-export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity"] as const;
+export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
-export interface SettingsFormView { values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
+export interface SettingsFormView { /** With `callerThreadId` from a thread on the BB server host: where BB keeps that thread storage (data folder, thread-storage, thread), for the wrapper to bind its export folder to. */ threadStorage?: string; values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
 export interface SettingView { key: SettingKey; value: number | string; default: number | string; max?: number; set: boolean }
 /** Why Slots would not grant a new local-model lease on the device now. */
 export const NOT_READY_REASONS = ["unknown_host", "unknown_device", "manual_grant", "queued_ahead", "capacity", "gate_closed", "heavy_drain"] as const;
@@ -349,7 +396,7 @@ export type ProbeOutcome = { ready: true } | { ready: false; reason: DenyReason 
 export interface RpcMethods {
   localModelReadiness: { input: { hostId: string; device: string }; output: Result<LocalModelReadiness> };
   settingsRead: { input: Record<string, never>; output: Result<SettingsFormView> };
-  config: { input: { operation?: "show" | "get" | "set" | "unset"; key?: SettingKey; value?: number | string }; output: Result<SettingsFormView | SettingView> };
+  config: { input: { operation?: "show" | "get" | "set" | "unset"; key?: SettingKey; value?: number | string; callerThreadId?: string }; output: Result<SettingsFormView | SettingView> };
   settingsWrite: { input: { values?: Partial<SettingValues>; unset?: SettingKey[] }; output: Result<SettingsFormView> };
   observer: { input: ObserverParams; output: Result<ObserverView> };
   request: { input: RequestParams; output: Result<RequestOutcome> };
@@ -375,7 +422,10 @@ export interface RpcMethods {
   clockEnd: { input: ClockEndParams; output: Result<null> };
   clockConfirm: { input: { threadId: string; useId: string; token: string }; output: Result<null> };
   clockRelease: { input: { hostId: string; reason: string }; output: Result<null> };
+  input: { input: InputReportParams; output: Result<null> };
 }
+/** slots-run reports what it did with a declared input; the server records it with the use's thread and host, never a name or path. */
+export interface InputReportParams { threadId: string; useId: string; event: InputReport; files?: number; bytes?: number; classes?: (typeof INPUT_CLASSES)[number][]; reason?: InputRefusal }
 export type ClockBeginOutcome = { kind: "held"; token: string; canStep: boolean } | { kind: "wait" } | { kind: "confirm"; token: string; profile?: string; machineId?: string };
 export interface ClockEndParams { threadId: string; useId: string; result: Exclude<ClockResult, "unconfirmed" | "confirmed" | "released">; stepState: StepState; beforeUs?: [number, number]; afterUs?: [number, number]; offsetUs?: number; detail?: string }
 export type RpcRequest<K extends keyof RpcMethods> = RpcMethods[K]["input"];
@@ -405,6 +455,7 @@ export type Input =
   | ({ type: "clockEnd" } & ClockEndParams)
   | ({ type: "clockConfirm" } & RpcMethods["clockConfirm"]["input"])
   | ({ type: "clockRelease" } & RpcMethods["clockRelease"]["input"])
+  | { type: "inputEvent"; hostId: string; event: Pick<AuditEvent, "threadId" | "useId" | "projectId" | "outcome" | "reason" | "files" | "bytes"> }
   | { type: "digest"; hostId: string; events: AuditEvent[] }
   | { type: "localModelProbe"; hostId: string; device: string }
   | { type: "tick" } | { type: "restored" };

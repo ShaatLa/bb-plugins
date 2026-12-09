@@ -296,6 +296,7 @@ stderr text:
 | `mirror-index` | cleaning and indexing the mirror |
 | `git-verify` | HEAD, parents, status, `origin/main`, shallow boundary or history check |
 | `remote-cwd` | creating or entering the command's directory |
+| `input-stage` | `--input` preparation, upload or unpacking on the other machine |
 
 The field is absent when the phase is unknown: events recorded before it
 existed, a marker in the old form, a cancelled wrapper, an unexplained loss of
@@ -769,6 +770,104 @@ locally if selected inputs change after validation, including while queued.
 Included files keep their normal status in Git. Any remote modifications or
 deletions follow the usual result-return rules, including protection for local
 changes. A subsequent run that omits an include does not reuse that input.
+
+### Carry read-only inputs from outside the worktree
+
+An argument that names a file outside the worktree keeps a heavy run local. When the file is a
+read-only input, the operator can allow `--input <path>` (repeatable, `--git` heavy runs only) to
+carry it to the machine that runs the command instead. It is off by default: `bb slots config set
+inputTransport on` turns it on, and `inputTransport off` stops new carries (copies already
+delivered are still removed). Off, `--input` is ignored with a note on stderr and the earlier
+outside-path rule applies.
+
+Rollout and authorization. `bb slots config` keeps the authorization the other Slots settings
+already have: the setting is changed the same way as any of them, and this feature adds no new
+check there. Turning `inputTransport` on is meant to be coordinated by the manager with the teams
+that use it (Anvil first); the setting stays off until then.
+
+```sh
+sh -c "$(bb slots wrapper)" slots-run --git --input "$BB_THREAD_STORAGE/slots-inputs/job" \
+  --est 5m --job "Check" -- sh "$BB_THREAD_STORAGE/slots-inputs/job/run.sh" "$BB_THREAD_STORAGE/slots-inputs/job/data"
+```
+
+- **Sources.** Only the `slots-inputs` folder of your own thread storage and folders
+  the operator lists in `inputRoots` (absolute, comma-separated). Each of those must be a dedicated
+  staging folder: the setting refuses, and every run refuses again, a shallow or relative folder, a
+  link or alias, a hidden or secret-like name, the home or a temporary folder (or a parent of one),
+  BB data or the folder of all sessions, and a Git checkout. Your thread storage counts only when the
+  Slots server confirms it: `slots-run` reads, with the other settings, the folder BB keeps for the
+  calling thread (the BB data folder, `thread-storage`, that thread), and `BB_THREAD_STORAGE` must be
+  that same real folder and be named after the thread. A folder merely shaped like
+  `thread-storage/<id>` elsewhere is refused (`not-export`), and so is any thread storage the server
+  cannot name (a thread on another machine, an unknown thread, no data folder): there is then no
+  automatic export folder, only the operator's. The storage may be spelled through a linked ancestor or
+  a custom BB data location; a link below the export folder is still refused. Each declared input must be an
+  existing plain file or a folder (empty ones too) below that root, at most 1,000 files and 10 MiB together.
+- **What is rewritten.** An argument, the executable or the right side of `--option=value` that
+  equals a declared input, or names a path inside a declared folder, is replaced by the copy's path
+  on the other machine; nothing else is. Environment variables, the working directory and output or
+  report options (`--output=`, `--report=`, `-o` and the like, whether or not the file exists yet) are
+  never rewritten; an output under a declared folder is refused, and so is an argument or option value
+  that names, exactly, a path below a declared folder that does not exist (`output`: nothing to read
+  there, so it is a place to write). A declared input named inside a longer
+  argument (`sh -c "cat <path>"`, also through `env`, `python3 -c`, `node -e`, a joined list or a flag
+  glued to the path) is refused as `shell-string`, never parsed. A declared input the command does not name is not carried.
+- **Refusals.** A declared input that cannot be carried is refused before acquire with a named
+  reason on stderr, and the run stays local with its arguments unchanged (ordinary `outside-path`):
+  `credential` (a secret-like name: `.env*`, `*.pem`, `*.key`, `credentials*`, a name with
+  `secret`, `password`, `api key`, `token` and the like), `symlink` (a link or hard link anywhere),
+  `not-export` (outside every allowed root), `limit`, `shell-string`, `output`, `unsafe-source` (a
+  hidden name, Git metadata, a special file, a missing path, `..`, or a source that changed while it
+  was copied). Hidden files are never carried. With `--target-host` a refusal stops the run (exit 69)
+  and nothing runs locally. A bad `--input` (no value, no `--git`, not the heavy pool) exits 64. Which
+  files were refused is a stderr message for you only; Slots records the closed reason, never a name.
+- **Delivery.** The files travel by the `--git` transport into `~/.bb-slots/input-staging/<use>` on
+  the machine, outside the mirror, never into the worktree. The original files are never changed.
+  **Writes to the copy are not returned**: write results in the worktree. After the command, and
+  before anything is cleaned, the runner compares the copy with its manifest (new, changed and
+  deleted entries, type or mode changes; more entries than the manifest ever held count as a change). If it changed, stderr says `Input changed on <machine>;
+  changes discarded. Write results to the worktree`, `input modified-discarded` is audited and the
+  command's exit status is kept. If the comparison cannot finish, stderr says that whether changes were
+  lost is unknown, and `check-unknown` is audited. Nothing is retried on another machine once the
+  command has started.
+- **Removal.** Slots records the copy before its first remote write and removes it when the use
+  ends, whatever ended it (done, failure, cancel, expiry, revoke, a stopped thread), and on the next
+  start after a crash. A source that fails validation after the grant is refused the same way: a `refused` event with the reason, then the setup-failed local retry (a stop on an explicit remote target). The runner and the command hold a flock on `<use>.lock`; the cleaner deletes
+  only while holding it exclusively and only a folder its `owner` file names, never following a
+  link. Under that lock it also writes a terminal fence into the lock file, even when no copy exists
+  yet, and checks that the lock is still the file at its path: a runner that gets the lock afterwards
+  finds the fence and stops (`input-stage`, the usual local retry) before it creates anything, so a
+  cleanup that ran before the upload or the runner start is never undone. Fences with no copy beside
+  them are swept after a week. So a still-running command (or an orphan of a dead runner) keeps its copy and the record
+  stays `cleanup`. The command inherits the lock together with its child processes; a process that
+  leaves that tree, such as a detached Docker container or a daemon, does not hold it, so the copy can
+  be removed while that process still reads it. Do not rely on a carried input for such work. The reverse
+  also holds: a process that inherited the lock and outlives the command (a daemon started by it) keeps
+  the lock, so the copy stays `cleanup` or `pending` until that process exits; the cleaner never takes
+  the copy from under it. A failed or blocked removal is retried after 1, 5 and 15 minutes; then the record
+  stays `pending` (`bb slots status` shows `Input copies not yet removed`, `bb slots log` the
+  `cleanup-pending` event with its code) and is retried when the next run is granted on that
+  machine, even with transport off, the longest-waiting records first and five at a time, so
+  records that stay locked cannot starve the rest. Saved records are read back strictly; an unreadable
+  one is dropped. A missing folder counts as removed. The machine must run the
+  Slots host entry of this version; an older one answers `unsupported-entry` and the record stays
+  pending. The archive uploaded to the machine's temporary folder is removed by the runner right
+  after it is unpacked, or by the wrapper on a failed upload; an interrupted run leaves it until the
+  daily sweep.
+- **Audit and report.** One `input` event per step with `outcome` `staged` (files and bytes),
+  `refused` (the reason), `modified-discarded`, `check-unknown`, `cleaned`, `cleanup-retry` or
+  `cleanup-pending`, with use, machine and thread, never a path, name, argument or content.
+  `bb slots placement` (and `--json` as `inputTransport`) counts them in the window `[since, until)`.
+  The copies still there are those at `until` (exclusive), rebuilt from the retained input events:
+  a copy counts from its `staged` event, including one staged before `since`, until its `cleaned`
+  event, so a stage after the cutoff does not count and a cleanup after it does not remove a copy
+  that was open then. Per machine, `confirmed` is a copy the latest cleanup answer before the cutoff
+  proved present; `unknown` is any other open copy (one whose use is still running included), so the
+  two never merge. A live record stands in only when its stage event is no longer retained, and its
+  answer counts only when it was given before the cutoff. The audit keeps 14 days: for a cutoff older
+  than that, `remainingComplete` is `false` (the CLI says so) because copies opened or removed back then
+  may be missing. The current spent copies stay in `bb slots status`. With a project filter, only that
+  project's events and copies count.
 
 ### Run a job on an exact host
 

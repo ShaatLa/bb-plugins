@@ -384,6 +384,7 @@ case "$1 $2" in
       : > "$ACQUIRE_READY"
       i=0; while [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done
     fi
+    if [ -n "$CHANGE_INPUT" ] && [ ! -e "$LOG.input-changed" ]; then echo changed >> "$CHANGE_INPUT"; : > "$LOG.input-changed"; fi
     if [ -n "$TARGET_GRANT" ]; then
       if [ -n "$CHANGE_INCLUDED" ]; then echo changed > "$REPO/$CHANGE_INCLUDED"; fi
       printf '%s\\n' "$TARGET_GRANT"; exit 0
@@ -411,7 +412,7 @@ case "$1 $2" in
         echo "target-order heartbeat-before-grant" >> "$LOG"; exit 99
       fi
     fi ;;
-  "slots config") case "$*" in *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
+  "slots config") case "$*" in *" show --json"*) printf '%s\\n' "$INPUT_CONFIG" ;; *dockerClockResync*) printf '%s\\n' "$RESYNC_CONFIG" ;; *) printf '%s\\n' "$CLOCK_CONFIG" ;; esac ;;
   "slots clock")
     case $3 in
       begin) n=$(cat "$LOG.begins" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$LOG.begins"
@@ -1872,4 +1873,372 @@ it.each(["ps", "no ps", "hung ps"])("reaps a daemon left in the runner's command
     expect(Date.now() - started).toBeLessThan(6000);
     expect(await esrch(pid)).toBe("ESRCH"); expect(await esrch(-group)).toBe("ESRCH");
   } finally { psBin = saved.psBin; psTimeoutMs = saved.psTimeoutMs; }
+});
+
+// --- Carried inputs: `--git --input <path>` (the fake bb runs the real runner with a separate HOME) ---
+const INPUT_ON = '{"ok":true,"data":{"values":{"inputTransport":"on","inputRoots":""}}}';
+async function inputWorld(config = INPUT_ON) {
+  const w = await world();
+  const storage = join(w.dir, "thread-storage", "thr_example"), exports = join(storage, "slots-inputs");
+  await mkdir(exports, { recursive: true });
+  // The server names where it keeps this thread storage; BOUND_STORAGE overrides it, and "" means it could not say.
+  const bind = (text: string, bound: string) => bound === "" ? text : text.replace('"data":{', `"data":{"threadStorage":${JSON.stringify(bound)},`);
+  const env = (extra: Record<string, string> = {}) => { const { BOUND_STORAGE, INPUT_CONFIG, ...rest } = extra; return w.env({ BB_THREAD_STORAGE: storage, BB_THREAD_ID: "thr_example", ...rest, INPUT_CONFIG: bind(INPUT_CONFIG ?? config, BOUND_STORAGE ?? storage) }); };
+  const run = (inputs: string[], command: string[], extra: Record<string, string> = {}, options: string[] = []) => runSh(
+    [join(import.meta.dirname, "slots-run.sh"), ...(options.includes("--target-host") ? [] : ["--anywhere"]), "--git", ...inputs.flatMap(input => ["--input", input]), ...options, "--est", "1m", "--job", "t", "--", ...command],
+    { cwd: w.repo, env: env(extra), encoding: "utf8", timeout: 60000 });
+  const staged = join(w.home, ".bb-slots", "input-staging");
+  const put = async (name: string, text: string, mode = 0o644) => { const file = join(exports, name); await mkdir(join(file, ".."), { recursive: true }); await writeFile(file, text, { mode }); await chmod(file, mode); return file; };
+  return { ...w, storage, exports, env, run, staged, put };
+}
+const tree = async (dir: string): Promise<string[]> => (await readdir(dir, { recursive: true })).sort();
+const hasLog = (log: string, text: string) => log.split("\n").some(line => line.includes(text));
+
+it("carries a declared file to the other machine, records it before the first remote write and leaves the original alone", async () => {
+  const w = await inputWorld();
+  const file = await w.put("data/a.txt", "carried\n");
+  const result = await w.run([file], ["cat", file]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("carried\n");
+  expect(result.stderr).toContain("carrying 1 read-only input file(s), 8 bytes, to host_example; writes to the copy are not returned, so write results in the worktree");
+  const log = await w.log();
+  expect(log).not.toContain("--why outside-path");
+  expect(log).toContain("slots input --use use-1 --event staged --files 1 --bytes 8 --class thread-storage");
+  expect(log.indexOf("--event staged")).toBeLessThan(log.indexOf(".in.b64"));
+  expect(log.indexOf(".in.b64")).toBeLessThan(log.indexOf("terminal run"));
+  expect(await readFile(file, "utf8")).toBe("carried\n");
+  // The copy is left for Slots to remove after the use; the runner wrote its owner and manifest first.
+  const copy = join(w.staged, "use-1");
+  expect(await tree(copy)).toEqual(expect.arrayContaining(["manifest", "owner", "in/0/a.txt"]));
+  expect(await readFile(join(copy, "owner"), "utf8")).toBe("use=use-1\nlease=lease-2\n");
+  expect((await readdir(w.dir)).filter(name => name.includes(".in.b64"))).toEqual([]);
+});
+
+it("rewrites the script, a nested path and an option value to one export of the declared folder, counting each file once", async () => {
+  const w = await inputWorld();
+  const script = await w.put("job/run.sh", '#!/bin/sh\ncat "${1#--data=}" "$2"\n', 0o755);
+  const data = await w.put("job/data/x.txt", "x\n"), other = await w.put("job/data/y.txt", "y\n");
+  const job = join(w.exports, "job");
+  const result = await w.run([job, data], [script, `--data=${data}`, other]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("x\ny\n");
+  expect(hasLog(await w.log(), "slots input --use use-1 --event staged --files 3 --bytes")).toBe(true);
+  expect(await tree(join(w.staged, "use-1", "in"))).toEqual(["0", "0/job", "0/job/data", "0/job/data/x.txt", "0/job/data/y.txt", "0/job/run.sh"]);
+  expect(hasLog(await w.log(), "terminal run")).toBe(true);
+});
+
+it("holds the input lock for the command, and a cleaner removes the copy only once nothing holds it", async () => {
+  const w = await inputWorld();
+  const probe = await w.put("probe.sh", '#!/bin/sh\nperl -e \'use Fcntl ":flock"; open(F, ">>", $ARGV[0]) or exit 2; exit(flock(F, LOCK_EX | LOCK_NB) ? 0 : 1)\' "$HOME/.bb-slots/input-staging/use-1.lock" && echo free || echo held\n', 0o755);
+  const result = await w.run([probe], [probe]);
+  expect(result.stdout).toBe("held\n");
+  const { cleanInput } = await import("./input-cleaner.js");
+  expect(await cleanInput("use-1", w.home)).toBe("removed");
+  expect(await readdir(w.staged)).toEqual(["use-1.lock"]); // the lock file stays, fenced
+  expect(await cleanInput("use-1", w.home)).toBe("absent");
+});
+
+it("discards a write into the input copy with a warning and an audit event, and still returns the worktree result and exit status", async () => {
+  const w = await inputWorld();
+  const script = await w.put("job/w.sh", '#!/bin/sh\necho changed > "$1/new.txt"\nmkdir -p out; echo result > out/result.txt\nexit 7\n', 0o755);
+  const job = join(w.exports, "job");
+  const result = await w.run([job], [script, job]);
+  expect(result.status, result.stderr).toBe(7);
+  expect(result.stderr).toContain("Input changed on host_example; changes discarded. Write results to the worktree");
+  expect(hasLog(await w.log(), "slots input --use use-1 --event modified-discarded")).toBe(true);
+  expect(await w.read("out/result.txt")).toBe("result\n");
+  expect(await tree(job)).toEqual(["w.sh"]);
+  expect(await readFile(script, "utf8")).toContain("changed");
+});
+
+it.each([
+  ["a changed file", '#!/bin/sh\necho more >> "$1/a.txt"\n'],
+  ["a deleted file", '#!/bin/sh\nrm "$1/a.txt"\n'],
+  ["a changed mode", '#!/bin/sh\nchmod 600 "$1/a.txt"\n'],
+  ["a new folder", '#!/bin/sh\nmkdir "$1/empty"\n'],
+  ["a file replaced by a link", '#!/bin/sh\nrm "$1/a.txt"; ln -s /etc/hosts "$1/a.txt"\n'],
+])("notices %s in the input copy", async (_name, body) => {
+  const w = await inputWorld();
+  await w.put("job/a.txt", "a\n");
+  const script = await w.put("job/run.sh", body, 0o755);
+  const job = join(w.exports, "job");
+  const result = await w.run([job], [script, job]);
+  expect(result.stderr).toContain("Input changed on host_example");
+  expect(hasLog(await w.log(), "--event modified-discarded")).toBe(true);
+});
+
+it("says the preservation of a change is unknown when the comparison cannot finish", async () => {
+  const w = await inputWorld();
+  const script = await w.put("job/run.sh", '#!/bin/sh\nrm "$HOME/.bb-slots/input-staging/use-1/manifest"\n', 0o755);
+  const job = join(w.exports, "job");
+  const result = await w.run([job], [script, job]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toContain("could not confirm whether the command changed the input copy on host_example");
+  expect(hasLog(await w.log(), "--event check-unknown")).toBe(true);
+});
+
+const refusals: [string, string, (w: Awaited<ReturnType<typeof inputWorld>>) => Promise<{ inputs: string[]; command: string[]; env?: Record<string, string> }>][] = [
+  ["credential", "a secret-like name", async w => { const file = await w.put("job/my-token.txt", "t\n"); return { inputs: [file], command: ["cat", file] }; }],
+  ["credential", "a key file", async w => { const file = await w.put("job/server.pem", "k\n"); return { inputs: [join(w.exports, "job")], command: ["cat", file] }; }],
+  ["symlink", "a link inside the folder", async w => { await w.put("job/a.txt", "a\n"); await symlink("/etc/hosts", join(w.exports, "job", "link")); return { inputs: [join(w.exports, "job")], command: ["ls", join(w.exports, "job")] }; }],
+  ["not-export", "a file outside every export root", async w => { const file = join(w.dir, "elsewhere.txt"); await writeFile(file, "e\n"); return { inputs: [file], command: ["cat", file] }; }],
+  ["limit", "more files than the limit", async w => { await w.put("job/a.txt", "a\n"); await w.put("job/b.txt", "b\n"); return { inputs: [join(w.exports, "job")], command: ["ls", join(w.exports, "job")], env: { SLOTS_RUN_INPUT_MAX_FILES: "1" } }; }],
+  ["shell-string", "a path inside a shell string", async w => { const file = await w.put("a.txt", "a\n"); return { inputs: [file], command: ["sh", "-c", `cat ${file}`] }; }],
+  ["output", "a report not written yet under a declared folder", async w => { await w.put("job/a.txt", "a\n"); const report = join(w.exports, "job", "new-report.json"); await writeFile(join(w.repo, "tool.sh"), 'echo "$@"\n'); return { inputs: [join(w.exports, "job")], command: ["sh", "tool.sh", `--output=${report}`] }; }],
+  ["output", "a report after a separate option, not written yet", async w => { await w.put("job/a.txt", "a\n"); const report = join(w.exports, "job", "out", "r.json"); return { inputs: [join(w.exports, "job")], command: ["echo", "-o", report] }; }],
+  ["output", "an exact absent child of a declared folder", async w => { await w.put("job/a.txt", "a\n"); const report = join(w.exports, "job", "new-report.json"); return { inputs: [join(w.exports, "job")], command: ["echo", report] }; }],
+  ["output", "an absent child as an option value", async w => { await w.put("job/a.txt", "a\n"); const report = join(w.exports, "job", "sub", "new.json"); return { inputs: [join(w.exports, "job")], command: ["echo", `--target=${report}`] }; }],
+  ["shell-string", "a path inside env sh -c", async w => { const file = await w.put("a.txt", "a\n"); return { inputs: [file], command: ["env", "sh", "-c", `cat ${file}`] }; }],
+  ["shell-string", "a path inside a node -e string", async w => { const file = await w.put("a.txt", "a\n"); return { inputs: [file], command: ["node", "-e", `process.stdout.write(require("fs").readFileSync("${file}", "utf8"))`] }; }],
+  ["shell-string", "a path inside a python3 -c string", async w => { const file = await w.put("a.txt", "a\n"); return { inputs: [file], command: ["python3", "-c", `print(open("${file}").read(), end="")`] }; }],
+  ["shell-string", "a path glued to a flag", async w => { const file = await w.put("job/a.txt", "a\n"); return { inputs: [join(w.exports, "job")], command: ["echo", `-I${join(w.exports, "job")}`] }; }],
+  ["shell-string", "a path in a joined list", async w => { const file = await w.put("job/a.txt", "a\n"); return { inputs: [join(w.exports, "job")], command: ["echo", `--path=/usr/bin:${join(w.exports, "job")}`] }; }],
+  ["output", "an output option", async w => { const file = await w.put("report.txt", "r\n"); await writeFile(join(w.repo, "tool.sh"), 'echo "$@"\n'); return { inputs: [file], command: ["sh", "tool.sh", `--output=${file}`] }; }],
+  ["unsafe-source", "a hidden file", async w => { const file = await w.put(".hidden", "h\n"); return { inputs: [file], command: ["cat", file] }; }],
+  ["unsafe-source", "a missing path", async w => { const file = join(w.exports, "missing.txt"); return { inputs: [file], command: ["cat", file] }; }],
+];
+it.each(refusals)("refuses %s (%s): local run with its arguments unchanged, a named reason, and nothing sent", async (reason, _name, build) => {
+  const w = await inputWorld();
+  const { inputs, command, env } = await build(w);
+  const result = await w.run(inputs, command, env);
+  expect(result.stderr).toContain(`--input not carried (${reason})`);
+  expect(result.stderr).toContain("keeping local because a command or argument names a path outside the worktree");
+  const log = await w.log();
+  expect(log).toContain("--place local --why outside-path");
+  expect(log).not.toMatch(/file write|terminal run|--event staged/);
+  expect(hasLog(log, `slots input --use use-1 --event refused --reason ${reason}`)).toBe(true);
+  expect(await exists(w.staged)).toBe(false);
+  if (reason === "output") expect(result.stdout).toContain(command[command.length - 1]); // the original arguments reached the local run
+  if (reason === "shell-string") expect(result.stdout).toBe(command[0] === "echo" ? `${command.slice(1).join(" ")}\n` : "a\n");
+});
+
+it("refuses an absent report under a declared folder before acquiring when the target is explicit", async () => {
+  const w = await inputWorld();
+  await w.put("job/a.txt", "a\n");
+  const report = join(w.exports, "job", "new-report.json");
+  const result = await w.run([join(w.exports, "job")], ["echo", `--report=${report}`], {}, ["--target-host", "host_example"]);
+  expect(result.status).toBe(69);
+  expect(result.stderr).toContain("(output)");
+  expect(await w.log()).not.toContain("slots acquire");
+});
+
+it("still rewrites an exact argument, the executable and an option value of a declared folder", async () => {
+  const w = await inputWorld();
+  const script = await w.put("job/run.sh", '#!/bin/sh\ncat "${1#--file=}" "$2"\n', 0o755);
+  const a = await w.put("job/a.txt", "a\n"), b = await w.put("job/sub/b.txt", "b\n");
+  const result = await w.run([join(w.exports, "job")], [script, `--file=${a}`, b]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("a\nb\n");
+});
+
+it("carries an empty declared folder: the same files count at the check, the server record, the staged copy and the cleanup", async () => {
+  const w = await inputWorld();
+  await mkdir(join(w.exports, "empty"));
+  const result = await w.run([join(w.exports, "empty")], ["ls", join(w.exports, "empty")]);
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("");
+  expect(hasLog(await w.log(), "slots input --use use-1 --event staged --files 0 --bytes 0")).toBe(true);
+  expect(await tree(join(w.staged, "use-1", "in"))).toEqual(["0", "0/empty"]);
+  const { cleanInput } = await import("./input-cleaner.js");
+  expect(await cleanInput("use-1", w.home)).toBe("removed");
+});
+
+it("accepts the thread storage under a linked ancestor, and still refuses a link below the export root", async () => {
+  const w = await inputWorld();
+  const alias = join(w.dir, "alias"); await symlink(join(w.dir, "thread-storage"), alias);
+  const file = await w.put("a.txt", "a\n");
+  const viaAlias = join(alias, "thr_example", "slots-inputs", "a.txt");
+  const result = await w.run([viaAlias], ["cat", viaAlias], { BB_THREAD_STORAGE: join(alias, "thr_example") });
+  expect(result.stdout, result.stderr).toBe("a\n");
+  expect(hasLog(await w.log(), "--event staged --files 1 --bytes 2 --class thread-storage")).toBe(true);
+  // the real spelling works with the aliased storage variable as well
+  await rm(w.staged, { recursive: true, force: true }); // the fixture numbers its uses from 1 on every run
+  const again = await w.run([file], ["cat", file], { BB_THREAD_STORAGE: join(alias, "thr_example") });
+  expect(again.stdout, again.stderr).toBe("a\n");
+  // a link below the export root stays refused, spelled either way
+  await rm(join(w.exports, "a.txt")); await mkdir(join(w.dir, "other")); await writeFile(join(w.dir, "other", "a.txt"), "o\n");
+  await symlink(join(w.dir, "other"), join(w.exports, "linked"));
+  const linked = join(alias, "thr_example", "slots-inputs", "linked", "a.txt");
+  const refused = await w.run([linked], ["cat", linked], { BB_THREAD_STORAGE: join(alias, "thr_example") });
+  expect(refused.stderr).toContain("--input not carried (symlink)");
+});
+
+it("binds the thread-storage export to where BB keeps this thread storage", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const notCarried = async (extra: Record<string, string>, input = file) => { const result = await w.run([input], ["cat", input], extra); expect(result.stderr).toContain("--input not carried (not-export)"); expect(await w.log()).not.toMatch(/--event staged|terminal run/); };
+  // a folder shaped like thread-storage/<id> under a root BB does not use
+  const fake = join(w.dir, "fake", "thread-storage", "thr_example", "slots-inputs"); await mkdir(fake, { recursive: true });
+  await writeFile(join(fake, "a.txt"), "f\n");
+  await notCarried({ BB_THREAD_STORAGE: join(w.dir, "fake", "thread-storage", "thr_example") }, join(fake, "a.txt"));
+  // a thread-storage of another thread, spelled as this one
+  const other = join(w.dir, "thread-storage", "thr_other"); await mkdir(join(other, "slots-inputs"), { recursive: true }); await writeFile(join(other, "slots-inputs", "a.txt"), "o\n");
+  await notCarried({ BB_THREAD_STORAGE: other }, join(other, "slots-inputs", "a.txt"));
+  // the server named no folder (unknown caller, a thread on another machine, no data folder): no automatic export
+  await notCarried({ BOUND_STORAGE: "" });
+  // a folder that does not exist is no answer either
+  await notCarried({ BOUND_STORAGE: join(w.dir, "nowhere", "thread-storage", "thr_example") });
+  // a custom data location spelled through a link still names the same real folder
+  const link = join(w.dir, "bbdata"); await symlink(w.dir, link);
+  const carried = await w.run([file], ["cat", file], { BOUND_STORAGE: join(link, "thread-storage", "thr_example") });
+  expect(carried.stdout, carried.stderr).toBe("a\n");
+  expect(hasLog(await w.log(), "--event staged --files 1 --bytes 2 --class thread-storage")).toBe(true);
+});
+
+it("refuses an operator folder that is not a dedicated staging folder, as the setting does, and never reports the folder", async () => {
+  const w = await inputWorld();
+  const home = join(w.dir, "myhome"), tmp = join(w.dir, "mytmp"), good = join(w.dir, "staging");
+  const bad: Record<string, string> = {
+    home, tmp, "home ssh": join(home, ".ssh"), "bb data": join(home, ".bb", "stage"), sessions: join(w.dir, "thread-storage"),
+    "other session": join(w.dir, "thread-storage", "thr_other", "slots-inputs"), checkout: join(w.repo, "pkg"), hidden: join(w.dir, ".staging"), secret: join(w.dir, "secrets-in"), parent: w.dir,
+  };
+  const env = { HOME: home, TMPDIR: tmp };
+  await mkdir(tmp);
+  const { inputRootProblem } = await import("./input-roots.js");
+  for (const [name, root] of Object.entries({ ...bad, ok: good })) {
+    await mkdir(root, { recursive: true }); await writeFile(join(root, "a.txt"), "a\n");
+    const problem = inputRootProblem(root, { ...process.env, ...env, BB_THREAD_STORAGE: w.storage });
+    expect(problem === undefined, `${name}: setting`).toBe(name === "ok");
+    if (problem) expect(problem).not.toContain(root);
+    const file = join(root, "a.txt");
+    const result = await w.run([file], ["cat", file], { ...env, INPUT_CONFIG: `{"ok":true,"data":{"values":{"inputTransport":"on","inputRoots":"${root}"}}}` });
+    if (name === "ok") expect(result.stdout, result.stderr).toBe("a\n");
+    else { expect(result.stderr, `${name}: wrapper`).toContain("--input not carried (not-export)"); expect(await w.log()).not.toMatch(/file write|terminal run/); }
+    await rm(join(w.dir, "log"), { force: true });
+  }
+  expect(await w.log().catch(() => "")).not.toContain(w.dir);
+});
+
+it("keeps the copy from a cleaner that ran first: a runner that finds the fence stops before it creates anything, and the run goes local", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const { cleanInput } = await import("./input-cleaner.js");
+  expect(await cleanInput("use-1", w.home)).toBe("absent"); // the use ended during setup, before the runner existed
+  const result = await w.run([file], ["cat", file]);
+  expect(result.stdout, result.stderr).toMatch(/a\n$/);
+  expect(result.stdout).toContain("the input copy for use-1 was already removed"); // the fixture merges the remote stderr into stdout
+  expect(result.stderr).toContain("retrying locally");
+  expect(await exists(join(w.staged, "use-1"))).toBe(false);
+  expect(hasLog(await w.log(), "slots done use-1 --outcome setup-failed --setup-step input-stage")).toBe(true);
+});
+
+it("answers a cleaner that runs while the runner holds the input lock with locked, and keeps the copy", async () => {
+  const w = await inputWorld();
+  const { INPUT_CLEANER } = await import("./input-cleaner.js");
+  const probe = await w.put("probe.sh", '#!/bin/sh\nperl -e "$CLEANER" use-1\n', 0o755);
+  const result = await w.run([probe], [probe], { CLEANER: INPUT_CLEANER });
+  expect(result.stdout, result.stderr).toBe("locked\n");
+  expect(await exists(join(w.staged, "use-1", "in/0/probe.sh"))).toBe(true);
+});
+
+it("counts more entries than the baseline allows as a change, not as unknown", async () => {
+  const w = await inputWorld();
+  await w.put("job/a.txt", "a\n");
+  const script = await w.put("job/run.sh", '#!/bin/sh\ni=0; while [ "$i" -le 5001 ]; do : > "$1/f$i"; i=$((i + 1)); done\n', 0o755);
+  const job = join(w.exports, "job");
+  const result = await w.run([job], [script, job]);
+  expect(result.stderr).toContain("Input changed on host_example");
+  expect(result.stderr).not.toContain("could not confirm");
+  expect(hasLog(await w.log(), "--event modified-discarded")).toBe(true);
+});
+
+it("refuses a special file without opening it", async () => {
+  const w = await inputWorld();
+  const fifo = join(w.exports, "pipe");
+  spawnSync("mkfifo", [fifo]);
+  const result = await w.run([fifo], ["true", fifo]);
+  expect(result.stderr).toContain("--input not carried (unsafe-source)");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
+});
+
+it("stops on an explicit remote target when the input is refused, without acquiring", async () => {
+  const w = await inputWorld();
+  const file = join(w.dir, "elsewhere.txt"); await writeFile(file, "e\n");
+  const result = await w.run([file], ["cat", file], {}, ["--target-host", "host_example"]);
+  expect(result.status).toBe(69);
+  expect(result.stderr).toContain("not running on target host_example: the declared input was not carried (not-export)");
+  expect(await w.log()).not.toContain("slots acquire");
+});
+
+it("accepts a path in an operator-approved folder and names its class", async () => {
+  const w = await inputWorld();
+  const approved = join(w.dir, "approved"); await mkdir(approved);
+  const file = join(approved, "a.txt"); await writeFile(file, "approved\n");
+  const config = `{"ok":true,"data":{"values":{"inputTransport":"on","inputRoots":"${approved}"}}}`;
+  const result = await w.run([file], ["cat", file], { INPUT_CONFIG: config });
+  expect(result.stdout, result.stderr).toBe("approved\n");
+  expect(hasLog(await w.log(), "--event staged --files 1 --bytes 9 --class approved-root")).toBe(true);
+});
+
+it("ignores --input with the ordinary outside-path rule while the operator opt-in is off", async () => {
+  const w = await inputWorld('{"ok":true,"data":{"values":{"inputTransport":"off","inputRoots":""}}}');
+  const file = await w.put("a.txt", "a\n");
+  const result = await w.run([file], ["cat", file]);
+  expect(result.stdout).toBe("a\n");
+  expect(result.stderr).toContain("--input ignored: input transport is off");
+  expect(result.stderr).toContain("keeping local because a command or argument names a path outside the worktree");
+  const log = await w.log();
+  expect(log).toContain("--place local --why outside-path");
+  expect(log).not.toMatch(/file write|terminal run|slots input /);
+});
+
+it("keeps the earlier outside-path rule for an undeclared path even with an input declared", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const result = await w.run([file], ["cat", file, "/etc/hosts"]);
+  expect(result.status).toBe(0);
+  expect(await w.log()).toContain("--why outside-path");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
+});
+
+it("falls back to a local run when the input changes between the check and the copy", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const result = await w.run([file], ["cat", file], { CHANGE_INPUT: file });
+  expect(result.stdout).toBe("a\nchanged\n");
+  expect(result.stderr).toContain("retrying locally");
+  const log = await w.log();
+  expect(hasLog(log, "slots done use-1 --outcome setup-failed --setup-step input-stage")).toBe(true);
+  expect(log).not.toMatch(/file write|terminal run|--event staged/);
+  expect(hasLog(log, "slots input --use use-1 --event refused --reason unsafe-source")).toBe(true);
+});
+
+it("stops on an explicit remote target when the input changes after the grant, naming the refusal", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const result = await w.run([file], ["cat", file], { CHANGE_INPUT: file, TARGET_GRANT: targetGrant() }, ["--target-host", "host_example"]);
+  expect(result.status).toBe(69);
+  expect(result.stderr).toContain("could not stage the declared --input (unsafe-source)");
+  expect(result.stderr).toContain("remote setup failed; stopping on target host_example");
+  expect(await w.log()).not.toMatch(/file write|terminal run|--place local/);
+});
+
+it("keeps exit 64 for a bad --input and passes the original arguments to a local lease", async () => {
+  const w = await inputWorld();
+  const file = await w.put("a.txt", "a\n");
+  const bin = [join(import.meta.dirname, "slots-run.sh")];
+  const run = (args: string[]) => runSh([...bin, ...args], { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect((await run(["--git", "--input"])).status).toBe(64);
+  expect((await run(["--input", file, "--est", "1m", "--job", "t", "--", "true"])).status).toBe(64);
+  expect((await run(["--git", "--input", file, "--pool", "service", "--est", "1m", "--job", "t", "--", "true"])).status).toBe(64);
+  const local = await w.run([file], ["cat", file], {}, ["--local"]);
+  expect(local.stdout).toBe("a\n");
+  expect(await w.log()).not.toMatch(/file write|terminal run/);
+});
+
+it("keeps the copy while an orphan of the command holds the lock after the runner exited, and removes it once that is gone", async () => {
+  const w = await inputWorld();
+  const pidFile = join(w.dir, "orphan.pid");
+  const script = await w.put("job/run.sh", `#!/bin/sh\nsleep 60 </dev/null >/dev/null 2>&1 &\necho $! > "${pidFile}"\n`, 0o755);
+  const job = join(w.exports, "job");
+  const { cleanInput } = await import("./input-cleaner.js");
+  try {
+    const result = await w.run([job], [script, job]);
+    expect(result.status, result.stderr).toBe(0); // the runner and the command have exited
+    expect(await cleanInput("use-1", w.home)).toBe("locked");
+    expect(await exists(join(w.staged, "use-1", "in/0/job/run.sh"))).toBe(true);
+    process.kill(Number((await readFile(pidFile, "utf8")).trim()), "SIGKILL");
+    await sleep(300);
+    expect(await cleanInput("use-1", w.home)).toBe("removed");
+  } finally { try { process.kill(Number((await readFile(pidFile, "utf8")).trim()), "SIGKILL"); } catch { /* already gone */ } }
 });

@@ -7,14 +7,14 @@ import type { BbPluginApi, PluginSettingDescriptor } from "@get-bb/plugin-sdk";
 import * as os from "node:os";
 import { sendOrAppend } from "./queued-notice";
 import { registerRecoveryWait } from "./recovery-wait";
-import { dirname } from "node:path";
+import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
+import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
-import { inputs, parseObserverEvents, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
+import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { registerCli } from "./cli.js";
 
@@ -39,6 +39,8 @@ export interface Runtime {
   presence?: (hostId: string) => Promise<RawPresence>;
   /** One machine's Docker health probe; defaults to this plugin's host entry on that machine. */
   dockerProbe?: (hostId: string, input: { profile: string; prefix: string }, signal: AbortSignal) => Promise<DockerProbe>;
+  /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
+  inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
 }
 export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient) => Promise<Result<unknown>>;
 
@@ -98,6 +100,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     remoteLoadMax: { type: "string", label: "Other machines' load limit", description: `host_id=load limit; unset uses that machine's core count.`, default: "", experimental_schema: remoteLoadSchema },
     remoteLoadMaxAway: { type: "string", label: "Other machines' load limit while away", description: `host_id=load limit while away; unset follows that machine's load limit.`, default: "", experimental_schema: remoteLoadSchema },
     awayMinutes: { type: "number", label: "Away after minutes", description: `Minutes without keyboard or mouse input before a machine counts as away.`, default: 10, experimental_schema: z.number().int().min(1).max(1440) },
+    inputTransport: { type: "select", label: "Carry inputs to other machines", description: "Operator opt-in. `slots-run --git --input <path>` then carries read-only files from the caller's export folder in its thread storage (or an approved input folder) to the machine that runs the command, and removes them after the run. Off keeps the earlier placement; copies already delivered are still removed.", options: ["off", "on"], default: "off", experimental_schema: z.enum(["off", "on"]) },
+    inputRoots: { type: "string", label: "Approved input folders", description: "Absolute folders, comma-separated, besides each thread's own `slots-inputs` folder, that carried inputs may come from. Keep them for staging copies only: never a home folder, a temporary folder or one with secrets.", default: "", experimental_schema: inputRootsSchema },
     grantMode: { type: "select", label: "Grant mode", description: `Automatic grants follow queue order and passing checks; manual grants wait for the manager.`, options: ["auto", "manual"], experimental_optionLabels: { auto: "Automatic", manual: "Manual (manager grants)" }, default: "auto" },
   } satisfies Record<string, PluginSettingDescriptor>;
   const dockerSettings = {
@@ -124,6 +128,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string;
     observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
+    inputTransport: string; inputRoots: string;
   }; }
   function validateField(key: SettingKey, value: unknown, stored = false) {
     const descriptor = descriptors[key];
@@ -275,20 +280,82 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       }
     }
     await flushPlaces();
+    await markEndedInputs(runtime.now());
+    kickInputs();
     if (changed) bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
     return change.result;
+  }
+  /** Input copies carried to other machines (`slots-run --input`): recorded before the first remote write, removed once the machine confirms the copy is gone. */
+  let inputRecords: InputRecord[] = [];
+  const inputInFlight = new Set<string>();
+  const saveInputs = () => store.saveInputs(inputRecords);
+  const useLive = (useId: string) => state.leases.some(l => l.uses?.some(u => u.id === useId)) || state.requests.some(r => r.uses?.some(u => u.id === useId));
+  const inputEvent = (r: Pick<InputRecord, "hostId" | "threadId" | "useId" | "projectId">, outcome: string, extra: { reason?: string; files?: number; bytes?: number } = {}) =>
+    transition({ type: "inputEvent", hostId: r.hostId, event: { threadId: r.threadId, useId: r.useId, ...(r.projectId ? { projectId: r.projectId } : {}), outcome, ...extra } });
+  /** Under the queue after every change: a record whose use is gone (done, expired, released, revoked, its thread ended) becomes due now. */
+  async function markEndedInputs(now: number) {
+    let changed = false;
+    for (const r of inputRecords) if (r.status === "staged" && !useLive(r.useId)) { r.status = "cleanup"; r.nextAt = now; changed = true; }
+    if (changed) await saveInputs();
+  }
+  /** Starts, outside the queue, the cleanups that are due; a machine's reconcile also retries its spent records, at most five. */
+  function kickInputs(reconcileHost?: string) {
+    const now = runtime.now();
+    const batch = inputRecords.filter(r => r.status === "cleanup" && (r.nextAt ?? 0) <= now);
+    // Oldest attempt first, and every attempt moves a record to the back: records that keep failing cannot starve the others.
+    if (reconcileHost) batch.push(...inputRecords.filter(r => r.hostId === reconcileHost && r.status === "pending" && !inputInFlight.has(r.useId)).sort((a, b) => (a.lastAt ?? a.at) - (b.lastAt ?? b.at)).slice(0, 5));
+    const due = batch.filter(r => !inputInFlight.has(r.useId));
+    for (const r of due) inputInFlight.add(r.useId);
+    if (due.length) void runInputCleanups(due.map(r => r.useId)).catch(error => bb.log.warn(`Slots input cleanup: ${String(error)}`));
+  }
+  async function runInputCleanups(useIds: string[]) {
+    await Promise.all(useIds.map(async useId => {
+      const hostId = inputRecords.find(r => r.useId === useId)?.hostId;
+      try {
+        let result: InputCleanupResult | InputPendingCode = "unreachable";
+        if (hostId) {
+          const controller = new AbortController();
+          try { result = (await deadline(inputCleanupCall(hostId, { useId }, controller.signal), 20_000)).result; }
+          catch (error) { const code = classifyProbeError(error, controller.signal); result = code === "invalid-sample" ? "error" : code === "timeout" || code === "unsupported-entry" ? code : "unreachable"; }
+          finally { controller.abort(); }
+          await serial(() => settleInput(useId, result));
+        }
+      } catch (error) { if (!disposed) bb.log.warn(`Slots input cleanup ${useId}: ${String(error)}`); }
+      finally { inputInFlight.delete(useId); }
+    }));
+  }
+  /** A confirmed removal drops the record; any other answer counts a failed attempt: retries after 1, 5 and 15 minutes, then it stays `pending`, visible in status and the audit. */
+  async function settleInput(useId: string, result: InputCleanupResult | InputPendingCode) {
+    const r = inputRecords.find(x => x.useId === useId);
+    if (!r) return;
+    if (result === "removed" || result === "absent") {
+      inputRecords = inputRecords.filter(x => x !== r); await saveInputs();
+      await inputEvent(r, "cleaned", { reason: result });
+      return;
+    }
+    const code = result as InputPendingCode, wasPending = r.status === "pending", sameCode = r.code === code;
+    r.attempts++; r.code = code; r.lastAt = runtime.now();
+    if (r.attempts <= INPUT_CLEANUP_RETRY_MS.length) { r.status = "cleanup"; r.nextAt = runtime.now() + INPUT_CLEANUP_RETRY_MS[r.attempts - 1]; }
+    else { r.status = "pending"; delete r.nextAt; }
+    await saveInputs();
+    if (r.status === "cleanup") await inputEvent(r, "cleanup-retry", { reason: code });
+    else if (!wasPending || !sameCode) await inputEvent(r, "cleanup-pending", { reason: code });
   }
   /** Place events leave the saved outbox only after the audit file holds them; a replayed copy is read once (placeKey). */
   async function flushPlaces() {
     const outbox = state.placeOutbox ?? [];
     if (!outbox.length) return;
+    const remoteHosts = new Set<string>();
     for (const event of outbox) {
       if (!persisted.has(placeKey(event))) { await store.audit(event); persisted.add(placeKey(event)); }
       if (event.type === "place") remember(event);
+      if (event.type === "place" && event.hostId && event.hostId !== localHostId) remoteHosts.add(event.hostId);
     }
     state = { ...state, placeOutbox: [] };
     const serialized = JSON.stringify(state);
     await store.save(serialized);
+    // A run granted on another machine checks that machine's spent cleanups before its command starts.
+    for (const hostId of remoteHosts) kickInputs(hostId);
   }
   async function lookup(threadId: string) {
     try { return await deadline(bb.sdk.threads.get({ threadId })); }
@@ -316,6 +383,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     dataDir = config.dataDir;
     const saved = await store.load();
     state = saved === undefined ? initialState() : stateSchema.parse(saved);
+    // The cleaner is handed these ids and hosts: only records of the expected shape are trusted, once each.
+    const savedInputs = await store.loadInputs(), seenInputs = new Set<string>();
+    inputRecords = savedInputs.flatMap(raw => { const parsed = inputRecordSchema.safeParse(raw); if (!parsed.success || seenInputs.has(parsed.data.useId)) return []; seenInputs.add(parsed.data.useId); return [parsed.data as InputRecord]; });
+    if (inputRecords.length !== savedInputs.length) bb.log.warn(`Slots: ignored ${savedInputs.length - inputRecords.length} unreadable input record(s)`);
     for (const event of await store.places(runtime.now(), true)) {
       persisted.add(placeKey(event));
       if (event.type === "place" && (event.at >= runtime.now() - DAY || event.retryOf)) remember(event);
@@ -473,7 +544,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         let unset: SettingKey[] = p.unset ?? [];
         if (method === "config") {
           // With a key, config reads and returns only that setting to keep agent output small.
-          if (p.operation === "show" || p.operation === "get") return { ok: true, data: p.key ? settingView(p.key) : formView() };
+          if (p.operation === "show" || p.operation === "get") {
+            if (p.key) return { ok: true, data: settingView(p.key) };
+            // The wrapper binds a thread-storage export folder to this path: only for a thread on this host, and only when the data folder is known.
+            const storage = p.callerThreadId && dataDir ? await localThread(p.callerThreadId).then(t => t.slotsHostId === localHostId ? join(dataDir, "thread-storage", t.id) : undefined, () => undefined) : undefined;
+            return { ok: true, data: { ...formView(), ...(storage ? { threadStorage: storage } : {}) } };
+          }
           if (!p.key || (p.operation === "set" && p.value === undefined)) throw new Error("Config needs a key: `bb slots config get loadMax`, `bb slots config set loadMax 12` or `bb slots config unset loadMax`");
           if (p.operation === "unset") unset = [p.key];
           else patch = { [p.key]: typeof defaults[p.key as SettingKey] === "number" && typeof p.value === "string" ? Number(p.value) : p.value };
@@ -512,7 +588,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const dockerTargetList = dockerTargets(native);
         const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
           .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
-        return { ok: true, data: { ...snapshot, dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        const spentInputs = inputRecords.filter(r => r.status !== "staged");
+        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
       // Device registration belongs to local-models; it is an RPC only, not an agent tool or CLI command.
       if (method === "devices") return p.devices ? transition({ type: "devices", hostId: localHostId, devices: p.devices }) : { ok: true, data: { devices: deviceList(state, localHostId) } };
@@ -523,7 +600,25 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const { unknownProject, ...time } = placementTime(events, state.leases, since, until, now, p.projectId);
         const summary = placementSummary(events, since, until, voidedRuns(events), p.projectId);
         if (summary.project && unknownProject) Object.assign(summary.project.unknown, unknownProject);
-        return { ok: true, data: { ...summary, time } };
+        const carried = inputTransportSummary(await store.inputs(now), since, until, inputRecords, p.projectId, now);
+        return { ok: true, data: { ...summary, time, ...(carried ? { inputTransport: carried } : {}) } };
+      }
+      if (method === "input") {
+        const lease = state.leases.find(l => l.uses?.some(u => u.id === p.useId && u.threadId === p.threadId));
+        if (!lease) return invalid("Use not found among your live leases; report an input only while its slots-run use is running");
+        const record = inputRecords.find(r => r.useId === p.useId);
+        const base = { hostId: lease.hostId, threadId: p.threadId as string, useId: p.useId as string, ...(thread?.projectId ? { projectId: thread.projectId } : {}) };
+        if (p.event === "staged") {
+          if (readValues().inputTransport !== "on") return invalid("Input transport is off (operator setting inputTransport); run without --input or ask the operator");
+          if (lease.hostId === localHostId) return invalid("Inputs are carried only to another machine; this use runs on the BB server host");
+          if (p.files === undefined || p.bytes === undefined) return invalid("event staged needs files and bytes");
+          // Persisted before the answer: the wrapper writes nothing on the other machine until this returns.
+          inputRecords = [...inputRecords.filter(r => r.useId !== p.useId), { useId: base.useId, leaseId: lease.id, hostId: lease.hostId, threadId: base.threadId, ...(base.projectId ? { projectId: base.projectId } : {}), files: p.files, bytes: p.bytes, at: runtime.now(), status: "staged", attempts: 0 }];
+          await saveInputs();
+          return transition({ type: "inputEvent", hostId: base.hostId, event: { threadId: base.threadId, useId: base.useId, ...(base.projectId ? { projectId: base.projectId } : {}), outcome: "staged", files: p.files, bytes: p.bytes, reason: (p.classes ?? []).join(",") } });
+        }
+        if (p.event !== "refused" && !record) return invalid(`event ${p.event} needs a staged input on this use`);
+        return transition({ type: "inputEvent", hostId: base.hostId, event: { threadId: base.threadId, useId: base.useId, ...(base.projectId ? { projectId: base.projectId } : {}), outcome: p.event, ...(p.event === "refused" ? { reason: p.reason } : {}) } });
       }
       if (method === "log") return { ok: true, data: { events: (await store.logs(p.since ?? 0, p.limit ?? 100, runtime.now(), p.hostId)).map(visiblePlaceEvent) } };
       if (method === "gate" || method === "grant") await sample(method === "grant");
@@ -630,7 +725,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
@@ -761,6 +856,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   let dockerClient: ReturnType<typeof bb.hosts.experimental_client<typeof slotsHostContract>> | undefined;
   const dockerProbeCall = runtime.dockerProbe ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("dockerHealth", input, { hostId, timeoutMs: 5000, signal }));
+  const inputCleanupCall = runtime.inputCleanup ?? ((hostId, input, signal) => (dockerClient ??= bb.hosts.experimental_client({ contract: slotsHostContract })).call("inputCleanup", input, { hostId, timeoutMs: 15000, signal }));
   /** The SDK reports a host-call timeout as a failed call (an unrecognized server code arrives as `unknown_error` with `serverCode`, or as an abort), so a timeout is told by its code, status or name; every other transport failure is unreachable. */
   function classifyProbeError(error: unknown, signal: AbortSignal): DockerUnknownCode {
     const e = (error ?? {}) as { code?: unknown; serverCode?: unknown; status?: unknown; name?: unknown; message?: unknown };

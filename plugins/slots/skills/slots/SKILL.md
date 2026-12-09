@@ -77,6 +77,13 @@ Git metadata, nested checkouts or `node_modules`. Secret-like paths are refused
 before acquire, including `.env`, `.env.*`, `credentials.json`, `*.pem`, `*.key`
 and files under `secrets/`. Ignored paths outside that
 selection are not uploaded. The command creates its own ignored output directories.
+A read-only input outside the worktree (for example a fixture you exported for the run) can be
+carried with `--git --input <path>` when the operator turned `inputTransport` on: put it in
+`$BB_THREAD_STORAGE/slots-inputs/`, pass the exact path in the command (the script, an argument or
+`--opt=<path>`), and write results inside the worktree. Writes to the copy are discarded with a
+warning; the copy is removed after the run. A refused input (secret-like or hidden name, symlink,
+outside the export folder, over 1,000 files or 10 MiB, a path inside `sh -c`, `python3 -c`, `node -e` or any longer argument, an output option or an exact path below a declared folder that does not exist yet)
+runs locally with its arguments unchanged and says why.
 Keep jobs local when they depend on environment variables, ports, local services
 or git submodules. Arguments with absolute paths outside the worktree
 also force local placement. Use raw `acquire` for interactive holds.

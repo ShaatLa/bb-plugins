@@ -6,7 +6,7 @@ const rendered = (effect: Effect | undefined) => effect?.type === "notify" ? for
 import { describe, expect, it } from "vitest";
 import { DEFAULT_SETTINGS, type AuditEvent, type Context, type Input, type Settings, type Transition } from "../contract.js";
 import { stateSchema } from "../schemas.js";
-import { apply, capacityFor, initialState, logSince, placementSummary, portCandidates, statusSnapshot, validateSettings, voidedRuns } from "./index.js";
+import { apply, capacityFor, initialState, inputTransportSummary, logSince, placementSummary, portCandidates, statusSnapshot, validateSettings, voidedRuns } from "./index.js";
 
 const minute = 60_000;
 function harness(overrides: Partial<Settings> = {}) {
@@ -1658,5 +1658,53 @@ describe("Docker health hold on another machine", () => {
     expect(h.state.hosts.r.dockerHealth).toBeUndefined();
     expect(off.effects.flatMap(e => e.type === "audit" && e.event.type === "docker-health" ? [[e.event.type, e.event.hostId, e.event.dockerHealth?.mode]] : [])).toEqual([["docker-health", "r", "off"]]);
     expect(h.state.leases.map(l => [l.hostId, l.holderThreadId])).toEqual([["r", "waiting"]]);
+  });
+});
+
+describe("carried-input report at a cutoff", () => {
+  const DAY = 86_400_000, now = 100 * DAY;
+  let seq = 0;
+  const ev = (at: number, outcome: string, useId: string, extra: Partial<AuditEvent> = {}): AuditEvent => ({ seq: ++seq, at, type: "input", hostId: "host_a", threadId: "t", useId, outcome, ...extra });
+  const rec = (useId: string, at: number, extra: Record<string, unknown> = {}) => ({ useId, leaseId: "l", hostId: "host_a", threadId: "t", files: 1, bytes: 1, at, status: "cleanup" as const, attempts: 0, ...extra });
+  const remaining = (events: AuditEvent[], since: number, until: number, records: ReturnType<typeof rec>[] = [], projectId?: string) => inputTransportSummary(events, since, until, records, projectId, now)?.remaining;
+
+  it("counts a copy staged before the window and still open at the cutoff", () => {
+    expect(remaining([ev(20 * DAY + 1, "staged", "u1")], 80 * DAY, 90 * DAY)).toEqual({ host_a: { confirmed: 0, unknown: 1 } });
+  });
+  it("ignores a stage after the cutoff, and the cutoff itself is exclusive", () => {
+    expect(remaining([ev(90 * DAY, "staged", "u1"), ev(91 * DAY, "staged", "u2")], 80 * DAY, 90 * DAY)).toBeUndefined();
+  });
+  it("keeps a copy that was only cleaned after the cutoff", () => {
+    const events = [ev(85 * DAY, "staged", "u1"), ev(86 * DAY, "cleanup-retry", "u1", { reason: "locked" }), ev(100 * DAY, "cleaned", "u1", { reason: "removed" })];
+    expect(remaining(events, 80 * DAY, 90 * DAY)).toEqual({ host_a: { confirmed: 1, unknown: 0 } });
+    expect(remaining(events, 80 * DAY, 105 * DAY)).toEqual({});
+  });
+  it("takes the latest cleanup answer before the cutoff, and ignores a later one", () => {
+    const events = [ev(85 * DAY, "staged", "u1"), ev(86 * DAY, "cleanup-retry", "u1", { reason: "locked" }), ev(87 * DAY, "cleanup-pending", "u1", { reason: "unreachable" }), ev(95 * DAY, "cleanup-pending", "u1", { reason: "locked" })];
+    expect(remaining(events, 80 * DAY, 90 * DAY)).toEqual({ host_a: { confirmed: 0, unknown: 1 } });
+  });
+  it("splits by project and counts only the asked project", () => {
+    const events = [ev(85 * DAY, "staged", "u1", { projectId: "p1" }), ev(85 * DAY, "staged", "u2", { projectId: "p2" }), ev(85 * DAY, "staged", "u3")];
+    expect(remaining(events, 80 * DAY, 90 * DAY, [], "p1")).toEqual({ host_a: { confirmed: 0, unknown: 1 } });
+    expect(remaining(events, 80 * DAY, 90 * DAY)).toEqual({ host_a: { confirmed: 0, unknown: 3 } });
+  });
+  it("uses a live record only when the stage event is gone, and its answer only when given before the cutoff", () => {
+    const old = rec("u1", 20 * DAY, { status: "pending", attempts: 4, code: "locked", lastAt: 90 * DAY });
+    expect(remaining([], 10 * DAY, 60 * DAY, [old])).toEqual({ host_a: { confirmed: 0, unknown: 1 } });
+    expect(remaining([], 10 * DAY, 95 * DAY, [old])).toEqual({ host_a: { confirmed: 1, unknown: 0 } });
+    expect(remaining([], 10 * DAY, 15 * DAY, [old])).toBeUndefined();
+    const events = [ev(20 * DAY, "staged", "u1"), ev(30 * DAY, "cleanup-retry", "u1", { reason: "unreachable" })];
+    expect(remaining(events, 10 * DAY, 60 * DAY, [old])).toEqual({ host_a: { confirmed: 0, unknown: 1 } });
+  });
+  it("shows a cleanup of a copy whose stage event is no longer retained", () => {
+    const events = [ev(95 * DAY, "cleanup-retry", "u1", { reason: "locked" })];
+    expect(remaining(events, 50 * DAY, 99 * DAY)).toEqual({ host_a: { confirmed: 1, unknown: 0 } });
+    expect(remaining([...events, ev(97 * DAY, "cleaned", "u1", { reason: "removed" })], 50 * DAY, 99 * DAY)).toEqual({});
+  });
+  it("says so when the window ends before the retained history", () => {
+    const events = [ev(95 * DAY, "staged", "u1")];
+    expect(inputTransportSummary(events, 10 * DAY, 99 * DAY, [], undefined, now)?.remainingComplete).toBe(true);
+    expect(inputTransportSummary(events, 10 * DAY, 80 * DAY, [], undefined, now)).toMatchObject({ remainingComplete: false, remaining: {} });
+    expect(inputTransportSummary([], 10 * DAY, 80 * DAY, [], undefined, now)).toBeUndefined();
   });
 });

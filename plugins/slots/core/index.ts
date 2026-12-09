@@ -2,7 +2,7 @@ import { dockerHealthReasons } from "../docker-health.js";
 import { duration as minutes } from "../lib/duration.js";
 import { updateWatch } from "./watch.js";
 import {
-  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
+  DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, INPUT_REFUSALS, INPUT_PRESENT_CODES, type InputRecord, type InputRefusal, type InputTransportSummary, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
   type HostState, type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
@@ -296,7 +296,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   const audit = (type: AuditType, fields: Omit<AuditEvent, "type" | "seq" | "at"> = {}) => {
     const event: AuditEvent = { seq: state.nextAuditSeq++, at: ctx.now, type, ...fields };
     // Keep the new diagnostic out of the state ring so older releases can still load it.
-    if (type !== "gate" && type !== "place-end" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused") state.audit.push(event);
+    if (type !== "gate" && type !== "place-end" && type !== "local-override-ignored" && type !== "docker-health" && type !== "wrapper-refused" && type !== "input") state.audit.push(event);
     state.audit = state.audit.slice(-50);
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
@@ -518,6 +518,7 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     return result;
   };
   switch (input.type) {
+    case "inputEvent": audit("input", { hostId: input.hostId, ...input.event }); break;
     case "wrapperRefused":
       audit("wrapper-refused", { hostId: input.hostId, threadId: input.threadId, reason: input.reason });
       break;
@@ -977,4 +978,49 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
   if (original.leases.some(l => !state.leases.some(current => current.id === l.id)) || original.requests.some(r => r.pool === "local-model" && !state.requests.some(current => current.id === r.id))) schedule();
   cleanupPorts();
   return { state, effects, result: { ok: true, data: structuredClone(data) } };
+}
+
+/** The audit keeps 14 days; an instant older than that cannot be rebuilt from the retained events. */
+const INPUT_HISTORY_MS = 14 * 86_400_000;
+/**
+ * Carried-input counts of [since, until) from `input` events, plus the copies still there at `until` (exclusive), rebuilt from the retained
+ * lifecycle: a copy counts from its `staged` event, including one staged before `since`, until its `cleaned` event; a cleanup event after the
+ * cutoff changes nothing. Its latest cleanup answer before the cutoff decides `confirmed` (proven present) or `unknown`. A live record
+ * stands in only when its stage event is gone, and its answer counts only when it was given before the cutoff. When `until` is older than
+ * the retained history, `remainingComplete` is false: copies already removed or opened back then may be missing. Absent when there is nothing to report.
+ */
+export function inputTransportSummary(events: AuditEvent[], since: number, until: number, records: InputRecord[], projectId: string | undefined, now: number): InputTransportSummary | undefined {
+  const summary: InputTransportSummary = { staged: 0, files: 0, bytes: 0, refused: {}, modifiedDiscarded: 0, checkUnknown: 0, cleaned: 0, cleanupRetries: 0, cleanupPending: 0, remaining: {}, remainingComplete: until >= now - INPUT_HISTORY_MS };
+  let any = false;
+  const copies = new Map<string, { hostId: string; projectId?: string; code?: string; open: boolean }>();
+  for (const e of events) {
+    if (e.type !== "input" || e.at >= until) continue;
+    if (e.useId && e.hostId) {
+      const copy = e.outcome === "staged" ? undefined : copies.get(e.useId);
+      if (e.outcome === "staged") copies.set(e.useId, { hostId: e.hostId, ...(e.projectId ? { projectId: e.projectId } : {}), open: true });
+      else if (e.outcome === "cleaned") copies.set(e.useId, { ...(copy ?? { hostId: e.hostId, ...(e.projectId ? { projectId: e.projectId } : {}) }), open: false });
+      else if (e.outcome === "cleanup-retry" || e.outcome === "cleanup-pending") copies.set(e.useId, { ...(copy ?? { hostId: e.hostId, ...(e.projectId ? { projectId: e.projectId } : {}) }), code: e.reason, open: true });
+    }
+    if (e.at < since || (projectId !== undefined && e.projectId !== projectId)) continue;
+    any = true;
+    if (e.outcome === "staged") { summary.staged++; summary.files += e.files ?? 0; summary.bytes += e.bytes ?? 0; }
+    else if (e.outcome === "refused") { const reason = (INPUT_REFUSALS as readonly string[]).includes(e.reason ?? "") ? e.reason as InputRefusal : "unsafe-source"; summary.refused[reason] = (summary.refused[reason] ?? 0) + 1; }
+    else if (e.outcome === "modified-discarded") summary.modifiedDiscarded++;
+    else if (e.outcome === "check-unknown") summary.checkUnknown++;
+    else if (e.outcome === "cleaned") summary.cleaned++;
+    else if (e.outcome === "cleanup-retry") summary.cleanupRetries++;
+    else if (e.outcome === "cleanup-pending") summary.cleanupPending++;
+  }
+  for (const r of records) {
+    if (r.at >= until || copies.has(r.useId)) continue;
+    copies.set(r.useId, { hostId: r.hostId, ...(r.projectId ? { projectId: r.projectId } : {}), ...(r.lastAt !== undefined && r.lastAt < until && r.code ? { code: r.code } : {}), open: true });
+  }
+  for (const copy of copies.values()) {
+    if (!copy.open || (projectId !== undefined && copy.projectId !== projectId)) continue;
+    const host = (summary.remaining[copy.hostId] ??= { confirmed: 0, unknown: 0 });
+    if (copy.code && (INPUT_PRESENT_CODES as readonly string[]).includes(copy.code)) host.confirmed++; else host.unknown++;
+    any = true;
+  }
+  if (!summary.remainingComplete && (copies.size || events.some(e => e.type === "input"))) any = true;
+  return any ? summary : undefined;
 }
