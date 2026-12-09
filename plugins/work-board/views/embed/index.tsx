@@ -29,6 +29,7 @@ import {
 import { QueuePanel } from "../../components/queue-panel.js";
 import { LockChips } from "../../components/lock-chips.js";
 import { QueueMenu } from "../../components/queue-menu.js";
+import { ActiveLimitMenu } from "../../components/active-limit.js";
 import { ManagerQuickSet } from "../../components/manager-quick-set.js";
 import { BoardView } from "../board/index.js";
 import { OpenInTasksButton } from "../../components/open-in-tasks-button.js";
@@ -401,11 +402,11 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
         className="flex h-full min-h-0 flex-col"
       >
         {taskKey === null && route.kind !== "plan" ? (
-          <header className="flex h-10 shrink-0 items-center gap-2 border-b border-border px-3">
+          <header className="flex min-h-10 shrink-0 flex-wrap items-center gap-2 border-b border-border px-3 py-1">
             <div className="min-w-0 truncate text-sm font-medium">
               {project?.name ?? "Project board"}
             </div>
-            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6" /><QueueMenu projectId={project.id} /></> : null}
+            {project ? <><ManagerQuickSet projectId={project.id} className="ml-6" /><QueueMenu projectId={project.id} /><ActiveLimitMenu key={project.id} projectId={project.id} labelClassName="sr-only" /></> : null}
             <span aria-hidden className="ml-auto" />
             {project ? <LockChips projectId={project.id} /> : null}
             <OpenInTasksButton
