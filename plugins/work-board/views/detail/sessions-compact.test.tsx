@@ -70,6 +70,18 @@ it("shows the failed time as the last status change and keeps the failure markin
   expect(row.querySelector('[title^="Failed "]')?.getAttribute("title")).toBe(`Failed ${new Date("2026-02-02T00:00:00.000Z").toLocaleDateString()}`);
 });
 
+it("gives the failed row the usual inner space and bleeds its box outward, so its content stays on the sibling rows' edge", async () => {
+  const { slot } = mount([link(1, "Broken", "reader", "failed"), link(2, "Busy", "reader", "working")]);
+  const failed = (await slot.findByRole("button", { name: "Open thread Broken" })).closest("[data-thread-status]") as HTMLElement;
+  const sibling = (await slot.findByRole("button", { name: "Open thread Busy" })).closest("[data-thread-status]") as HTMLElement;
+  const classes = (row: HTMLElement) => row.className.split(/\s+/);
+  expect(classes(failed)).toEqual(expect.arrayContaining(["px-2", "-mx-2", "border", "rounded"]));
+  expect(classes(failed)).not.toContain("px-1");
+  // The one-line layout is unchanged: the same flex row, with the same truncation as a sibling.
+  expect(classes(failed)).toEqual(expect.arrayContaining(["flex", "min-w-0", "items-center", "gap-1.5"]));
+  expect(classes(sibling).some((name) => /^(-mx|px)-/.test(name))).toBe(false);
+});
+
 it("shows the lead, the working, failed, starting and role-less sessions at once and the rest behind a counted button", async () => {
   const threads = [link(1, "Idle A", "reader"), link(2, "Lead", "lead", "completed"), link(3, "Busy", "reader", "working"), link(4, "Roleless", null, "completed"), link(5, "Idle B", "critic", "completed"), link(6, "Broke", "critic", "failed"), link(7, "Boot", "critic", "starting")];
   const { slot } = mount(threads, { retired: [retiredLead(1)] });

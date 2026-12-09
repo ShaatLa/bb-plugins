@@ -110,7 +110,8 @@ function SessionRow({ thread, ctx, current, nested }: { thread: LinkedThread; ct
       className={cn(
         "flex min-w-0 items-center gap-1.5 py-1.5",
         current && "border-b border-border",
-        failed && "rounded border border-destructive/60 bg-destructive/5 px-1 text-destructive",
+        // px-2 is the inner space of the other highlighted rows; -mx-2 lets the box bleed into the section padding so the text stays on the sibling rows' and heading's edge.
+        failed && "-mx-2 rounded border border-destructive/60 bg-destructive/5 px-2 text-destructive",
       )}
     >
       {ctx.roles
