@@ -28,12 +28,15 @@ export function dropNeighborsForIndex(
   columnTaskIds: readonly string[],
   draggedTaskId: string,
   dropIndex: number,
+  /** Cards that cannot be a neighbour (a sub-task shown on its own): the nearest other card on that side stands in. */
+  skipped?: ReadonlySet<string>,
 ): BoardDropNeighbors {
   const ids = columnTaskIds.filter((id) => id !== draggedTaskId);
   const index = Math.max(0, Math.min(dropIndex, ids.length));
+  const usable = (id: string) => !skipped?.has(id);
   return {
-    beforeTaskId: ids[index - 1] ?? null,
-    afterTaskId: ids[index] ?? null,
+    beforeTaskId: ids.slice(0, index).reverse().find(usable) ?? null,
+    afterTaskId: ids.slice(index).find(usable) ?? null,
   };
 }
 

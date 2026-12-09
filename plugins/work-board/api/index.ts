@@ -40,6 +40,7 @@ import { projectConfigHandlers } from "../config";
 import { replaceCatalog } from "../session-roles/service";
 import { sessionRoleCatalog } from "../session-roles/catalog";
 import { queueHandlers } from "../queue/rpc";
+import { transitionHandlers } from "../transitions/rpc";
 import { scheduleHandlers } from "../schedule/service";
 import { staffingFor, staffingHandlers } from "../staffing";
 import { startsForCards, type ScheduledStart } from "../schedule/store";
@@ -1401,6 +1402,7 @@ export function registerHandlers(
     ...activeLimitHandlers(bb, store),
     ...attentionUiHandlers(bb, store),
     ...queueHandlers(bb, store),
+    ...transitionHandlers(bb, store),
     ...scheduleHandlers(bb, store),
     ...staffingHandlers(staffingFor(bb, store)),
     ...checksUiHandlers(bb),

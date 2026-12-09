@@ -63,6 +63,46 @@ function renderList() {
   });
 }
 
+describe("list scroll restoration with a day filter", () => {
+  it("waits for the history answer before restoring a saved offset, even when the tasks arrive first", async () => {
+    const prefer = () => window.localStorage.setItem("bb-work-board:list-preferences", JSON.stringify({ version: 1, scopes: { [`project:${PROJECT_ID}`]: { sort: "manual", filters: { statuses: [], priorities: [], labelNames: [], transitionDay: "today" } } } }));
+    let release: (() => void) | undefined;
+    const mount = (gate: boolean) => renderSlot(app.navPanels[0]!, { subPath: `${PROJECT_ID}?view=list` }, {
+      rpc: {
+        listProjects: () => ({ projects: [project] }),
+        listFolders: () => ({ folders: [] }),
+        listPresets: () => ({ presets: [] }),
+        sidebarSummary: () => ({ projects: [] }),
+        listLabels: () => ({ labels: [] }),
+        listTasks: () => ({ tasks }),
+        listStatusTransitions: () => gate
+          ? new Promise((resolve) => { release = () => resolve({ taskIds: tasks.map((task) => task.id) }); })
+          : { taskIds: tasks.map((task) => task.id) },
+      },
+    });
+    prefer();
+    const first = mount(false);
+    await waitFor(() => expect(first.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
+    const target = 8000;
+    act(() => { findScroller(first.container).scrollTop = target; findScroller(first.container).dispatchEvent(new Event("scroll")); });
+    await waitFor(() => expect(first.container.querySelector(`[data-task-key="EXA-${Math.floor(target / ROW)}"]`)).not.toBeNull());
+    first.unmount();
+    resetTaskDatasetCachesForTest();
+    resetQuerySnapshotStateForTest();
+    window.localStorage.clear();
+    prefer();
+
+    const second = mount(true);
+    // The tasks are in, the history is not: no row is on screen and nothing was restored (or lost) yet.
+    await waitFor(() => expect(release).toBeDefined());
+    await new Promise((resolve) => setTimeout(resolve, 100));
+    expect(second.container.querySelectorAll("[data-task-key]").length).toBe(0);
+    release!();
+    await waitFor(() => expect(second.container.querySelectorAll("[data-task-key]").length).toBeGreaterThan(0));
+    await waitFor(() => expect(findScroller(second.container).scrollTop).toBeGreaterThanOrEqual(target - 200));
+  });
+});
+
 describe("windowed list scroll restoration", () => {
   it("restores an offset deeper than the 60-row cold fallback", async () => {
     const first = renderList();

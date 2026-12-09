@@ -1203,6 +1203,12 @@ export type QueueStartInfo = z.infer<typeof queueStartSchema>;
 const startLogRowSchema = z.object({ id: z.number().int(), taskId: z.string().nullable(), taskKey: z.string().nullable(), projectId: z.string().nullable(), startId: z.string().nullable(), at: z.string(), event: z.string(), actor: z.string().nullable(), detail: z.record(z.string(), z.unknown()) }).strict();
 const scheduleResultSchema = z.object({ scheduledStart: scheduledStartSchema }).strict();
 
+/** A UTC instant exactly as `toISOString` writes it, so the text compares like the stored times. Never throws on a malformed value. */
+function isIsoInstant(value: string): boolean {
+  const time = Date.parse(value);
+  return Number.isFinite(time) && new Date(time).toISOString() === value;
+}
+
 export const tasksRpcContract = {
   updatePauseMode: {
     input: z.object({ projectId: idSchema, mode: z.enum(["off", "on"], { error: (issue) => (issue.input === "ab" ? "the A/B trial was ended; choose on or off" : undefined) }) }).strict(),
@@ -2033,6 +2039,16 @@ export const tasksRpcContract = {
       queue: cardQueueSchema.optional(),
       scheduledStart: cardScheduledStartSchema.optional(),
     }).strict()) }).strict(),
+  },
+  /** Work Board app only: the cards with a confirmed status change in `[from, to)` (UTC instants), optionally into one of `statuses`. */
+  listStatusTransitions: {
+    input: z.object({
+      from: z.string().refine(isIsoInstant, "from must be an ISO instant"),
+      to: z.string().refine(isIsoInstant, "to must be an ISO instant"),
+      projectId: idSchema.optional(),
+      statuses: z.array(z.string().min(1)).max(100).optional(),
+    }).strict(),
+    output: z.object({ taskIds: z.array(idSchema) }).strict(),
   },
   listTaskPullRequests: {
     input: z.object({ taskId: idSchema }).strict(),

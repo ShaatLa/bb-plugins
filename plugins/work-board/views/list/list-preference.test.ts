@@ -180,3 +180,24 @@ it("drops legacy executor filters while preserving supported filters", () => {
   expect(sanitizeListPreference({ filters: { executionTarget: "owner", unansweredOnly: true } }).filters).toMatchObject({ unansweredOnly: true });
   expect(sanitizeListPreference({ filters: { executionTarget: "owner" } }).filters).not.toHaveProperty("executionTarget");
 });
+
+describe("the status change day", () => {
+  it("is off in settings saved before it existed", () => {
+    storage.setItem(LIST_PREFERENCE_STORAGE_KEY, JSON.stringify({ version: 1, scopes: { all: { filters: { statuses: ["done"] }, sort: "manual" } } }));
+    expect(loadListPreference("all").filters).not.toHaveProperty("transitionDay");
+  });
+
+  it("keeps a relative day as the word and a chosen date as the local calendar string", () => {
+    storeListPreference("all", { filters: { statuses: ["done"], priorities: [], labelNames: [], transitionDay: "yesterday" }, sort: "manual" });
+    expect(loadListPreference("all").filters.transitionDay).toBe("yesterday");
+    storeListPreference("project:p1", { filters: { statuses: [], priorities: [], labelNames: [], transitionDay: "2026-12-05" }, sort: "manual" });
+    expect(JSON.parse(storage.getItem(LIST_PREFERENCE_STORAGE_KEY)!).scopes["project:p1"].filters.transitionDay).toBe("2026-12-05");
+    expect(loadListPreference("project:p1").filters.transitionDay).toBe("2026-12-05");
+  });
+
+  it("drops values that are not a day", () => {
+    for (const bad of ["tomorrow", "2026-02-30", "2026-1-5", "", 5, null, {}]) {
+      expect(sanitizeListPreference({ filters: { transitionDay: bad } }).filters).not.toHaveProperty("transitionDay");
+    }
+  });
+});

@@ -6,6 +6,7 @@ import {
   type TaskStatus,
 } from "../../shared/contract.js";
 import { TASK_SORTS, type TaskSort } from "../../shared/pagination.js";
+import { isTransitionDay } from "./transition-day.js";
 import { EMPTY_FILTERS, type ListFilterState } from "./filter-bar.js";
 
 export const LIST_PREFERENCE_STORAGE_KEY = "bb-work-board:list-preferences";
@@ -101,6 +102,7 @@ export function sanitizeListPreference(raw: unknown): ListPreference {
         PRIORITY_SET,
       ),
       labelNames: uniqueLabelNames(filtersRaw.labelNames),
+      ...(isTransitionDay(filtersRaw.transitionDay) ? { transitionDay: filtersRaw.transitionDay } : {}),
       ...(filtersRaw.type === "task" || filtersRaw.type === "epic"
         ? { type: filtersRaw.type }
         : {}),

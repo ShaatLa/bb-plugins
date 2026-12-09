@@ -49,6 +49,7 @@ import {
   storeListPreference,
 } from "../list/list-preference.js";
 import { useLabels } from "../list/data";
+import { useStatusTransitions } from "../list/transition-day.js";
 import { matchesFilters } from "../list/optimistic.js";
 import { QueueChip } from "../../components/queue-chip";
 import { ScheduleChip } from "../../components/schedule-chip";
@@ -377,6 +378,9 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     });
     setFilters(next);
   };
+  // With a day, the Status filter asks where a card moved on that day; sub-tasks that moved stand on their own and are not nested.
+  const transitions = useStatusTransitions(filters.transitionDay, projectId, filters.statuses);
+  const dayActive = filters.transitionDay !== undefined;
   const board = useTasksQuery<BoardData>(
     (queryRpc, publish) => fetchBoard(queryRpc, projectId, publish),
     ["tasks:changed", "projects:changed", "threads:changed"],
@@ -387,6 +391,9 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     },
   );
 
+  // With a day the board shows the history's cards among all the cards: not before every page and the history are in, and never
+  // a partial set after a failed page.
+  const dayBlocked = dayActive && (transitions.ids === undefined || board.isLoading || board.error !== null);
   const labelQuery = useLabels([projectId]);
   const metadata = useBoardMetadata(board.data?.tasks ?? [], projectId, !board.isFetching && board.data !== undefined);
   const labelsById = useMemo(() => new Map((labelQuery.data ?? []).map((label) => [label.id, label])), [labelQuery.data]);
@@ -435,18 +442,19 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   const labelIds = useMemo(() => selectedLabelIds(labelOptions, filters.labelNames), [labelOptions, filters.labelNames]);
   const visibleColumns = useMemo(() => columns &&
     groupColumns(
-      sortTasks(Object.values(columns)
-        .flat()
+      sortTasks([...Object.values(columns).flat(), ...(dayActive ? board.data?.subtasks ?? [] : [])]
         .filter(
           (task) =>
+            (!dayActive || (!dayBlocked && transitions.ids?.has(task.id) === true)) &&
             (!filters.unansweredOnly ||
               waitingOnOwner(task, questionCounts.data?.get(task.id) ?? 0) || (subtasksByParent.get(task.id) ?? []).some(child => waitingOnOwner(child, questionCounts.data?.get(child.id) ?? 0))) &&
             (filters.type === undefined || task.type === filters.type) &&
             (filters.labelNames.length === 0 || labelIds.length > 0) &&
-            matchesFilters(task, filters.statuses, filters.priorities, labelIds),
+            matchesFilters(task, dayActive ? [] : filters.statuses, filters.priorities, labelIds),
         ).sort((a, b) => filters.unansweredOnly && sort === "manual" ? waitingOrder(a, b, questionCounts.details) : 0), filters.unansweredOnly ? sort : "manual"),
       statusIds,
-    ), [columns, filters, labelIds, questionTotals, statusIds, questionCounts.details, subtasksByParent, sort]);
+    ), [columns, filters, labelIds, questionTotals, statusIds, questionCounts.details, subtasksByParent, sort, dayActive, dayBlocked, transitions.ids, board.data?.subtasks]);
+  const subtaskIds = useMemo(() => new Set((board.data?.subtasks ?? []).map((task) => task.id)), [board.data?.subtasks]);
   const visibleColumnsRef = useRef(visibleColumns);
   visibleColumnsRef.current = visibleColumns;
 
@@ -545,6 +553,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
       visible[toStatus].map((task) => task.id),
       taskId,
       dropIndex,
+      subtaskIds,
     );
     // Keep hidden cards in place when translating a filtered drop to the full column.
     const remaining = current[toStatus].filter((task) => task.id !== taskId);
@@ -714,7 +723,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           meta={metaByTaskId.get(task.id) ?? EMPTY_META}
           prSummary={prSummaries.data?.get(task.id)}
           unansweredQuestions={questionTotals.get(task.id)}
-          subtasks={subtasksByParent.get(task.id)}
+          subtasks={dayActive ? undefined : subtasksByParent.get(task.id)}
           questionKinds={questionCounts.details}
           questionCounts={questionCounts.data}
           questionDetails={questionCounts.details}
@@ -730,7 +739,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
               resizeObserver.current?.observe(element);
             } else cardRefs.current.delete(task.id);
           }}
-          onPointerDown={(event) => handleCardPointerDown(event, task)}
+          onPointerDown={task.parentTaskId === null ? (event) => handleCardPointerDown(event, task) : undefined}
           onClick={() => openTask(task)}
         />,
       );
@@ -793,11 +802,13 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         filters={filters}
         onChange={changeFilters}
         labelOptions={labelOptions}
-        taskCount={Object.values(visibleColumns).reduce(
+        taskCount={dayBlocked ? undefined : Object.values(visibleColumns).reduce(
           (count, tasks) => count + tasks.length,
           0,
         )}
       />
+      {transitions.error !== null ? <p role="alert" className="px-4 pt-1 text-xs text-destructive">Couldn't load status changes. <Button size="sm" variant="ghost" onClick={() => void transitions.refresh()}>Retry</Button></p> : null}
+      {dayBlocked && transitions.error === null && board.error === null ? <p role="status" className="px-4 pt-1 text-xs text-muted-foreground">Loading the cards of the day…</p> : null}
       {board.error ? <p role="alert" className="px-4 pt-1 text-xs text-destructive">Couldn't finish updating the board. <Button size="sm" variant="ghost" onClick={board.refresh}>Retry</Button></p> : null}
       {filters.unansweredOnly && questionCounts.error ? (
         <p role="alert" className="px-4 py-2 text-sm text-destructive">

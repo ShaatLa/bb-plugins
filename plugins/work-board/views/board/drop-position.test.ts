@@ -192,3 +192,14 @@ it("keeps configured custom columns and moves cards into and out of them", () =>
   expect(moved.in_testing).toEqual([{ id: "a", status: "in_testing" }]);
   expect(applyBoardMove(moved, "a", "done", 0).in_testing).toEqual([]);
 });
+
+describe("dropNeighborsForIndex with skipped cards", () => {
+  it("lets the nearest usable card stand in for a sub-task shown on its own", () => {
+    const ids = ["a", "sub1", "b", "sub2"];
+    const skipped = new Set(["sub1", "sub2"]);
+    expect(dropNeighborsForIndex(ids, "x", 2, skipped)).toEqual({ beforeTaskId: "a", afterTaskId: "b" });
+    expect(dropNeighborsForIndex(ids, "x", 4, skipped)).toEqual({ beforeTaskId: "b", afterTaskId: null });
+    expect(dropNeighborsForIndex(ids, "x", 0, skipped)).toEqual({ beforeTaskId: null, afterTaskId: "a" });
+    expect(dropNeighborsForIndex(ids, "x", 2)).toEqual({ beforeTaskId: "sub1", afterTaskId: "b" });
+  });
+});

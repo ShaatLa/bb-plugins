@@ -37,7 +37,7 @@ const readMethods = new Set<string>([
   "getBoardPreferences", "listProjects", "listQuestions", "questionCounts",
   "listTemplates", "getTask", "getTaskByKey", "resolveTaskKeys", "listTasks", "listLabels",
   "listComments", "commentsRevision", "listCommentThreads", "listAttachments", "listTaskThreads", "listTaskCardMeta",
-  "listTaskPullRequests", "listPresets", "listMachines", "searchThreads",
+  "listTaskPullRequests", "listStatusTransitions", "listPresets", "listMachines", "searchThreads",
   "listBbProjects", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "getNavigationBadgeCriteria", "navigationBadge",
   "sidebarOpenTaskCount", "sidebarSummary", "prSummaries",
   // Also pure reads: left out, they ran as writes, which cleared every shared read twice and split the reads of one open.

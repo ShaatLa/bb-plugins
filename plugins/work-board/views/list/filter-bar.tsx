@@ -18,6 +18,7 @@ import {
 import { Icon, type IconName } from "@/components/ui/icon";
 import { cn } from "@/lib/utils";
 import { PriorityIcon, StatusIcon } from "./icons.js";
+import { transitionDayLabel, useNow, type TransitionDay } from "./transition-day.js";
 import {
   PRIORITY_LABELS,
   SORT_LABELS,
@@ -116,6 +117,8 @@ export interface ListFilterState {
   statuses: TaskStatus[];
   priorities: TaskPriority[];
   labelNames: string[];
+  /** With a day, the Status filter reads the status a card moved into on that day, not its current one. */
+  transitionDay?: TransitionDay;
 }
 
 export const EMPTY_FILTERS: ListFilterState = {
@@ -128,6 +131,7 @@ export function hasActiveFilters(filters: ListFilterState): boolean {
   return (
     filters.unansweredOnly === true ||
     filters.type !== undefined ||
+    filters.transitionDay !== undefined ||
     filters.statuses.length > 0 ||
     filters.priorities.length > 0 ||
     filters.labelNames.length > 0
@@ -153,6 +157,7 @@ export function ListFilterBar({
 }) {
   const { ids: statusIds, label: statusLabel } = useTaskStatuses(projectId);
   const keepOpen = (event: Event) => event.preventDefault();
+  const now = useNow();
   const showLabelChip =
     labelOptions.length > 0 || filters.labelNames.length > 0;
   return (
@@ -196,7 +201,7 @@ export function ListFilterBar({
         </FilterChip>
         <FilterChip
           icon="Circle"
-          label="Status"
+          label={filters.transitionDay === undefined ? "Status" : "Moved to"}
           selectedNames={filters.statuses.map(
             (status) => statusLabel(status),
           )}
@@ -219,6 +224,41 @@ export function ListFilterBar({
               </span>
             </DropdownMenuCheckboxItem>
           ))}
+        </FilterChip>
+        <FilterChip
+          icon="Clock"
+          label="Moved on"
+          selectedNames={filters.transitionDay === undefined ? [] : [transitionDayLabel(filters.transitionDay, now)]}
+        >
+          <DropdownMenuCheckboxItem
+            checked={filters.transitionDay === undefined}
+            onCheckedChange={() => onChange({ ...filters, transitionDay: undefined })}
+          >
+            Any day
+          </DropdownMenuCheckboxItem>
+          {(["today", "yesterday"] as const).map((day) => (
+            <DropdownMenuCheckboxItem
+              key={day}
+              checked={filters.transitionDay === day}
+              onCheckedChange={() => onChange({ ...filters, transitionDay: day })}
+            >
+              {transitionDayLabel(day, now)}
+            </DropdownMenuCheckboxItem>
+          ))}
+          <div className="px-2 pb-1 pt-1.5" onKeyDown={(event) => event.stopPropagation()}>
+            <input
+              type="date"
+              aria-label="Moved on date"
+              className="h-7 w-full rounded-md border border-input bg-transparent px-2 text-sm text-foreground"
+              value={filters.transitionDay !== undefined && filters.transitionDay !== "today" && filters.transitionDay !== "yesterday" ? filters.transitionDay : ""}
+              onChange={(event) => {
+                if (event.target.value) onChange({ ...filters, transitionDay: event.target.value });
+              }}
+            />
+          </div>
+          <p className="max-w-52 px-2 pb-1.5 text-2xs text-muted-foreground">
+            Cards that moved on this day. With Moved to, the status they moved into. Renamed statuses match any move only.
+          </p>
         </FilterChip>
         <FilterChip
           icon="ArrowUpDown"

@@ -41,11 +41,13 @@ import {
 } from "./lib.js";
 import { editedTasks, matchesFilters } from "./optimistic.js";
 import { useListTaskEdits } from "./use-task-edits.js";
+import { useStatusTransitions } from "./transition-day.js";
 import { TaskRow } from "./row.js";
 import { useQuestionCounts } from "../../components/question-count";
 import { rowWindows, rowWindowSettled, useRowWindowViewport } from "./row-window.js";
 
 const NO_LABELS: readonly Label[] = [];
+const NO_STATUSES: readonly string[] = [];
 
 interface ListViewProps {
   projectId: string | null;
@@ -128,12 +130,15 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     return selectedLabelIds(labelOptions, filters.labelNames);
   }, [filters.labelNames, labelOptions, labels.data]);
 
+  // With a day, the Status filter asks where a card moved on that day: the current status is not checked, and a sub-task that moved is its own row.
+  const transitions = useStatusTransitions(filters.transitionDay, projectId, filters.statuses);
+  const currentStatuses = filters.transitionDay === undefined ? filters.statuses : NO_STATUSES;
   const tasksQuery = useListTasks(projectId, activeOnly, {
     type: filters.type,
-    statuses: filters.statuses,
+    statuses: currentStatuses,
     priorities: filters.priorities,
     labelIds,
-    subtasks: filters.unansweredOnly,
+    subtasks: filters.unansweredOnly || filters.transitionDay !== undefined,
   });
   const meta = useTaskListMeta(projectId, tasksQuery.data ?? []);
   const questionCounts = useQuestionCounts(tasksQuery.data ?? []);
@@ -176,15 +181,20 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
     [projects.data],
   );
 
+  // With a day, the rows are those the history answers among all the cards: nothing is shown or "loaded" before that answer and the
+  // whole task set (it publishes a partial set after each page) are both in, and a failed page is an error, never a short result.
+  const dayPending = filters.transitionDay !== undefined && (transitions.ids === undefined || tasksQuery.isLoading || tasksQuery.error !== null);
   const displayTasks = useMemo(() => {
     if (tasksQuery.data === undefined) return undefined;
+    if (dayPending) return undefined;
     return editedTasks(tasksQuery.data, edits.entries).filter(
       (task) =>
+        (transitions.ids === undefined || transitions.ids.has(task.id)) &&
         (!filters.unansweredOnly ||
           waitingOnOwner(task, questionCounts.data?.get(task.id) ?? 0)) &&
         matchesFilters(
           task,
-          filters.statuses,
+          currentStatuses,
           filters.priorities,
           labelIds ?? [],
         ),
@@ -192,7 +202,9 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   }, [
     tasksQuery.data,
     edits.entries,
-    filters.statuses,
+    currentStatuses,
+    dayPending,
+    transitions.ids,
     filters.priorities,
     labelIds,
     filters.unansweredOnly,
@@ -205,14 +217,15 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
 
   const showProject = projectId === null;
   const filtered = hasActiveFilters(filters);
+  const dayRows = filters.transitionDay === undefined ? null : displayTasks?.length ?? 0;
 
   const scrollRef = useRef<HTMLDivElement>(null);
-  const scopeKey = listScrollScopeKey({ projectId, activeOnly, filters, sort });
+  const scopeKey = listScrollScopeKey({ projectId, activeOnly, filters, sort, transitionDate: transitions.date });
   const settledScope = useRef(scopeKey);
   const scopeChanged = settledScope.current !== scopeKey;
   useEffect(() => {
-    if (!tasksQuery.isLoading) settledScope.current = scopeKey;
-  }, [scopeKey, tasksQuery.isLoading, tasksQuery.data]);
+    if (!tasksQuery.isLoading && !dayPending) settledScope.current = scopeKey;
+  }, [scopeKey, tasksQuery.isLoading, tasksQuery.data, dayPending]);
   const routeScope = `${projectId ?? "-"}/${activeOnly}`;
   const [settledRouteScope, setSettledRouteScope] = useState(routeScope);
   const routeScopeChanged = settledRouteScope !== routeScope;
@@ -227,13 +240,13 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   // Measured before restoring the scroll offset: the cold fallback DOM is too short to hold a deep offset.
   const viewport = useRowWindowViewport(scrollRef, groups);
   useListScrollRestoration(scrollRef, scopeKey, {
-    contentReady: tasksQuery.data !== undefined && tasksQuery.data.length > 0,
-    loading: tasksQuery.isLoading || scopeChanged,
+    contentReady: tasksQuery.data !== undefined && tasksQuery.data.length > 0 && !dayPending && (dayRows === null || dayRows > 0),
+    loading: tasksQuery.isLoading || scopeChanged || dayPending,
     measured: rowWindowSettled(
       groups.reduce((sum, group) => sum + group.tasks.length, 0),
       viewport.rowHeight,
     ),
-    revision: tasksQuery.data?.length ?? 0,
+    revision: dayRows ?? tasksQuery.data?.length ?? 0,
   });
   const ranges = rowWindows({
     counts: groups.map((group) => group.tasks.length),
@@ -244,7 +257,25 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   });
 
   let body: React.ReactNode;
-  if (
+  if (filters.transitionDay !== undefined && tasksQuery.error !== null) {
+    body = (
+      <EmptyState
+        icon="AlertCircle"
+        title="Couldn't load tasks"
+        description={tasksQuery.error}
+        action={<Button variant="outline" size="sm" onClick={() => void tasksQuery.refresh()}>Retry</Button>}
+      />
+    );
+  } else if (transitions.error !== null) {
+    body = (
+      <EmptyState
+        icon="AlertCircle"
+        title="Couldn't load status changes"
+        description={transitions.error}
+        action={<Button variant="outline" size="sm" onClick={() => void transitions.refresh()}>Retry</Button>}
+      />
+    );
+  } else if (
     routeScopeChanged ||
     tasksQuery.data === undefined ||
     displayTasks === undefined

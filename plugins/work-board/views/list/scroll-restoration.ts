@@ -19,6 +19,8 @@ export function listScrollScopeKey(params: {
   activeOnly: boolean;
   filters: ListFilterState;
   sort: TaskSort;
+  /** The local day the filter means now, so "today" keeps a separate position each day. */
+  transitionDate?: string | null;
 }): string {
   const list =
     params.projectId !== null
@@ -29,7 +31,7 @@ export function listScrollScopeKey(params: {
   const statuses = JSON.stringify([...params.filters.statuses].sort());
   const priorities = JSON.stringify([...params.filters.priorities].sort());
   const labels = JSON.stringify([...params.filters.labelNames].sort());
-  return `${list}|s=${statuses}|p=${priorities}|l=${labels}|sort=${params.sort}${params.filters.unansweredOnly ? "|unanswered" : ""}`;
+  return `${list}|s=${statuses}|p=${priorities}|l=${labels}|sort=${params.sort}${params.filters.unansweredOnly ? "|unanswered" : ""}${(params.transitionDate ?? params.filters.transitionDay) ? `|d=${params.transitionDate ?? params.filters.transitionDay}` : ""}`;
 }
 
 export function readListScroll(scopeKey: string): number | null {
