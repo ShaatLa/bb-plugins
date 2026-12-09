@@ -6,6 +6,7 @@ export const VOICE_BUSY = 'agent-hub:voice-busy';
 import { experimental_ProviderModelPicker as ProviderModelPicker, type ExperimentalProviderModelPickerProps, experimental_PermissionModePicker as PermissionModePicker, type ExperimentalPermissionModePickerProps, experimental_Icon as Icon, experimental_ImageLightbox as ImageLightbox, experimental_VoiceInputTextarea as VoiceInputTextarea, useSdk } from '@get-bb/plugin-sdk/app';
 import type { Attachment, SendOptions } from './contract';
 import { Button } from './components/ui/button';
+import './composer.css';
 
 // Local previews for images uploaded in this session; after a reload the chip falls back to the file name.
 const previews = new Map<string, string>();
@@ -87,7 +88,7 @@ export function Composer({ label, value, onChange, attachments, onAttachments, p
   // Sending, even attachments alone with the text unchanged, also clears the attach error.
   const submit = (options?: SendOptions) => { if (!blocked) { setError(''); onSend(options); } };
   const pool = onPool && (() => { setError(''); onPool(); });
-  return <form ref={root} data-file-drop className={`group/promptbox relative w-full rounded-xl border border-border bg-background ${className} ${dragging ? 'ring-1 ring-ring' : ''}`} onSubmit={event => event.preventDefault()} onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.stopPropagation(); setDragging(true); } }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={event => { setDragging(false); if (!event.dataTransfer.files.length) return; event.preventDefault(); event.stopPropagation(); void attach(Array.from(event.dataTransfer.files)); }}>
+  return <form ref={root} data-file-drop data-composer-form className={`group/promptbox relative w-full rounded-xl border border-border bg-background ${className} ${dragging ? 'ring-1 ring-ring' : ''}`} onSubmit={event => event.preventDefault()} onDragOver={event => { if (event.dataTransfer.types.includes('Files')) { event.preventDefault(); event.stopPropagation(); setDragging(true); } }} onDragLeave={event => { if (!event.currentTarget.contains(event.relatedTarget as Node | null)) setDragging(false); }} onDrop={event => { setDragging(false); if (!event.dataTransfer.files.length) return; event.preventDefault(); event.stopPropagation(); void attach(Array.from(event.dataTransfer.files)); }}>
     {header}
     {(attachments.length > 0 || uploading > 0) && <ul aria-label="Attachments" className="flex flex-wrap gap-1.5 px-3.5 pt-3">
       {/* On touch the remove button grows to 40 px (touch.css), so the name keeps clear of it. */}
@@ -106,10 +107,12 @@ export function Composer({ label, value, onChange, attachments, onAttachments, p
       <RichEditor onHistory={onHistory} insertRef={insertText} editorRef={editor} menuAnchor={root} label={label} value={value} onChange={onChange} onSend={() => { if (poolFirst && pool && !editMode) { if (!pending && !uploading && !voiceActive) pool(); } else submit(); }} onCancel={editMode ? onCancel : undefined} onPasteFiles={files => void attach(files)} disabled={pending && !editableWhilePending} autoFocus={autoFocus} placeholder={placeholder} onBlur={onBlur} className="block w-full overflow-y-auto bg-transparent py-1.5 px-0 text-sm leading-relaxed outline-none" />
       <div data-composer-toolbar className="relative flex items-center justify-between gap-3">
         {/* bb's picker triggers carry 4px side padding, cramped next to their hover background here. */}
-        <div className="flex min-w-0 items-center gap-1 [&>button[aria-haspopup]]:px-2">
+        <div className="flex min-w-0 items-center gap-1">
           <Button type="button" size="icon" variant="ghost" className="-ml-2 size-8 shrink-0 text-muted-foreground hover:bg-transparent hover:text-foreground" aria-label="Attach files" disabled={!projectId || pending} onClick={() => picker.current?.click()}><Icon name="Paperclip" aria-hidden /></Button>
-          {modelPicker && <ProviderModelPicker {...modelPicker} />}
-          {permissionPicker && <PermissionModePicker {...permissionPicker} />}
+          {(modelPicker || permissionPicker) && <div data-composer-pickers className="flex min-w-0 items-center gap-1 [&>button[aria-haspopup]]:px-2">
+            {modelPicker && <ProviderModelPicker {...modelPicker} />}
+            {permissionPicker && <PermissionModePicker {...permissionPicker} />}
+          </div>}
         </div>
         <div className="flex shrink-0 items-center gap-3">
           <div data-composer-voice className={`group/voice h-8 [&>.relative]:h-full [&_.absolute]:bottom-0 [&_.absolute]:right-0 [&:has(button[aria-label='Transcribing_voice_input'])_.h-7]:opacity-[0.08] ${voiceActive ? 'absolute inset-x-0 bottom-0 z-10 bg-background' : 'relative w-8'}`}>{/* bb's voice input only spins its stop button while it transcribes; a label left of it says so plainly. */}<span aria-hidden data-voice-transcribing className="pointer-events-none absolute inset-x-0 bottom-0 z-[1] hidden h-8 items-center justify-end pr-11 text-xs text-muted-foreground max-md:pointer-coarse:h-10 max-md:pointer-coarse:pr-[52px] group-has-[button[aria-label='Transcribing_voice_input']]/voice:flex"><span className="animate-pulse">Transcribing…</span></span><VoiceInputTextarea aria-label="Voice input" rows={1} value="" onValueChange={transcript => insertText.current(transcript)} onVoiceInputActiveChange={active => { setVoiceActive(active); if (voiceThread) window.dispatchEvent(new CustomEvent(VOICE_BUSY, { detail: { threadId: voiceThread, active } })); }} disabled={pending && !editableWhilePending} className="absolute h-8 w-full opacity-0 pointer-events-none" tabIndex={-1} /></div>

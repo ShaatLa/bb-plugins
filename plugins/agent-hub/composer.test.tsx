@@ -5,7 +5,7 @@ import { useState } from 'react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanup, fireEvent, waitFor, within } from '@testing-library/react';
 import { renderSlot } from '@get-bb/plugin-sdk/testing/app';
-vi.mock('@get-bb/plugin-sdk/app', async importOriginal => ({ ...await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(), experimental_readPromptMentionClipboard: (element: Element) => element.getAttribute('data-test-kind') === 'project' ? { text: '@project:proj_one', mention: { kind: 'project', projectId: 'proj_one', label: 'Project One' } } : null, experimental_promptMentionClipboardAttributes: (_mention: any, text: string) => ({ 'data-prompt-mention': 'true', 'data-test-serialized': text }), experimental_VoiceInputTextarea: ({ onValueChange, onVoiceInputActiveChange, ...props }: any) => <><textarea {...props} onChange={event => onValueChange(event.target.value)} /><button onClick={() => onVoiceInputActiveChange(true)}>Start voice</button><button onClick={() => onVoiceInputActiveChange(false)}>Stop voice</button></> }));
+vi.mock('@get-bb/plugin-sdk/app', async importOriginal => ({ ...await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(), experimental_readPromptMentionClipboard: (element: Element) => element.getAttribute('data-test-kind') === 'project' ? { text: '@project:proj_one', mention: { kind: 'project', projectId: 'proj_one', label: 'Project One' } } : null, experimental_promptMentionClipboardAttributes: (_mention: any, text: string) => ({ 'data-prompt-mention': 'true', 'data-test-serialized': text }), experimental_ProviderModelPicker: () => <button type="button" aria-haspopup="dialog" aria-label="Model">Model</button>, experimental_PermissionModePicker: () => <button type="button" aria-haspopup="menu" aria-label="Permission mode">Auto</button>, experimental_VoiceInputTextarea: ({ onValueChange, onVoiceInputActiveChange, ...props }: any) => <><textarea {...props} onChange={event => onValueChange(event.target.value)} /><button onClick={() => onVoiceInputActiveChange(true)}>Start voice</button><button onClick={() => onVoiceInputActiveChange(false)}>Stop voice</button></> }));
 import { Composer } from './composer';
 import { ComposerThread } from './rich-editor';
 afterEach(cleanup);
@@ -35,6 +35,21 @@ it('keeps editor above toolbar across newlines and separates voice from Send', (
   expect(slot.container.querySelector('[data-composer-toolbar]')).toBe(toolbar);
   expect(toolbar.contains(attach)).toBe(true); expect(toolbar.contains(voice)).toBe(true); expect(toolbar.contains(send)).toBe(true);
   expect(slot.container.querySelector('[data-model-picker]')).toBeNull();
+});
+
+it('keeps the model and permission pickers in a row of their own that a phone can wrap, with every control named', () => {
+  const props = { label: 'Reply', value: '', onChange: () => {}, attachments: [], onAttachments: () => {}, projectId: 'proj_example', onSend: () => {} };
+  const slot = renderSlot({ component: Composer }, { ...props, modelPicker: {} as any, permissionPicker: {} as any });
+  const toolbar = slot.container.querySelector('[data-composer-toolbar]')!;
+  const pickers = toolbar.querySelector('[data-composer-pickers]')!;
+  expect(slot.container.querySelector('form')!.hasAttribute('data-composer-form')).toBe(true);
+  expect(toolbar.firstElementChild!.contains(pickers)).toBe(true);
+  expect(toolbar.contains(slot.getByRole('button', { name: 'Send' }))).toBe(true);
+  expect(pickers.contains(slot.getByRole('button', { name: 'Model' }))).toBe(true);
+  expect(pickers.contains(slot.getByRole('button', { name: 'Permission mode' }))).toBe(true);
+  expect(pickers.contains(slot.getByRole('button', { name: 'Attach files' }))).toBe(false);
+  slot.rerender(<Composer {...props} />);
+  expect(slot.container.querySelector('[data-composer-pickers]')).toBeNull();
 });
 
 const thread = { id: 'thr_one', projectId: 'proj_one', title: 'Fix login', displayTitle: 'Fix login' };

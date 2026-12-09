@@ -1,0 +1,9 @@
+/* The composer is a size container, so its toolbar follows the box it sits in, not the window: a desktop panel as narrow as a phone is fixed too. */
+[data-composer-form] { container: composer / inline-size; }
+
+/* Narrower than 25rem the pickers cannot sit beside Send: they take a row of their own under the attach, voice and Send row. */
+@container composer (width < 25rem) {
+  [data-composer-toolbar] { flex-wrap: wrap; row-gap: 0.25rem; }
+  [data-composer-toolbar] > :first-child { display: contents; }
+  [data-composer-pickers] { order: 1; flex: 1 0 100%; }
+}
