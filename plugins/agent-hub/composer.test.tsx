@@ -382,6 +382,17 @@ it('keeps bb\'s voice button in the toolbar row: its wrapper fills the toolbar h
   const { slot } = editor();
   expect(slot.container.querySelector('[data-composer-toolbar] [data-composer-voice]')!.className).toContain('[&>.relative]:h-full');
 });
+it('lays the recording controls over the first toolbar row, where Send and its menu sit, not over a wrapped picker row', () => {
+  const { slot } = editor();
+  const voice = () => slot.container.querySelector('[data-composer-toolbar] [data-composer-voice]')!;
+  expect(voice().className).toContain('relative w-8');
+  fireEvent.click(slot.getByRole('button', { name: 'Start voice' }));
+  expect(voice().className).toContain('absolute inset-x-0 top-0');
+  expect(voice().className).not.toContain('bottom-0 z-10');
+  expect(voice().closest('[data-composer-toolbar]')!.contains(slot.getByRole('button', { name: 'Send' }))).toBe(true);
+  fireEvent.click(slot.getByRole('button', { name: 'Stop voice' }));
+  expect(voice().className).toContain('relative w-8');
+});
 it('lines the attach icon up with the text above it and gives it no background', () => {
   const { slot } = editor();
   expect(slot.getByRole('button', { name: 'Attach files' }).className.split(' ')).toEqual(expect.arrayContaining(['-ml-2', 'hover:bg-transparent']));
