@@ -3466,3 +3466,89 @@ it("reads the home probe without creating anything and without going through a l
   expect(await exists(join(w.repo, "out", "x.txt"))).toBe(false); expect(await w.log()).not.toMatch(/^file (read|remove) /m);
   expect((await readdir(join(bb, "returns.real"))).length).toBe(1); // the result folder is where it was
 }, 60000);
+
+// --- Generated identifiers stay finite when the launcher ignores SIGPIPE ---
+// A launcher that ignores SIGPIPE hands that to everything below it. A reader that has already exited then no longer stops its writer, so an
+// unbounded `tr </dev/urandom | head` keeps filtering random bytes (on BSD-derived tools) and the wrapper never gets its identifier.
+// Each scenario starts the wrapper in a fixture group of its own with SIGPIPE set to ignore before exec, and a command that exits at once
+// without reading its input; the helper waits a bounded time for the group to empty and checks it through groupAlive/ownedBy before any reap.
+const pipeIgnored = (args: string[]) => ["-c", 'trap "" PIPE; exec sh "$@"', "pipe-ignored", ...args];
+async function runPipeIgnored(args: string[], { cwd, env, timeout = 25_000 }: { cwd?: string; env?: NodeJS.ProcessEnv; timeout?: number }) {
+  const child = launch(pipeIgnored(args), { cwd, env, stdio: ["ignore", "pipe", "pipe"] });
+  const pgid = child.pid!;
+  let stdout = "", stderr = "";
+  child.stdout!.setEncoding("utf8").on("data", d => { stdout += d; }); child.stderr!.setEncoding("utf8").on("data", d => { stderr += d; });
+  const exit = new Promise<number | null>(resolve => child.once("exit", code => resolve(code)));
+  try {
+    const status = await within(exit, timeout);
+    let leftover = false;
+    if (status !== undefined) {
+      for (const end = Date.now() + 5000; groupAlive(pgid) && Date.now() < end;) await sleep(20);
+      leftover = groupAlive(pgid) || (await ownedBy([child])).mine.size > 0;
+    }
+    return { status, timedOut: status === undefined, leftover, child, pgid, stdout, stderr };
+  } finally { await reap([child]); }
+}
+const SHOWS_IGNORE = `echo "pipe=$(perl -e 'print $SIG{PIPE}')"; exit 0`;
+const resyncEnv = () => ({ CLOCK_CONFIG: clockConfig(), RESYNC_CONFIG: resyncConfig(), CLOCK_RESULT: clockResult("clock-range 62000 64000"), CLOCK_RESULT2: clockResult("clock-range -1000 1000"),
+  IDENT_RESULT: clockResult(`colima-vm default ${MID}`), STEP_RESULT: exitWith(0) });
+const pipeScenarios: [string, string[], () => Record<string, string>, boolean][] = [
+  ["a local run", ["--local", "--local-reason", "canvas-replay"], () => ({}), false],
+  ["a remote run", [], () => ({}), true],
+  ["a remote run behind the Docker clock check", ["--check-docker-clock"], () => ({ CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range -1000 1000") }), true],
+  ["a remote run behind the Docker clock resync", ["--check-docker-clock"], resyncEnv, true],
+];
+it.each(pipeScenarios)("%s exits promptly and leaves nothing behind when SIGPIPE is ignored, with every identifier in its alphabet and length", async (_name, options, extra, remote) => {
+  const w = await world();
+  const r = await runPipeIgnored(w.args(SHOWS_IGNORE, options), { cwd: w.repo, env: w.env(extra()) });
+  expect(r.timedOut, r.stderr).toBe(false);
+  expect(r.status, r.stderr).toBe(0);
+  expect(r.stdout).toBe("pipe=IGNORE\n"); // the fixture really ran the command with SIGPIPE ignored
+  expect(r.leftover).toBe(false);
+  const log = await w.log();
+  const ids = log.split("\n").filter(l => l.startsWith("terminal run ")).map(l => /--id (\S+)/.exec(l)?.[1]);
+  if (remote) {
+    expect(ids.length).toBeGreaterThanOrEqual(options.length ? 3 : 2);
+    expect(log).toMatch(/ [2-9a-km-np-z]{24} /); // the attempt nonce
+    expect(log).toMatch(/ @bb-slots-input-[a-z0-9]{16}@ /);
+  }
+  for (const id of ids) expect(id).toMatch(/^term_[2-9a-km-np-z]{10}$/);
+}, 60_000); // the helper may wait 25 s for the exit and 5 s for the group to drain: 30 s more for setup, the assertions and the reap
+const tokenFunction = async () => (await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8")).match(/^random_token\(\) \{\n[\s\S]*?\n\}\n/m)![0];
+it("prints exactly the requested length from the requested alphabet, with SIGPIPE ignored", async () => {
+  const fn = await tokenFunction();
+  const script = `${fn}for i in 1 2 3 4 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20; do random_token 23456789abcdefghijkmnpqrstuvwxyz 24; echo; random_token a-z0-9 16; echo; done`;
+  const r = await runPipeIgnored(["-c", script], { env: process.env, timeout: 15_000 });
+  expect(r.timedOut).toBe(false); expect(r.status, r.stderr).toBe(0); expect(r.leftover).toBe(false); expect(r.stderr).toBe("");
+  const lines = r.stdout.split("\n").slice(0, -1);
+  expect(lines).toHaveLength(40);
+  lines.forEach((line, i) => expect(line).toMatch(i % 2 === 0 ? /^[2-9a-km-np-z]{24}$/ : /^[a-z0-9]{16}$/));
+  expect(new Set(lines).size).toBe(40); // not a constant
+}, 50_000); // inner waits 15 s + 5 s, and 30 s of room
+it("reads at most 1024 bytes per attempt, tries twice, then fails with a message and prints nothing", async () => {
+  const fn = await tokenFunction(), dir = await mkdtemp(join(tmpdir(), "slots-token-")); dirs.push(dir);
+  const real = spawnSync("sh", ["-c", "command -v head"], { encoding: "utf8" }).stdout.trim();
+  // The shim logs each call as made and, for the entropy read, returns zero bytes instead of random ones: none of them is in the alphabet below,
+  // so both attempts are short whatever /dev/urandom would have said. Other calls (the truncation of the filtered text) reach the real head.
+  await writeFile(join(dir, "head"), `#!/bin/sh\nprintf '%s\\n' "$*" >> "$HEAD_LOG"\ncase "$*" in */dev/urandom) set -- "$1" "$2" /dev/zero ;; esac\nexec "${real}" "$@"\n`); await chmod(join(dir, "head"), 0o755);
+  const r = await runPipeIgnored(["-c", `${fn}out=$(random_token '@' 12); echo "status=$? out=[$out]"`], { env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HEAD_LOG: join(dir, "log") }, timeout: 15_000 });
+  expect(r.timedOut).toBe(false); expect(r.leftover).toBe(false);
+  expect(r.stdout).toBe("status=1 out=[]\n");
+  expect(r.stderr).toContain("could not read 12 random characters");
+  const calls = (await readFile(join(dir, "log"), "utf8")).split("\n").filter(l => l.includes("/dev/urandom"));
+  expect(calls).toEqual(["-c 1024 /dev/urandom", "-c 1024 /dev/urandom"]);
+}, 50_000); // inner waits 15 s + 5 s, and 30 s of room
+// The negative control: the wrapper with the 0.35.1 generator (an unbounded `tr -dc <alphabet> </dev/urandom | head -c <length>`) put back in place of
+// random_token hangs under the same scenario. Only tools whose `tr` keeps writing to a closed pipe show it (BSD, macOS); elsewhere `tr` stops by itself.
+it.skipIf(process.platform !== "darwin")("the previous unbounded generator hangs under the same scenario, and its group is gone after the reap", async () => {
+  const w = await world();
+  const source = await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8");
+  const previous = source.replace(/^random_token\(\) \{\n[\s\S]*?\n\}\n/m, 'random_token() { LC_ALL=C tr -dc "$1" </dev/urandom | head -c "$2"; }\n');
+  expect(previous).not.toBe(source); expect(previous).not.toContain("head -c 1024");
+  const copy = join(w.dir, "slots-run-previous.sh"); await writeFile(copy, previous); await chmod(copy, 0o755);
+  const [, ...rest] = w.args(SHOWS_IGNORE, ["--local", "--local-reason", "canvas-replay"]);
+  const r = await runPipeIgnored([copy, ...rest], { cwd: w.repo, env: w.env(), timeout: 4000 });
+  expect(r.timedOut).toBe(true); // the reap in the helper's finally has already run
+  expect(groupAlive(r.pgid)).toBe(false);
+  expect((await ownedBy([r.child])).mine.size).toBe(0);
+}, 30_000); // inner wait 4 s, the reap at most 3 s, setup and checks: well inside

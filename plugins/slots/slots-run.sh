@@ -47,6 +47,21 @@ finish_use() {
 }
 # Wall-clock seconds, so a wrapper that slept or was stopped sees the real elapsed time. SLOTS_RUN_TEST_CLOCK names a file holding the time.
 now() { if [ -n "${SLOTS_RUN_TEST_CLOCK:-}" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; else date +%s; fi; }
+# random_token <alphabet> <length>: prints <length> random characters of <alphabet> (tr's own syntax), never fewer. Every attempt reads at most 1024
+# bytes of /dev/urandom through `head -c`, so the source is finite and nothing keeps reading when the reader is gone, as it would under an ignored
+# SIGPIPE inherited from a launcher. Filtering keeps the characters uniform. A second attempt follows a short result (the alphabets are 32 and 36 of
+# 256 values, so one is a matter of chance), then status 1 and a message on stderr: no short or empty identifier is ever printed.
+random_token() {
+  rt_try=0
+  while [ "$rt_try" -lt 2 ]; do
+    rt_try=$((rt_try + 1))
+    rt_all=$(head -c 1024 /dev/urandom 2>/dev/null | LC_ALL=C tr -dc "$1" 2>/dev/null)
+    rt_out=$(printf %s "$rt_all" | head -c "$2" 2>/dev/null)
+    if [ "${#rt_out}" -eq "$2" ]; then printf %s "$rt_out"; return 0; fi
+  done
+  echo "slots-run: could not read $2 random characters from /dev/urandom" >&2
+  return 1
+}
 # bounded <deadline> <command...>: run a command (its stdin, stdout and stderr as the caller set them), killing it at that wall-clock time, in seconds
 # since the epoch (status 124). The deadline is absolute and is tested before the command is started: a wrapper that was stopped between the moment its
 # caller worked the deadline out and this call never starts the command late, and never gets more time than the caller meant.
@@ -1706,7 +1721,8 @@ clock_rpc() {
 }
 # Runs a short command on $host; prints "exit <code>" and then its output, or "unknown" when bb reports no exit code.
 clock_remote() {
-  cterm=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  cterm=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 10) || { echo unknown; return 0; }
+  cterm=term_$cterm
   bb terminal run --machine "$host" --id "$cterm" --timeout 60s --max-output-bytes 4096 --json -- "$@" >"$dir/clock-remote" 2>/dev/null
   bb terminal close "$cterm" >/dev/null 2>&1
   node -e 'try { const t = JSON.parse(require("node:fs").readFileSync(process.argv[1], "utf8"));
@@ -1818,7 +1834,8 @@ check_docker_clock() {
     return 1
   fi
   [ -z "$interrupted" ] || return 1
-  clock_term=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  if ! clock_term=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 10); then clock_reason="unknown: could not make a terminal id"; return 1; fi
+  clock_term=term_$clock_term
   clock_probe=$(cat <<'CLOCK_PROBE'
 use strict;
 use warnings;
@@ -1978,7 +1995,8 @@ terminal_command_fits() {
 
 # The absolute home folder of the machine's user (bb file paths must be absolute); also makes the folder the runner keeps results in.
 remote_home() {
-  hterm=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  hterm=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 10) || return 1
+  hterm=term_$hterm
   # The probe only reads: it creates nothing and goes through no link. The lines are the home folder, the time on that machine (the clock the runner
   # stamps the end of its run with), that stamp read from the summary of this attempt (empty when there is none), and whether ~/.bb-slots, its
   # results folder, the result folder of this attempt or its work folder is a link (linked or clean). The return deadline is worked out from the
@@ -2009,7 +2027,8 @@ remote_prepare() {
   here=$(pwd -P)
   case $here in "$root") rel=. ;; "$root"/*) rel=${here#"$root"/} ;; *) rel=. ;; esac
   key=$(printf %s "$root" | shasum | cut -c1-16)
-  term=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  if ! term=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 10); then retry=1; return 69; fi
+  term=term_$term
   # Deleted tracked files are left out; the mirror drops them through its manifest.
   if [ -n "$gitmode" ]; then
     key=$key-git
@@ -2129,7 +2148,7 @@ remote_exec() {
     if [ -n "$interrupted" ]; then return 130; fi
     echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
-  nonce=$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 24)
+  if ! nonce=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 24); then remove_git_upload; setup_step=${setup_step:-upload}; retry=1; return 69; fi
   name=$(bb machine show --json "$host" 2>/dev/null | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{process.stdout.write(JSON.parse(s).name||"")}catch{}})' 2>/dev/null)
   echo "slots-run: running on ${name:-$host}" >&2
   iuse= ilease=
@@ -2260,7 +2279,8 @@ if [ -f "$dir/include-args" ]; then
 fi
 # --input: validate the declared files before acquire. Off, or refused for any reason, leaves the run to the ordinary outside-path rule with its arguments unchanged.
 input_enabled= input_refused= input_matched= input_plan= input_files= input_bytes= input_classes= input_file=
-input_token=@bb-slots-input-$(LC_ALL=C tr -dc a-z0-9 </dev/urandom | head -c 16)@
+input_token=$(random_token a-z0-9 16) || exit 70
+input_token=@bb-slots-input-$input_token@
 input_state() { sed -n "s/^$1=//p" "$dir/input-state"; }
 if [ -f "$dir/input-args" ]; then
   if [ "$pool" != heavy ] || [ -z "$gitmode" ] || ! git rev-parse --show-toplevel >/dev/null 2>&1; then
