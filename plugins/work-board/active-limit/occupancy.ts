@@ -5,6 +5,7 @@ import { workerAttachmentSql } from "../activity/qualification";
 import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { errorMessage } from "../shared/errors";
+import { closeIncompleteAttempts } from "./gate-store";
 import { getLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -91,6 +92,9 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   const reserved = idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId), (row) => row.task_id);
   // Spawn Gate's unresolved attempts hold the slot they were admitted under, in the tracker they were admitted in: by the snapshot, not by where the card is now.
   const gateHeld = new Map(db.prepare<[string], { task_id: string; task_key: string }>("SELECT task_id, task_key FROM active_card_gate_attempts WHERE project_id=? AND state IN ('reserved','unknown','attachment_pending') AND slot<>'exempt'").all(projectId).map((row) => [row.task_id, row.task_key] as const));
+  // An attempt an owner-approved close has released in Work Board whose completion row is not written yet still holds the slot it was admitted under (Spawn Gate's side may still be
+  // open). It is keyed by card like every holder, so a card that holds a slot some other way is counted once.
+  for (const closed of closeIncompleteAttempts(db, projectId)) if (closed.slot !== "exempt") gateHeld.set(closed.taskId, closed.taskKey);
   // `ignoreLaunchId`: the start row a Spawn Gate attempt is being admitted for. It is that attempt's own pre-reserve record, not a slot already held.
   // A row with no launch id (one a legacy start left) is never the row being ignored.
   const inFlight = idSet(db.prepare<[string, string | null, string | null, string], { task_id: string }>(

@@ -138,7 +138,7 @@ describe("bb work-board CLI", () => {
     await plugin(bb);
 
     expect(stdout(await harness.runCli(["--help"]))).toContain(
-      "bb work-board seed-demo          Create sample folders, projects, labels, tasks, and comments",
+      "bb work-board seed-demo            Create sample folders, projects, labels, tasks, and comments",
     );
     await expect(harness.runCli(["seed-demo"])).resolves.toMatchObject({
       exitCode: 1,
@@ -1915,7 +1915,7 @@ describe("bb work-board CLI", () => {
     );
 
     expect(stdout(await harness.runCli(["--help"]))).toContain(
-      "bb work-board detach             Detach an agent thread from a task",
+      "bb work-board detach               Detach an agent thread from a task",
     );
 
     stdout(
@@ -2759,7 +2759,7 @@ describe("bb work-board CLI", () => {
 
     const top = await harness.runCli(["--help"]);
     expect(top).toMatchObject({ exitCode: 0, stderr: "" });
-    expect(top.stdout).toContain("bb work-board list               List and filter");
+    expect(top.stdout).toContain("bb work-board list                 List and filter");
 
     const statusHelp = stdout(await harness.runCli(["status", "--help"]));
     expect(statusHelp).toContain("Plugin health only");

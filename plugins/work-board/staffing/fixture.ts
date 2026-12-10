@@ -36,6 +36,8 @@ export function fixture() {
     gateInstalled: true,
     /** Only the start methods are missing (an older Spawn Gate). */
     startUnsupported: false,
+    /** A method the staffing fixture does not itself fake (another plugin's peer call): an answer, or `undefined` to leave it to the fixture. */
+    peer: undefined as ((args: { pluginId: string; method: string; input: unknown }) => Promise<unknown> | unknown) | undefined,
     /** Calls the fake Spawn Gate saw, in order: method and attempt id. */
     calls: [] as { method: string; attemptId: string }[],
     claims: [] as { attemptId: string; status: string; reasonCode?: string }[],
@@ -57,6 +59,8 @@ export function fixture() {
   } as SpawnOutcome);
   harness.sdk.stub("plugins.callRpc", async (args: { pluginId: string; method: string; input: { attemptId?: string }; outputSchema: { parse: (value: unknown) => unknown } }) => {
     const parse = (value: unknown) => args.outputSchema.parse(value);
+    const peered = await world.peer?.(args);
+    if (peered !== undefined) return peered;
     if (args.pluginId === "tokenomos") {
       if (world.tokenomosFail) throw rpcError("handler_error", "tokenomos down");
       if (args.method === "limits.get") return parse({ accounts: [{ providerId: "codex", status: "ok", windows: [{ id: "week", kind: "weekly", usedPercent: 40, elapsedShare: 0.5, pace: 0.8, forecastPercent: 80, room: true }] }] });

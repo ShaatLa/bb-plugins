@@ -92,6 +92,7 @@ import { queueCliCommands } from "../queue/cli";
 import { describeAgent } from "../schedule/store";
 import { formatStartTime, joinArgs } from "../schedule/when";
 import { staffingCliCommands } from "../staffing/cli";
+import { operatorCloseCliCommands } from "../active-limit/resolution/cli";
 import { launchFromOptions, scheduleCliCommands, startSummary, actorOf as scheduleActor } from "../schedule/cli";
 import { LITERAL_TEXT_FIELDS } from "../checks/config";
 import { planCommands } from "./plan";
@@ -1079,6 +1080,7 @@ export function registerTasksCli(
           readText: async (ctx, file) => (await readTextOption(bb, ctx, undefined, undefined, file)) ?? "",
         }),
         ...staffingCliCommands({ domain, group: groupCommand, guard, task: (address) => resolveTask(domain, address) }),
+        ...operatorCloseCliCommands({ bb, group: groupCommand, guard }),
         ...queueCliCommands({ domain, group: groupCommand, guard, task: (address) => resolveTask(domain, address), project: (address) => resolveProject(domain, address), fail: (message) => new CliError(message) }),
         ...checksCliCommands(bb, { group: groupCommand, guard, project: (ctx, address) => requiredProject(domain, ctx, address) }),
         storage: groupCommand("storage", "Inspect and maintain plugin-owned storage", [["status", "Show disk usage and unreachable files"], ["clean", "Remove orphan files older than 24h and unreachable cache rows"], ["optimize", "Also share identical blobs and compact SQLite (may take time)"]]),

@@ -11,13 +11,15 @@ import { gateCapabilitySchema, GATE_PLUGIN, type GateHeld, type GateHoldCode, ty
 import { isClosedStatus } from "../shared/workflow-policy";
 import { inspectAdmission, readFactsIfLimited } from "./admission";
 import { computeOccupancy } from "./occupancy";
-import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
-import { getLimit, openReservationOf, recordAudit } from "./store";
+import { getAttempt, getAttemptByLaunch, insertAttempt, isUnresolved, localLaunchBlocking, openGateAttemptOf, sameBinding, transition, type GateAttempt } from "./gate-store";
+import { getLimit, recordAudit } from "./store";
+import { approvedStop, closeReleaseOf } from "./resolution/approved-stop";
+import { closePairOfAttempt, grantRowExists, readGrantRecord } from "./resolution/grant";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 type Caller = ExperimentalPluginRpcHandlerContext["experimental_caller"];
 type Reserve = { attemptId: string; taskId: string; bbProjectId: string; parentThreadId: string; role: string; workBoardLaunchId?: string | undefined };
-type Settle = { attemptId: string; reservationId: string; outcome: "no_start" | "unknown" | "child_confirmed" | "child_stopped"; threadId?: string | undefined };
+type Settle = { attemptId: string; reservationId: string; outcome: "no_start" | "unknown" | "child_confirmed" | "child_stopped"; threadId?: string | undefined; operatorClose?: true | undefined };
 
 type Task = NonNullable<ReturnType<TasksApiStore["tasks"]["getTask"]>>;
 type Project = NonNullable<ReturnType<TasksApiStore["tasks"]["getProject"]>>;
@@ -60,6 +62,7 @@ type Scoped = { held: GateHeld; task?: undefined; project?: undefined } | { held
 export function gateService(bb: BbPluginApi, store: TasksApiStore) {
   const db: Database = bb.storage.database();
   const tell = (taskId: string, projectId: string) => { publishTasksChanged(bb, taskId, projectId); publishProjectsChanged(bb, projectId); };
+  const approvedStopOf = approvedStop(bb, store);
 
   /** The card, its tracker and the bb project the tracker is linked to, from Work Board's own records. A held answer names what is wrong. */
   function scopeOf(taskId: string, bbProjectId: string): Scoped {
@@ -93,16 +96,6 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
 
   function replay(existing: GateAttempt, input: Reserve): GateReceipt | GateHeld {
     return sameBinding(existing, input) ? receiptOf(existing) : held("attempt_conflict", "That attempt id was admitted under a different request.", false);
-  }
-
-  /** A start of this card already in flight in Work Board's own stores (other than the launch this attempt was made for) blocks a new attempt. */
-  function localLaunchBlocking(taskId: string, launchId: string | undefined): string | null {
-    const reservation = openReservationOf(db, taskId);
-    if (reservation) return `a Work Board launch of this card is ${reservation.state}`;
-    const start = db.prepare<[string, string | null, string | null], { state: string }>("SELECT state FROM scheduled_starts WHERE task_id=? AND state IN ('launching','unknown') AND (? IS NULL OR launch_id IS NOT ?) LIMIT 1").get(taskId, launchId ?? null, launchId ?? null);
-    if (start) return `a Work Board start of this card is ${start.state}`;
-    const queued = db.prepare<[string], { state: string }>("SELECT state FROM queue_starts WHERE task_id=? AND state IN ('sending','unknown') LIMIT 1").get(taskId);
-    return queued ? `a Work Board queue start of this card is ${queued.state}` : null;
   }
 
   /** On first acquisition the launch id must name the stored launching row of exactly this project, card and parent: another launch never borrows it. */
@@ -157,7 +150,7 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
         const mismatch = correlationHeld(input, projectId);
         if (mismatch) return { answer: mismatch };
         const open = openGateAttemptOf(db, input.taskId);
-        const blocking = open ? `a Spawn Gate launch of this card is ${open.state}` : localLaunchBlocking(input.taskId, input.workBoardLaunchId);
+        const blocking = open ? `a Spawn Gate launch of this card is ${open.state}` : localLaunchBlocking(db, input.taskId, input.workBoardLaunchId);
         if (blocking) return { answer: held("project_active_card_launch_unresolved", `${blocking}, so a new launch was not admitted.`, false) };
         const { limit, revision } = getLimit(db, projectId);
         if (limit === null) return { answer: { status: "off", attemptId: input.attemptId, taskId: input.taskId, workBoardProjectId: projectId, bbProjectId: input.bbProjectId, revision } };
@@ -185,6 +178,20 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       if (attempt.reservationId !== input.reservationId) return held("attempt_conflict", "That reservation belongs to a different attempt.", false);
       // A no-start has no session: refused whatever state the attempt is in, before any terminal replay.
       if (input.outcome === "no_start" && input.threadId !== undefined) return held("attempt_conflict", "A no-start has no session.", false);
+      // The tagged settlement of an owner-approved close never falls through to an ordinary path, terminal replay included: it is answered only by the serialized approved path, which
+      // proves the release by this close's own unique marker and its matching claim, or writes the release and the marker together.
+      if (input.operatorClose === true && input.outcome === "child_stopped" && input.threadId !== undefined) {
+        const approved = await approvedStopOf(attempt, input.threadId);
+        if (approved.kind === "released") { tell(attempt.taskId, attempt.projectId); return receiptOf(getAttempt(db, attempt.attemptId)!); }
+        if (approved.kind === "settled") return receiptOf(getAttempt(db, attempt.attemptId)!);
+        // The brand marks a refusal of the approved close that came after every earlier callback of this attempt had finished, and only when the stored row, read again now, shows that
+        // none of them released it: a release already committed is answered as the stored release, and a row that cannot be read exactly is never branded.
+        const stored = closeReleaseOf(db, attempt.attemptId, input.threadId);
+        if (stored === "released") return receiptOf(getAttempt(db, attempt.attemptId)!);
+        if (stored === "unproven" || approved.kind === "unproven") return held("scope_mismatch", `${approved.message}; nothing is proven about an earlier release, so the slot stays held and the same report can be sent again.`, true);
+        if (approved.kind === "wait") return held("scope_mismatch", `close_refused: ${approved.message}`, true);
+        return held("attempt_conflict", `close_refused: ${approved.message}`, false);
+      }
       if (!isUnresolved(attempt.state)) {
         // A terminal attempt answers every later report with its stored receipt; only a contradicting outcome is a conflict.
         const settledBy = attempt.state === "attached" ? input.outcome === "child_confirmed" && input.threadId === attempt.threadId : input.outcome === "no_start" ? attempt.outcomeCause === "no_start" : input.outcome === "child_stopped" && input.threadId === attempt.threadId && attempt.outcomeCause === "child_stopped";
@@ -193,6 +200,16 @@ export function gateService(bb: BbPluginApi, store: TasksApiStore) {
       const need = (what: string) => held("attempt_conflict", what, false);
       if (input.outcome === "no_start") {
         if (attempt.threadId) return need("A verified child cannot become no_start.");
+        // An attempt of the owner-approved grant has a known historical child in Work Board's own records: a childless no-start would say nothing ever started. Only a settlement that
+        // names the child (bound, host-confirmed, or the owner-approved close) can end it; this holds with or without a parked claim.
+        const approved = readGrantRecord(bb);
+        // A grant row that exists but cannot be read exactly (corrupt, partial, contradictory, another pin) fails closed: no childless no-start can be told apart from a grant attempt's, so every one
+        // is held, retryable and unbranded, and nothing is written. The ordinary no-start resumes as soon as the grant reads exactly. With no grant row at all the ordinary rules stand.
+        if (!approved.ok && grantRowExists(db)) {
+          bb.log.warn(`A childless no-start was held because the installed owner-approved close cannot be read exactly: ${approved.reason}`);
+          return held("scope_mismatch", `Work Board cannot read the installed owner-approved close exactly (${approved.reason}), so it cannot tell whether this attempt has a historical child; the no-start is held and can be sent again once it reads.`, true);
+        }
+        if (approved.ok && closePairOfAttempt(approved.grant, attempt.attemptId)) return need("Work Board's owner-approved grant records a historical child for this attempt, so a childless no-start would falsify it; settle it with the child.");
         const done = store.transaction(() => {
           const fresh = getAttempt(db, attempt.attemptId)!;
           if (fresh.threadId || !transition(db, attempt.attemptId, ["reserved", "unknown", "attachment_pending"], "released", { outcomeCause: "no_start", expectThread: null })) return false;
