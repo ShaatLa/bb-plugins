@@ -1,5 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { expect, it, vi } from "vitest";
+import { boundWaitDecision } from "../shared/wait-reason";
+import { hostAccepts } from "./host-wait-contract";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerLifecycle } from "../lifecycle";
 import { setPauseMode, startManualPause } from "../pause/store";
@@ -7,6 +9,12 @@ import { notifyThread } from "../steer";
 import { goLive, setup } from "./fixtures";
 import { registerDispatchGate } from "./dispatch-gate";
 import { syncCapacityWaits } from "./capacity-wait";
+
+// Every decision of the real hook must leave through the one boundary; the spy runs the real function.
+vi.mock("../shared/wait-reason", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../shared/wait-reason")>();
+  return { ...actual, boundWaitDecision: vi.fn(actual.boundWaitDecision) };
+});
 
 type Fixture = ReturnType<typeof setup>;
 const THREAD = "thr_example";
@@ -318,6 +326,48 @@ it("holds an attempt carrying a reminder when the gate cannot read its database,
     expect(await g.queued([g.rowOf(user)])).toEqual({ action: "proceed" });
     expect(await g.inline("hello", null)).toEqual({ action: "proceed" });
   } finally { prepare.mockRestore(); }
+  await f.dispose();
+});
+
+it("answers the reminder fallback of a failing gate through the same boundary, and the host accepts it", async () => {
+  const f = setup();
+  const { row } = await reminded(f);
+  const g = gate(f);
+  const user = g.user();
+  const bound = vi.mocked(boundWaitDecision);
+  const prepare = vi.spyOn(f.db, "prepare").mockImplementation(() => { throw new Error("database is locked"); });
+  try {
+    bound.mockClear();
+    const inlineAnswer = await g.inline(row.content[0]!.text, row.originPluginId);
+    const queuedAnswer = await g.queued([g.rowOf(row), g.rowOf(user)]);
+    for (const answer of [inlineAnswer, queuedAnswer]) {
+      expect(answer).toMatchObject(wait("Work Board cannot check a reminder"));
+      expect(hostAccepts(answer).success).toBe(true);
+      expect(bound).toHaveBeenCalledWith(expect.objectContaining({ action: "wait", reason: "Work Board cannot check a reminder" }));
+    }
+    expect(bound).toHaveBeenCalledTimes(2);
+    // An answer that is not a wait passes the same boundary and stays valid.
+    bound.mockClear();
+    const through = await g.queued([g.rowOf(user)]);
+    expect(through).toEqual({ action: "proceed" });
+    expect(hostAccepts(through).success).toBe(true);
+    expect(bound).toHaveBeenCalledTimes(1);
+  } finally { prepare.mockRestore(); }
+  await f.dispose();
+});
+
+it("never lets a wait out that the host would drop, from any path of the real hook", async () => {
+  const f = setup();
+  const { row } = await reminded(f);
+  const g = gate(f);
+  const bound = vi.mocked(boundWaitDecision);
+  // A bounded decision is what the host takes; an unbounded one (the shape of the old failure) is what the boundary exists to stop.
+  expect(hostAccepts({ action: "wait", reason: "x".repeat(201), sendAt: Date.now() }).success).toBe(false);
+  expect(hostAccepts(boundWaitDecision({ action: "wait", reason: "x".repeat(5_000), sendAt: Date.now() })).success).toBe(true);
+  bound.mockClear();
+  const answers = [await g.queued([g.rowOf(row)]), await g.inline("hello", null), await g.queued([g.rowOf(g.user())])];
+  expect(bound).toHaveBeenCalledTimes(3);
+  for (const answer of answers) expect(hostAccepts(answer).success).toBe(true);
   await f.dispose();
 });
 

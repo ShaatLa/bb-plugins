@@ -7,6 +7,7 @@ import { errorMessage } from "../shared/errors";
 import { endPauses } from "../pause/store";
 import { EXECUTOR_MARKER_PREFIX, isExecutorReminderText } from "../steer";
 import { isClosedStatus } from "../shared/workflow-policy";
+import { boundWaitDecision } from "../shared/wait-reason";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 import { registerRecoveryWait } from "./recovery-wait";
@@ -262,7 +263,7 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       const held = hold as TurnHold | null;
       if (held) {
         recordAudit(db, { projectId: held.projectId, taskKey: held.keys.join(", "), path: "turn start", actor: ctx.thread.id, outcome: "held", occupancy: held.occupied, limit: held.limit,
-          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; the message and the pause stay until a slot frees`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}` });
+          cause: `a turn on ${ctx.thread.id} would return ${held.keys.join(", ")} to the count; the message and the pause stay until a slot frees or the owner writes directly`, dedupe: `${held.keys.join(",")}:${held.occupied}:${held.limit}` });
         return { action: "wait", reason: turnHoldText(held), sendAt: Date.now() + 30_000 };
       }
     }
@@ -272,7 +273,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
     return { action: "proceed" };
   }
 
-  bb.experimental_hooks.on("message.dispatch", async (ctx) => {
+  /** The gate's answer, and the fallback answer when it throws: a hook must always answer. Every wait it returns, from either path, is bounded by the one caller below. */
+  async function answer(ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> {
     try {
       return await decide(ctx);
     } catch (error) {
@@ -290,5 +292,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       try { limited = ctx.attempt === "start-turn" && turnProjects(db, ctx.thread.id, markedCards(db, ctx.thread.id, ctx.queuedMessages.map((row) => ({ id: row.id, createdAt: row.createdAt })))).length > 0; } catch { /* the database is unreadable: nothing says the thread is limited */ }
       return limited ? { action: "wait", reason: "Work Board cannot check the project's active-card capacity", sendAt: Date.now() + 30_000 } : { action: "proceed" };
     }
-  });
+  }
+
+  // The only place a decision leaves the gate: a wait reason the host would drop (and fail the message with it) never gets out, whichever path produced it.
+  bb.experimental_hooks.on("message.dispatch", async (ctx) => boundWaitDecision(await answer(ctx)));
 }

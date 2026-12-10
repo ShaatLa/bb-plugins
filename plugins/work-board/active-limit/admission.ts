@@ -1,4 +1,5 @@
 import { PluginCliError, type BbPluginApi } from "@get-bb/plugin-sdk";
+import { clampWaitReason, WAIT_REASON_MAX_LENGTH } from "../shared/wait-reason";
 import type { TasksApiStore } from "../api";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import { workerAttachmentSql } from "../activity/qualification";
@@ -305,8 +306,29 @@ export function claimTurnCards(db: Database, threadId: string, dispatchKey: stri
   }
 }
 
-/** The text a held turn shows. The message and the pause stay; the same attempt is judged again when it is retried. */
-export const turnHoldText = (hold: TurnHold) => `${LIMIT_CODE}: ${hold.keys.join(", ")} would take a new active-card slot and ${hold.occupied} of ${hold.limit} are in use in this project. The message stays queued and the card stays paused until a slot frees or the owner writes directly`;
+/**
+ * The text a held turn shows as its wait reason. The host accepts at most `WAIT_REASON_MAX_LENGTH` UTF-16 code units and drops a longer reason (the message then fails instead of waiting), so the
+ * text is a fixed short sentence plus as many leading card keys as fit with a " +N" for the rest. The list is read forward, once, only as far as the budget reaches, so its size does not matter,
+ * and the reason is built once from the keys chosen. The audit row of the hold carries the whole explanation and every key. The message and the pause stay; the same attempt is judged again when it
+ * is retried.
+ */
+export const turnHoldText = (hold: TurnHold) => {
+  const total = hold.keys.length;
+  const countOf = (n: number) => `${n} card${n === 1 ? "" : "s"}`;
+  const sentence = (cards: string) => `${LIMIT_CODE}: ${cards} would take a new slot; ${hold.occupied} of ${hold.limit} in use. The message stays queued, the card stays paused`;
+  const budget = WAIT_REASON_MAX_LENGTH - sentence("").length;
+  // The most keys whose list, with the " +N" that counts the rest, fits the budget (the suffix grows or shrinks with N, so each prefix is judged with its own).
+  let used = 0;
+  let fit = 0;
+  for (let index = 0; index < total; index++) {
+    used += (index ? 2 : 0) + hold.keys[index]!.length;
+    if (used > budget) break;
+    const rest = total - index - 1;
+    if (used + (rest ? ` +${rest}`.length : 0) <= budget) fit = index + 1;
+  }
+  const keys = fit === total ? hold.keys.join(", ") : fit ? `${hold.keys.slice(0, fit).join(", ")} +${total - fit}` : countOf(total);
+  return clampWaitReason(sentence(keys));
+};
 
 /**
  * Records, once, that pauses ending (a turn that started, a takeover, a status change) gave `taskId` a slot with no admission: the one origin the card's slot has. Call inside the

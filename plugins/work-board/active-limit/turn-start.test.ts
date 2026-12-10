@@ -1,4 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
+import { hostAccepts } from "../attention/host-wait-contract";
+import { boundWaitDecision } from "../shared/wait-reason";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerDispatchGate } from "../attention/dispatch-gate";
 import { endPauses, startManualPause } from "../pause/store";
@@ -7,6 +9,12 @@ import { admit, admitRole, inspectAdmission } from "./admission";
 import { settleTurnClaims } from "./index";
 import { computeOccupancy, type CardWork } from "./occupancy";
 import { getLimit, listAudit } from "./store";
+
+// Every decision of the real hook must leave through the one boundary; the spy runs the real function.
+vi.mock("../shared/wait-reason", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("../shared/wait-reason")>();
+  return { ...actual, boundWaitDecision: vi.fn(actual.boundWaitDecision) };
+});
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -53,6 +61,37 @@ async function full() {
   expect(count(s.f)).toBe(2);
   return { ...s, a, b, c };
 }
+
+describe("the wait reason of a held turn fits the host's limit", () => {
+  // The host's QUEUED_MESSAGE_WAIT_REASON_MAX_LENGTH: a longer reason makes the message fail with dispatch_hook_failed instead of waiting.
+  const HOST_MAX = 200;
+
+  it("is bounded for one paused card, and the audit keeps the whole explanation", async () => {
+    const { f, hook, c } = await full();
+    const result = await send(hook, c.threadId, [agent()]) as { action: string; reason: string };
+    expect(result.action).toBe("wait");
+    expect(result.reason.length).toBeLessThanOrEqual(HOST_MAX);
+    expect(hostAccepts(result).success).toBe(true);
+    expect(result.reason).toContain(c.task.key);
+    expect(audit(f).find((row) => row.path === "turn start")!.cause).toContain("until a slot frees or the owner writes directly");
+  });
+
+  it("is bounded for a session that would take back many paused cards, and the audit names every one", async () => {
+    const s = setup(2);
+    lead(s.f, "A"); lead(s.f, "B");
+    const many = Array.from({ length: 40 }, (_, index) => lead(s.f, `Card number ${index}`, "thr_lead_many"));
+    await setLimit(s.f, 2);
+    for (const card of many) pause(s.f, card.task.id);
+    const result = await send(s.hook, "thr_lead_many", [agent()]) as { action: string; reason: string };
+    expect(result.action).toBe("wait");
+    expect(result.reason.length).toBeLessThanOrEqual(HOST_MAX);
+    expect(hostAccepts(result).success).toBe(true);
+    expect(result.reason).toMatch(/ \+\d+ would take a new slot/);
+    const row = audit(s.f).find((entry) => entry.path === "turn start")!;
+    for (const card of many) expect(row.taskKey).toContain(card.task.key);
+    expect(paused(s.f, many[0]!.task.id)).toBe(true);
+  });
+});
 
 describe("a turn that would take a paused card back into the count", () => {
   it("waits for another session's queued message at a full limit, keeps the message's pause, and passes once a slot frees", async () => {
@@ -457,6 +496,21 @@ describe("qualifying the current lead and failing closed", () => {
       expect(paused(f, c.task.id)).toBe(true);
     } finally { failing.mockRestore(); }
     expect(await send(hook, "thr_unrelated", [agent("q9")])).toEqual({ action: "proceed" });
+  });
+
+  it("answers the capacity fallback of a failing gate through the same boundary, and the host accepts it", async () => {
+    const { f, hook, c } = await full();
+    const bound = vi.mocked(boundWaitDecision);
+    const failing = vi.spyOn(f.db, "transaction").mockImplementation((() => { throw new Error("database busy"); }) as never);
+    try {
+      bound.mockClear();
+      const answer = await send(hook, c.threadId, [agent()]);
+      expect(answer).toMatchObject({ action: "wait", reason: "Work Board cannot check the project's active-card capacity" });
+      expect(hostAccepts(answer).success).toBe(true);
+      expect(bound).toHaveBeenCalledTimes(1);
+      expect(bound).toHaveBeenCalledWith(expect.objectContaining({ action: "wait", reason: "Work Board cannot check the project's active-card capacity" }));
+      expect(paused(f, c.task.id)).toBe(true);
+    } finally { failing.mockRestore(); }
   });
 });
 

@@ -16,6 +16,9 @@ const FALLBACK = [1, 2, 4, 8, 15].map(minutes => ({
   reason: `${BOOKED} (recheck interval: ${minutes} min)`,
 }));
 
+/** Every reason this hook can return, for the check against the host's wait reason limit. */
+export const RECOVERY_WAIT_REASONS: readonly string[] = [BOOKED, VERIFY, ...FALLBACK.map(step => step.reason)];
+
 function isBooked(row: Row): row is Row & { payload: Extract<Row["payload"], { kind: "retry" }> } {
   // The SDK omits separately claimed rows. A due row still counts while it is listed.
   return row.payload.kind === "retry" && row.state !== "failed_exhausted" && row.waitingOn?.kind !== "superseded";
