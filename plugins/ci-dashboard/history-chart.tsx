@@ -1,4 +1,4 @@
-import { useId, useRef, useState, type ReactNode } from "react";
+import { useId, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { experimental_Icon as Icon } from "@get-bb/plugin-sdk/app";
 import type { Metrics } from "./metrics";
 import type { DateRange } from "./date-range";
@@ -154,6 +154,24 @@ function resolve(chart: ChartKey, repo: Metrics, filter: CiFilter): { series: Tr
 
 type ShowTip = (content: ReactNode | null, point?: { x: number; y: number }) => void;
 
+/** Width in px of the element behind the returned ref while `active`; 0 until measured or where there is no layout. */
+function useWidth(active: boolean) {
+  const ref = useRef<HTMLDivElement>(null);
+  const [width, setWidth] = useState(0);
+  useLayoutEffect(() => {
+    const element = ref.current;
+    if (!active || !element) return;
+    const measure = () => setWidth(element.getBoundingClientRect().width);
+    measure();
+    const observer = typeof ResizeObserver === "undefined" ? null : new ResizeObserver(measure);
+    observer?.observe(element);
+    return () => observer?.disconnect();
+  }, [active]);
+  return [ref, width] as const;
+}
+/** text-xs: generous width of one character, and the least space kept between two axis labels. */
+const CHAR_PX = 7, LABEL_GAP_PX = 8;
+
 export function HistoryChart({ chart, filter, options, selectLabel, onChange, repo, onSelect, expanded, onToggle, onTip = () => {} }: {
   chart: ChartKey; filter: CiFilter; options: ChartKey[]; selectLabel: string; onChange: (chart: ChartKey) => void;
   repo: Metrics; onSelect: (since: string, until: string) => void; expanded: boolean; onToggle: () => void; onTip?: ShowTip;
@@ -180,6 +198,23 @@ export function HistoryChart({ chart, filter, options, selectLabel, onChange, re
   const label = (date: string, index: number) => `${dateLabel(date, index)}${index === running ? " (so far)" : ""}`;
   const bars = series?.length ?? 0, gap = bars > 8 ? "0.25rem" : "0.5rem";
   const columns = `repeat(${bars}, minmax(0, 1fr))`;
+  // Axis labels never overlap: a label with date and time stacks the two when it does not fit under one bar, and labels thin to every Nth (the last always shown) until they fit the measured width.
+  const [axis, axisWidth] = useWidth(!!series);
+  const intraday = !calendarDay && range.bucketMs < 86_400_000;
+  const stackOf = (index: number) => {
+    const start = new Date(index === 0 ? range.since : series![index - 1]!.date);
+    return [start.toLocaleDateString("en-GB", { month: "short", day: "numeric", timeZone: "UTC" }), start.toLocaleTimeString("en-GB", { hour: "2-digit", minute: "2-digit", timeZone: "UTC" })];
+  };
+  const pitch = axisWidth && bars ? (axisWidth + (bars > 8 ? 4 : 8)) / bars : 0; // 0: not measured
+  const fits = (chars: number, every: number) => !pitch || chars * CHAR_PX + LABEL_GAP_PX <= pitch * every;
+  const base = bars > 8 ? 2 : 1;
+  const longest = Math.max(0, ...(series ?? []).map((point, index) => dateLabel(point.date, index).length));
+  const stacked = intraday && !fits(longest, base);
+  const chars = stacked ? 6 : longest; // "29 Nov"
+  let every = base;
+  while (!fits(chars, every) && every < bars) every++;
+  // The running interval keeps its label; labels closer to it than `every` bars give way.
+  const labelled = (index: number) => index === running || ((bars - 1 - index) % every === 0 && (running < 0 || Math.abs(index - running) >= every));
   const noteText = [range.bucketMs === 86_400_000 ? null : `${range.bucketMs / 3_600_000}-hour intervals`, note].filter(Boolean).join(" · ");
   const notes = [noteText && <span key="note">{noteText}</span>, parts && <span key="parts">{parts.map((part, index) => <span key={part.key} className={`whitespace-nowrap ${index ? "ml-2" : ""}`}><span aria-hidden="true" className={`mr-1 inline-block size-2 rounded-sm align-baseline ${part.tone}`} />{part.word}</span>)}</span>].filter(Boolean);
   return <Card className="flex h-full min-w-0 flex-col p-4">
@@ -229,10 +264,10 @@ export function HistoryChart({ chart, filter, options, selectLabel, onChange, re
               })}
             </div>
           </div>
-          <div className="mt-2 grid text-xs text-muted-foreground" style={{ gridTemplateColumns: columns, columnGap: gap }}>
-            {/* Above 8 bars every second label, ending with the last. */}
+          <div ref={axis} className="mt-2 grid text-xs text-muted-foreground" style={{ gridTemplateColumns: columns, columnGap: gap }}>
+            {/* Above 8 bars at least every second label, ending with the last; more when the measured width needs it. */}
             {series.map((point, index) => <span key={point.date} className="flex min-w-0 flex-col items-center whitespace-nowrap">
-              {bars <= 8 || (bars - 1 - index) % 2 === 0 || index === running ? dateLabel(point.date, index) : ""}
+              {!labelled(index) ? "" : stacked ? stackOf(index).map((line) => <span key={line}>{line}</span>) : dateLabel(point.date, index)}
               {index === running && <span className="text-[10px] leading-3">so far</span>}
             </span>)}
           </div>

@@ -1707,6 +1707,37 @@ test("chart bars carry a scale and a hover card instead of value labels, mark th
   } finally { past.lifecycle.unmount(); }
 });
 
+test("axis labels of sub-day bars stack and thin out on a narrow panel so they never overlap, and stay on one line where they fit", async () => {
+  vi.resetModules();
+  const isolated = await loadPluginApp(() => import("./app"));
+  // Seven 12-hour bars: "13 Oct at 12:00" is about 113px wide; a bar column is axis width / 7.
+  const range = resolveRange({ days: 3 }, new Date("2026-10-20T12:00:00Z"));
+  const series = Array.from({ length: 7 }, (_, index) => ({ date: new Date(Date.parse(range.since) + (index + 1) * range.bucketMs).toISOString(), value: index + 1 }));
+  const measure = (width: number) => vi.spyOn(Element.prototype, "getBoundingClientRect").mockImplementation(function (this: Element) {
+    return new DOMRect(0, 0, this.matches(".mt-2.grid") ? width : 0, 0);
+  });
+  const render = async (width: number) => {
+    const spy = measure(width);
+    const slot = renderSlot(isolated.navPanels[0], { subPath: "" }, { rpc: { snapshot: () => null, metrics: () => ({ ...data, repositories: [{ ...repo, range, deployments: { ...metric, series } }] }) }, settings: {} });
+    const figure = await slot.findByRole("figure", { name: "Deployment throughput" });
+    return { slot, spy, labels: Array.from(figure.querySelectorAll(".mt-2.grid > span")) };
+  };
+  // About a 390px phone: columns of ~40px. Date and time stack, and every second label is shown, ending with the last.
+  const narrow = await render(283);
+  try {
+    expect(narrow.labels.map((label) => label.querySelectorAll("span").length)).toEqual([2, 0, 2, 0, 2, 0, 3]); // the last is the running one: date, time and "so far"
+    expect(narrow.labels.at(-1)!.textContent).toMatch(/^\d{1,2} \w{3}\d\d:\d\dso far$/);
+    // The hover text keeps the whole date and time.
+    expect(narrow.slot.getAllByRole("button", { name: /^Deployment throughput ·/ })[0].getAttribute("aria-label")).toMatch(/· \d{1,2} \w{3}.*\d\d:\d\d · /);
+  } finally { narrow.slot.lifecycle.unmount(); narrow.spy.mockRestore(); }
+  // A wide panel: every label fits on one line, as before.
+  const wide = await render(900);
+  try {
+    expect(wide.labels.map((label) => label.querySelectorAll("span").length)).toEqual([0, 0, 0, 0, 0, 0, 1]);
+    expect(wide.labels.every((label) => /^\d{1,2} \w{3}.*\d\d:\d\d(so far)?$/.test(label.textContent!))).toBe(true);
+  } finally { wide.slot.lifecycle.unmount(); wide.spy.mockRestore(); }
+});
+
 test("the date range is a set of segments with custom dates, KPI tiles follow the section width and the detail cards share a height", async () => {
   vi.resetModules();
   const isolated = await loadPluginApp(() => import("./app"));
