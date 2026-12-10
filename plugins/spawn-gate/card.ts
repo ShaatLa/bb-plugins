@@ -69,6 +69,36 @@ export function parseTemplate(text: string, path: string) {
 const fill = (template: string, values: Record<string, string>) =>
   template.replace(token, (match, name?: string) => match === "{{" ? "{" : match === "}}" ? "}" : values[name!]);
 
+const titleTaskLimit = 48;
+const escapeRegExp = (text: string) => text.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+const titleTrail = /[\s,;:\u2014\u2013-]+$/;
+
+/**
+ * The `{task}` part of a title: the first line of `--task` without a leading repeat of this launch's own card key and
+ * role, cut to whole words within `titleTaskLimit` characters. The full `--task` stays in the brief.
+ */
+export function shortTaskTitle(line: string, keys: string[], role: string) {
+  // Trailing whitespace stays until the prefix is matched, so a separator such as " - " at the end of the line still counts.
+  let text = line.replace(/\s+/g, " ").trimStart();
+  const key = [...new Set(keys)].filter(Boolean).map(escapeRegExp).join("|");
+  if (key && role) {
+    const part = escapeRegExp(role);
+    const separator = String.raw`(?:\s*[:\u2014\u2013]\s*|\s+-\s+|\s*$)`;
+    text = text.replace(new RegExp(`^(?:${part} (?:${key})|(?:${key}) ${part}|(?:${key}))${separator}`, "i"), "");
+  }
+  text = text.trim();
+  const chars = [...text];
+  if (chars.length <= titleTaskLimit) return text;
+  const room = titleTaskLimit - 1;
+  let end = 0;
+  for (const word of text.matchAll(/\S+/g)) {
+    if ([...text.slice(0, word.index + word[0].length)].length > room) break;
+    end = word.index + word[0].length;
+  }
+  const head = end ? text.slice(0, end) : chars.slice(0, room).join("");
+  return head.replace(titleTrail, "") + "\u2026";
+}
+
 /** One pass, so argument text is never expanded again; a block with an empty optional placeholder is dropped. */
 export function renderBrief(body: string, values: Record<string, string>) {
   const blocks = body.split(/\n[ \t]*\n/).filter(block => ![...block.matchAll(token)].some(([, name]) => name && optional.has(name) && !values[name]));
@@ -253,7 +283,10 @@ export async function buildFromCard(context: CardContext) {
   values.roleGrants = grants?.trim() ? fill(grants, values) : "";
   const missingRoleGrants = !grants?.trim() && [...body.matchAll(token)].some(([, name]) => name === "roleGrants")
     ? { card: card.task.key, role: args.role, tier: args.tier } : undefined;
-  const title = fill(rules.title, { ...values, task: args.task.split("\n", 1)[0] }).replace(/\s+/g, " ").trim().slice(0, 200);
+  const titleTask = shortTaskTitle(args.task.split(/\r?\n/, 1)[0], [args.card, card.task.key], args.role);
+  let title = fill(rules.title, { ...values, task: titleTask }).replace(/\s+/g, " ").trim();
+  if (!titleTask && /:\s*\{task\}\s*$/.test(rules.title)) title = title.replace(/\s*:$/, "");
+  title = title.slice(0, 200);
   const rendered = renderBrief(body, values);
   const extra = planTask ?? reference;
   // A staffed A launch keeps the reference it always carried; the suppression applies to direct launches only.

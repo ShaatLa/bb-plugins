@@ -317,3 +317,108 @@ it("checks taskRoles against the original staffed text in both groups", async ()
   expect((await buildFromCard(context(part, { planPartExperimentRole: "lead", showCard: async () => planCard("task_a"), showPlanPart: marked,
     staffed: { brief: "Read the change", planVersion: 3 } }))).build.brief).toContain("## Routing");
 });
+
+const titleFor = async (task: string, role = "lead", front: Record<string, unknown> = rules) => (await buildFromCard(context(
+  ["--card", "EXA-1", "--role", role, "--tier", "mid", "--effort", "medium", "--task", task], { readTemplate: async () => template(front) }))).build;
+const prefix = "EXA-1 lead · Mid medium: ";
+
+it("drops a repeated card key and role from the start of the title task", async () => {
+  for (const [task, rest] of [
+    ["Lead EXA-1: Resume the work", "Resume the work"],
+    ["EXA-1: Resume the work", "Resume the work"],
+    ["EXA-1 lead — Resume the work", "Resume the work"],
+    ["exa-1 LEAD: Resume the work", "Resume the work"],
+    ["LEAD exa-1 - Resume the work", "Resume the work"],
+    ["EXA-1 – Resume the work", "Resume the work"],
+    ["Lead EXA-1:Resume the work", "Resume the work"],
+    ["  Lead   EXA-1 :   Resume\tthe  work", "Resume the work"],
+    ["Resume EXA-1", "Resume EXA-1"],
+    ["Successor lead for EXA-1", "Successor lead for EXA-1"],
+    ["Resume EXA-1: read the notes", "Resume EXA-1: read the notes"],
+    ["Read EXA-1 and lead the rest", "Read EXA-1 and lead the rest"],
+    ["Lead EXA-1: Read EXA-1 notes", "Read EXA-1 notes"],
+    ["EXA-12: Resume the work", "EXA-12: Resume the work"],
+    ["EXA-1 leader: Resume the work", "EXA-1 leader: Resume the work"],
+    ["EXA-10 lead: Resume the work", "EXA-10 lead: Resume the work"],
+    ["Lead EXA-1.5: Resume the work", "Lead EXA-1.5: Resume the work"],
+    ["EXA-1-fix: Resume the work", "EXA-1-fix: Resume the work"],
+  ]) expect((await titleFor(task)).spawn.title, task).toBe(prefix + rest);
+  expect((await titleFor("EXA-1 reader: Read it", "reader")).spawn.title).toBe("EXA-1 reader · Mid medium: Read it");
+  // Only this launch's role is dropped.
+  expect((await titleFor("Reader EXA-1: Read it")).spawn.title).toBe(prefix + "Reader EXA-1: Read it");
+});
+
+it("shortens the title task at a word boundary within 48 characters", async () => {
+  const long = "Resume the interrupted migration work and verify every touched file afterwards";
+  const title = (await titleFor("Lead EXA-1: " + long)).spawn.title!;
+  expect(title).toBe(prefix + "Resume the interrupted migration work and…");
+  expect([...title.slice(prefix.length)].length).toBeLessThanOrEqual(48);
+  const exact = "a".repeat(10) + " " + "b".repeat(37);
+  expect((await titleFor(exact)).spawn.title).toBe(prefix + exact);
+  expect([...exact].length).toBe(48);
+  expect((await titleFor(exact + "c")).spawn.title).toBe(prefix + "a".repeat(10) + "…");
+  // A word that ends exactly at 47 characters is kept; trailing separators are cut before the ellipsis.
+  expect((await titleFor("a".repeat(47) + " b")).spawn.title).toBe(prefix + "a".repeat(47) + "\u2026");
+  expect((await titleFor("a".repeat(46) + " " + "b".repeat(5))).spawn.title).toBe(prefix + "a".repeat(46) + "\u2026");
+  expect((await titleFor("Resume the interrupted migration work; verification of everything")).spawn.title).toBe(prefix + "Resume the interrupted migration work\u2026");
+  expect((await titleFor("Resume the interrupted migration work - verification of everything")).spawn.title).toBe(prefix + "Resume the interrupted migration work\u2026");
+  // Punctuation that is all there is before the cut leaves only the ellipsis.
+  expect((await titleFor("\u2014 " + "a".repeat(49))).spawn.title).toBe(prefix + "\u2026");
+  const hyphens = await buildFromCard(context(
+    ["--card", "EXA-1", "--role", "lead", "--tier", "mid", "--effort", "medium", `--task=${"-".repeat(50)}`], { readTemplate: async () => template() }));
+  expect(hyphens.build.spawn.title).toBe(prefix + "\u2026");
+  expect(hyphens.build.brief).toContain("## Task\n" + "-".repeat(50));
+  expect((await titleFor("Short task")).spawn.title).toBe(prefix + "Short task");
+  // A first word longer than the limit is cut without splitting a surrogate pair.
+  const word = "\u{1F600}".repeat(60);
+  const cut = (await titleFor(word)).spawn.title!.slice(prefix.length);
+  expect(cut).toBe("\u{1F600}".repeat(47) + "…");
+  expect([...cut].length).toBe(48);
+  expect((await titleFor("ж".repeat(60))).spawn.title).toBe(prefix + "ж".repeat(47) + "…");
+});
+
+it("leaves no trailing colon when the title task is empty, and keeps the full task in the brief", async () => {
+  for (const task of ["Lead EXA-1", "Lead EXA-1:", "EXA-1", "EXA-1 lead —"]) {
+    const { spawn, brief } = (await titleFor(task));
+    expect(spawn.title, task).toBe("EXA-1 lead · Mid medium");
+    expect(brief).toContain("## Task\n" + task.trim());
+  }
+  // A separator that is followed only by trailing whitespace on the first line, with a routing line after it.
+  for (const task of ["Lead EXA-1 - \nRoute the work", "Lead EXA-1 - ", "EXA-1 lead \u2014  \n\nRoute the work", "Lead EXA-1:  \nRoute the work"]) {
+    const { spawn, brief } = await titleFor(task);
+    expect(spawn.title, task).toBe("EXA-1 lead \u00b7 Mid medium");
+    expect(brief).toContain("## Task\n" + task.trimEnd());
+  }
+  // A bare hyphen is not a separator, whichever line ending follows it; a real trailing space before CRLF is.
+  for (const task of ["Lead EXA-1 -\nRoute the work", "Lead EXA-1 -\r\nRoute the work"]) {
+    const { spawn, brief } = await titleFor(task);
+    expect(spawn.title, JSON.stringify(task)).toBe(prefix + "Lead EXA-1 -");
+    expect(brief).toContain("## Task\n" + task);
+  }
+  const crlf = await titleFor("Lead EXA-1 - \r\nRoute the work");
+  expect(crlf.spawn.title).toBe("EXA-1 lead \u00b7 Mid medium");
+  expect(crlf.brief).toContain("## Task\nLead EXA-1 - \r\nRoute the work");
+  // A template whose {task} does not follow a colon keeps its own shape.
+  expect((await titleFor("Lead EXA-1:", "lead", { ...rules, title: "{card} {task}" })).spawn.title).toBe("EXA-1");
+  expect((await titleFor("Lead EXA-1:", "lead", { ...rules, title: "{card}: {task} ({role})" })).spawn.title).toBe("EXA-1: (lead)");
+  expect((await titleFor("Lead EXA-1", "lead", { ...rules, title: "{task}" })).spawn.title).toBeUndefined();
+});
+
+it("keeps the whole multi-line task in the brief while only the title is shortened", async () => {
+  const task = "Lead EXA-1: Resume the interrupted migration work and verify every touched file afterwards\nSecond line with details.\n\n- bullet";
+  const { spawn, brief } = await titleFor(task);
+  expect(spawn.title).toBe(prefix + "Resume the interrupted migration work and…");
+  expect(brief).toContain("## Task\n" + task);
+  expect(brief).not.toContain("…");
+  const longer = await titleFor("Lead EXA-1: Read the change\nSecond line");
+  expect(longer.spawn.title).toBe(prefix + "Read the change");
+  expect(longer.brief).toContain("## Task\nLead EXA-1: Read the change\nSecond line");
+});
+
+it("applies the title rule in staffed Card mode without changing the staffed brief", async () => {
+  const { build } = await buildFromCard(context(
+    ["--card", "EXA-1", "--role", "lead", "--tier", "mid", "--effort", "medium", "--task", "Lead EXA-1: Resume the work"],
+    { staffed: { brief: "Staffed brief text", planVersion: undefined } }));
+  expect(build.spawn.title).toBe(prefix + "Resume the work");
+  expect(build.brief).toContain("## Task\nStaffed brief text");
+});

@@ -201,6 +201,21 @@ for a template. Set `roles.<role>.grants` and use the body-only
 Use `report --project <id> --events` to find successful previews and launches
 whose opted-in template omitted the grants block.
 
+Session titles stay short. In the title, `{task}` is the first line of `--task`
+without a leading repeat of the launch's own card key and role (`Lead EXA-1:`,
+`EXA-1:`, `EXA-1 lead -`). A remainder of up to 48 characters is kept as
+written. A longer one is cut to whole words that fit in 47 characters and ends
+with `…`, so the `{task}` part never exceeds 48. The exception is a first word
+longer than 47 characters: it is cut inside the word at 47 characters before
+the `…`. Trailing spaces and `, ; : — – -` are removed before the `…`, and if
+nothing else is left the part is just `…`. For card `EXA-1` and role `lead`,
+`--task "Lead EXA-1: Check the plan"` gives the title
+`EXA-1 lead · Mid medium: Check the plan`. Other keys and roles, and mentions
+later in the line, are kept. If nothing is left and the title template ends in
+`: {task}`, the trailing colon is dropped. The full `--task` still goes into
+the brief. See
+[START-CONTRACT.md](START-CONTRACT.md#short-title-task).
+
 Use `--plan-part "Build > Checks"` to select a section of the current
 approved Work Board plan. Spawn Gate validates it and pins the version in the
 child's brief. A project can opt its executor role into the experiment:

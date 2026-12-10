@@ -294,7 +294,7 @@ line; the brief template follows. See [examples/card/brief.md](examples/card/bri
 | Front matter key | Meaning |
 | --- | --- |
 | `version` | `1` |
-| `title` | Title template, with the brief placeholders. Whitespace collapses; at most 200 characters. |
+| `title` | Title template, with the brief placeholders. Whitespace collapses; at most 200 characters. `{task}` is shortened (see Short title task below). |
 | `roleFile` | Optional clone-relative path with `{role}`. |
 | `parentNotifications` | `auto`, `stuck` (default) or `off`. |
 | `roles.<role>` | `worktree` (always a new managed worktree), `tiers` (only these `tier` or `tier:effort` values), `aboveTiers` (need `--reason`), `requiredSections` (headings the card must have). `roles["*"]` gives defaults; a role's own entry replaces them field by field. See also the exact-role `grants` field below. |
@@ -312,7 +312,7 @@ own line or below, before the next Markdown heading or configured heading.
 | `{card}`, `{role}`, `{effort}`, `{parent}` | Card key, role, reasoning level, parent thread ID |
 | `{tier}`, `{Tier}` | Tier name, and the same with a capital first letter |
 | `{tierLevel}` | `above` when the tier is in the role's `aboveTiers`, else `default` |
-| `{task}` | Brief: the brief file text, else `--task`. Title: the first line of `--task`. |
+| `{task}` | Brief: the brief file text, else `--task`. Title: the first line of `--task`, shortened (see Short title task below). |
 | `{consumers}`, `{boundary}`, `{reason}` | The arguments, empty when absent |
 | `{dependencies}` | `- KEY: status` per predecessor, with ` (not done: this work waits on it)` unless Done, or `none` |
 | `{roleFile}` | Absolute path of the role file in the process clone, empty if unset or absent |
@@ -327,6 +327,30 @@ clean at the verified commit, and it can move on afterwards like any process
 document. A blank-line block whose
 `{consumers}`, `{boundary}`, `{reason}`, `{roleFile}` or `{roleGrants}` is empty is dropped. No
 placeholder carries a model ID.
+
+#### Short title task
+
+In the title, `{task}` is the first line of `--task` with whitespace collapsed,
+made short for a session list. Only the title changes: the brief, the
+`taskRoles` check and the Work Board classification still receive the full
+`--task`.
+
+1. One leading repeat of this launch's own card key and role is dropped, with
+   the separator after it. The forms are `<role> <key>`, `<key> <role>` and
+   `<key>`, matched case-insensitively as whole values and followed by `:`,
+   an em or en dash, a spaced hyphen (trailing whitespace on the line still
+   counts), or the end of the line. A different key
+   or role, a longer word, and mentions later in the line stay as written.
+   For `EXA-1` and `lead`, `Lead EXA-1: Check the plan` and `EXA-1 lead - Check
+   the plan` become `Check the plan`; `Resume EXA-1` and `EXA-12: Check` do not
+   change.
+2. A remainder of up to 48 characters is kept as written. A longer one keeps
+   the longest run of whole words that fits in 47 characters, loses trailing
+   spaces and `, ; : — – -`, and gets `…`. A first word that is itself longer
+   than 47 characters is cut inside the word at 47 characters, never inside a
+   surrogate pair. If the punctuation cut leaves nothing, only `…` remains.
+3. If nothing is left, a title template that ends in `: {task}` loses the
+   colon, so the title never ends in `: `.
 
 Set `roles.<role>.grants` to a string of up to 2,000 UTF-16 code units.
 Missing, empty or whitespace-only grants drop a block containing `{roleGrants}`.
