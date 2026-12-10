@@ -1,4 +1,5 @@
 import { createActiveCardLedger } from "./active-card-ledger";
+import { createOperatorClose } from "./active-card-operator-close";
 import { execFileSync } from "node:child_process";
 import { mkdtemp, mkdir, readFile, rm, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
@@ -2263,4 +2264,131 @@ it("keeps a bound child and its first-seen time when the staffed event write fai
   expect(f.ledger!.get("staffing:attempt_swallowed")).toMatchObject({ childId: "thr_child", childAt: expect.any(String) });
   expect(f.markers()).toEqual([{ attempt_key: "staffing:attempt_swallowed", recordedAt: null }]);
   // The server's recovery pass writes the missing event from this row (see the server test).
+});
+
+it("closes an approved unknown launch in the same activation after a real start was refused by the card's fence", async () => {
+  const f = await recapFixture("script", {}, true);
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
+  const db = f.bb.storage.database();
+  const child = "thr_gonechild";
+  const row = { local_id: "ordinary:seeded", attempt_id: "attempt-seeded", task_id: f.card.task.id, bb_project_id: f.request.projectId,
+    parent_thread_id: f.request.parentThreadId, role: "executor", work_board_launch_id: null, request_digest: "digest-seeded", card_key: f.card.task.key,
+    source_branch: "main", source_commit: "a".repeat(40), phase: "unknown", reservation_id: "reservation-seeded", token_digest: "token-seeded",
+    child_id: null, dispatch_at: "2026-01-02T03:00:00.000Z", marker: "marker-seeded", child_at: null };
+  db.prepare(`INSERT INTO active_card_launches_v1 (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`).run(...Object.values(row));
+  const reserve = vi.fn();
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "activeCards.reserve.v1") { reserve(); throw new Error("a fenced card must not reach reserve"); }
+    throw new Error(`unexpected ${method}`);
+  });
+  // A real start of the same card is refused locally by the fence, before any reserve call, and leaves its bound row behind.
+  expect(await f.v2({ args: f.argsFor("executor") })).toMatchObject({ outcome: "refused", reasonCode: "project_active_card_launch_unresolved" });
+  expect(reserve).not.toHaveBeenCalled();
+  expect(db.prepare("SELECT COUNT(*) AS n FROM active_card_launches_v1 WHERE phase = 'reserve_pending'").get()).toEqual({ n: 1 });
+  // The approved close in the same activation, with the fixture rows untouched. The plugin's token table exists in production.
+  db.exec("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
+  const close = createOperatorClose(f.bb, db, f.ledger!, () => undefined);
+  const decision = { decisionId: "decision-example-1", decisionRevision: 2, optionId: "option-example-1" };
+  expect(close.install({ ...decision, operatorThreadId: "thr_manager", pairs: [{ taskKey: f.card.task.key, attemptId: "attempt-seeded",
+    reservationId: "reservation-seeded", childThreadId: child, workBoardProjectId: f.card.project.id }] })).toEqual({ status: "installed", pairs: 1 });
+  f.harness.sdk.stub("threads.get", async () => { throw Object.assign(new Error("gone"), { code: "thread_not_found" }); });
+  f.harness.sdk.stub("threads.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async () => ({ status: "released", attemptId: "attempt-seeded", reservationId: "reservation-seeded", taskId: f.card.task.id,
+    workBoardProjectId: f.card.project.id, bbProjectId: f.request.projectId, slot: "new", threadId: child }));
+  const request = { ...decision, operatorThreadId: "thr_lead", taskId: f.card.task.id, taskKey: f.card.task.key, workBoardProjectId: f.card.project.id,
+    bbProjectId: f.request.projectId, parentThreadId: f.request.parentThreadId, role: "executor", attemptId: "attempt-seeded",
+    reservationId: "reservation-seeded", childThreadId: child, facts: {} };
+  expect(await close.close({ ...request, phase: "verify" }, new AbortController().signal)).toMatchObject({ status: "verified" });
+  expect(await close.close({ ...request, phase: "close" }, new AbortController().signal)).toMatchObject({ status: "closed" });
+  expect(db.prepare("SELECT phase, child_id AS childId FROM active_card_launches_v1 WHERE local_id = 'ordinary:seeded'").get()).toEqual({ phase: "released", childId: child });
+});
+
+it("keeps a same-card start of another task id from reaching reserve while an approved close awaits its settle, and lets an ordinary start proceed after a definitive refusal", async () => {
+  const f = await recapFixture("script", {}, true);
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
+  const db = f.bb.storage.database();
+  db.exec("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
+  const child = "thr_gonechild";
+  // The launch to close belongs to another task id of the same project and card key as the card a start is made for.
+  const row = { local_id: "ordinary:seeded", attempt_id: "attempt-seeded", task_id: "task_pair", bb_project_id: f.request.projectId,
+    parent_thread_id: f.request.parentThreadId, role: "executor", work_board_launch_id: null, request_digest: "digest-seeded", card_key: f.card.task.key,
+    source_branch: "main", source_commit: "a".repeat(40), phase: "unknown", reservation_id: "reservation-seeded", token_digest: "token-seeded",
+    child_id: null, dispatch_at: "2026-01-02T03:00:00.000Z", marker: "marker-seeded", child_at: null };
+  db.prepare(`INSERT INTO active_card_launches_v1 (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`).run(...Object.values(row));
+  const close = createOperatorClose(f.bb, db, f.ledger!, () => undefined);
+  const decision = { decisionId: "decision-example-1", decisionRevision: 2, optionId: "option-example-1" };
+  expect(close.install({ ...decision, operatorThreadId: "thr_manager", pairs: [{ taskKey: f.card.task.key, attemptId: "attempt-seeded",
+    reservationId: "reservation-seeded", childThreadId: child, workBoardProjectId: f.card.project.id }] })).toEqual({ status: "installed", pairs: 1 });
+  const reserve = vi.fn();
+  let answer: () => unknown = () => ({});
+  let waiting!: () => void;
+  const settleCalled = new Promise<void>(resolve => { waiting = resolve; });
+  let release!: () => void;
+  const settleGate = new Promise<void>(resolve => { release = resolve; });
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    if (threadId === child) throw Object.assign(new Error("gone"), { code: "thread_not_found" });
+    return makeThreadResponse({ id: threadId, projectId: f.request.projectId, parentThreadId: null });
+  });
+  f.harness.sdk.stub("threads.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "activeCards.reserve.v1") { reserve(); throw new Error("reserve reached"); }
+    if (method !== "activeCards.settle.v1") throw new Error(`unexpected ${method}`);
+    waiting();
+    await settleGate;
+    return answer();
+  });
+  const request = { ...decision, operatorThreadId: "thr_lead", taskId: "task_pair", taskKey: f.card.task.key, workBoardProjectId: f.card.project.id,
+    bbProjectId: f.request.projectId, parentThreadId: f.request.parentThreadId, role: "executor", attemptId: "attempt-seeded",
+    reservationId: "reservation-seeded", childThreadId: child, expectedDispatchAt: "2026-01-02T03:00:00.000Z", facts: {} };
+  const signal = new AbortController().signal;
+  const pending = close.close({ ...request, phase: "close" }, signal);
+  await settleCalled;
+  // While the callback is pending, a production start of the same card key on another task id is refused before reserve.
+  expect(await f.v2({ args: f.argsFor("executor") })).toMatchObject({ outcome: "refused", reasonCode: "project_active_card_launch_unresolved" });
+  expect(reserve).not.toHaveBeenCalled();
+  // A definitive refusal lifts it: the ordinary start now reaches reserve like any other.
+  answer = () => ({ status: "held", reasonCode: "scope_mismatch", message: "close_refused: the host read failed", retryable: true });
+  release();
+  expect(await pending).toMatchObject({ status: "held", message: expect.stringMatching(/^settle_pending: Work Board refused/) });
+  await f.v2({ args: f.argsFor("executor") });
+  expect(reserve).toHaveBeenCalledTimes(1);
+  // (The exact retry is not repeated here: the starts above passed the gate and left a row whose reserve was reached, which
+  // rightly keeps the close fenced.)
+});
+
+it("lets an ordinary start of the same card key reach reserve after an approved close completed", async () => {
+  const f = await recapFixture("script", {}, true);
+  f.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "work-board", enabled: true, version: "0.185.0" }] }));
+  const db = f.bb.storage.database();
+  db.exec("CREATE TABLE IF NOT EXISTS tokens (digest TEXT PRIMARY KEY, project TEXT NOT NULL, parent TEXT NOT NULL, brief TEXT NOT NULL, expires INTEGER NOT NULL)");
+  const child = "thr_gonechild";
+  const row = { local_id: "ordinary:seeded", attempt_id: "attempt-seeded", task_id: "task_pair", bb_project_id: f.request.projectId,
+    parent_thread_id: f.request.parentThreadId, role: "executor", work_board_launch_id: null, request_digest: "digest-seeded", card_key: f.card.task.key,
+    source_branch: "main", source_commit: "a".repeat(40), phase: "unknown", reservation_id: "reservation-seeded", token_digest: "token-seeded",
+    child_id: null, dispatch_at: "2026-01-02T03:00:00.000Z", marker: "marker-seeded", child_at: null };
+  db.prepare(`INSERT INTO active_card_launches_v1 (${Object.keys(row).join(", ")}) VALUES (${Object.keys(row).map(() => "?").join(", ")})`).run(...Object.values(row));
+  const close = createOperatorClose(f.bb, db, f.ledger!, () => undefined);
+  const decision = { decisionId: "decision-example-1", decisionRevision: 2, optionId: "option-example-1" };
+  close.install({ ...decision, operatorThreadId: "thr_manager", pairs: [{ taskKey: f.card.task.key, attemptId: "attempt-seeded",
+    reservationId: "reservation-seeded", childThreadId: child, workBoardProjectId: f.card.project.id }] });
+  const reserve = vi.fn();
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => {
+    if (threadId === child) throw Object.assign(new Error("gone"), { code: "thread_not_found" });
+    return makeThreadResponse({ id: threadId, projectId: f.request.projectId, parentThreadId: null });
+  });
+  f.harness.sdk.stub("threads.list", async () => []);
+  f.harness.sdk.stub("plugins.callRpc", async ({ method }: { method: string }) => {
+    if (method === "config.get") return roleCatalog("executor");
+    if (method === "activeCards.reserve.v1") { reserve(); throw new Error("reserve reached"); }
+    if (method !== "activeCards.settle.v1") throw new Error(`unexpected ${method}`);
+    return { status: "released", attemptId: "attempt-seeded", reservationId: "reservation-seeded", taskId: "task_pair", workBoardProjectId: f.card.project.id,
+      bbProjectId: f.request.projectId, slot: "new", threadId: child };
+  });
+  expect(await close.close({ ...decision, phase: "close", operatorThreadId: "thr_lead", taskId: "task_pair", taskKey: f.card.task.key, workBoardProjectId: f.card.project.id,
+    bbProjectId: f.request.projectId, parentThreadId: f.request.parentThreadId, role: "executor", attemptId: "attempt-seeded", reservationId: "reservation-seeded",
+    childThreadId: child, expectedDispatchAt: "2026-01-02T03:00:00.000Z", facts: {} }, new AbortController().signal)).toMatchObject({ status: "closed" });
+  await f.v2({ args: f.argsFor("executor") });
+  expect(reserve).toHaveBeenCalledTimes(1);
 });

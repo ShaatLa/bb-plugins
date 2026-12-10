@@ -57,7 +57,7 @@ const refused = z.object({ ...attempt, status: z.literal("refused"), reasonCode:
 const held = z.object({ ...attempt, status: z.literal("held"), reasonCode: z.enum(["above_default_reason_required", "project_active_card_limit"]), message: z.string() }).strict();
 const progress = z.object({ ...attempt, status: z.literal("in_progress") }).strict();
 const unknown = z.object({ ...attempt, status: z.literal("unknown"), message: z.string() }).strict();
-const admittedLaunch = z.object({
+export const admittedLaunch = z.object({
   actual: profileTuple.extend({ tier: tierName }),
   catalogRevision: id, fallbackReason: z.string().max(2_000).optional(),
 }).strict();

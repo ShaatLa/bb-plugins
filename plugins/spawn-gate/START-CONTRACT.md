@@ -679,6 +679,154 @@ and verify the older in-flight dispatches have drained before the owner can
 enable the cap. Turn the cap Off before disabling, downgrading or rolling
 back either plugin.
 
+### One-time operator close of named unknown attempts
+
+`activeCards.operatorClose.v1` ends launch attempts whose outcome stayed `unknown` when the owner approved that exact
+close by name. It is not a general path: it has no replay endpoint, timer or retry, and it does nothing until the
+operator writes a local grant.
+
+- **The approval.** `activeCards.operatorCloseGrant.v1`, callable only by the authenticated Work Board plugin on the
+  manager's verified authority, installs the approval once: the owner `decisionId`, `decisionRevision` and `optionId`,
+  the installing `operatorThreadId` and one to three pairs (`taskKey`, `attemptId`, `reservationId`, `childThreadId`,
+  `workBoardProjectId`), at most one a Staffing v1 launch. Spawn Gate pins each pair's `taskId`, project, parent, role,
+  launch kind and request digest from its own ledger row, which must still be `unknown` with no child, not from the
+  caller. The approval can never be replaced, edited, listed or read back: the stored approval is looked up first: an identical install reads back as
+  `present` with its pairs whatever the ledger phases are now, also after some or all of the closes, and writes nothing;
+  any other install against it is refused (`grant_exists`) and changes nothing. Only a first install runs the ledger checks. Until it is installed every call is refused. The
+  IDs of a real approval belong in that install, never in the source, tests or docs.
+- **Caller and request.** Only the authenticated Work Board plugin can call it. The request carries `phase` (`verify`
+  reads and writes nothing; `close` spends and finishes), the decision, `operatorThreadId` (attested by Work Board),
+  the immutable binding (`taskId`, `taskKey`, `workBoardProjectId`, `bbProjectId`, `parentThreadId`, `role`), the pair
+  and `facts`. A wrong caller, a decision, pair or binding the approval did not pin, or an invalid shape is refused. Every other
+  failure is `{ status: "held", message, retryable }` whose message starts with a stable `reasonCode:`; `retryable: true`
+  means a read, the settle or the local finish could not complete, `false` a definite contradiction. A hold comes in two
+  kinds, and the message says which. A hold *before the settle is sent* (a refused check, a stale row, a Work Board version
+  that is not approved, a failed read) spends and sends nothing and writes nothing that changes the outcome; the same
+  request after the cause is gone makes one close. A hold *after the settle was sent* (`settle_pending`, `local_pending`,
+  or a `wb_version_*` hold that says the settle was sent) happens with the approval already spent: the decision stays
+  `authorized`, the row stays `unknown` and the card stays fenced, and Work Board may already have released the attempt.
+  Repeating the same decision (same operator, binding and dispatch marker) continues that one close without spending
+  again, and the local close finishes only on Work Board's exact `released` receipt; only a branded `close_refused:`
+  answer, acted on with the approved Work Board present, lifts the guard. `closed` is the only answer that says the launch
+  was released locally.
+- **Dispatch marker and resumer.** `verify` and `closed` answers carry `dispatchAt`, the ledger's dispatch marker of that exact
+  attempt, which Work Board orders the child's first sighting against; `close` must send the same value as `expectedDispatchAt`, which the decision pins, and a launch row
+  without a marker, or a different value on any path, is a final hold (`dispatch_marker_missing`, `binding_changed`). The
+  optional `resumedBy` names the current verified operator resuming an unfinished close; it is never part of the identity, never makes
+  an initial claim (without a recorded decision it is a final hold, `resume_without_claim`) and never starts or restarts one (on a refused
+  close it is a final hold, `resume_not_allowed`, before any read or write; a resumer's call never lifts the guard) and is appended to the audit only in
+  the transaction that finishes the close on Work Board's exact released receipt, never on `verify`, an unfinished close or a
+  receipt that does not match.
+- **Checks, all read-only, before anything is written.** The launch row is exactly `unknown` with no child and the
+  bound task, project, card, parent and role; its own token is not valid; no other admission on the card (by task id, or by card key within the
+  same project, like the start fence) is `reserved`, `off`, `dispatching`, `unknown`, `child_confirmed` or `no_start`, none holds a valid token,
+  and no `reserve_pending` row may still be awaiting its reserve call. A `reserve_pending` row counts as refused only
+  when nothing was written to it (no reservation, token, dispatch, marker or child) and either the unresolved gate refused
+  that start before any reserve call and nothing has passed the gate for it since (the gate records and clears this), or an
+  earlier process bound it and this process has been open longer than a reserve call lasts. A row the gate let through in this
+  activation (a start reused it) may have a reserve call pending whatever its age, so it stays fenced until its reserve
+  completes (the row leaves `reserve_pending`) or the process restarts; age and empty columns alone prove nothing.
+- **The child is gone.** A direct host read says `thread_not_found`; a listing of that exact thread ID, archived and not
+  archived, hidden included and with no parent, project or offset that could hide it, returns nothing and is complete
+  (shorter than its limit); a last direct read still says `thread_not_found`. Anything unreadable or incomplete is a
+  retryable hold; a child found is a final hold.
+- **Spend.** One transaction repeats the checks, compares the row with what was read and inserts the audit record
+  (`active_card_operator_close_v1`: decision, revision, option, operator, the whole immutable binding including the
+  tracker, child, facts, observed reads, times). That insert spends the approval. A call that loses a concurrent insert
+  reads the winner back and is compared like any existing record. Any later call must repeat the same operator,
+  decision, child and binding; another request is a final hold (`grant_spent`).
+- **Approved Work Board release.** The tagged settle is only meaningful on a Work Board that routes it to its approved path, so the host's own
+  plugin inventory (`plugins.list`) must report Work Board enabled with a strict semantic version that is a release at or above `0.185.0`. Any
+  pre-release is rejected, whatever its number (`0.185.0-rc.1`, `0.186.0-rc.1`); a later stable release and valid release build metadata pass.
+  A fresh close, and a refused close that is sent again, read it twice before its first durable write: once before the host reads and once
+  after them, with only synchronous bookkeeping between the last read and the dispatch of the settle. A Work Board that fails the second read
+  leaves the storage exactly as it was. An already authorized (ambiguous) close reads it once immediately before each send, and after that
+  await it reads the exact launch again (phase, scope, request digest, dispatch marker) and the original Staffing tuple and receipt pins, with
+  nothing awaited before the send is counted; a change in the meantime sends nothing and counts nothing. After the settle answers, the
+  response-driven writes (the local release, the audit and the recovered Staffing receipt on an exact `released`; recording a branded
+  `close_refused:` and lifting the guard) read the inventory once more first. If that read fails or Work Board is no longer approved, nothing
+  is written from the answer: the authorized record, its send count and the fence stay, and the same call converges later. This is a
+  retryable hold that carries the approved-version reason and says the settle was sent: for an exact `released` answer, that Work Board
+  answered with the released receipt and the local close is not finished and needs a replay; for a branded `close_refused:` answer, that it
+  is not acted on and no release is claimed. It never says that nothing was sent or spent. (A failure before the send keeps the plain "nothing is
+  written or sent" wording.) `verify` reads it once. A finished close is answered
+  from its record with no read, no write and no settle. Work Board missing, disabled, unparsable, older or a pre-release is a final hold
+  `wb_version_unapproved`; a failed or aborted read is a retryable hold `wb_version_unreadable`. The local approval is a write-once mirror that
+  survives a Work Board rollback, so this read, not the mirror, is what keeps a rolled-back Work Board from being sent the tag.
+- **Recorded decisions and the refusal time.** A decision read back at the start of a call and the winner of a lost authorize race are checked by
+  the same validator: the exact immutable request and binding, the resumer rule, and the dispatch marker the request names against the recorded
+  one (and, for an unfinished decision, against the current launch row). A winner on another marker is refused with no write and no settle; an
+  exact winner is served like any replay. The refusal time stored for a branded `close_refused:` answer is the moment that answer arrived, taken
+  before the inventory read and persisted only if the read succeeds and the guarded refusal applies; a later clock never replaces it.
+- **Residual window, by procedure.** The host child-absence check runs before the final Work Board inventory read, and nothing is awaited between
+  that read and the send, so a child that becomes visible during that one inventory read is not seen by Spawn Gate. This is covered by
+  procedure: the operator's quiet window keeps new launches and messages away from the named cards while the closes run, and Work Board checks the
+  exact child's absence again at its own release check and holds the release if the child is visible. The outcome is then a spent, fenced,
+  unreleased close that replays, never a false close.
+- **Settle.** Spawn Gate calls the existing `activeCards.settle.v1` with `child_stopped` and the historical child, plus the one optional
+  field `operatorClose: true`, set only on this close's own callback and legal only for `child_stopped`. The tag carries no authority: Work Board
+  authorizes the call from the pinned pair, grant and claim and the authenticated caller. Every ordinary settle and reconcile call omits the
+  field and is byte for byte unchanged. Spawn Gate refuses to send the tag with any other outcome. It then
+  accepts only a `released` receipt with the same attempt, reservation, task, tracker, project and child. A launch that
+  another legitimate path has settled meanwhile is refused as stale (`state_changed`): nothing is called or released and
+  that path's result stands. Spawn Gate keeps no parked state that blocks an ordinary resolution after a failure that did not spend the approval.
+  Once the approval is spent and until the close finishes, an ordinary bind of that launch to a child is refused, so Work
+  Board and Spawn Gate cannot end up released and child-confirmed.
+  The guard lifts only on proof that nothing was released and nothing is still pending: Work Board's branded refusal, a
+  strictly shaped `held` receipt whose message starts with `close_refused: `. Work Board produces it only after every earlier
+  callback of that attempt has finished and none released it, so it speaks for earlier ambiguous calls too, and only for the
+  one call of the close that is in flight here (a second call meanwhile sends nothing). That moves the record to `refused`,
+  the ordinary path (for example `activeCards.reconcile.v1`) may bind the exact ordinary child again, and the same close, if
+  repeated, is a new close attempt, not a replay: `verify` and `close` read every check again (ledger, tokens, card rows, host, tuple and receipt), and only if the evidence is exactly what was read and the record is still refused does the guard come back, in one transaction, before it settles; any failure there sends nothing and writes nothing. An ambiguous (authorized) close is different: it continues as the same call, without new reads. A timeout, an abort, any thrown error (a
+  refusal code included), a malformed or unexpected answer, an unbranded `held`, or a receipt for another child or scope
+  proves nothing, since an earlier call may still commit: the record stays `authorized`, also across a restart, and only
+  the same close (the idempotent settle again) resolves it. No later read of Work Board is treated as proof of "not committed".
+- **Release.** In one transaction the row moves from `unknown` to `released` with the child id kept (never cleared) and
+  the audit record is closed; the row's `child_at` stays exactly as stored, null included, because the close never invents a
+  sighting time: its own time is recorded only as the audit record's `closed_at`. Until then the row stays `unknown` and the card stays fenced; a lost reply is continued
+  by repeating the same call, which neither reads the host again nor spends again. A closed pair repeated writes
+  nothing and calls nothing.
+- **A failed re-check after `verify`.** If the `close` re-check fails, Spawn Gate has written nothing, settled nothing
+  and released nothing: the approval is unspent, the row stays `unknown`, the card stays fenced, and the held message
+  carries the exact reason. The same request after the cause is gone makes one close and one spend.
+- **Final release re-reads the pin.** In the transaction that finishes a close, before any audit, release or Staffing write, the row's
+  task, project, card key, parent, role, dispatch marker and request digest are read again and must equal what the audit and the
+  approval pinned; a moved row cannot finalize locally even after an exact committed Work Board reply (the record stays
+  authorized, the guard stays, the exact retry continues). A close and its closed replay answer the recorded marker.
+- **Exact-ID host list.** Only an empty, well-formed answer proves a child absent. A list that holds the child contradicts absence;
+  a list that holds an unrelated thread, or an entry without an id, contradicts the request itself: a retryable hold, nothing spent.
+- **The start gate during an authorized close.** While a close is authorized (awaiting its settle, ambiguity included) the
+  unresolved gate also refuses, before any reserve call, a start of the exact same project and card key whatever its task id, or of
+  the same task. Other cards and other projects behave as before. After a definitive refusal or the completion it is lifted.
+- **Evidence of a retry after a refusal.** When a new send moves a refused close back to authorized, the host observation, the Work Board
+  facts and the Staffing audit of that send replace the record's current evidence in the same transaction, numbered by
+  `evidence_seq`; the refused send's evidence is appended to the record's `history` and never overwritten. The refusal's observed time is stored as `refused_at` in the same write as the move to refused, and the history entry carries it as `refusedAt` plus the retry's own time as `archivedAt`; the retry time is never used as the refusal time. The claim identity
+  (operator, decision, binding, authorization time) is unchanged, and the terminal record carries the `evidence_seq` of the send
+  that succeeded.
+- **`verify` stays read-only on shifting evidence.** A fresh or refused `verify` evaluates the row and the Staffing evidence
+  before the host reads and again after them, answers positively only if both agree, and answers the validated dispatch
+  marker; any shift is a final hold with nothing written.
+- **Never.** No role attachment, no `no_start`, no start, no staffed-success event for a closed child (immediate or
+  recovered; an unfinished approval that lost to an ordinary resolution does not suppress that resolution's event), no
+  change to another launch or to the settle format.
+- **Staffing v1 launch only.** Before the approval is spent, before the settle and again when the row is released, the
+  original admitted tuple and the settled receipt (with its binding digest) are read and compared with the digests pinned at authorization. The
+  receipt must name this attempt and be `unknown`, or `started` for this child with the admitted fields of the
+  tuple. A started receipt is kept byte for byte and audited with its actual attachment state (`keep_started_receipt`);
+  only an `unknown` receipt is recovered (`recover_started_receipt`, pending). A missing, partial or unreadable tuple, a missing or foreign receipt, a receipt without its original binding digest (64 lowercase hex, never treated as empty), another status or child, or any
+  change stops the close and keeps the fence. Otherwise the existing recovery sets `started` with attachment `pending`
+  for the exact original tuple, and the result is checked to read exactly so. The receipt format cannot say who or why,
+  so the audit record carries the operator, the decision, the pinned digests and separate labelled times. Work Board
+  sends up to three, each `{ at, source }` with a short label of the record it was read from: `attachedAt` (the
+  first sighting; the child's exact creation time is not recorded), `finalMessageAt` (the observed completed turn is
+  kept) and `detachedMissingAt`. A time nobody recorded is `{ at: null, source: "not-recorded" }`, and so is a missing
+  key; it is never a reason to stop, while the tuple and receipt checks still are. Spawn Gate adds its own: an explicit
+  `threadCreatedAt` of `{ at: null, source: "not-recorded" }`, the dispatch marker time, labelled as not thread creation,
+  `dispatchFailedAt` (the earliest `spawn_error` start event) and the earliest same-parent
+  dispatch failure event it recorded for the same project and parent within five minutes after that marker, each with
+  the number of such events or `not-recorded`. Those events carry no attempt ID, so they corroborate by project, parent
+  and time only, and the second is not proof it was this child. No time is substituted for another or taken from now. The audit holds only these times, a limits note and digests, no raw record content.
+
 ### Work Board staffing v2
 
 The strength table stores one family per strength and provider. A project

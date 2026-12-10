@@ -98,9 +98,17 @@ export function createActiveCards(sdk: BbPluginApi["sdk"]) {
       if (result.status === "held" || result.attemptId !== input.attemptId) throw admissionUnavailable();
       return result;
     },
-    async settle(input: z.infer<typeof reconcileInput> & {
-      outcome: "no_start" | "unknown" | "child_confirmed" | "child_stopped"; threadId?: string;
-    }, signal: AbortSignal) {
+    async settle(input: z.infer<typeof reconcileInput> & (
+      // `operatorClose: true` marks only the approved one-time operator close's child_stopped callback. It carries no
+      // authority of its own; Work Board checks the pinned pair, grant and claim. Every other call omits the key, so its
+      // bytes are unchanged.
+      | { outcome: "no_start" | "unknown" | "child_confirmed" | "child_stopped"; threadId?: string }
+      | { outcome: "child_stopped"; threadId: string; operatorClose: true }
+    ), signal: AbortSignal) {
+      const tag = (input as { operatorClose?: unknown }).operatorClose;
+      if ("operatorClose" in input && (tag !== true || input.outcome !== "child_stopped")) {
+        throw admissionUnavailable();
+      }
       const result = await sdk.plugins.callRpc({
         pluginId: "work-board", method: "activeCards.settle.v1", input,
         outputSchema: z.union([receipt, held]), signal,

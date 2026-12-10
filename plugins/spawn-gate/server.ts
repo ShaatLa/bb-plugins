@@ -3,6 +3,7 @@ import { createCardEnrollment, createCardProofs } from "./card-admission";
 import { reconcileInput, reconcileOutput } from "./active-cards";
 import { createActiveCardRecovery } from "./active-card-recovery";
 import { createActiveCardLedger } from "./active-card-ledger";
+import { createOperatorClose, operatorCloseGrantInput, operatorCloseGrantOutput, operatorCloseInput, operatorCloseOutput } from "./active-card-operator-close";
 import { createHash, randomBytes } from "node:crypto";
 import { defineRpcContract, experimental_PluginRpcRefusal, type BbPluginApi, type MessageDispatchHookContext } from "@get-bb/plugin-sdk";
 import { z } from "zod";
@@ -69,6 +70,8 @@ export const rpcContract = defineRpcContract({
   start: { experimental_description: 'Run the project builder in Script mode, or build the launch from a card in Card mode. Set dryRun explicitly to validate without minting or launching, e.g. {"projectId":"proj_example","parentThreadId":"thr_example","args":[],"dryRun":true}.', input: startInput, output: startOutput },
   "activeCards.capabilities.v1": { input: z.object({}).strict(), output: z.object({ protocol: z.literal(1), cardStarts: z.literal("required") }).strict() },
   "activeCards.reconcile.v1": { input: reconcileInput, output: reconcileOutput },
+  "activeCards.operatorClose.v1": { input: operatorCloseInput, output: operatorCloseOutput },
+  "activeCards.operatorCloseGrant.v1": { input: operatorCloseGrantInput, output: operatorCloseGrantOutput },
   "start.v2": { experimental_description: "Run the project builder and return a launch result or a confirmed pre-mint refusal.", input: startV2Input, output: startV2Output },
   "profiles.list.v1": { input: profileListInput, output: profileListOutput },
   "profiles.settings.read": { input: profileListInput, output: profileSettingsOutput },
@@ -152,14 +155,19 @@ Use the configured workflow. Changing gate settings to get a child started chang
     CREATE TABLE IF NOT EXISTS gate_token_arms (digest TEXT PRIMARY KEY, arm TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS gate_admission_arms (thread TEXT PRIMARY KEY, arm TEXT NOT NULL);`);
   const metrics = await createMetrics(bb, db);
-  const ledger = createActiveCardLedger(db, metrics.recordStaffedSuccess);
+  // A launch ended by the operator close is not a staffed success: its child never became a working session.
+  const staffedSuccess = (key: string, childId: string, at?: string | null) => {
+    if (!ledger.operatorClosed(key)) metrics.recordStaffedSuccess(key, childId, at);
+  };
+  const ledger = createActiveCardLedger(db, staffedSuccess);
   // A child the ledger bound but whose staffed event never landed (a swallowed write failure) gets it here.
   const staffedChildren = db.prepare<[], { key: string; childId: string; at: string | null }>(`
     SELECT m.attempt_key AS key, l.child_id AS childId, l.child_at AS at
     FROM gate_staffed_experiment_v1 m JOIN active_card_launches_v1 l ON l.local_id = m.attempt_key
-    WHERE m.recordedAt IS NULL AND l.child_id IS NOT NULL ORDER BY m.rowid LIMIT 200`);
+    WHERE m.recordedAt IS NULL AND l.child_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM active_card_operator_close_v1 c WHERE c.local_id = l.local_id AND c.state = 'closed') ORDER BY m.rowid LIMIT 200`);
   const recoverStaffedEvents = () => {
-    try { for (const { key, childId, at } of staffedChildren.all()) metrics.recordStaffedSuccess(key, childId, at); }
+    try { for (const { key, childId, at } of staffedChildren.all()) staffedSuccess(key, childId, at); }
     catch { bb.log.warn("Could not recover staffed experiment events"); }
   };
   const enrollment = createCardEnrollment(db, resolveSource, policy);
@@ -520,6 +528,7 @@ Use the configured workflow. Changing gate settings to get a child started chang
     v2.recovered(row.attemptId, { threadId, hostId: environment?.hostId ?? null,
       environmentId: thread.environmentId ?? null }, row.phase === "released" ? "unconfirmed" : "confirmed");
   }
+  const operatorClose = createOperatorClose(bb, db, ledger, staffing.recovered);
   const recoveryStop = new AbortController();
   let scanning = false;
   async function recoverOutstanding() {
@@ -584,6 +593,14 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "activeCards.capabilities.v1": (_input, context) => {
       requireWorkBoard(context.experimental_caller);
       return { protocol: 1 as const, cardStarts: "required" as const };
+    },
+    "activeCards.operatorCloseGrant.v1": (input, context) => {
+      requireWorkBoard(context.experimental_caller);
+      return operatorClose.install(input);
+    },
+    "activeCards.operatorClose.v1": (input, context) => {
+      requireWorkBoard(context.experimental_caller);
+      return operatorClose.close(input, context.experimental_signal);
     },
     "activeCards.reconcile.v1": async ({ attemptId, reservationId }, context) => {
       requireWorkBoard(context.experimental_caller);
