@@ -32,7 +32,7 @@ function Target({ target }: { target: PauseTarget }) {
 
 function Reason({ pause, questions }: { pause: CardPause; questions: TaskQuestion[] }) {
   const targets = pause.targets;
-  if (!targets) return pause.signal === "manual" ? <LinkedText text={pause.reason} copy={false} /> : <>{pause.reason}</>;
+  if (!targets) return <LinkedText text={pause.reason} copy={false} />;
   if (!targets.length) {
     const id = /owner question (\S+)$/.exec(pause.reason)?.[1];
     const question = pause.signal === "owner_question" ? placeChecks(questions).find(q => q.id === id) : undefined;

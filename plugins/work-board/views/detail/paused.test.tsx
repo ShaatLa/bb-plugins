@@ -3,11 +3,20 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { PausedBlock, pauseDetailsFor, questionAnchor } from "./paused";
 
-vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useBbNavigate: () => ({ openUrl: () => false }) }));
+vi.mock("@get-bb/plugin-sdk/app", async (actual) => ({ ...await actual<object>(), useBbNavigate: () => ({ openUrl: () => false }), Markdown: ({ content }: { content: string }) => <span data-native-reference="">{content}</span> }));
 afterEach(() => { cleanup(); vi.useRealTimers(); });
 const until = "2026-11-01T14:00:00.000Z";
 const pause = { signal: "manual", reason: "Waiting", until };
 const row = { ...pause, source: "manual", threadId: "thr_example", startedAt: "2026-11-01T06:00:00.000Z" };
+it("passes automatic and manual session references to the host Markdown renderer", () => {
+  const { container, rerender } = render(<PausedBlock pauses={[{ signal: "background", reason: "background work in @thread:thr_example", until: null }]} />);
+  expect(container.querySelector("[data-native-reference]")?.textContent).toBe("@thread:thr_example");
+  rerender(<PausedBlock pauses={[{ ...pause, reason: "Waiting for @thread:thr_example" }]} />);
+  expect(container.querySelector("[data-native-reference]")?.textContent).toBe("@thread:thr_example");
+  rerender(<PausedBlock pauses={[{ signal: "background", reason: "Running", until: null }]} />);
+  expect(screen.getByText("Running")).toBeTruthy();
+  expect(container.querySelector("[data-native-reference], a")).toBeNull();
+});
 function time() { vi.useFakeTimers({ toFake: ["Date"] }); vi.setSystemTime(new Date("2026-11-01T10:00:00.000Z")); }
 it("shows the latest time, matched actor and elapsed bar", () => {
   time();
@@ -81,10 +90,16 @@ it("hides the resolved question id and uses its link when found", () => {
   const questions = [{ id: "q_example", kind: "decision", prompt: "Ready?" }] as import("../../shared/contract").TaskQuestion[];
   const { container, rerender } = render(<PausedBlock pauses={[{ signal: "owner_question", reason, until: null, targets: [] }]} questions={questions} />);
   expect(screen.getByText("decision «Ready?»")).toBeTruthy();
+  expect(screen.getByText("decision «Ready?»").getAttribute("href")).toBe(`#${questionAnchor("q_example")}`);
   expect(container.textContent).not.toContain("q_example");
   rerender(<PausedBlock pauses={[{ signal: "owner_question", reason, until: null, targets: [] }]} />);
   expect(container.querySelector("a")).toBeNull();
   expect(container.textContent).not.toContain("q_example");
+});
+it("preserves links for structured task and question targets", () => {
+  render(<PausedBlock pauses={[{ signal: "held", reason: "waiting", until: null, targets: [{ kind: "task", taskKey: "EXA-1" }, { kind: "question", questionId: "q_example", label: "check 2" }] }]} />);
+  expect(screen.getByText("EXA-1").getAttribute("href")).toBe("/plugins/work-board/work-board/task/EXA-1");
+  expect(screen.getByText("check 2").getAttribute("href")).toBe(`#${questionAnchor("q_example")}`);
 });
 it("reports action failures", async () => {
   const onError = vi.fn();
