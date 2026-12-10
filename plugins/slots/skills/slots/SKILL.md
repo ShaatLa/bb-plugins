@@ -149,6 +149,8 @@ the BB server host.
 
 On start, a manager session runs `bb slots observer --self`. The manager (observer) session alone gets the admin tools (`slots_setCapacity`, `slots_grant`, `slots_revoke`, `slots_prioritize`, `slots_observer`, `slots_config`); after becoming observer, start a new turn, and if they are still missing, restart the session. The `bb slots` CLI works meanwhile.
 
+The manager can send one kind of notice to a different thread: `bb slots observer route <event> <thread|none>` (setting `observerEventThreads`, `event=thread_id,...`). A kind without a route goes to the observer; `none` removes a route. `bb slots log` shows each copy as `<event> → <thread> (event-setting|general-observer), sent|failed`. Before installing an older Slots release, clear the routes (`bb slots config unset observerEventThreads`, or `observer route <event> none` for each kind): the older release rejects the key at start.
+
 Configuration: read and change one key at a time. `bb slots config get <key>`
 returns that key only; `bb slots config set <key> <value>` and
 `bb slots config unset <key>` (reset to the current machine default) return only

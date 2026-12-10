@@ -2219,3 +2219,407 @@ describe("orphan sweep", () => {
     expect(await h.invoke("runRegister", { threadId: "a", useId })).toMatchObject({ ok: true, data: { regId: null, reason: "off" } });
   });
 });
+
+describe("per-event observer recipients", () => {
+  const addThreads = (h: Awaited<ReturnType<typeof setup>>, ...ids: string[]) => { for (const id of ids) h.threads.set(id, makeThreadResponse({ id, title: `Title ${id}`, environmentId: "env" })); };
+  const config = async (h: Awaited<ReturnType<typeof setup>>) => JSON.parse(await readFile(join(h.path, "config.json"), "utf8")).values as Record<string, string>;
+  const routes = async (h: Awaited<ReturnType<typeof setup>>) => (await h.invoke("observer", {})) as Result<{ eventThreads: Record<string, string> }>;
+  const sentTo = (h: Awaited<ReturnType<typeof setup>>) => (h.send.mock.calls as unknown as [{ threadId: string }][]).map(([request]) => request.threadId);
+  const deliveriesOf = async (h: Awaited<ReturnType<typeof setup>>) => {
+    const log = await h.invoke("log", { limit: 1000 }) as { ok: true; data: { events: { type: string; delivery?: Record<string, string> }[] } };
+    return log.data.events.filter(e => e.type === "observer-delivery").map(e => e.delivery!);
+  };
+
+  it("keeps the key in config.json, outside the native settings, and reads empty by default", async () => {
+    const h = await setup(); addThreads(h, "c");
+    expect(Object.keys(h.harness.registrations.settingsDescriptors)).not.toContain("observerEventThreads");
+    expect(await routes(h)).toMatchObject({ ok: true, data: { eventThreads: {} } });
+    expect((await h.harness.behavior.runCli(["config", "set", "observerEventThreads", " expire=c , warn=b "])).exitCode).toBe(0);
+    expect((await config(h)).observerEventThreads).toBe("warn=b,expire=c");
+    expect((await h.harness.behavior.runCli(["config", "get", "observerEventThreads"])).stdout).toContain("warn=b,expire=c");
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: { warn: "b", expire: "c" } } });
+  });
+
+  it("validates every writer the same way and accepts a thread of another project", async () => {
+    const h = await setup(); addThreads(h, "c");
+    h.threads.set("other", makeThreadResponse({ id: "other", title: "Other project", environmentId: "env", projectId: "proj_example" }));
+    h.threads.set("old", makeThreadResponse({ id: "old", environmentId: "env", archivedAt: Date.parse("2026-11-07T12:00:00Z") }));
+    const writes = [(value: string) => h.invoke("settingsWrite", { values: { observerEventThreads: value } }), (value: string) => h.invoke("config", { operation: "set", key: "observerEventThreads", value })];
+    for (const write of writes) {
+      for (const bad of ["nope=b", "warn=b,warn=c", "warn=", "=b", "warn=missing", "warn=old", "warn=far", "warn=b=c", "warn b"]) expect(await write(bad), bad).toMatchObject({ ok: false });
+      expect(await write("expire=other")).toMatchObject({ ok: true });
+      expect(await write("")).toMatchObject({ ok: true });
+    }
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: {} } });
+    expect(await h.invoke("settingsWrite", { values: { observerEventThreads: "warn=b" } })).toMatchObject({ ok: true });
+    expect((await h.invoke("settingsWrite", { values: { observerEventThreads: "warn=far" } })).ok).toBe(false);
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: { warn: "b" } } });
+  });
+
+  it("changes one kind at a time: stale views of different kinds both survive, none clears, a whole string replaces the map", async () => {
+    const h = await setup(); addThreads(h, "c", "d");
+    const [first, second] = await Promise.all([h.invoke("observer", { event: "warn", eventThread: "c" }), h.invoke("observer", { event: "expire", eventThread: "d" })]);
+    expect(first.ok && second.ok).toBe(true);
+    expect((await config(h)).observerEventThreads).toBe("warn=c,expire=d");
+    expect(await h.invoke("observer", { event: "warn", eventThread: "none" })).toMatchObject({ ok: true, data: { eventThreads: { expire: "d" } } });
+    expect(await h.invoke("observer", { event: "expire", eventThread: "" })).toMatchObject({ ok: true, data: { eventThreads: {} } });
+    expect(await config(h)).not.toHaveProperty("observerEventThreads");
+    await h.invoke("observer", { event: "warn", eventThread: "c" });
+    await h.invoke("settingsWrite", { values: { observerEventThreads: "revoke=d" } });
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: { revoke: "d" } } });
+    for (const bad of [{ event: "nope", eventThread: "c" }, { event: "warn" }, { eventThread: "c" }, { event: "warn", eventThread: "missing" }, { event: "warn", eventThread: "far" }, { event: "warn", eventThread: "c", clear: true }, { event: "warn", eventThread: "c", events: "warn" }])
+      expect((await h.invoke("observer", bad as never)).ok, JSON.stringify(bad)).toBe(false);
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: { revoke: "d" } } });
+    expect((await h.view()).audit.filter(e => e.type === "observer").map(e => e.reason)).toContain("routes changed: warn none → c");
+  });
+
+  it("routes with the CLI and shows them and the delivery line in the log", async () => {
+    const h = await setup(); addThreads(h, "c");
+    const route = await h.harness.behavior.runCli(["observer", "route", "unleased-load", "c", "--json"]);
+    expect(route.exitCode).toBe(0); expect(JSON.parse(route.stdout!)).toMatchObject({ ok: true, data: { eventThreads: { "unleased-load": "c" } } });
+    expect((await h.harness.behavior.runCli(["observer"])).stdout).toContain("by event: unleased-load=c");
+    expect((await h.harness.behavior.runCli(["observer", "route", "unleased-load", "none"])).exitCode).toBe(0);
+    expect((await h.harness.behavior.runCli(["observer"])).stdout).not.toContain("by event");
+    for (const args of [["route", "nope", "c"], ["route", "warn"], ["route"], ["unknown", "warn", "c"], ["route", "warn", "missing"]]) expect((await h.harness.behavior.runCli(["observer", ...args])).exitCode, args.join(" ")).toBe(1);
+  });
+
+  it("sends a kind to its own recipient and the rest to the general observer, and records each copy once", async () => {
+    const h = await setup(); addThreads(h, "c", "d");
+    await h.invoke("observer", { toThreadId: "d" });
+    await h.invoke("observer", { event: "expire", eventThread: "c" });
+    const lease = await h.grant("a"); h.send.mockClear();
+    h.advance(lease.expiresAt - h.runtime.now() - 300_000);
+    await h.samplerPass(async () => (await h.view()).deliveries?.length === 1);
+    h.advance(300_000);
+    await h.samplerPass(async () => (await h.view()).deliveries?.length === 2);
+    expect(sentTo(h).filter(id => id !== "a").sort()).toEqual(["c", "d"]);
+    expect(await deliveriesOf(h)).toEqual([
+      { event: "warn", recipient: "d", via: "general-observer", result: "sent" },
+      { event: "expire", recipient: "c", via: "event-setting", result: "sent" },
+    ]);
+    const view = (await h.view()).deliveries!;
+    expect(view.map(e => e.delivery)).toEqual([expect.objectContaining({ event: "expire", recipient: "c" }), expect.objectContaining({ event: "warn", recipient: "d" })]);
+    expect(view[0]).toMatchObject({ type: "observer-delivery", hostId: "local" });
+    // The holder's own notice is not an observer copy, and the event's audit keeps its participant.
+    expect(await deliveriesOf(h)).toHaveLength(2);
+    expect((await h.view()).audit.find(e => e.type === "expire")).toMatchObject({ threadId: "a" });
+    const log = (await h.harness.behavior.runCli(["log"])).stdout!;
+    expect(log).toContain("expire → c (event-setting), sent");
+    expect(log).toContain("warn → d (general-observer), sent");
+  });
+
+  it("records a failed send with its error and keeps only the last 50 in the view", async () => {
+    const h = await setup(); addThreads(h, "c");
+    await h.invoke("observer", { event: "revoke", eventThread: "c" });
+    const lease = await h.grant("a");
+    h.send.mockClear(); h.send.mockImplementation((async ({ threadId }: { threadId: string }) => { if (threadId === "c") throw new Error("thread is busy"); return { threadId }; }) as never);
+    expect(await h.invoke("revoke", { leaseId: lease.id, reason: "test" })).toMatchObject({ ok: true });
+    expect(await deliveriesOf(h)).toEqual([{ event: "revoke", recipient: "c", via: "event-setting", result: "failed", error: expect.stringContaining("thread is busy") }]);
+    expect((await h.harness.behavior.runCli(["log"])).stdout).toContain("revoke → c (event-setting), failed: Error: thread is busy");
+    h.send.mockImplementation((async ({ threadId }: { threadId: string }) => ({ threadId })) as never);
+    for (let i = 0; i < 55; i++) { const next = await h.grant("a"); await h.invoke("revoke", { leaseId: next.id, reason: `round ${i}` }); }
+    const view = (await h.view()).deliveries!;
+    expect(view).toHaveLength(50);
+    expect(view[0].delivery).toMatchObject({ result: "sent" });
+    // A restart reads the same list back from the audit files.
+    await h.harness.lifecycle.dispose();
+    const restarted = await setup(h.path);
+    expect((await restarted.view()).deliveries).toEqual(view);
+  });
+
+  it("records a watcher delivery once, and nothing when the watcher suppresses it", async () => {
+    const cwd = await realpath(process.cwd());
+    const make = async () => {
+      const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, { watchWindowSeconds: 60, observerEventThreads: "unleased-load=c" }, {
+        sample: async () => { const startAt = h.runtime.now(); h.advance(30_000); return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0, perPid: [{ cwd, cores: 30 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } }; },
+      });
+      addThreads(h, "c");
+      h.harness.sdk.stub("threads.list", async () => [h.threads.get("a")!]);
+      h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+      return h;
+    };
+    const live = await make();
+    const service = live.harness.behavior.runService("watcher");
+    try { await vi.waitFor(async () => expect(sentTo(live)).toContain("c")); await vi.waitFor(async () => expect((await live.view()).deliveries).toHaveLength(1)); }
+    finally { service.controller.abort(); await service.done; }
+    expect(sentTo(live).sort()).toEqual(["a", "c"]);
+    expect(await deliveriesOf(live)).toEqual([{ event: "unleased-load", recipient: "c", via: "event-setting", result: "sent" }]);
+    const suppressed = await make();
+    suppressed.threads.set("a", makeThreadResponse({ id: "a", environmentId: "env", archivedAt: Date.parse("2026-11-07T12:00:00Z") }));
+    const second = suppressed.harness.behavior.runService("watcher");
+    try { await vi.waitFor(async () => expect(suppressed.harness.sdk.callsTo("threads.list").length).toBeGreaterThan(1)); }
+    finally { second.controller.abort(); await second.done; }
+    expect(suppressed.send).not.toHaveBeenCalled();
+    expect(await deliveriesOf(suppressed)).toEqual([]);
+  });
+
+  it.each(["thread.archived", "thread.deleted"] as const)("clears every route of an ended recipient in one write and keeps the others: %s", async event => {
+    const h = await setup(); addThreads(h, "c", "d");
+    await h.invoke("settingsWrite", { values: { observerEventThreads: "warn=c,expire=c,revoke=d" } });
+    const write = vi.spyOn(h.runtime.store, "saveConfig"); h.send.mockClear();
+    await h.harness.behavior.emitThreadEvent(event, { thread: h.threads.get("c")! });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: { revoke: "d" } } });
+    expect((await config(h)).observerEventThreads).toBe("revoke=d");
+    expect((await h.view()).audit.filter(e => e.type === "observer").at(0)).toMatchObject({ reason: "routes cleared (thread ended): warn c → none, expire c → none" });
+    expect(h.send).not.toHaveBeenCalled();
+    await h.harness.behavior.emitThreadEvent(event, { thread: h.threads.get("d")! });
+    expect(await config(h)).not.toHaveProperty("observerEventThreads");
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: {} } });
+  });
+
+  it("clears a general observer and routes of one ended thread in the same write", async () => {
+    const h = await setup(); addThreads(h, "c");
+    await h.invoke("observer", { toThreadId: "c" }); await h.invoke("observer", { event: "warn", eventThread: "c" });
+    const write = vi.spyOn(h.runtime.store, "saveConfig");
+    await h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("c")! });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(await routes(h)).toMatchObject({ data: { threadId: null, eventThreads: {} } });
+  });
+
+  it("cold start clears every dead route before anything is restored or ended, and sends nothing to them", async () => {
+    const first = await setup(); addThreads(first, "c", "d");
+    await first.configure({ observerEvents: "warn,expire,revoke,release,transfer,grant", observerThreadId: "b", observerEventThreads: "warn=c,expire=d,revoke=c,release=d,transfer=b,grant=d" });
+    await first.grant("a");
+    await first.harness.lifecycle.dispose();
+    const second = await setup(first.path); addThreads(second, "b");
+    second.threads.delete("a"); // the lease's owner is gone too, so it is ended after the routes are cleaned
+    second.send.mockClear();
+    const view = await second.view();
+    expect(view.pools[0].leases).toEqual([]);
+    expect(await config(second)).toMatchObject({ observerEventThreads: "transfer=b" });
+    expect(sentTo(second).filter(id => id === "c" || id === "d")).toEqual([]);
+    expect(view.audit.filter(e => e.type === "observer").map(e => e.reason)).toEqual(expect.arrayContaining([expect.stringContaining("routes cleared (thread ended): warn c → none, expire d → none, revoke c → none, grant d → none, release d → none")]));
+  });
+
+  it("with no valid recipient a kind reaches nobody but the holder", async () => {
+    const first = await setup();
+    await first.configure({ observerThreadId: "b" });
+    const lease = await first.grant("a");
+    await first.harness.lifecycle.dispose();
+    await new DiskStore(first.path).saveConfig({ observerThreadId: "missing", observerEventThreads: "expire=missing2" });
+    const second = await setup(first.path);
+    await second.view();
+    expect(await routes(second)).toMatchObject({ data: { threadId: null, eventThreads: {} } });
+    second.send.mockClear(); second.advance(lease.expiresAt - second.runtime.now());
+    await second.samplerPass(async () => sentTo(second).length > 0);
+    expect(sentTo(second)).toEqual(["a"]);
+    expect(await deliveriesOf(second)).toEqual([]);
+  });
+
+  it("does not send a copy to the holder when the route names the holder, nor to a switched-off kind", async () => {
+    const h = await setup(); addThreads(h, "c");
+    await h.configure({ observerEvents: "expire", observerThreadId: "c", observerEventThreads: "expire=a,warn=c" });
+    const lease = await h.grant("a"); h.send.mockClear();
+    h.advance(lease.expiresAt - h.runtime.now());
+    await h.samplerPass(async () => (await h.view()).pools[0].leases.length === 0);
+    expect(sentTo(h)).toEqual(["a"]);
+    expect(await deliveriesOf(h)).toEqual([]);
+  });
+
+  it("with an empty setting behaves as before: every enabled kind goes to the general observer", async () => {
+    const h = await setup(); addThreads(h, "c");
+    await h.invoke("observer", { toThreadId: "c" });
+    const lease = await h.grant("a"); h.send.mockClear();
+    h.advance(lease.expiresAt - h.runtime.now() - 300_000);
+    await h.samplerPass(async () => (await h.view()).deliveries?.length === 1);
+    expect(sentTo(h).sort()).toEqual(["a", "c"]);
+    expect(await deliveriesOf(h)).toEqual([{ event: "warn", recipient: "c", via: "general-observer", result: "sent" }]);
+    expect(await config(h)).not.toHaveProperty("observerEventThreads");
+  });
+
+  it("keeps gate streaks while a route or the observer is set, changed, cleared or cleaned up", async () => {
+    const h = await setup(); addThreads(h, "c", "d");
+    await h.grant("a"); h.advance(15_000); await h.invoke("gate", { threadId: "a", hostId: "local" });
+    const streak = async () => (await h.view()).gates.local.streak;
+    const before = await streak(); expect(before).toBeGreaterThan(0);
+    for (const step of [
+      () => h.invoke("observer", { event: "warn", eventThread: "c" }),
+      () => h.invoke("settingsWrite", { values: { observerEventThreads: "warn=c,expire=d" } }),
+      () => h.invoke("observer", { toThreadId: "d" }),
+      () => h.configure({ observerEvents: "warn,expire", observerQueueWaitMinutes: 5 }),
+      () => h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("c")! }),
+      () => h.invoke("observer", { event: "expire", eventThread: "none" }),
+      () => h.harness.behavior.runCli(["config", "unset", "observerEventThreads"]),
+      () => h.invoke("observer", { clear: true }),
+    ]) { await step(); expect(await streak()).toBe(before); }
+    // A setting that does re-evaluate the engine still resets it.
+    await h.configure({ loadMax: 10 });
+    expect(await streak()).toBe(0);
+  });
+
+  it("ends a dead owner before a dead holder that is also a route recipient, whatever the lookup order", async () => {
+    const first = await setup();
+    await first.configure({ observerEventThreads: "warn=child" });
+    const lease = await first.grant("a");
+    expect(await first.invoke("transfer", { threadId: "a", toThreadId: "child", leaseId: lease.id })).toMatchObject({ ok: true });
+    await first.harness.lifecycle.dispose();
+    const second = await setup(first.path);
+    second.threads.delete("a"); second.threads.delete("child");
+    second.send.mockClear();
+    const view = await second.view();
+    expect(view.pools[0].leases).toEqual([]);
+    expect(view.audit.filter(e => e.reason === "returned-to-owner")).toEqual([]);
+    expect((second.send.mock.calls as unknown as [unknown][]).filter(([request]) => JSON.stringify(request).includes("Slot returned to you"))).toEqual([]);
+    expect(await config(second)).not.toHaveProperty("observerEventThreads");
+  });
+
+  describe("a watcher copy whose route changed while the first send was pending", () => {
+    async function pendingWatcher() {
+      const cwd = await realpath(process.cwd());
+      const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, { watchWindowSeconds: 60, observerEventThreads: "unleased-load=c" }, {
+        sample: async () => { const startAt = h.runtime.now(); h.advance(30_000); return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0, perPid: [{ cwd, cores: 30 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } }; },
+      });
+      addThreads(h, "c");
+      h.harness.sdk.stub("threads.list", async () => [h.threads.get("a")!]);
+      h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+      let release!: () => void;
+      const gate = new Promise<void>(resolve => { release = resolve; });
+      h.send.mockImplementationOnce((async ({ threadId }: { threadId: string }) => { await gate; return { threadId }; }) as never);
+      const service = h.harness.behavior.runService("watcher");
+      await vi.waitFor(() => expect(sentTo(h)).toEqual(["a"]));
+      return { h, release, stop: async () => { service.controller.abort(); await service.done; } };
+    }
+    it.each(["cleared", "archived"] as const)("is dropped when the route is %s", async how => {
+      const { h, release, stop } = await pendingWatcher();
+      try {
+        if (how === "cleared") expect(await h.invoke("observer", { event: "unleased-load", eventThread: "none" })).toMatchObject({ ok: true });
+        else await h.harness.behavior.emitThreadEvent("thread.archived", { thread: h.threads.get("c")! });
+        release();
+        const runs = h.harness.sdk.callsTo("threads.list").length;
+        await vi.waitFor(() => expect(h.harness.sdk.callsTo("threads.list").length).toBeGreaterThan(runs + 1));
+      } finally { await stop(); }
+      expect(sentTo(h)).toEqual(["a"]);
+      expect(await deliveriesOf(h)).toEqual([]);
+    });
+    it("still goes to its recipient when the route did not change", async () => {
+      const { h, release, stop } = await pendingWatcher();
+      try { release(); await vi.waitFor(async () => expect((await h.view()).deliveries).toHaveLength(1)); } finally { await stop(); }
+      expect(sentTo(h)).toEqual(["a", "c"]);
+    });
+  });
+
+  it("is cleared before a downgrade by unset or by routing every kind to none", async () => {
+    const h = await setup(); addThreads(h, "c");
+    await h.configure({ observerEventThreads: "warn=c,expire=c" });
+    expect(Object.keys(await config(h))).toContain("observerEventThreads");
+    const unset = await h.harness.behavior.runCli(["config", "unset", "observerEventThreads"]);
+    expect(unset.exitCode).toBe(0);
+    expect(await config(h)).not.toHaveProperty("observerEventThreads");
+    expect(await routes(h)).toMatchObject({ data: { eventThreads: {} } });
+    await h.configure({ observerEventThreads: "warn=c,expire=c" });
+    for (const event of ["warn", "expire"]) expect((await h.harness.behavior.runCli(["observer", "route", event, "none"])).exitCode).toBe(0);
+    expect(await config(h)).not.toHaveProperty("observerEventThreads");
+    // The saved file then holds only keys the previous release reads.
+    expect(JSON.parse(await readFile(join(h.path, "config.json"), "utf8"))).toEqual({ version: 1, values: expect.any(Object) });
+  });
+
+  describe("every rollout kind reaches its route through the real event", () => {
+    const KINDS = ["warn", "expire", "revoke", "queue-wait", "gate-hold", "idle-lease", "clock-resync"] as const;
+    it.each(KINDS)("%s", async kind => {
+      const cwd = await realpath(process.cwd());
+      const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, kind === "idle-lease" ? { watchWindowSeconds: 60, idleLeaseMinutes: 10 } : undefined, kind === "idle-lease" ? {
+        sample: async () => { const startAt = h.runtime.now(); h.advance(30_000); return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0, perPid: [{ cwd, cores: 0 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } }; },
+      } : undefined);
+      addThreads(h, "c", "d");
+      await h.invoke("observer", { toThreadId: "d" });
+      expect(await h.invoke("settingsWrite", { values: { observerEventThreads: KINDS.map(event => `${event}=c`).join(",") } })).toMatchObject({ ok: true });
+      const delivered = async () => (await deliveriesOf(h)).some(d => d.event === kind);
+      if (kind === "warn" || kind === "expire") {
+        const lease = await h.grant("a"); h.send.mockClear();
+        h.advance(lease.expiresAt - h.runtime.now() - (kind === "warn" ? 300_000 : 0));
+        await h.samplerPass(delivered);
+      } else if (kind === "revoke") {
+        const lease = await h.grant("a");
+        expect(await h.invoke("revoke", { leaseId: lease.id, reason: "test" })).toMatchObject({ ok: true });
+      } else if (kind === "queue-wait" || kind === "gate-hold") {
+        await h.configure({ observerQueueWaitMinutes: 1, observerGateHoldMinutes: 1 });
+        h.metrics.mockResolvedValue({ memFreePct: 5, load1: 99 });
+        await h.request("a");
+        await h.samplerPass(async () => h.metrics.mock.calls.length > 0);
+        h.advance(120_000);
+        await h.samplerPass(delivered);
+      } else if (kind === "idle-lease") {
+        await h.grant("a");
+        h.harness.sdk.stub("threads.list", async () => [h.threads.get("a")!]);
+        h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+        const service = h.harness.behavior.runService("watcher");
+        try { await vi.waitFor(async () => expect(await delivered()).toBe(true), { timeout: 8000 }); } finally { service.controller.abort(); await service.done; }
+      } else {
+        const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "db suite", estMs: 60000, place: "local", clockCheck: true });
+        await h.invoke("gate", { threadId: "a", hostId: "local" }); h.advance(15000); await h.invoke("gate", { threadId: "a", hostId: "local" });
+        const useId = (acquired as { ok: true; data: { useId: string } }).data.useId;
+        await h.harness.behavior.runCli(["clock", "begin", "--use", useId, "--json"], { threadId: "a" });
+        const ended = await h.harness.behavior.runCli(["clock", "end", "--use", useId, "--result", "failed", "--step-state", "none", "--detail", "probe failed", "--json"], { threadId: "a" });
+        expect(JSON.parse(ended.stdout!)).toEqual({ ok: true, data: null });
+      }
+      await vi.waitFor(async () => expect(await delivered()).toBe(true), { timeout: 5000 });
+      const mine = (await deliveriesOf(h)).filter(d => d.event === kind);
+      expect(mine.length).toBeGreaterThan(0);
+      for (const delivery of mine) expect(delivery).toEqual({ event: kind, recipient: "c", via: "event-setting", result: "sent" });
+      expect(sentTo(h)).toContain("c");
+      expect((await deliveriesOf(h)).filter(d => d.recipient === "d" && d.event === kind)).toEqual([]);
+    });
+  });
+
+  describe("a watcher copy whose route changed during the recipient's queue lookup", () => {
+    it.each([["send", false], ["append", true]] as const)("writes nothing and records nothing: %s", async (_mode, appendable) => {
+      const cwd = await realpath(process.cwd());
+      const h: Awaited<ReturnType<typeof setup>> = await setup(undefined, undefined, { watchWindowSeconds: 60, observerEventThreads: "unleased-load=c" }, {
+        sample: async () => { const startAt = h.runtime.now(); h.advance(30_000); return { startAt, endAt: h.runtime.now(), valid: true, unknownCores: 0, perPid: [{ cwd, cores: 30 }], cwdChanged: [], stats: { psMs: 0, lsofMs: 0, lsofCalls: 0, cacheSize: 0 } }; },
+      });
+      addThreads(h, "c", "d");
+      h.harness.sdk.stub("threads.list", async () => [h.threads.get("a")!]);
+      h.harness.sdk.stub("environments.get", async () => ({ hostId: "local", status: "ready", path: cwd }) as never);
+      const row = { id: "q1", content: [{ type: "text", text: "Earlier notice", mentions: [] }], originPluginId: "slots", state: "queued", editable: true, updatedAt: 42 };
+      let release!: (rows: unknown[]) => void, asked = false;
+      const lookup = new Promise<unknown[]>(resolve => { release = resolve; });
+      h.harness.sdk.stub("threads.queuedMessages.list", async ({ threadId }: { threadId: string }) => { if (threadId !== "c") return []; asked = true; return lookup as never; });
+      h.harness.sdk.stub("threads.queuedMessages.update", async () => row as never);
+      const service = h.harness.behavior.runService("watcher");
+      try {
+        await vi.waitFor(() => expect(asked).toBe(true));
+        // The route is reassigned while the lookup is out, then the lookup answers.
+        expect(await h.invoke("observer", { event: "unleased-load", eventThread: "d" })).toMatchObject({ ok: true });
+        release(appendable ? [row] : []);
+        const runs = h.harness.sdk.callsTo("threads.list").length;
+        await vi.waitFor(() => expect(h.harness.sdk.callsTo("threads.list").length).toBeGreaterThan(runs + 1));
+      } finally { service.controller.abort(); await service.done; }
+      expect(sentTo(h)).not.toContain("c");
+      expect(h.harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([]);
+      expect((await deliveriesOf(h)).filter(d => d.recipient === "c")).toEqual([]);
+    });
+  });
+
+  describe("recipients are checked against the machines of the same write", () => {
+    const withHost = (h: Awaited<ReturnType<typeof setup>>) => h.configure({ remoteHosts: "host_example=2" });
+    const routesOf = async (h: Awaited<ReturnType<typeof setup>>) => (await routes(h) as unknown as { data: { eventThreads: Record<string, string>; threadId: string | null } }).data;
+    it("rejects a route to a thread on a machine the same write removes", async () => {
+      const h = await setup(); await withHost(h);
+      expect(await h.invoke("settingsWrite", { values: { observerEventThreads: "warn=far" } })).toMatchObject({ ok: true });
+      await h.invoke("settingsWrite", { values: { observerEventThreads: "" } });
+      const rejected = await h.invoke("settingsWrite", { values: { remoteHosts: "", observerEventThreads: "warn=far" } });
+      expect(rejected).toMatchObject({ ok: false, error: { message: expect.stringContaining("remoteHosts") } });
+      expect((await h.view()).hostSettings).toHaveProperty("host_example");
+      expect((await routesOf(h)).eventThreads).toEqual({});
+      expect(await h.invoke("settingsWrite", { values: { remoteHosts: "", observerThreadId: "far" } })).toMatchObject({ ok: false });
+      expect((await routesOf(h)).threadId).toBeNull();
+    });
+    it("accepts a route to a thread on a machine the same write adds", async () => {
+      const h = await setup();
+      expect(await h.invoke("settingsWrite", { values: { observerEventThreads: "warn=far" } })).toMatchObject({ ok: false });
+      expect(await h.invoke("settingsWrite", { values: { remoteHosts: "host_example=2", observerEventThreads: "warn=far" } })).toMatchObject({ ok: true });
+      expect((await routesOf(h)).eventThreads).toEqual({ warn: "far" });
+      expect(await config(h)).toMatchObject({ remoteHosts: "host_example=2", observerEventThreads: "warn=far" });
+    });
+    it("does the same for the general observer, and for config set of one key", async () => {
+      const h = await setup();
+      expect(await h.invoke("settingsWrite", { values: { remoteHosts: "host_example=2", observerThreadId: "far" } })).toMatchObject({ ok: true });
+      expect((await routesOf(h)).threadId).toBe("far");
+      expect(await h.invoke("settingsWrite", { values: { observerThreadId: "b", remoteHosts: "" } })).toMatchObject({ ok: true });
+      expect((await routesOf(h)).threadId).toBe("b");
+      expect(await h.invoke("settingsWrite", { values: { remoteHosts: "", observerThreadId: "far" } })).toMatchObject({ ok: false });
+      expect(await h.invoke("config", { operation: "set", key: "observerEventThreads", value: "warn=far" })).toMatchObject({ ok: false });
+    });
+  });
+});

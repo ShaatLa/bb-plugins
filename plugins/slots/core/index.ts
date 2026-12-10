@@ -4,7 +4,7 @@ import { updateWatch } from "./watch.js";
 import {
   DEFAULT_SETTINGS, OBSERVER_EVENTS, POOLS, THIS_MAC, INPUT_REFUSALS, INPUT_PRESENT_CODES, type InputRecord, type InputRefusal, type InputTransportSummary, placeReasonText, voidedRuns, acceptedLocalReason, isAvoidablePlace, visiblePlaceEvent,
   type AuditEvent, type AuditType, type Context, type Effect, type EngineOutput, type NotificationMessage,
-  type HostState, type DeviceInfo, type ObserverEvent, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
+  type HostState, type DeviceInfo, type ObserverEvent, type ObserverVia, type GateState, type HostSettings, type PoolName, type Input, type Lease, type LogParams,
   type Priority, type Result, type Settings, type SlotsError, type State, type PlaceReason, type PlacementSummary, type Use, type ClockRecord, CLOCK_RESULTS, STEP_STATES,
   type StatusSnapshot, type Transition, type DenyReason, type ProbeOutcome, type LocalModelReadiness,
 } from "../contract.js";
@@ -32,6 +32,7 @@ export function validateSettings(settings: Settings): string | null {
     s.heartbeatIntervalMs < s.leaseTtlMs &&
     (s.observerThreadId === null || text(s.observerThreadId)) &&
     Array.isArray(s.observerEvents) && s.observerEvents.every(e => OBSERVER_EVENTS.includes(e)) &&
+    (s.observerEventThreads === undefined || (typeof s.observerEventThreads === "object" && s.observerEventThreads !== null && Object.entries(s.observerEventThreads).every(([event, id]) => OBSERVER_EVENTS.includes(event as ObserverEvent) && text(id)))) &&
     Number.isSafeInteger(s.observerQueueWaitMs) && s.observerQueueWaitMs > 0 &&
     Number.isSafeInteger(s.observerGateHoldMs) && s.observerGateHoldMs > 0 &&
     ["off", "warn"].includes(s.watchPolicy) && Number.isFinite(s.watchCores) && s.watchCores >= 1 &&
@@ -44,6 +45,16 @@ export function validateSettings(settings: Settings): string | null {
     ? null : "Invalid settings (capacities, gate thresholds, TTL/heartbeat interval or port range)";
 }
 const text = (value: unknown): value is string => typeof value === "string" && value.trim().length > 0;
+/**
+ * Who gets the observer copy of an event, and why: the kind's own recipient, else the general observer.
+ * Null when the kind is switched off in `observerEvents`, or nobody is set for it.
+ */
+export function observerRecipient(settings: HostSettings, event: ObserverEvent): { threadId: string; via: ObserverVia } | null {
+  if (!settings.observerEvents.includes(event)) return null;
+  const own = settings.observerEventThreads?.[event];
+  if (own) return { threadId: own, via: "event-setting" };
+  return settings.observerThreadId ? { threadId: settings.observerThreadId, via: "general-observer" } : null;
+}
 const priority = (value: unknown): value is Priority => value === "urgent" || value === "high" || value === "normal";
 const rank = { urgent: 0, high: 1, normal: 2 };
 const sorted = (state: State) => state.requests.map((request, index) => ({ request, index }))
@@ -301,10 +312,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
     effects.push({ type: "audit", event: structuredClone(event) });
     return event;
   };
-  const notify = (threadId: string, reason: AuditType, message: NotificationMessage) => effects.push({ type: "notify", threadId, reason, ...message });
+  const notify = (threadId: string, reason: AuditType, message: NotificationMessage, observer?: Extract<Effect, { type: "notify" }>["observer"]) => effects.push({ type: "notify", threadId, reason, ...message, ...(observer ? { observer } : {}) });
   const observer = (hostId: string, reason: ObserverEvent, message: NotificationMessage, ...recipients: string[]) => {
-    const { observerThreadId: id, observerEvents } = settingsFor(ctx.settings, hostId);
-    if (id && !recipients.includes(id) && observerEvents.includes(reason)) notify(id, reason, message);
+    const route = observerRecipient(settingsFor(ctx.settings, hostId), reason);
+    if (route && !recipients.includes(route.threadId)) notify(route.threadId, reason, message, { event: reason, via: route.via, hostId });
   };
   const fields = (l: Lease) => ({ hostId: l.hostId, pool: l.pool, ...(l.device ? { device: l.device } : {}), threadId: l.holderThreadId, requestId: l.requestId, leaseId: l.id });
   const refresh = (l: Lease) => {
@@ -537,8 +548,10 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
         audit(alert.reason, { hostId: input.hostId, reason: [alert.message.title, ...alert.message.lines.map(line => line.value), alert.message.hint].filter(Boolean).join("; ") });
         const recipients = alert.reason === "unleased-load" && alert.subject.threadIds.length === 1 ? [...alert.subject.threadIds] : [];
         const config = settingsFor(ctx.settings, input.hostId);
-        if (config.observerThreadId && config.observerEvents.includes(alert.reason) && !recipients.includes(config.observerThreadId)) recipients.push(config.observerThreadId);
-        for (const threadId of recipients) effects.push({ type: "notify", threadId, reason: alert.reason, ...alert.message, watch: { hostId: input.hostId, subject: alert.subject, holderThreadId: alert.holderThreadId } });
+        const route = observerRecipient(config, alert.reason);
+        const watch = { hostId: input.hostId, subject: alert.subject, holderThreadId: alert.holderThreadId };
+        for (const threadId of recipients) effects.push({ type: "notify", threadId, reason: alert.reason, ...alert.message, watch });
+        if (route && !recipients.includes(route.threadId)) effects.push({ type: "notify", threadId: route.threadId, reason: alert.reason, ...alert.message, watch, observer: { event: alert.reason, via: route.via, hostId: input.hostId } });
       }
       break;
     }
@@ -934,6 +947,12 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       audit("observer", { hostId: input.hostId, reason: `${input.previousThreadId ?? "none"} → ${next ?? "none"}; events: ${input.previousEvents.join(",")} → ${settings.observerEvents.join(",")}` });
       if (next) notify(next, "observer", { title: "Observer changed", lines: [{ value: "You are now the Machine Slots observer." }, { label: "Events", value: settings.observerEvents.join(", ") || "no events" }] });
       if (!input.previousEnded && input.previousThreadId && input.previousThreadId !== next) notify(input.previousThreadId, "observer", { title: "Observer changed", lines: [{ value: `Observer handed over to ${input.title ?? "none"}.` }] });
+      break;
+    }
+    case "observerRoutes": {
+      if (!input.changes.length) break;
+      const changes = input.changes.map(c => `${c.event} ${c.from ?? "none"} → ${c.to ?? "none"}`).join(", ");
+      audit("observer", { hostId: input.hostId, reason: `routes ${input.cause === "ended" ? "cleared (thread ended)" : "changed"}: ${changes}` });
       break;
     }
     case "restored":

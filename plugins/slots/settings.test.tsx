@@ -18,7 +18,7 @@ const status: StatusView = { at, localHostId: "laptop", hostSettings: { laptop: 
   gates: { laptop: { latest: { at, memFreePct: 40, load1: 2, passed: true }, streak: 1, awayStreak: 1, lastCountedAt: at } } };
 const defaults: Record<SettingKey, number | string> = {
   heavyCapacity: 4, heavyCapacityWithModel: 4, remoteHostsWithModel: "", deviceHosts: "", modelHoldMinutes: 60, localModelCapacity: 1, serviceCapacity: 8, memFreeMinPct: 20, loadMax: 18,
-  gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEvents: "warn,expire",
+  gateSamples: 2, gateIntervalSeconds: 15, leaseTtlMinutes: 30, maxEstimateMinutes: 720, heartbeatIntervalMinutes: 10, observerThreadId: "", observerEventThreads: "", observerEvents: "warn,expire",
   observerQueueWaitMinutes: 20, observerGateHoldMinutes: 15, portFrom: 41000, portTo: 41099, grantMode: "auto", watchPolicy: "warn", watchCores: 3, watchWindowSeconds: 120,
   idleLeaseMinutes: 30, remoteHosts: "", machineTools: "", heavyCapacityAway: 4, loadMaxAway: 18, remoteHostsAway: "", remoteLoadMax: 18, remoteLoadMaxAway: 18, awayMinutes: 10,
   dockerClockSkewLimitMs: 20, dockerClockResync: "on", inputTransport: "off", inputRoots: "",
@@ -312,7 +312,8 @@ const common: Record<string, number> = {
 const thisMacGroup: Record<string, number> = { heavyCapacity: 1, heavyCapacityWithModel: 1, localModelCapacity: 1, serviceCapacity: 1, loadMax: 1, gateSamples: 1, gateIntervalSeconds: 1 };
 const otherMachineGroup: Record<string, number> = { remoteHosts: 1, remoteHostsWithModel: 1, deviceHosts: 1, machineTools: 1, remoteLoadMax: 1 };
 // Settings that have no control on this page; they stay reachable through `bb slots config`.
-const offPage = ["heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMaxAway", "awayMinutes", "inputRoots"];
+// observerEventThreads has its page rows in a later change; until then it is edited with `bb slots observer route`.
+const offPage = ["heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMaxAway", "awayMinutes", "inputRoots", "observerEventThreads"];
 
 function bound(slot: ReturnType<typeof page>["slot"]) {
   const count = new Map<string, number>();
@@ -323,7 +324,7 @@ function bound(slot: ReturnType<typeof page>["slot"]) {
 test("every setting has exactly its listed number of controls in each selection state, and the settings left off the page are listed", async () => {
   expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(31);
   expect([...Object.keys(common), ...Object.keys(thisMacGroup), ...Object.keys(otherMachineGroup), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
-  expect(offPage).toHaveLength(6);
+  expect(offPage).toHaveLength(7);
   const { slot } = page(machines);
   await slot.findByText(/now 40% free/);
   // This Mac on show: its group and the common ones; nothing of the other-machine group.

@@ -10,11 +10,11 @@ import { registerRecoveryWait } from "./recovery-wait";
 import { dirname, join } from "node:path";
 import { setTimeout as sleep } from "node:timers/promises";
 import { z } from "zod";
-import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
-import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
+import { DEFAULT_SETTINGS, LOCAL_OVERRIDE_REASONS, SETUP_STEPS, INPUT_CLEANUP_RETRY_MS, type InputRecord, type InputCleanupResult, type InputPendingCode, visiblePlaceEvent, LOCAL_MODEL_MAX, SERVICE_MAX, POOLS, SLOTS_CHANGED, type AuditEvent, type ObserverDelivery, type ObserverEvent, OBSERVER_EVENTS, type Effect, type Settings, type State, type Input, type Result, type RpcMethods, type HostSettings, SETTING_KEYS, type SettingKey, type SettingValues, type SettingsFormView, type SettingView } from "./contract.js";
+import { apply, inputTransportSummary, capacityFor, deviceList, localModelReadiness, initialState, placementSummary, portCandidates, statusSnapshot, validateSettings, settingsFor, observerRecipient, voidedRuns, REMOTE_READING_MS } from "./core/index.js";
 import { decidePresence, presenceHostContract, type Presence, type RawPresence } from "./presence.js";
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
-import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
+import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { createOrphanManager, type HostApi } from "./orphan-manager.js";
 import type { OrphanMode } from "./orphans.js";
@@ -93,6 +93,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     maxEstimateMinutes: { type: "number", label: "Longest estimate", description: `Requests with a longer estimate are refused; also caps how far an estimate extends a lease.`, default: 720, experimental_schema: z.number().int().min(10).max(10080) },
     heartbeatIntervalMinutes: { type: "number", label: "Heartbeat interval", description: `Minutes before expiry to warn an idle holder; must be below lease time.`, default: 10, experimental_schema: z.number().int().min(1).max(10079) },
     observerThreadId: { type: "string", label: "Observer", description: `Session receiving manager notifications; leave empty for none.`, default: "", experimental_schema: z.string().max(200) },
+    observerEventThreads: { type: "string", label: "Observer recipients by event", description: `event=thread_id, comma-separated: a thread receiving that kind of notification instead of the observer; empty sends every kind to the observer.`, default: "", experimental_schema: observerEventThreadsSchema },
     observerEvents: { type: "string", label: "Observer events", description: `Comma-separated event names; empty disables notifications.`, default: DEFAULT_SETTINGS.observerEvents.join(","), experimental_schema: observerEventsSchema },
     observerQueueWaitMinutes: { type: "number", label: "Request wait threshold", description: `Minutes before alerting the manager about queued work.`, default: 20, experimental_schema: z.number().int().min(1).max(10080) },
     observerGateHoldMinutes: { type: "number", label: "Machine busy threshold", description: `Minutes before alerting the manager about a failing machine check.`, default: 15, experimental_schema: z.number().int().min(1).max(10080) },
@@ -134,7 +135,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   function effectiveValues() { return Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as {
     watchPolicy: "off" | "warn"; watchCores: number; watchWindowSeconds: number; idleLeaseMinutes: number;
     heavyCapacity: number; heavyCapacityWithModel: number; serviceCapacity: number; remoteHostsWithModel: string; deviceHosts: string; modelHoldMinutes: number; localModelCapacity: number; memFreeMinPct: number; loadMax: number; gateSamples: number;
-    gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string;
+    gateIntervalSeconds: number; leaseTtlMinutes: number; maxEstimateMinutes: number; heartbeatIntervalMinutes: number; observerThreadId: string; observerEventThreads: string;
     observerEvents: string; observerQueueWaitMinutes: number; observerGateHoldMinutes: number; portFrom: number; portTo: number; grantMode: string; remoteHosts: string; machineTools: string;
     heavyCapacityAway: number; loadMaxAway: number; remoteHostsAway: string; remoteLoadMax: string; remoteLoadMaxAway: string; awayMinutes: number; dockerClockSkewLimitMs: number; dockerClockResync: string;
     inputTransport: string; inputRoots: string;
@@ -146,6 +147,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     return value as number | string;
   }
   for (const key of SETTING_KEYS) if (explicit[key] !== undefined) validateField(key, explicit[key], true);
+  /** Settings that only choose who is told about an event and when; saving them never re-evaluates the engine's runtime state. */
+  const NOTICE_ONLY_KEYS = new Set<string>(["observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes"]);
   async function persistConfig(patch: Partial<SettingValues>, unset: SettingKey[] = []) {
     const next = { ...explicit };
     for (const key of SETTING_KEYS) if (patch[key] !== undefined) next[key] = validateField(key, patch[key]);
@@ -170,7 +173,9 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     }
     explicit = next;
     settings = await getSettings();
-    if (initialized) await transition({ type: "restored" });
+    // Who is told about an event changes no measurement: a gate streak, a watcher episode or an idle timer must survive such a write.
+    const touched = [...Object.keys(patch), ...unset];
+    if (initialized && !touched.every(key => NOTICE_ONLY_KEYS.has(key))) await transition({ type: "restored" });
     bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
   }
   function settingView(key: SettingKey): SettingView {
@@ -199,6 +204,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       memFreeMinPct: values.memFreeMinPct, loadMax: Math.min(values.loadMax, cores), gateSamples: values.gateSamples,
       gateIntervalMs: values.gateIntervalSeconds * 1000, leaseTtlMs: values.leaseTtlMinutes * 60000, maxEstimateMs: values.maxEstimateMinutes * 60000,
       heartbeatIntervalMs: values.heartbeatIntervalMinutes * 60000, observerThreadId: values.observerThreadId.trim() || null,
+      observerEventThreads: parseObserverEventThreads(values.observerEventThreads),
       observerEvents: parseObserverEvents(values.observerEvents), observerQueueWaitMs: values.observerQueueWaitMinutes * 60000,
       observerGateHoldMs: values.observerGateHoldMinutes * 60000,
       withModel: values.heavyCapacityWithModel < 0 ? Math.min(values.heavyCapacity, cores) : Math.min(values.heavyCapacityWithModel, cores),
@@ -263,11 +269,24 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     try { return await Promise.race([promise, new Promise<never>((_, reject) => { timer = setTimeout(() => reject(new DeadlineError("SDK call timed out")), ms); })]); }
     finally { clearTimeout(timer); }
   }
+  /** The last 50 copies sent to observer recipients, newest first; also in the audit files. */
+  let deliveries: AuditEvent[] = [];
+  async function recordDelivery(hostId: string, delivery: ObserverDelivery) {
+    const event: AuditEvent = { seq: 0, at: runtime.now(), type: "observer-delivery", hostId, delivery };
+    deliveries = [event, ...deliveries].slice(0, 50);
+    try { await store.audit(event); } catch (error) { bb.log.warn(`Slots delivery record failed: ${String(error)}`); }
+    bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() });
+  }
   async function sendNotification(effect: Extract<Effect, { type: "notify" }>) {
+    let error: unknown;
+    // An observer copy goes out only while its route still names this recipient; asked again right before the write, after the queue lookup.
+    const proceed = () => !effect.observer || observerRecipient(settingsFor(settings, effect.observer.hostId), effect.observer.event)?.threadId === effect.threadId;
     try {
       const text = formatNotification(effect);
-      await sendOrAppend(bb, { threadId: effect.threadId, text, guard: deadline });
-    } catch (error) { bb.log.warn(`Slots notify ${effect.threadId} failed: ${String(error)}`); }
+      if (!await sendOrAppend(bb, { threadId: effect.threadId, text, guard: deadline, proceed })) return;
+    } catch (caught) { error = caught; bb.log.warn(`Slots notify ${effect.threadId} failed: ${String(caught)}`); }
+    // The one point every observer copy passes, the watcher's included; a copy the watcher suppressed never gets here.
+    if (effect.observer) await recordDelivery(effect.observer.hostId, { event: effect.observer.event, recipient: effect.threadId, via: effect.observer.via, result: error === undefined ? "sent" : "failed", ...(error === undefined ? {} : { error: String(error).slice(0, 200) }) });
   }
   async function transition(input: Input, manualSample = false, verified = new Set<string>(), pending: Extract<Effect, { type: "notify" }>[] = [], away?: Record<string, number>) {
     if (input.type === "threadEnded") titles.delete(input.threadId);
@@ -401,7 +420,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   async function checkThread(threadId: string) {
     const thread = await lookup(threadId);
     if (!thread || thread.deletedAt || thread.archivedAt) {
-      if (settings.observerThreadId === threadId) await changeObserver(null, settings.observerEvents.join(","), true);
+      await clearRecipients(new Set([threadId]));
       await transition({ type: "threadEnded", threadId, reason: thread?.archivedAt ? "archived" : "deleted" });
       return null;
     }
@@ -425,10 +444,19 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (event.type === "place" && (event.at >= runtime.now() - DAY || event.retryOf)) remember(event);
     }
     await orphans.load();
+    deliveries = await store.deliveries(runtime.now());
+    // Phase 1 only reads: no core transition runs and no notice leaves before every recipient is known to be alive.
+    // Owners before holders, whatever the recipients are: a dead holder must never return a lease to a dead owner.
+    const ids = new Set([...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId), ...(settings.observerThreadId ? [settings.observerThreadId] : []), ...Object.values(settings.observerEventThreads ?? {})]);
+    const ended = new Map<string, "archived" | "deleted">();
+    for (const id of ids) {
+      const thread = await lookup(id);
+      if (!thread || thread.deletedAt || thread.archivedAt) ended.set(id, thread?.archivedAt ? "archived" : "deleted");
+    }
+    // Phase 2: clear every invalid route in one write, then restore with the cleaned map, then end the dead participants.
+    await clearRecipients(new Set(ended.keys()));
     await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
-    const ids = new Set([...(settings.observerThreadId ? [settings.observerThreadId] : []), ...state.requests.map(r => r.threadId), ...state.leases.map(l => l.ownerThreadId), ...state.leases.map(l => l.holderThreadId)]);
-    // Owners first: a dead child must never return a lease to a dead owner.
-    for (const id of ids) await checkThread(id);
+    for (const [threadId, reason] of ended) await transition({ type: "threadEnded", threadId, reason });
     initialized = true;
   }
   async function sample(manual = false, away?: Record<string, number>) {
@@ -454,11 +482,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     });
   }
   const invalid = (message: string): Result<never> => ({ ok: false, error: { code: "invalid-input", message } });
-  async function localThread(threadId: string) {
+  /** `hosts`: the machines a thread may be on; default the saved ones, a write passes the list it is about to save. */
+  async function localThread(threadId: string, hosts: readonly string[] = Object.keys(settings.hosts)) {
     const thread = await checkThread(threadId);
     if (!thread) throw new Error("Thread is missing, archived or deleted");
     const hostId = (thread.environmentId ? (await deadline(bb.sdk.environments.get({ environmentId: thread.environmentId }))).hostId : null);
-    if (hostId !== localHostId && !(hostId && Object.hasOwn(settings.hosts, hostId))) throw new Error(`Slots leases only on the BB server host (${localHostId}) and machines listed in the remoteHosts setting; thread ${threadId} is on ${hostId ?? "an unknown host"}`);
+    if (hostId !== localHostId && !(hostId && hosts.includes(hostId))) throw new Error(`Slots leases only on the BB server host (${localHostId}) and machines listed in the remoteHosts setting; thread ${threadId} is on ${hostId ?? "an unknown host"}`);
     return Object.assign(thread, { slotsHostId: hostId as string });
   }
   async function changeObserver(threadId: string | null, events: string, previousEnded = false) {
@@ -471,6 +500,32 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       ...(previousEvents.join(",") !== nextEvents.join(",") ? { observerEvents: nextEvents.join(",") } : {}) });
     settings = await getSettings();
     await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded, title: target?.title ?? threadId });
+  }
+  /** Drops every recipient that is gone (the general observer and any kind's route) in one config write; one audit record names the kinds that lost theirs. */
+  async function clearRecipients(gone: ReadonlySet<string>) {
+    const previousThreadId = settings.observerThreadId, previousEvents = settings.observerEvents;
+    const generalGone = previousThreadId !== null && gone.has(previousThreadId);
+    const routes = settings.observerEventThreads ?? {};
+    const changes = OBSERVER_EVENTS.flatMap(event => routes[event] && gone.has(routes[event]!) ? [{ event, from: routes[event]!, to: null }] : []);
+    if (!generalGone && !changes.length) return;
+    const kept = Object.fromEntries(Object.entries(routes).filter(([event]) => !changes.some(c => c.event === event))) as Partial<Record<ObserverEvent, string>>;
+    const none = changes.length > 0 && Object.keys(kept).length === 0;
+    await persistConfig({ ...(generalGone ? { observerThreadId: "" } : {}), ...(changes.length && !none ? { observerEventThreads: formatObserverEventThreads(kept) } : {}) }, none ? ["observerEventThreads"] : []);
+    settings = await getSettings();
+    if (generalGone) await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, previousEnded: true, title: null });
+    if (changes.length) await transition({ type: "observerRoutes", hostId: localHostId, cause: "ended", changes });
+  }
+  /** Changes one kind's recipient (`null` clears it) and nothing else: reads the current map under the queue, so two clients with an old view edit different kinds independently. */
+  async function setEventThread(event: ObserverEvent, threadId: string | null) {
+    if (threadId) await localThread(threadId);
+    const routes = settings.observerEventThreads ?? {};
+    const from = routes[event] ?? null;
+    if (from === threadId) return;
+    const next = { ...routes };
+    if (threadId) next[event] = threadId; else delete next[event];
+    await persistConfig(Object.keys(next).length ? { observerEventThreads: formatObserverEventThreads(next) } : {}, Object.keys(next).length ? [] : ["observerEventThreads"]);
+    settings = await getSettings();
+    await transition({ type: "observerRoutes", hostId: localHostId, cause: "set", changes: [{ event, from, to: threadId }] });
   }
   let hostName: { until: number; value: string | null } | undefined;
   async function refreshHosts() {
@@ -589,9 +644,19 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
           else patch = { [p.key]: typeof defaults[p.key as SettingKey] === "number" && typeof p.value === "string" ? Number(p.value) : p.value };
         }
         const candidate = { ...readValues(), ...patch, ...Object.fromEntries(unset.map(key => [key, defaults[key]])) } as ReturnType<typeof readValues>;
-        if (("observerThreadId" in patch || unset.includes("observerThreadId")) && candidate.observerThreadId.trim()) await localThread(candidate.observerThreadId.trim());
-        const previousThreadId = settings.observerThreadId, previousEvents = settings.observerEvents;
+        // A recipient is checked against the machines this same write leaves configured, not the ones it replaces.
+        const candidateHosts = parseRemoteHosts(candidate.remoteHosts).map(([hostId]) => hostId).filter(hostId => hostId !== localHostId);
+        if (("observerThreadId" in patch || unset.includes("observerThreadId")) && candidate.observerThreadId.trim()) await localThread(candidate.observerThreadId.trim(), candidateHosts);
+        if ("observerEventThreads" in patch) {
+          // One check for every writer: each recipient of the written map must be a live thread on a Slots host; the map is stored in its canonical form.
+          const routes = parseObserverEventThreads(String(candidate.observerEventThreads));
+          for (const id of new Set(Object.values(routes))) await localThread(id, candidateHosts);
+          patch = { ...patch, observerEventThreads: formatObserverEventThreads(routes) };
+        }
+        const previousThreadId = settings.observerThreadId, previousEvents = settings.observerEvents, previousRoutes = settings.observerEventThreads ?? {};
         await persistConfig(patch, unset);
+        const routeChanges = OBSERVER_EVENTS.flatMap(event => (previousRoutes[event] ?? null) === (settings.observerEventThreads?.[event] ?? null) ? [] : [{ event, from: previousRoutes[event] ?? null, to: settings.observerEventThreads?.[event] ?? null }]);
+        if (routeChanges.length) await transition({ type: "observerRoutes", hostId: localHostId, cause: "set", changes: routeChanges });
         if (previousThreadId !== settings.observerThreadId || previousEvents.join(",") !== settings.observerEvents.join(",")) {
           const target = settings.observerThreadId ? await lookup(settings.observerThreadId) : null;
           await transition({ type: "observer", hostId: localHostId, previousThreadId, previousEvents, title: target?.title ?? settings.observerThreadId });
@@ -600,9 +665,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       }
       if (method === "observer") {
         const target = p.clear ? null : p.self ? p.threadId : p.toThreadId ?? settings.observerThreadId;
-        if (p.clear || p.self || p.toThreadId || p.events !== undefined) await changeObserver(target, p.events ?? settings.observerEvents.join(","));
+        if (p.event !== undefined) await setEventThread(p.event, p.eventThread && p.eventThread !== "none" ? p.eventThread : null);
+        else if (p.clear || p.self || p.toThreadId || p.events !== undefined) await changeObserver(target, p.events ?? settings.observerEvents.join(","));
         const thread = settings.observerThreadId ? await checkThread(settings.observerThreadId) : null;
-        return { ok: true, data: { threadId: settings.observerThreadId, title: thread?.title ?? null, events: settings.observerEvents } };
+        return { ok: true, data: { threadId: settings.observerThreadId, title: thread?.title ?? null, events: settings.observerEvents, eventThreads: { ...(settings.observerEventThreads ?? {}) } } };
       }
       if (method === "status") {
         // This Mac first, then the configured machines, then any other host that still holds work.
@@ -623,7 +689,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const dockerHosts = [localHostId, ...Object.keys(settings.hosts)].filter(id => typeof p.hostId !== "string" || id === p.hostId)
           .map(id => dockerHostView(id, id !== localHostId, dockerTargetList.find(target => target.hostId === id)?.requested ?? "off", state.hosts[id]?.dockerHealth, now));
         const spentInputs = inputRecords.filter(r => r.status !== "staged");
-        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
+        return { ok: true, data: { ...snapshot, ...(spentInputs.length ? { inputStaging: structuredClone(spentInputs) } : {}), ...(deliveries.length ? { deliveries: structuredClone(deliveries) } : {}), dockerHosts, hostSettings, localHostId, deviceHosts: settings.deviceHosts, modelHoldMinutes: settings.modelHoldMinutes, settingsWarnings, watcher: watcher.diagnostics(), orphans: orphans.report([localHostId, ...Object.keys(settings.hosts)]), placementDay: placementSummary(placeEvents, now - DAY, now + 1, voided) } };
       }
       if (method === "runRegister") return { ok: true, data: await orphans.register(p.threadId, p.useId, p.hostId) };
       if (method === "orphans") return { ok: true, data: orphans.report([localHostId, ...Object.keys(settings.hosts)]) };
@@ -788,7 +854,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   });
   for (const event of ["thread.archived", "thread.deleted"] as const) bb.events.on(event, ({ thread }) => serial(async () => {
     await initialize();
-    if (settings.observerThreadId === thread.id) await changeObserver(null, settings.observerEvents.join(","), true);
+    await clearRecipients(new Set([thread.id]));
     await transition({ type: "threadEnded", threadId: thread.id, reason: event === "thread.archived" ? "archived" : "deleted" });
     await orphans.threadEnded(thread.id);
   }));
@@ -804,6 +870,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       await serial(async () => transition(usage, false, verified, pending));
       for (const effect of pending) {
         if (signal.aborted || disposed || settings.watchPolicy === "off") break;
+        // These sends start after the queue is free, so the route may have changed since the engine chose it; sendNotification asks again before it writes.
         await sendNotification(effect);
       }
     },

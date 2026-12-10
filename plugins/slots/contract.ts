@@ -29,6 +29,8 @@ export interface HostSettings {
   maxEstimateMs: number;
   heartbeatIntervalMs: number;
   observerThreadId: string | null;
+  /** Own recipient per event kind; a kind without one goes to `observerThreadId`. Absent or empty = no routes. */
+  observerEventThreads?: Partial<Record<ObserverEvent, string>>;
   observerEvents: ObserverEvent[];
   observerQueueWaitMs: number;
   observerGateHoldMs: number;
@@ -52,6 +54,7 @@ export const DEFAULT_SETTINGS: Settings = {
   memFreeMinPct: 20, loadMax: 18, gateSamples: 2, gateIntervalMs: 15_000,
   leaseTtlMs: 1_800_000, maxEstimateMs: 43_200_000, heartbeatIntervalMs: 600_000,
   observerEvents: ["warn", "expire", "revoke", "queue-wait", "gate-hold", "unleased-load", "idle-lease", "clock-resync", "placement-digest"],
+  observerEventThreads: {},
   observerQueueWaitMs: 1_200_000, observerGateHoldMs: 900_000,
   observerThreadId: null, portRange: { from: 41000, to: 41099 },
   grantMode: "auto", hosts: {},
@@ -175,7 +178,7 @@ export interface GateState {
 }
 export interface PortLease { hostId: string; threadId: string; port: number; createdAt: number }
 export type AuditType = "request" | "grant" | "release" | "expire" | "warn" | "revoke" |
-  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan";
+  "use-expired" | "use-dropped" | "unclaimed" | "transfer" | "gate" | "prioritize" | "capacity" | "port" | "port-release" | "queue-wait" | "gate-hold" | "observer" | "unleased-load" | "idle-lease" | "place" | "place-end" | "avoidable-local" | "clock-resync" | "placement-digest" | "local-override-ignored" | "docker-health" | "wrapper-refused" | "input" | "orphan" | "observer-delivery";
 export interface AuditEvent extends PlacementEvidence {
   seq: number; at: number; type: AuditType; hostId?: string; pool?: PoolName; device?: string;
   threadId?: string; requestId?: string; leaseId?: string; port?: number;
@@ -193,6 +196,8 @@ export interface AuditEvent extends PlacementEvidence {
   setupStep?: SetupStep;
   placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
   clock?: ClockRecord;
+  /** `observer-delivery`: the copy sent to an observer recipient; never in the state ring. */
+  delivery?: ObserverDelivery;
   /** `received` is true when a probe answer arrived (its unknown signals are then that host's own), false when none did; absent on mode events. `containers` is the old-container count: 0 is a clean inventory, null unknown. */
   dockerHealth?: { mode: "off" | "observe" | "hold"; files?: DockerHealth["files"]; reasons?: string[]; received?: boolean; containers?: number | null; filesUnknown?: DockerUnknownCode; containersUnknown?: DockerUnknownCode };
   /** `orphan`: one decision of the orphan sweep; `reason` and `outcome` repeat result and stage. No cwd, env or argv. */
@@ -338,6 +343,8 @@ export interface StatusView extends StatusSnapshot {
   leaseHosts?: Record<string, { pools: PoolName[]; name: string | null; tools?: string[] }>;
   /** Heavy runs of the last 24 hours. */
   placementDay?: PlacementSummary;
+  /** The last 50 copies sent to observer recipients, newest first. */
+  deliveries?: AuditEvent[];
   /** Input copies on other machines not yet confirmed removed (their use ended and the cleanup is retrying or spent). */
   inputStaging?: InputRecord[];
   /** Latest orphan-sweep report per host: counters and at most 100 candidate rows each. */
@@ -384,9 +391,14 @@ export interface DeviceInfo { name: string; capacity: number }
 export interface DevicesParams { hostId?: string; devices?: { name: string; capacity?: number }[] }
 export interface LogParams { since?: number; hostId?: string; limit?: number }
 /** Server implements these methods with boundary validation; these types have no SDK dependency. */
-export interface ObserverParams { threadId?: string; self?: boolean; toThreadId?: string; clear?: boolean; events?: string }
-export interface ObserverView { threadId: string | null; title: string | null; events: ObserverEvent[] }
-export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
+/** `event` with `eventThread` (a thread id, or `""` to clear) changes one kind's recipient and nothing else. */
+export interface ObserverParams { threadId?: string; self?: boolean; toThreadId?: string; clear?: boolean; events?: string; event?: ObserverEvent; eventThread?: string }
+export interface ObserverView { threadId: string | null; title: string | null; events: ObserverEvent[]; eventThreads: Partial<Record<ObserverEvent, string>> }
+/** Why an observer notice went to its recipient: the kind's own setting, or the general observer. */
+export type ObserverVia = "event-setting" | "general-observer";
+/** One copy sent to an observer recipient and how it ended; recorded where the message is sent. */
+export interface ObserverDelivery { event: ObserverEvent; recipient: string; via: ObserverVia; result: "sent" | "failed"; error?: string }
+export const SETTING_KEYS = ["heavyCapacity", "heavyCapacityWithModel", "remoteHostsWithModel", "deviceHosts", "modelHoldMinutes", "localModelCapacity", "memFreeMinPct", "loadMax", "gateSamples", "gateIntervalSeconds", "leaseTtlMinutes", "maxEstimateMinutes", "heartbeatIntervalMinutes", "observerThreadId", "observerEventThreads", "observerEvents", "observerQueueWaitMinutes", "observerGateHoldMinutes", "portFrom", "portTo", "grantMode", "watchPolicy", "watchCores", "watchWindowSeconds", "idleLeaseMinutes", "remoteHosts", "machineTools", "heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "dockerClockSkewLimitMs", "dockerClockResync", "serviceCapacity", "inputTransport", "inputRoots"] as const;
 export type SettingKey = (typeof SETTING_KEYS)[number];
 export type SettingValues = Record<SettingKey, number | string>;
 export interface SettingsFormView { /** With `callerThreadId` from a thread on the BB server host: where BB keeps that thread storage (data folder, thread-storage, thread), for the wrapper to bind its export folder to. */ threadStorage?: string; values: SettingValues; defaults: SettingValues; maxima: Partial<Record<SettingKey, number>>; setKeys: SettingKey[]; cores: number; heavyDefault: number; hosts?: { id: string; name: string | null; connected: boolean }[] }
@@ -458,6 +470,8 @@ export type Input =
   | ({ type: "setCapacity" } & SetCapacityParams)
   | { type: "threadEnded"; threadId: string; reason: "archived" | "deleted" }
   | { type: "observer" | "unleased-load" | "idle-lease"; hostId: string; previousThreadId: string | null; previousEvents: ObserverEvent[]; previousEnded?: boolean; title: string | null }
+  /** One audit record for changed per-event recipients: `to: null` is a cleared route (`cause: "ended"` when its thread is gone). */
+  | { type: "observerRoutes"; hostId: string; cause: "set" | "ended"; changes: { event: ObserverEvent; from: string | null; to: string | null }[] }
   | ({ type: "clockBegin"; token: string } & { threadId: string; useId: string })
   | ({ type: "clockStep" } & RpcMethods["clockStep"]["input"])
   | ({ type: "clockEnd" } & ClockEndParams)
@@ -468,7 +482,7 @@ export type Input =
   | { type: "localModelProbe"; hostId: string; device: string }
   | { type: "tick" } | { type: "restored" };
 export type NotificationMessage = { title: string; lines: { label?: string; value: string }[]; hint?: string };
-export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string } } & NotificationMessage) |
+export type Effect = ({ type: "notify"; threadId: string; reason: AuditType; watch?: { hostId: string; subject: UsageSubject; holderThreadId?: string }; observer?: { event: ObserverEvent; via: ObserverVia; hostId: string } } & NotificationMessage) |
   { type: "audit"; event: AuditEvent };
 export type EngineOutput = UseOutcome | { kind: "queued"; position: number } | RequestOutcome | ReleaseOutcome | HeartbeatOutcome | GateOutcome |
   Lease | PortLease | SlotRequest | { capacity: number } | { devices: DeviceInfo[] } | ClockBeginOutcome | { kind: "stepping" } | { kind: "refused"; reason: string } | ProbeOutcome | null;

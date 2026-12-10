@@ -11,6 +11,17 @@ const thread = { threadId: id };
 const host = { hostId: id };
 const device = z.string().regex(/^[A-Za-z0-9][A-Za-z0-9._-]{0,31}$/, "Device name: 1–32 letters, digits, '.', '_' or '-'");
 export const observerEventsSchema = z.string().refine(value => value.trim() === "" || value.split(",").every(name => OBSERVER_EVENTS.includes(name.trim() as ObserverEvent)), "Unknown observer event");
+/** `event=thr_id[,event=thr_id]`: one recipient per observer event kind; empty = none. */
+export const observerEventThreadsSchema = z.string().max(4000).refine(value => {
+  const entries = value.split(",").map(e => e.trim()).filter(Boolean);
+  const parts = entries.map(e => /^([a-z-]+)=([A-Za-z0-9_-]{1,200})$/.exec(e));
+  return parts.every(m => m && OBSERVER_EVENTS.includes(m[1] as ObserverEvent)) && new Set(parts.map(m => m![1])).size === parts.length;
+}, "Use event=thread_id, comma-separated, each known event at most once");
+export const parseObserverEventThreads = (value: string): Partial<Record<ObserverEvent, string>> =>
+  Object.fromEntries(observerEventThreadsSchema.parse(value).split(",").map(e => e.trim()).filter(Boolean).map(e => e.split("="))) as Partial<Record<ObserverEvent, string>>;
+/** The canonical string of a route map, in `OBSERVER_EVENTS` order; empty when there are no routes. */
+export const formatObserverEventThreads = (routes: Partial<Record<ObserverEvent, string>>): string =>
+  OBSERVER_EVENTS.flatMap(event => routes[event] ? [`${event}=${routes[event]}`] : []).join(",");
 /** `host_id=capacity[,host_id=capacity]`: other bb machines that may lease heavy work. */
 export const remoteHostsSchema = z.string().max(4000).refine(value => {
   const ids = value.split(",").map(e => e.trim()).filter(Boolean).map(e => /^([A-Za-z0-9_-]{1,200})=(\d{1,4})$/.exec(e)?.[1]);
@@ -66,7 +77,9 @@ export const inputs = {
   settingsRead: z.object({}).strict(),
   settingsWrite: z.object({ values: z.partialRecord(z.enum(SETTING_KEYS), z.union([z.number(), z.string()])).optional(), unset: z.array(z.enum(SETTING_KEYS)).optional() }).strict(),
   config: z.object({ operation: z.enum(["show", "get", "set", "unset"]).default("show"), key: z.enum(SETTING_KEYS).optional(), value: z.union([z.number(), z.string()]).optional(), callerThreadId: z.string().optional() }).strict(),
-  observer: z.object({ threadId: id.optional(), self: z.boolean().optional(), toThreadId: id.optional(), clear: z.boolean().optional(), events: observerEventsSchema.optional() }).strict().refine(p => Number(!!p.self) + Number(!!p.toThreadId) + Number(!!p.clear) <= 1 && (!p.self || !!p.threadId), "Choose self, target thread or clear; self requires a caller"),
+  observer: z.object({ threadId: id.optional(), self: z.boolean().optional(), toThreadId: id.optional(), clear: z.boolean().optional(), events: observerEventsSchema.optional(), event: z.enum(OBSERVER_EVENTS).optional(), eventThread: z.string().trim().max(200).optional() }).strict().refine(p => Number(!!p.self) + Number(!!p.toThreadId) + Number(!!p.clear) <= 1 && (!p.self || !!p.threadId), "Choose self, target thread or clear; self requires a caller")
+    .refine(p => (p.event === undefined) === (p.eventThread === undefined), "event and eventThread go together")
+    .refine(p => p.event === undefined || (!p.self && !p.toThreadId && !p.clear && p.events === undefined), "A per-event recipient is changed alone; pass event and eventThread without the other options"),
   request: z.object({ ...thread, ...host, pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), wait: z.literal(false).optional(), timeoutMs: time.optional() }).strict(),
   acquire: z.object({ ...thread, ...host, targetHostId: id.optional(), pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional(), why: z.enum(WRAPPER_REASONS).optional(), localReason: z.string().optional(), retryOf: id.optional(), clockCheck: z.boolean().optional() }).strict(),
   runRegister: z.object({ ...thread, useId: id, hostId: id.optional() }).strict(),

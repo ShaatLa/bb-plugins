@@ -125,6 +125,12 @@ export class DiskStore {
     for await (const event of this.events(now, '"type":"input"')) if (event.type === "input") result.push(event);
     return result;
   }
+  /** The last 50 `observer-delivery` records, newest first. */
+  async deliveries(now: number): Promise<AuditEvent[]> {
+    const result: AuditEvent[] = [];
+    for await (const event of this.events(now, '"type":"observer-delivery"')) if (event.type === "observer-delivery") result.push(event);
+    return result.slice(-50).reverse();
+  }
   /** Every retained `clock-resync` event, oldest first. */
   async clocks(now: number): Promise<AuditEvent[]> {
     const result: AuditEvent[] = [];

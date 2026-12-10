@@ -86,6 +86,7 @@ bb slots local-model-readiness --host <server-host-id> --device <device|local> [
 bb slots heartbeat
 bb slots config [show | set <key> <value> | unset <key>] [--json]
 bb slots observer [--self | --thread <id> | --clear] [--events warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest] [--json]
+bb slots observer route <event> <thread|none> [--json]
 bb slots release [lease-or-request] [--all]
 bb slots status
 bb slots transfer --to <child-thread> [--lease <id>]
@@ -672,6 +673,7 @@ remain policy choices rather than machine-derived limits.
 | maxEstimateMinutes | 720 | 10–10080 minutes; longer estimates are refused |
 | heartbeatIntervalMinutes | 10 | 1–10079 minutes, below TTL |
 | observerThreadId | empty | optional thread ID, maximum 200 characters |
+| observerEventThreads | empty | `event=thread_id,event=thread_id`: a thread receiving that kind of observer notice instead of `observerThreadId`; known events only, one thread per event, each a live thread on the server host or a configured machine (any project); empty sends every kind to the observer. Change one kind with `bb slots observer route <event> <thread\|none>`; `config set` writes the whole map and replaces it |
 | observerEvents | warn,expire,revoke,queue-wait,gate-hold,unleased-load,idle-lease,clock-resync,placement-digest | comma-separated allowed events; also grant,release,transfer,capacity; empty disables copies |
 | observerQueueWaitMinutes / observerGateHoldMinutes | 20 / 15 | 1–10080 minutes |
 | portFrom / portTo | 41000 / 41099 | 1–65535, first <= last |
@@ -706,6 +708,34 @@ ignored. The `slots_observer` tool accepts `self`, `toThreadId`, `clear`, and
 `events` (comma-separated); self uses the calling thread. Targets must be live
 threads on the local host. Handover notifies the new and previous observer and
 is audited. Startup rechecks the observer; archive/deletion clears it automatically.
+
+Per-event recipients: `bb slots observer route <event> <thread|none>` (RPC `observer`
+with `event` and `eventThread`; the tool takes the same fields) gives one event kind its
+own recipient, so a kind can go to a different manager than the general observer. A kind
+without a route goes to the general observer, as before; a kind switched off in
+`observerEvents` goes to no observer, routed or not. A thread already named in the event
+(holder, owner) gets no second copy, and a route equal to the general observer gives one
+message. With no general observer, a routed kind is still delivered and the others are
+not. Routes are checked like the observer, and every writer shares one check. When a
+recipient's thread is archived or deleted, all its routes are removed in one write and
+one audit record names the kinds; startup does the same for every dead recipient before
+leases are restored or ended. Every copy sent to an observer recipient writes an
+`observer-delivery` record (event, recipient, `via` = `event-setting` or
+`general-observer`, `result` = `sent` or `failed`) to the audit log, shown by
+`bb slots log`, and the last 50 appear as `deliveries` in `status`. A copy the load watch
+suppresses leaves no record. A route change or cleanup saves the setting without
+re-evaluating the engine: gate streaks, load-watch episodes and idle timers stay as they
+are (the same holds for `observerThreadId`, `observerEvents` and the two thresholds).
+A copy that waits (behind the holder's own message, or for the recipient's queue lookup)
+is written only if its route still names the same recipient right before the write; if the
+route changed, nothing is sent and no delivery record is made. A write that changes
+`remoteHosts` and a recipient together checks the recipient against the machines that write
+leaves configured.
+
+Downgrading: a release without this setting rejects `observerEventThreads` in
+`config.json` at start. Before installing an older release, clear it with
+`bb slots config unset observerEventThreads`, or run `bb slots observer route <event> none`
+for each routed kind.
 
 The load watch scans own-user processes every 30 seconds and reads only pid, start time, CPU time and cwd; it never reads environment or command lines. Its cwd heuristic is local-host only, may miss short-lived processes and does not cover containers. Approximate measured cost: ~0.03% of one core in-process, ~0.6% including `ps`/`lsof` children on a busy 18-core machine; inspect `bb slots status --json` diagnostics. A0 request/acquire timeout exits 75 and retains queue position for retry with the same command. The default observer filter copies warnings, expiry and revocation. Grant,
 release (including thread end), transfer/return and capacity copies are opt-in; unleased-load, idle-lease, clock-resync and placement-digest are on by default; avoidable-local can also be selected.

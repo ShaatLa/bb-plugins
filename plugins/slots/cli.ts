@@ -1,4 +1,4 @@
-import { PATH_CLASSES, PATH_TRIGGERS, INPUT_REPORTS, INPUT_REFUSALS, INPUT_CLASSES } from "./contract.js";
+import { OBSERVER_EVENTS, PATH_CLASSES, PATH_TRIGGERS, INPUT_REPORTS, INPUT_REFUSALS, INPUT_CLASSES } from "./contract.js";
 import { slotsVersion, type AcquireClient } from "./wrapper-version.js";
 import { dockerHealthReasons } from "./docker-health.js";
 import { cliCommand, defineCli, type BbPluginApi, type PluginCliContext, type PluginCliResult } from "@get-bb/plugin-sdk";
@@ -63,7 +63,8 @@ function humanOutput(method: string, data: unknown): string {
     case "config": return "key" in (data as object) ? `${(data as SettingView).key} = ${(data as SettingView).value}` : Object.entries((data as SettingsFormView).values).map(([key, value]) => `${key} = ${value}`).join("\n");
     case "observer": {
       const view = data as ObserverView;
-      return `Observer ${view.threadId ? `${view.threadId} · ${line(view.title ?? view.threadId)}` : "none"} · events: ${view.events.join(", ") || "none"}`;
+      const routes = Object.entries(view.eventThreads ?? {});
+      return `Observer ${view.threadId ? `${view.threadId} · ${line(view.title ?? view.threadId)}` : "none"} · events: ${view.events.join(", ") || "none"}${routes.length ? ` · by event: ${routes.map(([event, id]) => `${event}=${id}`).join(", ")}` : ""}`;
     }
     case "localModelReadiness": {
       const { state, reasonCode } = data as LocalModelReadiness;
@@ -96,6 +97,7 @@ function humanOutput(method: string, data: unknown): string {
       return events.length ? events.map(e => [new Date(e.at).toISOString(), e.type, e.pool, e.requestId, e.leaseId,
         e.threadId, e.useId, e.port, e.clock ? `clock ${e.clock.result}${e.clock.stepState && e.clock.stepState !== "none" ? ` step ${e.clock.stepState}` : ""}${e.clock.beforeUs ? ` ${e.clock.beforeUs.join("..")}` : ""}${e.clock.afterUs ? ` → ${e.clock.afterUs.join("..")} µs` : e.clock.beforeUs ? " µs" : ""}` : undefined, e.placement ? `${e.placement} ${e.placeReason}${e.avoidable ? " avoidable" : ""}${e.retryOf ? ` retry of ${e.retryOf}` : ""}` : undefined, e.readings ? `memory ${e.readings.memFreePct.toFixed(1)}% · load ${e.readings.load1.toFixed(1)}` : undefined,
         ...(e.dockerHealth ? [`docker ${e.dockerHealth.mode}${e.hostId ? ` ${e.hostId}` : ""}`, ...dockerAuditParts(e.dockerHealth)] : []),
+        e.delivery ? `${e.delivery.event} → ${e.delivery.recipient} (${e.delivery.via}), ${e.delivery.result}${e.delivery.error ? `: ${line(e.delivery.error)}` : ""}` : undefined,
         e.type === "input" ? `${e.outcome}${e.files !== undefined ? ` ${e.files} files ${e.bytes ?? 0} bytes` : ""}` : undefined,
         e.reason ? line(e.reason) : undefined].filter(v => v !== undefined).join(" · ")).join("\n") : "No events.";
     }
@@ -204,12 +206,24 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
       }
       const operation = i.positionals.operation ?? "show";
       return renderResult("config", await invoke("config", { operation, ...(i.positionals.key ? { key: i.positionals.key } : {}), ...(i.positionals.value !== undefined ? { value: i.positionals.value } : {}), ...(ctx.threadId && !i.positionals.key && (operation === "show" || operation === "get") ? { callerThreadId: ctx.threadId } : {}) }), !!i.options.json); } }),
-    observer: cliCommand({ summary: "Show or change the observer and event filter", options: {
+    observer: cliCommand({ summary: "Show or change the observer, its event filter and the recipient of one event kind (`observer route <event> <thread|none>`)", positionals: [
+      { name: "operation", description: "route: set the recipient of one event kind", required: false },
+      { name: "event", description: "Event kind, e.g. unleased-load", required: false },
+      { name: "recipient", description: "Thread ID, or none to send that kind to the observer again", required: false },
+    ], options: {
       json, thread: { type: "string", description: "New observer thread ID" },
       self: { type: "boolean", description: "Make the calling thread the observer" },
       clear: { type: "boolean", description: "Clear the observer" },
       events: { type: "string", description: "Comma-separated observer event names (empty disables)" },
     }, async run(i, c) {
+      if (i.positionals.operation !== undefined) {
+        const { operation, event, recipient } = i.positionals;
+        const bad = (message: string) => renderResult("observer", { ok: false, error: { code: "invalid-input", message } }, !!i.options.json);
+        if (operation !== "route") return bad("usage: observer route <event> <thread|none>");
+        if (!event || !(OBSERVER_EVENTS as readonly string[]).includes(event)) return bad(`event must be one of ${OBSERVER_EVENTS.join(", ")}`);
+        if (!recipient) return bad("usage: observer route <event> <thread|none>");
+        return renderResult("observer", await invoke("observer", { event, eventThread: recipient === "none" ? "" : recipient }), !!i.options.json);
+      }
       return renderResult("observer", await invoke("observer", { ...(i.options.self ? { self: true, threadId: c.threadId } : {}),
         ...(i.options.thread !== undefined ? { toThreadId: i.options.thread } : {}), ...(i.options.clear ? { clear: true } : {}),
         ...(i.options.events !== undefined ? { events: i.options.events } : {}) }), !!i.options.json);
