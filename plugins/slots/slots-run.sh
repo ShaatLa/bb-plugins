@@ -1999,8 +1999,17 @@ run_grouped() {
   gpid= gsig=
   fwd_group() { interrupted=1; [ -n "$gpid" ] || gsig=$1; [ -z "$gpid" ] || kill -s "$1" -- "-$gpid" 2>/dev/null || kill -s "$1" "$gpid" 2>/dev/null; }
   trap "fwd_group HUP" HUP; trap "fwd_group INT" INT; trap "fwd_group TERM" TERM
-  "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&0 &
-  gpid=$!
+  # A background command in some shells (dash) gets its fd 0 replaced before `<&0` is read, so the supervisor would see EOF. With an
+  # open stdin it is copied to fd 9 first and the supervisor reads the copy, closed again in the child. Only this group holds the copy:
+  # the redirection of the group is undone right after the PID is known, which also restores the caller's own fd 9. The cost: in this
+  # registered path an fd 9 passed in by the caller is not visible to the command. A closed stdin keeps the earlier launch, no copy;
+  # the probe copies to fd 9 because `<&0` onto fd 0 itself is never checked by a shell.
+  if (: 9<&0) 2>/dev/null; then
+    { "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&9 9<&- & gpid=$!; } 9<&0
+  else
+    "$perl" -e "$PL" execsup "$reg" "$$" "$@" <&0 &
+    gpid=$!
+  fi
   # A signal that came before the supervisor was known is passed on now.
   [ -z "$gsig" ] || { sig=$gsig; gsig=; fwd_group "$sig"; }
   wait "$gpid"; grc=$?

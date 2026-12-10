@@ -156,6 +156,32 @@ it("runs a registered local command under a supervisor that leads its own proces
   for (const start of [proof.leaderStart, proof.launcherStart]) expect(Math.abs(parseStart(start) - Date.now())).toBeLessThan(5 * 60_000);
   expect(log.match(/slots done use-1/g)).toHaveLength(1);
 });
+// The supervisor must get the caller's stdin: dash replaces fd 0 of a background command before `<&0` is read. The command sees no
+// copy of the stdin at fd 9; with a closed fd 0 the command still runs and its status comes back. Run by the system sh and by dash.
+const dashPath = spawnSync("sh", ["-c", "command -v dash"], { encoding: "utf8" }).stdout.trim();
+const stdinShells = [["sh", "sh"], ["dash", dashPath]] as const;
+async function registeredShell(shell: string, command: string, { input, closed }: { input?: string; closed?: boolean }) {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const dir = await mkdtemp(join(tmpdir(), "slots-wrapper-")); dirs.push(dir);
+  const bb = join(dir, "bb");
+  await writeFile(bb, `#!/bin/sh\n${registering(`${REG_ID} host_local`)}\n`); await chmod(bb, 0o755);
+  const wrapper = ["./slots-run.sh", "--est", "1m", "--job", "test", "--", "sh", "-c", command];
+  const args = closed ? ["-c", 'exec 0<&-; exec "$@"', "closed-stdin", shell, ...wrapper] : wrapper;
+  return spawnSync(closed ? "sh" : shell, args, {
+    cwd: import.meta.dirname, input, encoding: "utf8", timeout: 30000,
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, HOME: home, SLOTS_RUN_TEST_STEP: "0.01" },
+  });
+}
+for (const [name, shell] of stdinShells) {
+  it.skipIf(!shell)(`a registered local run under ${name} passes the exact stdin and status, and the command has no fd 9`, async () => {
+    const result = await registeredShell(shell, 'cat; (: <&9) 2>/dev/null && echo fd9 || echo nofd9; exit 3', { input: "exact\ninput" });
+    expect(result.status, result.stderr).toBe(3); expect(result.stdout).toBe("exact\ninputnofd9\n");
+  });
+  it.skipIf(!shell)(`a registered local run under ${name} with a closed stdin still runs the command and returns its status`, async () => {
+    const result = await registeredShell(shell, 'echo ran; exit 3', { closed: true });
+    expect(result.status, result.stderr).toBe(3); expect(result.stdout).toBe("ran\n");
+  });
+}
 // A pty (through python3) gives the wrapper a terminal on stdin: such a run keeps the plain, ungrouped execution, so no proof
 // would ever be written and no registration is asked for.
 // python ignores SIGPIPE and its children inherit that, which makes `tr | head` spin forever; a real terminal does not.
@@ -2498,7 +2524,7 @@ it.each(["flip", "short"])("never runs a partial runner (%s) and ends with the n
   const result = await runSh(terminalArgs(w, "echo ran-here"), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ TAMPER: tamper }) });
   expect(result.status, result.stderr).toBe(0);
   // The refusal and the nonce marker come back as the remote output, then the command runs here, once.
-  expect(result.stdout).toMatch(/^slots-run: (could not rebuild the runner script|the runner script did not arrive intact)\nslots-run setup-failed [a-z0-9]{24}\nran-here\n$/);
+  expect(result.stdout).toMatch(/^(?:base64: [^\n]*\n)?slots-run: (could not rebuild the runner script|the runner script did not arrive intact)\nslots-run setup-failed [a-z0-9]{24}\nran-here\n$/);
   expect(result.stderr).toContain("remote setup failed before the command started; retrying locally");
   expect(await exists(join(w.home, ".bb-slots"))).toBe(false); // RUNNER never started on the other machine
   const log = await w.log();
