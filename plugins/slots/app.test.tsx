@@ -401,14 +401,14 @@ test("settings sections, collapsed summaries, bb selects, bounded steppers, even
   }, sdk: { projects: { list: async () => [{ id: "proj_a", name: "Project A", updatedAt: 1 }] as any, get: async () => ({ name: "Project A" }) as any },
     threads: { list: async () => [{ id: "manager", projectId: "proj_a", title: "Manager session", status: "idle", deletedAt: null, archivedAt: null, visibility: "visible" }] as any,
     get: async () => ({ title: "Manager session", projectId: "proj_a" }) as any } } });
-  await slot.findByRole("heading", { name: "This Mac" });
-  expect(slot.getAllByRole("heading").map(heading => heading.textContent?.trim()).filter(text => ["This Mac", "Other machines", "Machine check", "Observer and notifications", "Leases", "Advanced"].includes(text ?? "")))
-    .toEqual(["This Mac", "Other machines", "Machine check", "Observer and notifications", "Leases", "Advanced"]);
+  await slot.findByRole("heading", { name: "Machine" });
+  expect(slot.getAllByRole("heading").map(heading => heading.textContent?.trim()).filter(text => ["Machine", "Shared limits", "Observer and notifications", "Leases", "Advanced"].includes(text ?? "")))
+    .toEqual(["Machine", "Shared limits", "Observer and notifications", "Leases", "Advanced"]);
   expect(slot.getByText("No observer · 2 of 11 events on").closest("details")?.open).toBe(true);
   for (const text of ["Load watch warn · Docker resync on · ports 41000–41099", "Load watch · Warn · 3 cores for 120 s · idle notice 30 min", "Dev-server ports · 41000–41099", "Events · 2 of 11 on"])
     expect(slot.getByText(text).closest("details")?.open).toBe(false);
-  expect(slot.getByText("Local model capacity (this Mac)")).toBeTruthy();
-  expect(slot.getByText("Default 1 · max 16. Zero disables the pool.")).toBeTruthy();
+  expect(slot.getByText("Local model capacity")).toBeTruthy();
+  expect(slot.getByText("Default 1 · Local model runs on this Mac. max 16. Zero disables the pool.")).toBeTruthy();
   expect(slot.getAllByText("Grant mode")).toHaveLength(1);
   expect(slot.queryAllByRole("button", { name: /^Reset / })).toEqual([]);
   await pick(slot.getByRole("combobox", { name: "Load watch policy" }), "Off");
@@ -445,7 +445,7 @@ test("Reset appears exactly on fields that differ from their default and unsets 
   const write = vi.fn(() => ({ ok: true, data: form(changed) }));
   const changed = { ...settingValues, watchCores: 5, leaseTtlMinutes: 45, grantMode: "manual", remoteHosts: "host_a=2" };
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(changed) }), settingsWrite: write, status: () => ({ ok: true, data: fixture }) } });
-  await slot.findByRole("heading", { name: "This Mac" });
+  await slot.findByRole("heading", { name: "Machine" });
   expect(slot.getAllByRole("button", { name: /^Reset / }).map(button => button.getAttribute("aria-label")))
     .toEqual(["Reset Other machines to default", "Reset Lease time (minutes) to default", "Reset Grant mode to default", "Reset Cores threshold to default"]);
   expect(slot.getByText("Default 30 · a lease lasts the longer of this or its estimate + 15 minutes")).toBeTruthy();
@@ -460,19 +460,24 @@ test("other machines are picked by name, edited, removed, and unknown ids stay l
   const hosts = [{ id: "laptop", name: "This Mac", connected: true }, { id: "host_a", name: "Build box", connected: false }, { id: "host_b", name: "Spare Mac", connected: true }];
   const write = vi.fn(() => ({ ok: true, data: form(values, { hosts }) }));
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(values, { hosts }) }), settingsWrite: write, status: () => ({ ok: true, data: fixture }) } });
-  await slot.findByText("Build box");
-  expect(slot.getByText("offline")).toBeTruthy();
-  expect(slot.getByText("host_gone")).toBeTruthy();
+  await slot.findByRole("combobox", { name: "Machine" });
+  await slot.findByText(/This Mac now 4\d% free/);
   const add = slot.getByRole("combobox", { name: "Add machine" });
   fireEvent.keyDown(add, { key: "Enter" });
   expect((await within(document.body).findAllByRole("option")).map(option => option.textContent)).toEqual(["Spare Mac"]);
   await act(async () => { fireEvent.keyDown(within(document.body).getByRole("option", { name: "Spare Mac" }), { key: "Enter" }); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=2,host_gone=3,host_b=2" } });
-  const capacity = slot.getByRole("textbox", { name: "Build box heavy jobs capacity" });
+  // The selector lists This Mac, each machine (offline marked, an unknown id by its id).
+  fireEvent.keyDown(slot.getByRole("combobox", { name: "Machine" }), { key: "Enter" });
+  expect((await within(document.body).findAllByRole("option")).map(option => option.textContent)).toEqual(["This Mac", "Build box · offline", "host_gone"]);
+  await act(async () => { fireEvent.keyDown(within(document.body).getByRole("option", { name: "Build box · offline" }), { key: "Enter" }); });
+  const capacity = slot.getByRole("textbox", { name: "Heavy jobs capacity" });
   fireEvent.change(capacity, { target: { value: "5" } });
   await act(async () => { fireEvent.keyDown(capacity, { key: "Enter" }); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=5,host_gone=3" } });
-  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove host_gone" })); });
+  fireEvent.keyDown(slot.getByRole("combobox", { name: "Machine" }), { key: "Enter" });
+  await act(async () => { fireEvent.keyDown(await within(document.body).findByRole("option", { name: "host_gone" }), { key: "Enter" }); });
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove machine" })); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=2" } });
 });
 
@@ -480,8 +485,8 @@ test("removing the only other machine unsets the setting", async () => {
   const values = { ...settingValues, remoteHosts: "host_a=2" };
   const write = vi.fn(() => ({ ok: true, data: form(values) }));
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(values) }), settingsWrite: write, status: () => ({ ok: true, data: fixture }) } });
-  const remove = await slot.findByRole("button", { name: "Remove host_a" });
-  await act(async () => { fireEvent.click(remove); });
+  await pick(await slot.findByRole("combobox", { name: "Machine" }), "host_a");
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove machine" })); });
   expect(write).toHaveBeenLastCalledWith({ unset: ["remoteHosts"] });
 });
 
@@ -516,7 +521,7 @@ test("numeric settings commit once on blur or Enter, not per keystroke", async (
 test("the settings form does not run the 1 s clock", async () => {
   const interval = vi.spyOn(globalThis, "setInterval");
   const { slot } = settingsSlot();
-  await slot.findByRole("heading", { name: "This Mac" });
+  await slot.findByRole("heading", { name: "Machine" });
   expect(interval.mock.calls.map(call => call[1])).not.toContain(1000);
 });
 

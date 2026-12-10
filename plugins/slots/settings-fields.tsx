@@ -30,16 +30,6 @@ export function Row({ label, badge, description, error, errorId, children }: { l
   </div>;
 }
 
-/** A labelled field inside a machine block: label, hint, control, error, all in one narrow column that never exceeds its cell. */
-export function Field({ label, htmlFor, hint, error, errorId, children }: { label: string; htmlFor: string; hint: ReactNode; error?: string | null; errorId?: string; children: ReactNode }) {
-  return <div className="min-w-0 space-y-1">
-    <label htmlFor={htmlFor} className="block break-words text-sm text-foreground">{label}</label>
-    <p className="break-words text-xs leading-snug text-subtle-foreground/75">{hint}</p>
-    <div className="flex min-w-0 flex-wrap items-center gap-2">{children}</div>
-    {error && <p id={errorId} role="alert" className={cn("break-words", errorClass)}>{error}</p>}
-  </div>;
-}
-
 // Rarely changed groups stay closed; the summary line shows their current values.
 export function Collapsible({ title, summary, open, children }: { title: string; summary: string; open?: boolean; children: ReactNode }) {
   return <details open={open} className="space-y-3">
@@ -125,45 +115,34 @@ export function useTextField({ value, check, onCommit, error, onEdit }: { value:
 }
 
 /** A number setting as a row. `settingKey` ties the control to its setting for the page's key-to-control table. */
-export function NumberRow({ settingKey, label, description, value, fallback, min, max, step = 1, onCommit, onReset, error, onEdit }: {
+export function NumberRow({ settingKey, label, description, value, fallback, min, max, step = 1, onCommit, onReset, action, placeholder, error, onEdit }: {
   settingKey: string; label: string; description?: ReactNode; value: number | string; fallback?: number | string; min: number; max: number; step?: number;
-  onCommit: (value: number) => Promise<void>; onReset?: () => void;
+  onCommit: (value: number) => Promise<void>; onReset?: () => Promise<void>; action?: ReactNode; placeholder?: string;
 } & FieldFeedback) {
   const errorId = useId();
   const field = useNumberField({ value, min, max, step, onCommit, error, onEdit });
   return <Row label={label} description={description} error={field.error} errorId={errorId}>
-    {onReset && Number(value) !== Number(fallback) && <ResetButton label={label} onReset={() => { field.discard(); onReset(); }} />}
-    <Input data-setting={settingKey} aria-label={label} aria-describedby={field.error ? errorId : undefined} className="w-24" {...field.inputProps} />
+    {onReset && Number(value) !== Number(fallback) && <ResetButton label={label} onReset={() => { void onReset().then(() => field.discard()).catch(() => { /* refused: the draft stays and the page shows the refusal at this field */ }); }} />}
+    {action}
+    <Input data-setting={settingKey} aria-label={label} aria-describedby={field.error ? errorId : undefined} placeholder={placeholder} className="w-24" {...field.inputProps} />
   </Row>;
 }
 
-/** A number input with its own label, hint and error, for the machine block. `action` sits beside the input. */
-export function NumberField({ settingKey, label, ariaLabel, hint, value, min, max, onCommit, action, error, onEdit }: {
-  settingKey: string; label: string; ariaLabel: string; hint: ReactNode; value: number | string; min: number; max: number;
-  onCommit: (value: number) => Promise<void>; action?: ReactNode;
+/** A text setting as a row; `settingKey` ties the control to its setting for the page's key-to-control table. */
+export function TextRow({ settingKey, label, description, value, check, onCommit, error, onEdit }: {
+  settingKey: string; label: string; description?: ReactNode; value: string; check?: (text: string) => string | null; onCommit: (value: string) => Promise<void>;
 } & FieldFeedback) {
-  const id = useId(), errorId = `${id}-error`;
-  const field = useNumberField({ value, min, max, onCommit, error, onEdit });
-  return <Field label={label} htmlFor={id} hint={hint} error={field.error} errorId={errorId}>
-    <Input id={id} data-setting={settingKey} aria-label={ariaLabel} aria-describedby={field.error ? errorId : undefined} className="w-28 max-w-full" {...field.inputProps} />
-    {action}
-  </Field>;
-}
-
-export function TextField({ settingKey, label, ariaLabel, hint, value, check, onCommit, error, onEdit }: {
-  settingKey: string; label: string; ariaLabel: string; hint: ReactNode; value: string; check?: (text: string) => string | null; onCommit: (value: string) => Promise<void>;
-} & FieldFeedback) {
-  const id = useId(), errorId = `${id}-error`;
+  const errorId = useId();
   const field = useTextField({ value, check, onCommit, error, onEdit });
-  return <Field label={label} htmlFor={id} hint={hint} error={field.error} errorId={errorId}>
-    <Input id={id} data-setting={settingKey} aria-label={ariaLabel} aria-describedby={field.error ? errorId : undefined} className="w-full min-w-0" {...field.inputProps} />
-  </Field>;
+  return <Row label={label} description={description} error={field.error} errorId={errorId}>
+    <Input data-setting={settingKey} aria-label={label} aria-describedby={field.error ? errorId : undefined} className="w-56 max-w-full" {...field.inputProps} />
+  </Row>;
 }
 
-export function Choice({ settingKey, label, value, fallback, options, onChange }: { settingKey: string; label: string; value: string; fallback: string; options: [string, string][]; onChange: (value: string | null) => void }) {
+export function Choice({ settingKey, label, value, fallback, options, onChange, error, errorId }: { settingKey: string; label: string; value: string; fallback: string; options: [string, string][]; onChange: (value: string | null) => void; error?: string | null; errorId?: string }) {
   return <>
     {value !== fallback && <ResetButton label={label} onReset={() => onChange(null)} />}
-    <Select value={value} onValueChange={onChange}><SelectTrigger data-setting={settingKey} aria-label={label} className="w-56 max-w-full"><SelectValue /></SelectTrigger>
+    <Select value={value} onValueChange={onChange}><SelectTrigger data-setting={settingKey} aria-label={label} aria-invalid={error ? true : undefined} aria-describedby={error ? errorId : undefined} className="w-56 max-w-full"><SelectValue /></SelectTrigger>
       <SelectContent>{options.map(([option, text]) => <SelectItem key={option} value={option}>{text}</SelectItem>)}</SelectContent></Select>
   </>;
 }

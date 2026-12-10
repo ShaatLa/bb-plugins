@@ -614,10 +614,14 @@ Binding after a successful probe can still race another application.
 
 ## Settings
 
-The custom Machine Slots settings section groups This Mac, Other machines (one block per
-machine with labelled fields), Machine check (with collapsed Advanced checks), Observer and
-notifications, Leases and a collapsed Advanced section (Load watch, Docker and remote jobs,
-Dev-server ports). Layout follows the width of the panel, not of the window. Load watch policy is off or warn; threshold is 1–CPU cores, window 60–900 seconds, and idle lease notice 10–240 minutes. Defaults are machine-derived for cores, 120 seconds for the window and 30 minutes for idle notice. Observer events include Unleased load and Idle heavy lease. Changes apply immediately, on blur or Enter; an invalid value stays in its field with an error under it and is not saved, and a server refusal shows at the field that wrote. Reset
+The custom Machine Slots settings section opens on one machine selector (This Mac and every
+listed machine, with Add machine and Remove machine). Only the settings of the machine on show are
+in the page: for This Mac the heavy, local model and server capacities, Load limit and the machine
+check's Advanced checks; for another machine its heavy capacity, with-model capacity (with Use
+heavy capacity), model device, installed tools and Load limit. The choice is page state and is not
+stored. Below it, always visible: Shared limits (Model hold and Memory free minimum, which apply to
+every machine), Observer and notifications, Leases and a collapsed Advanced section (Load watch,
+Docker and remote jobs, Dev-server ports). Layout follows the width of the panel, not of the window. Load watch policy is off or warn; threshold is 1–CPU cores, window 60–900 seconds, and idle lease notice 10–240 minutes. Defaults are machine-derived for cores, 120 seconds for the window and 30 minutes for idle notice. Observer events include Unleased load and Idle heavy lease. Changes apply immediately, on blur or Enter; an invalid value stays in its field with an error under it and is not saved, and a server refusal shows at the field that wrote. Reset
 to default unsets the key so machine defaults follow the next start. The observer
 picker lists the top-level sessions of every project, grouped by project, with sub-sessions in a
 collapsed group; its filter also reads further pages of each project, up to 1000 sessions, and a

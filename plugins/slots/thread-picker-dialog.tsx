@@ -46,7 +46,8 @@ export function ThreadPickerDialog({ onSelect, onClose }: { onSelect: (threadId:
   const loopBusy = useRef(false);
   const pinnedBox = useRef<HTMLElement>(null), dismissButton = useRef<HTMLButtonElement>(null), filterInput = useRef<HTMLInputElement>(null);
   const needle = query.trim().toLowerCase();
-  const idQuery = THREAD_ID.test(query.trim()) ? query.trim() : "";
+  // Ids match case-insensitively, so the lookup and its result are keyed by the lowercase id the server stores.
+  const idQuery = THREAD_ID.test(query.trim()) ? query.trim().toLowerCase() : "";
   useViewportDialog(dialog, (element) => element.querySelector("input")?.focus());
   // The chosen row moves to the top of the list: bring it into view and take focus there, so a refusal is never left above the visible part of the list.
   const pinnedId = pinned?.thread.id;
@@ -146,7 +147,7 @@ export function ThreadPickerDialog({ onSelect, onClose }: { onSelect: (threadId:
   };
   const row = (project: string, thread: Thread) => <div key={thread.id}>
     <Button variant="ghost" disabled={sending} className="h-auto w-full justify-between gap-3 py-2 text-left" onClick={() => void send(thread, project)}>
-      <span className="min-w-0 truncate"><span className="text-muted-foreground">{project} · </span>{threadTitle(thread)}</span><span className="shrink-0 text-xs text-muted-foreground">{thread.status}</span>
+      <span className="min-w-0 flex-1" title={`${project} · ${threadTitle(thread)}`}><span className="block truncate text-xs text-muted-foreground">{project}</span><span className="block truncate">{threadTitle(thread)}</span></span><span className="shrink-0 text-xs text-muted-foreground">{thread.status}</span>
     </Button>
     {refused?.id === thread.id && <p role="alert" className="flex flex-wrap items-center gap-2 px-3 pb-1 text-xs text-destructive-text">{refused.message}
       <Button ref={dismissButton} variant="ghost" size="sm" onClick={() => { setRefused(null); setPinned(null); filterInput.current?.focus(); }}>Dismiss</Button></p>}

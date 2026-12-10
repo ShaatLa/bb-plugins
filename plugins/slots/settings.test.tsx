@@ -27,9 +27,10 @@ const hosts = [{ id: "laptop", name: "This Mac", connected: true }, { id: "host_
 const form = (values: Partial<Record<SettingKey, number | string>> = {}) => ({ cores: 18, heavyDefault: 4, values: { ...defaults, ...values }, defaults, maxima: { localModelCapacity: 16, serviceCapacity: 64 }, setKeys: [] as SettingKey[], hosts });
 
 /** Renders the real page against a settingsWrite that applies the change to the form, or refuses the keys in `refuse`. */
-function page(initial: Partial<Record<SettingKey, number | string>> = {}, refuse: Partial<Record<SettingKey, string>> = {}, sdk: Record<string, unknown> = {}) {
+function page(initial: Partial<Record<SettingKey, number | string>> = {}, refuse: Partial<Record<SettingKey, string>> = {}, sdk: Record<string, unknown> = {}, hold?: () => Promise<void> | undefined) {
   let values = { ...initial };
-  const write = vi.fn((input: unknown) => {
+  const write = vi.fn(async (input: unknown) => {
+    await hold?.();
     const change = input as { values?: Partial<Record<SettingKey, number | string>>; unset?: SettingKey[] };
     for (const key of [...Object.keys(change.values ?? {}), ...(change.unset ?? [])] as SettingKey[]) if (refuse[key]) return { ok: false, error: { code: "invalid-input", message: refuse[key] } };
     values = { ...values, ...change.values };
@@ -45,70 +46,142 @@ const enter = async (element: HTMLElement) => { await act(async () => { fireEven
 const typed = (element: HTMLElement, value: string) => fireEvent.change(element, { target: { value } });
 const describedBy = (element: HTMLElement) => document.getElementById(element.getAttribute("aria-describedby") ?? "")?.textContent ?? null;
 
-test("sections come in the planned order and the machine block labels every field", async () => {
-  const { slot } = page({ remoteHosts: "host_a=2", machineTools: "host_a=go,docker", deviceHosts: "GPU-1=host_a" });
-  await slot.findByRole("heading", { name: "This Mac" });
+const pick = async (combobox: HTMLElement, name: string) => {
+  fireEvent.keyDown(combobox, { key: "Enter" });
+  await act(async () => { fireEvent.keyDown(await within(document.body).findByRole("option", { name }), { key: "Enter" }); });
+};
+/** Shows another machine through the page's selector (and waits until the status has loaded, so This Mac is known). */
+const show = async (slot: ReturnType<typeof page>["slot"], name: string) => { await slot.findByText(/now 40% free/); await pick(slot.getByRole("combobox", { name: "Machine" }), name); };
+const shownMachine = (slot: ReturnType<typeof page>["slot"]) => slot.container.querySelector<HTMLElement>("[data-machine]")!;
+const field = (slot: ReturnType<typeof page>["slot"], label: string) => slot.getByLabelText(label) as HTMLInputElement;
+
+const thisMacLabels = ["Heavy jobs capacity", "Heavy jobs with a local model", "Local model capacity", "Servers", "Load limit", "Checks in a row", "Seconds between checks"];
+const remoteLabels = ["Heavy jobs capacity", "Heavy jobs with a local model", "Model device", "Installed tools", "Load limit"];
+
+test("one selector: the page opens on This Mac with its own fields, the shared sections below, and no field of another machine", async () => {
+  const { slot, write } = page({ ...machines, machineTools: "host_a=go,docker", deviceHosts: "GPU-1=host_a" });
+  await slot.findByRole("heading", { name: "Machine" });
   await slot.findByText(/now 40% free/);
-  const titles = ["This Mac", "Other machines", "Machine check", "Observer and notifications", "Leases", "Advanced"];
+  const titles = ["Machine", "Shared limits", "Observer and notifications", "Leases", "Advanced"];
   expect(slot.getAllByRole("heading").map(heading => heading.textContent?.trim()).filter(text => titles.includes(text ?? ""))).toEqual(titles);
-  const card = slot.container.querySelector<HTMLElement>('[data-machine="host_a"]')!;
-  expect(within(card).getByText("Build Mac")).toBeTruthy();
-  for (const label of ["Heavy jobs capacity", "Heavy jobs with a local model", "Model device", "Installed tools"]) {
-    const element = within(card).getByText(label) as HTMLLabelElement;
-    expect(element.tagName).toBe("LABEL");
-    expect(card.querySelector(`#${CSS.escape(element.htmlFor)}`)).toBeTruthy();
-  }
-  expect((within(card).getByRole("textbox", { name: "Build Mac model device" }) as HTMLInputElement).value).toBe("GPU-1");
-  expect((within(card).getByRole("textbox", { name: "Build Mac installed tools" }) as HTMLInputElement).value).toBe("go,docker");
+  expect(slot.queryByRole("heading", { name: "This Mac" })).toBeNull();
+  expect(slot.queryByRole("heading", { name: "Other machines" })).toBeNull();
+  expect(slot.getByRole("combobox", { name: "Machine" }).textContent).toContain("This Mac");
+  expect(shownMachine(slot).dataset.machine).toBe("this");
+  for (const label of thisMacLabels) expect(slot.getByLabelText(label)).toBeTruthy();
+  // Fields of another machine are not in the page at all (hidden, not disabled).
+  for (const label of ["Model device", "Installed tools"]) expect(slot.queryByLabelText(label)).toBeNull();
+  expect(slot.queryByRole("button", { name: "Remove machine" })).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("choosing a machine shows its fields only, under the same labels, and writes nothing", async () => {
+  const { slot, write } = page({ remoteHosts: "host_a=2,host_b=3", machineTools: "host_a=go,docker", deviceHosts: "GPU-1=host_a", remoteLoadMax: "host_a=12" });
+  await show(slot, "Build Mac");
+  expect(slot.getByRole("combobox", { name: "Machine" }).textContent).toContain("Build Mac");
+  expect(shownMachine(slot).dataset.machine).toBe("host_a");
+  for (const label of remoteLabels) expect(slot.getByLabelText(label)).toBeTruthy();
+  // The groups of This Mac are gone from the DOM, not disabled.
+  for (const label of ["Local model capacity", "Servers", "Checks in a row", "Seconds between checks"]) expect(slot.queryByLabelText(label)).toBeNull();
+  expect(slot.getAllByLabelText("Load limit")).toHaveLength(1);
+  expect(field(slot, "Heavy jobs capacity").value).toBe("2");
+  expect(field(slot, "Model device").value).toBe("GPU-1");
+  expect(field(slot, "Installed tools").value).toBe("go,docker");
+  expect(field(slot, "Load limit").value).toBe("12");
+  expect(slot.getByRole("button", { name: "Remove machine" })).toBeTruthy();
   expect(slot.queryByText("No other machines")).toBeNull();
-  // Reset and Add machine live with the section title, not inside a machine block.
-  expect(card.contains(slot.getByRole("button", { name: "Reset Other machines to default" }))).toBe(false);
-  expect(card.contains(slot.getByRole("combobox", { name: "Add machine" }))).toBe(false);
-  expect(within(card).getByRole("button", { name: "Remove Build Mac" })).toBeTruthy();
+  // The machine on show is page state: nothing was written, and a fresh page opens on This Mac again.
+  expect(write).not.toHaveBeenCalled();
+  cleanup();
+  const again = page({ remoteHosts: "host_a=2" });
+  await again.slot.findByRole("heading", { name: "Machine" });
+  expect(shownMachine(again.slot).dataset.machine).toBe("this");
 });
 
-test("a machine in the wrong place cannot fall out of the card: layout follows the container, not the window", async () => {
+test("an offline machine is marked in the selector, and the common sections stay for any machine", async () => {
   const { slot } = page(machines);
-  await slot.findByText("Spare Mac");
-  const card = slot.container.querySelector<HTMLElement>('[data-machine="host_b"]')!;
-  expect(card.className).toContain("@container");
-  expect(card.querySelector(".grid")!.className).toMatch(/grid-cols-1.*@md:grid-cols-2/);
-  expect(within(card).getByText("offline")).toBeTruthy();
-  // No window-width variants anywhere on the page: a narrow panel in a wide window must stack like a narrow window.
-  expect(slot.container.innerHTML).not.toMatch(/[\s"](sm|md|lg|xl|2xl):/);
-  const row = slot.getByText("Heavy jobs capacity", { selector: "p" }).closest(".\\@container")!;
-  expect(row.firstElementChild!.className).toMatch(/flex-col.*@sm:flex-row/);
+  await show(slot, "Spare Mac · offline");
+  expect(within(slot.getByRole("combobox", { name: "Machine" }).parentElement!).getByText("offline")).toBeTruthy();
+  for (const label of ["Model hold (minutes)", "Memory free minimum (%)", "Lease time (minutes)", "From port"]) expect(slot.getAllByLabelText(label)).toHaveLength(1);
+  expect(slot.getByRole("heading", { name: "Shared limits" })).toBeTruthy();
+  expect(slot.getByText(/Applies to every machine\. After this time/)).toBeTruthy();
+  expect(slot.getByText(/Applies to every machine\. This Mac now 40% free/)).toBeTruthy();
 });
 
-test("No other machines shows only for an empty list, and Reset follows the saved value", async () => {
+test("This Mac and another machine use the same row components and layout; layout follows the container, not the window", async () => {
+  const { slot } = page(machines);
+  await slot.findByText(/now 40% free/);
+  const rowOf = (label: string) => slot.getByLabelText(label).closest(".\\@container") as HTMLElement;
+  const thisRow = rowOf("Heavy jobs capacity");
+  const thisClasses = [thisRow.className, thisRow.firstElementChild!.className, thisRow.firstElementChild!.children[1].className];
+  expect(thisRow.firstElementChild!.className).toMatch(/flex-col.*@sm:flex-row/);
+  expect(slot.container.querySelector("[data-machine]")!.className).toContain("@container");
+  await show(slot, "Build Mac");
+  const remoteRow = rowOf("Heavy jobs capacity");
+  expect([remoteRow.className, remoteRow.firstElementChild!.className, remoteRow.firstElementChild!.children[1].className]).toEqual(thisClasses);
+  for (const label of remoteLabels) expect(rowOf(label).firstElementChild!.className).toBe(thisRow.firstElementChild!.className);
+  // No window-width variants anywhere on the page.
+  expect(slot.container.innerHTML).not.toMatch(/[\s"](sm|md|lg|xl|2xl):/);
+});
+
+test("No other machines shows only for an empty list; Add machine shows the new machine; Reset follows the saved value", async () => {
   const empty = page();
   expect(await empty.slot.findByText("No other machines")).toBeTruthy();
   expect(empty.slot.queryByRole("button", { name: "Reset Other machines to default" })).toBeNull();
+  await empty.slot.findByText(/now 40% free/);
+  await pick(empty.slot.getByRole("combobox", { name: "Add machine" }), "Build Mac");
+  expect(empty.write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=2" } });
+  expect(shownMachine(empty.slot).dataset.machine).toBe("host_a");
+  expect(empty.slot.queryByText("No other machines")).toBeNull();
+});
+
+test("Remove machine and a list reset both go back to This Mac", async () => {
+  const removing = page(machines);
+  await show(removing.slot, "Build Mac");
+  await act(async () => { fireEvent.click(removing.slot.getByRole("button", { name: "Remove machine" })); });
+  expect(removing.write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_b=3" } });
+  expect(shownMachine(removing.slot).dataset.machine).toBe("this");
+  expect(removing.slot.getByRole("combobox", { name: "Machine" }).textContent).toContain("This Mac");
   cleanup();
-  const filled = page(machines);
-  await filled.slot.findByText("Build Mac");
-  expect(filled.slot.queryByText("No other machines")).toBeNull();
-  await act(async () => { fireEvent.click(filled.slot.getByRole("button", { name: "Reset Other machines to default" })); });
-  expect(filled.write).toHaveBeenLastCalledWith({ unset: ["remoteHosts"] });
+  const only = page({ remoteHosts: "host_a=2" });
+  await show(only.slot, "Build Mac");
+  await act(async () => { fireEvent.click(only.slot.getByRole("button", { name: "Remove machine" })); });
+  expect(only.write).toHaveBeenLastCalledWith({ unset: ["remoteHosts"] });
+  expect(shownMachine(only.slot).dataset.machine).toBe("this");
+  cleanup();
+  const reset = page(machines);
+  await show(reset.slot, "Spare Mac · offline");
+  await act(async () => { fireEvent.click(reset.slot.getByRole("button", { name: "Reset Other machines to default" })); });
+  expect(reset.write).toHaveBeenLastCalledWith({ unset: ["remoteHosts"] });
+  expect(shownMachine(reset.slot).dataset.machine).toBe("this");
+  expect(reset.slot.getByText("No other machines")).toBeTruthy();
+});
+
+test("a failed Remove keeps the machine on show with the refusal beside its controls", async () => {
+  const { slot } = page(machines, { remoteHosts: "Cannot remove right now" });
+  await show(slot, "Build Mac");
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Remove machine" })); });
+  expect(shownMachine(slot).dataset.machine).toBe("host_a");
+  const alert = await slot.findByRole("alert");
+  expect(alert.textContent).toBe("Cannot remove right now");
+  expect(slot.getByRole("button", { name: "Remove machine" }).getAttribute("aria-describedby")).toBe(alert.id);
 });
 
 test("machine fields write the same setting strings as before", async () => {
   const { slot, write } = page({ remoteHosts: "host_a=2,host_b=3", remoteHostsWithModel: "host_b=1", deviceHosts: "GPU-2=host_b", machineTools: "host_b=go" });
-  const card = (await slot.findByText("Build Mac")).closest<HTMLElement>("[data-machine]")!;
-  const capacity = within(card).getByRole("textbox", { name: "Build Mac heavy jobs capacity" });
+  await show(slot, "Build Mac");
+  const capacity = field(slot, "Heavy jobs capacity");
   typed(capacity, "5"); await enter(capacity);
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=5,host_b=3" } });
-  const withModel = within(card).getByRole("textbox", { name: "Build Mac with model" });
+  const withModel = field(slot, "Heavy jobs with a local model");
   typed(withModel, "1"); await blur(withModel);
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHostsWithModel: "host_b=1,host_a=1" } });
-  const device = within(card).getByRole("textbox", { name: "Build Mac model device" });
+  const device = field(slot, "Model device");
   typed(device, "  GPU-1 "); await blur(device);
   expect(write).toHaveBeenLastCalledWith({ values: { deviceHosts: "GPU-2=host_b,GPU-1=host_a" } });
-  const tools = within(card).getByRole("textbox", { name: "Build Mac installed tools" });
+  const tools = field(slot, "Installed tools");
   typed(tools, "go,docker"); await enter(tools);
   expect(write).toHaveBeenLastCalledWith({ values: { machineTools: "host_b=go;host_a=go,docker" } });
-  await act(async () => { fireEvent.click(within(card).getByRole("button", { name: "Remove Build Mac" })); });
-  expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_b=3" } });
   write.mockClear();
   typed(tools, "go,docker"); await blur(tools); // unchanged text is not written
   expect(write).not.toHaveBeenCalled();
@@ -116,23 +189,22 @@ test("machine fields write the same setting strings as before", async () => {
 
 test("heavy jobs with a local model inherits the machine capacity until set, and Use heavy capacity returns to inheriting", async () => {
   const { slot, write } = page({ remoteHosts: "host_a=2", remoteHostsWithModel: "host_a=1" });
-  const card = (await slot.findByText("Build Mac")).closest<HTMLElement>("[data-machine]")!;
-  const field = within(card).getByRole("textbox", { name: "Build Mac with model" }) as HTMLInputElement;
-  expect(field.value).toBe("1");
-  expect(card.textContent).not.toContain("Inherits");
-  await act(async () => { fireEvent.click(within(card).getByRole("button", { name: /Use heavy capacity/ })); });
+  await show(slot, "Build Mac");
+  const input = field(slot, "Heavy jobs with a local model");
+  expect(input.value).toBe("1");
+  expect(shownMachine(slot).textContent).not.toContain("Inherits");
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Use heavy capacity" })); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHostsWithModel: "" } });
-  expect(field.value).toBe("2");
-  expect(card.textContent).toContain("Inherits 2 from heavy jobs capacity");
-  expect(within(card).queryByRole("button", { name: /Use heavy capacity/ })).toBeNull();
-  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Reset Other machines to default" })); });
-  expect(write).toHaveBeenLastCalledWith({ unset: ["remoteHosts"] });
+  expect(field(slot, "Heavy jobs with a local model").value).toBe("2");
+  expect(shownMachine(slot).textContent).toContain("Inherits 2 from heavy jobs capacity");
+  expect(slot.queryByRole("button", { name: "Use heavy capacity" })).toBeNull();
 });
 
 test("a bad number stays a draft with its error; nothing is written or reset", async () => {
   const { slot, write } = page(machines);
-  for (const [name, bad, message] of [["Heavy jobs capacity", "99", "Enter a whole number from 0 to 18."], ["Heavy jobs capacity", "1.5", "Enter a whole number from 0 to 18."], ["Model hold (minutes)", "", "Enter a whole number from 1 to 10080."], ["Load limit", "abc", "Enter a number from 0.1 to 18."], ["Load limit", "1e9", "Enter a number from 0.1 to 18."], ["Build Mac heavy jobs capacity", "-1", "Enter a whole number from 0 to 9999."]]) {
-    const input = (await slot.findAllByRole("textbox", { name })).at(0) as HTMLInputElement;
+  await slot.findByText(/now 40% free/);
+  for (const [name, bad, message] of [["Heavy jobs capacity", "99", "Enter a whole number from 0 to 18."], ["Heavy jobs capacity", "1.5", "Enter a whole number from 0 to 18."], ["Model hold (minutes)", "", "Enter a whole number from 1 to 10080."], ["Load limit", "abc", "Enter a number from 0.1 to 18."], ["Load limit", "1e9", "Enter a number from 0.1 to 18."]]) {
+    const input = field(slot, name);
     typed(input, bad); await blur(input);
     expect(input.value).toBe(bad); // the raw draft stays on screen, whatever was typed
     expect(input.getAttribute("aria-invalid")).toBe("true");
@@ -141,19 +213,23 @@ test("a bad number stays a draft with its error; nothing is written or reset", a
     expect(input.getAttribute("aria-invalid")).toBeNull();
     fireEvent.change(input, { target: { value: input.defaultValue || "4" } });
   }
+  await show(slot, "Build Mac");
+  const capacity = field(slot, "Heavy jobs capacity");
+  typed(capacity, "-1"); await blur(capacity);
+  expect(describedBy(capacity)).toBe("Enter a whole number from 0 to 9999.");
   expect(write).not.toHaveBeenCalled();
 });
 
 test("text is saved on blur or Enter; a bad draft is refused at its field and kept", async () => {
   const { slot, write } = page({ ...machines, deviceHosts: "GPU-2=host_b" });
-  const card = (await slot.findByText("Build Mac")).closest<HTMLElement>("[data-machine]")!;
-  const device = within(card).getByRole("textbox", { name: "Build Mac model device" }) as HTMLInputElement;
+  await show(slot, "Build Mac");
+  const device = field(slot, "Model device");
   typed(device, "a,b"); await blur(device);
   expect(describedBy(device)).toBe("Use no commas or equals signs.");
   expect(device.value).toBe("a,b");
   typed(device, "GPU-2"); await blur(device);
   expect(describedBy(device)).toBe("Already used for Spare Mac.");
-  const tools = within(card).getByRole("textbox", { name: "Build Mac installed tools" }) as HTMLInputElement;
+  const tools = field(slot, "Installed tools");
   typed(tools, "go;docker"); await enter(tools);
   expect(describedBy(tools)).toBe("Use no semicolons or equals signs.");
   expect(write).not.toHaveBeenCalled();
@@ -161,20 +237,15 @@ test("text is saved on blur or Enter; a bad draft is refused at its field and ke
 
 test("a refused write shows at the field that wrote and keeps its draft; the top of the page stays clear", async () => {
   const { slot, write } = page(machines, { portFrom: "From port must stay below the To port", machineTools: "Unknown tool list", heavyCapacity: "Not allowed now", grantMode: "Grant mode refused", observerEvents: "Event refused" });
-  const from = (await slot.findByRole("textbox", { name: "From port" })) as HTMLInputElement;
+  await slot.findByText(/now 40% free/);
+  const from = field(slot, "From port");
   typed(from, "42000"); await enter(from);
   expect(write).toHaveBeenCalledTimes(1);
   expect(from.value).toBe("42000");
   expect(from.getAttribute("aria-invalid")).toBe("true");
   expect(describedBy(from)).toBe("From port must stay below the To port");
-  const to = slot.getByRole("textbox", { name: "To port" });
-  expect(to.getAttribute("aria-invalid")).toBeNull();
-  const card = slot.container.querySelector<HTMLElement>('[data-machine="host_a"]')!;
-  const tools = within(card).getByRole("textbox", { name: "Build Mac installed tools" }) as HTMLInputElement;
-  typed(tools, "go"); await blur(tools);
-  expect(tools.value).toBe("go");
-  expect(describedBy(tools)).toBe("Unknown tool list");
-  const heavy = slot.getByRole("textbox", { name: "Heavy jobs capacity" });
+  expect(field(slot, "To port").getAttribute("aria-invalid")).toBeNull();
+  const heavy = field(slot, "Heavy jobs capacity");
   typed(heavy, "2"); await blur(heavy);
   expect(describedBy(heavy)).toBe("Not allowed now");
   await act(async () => { fireEvent.click(slot.getByRole("switch", { name: "Lease revoked" })); });
@@ -184,7 +255,41 @@ test("a refused write shows at the field that wrote and keeps its draft; the top
   expect(from.getAttribute("aria-invalid")).toBeNull();
   expect(slot.queryByText("From port must stay below the To port")).toBeNull();
   // Only the fields that wrote show an error; no page-level alert carries a field's refusal.
-  expect(slot.getAllByRole("alert").map(alert => alert.textContent).sort()).toEqual(["Event refused", "Not allowed now", "Unknown tool list"]);
+  expect(slot.getAllByRole("alert").map(alert => alert.textContent).sort()).toEqual(["Event refused", "Not allowed now"]);
+  await show(slot, "Build Mac");
+  const tools = field(slot, "Installed tools");
+  typed(tools, "go"); await blur(tools);
+  expect(tools.value).toBe("go");
+  expect(describedBy(tools)).toBe("Unknown tool list");
+  expect(write.mock.calls.length).toBe(4);
+});
+
+test("an error beside a select or a switch is tied to that control", async () => {
+  const { slot } = page({}, { grantMode: "Grant mode refused", observerEvents: "Event refused" });
+  await slot.findByText(/now 40% free/);
+  const grant = slot.getByRole("combobox", { name: "Grant mode" });
+  expect(grant.getAttribute("aria-invalid")).toBeNull();
+  await pick(grant, "Manual (manager grants)");
+  expect(grant.getAttribute("aria-invalid")).toBe("true");
+  expect(describedBy(grant)).toBe("Grant mode refused");
+  const toggle = slot.getByRole("switch", { name: "Lease revoked" });
+  await act(async () => { fireEvent.click(toggle); });
+  expect(toggle.getAttribute("aria-invalid")).toBe("true");
+  expect(describedBy(toggle)).toBe("Event refused");
+  expect(slot.getByRole("switch", { name: "Slot granted" }).getAttribute("aria-invalid")).toBeNull();
+});
+
+test("a refused reset keeps the draft: the field is cleared only after the reset is saved", async () => {
+  const { slot, write } = page({ portFrom: 40000, portTo: 40500 }, { portFrom: "From port must stay below the To port" });
+  await slot.findByText(/now 40% free/);
+  const from = field(slot, "From port");
+  typed(from, "40100");
+  const reset = slot.getByRole("button", { name: "Reset From port to default" });
+  expect(fireEvent.mouseDown(reset)).toBe(false); // the click does not blur the field first
+  await act(async () => { fireEvent.click(reset); });
+  expect(write).toHaveBeenLastCalledWith({ unset: ["portFrom"] });
+  expect(from.value).toBe("40100");
+  expect(describedBy(from)).toBe("From port must stay below the To port");
 });
 
 test("a lost connection while saving shows a page-level error and keeps the draft", async () => {
@@ -195,29 +300,132 @@ test("a lost connection while saving shows a page-level error and keeps the draf
   expect(slot.getAllByRole("alert").map(alert => alert.textContent)).toContain("Connection lost");
 });
 
-// Which controls each setting has on the page. A new control for any setting makes this test fail until it is listed here on purpose.
-const machineCount = 2, eventCount = EVENTS.length;
-const controlsPerKey: Record<string, number> = {
-  heavyCapacity: 1, heavyCapacityWithModel: 1, modelHoldMinutes: 1, localModelCapacity: 1, serviceCapacity: 1,
-  remoteHosts: machineCount, remoteHostsWithModel: machineCount, deviceHosts: machineCount, machineTools: machineCount,
-  memFreeMinPct: 1, loadMax: 1, gateSamples: 1, gateIntervalSeconds: 1,
+// Which controls each setting has, per machine on show. A new control for any setting makes this test fail until it is listed here on purpose.
+const eventCount = EVENTS.length;
+const common: Record<string, number> = {
+  modelHoldMinutes: 1, memFreeMinPct: 1,
   observerThreadId: 1, observerEvents: eventCount, observerQueueWaitMinutes: 1, observerGateHoldMinutes: 1,
   leaseTtlMinutes: 1, heartbeatIntervalMinutes: 1, maxEstimateMinutes: 1, grantMode: 1,
   watchPolicy: 1, watchCores: 1, watchWindowSeconds: 1, idleLeaseMinutes: 1,
   dockerClockSkewLimitMs: 1, dockerClockResync: 1, inputTransport: 1, portFrom: 1, portTo: 1,
 };
+const thisMacGroup: Record<string, number> = { heavyCapacity: 1, heavyCapacityWithModel: 1, localModelCapacity: 1, serviceCapacity: 1, loadMax: 1, gateSamples: 1, gateIntervalSeconds: 1 };
+const otherMachineGroup: Record<string, number> = { remoteHosts: 1, remoteHostsWithModel: 1, deviceHosts: 1, machineTools: 1, remoteLoadMax: 1 };
 // Settings that have no control on this page; they stay reachable through `bb slots config`.
-const offPage = ["heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMax", "remoteLoadMaxAway", "awayMinutes", "inputRoots"];
+const offPage = ["heavyCapacityAway", "loadMaxAway", "remoteHostsAway", "remoteLoadMaxAway", "awayMinutes", "inputRoots"];
 
-test("every setting has exactly its listed number of controls, and the settings left off the page are listed", async () => {
+function bound(slot: ReturnType<typeof page>["slot"]) {
+  const count = new Map<string, number>();
+  for (const element of Array.from(slot.container.querySelectorAll("[data-setting]"))) count.set(element.getAttribute("data-setting")!, (count.get(element.getAttribute("data-setting")!) ?? 0) + 1);
+  return Object.fromEntries([...count].sort());
+}
+
+test("every setting has exactly its listed number of controls in each selection state, and the settings left off the page are listed", async () => {
+  expect(Object.keys(common).length + Object.keys(thisMacGroup).length + Object.keys(otherMachineGroup).length).toBe(31);
+  expect([...Object.keys(common), ...Object.keys(thisMacGroup), ...Object.keys(otherMachineGroup), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
+  expect(offPage).toHaveLength(6);
   const { slot } = page(machines);
-  await slot.findByText("Build Mac");
-  expect(Object.keys(controlsPerKey).length).toBe(30);
-  expect([...Object.keys(controlsPerKey), ...offPage].sort()).toEqual([...SETTING_KEYS].sort());
-  const bound = new Map<string, number>();
-  for (const element of Array.from(slot.container.querySelectorAll("[data-setting]"))) bound.set(element.getAttribute("data-setting")!, (bound.get(element.getAttribute("data-setting")!) ?? 0) + 1);
-  expect(Object.fromEntries([...bound].sort())).toEqual(Object.fromEntries(Object.entries(controlsPerKey).sort()));
-  for (const key of offPage) expect(bound.has(key)).toBe(false);
+  await slot.findByText(/now 40% free/);
+  // This Mac on show: its group and the common ones; nothing of the other-machine group.
+  expect(bound(slot)).toEqual(Object.fromEntries(Object.entries({ ...common, ...thisMacGroup }).sort()));
+  for (const machine of ["Build Mac", "Spare Mac · offline"]) {
+    await pick(slot.getByRole("combobox", { name: "Machine" }), machine);
+    // A remote machine on show: its group and the common ones; nothing of This Mac's group.
+    expect(bound(slot)).toEqual(Object.fromEntries(Object.entries({ ...common, ...otherMachineGroup }).sort()));
+  }
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "This Mac");
+  expect(bound(slot)).toEqual(Object.fromEntries(Object.entries({ ...common, ...thisMacGroup }).sort()));
+  for (const key of offPage) expect(bound(slot)[key]).toBeUndefined();
+});
+
+test("switching machines carries nothing over: a bad draft and its error stay with their own machine", async () => {
+  const { slot, write } = page(machines);
+  await show(slot, "Build Mac");
+  const capacity = field(slot, "Heavy jobs capacity");
+  typed(capacity, "-1"); await blur(capacity);
+  expect(capacity.getAttribute("aria-invalid")).toBe("true");
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Spare Mac · offline");
+  const other = field(slot, "Heavy jobs capacity");
+  expect(other.value).toBe("3");
+  expect(other.getAttribute("aria-invalid")).toBeNull();
+  expect(slot.queryAllByRole("alert")).toEqual([]);
+  // Blurring the other machine's untouched field writes nothing, and the first machine comes back clean.
+  await blur(other);
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Build Mac");
+  expect(field(slot, "Heavy jobs capacity").value).toBe("2");
+  expect(field(slot, "Heavy jobs capacity").getAttribute("aria-invalid")).toBeNull();
+  expect(write).not.toHaveBeenCalled();
+});
+
+test("a refusal shown for one machine does not appear on another", async () => {
+  const { slot } = page(machines, { machineTools: "Unknown tool list" });
+  await show(slot, "Build Mac");
+  const tools = field(slot, "Installed tools");
+  typed(tools, "go"); await blur(tools);
+  expect(describedBy(tools)).toBe("Unknown tool list");
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Spare Mac · offline");
+  expect(slot.queryByText("Unknown tool list")).toBeNull();
+  expect(field(slot, "Installed tools").getAttribute("aria-invalid")).toBeNull();
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Build Mac");
+  expect(slot.queryByText("Unknown tool list")).toBeNull();
+});
+
+test("a write still running when another machine is chosen finishes as the first machine's write", async () => {
+  let release!: () => void;
+  const gate = new Promise<void>(resolve => { release = resolve; });
+  let first = true;
+  const { slot, write } = page(machines, {}, {}, () => { if (first) { first = false; return gate; } return undefined; });
+  await show(slot, "Build Mac");
+  const capacity = field(slot, "Heavy jobs capacity");
+  typed(capacity, "5"); await enter(capacity);
+  expect(write).toHaveBeenCalledTimes(1);
+  // The selector stays usable; the fields lock until the write is answered, so nothing else can be written meanwhile.
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Spare Mac · offline");
+  const other = field(slot, "Heavy jobs capacity");
+  expect(other.value).toBe("3");
+  expect(other.closest("fieldset")!.disabled).toBe(true);
+  await act(async () => { release(); });
+  expect(write).toHaveBeenCalledTimes(1);
+  expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=5,host_b=3" } });
+  // The write belonged to Build Mac: Spare Mac still shows 3 and can be edited, Build Mac now shows 5.
+  expect(field(slot, "Heavy jobs capacity").value).toBe("3");
+  expect(field(slot, "Heavy jobs capacity").closest("fieldset")!.disabled).toBe(false);
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Build Mac");
+  expect(field(slot, "Heavy jobs capacity").value).toBe("5");
+  expect(slot.queryAllByRole("alert")).toEqual([]);
+  expect(write).toHaveBeenCalledTimes(1);
+});
+
+test("Load limit of another machine: set and clear per machine, an invalid draft is kept and not written", async () => {
+  const { slot, write } = page({ ...machines, remoteLoadMax: "host_a=8" });
+  await show(slot, "Build Mac");
+  expect(field(slot, "Load limit").value).toBe("8");
+  expect(shownMachine(slot).textContent).toContain("Work starts there only while");
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Spare Mac · offline");
+  const spare = field(slot, "Load limit");
+  expect(spare.value).toBe("");
+  expect(spare.getAttribute("placeholder")).toBe("auto");
+  expect(shownMachine(slot).textContent).toContain("Not set: this machine's core count is used");
+  expect(slot.queryByRole("button", { name: "Use default load limit" })).toBeNull();
+  typed(spare, "6"); await enter(spare);
+  expect(write).toHaveBeenLastCalledWith({ values: { remoteLoadMax: "host_a=8,host_b=6" } });
+  // Invalid drafts: not a whole number, below 1, above 9999, empty.
+  for (const bad of ["0", "1.5", "10000", "abc", ""]) {
+    typed(spare, bad); await blur(spare);
+    expect(spare.getAttribute("aria-invalid")).toBe("true");
+    expect(describedBy(spare)).toBe("Enter a whole number from 1 to 9999.");
+    expect(spare.value).toBe(bad);
+  }
+  expect(write).toHaveBeenCalledTimes(1);
+  // Clear Build Mac's limit: only its entry goes, Spare Mac keeps 6.
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Build Mac");
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Use default load limit" })); });
+  expect(write).toHaveBeenLastCalledWith({ values: { remoteLoadMax: "host_b=6" } });
+  expect(field(slot, "Load limit").value).toBe("");
+  await pick(slot.getByRole("combobox", { name: "Machine" }), "Spare Mac · offline");
+  expect(field(slot, "Load limit").value).toBe("6");
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Use default load limit" })); });
+  expect(write).toHaveBeenLastCalledWith({ values: { remoteLoadMax: "" } });
 });
 
 test("the observer shows its title and project, and a session of another project can be picked", async () => {
@@ -254,29 +462,6 @@ test("every decimal form the old field accepted still saves: .5, 5., 1e1 and pad
     expect(limit.getAttribute("aria-invalid")).toBeNull();
     expect(write).toHaveBeenLastCalledWith({ values: { loadMax: saved } });
     write.mockClear();
-  }
-});
-
-test("Use heavy capacity drops the field's draft and error, so a later blur cannot save it again", async () => {
-  for (const draft of ["99", "3"]) {
-    const { slot, write } = page({ remoteHosts: "host_a=2", remoteHostsWithModel: "host_a=1" });
-    const card = (await slot.findByText("Build Mac")).closest<HTMLElement>("[data-machine]")!;
-    const field = within(card).getByLabelText("Build Mac with model") as HTMLInputElement;
-    typed(field, draft === "99" ? "99999" : draft);
-    if (draft === "99") await blur(field); // a bad draft shows its error
-    if (draft === "99") expect(field.getAttribute("aria-invalid")).toBe("true");
-    write.mockClear();
-    await act(async () => { fireEvent.click(within(card).getByRole("button", { name: /Use heavy capacity/ })); });
-    expect(write).toHaveBeenCalledTimes(1);
-    expect(write).toHaveBeenLastCalledWith({ values: { remoteHostsWithModel: "" } });
-    const after = within(card).getByLabelText("Build Mac with model") as HTMLInputElement;
-    expect(after.value).toBe("2");
-    expect(after.getAttribute("aria-invalid")).toBeNull();
-    expect(card.querySelector('[role="alert"]')).toBeNull();
-    await blur(after);
-    await enter(after);
-    expect(write).toHaveBeenCalledTimes(1); // the old draft is not saved, the override is not restored
-    cleanup();
   }
 });
 
@@ -330,10 +515,33 @@ test("number fields read decimal syntax only: radix literals, Infinity and separ
   }
 });
 
+test("Use heavy capacity drops the field's draft and error, so a later blur cannot save it again", async () => {
+  for (const draft of ["99", "3"]) {
+    const { slot, write } = page({ remoteHosts: "host_a=2", remoteHostsWithModel: "host_a=1" });
+    await show(slot, "Build Mac");
+    const input = field(slot, "Heavy jobs with a local model");
+    typed(input, draft === "99" ? "99999" : draft);
+    if (draft === "99") await blur(input); // a bad draft shows its error
+    if (draft === "99") expect(input.getAttribute("aria-invalid")).toBe("true");
+    write.mockClear();
+    await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Use heavy capacity" })); });
+    expect(write).toHaveBeenCalledTimes(1);
+    expect(write).toHaveBeenLastCalledWith({ values: { remoteHostsWithModel: "" } });
+    const after = field(slot, "Heavy jobs with a local model");
+    expect(after.value).toBe("2");
+    expect(after.getAttribute("aria-invalid")).toBeNull();
+    expect(slot.queryAllByRole("alert")).toEqual([]);
+    await blur(after);
+    await enter(after);
+    expect(write).toHaveBeenCalledTimes(1); // the old draft is not saved, the override is not restored
+    cleanup();
+  }
+});
+
 test("device names that are object property names are plain data: no false duplicate, written as typed", async () => {
   const { slot, write } = page({ remoteHosts: "host_a=2,host_b=3", deviceHosts: "GPU-2=host_b" });
-  const card = (await slot.findByText("Build Mac")).closest<HTMLElement>("[data-machine]")!;
-  const device = within(card).getByRole("textbox", { name: "Build Mac model device" }) as HTMLInputElement;
+  await show(slot, "Build Mac");
+  const device = field(slot, "Model device");
   for (const name of ["constructor", "toString", "hasOwnProperty", "__proto__"]) {
     typed(device, name); await blur(device);
     expect(device.getAttribute("aria-invalid")).toBeNull();

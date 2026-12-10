@@ -49,7 +49,7 @@ test("lists sessions of every project with project, session and status; top-leve
   // Groups follow project activity; each row carries the project name.
   expect(slot.getAllByRole("heading", { level: 3 }).map(heading => heading.textContent)).toEqual(["Alpha Project", "Beta Project"]);
   const dialog = slot.getByRole("dialog", { hidden: true });
-  expect(within(dialog).getByText("Beta manager").closest("button")!.textContent).toBe("Beta Project · Beta managerrunning");
+  expect(within(dialog).getByText("Beta manager").closest("button")!.textContent).toBe("Beta ProjectBeta managerrunning");
   expect(within(dialog).queryByText("Archived one")).toBeNull();
   // Every first load asks for top-level sessions only, per project, with its own cursor.
   expect(fake.calls.every(call => call.hasParent === false && call.projectId)).toBe(true);
@@ -386,4 +386,27 @@ test("choosing a row far down the list brings the pinned row into view and moves
     await act(async () => { fireEvent.click(dismiss); });
     expect(document.activeElement).toBe(slot.getByRole("textbox", { name: "Filter sessions" }));
   } finally { Element.prototype.scrollIntoView = original; }
+});
+
+test("an uppercased thread id is looked up in lowercase and finds a row that is not loaded", async () => {
+  const fake = bb([A, B], orphanFixture());
+  const { slot } = open(fake);
+  await slot.findByText("Beta lead");
+  await filter(slot, "THR_CHILDONLY0001");
+  const match = await slot.findByRole("region", { name: "Matching id", hidden: true });
+  expect(within(match).getByText("Active child of an archived lead")).toBeTruthy();
+  const lookups = fake.calls.filter(call => call.threadIds).map(call => call.threadIds![0]);
+  expect(lookups).toEqual(["thr_childonly0001"]);
+});
+
+test("a row shows the project and the session title on separate lines, so a long project name cannot hide the title", async () => {
+  const longProject = { id: "proj_long", name: "A-very-long-project-name-".repeat(6), updatedAt: 30 };
+  const { slot } = open(bb([longProject], [thread("proj_long", "thr_long00000001", "Release review"), thread("proj_long", "thr_long00000002", "Planning")]));
+  const release = await slot.findByText("Release review");
+  const button = release.closest("button")!;
+  const lines = Array.from(button.querySelectorAll("span.block"));
+  expect(lines.map(line => line.textContent)).toEqual([longProject.name, "Release review"]);
+  expect(lines.every(line => line.className.includes("truncate"))).toBe(true);
+  // The two rows of this project differ in the title line, whatever the project name.
+  expect(slot.getByText("Planning").closest("button")!.querySelectorAll("span.block")[1].textContent).toBe("Planning");
 });
