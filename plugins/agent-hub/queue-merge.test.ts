@@ -60,6 +60,11 @@ describe('queue-merge eligibility and merging', () => {
     }]);
   });
 
+  it('never auto-merges an owner answer to an agent question, which links to its own queue row', () => {
+    expect(isAutoMergeEligible(makeRow({ initiator: 'user', origin: 'plugin', originPluginId: 'agent-hub', senderThreadId: null }))).toBe(false);
+    expect(isAutoMergeEligible(makeRow({ initiator: 'user', origin: 'app', originPluginId: null, senderThreadId: null }))).toBe(false);
+  });
+
   it('excludes owner rows, all plugin-origin rows (including work-board), and concurrency-limit holds', () => {
     expect(isAutoMergeEligible(makeRow({ initiator: 'user', senderThreadId: null }))).toBe(false);
     expect(isAutoMergeEligible(makeRow({ originPluginId: 'work-board', senderThreadId: null }))).toBe(false);

@@ -102,6 +102,10 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   const invalidatePools = () => bb.rpc.experimental_invalidate([POOLS_TAG]);
   const queueStamps = new Map<string,number>(); // per thread, bumped by bb's queue events below
   const queueOutcomes = new Map<string,QueueOutcome[]>();
+  // Terminal queue events seen while a reply to that thread is being sent, one entry per queue row. queueOutcomes is a short,
+  // bounded list for the open chat and may drop an entry before a slow send returns; the send still needs to know its row is
+  // already gone or delivered, however many unrelated events came in meanwhile. The map lives exactly as long as the send.
+  const sendOutcomes = new Map<string,Map<string,QueueOutcome>>();
   // Per thread, bumped when bb reports its context window usage changed, so the open chat rereads its ring then, not on a timer.
   const contextStamps = new Map<string,{stamp:number;compactedAt:number|null}>();
   const notifier=createNotifier(bb,db);
@@ -205,6 +209,8 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     for (const [key,value] of [['thread_id',p.threadId],['project_id',p.projectId]] as const) {
       if (value !== undefined) {where.push(`${key}=?`); args.push(value);}
     }
+    // A search of the history leaves out a question whose answer waits in the queue (the chat does not show it), before the limit cuts the matches.
+    if (p.query && p.view==='all') where.push("NOT (kind='for_me' AND status='replied' AND answer_source='user' AND owner_answer_queue_id IS NOT NULL)");
     if (p.query) {where.push("(instr(lower(question),lower(?))>0 OR instr(lower(coalesce(answer,'')),lower(?))>0)"); args.push(p.query,p.query);}
     // activity: conversations place an item at its latest activity, so a late answer pages in with its own time.
     const at = p.order === 'activity' ? 'coalesce(answered_at,created_at)' : 'created_at';
@@ -305,7 +311,13 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   async function guarded<T>(threadId:string, send:()=>Promise<T>): Promise<T> {
     if (sending.has(threadId)) throw new Error('A reply to this thread is already sending');
     sending.add(threadId);
-    try {return await send();} finally {sending.delete(threadId);}
+    sendOutcomes.set(threadId,new Map());
+    try {return await send();} finally {
+      // Releasing the guard changes queueRowLinks' `replying`, yet a send need not change any item or queue row (a failure, a
+      // reply to an agent's own message, a queue event that came before the send returned), so the link query is refreshed here.
+      sending.delete(threadId); sendOutcomes.delete(threadId);
+      bb.rpc.experimental_invalidate([QUEUE_TAG]);
+    }
   }
   type ThreadSend = Parameters<BbPluginApi['sdk']['threads']['send']>[0];
   async function sendToThread(request: Omit<ThreadSend, 'mode' | 'pluginSubmission'>, mode:SendOptions['mode']) {
@@ -348,10 +360,95 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       if (item.thread_id!==threadId || item.thread_deleted || item.kind==='saved') throw new Error('item cannot receive replies in this thread');
     }
   }
+  // An owner answer queued behind a busy turn stays linked to its queue row (owner_answer_queue_id) until bb reports the row's
+  // fate: delivered (the question joins the history) or deleted (the question is open again). bb may report the fate before
+  // the answer is recorded, so the outcome list is read first.
   function recordOwnerAnswer(threadId: string, id: string, answer: string, {acceptedAt,answeredAt,queueId}: Awaited<ReturnType<typeof deliver>>) {
-    const pendingId = queueOutcomes.get(threadId)?.some(outcome => outcome.id === queueId) ? null : queueId;
+    const outcome = queueId === null ? undefined : sendOutcomes.get(threadId)?.get(queueId) ?? queueOutcomes.get(threadId)?.find(outcome => outcome.id === queueId);
+    if (outcome?.kind === 'cancelled') {
+      // The row was deleted before this answer was recorded: the question stays open; the new time only lets a client drop its optimistic hiding.
+      db.prepare("UPDATE items SET updated_at=? WHERE id=? AND thread_id=? AND kind='for_me' AND status='open'").run(acceptedAt,id,threadId);
+      return;
+    }
     db.prepare(`UPDATE items SET status='replied',answer=?,answer_source='user',answered_at=?,updated_at=?,owner_answer_queue_id=?
-      WHERE id=? AND thread_id=? AND kind='for_me' AND status='open'`).run(answer,answeredAt,acceptedAt,pendingId,id,threadId);
+      WHERE id=? AND thread_id=? AND kind='for_me' AND status='open'`).run(answer,outcome ? outcome.at : answeredAt,acceptedAt,outcome ? null : queueId,id,threadId);
+    if (queueId !== null && !outcome) armLinkSweep();
+  }
+  // bb reported what became of a queue row: delivered, or deleted without delivery. Returns whether any question changed.
+  function settleQueueLinks(threadId: string, queueId: string, kind: QueueOutcome['kind'], now: number) {
+    return db.transaction(() => {
+      let changed = 0;
+      if (kind === 'dispatched') changed = db.prepare('UPDATE items SET owner_answer_queue_id=NULL,answered_at=?,updated_at=? WHERE thread_id=? AND owner_answer_queue_id=?').run(now,now,threadId,queueId).changes;
+      else {
+        // An overdue deadline is dropped so the reopened question is not auto-answered at once; reminders start over.
+        changed = db.prepare(`UPDATE items SET status='open',answer=NULL,answer_source=CASE WHEN dismissed_at IS NULL THEN NULL ELSE 'agent' END,answered_at=NULL,owner_answer_queue_id=NULL,declined_at=NULL,
+          deadline_at=CASE WHEN deadline_at<=? THEN NULL ELSE deadline_at END,reminders=0,reminded_at=?,updated_at=?
+          WHERE thread_id=? AND owner_answer_queue_id=? AND kind='for_me' AND status='replied' AND answer_source='user'`).run(now,now,now,threadId,queueId).changes;
+        changed += db.prepare('UPDATE items SET owner_answer_queue_id=NULL,updated_at=? WHERE thread_id=? AND owner_answer_queue_id=?').run(now,threadId,queueId).changes;
+      }
+      return changed;
+    })();
+  }
+  // bb sends no event when a queue row's outcome is missed (e.g. while the plugin restarted), so each linked row is looked up in its
+  // thread's queue once a minute. A link is dropped on proof only: an outcome event, or the row missing for LINK_ABSENT_MS with no
+  // event; the question then counts as answered (as before links existed) and never reopens.
+  const LINK_SWEEP_MS = 60_000, LINK_ABSENT_MS = 10 * 60_000, LINK_READ_MS = 5_000;
+  const absentSince = new Map<string,number>();
+  let sweepTimer: ReturnType<typeof setTimeout> | undefined, sweepAbort: AbortController | undefined, activeSweep: Promise<void> | undefined;
+  const linkedQueueRows = () => db.prepare('SELECT DISTINCT thread_id AS threadId,owner_answer_queue_id AS queueId FROM items WHERE owner_answer_queue_id IS NOT NULL').all() as {threadId:string;queueId:string}[];
+  function armLinkSweep() {
+    // At most one sweep exists, as a timer or as a run: a link recorded during a slow run is picked up when that run ends.
+    if (sweepTimer || activeSweep || disposed || migrationPending) return;
+    sweepTimer = setTimeout(() => {
+      sweepTimer = undefined;
+      const abort = sweepAbort = new AbortController();
+      activeSweep = sweepQueueLinks(abort.signal).catch(e => { if (!abort.signal.aborted) bb.log.warn(`Agent Hub queue links: ${String(e)}`); }).finally(() => {
+        activeSweep = undefined; sweepAbort = undefined;
+        if (!disposed && linkedQueueRows().length) armLinkSweep();
+      });
+    }, LINK_SWEEP_MS);
+    sweepTimer.unref();
+  }
+  // One bounded read of a thread's queue: a stalled read counts as a failed one and cannot hold up the rest of the sweep.
+  async function readQueueIds(threadId: string, stop: AbortSignal) {
+    const abort = new AbortController(), timer = setTimeout(() => abort.abort(new Error('queue read timed out')), LINK_READ_MS);
+    const cancel = () => abort.abort(stop.reason ?? new Error('queue links stopped'));
+    if (stop.aborted) cancel(); else stop.addEventListener('abort', cancel, {once:true});
+    try {
+      const rows = await Promise.race([
+        Promise.resolve().then(() => bb.sdk.threads.queuedMessages.list({threadId,signal:abort.signal})),
+        new Promise<never>((_,reject) => abort.signal.addEventListener('abort', () => reject(abort.signal.reason), {once:true})),
+      ]);
+      return new Set(rows.filter(row => row.threadId === threadId).map(row => row.id));
+    } finally { clearTimeout(timer); stop.removeEventListener('abort', cancel); }
+  }
+  async function sweepQueueLinks(stop: AbortSignal) {
+    const links = linkedQueueRows();
+    for (const key of [...absentSince.keys()]) if (!links.some(link => `${link.threadId}|${link.queueId}` === key)) absentSince.delete(key);
+    for (const threadId of new Set(links.map(link => link.threadId))) {
+      if (stop.aborted) return;
+      const mine = links.filter(link => link.threadId === threadId);
+      let live: Set<string>;
+      // A failed read proves nothing about the rows, and the absence must be unbroken: restart every streak of this thread.
+      try { live = await readQueueIds(threadId,stop); }
+      catch { if (stop.aborted) return; for (const {queueId} of mine) absentSince.delete(`${threadId}|${queueId}`); continue; }
+      if (stop.aborted) return; // disposed while the read was out: change and start nothing
+      let changed = false;
+      const now = Date.now();
+      for (const {queueId} of mine) {
+        const key = `${threadId}|${queueId}`, outcome = queueOutcomes.get(threadId)?.find(outcome => outcome.id === queueId);
+        if (live.has(queueId)) { absentSince.delete(key); continue; }
+        if (outcome) { if (settleQueueLinks(threadId,queueId,outcome.kind,outcome.at)) changed = true; absentSince.delete(key); continue; }
+        const since = absentSince.get(key) ?? now;
+        absentSince.set(key,since);
+        if (now - since >= LINK_ABSENT_MS) {
+          if (db.prepare('UPDATE items SET owner_answer_queue_id=NULL,updated_at=? WHERE thread_id=? AND owner_answer_queue_id=?').run(now,threadId,queueId).changes) changed = true;
+          absentSince.delete(key);
+        }
+      }
+      // Each thread's changes reach open pages before the next thread is read.
+      if (changed) invalidate();
+    }
   }
   function applyReplies(threadId:string,entries:Row[], result: Awaited<ReturnType<typeof deliver>>) {
     for (const id of new Set(entries.map(e=>e.item_id).filter(Boolean))) {
@@ -538,6 +635,15 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     queueStamp(raw:z.infer<typeof inputs.queueStamp>) {
       const {threadId} = inputs.queueStamp.parse(raw);
       return {stamp:queueStamps.get(threadId) ?? 0, outcomes:queueOutcomes.get(threadId)?.filter(outcome => Date.now() - outcome.at < QUEUE_OUTCOME_MS) ?? []};
+    },
+    // Which of these queue rows hold an owner's answer to an agent question, and whether an answer to the thread is being sent
+    // right now (its queue row is visible before the link is recorded). Read from the database, so no loaded page matters.
+    queueRowLinks(raw:z.infer<typeof inputs.queueRowLinks>) {
+      const {threadId,ids,itemIds}=inputs.queueRowLinks.parse(raw);
+      const linked=ids.length ? (db.prepare('SELECT DISTINCT owner_answer_queue_id AS id FROM items WHERE thread_id=? AND owner_answer_queue_id IN (SELECT value FROM json_each(?))').all(threadId,JSON.stringify(ids)) as {id:string}[]).map(row=>row.id) : [];
+      // The real state of the questions a client still shows from an older snapshot: a link that is gone means delivered or open again.
+      const items=itemIds.length ? (db.prepare('SELECT id,status,answered_at AS answeredAt,owner_answer_queue_id AS ownerAnswerQueueId FROM items WHERE thread_id=? AND id IN (SELECT value FROM json_each(?))').all(threadId,JSON.stringify(itemIds)) as {id:string;status:'waiting'|'deferred'|'answered'|'open'|'replied'|'saved';answeredAt:number|null;ownerAnswerQueueId:string|null}[]) : [];
+      return {linked,replying:sending.has(threadId),items};
     },
     contextStamp(raw:z.infer<typeof inputs.contextStamp>) {return contextStamps.get(inputs.contextStamp.parse(raw).threadId) ?? {stamp:0,compactedAt:null};},
     async markThreadRead(raw:z.infer<typeof inputs.markThreadRead>) {const p=inputs.markThreadRead.parse(raw), result=markRead({all:true,threadId:p.threadId}); await syncBbRead([p.threadId],true); return result;},
@@ -877,8 +983,11 @@ function start(bb: BbPluginApi, migrationError: string | null) {
     if (name === 'message.queued') {
       void autoMerger.schedule(threadId);
     } else {
-      if (!migrationPending) db.prepare('UPDATE items SET owner_answer_queue_id=NULL WHERE thread_id=? AND owner_answer_queue_id=?').run(threadId,id);
       const at = Date.now();
+      if (!migrationPending && settleQueueLinks(threadId,id,name === 'message.dispatched' ? 'dispatched' : 'cancelled',at)) {
+        invalidate();
+        if (name === 'message.cancelled') wakeDue();
+      }
       for (const [thread, outcomes] of queueOutcomes) {
         if (at - outcomes.at(-1)!.at >= QUEUE_OUTCOME_MS) queueOutcomes.delete(thread);
       }
@@ -886,6 +995,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
       const text = kind === 'dispatched' && landsInChat(entry) ? visibleQueueText(entry) : '';
       const recent = (queueOutcomes.get(threadId) ?? []).filter(outcome => outcome.id !== id && at - outcome.at < QUEUE_OUTCOME_MS);
       queueOutcomes.set(threadId, [...recent.slice(-63), {id,kind,at,...(text.trim() ? {owner:{createdAt:entry.createdAt,text}} : {})}]);
+      sendOutcomes.get(threadId)?.set(id,{id,kind,at});
     }
     queueStamps.set(threadId, (queueStamps.get(threadId) ?? 0) + 1);
     bb.rpc.experimental_invalidate([QUEUE_TAG]);
@@ -904,6 +1014,7 @@ function start(bb: BbPluginApi, migrationError: string | null) {
   notifier.settings.onChange(next=>{reminderSettingsChanged=true;remindHours=next.remindHours;autoMergeQueue=next.autoMergeQueue;wakeDue();});
   void notifier.settings.get().then(next=>{autoMergeQueue=next.autoMergeQueue;if(reminderSettingsChanged) return;remindHours=next.remindHours;wakeDue();}).catch(e=>bb.log.warn(`Agent Hub reminders: ${String(e)}`));
   wakeDue();
+  if (!migrationPending && linkedQueueRows().length) armLinkSweep();
   const startup = (migrationPending ? Promise.resolve() : driver.reconcile()).catch(e=>bb.log.warn(`Agent Hub discovery: ${String(e)}`));
-  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); await autoMerger.dispose(); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
+  bb.onDispose(async()=>{disposed=true; projectCache=undefined; threadCache.clear(); if (wakeTimer) clearTimeout(wakeTimer); if (sweepTimer) clearTimeout(sweepTimer); sweepAbort?.abort(new Error('Agent Hub is shutting down')); await activeSweep; await autoMerger.dispose(); await driver.dispose(); await startup; await notifier.dispose(); invOff=true; if (invTimer) clearTimeout(invTimer); if (recTimer) clearTimeout(recTimer);});
 }

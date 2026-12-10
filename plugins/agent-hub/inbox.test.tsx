@@ -9,7 +9,7 @@ const cards = vi.hoisted(() => ({ renders: 0, byThread: {} as Record<string, num
 const sidebarOverride = vi.hoisted(() => ({ threads: undefined as any[] | undefined }));
 vi.mock('@get-bb/plugin-sdk/app', async importOriginal => { const actual = await importOriginal<typeof import('@get-bb/plugin-sdk/app')>(); return { ...actual, ThreadChat: ({threadId}: any) => <div data-thread-chat={threadId}>Raw thread transcript</div>, experimental_PermissionModePicker: ({ value, onChange }: any) => <button data-permission-picker onClick={() => onChange('full')}>{value}</button>, experimental_ProviderModelPicker: ({ value, onChange, allowProviderChange, routing }: any) => <button data-model-picker data-routing={JSON.stringify(routing)} data-provider-change={String(allowProviderChange)} onClick={() => onChange({ providerId: allowProviderChange && value.model === 'handoff-current' ? 'provider_other' : value.providerId, model: 'model-chosen', reasoningLevel: 'high', serviceTier: 'priority' })}>{value.model}</button>, experimental_useSidebarThreads: () => { const sidebar = actual.experimental_useSidebarThreads(); return sidebarOverride.threads ? { ...sidebar, threads: sidebarOverride.threads } : sidebar; } }; });
 vi.mock('./app', async importOriginal => { const app = await importOriginal<typeof import('./app')>(); return { ...app, ItemCard: (props: Parameters<typeof app.ItemCard>[0]) => { cards.renders++; cards.byThread[props.item.threadId]=(cards.byThread[props.item.threadId] ?? 0)+1; return app.ItemCard(props); } }; });
-import { receivePage, History, Inbox, groupItems, followTo, atEnd } from './inbox';
+import { receivePage, History, Inbox, groupItems, conversation, followTo, atEnd } from './inbox';
 import { VOICE_BUSY } from './composer';
 import { selectContact } from './open-chat';
 import { itemSchema, type Item } from './contract';
@@ -17,8 +17,10 @@ const base: Item = itemSchema.parse({ id:'ans_one', kind:'mine', threadId:'thr_o
 const one = { threadId:'thr_one', threadTitle:'One', projectId:'pr_one', projectName:'Project', unread:1, lastAt:Date.now(), preview:'Answer one' };
 afterEach(() => { cleanup(); localStorage.clear(); vi.restoreAllMocks(); });
 function setup(options: { recipients?: typeof one[]; list?: (input: any) => any; send?: (input: any) => any; queuedMessages?: any; interactions?: any; context?: any; sidebarThreads?: any; rpc?: any; plugins?: any; props?: Record<string, unknown>; events?: any; providers?: any; editMessage?: (input: any) => any; defaultExecutionOptions?: any; promptHistory?: any; spawn?: any } = {}) {
-  const send = vi.fn(options.send ?? (() => Promise.resolve({}))), list = vi.fn(options.list ?? (() => ({ items:[base], nextCursor:null })));
-  const slot = renderSlot({ component: Inbox }, options.props ?? {}, { rpc: { recipients: () => ({ recipients: options.recipients ?? [one] }), list, markRead: () => ({ ok:true }), markThreadRead: () => ({ ok:true }), sendChat: send, ...options.rpc }, sdk: { providers: options.providers, threads: { send, spawn: options.spawn, promptHistory: options.promptHistory, defaultExecutionOptions: options.defaultExecutionOptions, events: options.events, editMessage: options.editMessage, queuedMessages: options.queuedMessages, interactions: options.interactions, context: options.context }, ...(options.plugins ? { plugins: options.plugins } : {}) }, sidebarThreads: options.sidebarThreads } as any);
+  const read = options.list ?? (() => ({ items:[base], nextCursor:null })), send = vi.fn(options.send ?? (() => Promise.resolve({}))), list = vi.fn(read);
+  // Like the server: a queue row is linked while an item of the thread, as the list reads now, still points at it.
+  const links = async (input: { threadId: string; ids: string[] }) => { const { items } = await read({ view:'all', threadId:input.threadId, order:'activity', limit:50 }); return { linked: input.ids.filter(id => items.some((item: Item) => item.ownerAnswerQueueId === id)), replying:false }; };
+  const slot = renderSlot({ component: Inbox }, options.props ?? {}, { rpc: { recipients: () => ({ recipients: options.recipients ?? [one] }), list, queueRowLinks: links, markRead: () => ({ ok:true }), markThreadRead: () => ({ ok:true }), sendChat: send, ...options.rpc }, sdk: { providers: options.providers, threads: { send, spawn: options.spawn, promptHistory: options.promptHistory, defaultExecutionOptions: options.defaultExecutionOptions, events: options.events, editMessage: options.editMessage, queuedMessages: options.queuedMessages, interactions: options.interactions, context: options.context }, ...(options.plugins ? { plugins: options.plugins } : {}) }, sidebarThreads: options.sidebarThreads } as any);
   const recipients = within(slot.getByRole('listbox', { name:'Recipients' }));
   return { slot, recipients, send, list };
 }
@@ -1186,7 +1188,7 @@ it('answers an open agent question of the conversation from the bottom stack, ou
   await waitFor(() => expect(reply).toHaveBeenCalledWith(expect.objectContaining({ id:'ans_open', text:'Yes' })));
   expect(slot.getByRole('textbox', { name:'Send message' })).toBeTruthy();
 });
-it('takes an answered question out of the stack and shows it answered in the chat before bb delivers the reply; a failed one comes back', async () => {
+it('takes an answered question out of the stack and the history while the reply is sent; a failed one comes back', async () => {
   const open = { ...base, id:'ans_open', kind:'for_me' as const, status:'open' as const, question:'Ship it?', answer:null, answerSeq:null, options:['Yes', 'No'] };
   let reject!: (error: Error) => void;
   const reply = vi.fn(() => new Promise((_, no) => { reject = no; }));
@@ -1194,11 +1196,252 @@ it('takes an answered question out of the stack and shows it answered in the cha
   fireEvent.click(await recipients.findByRole('option'));
   fireEvent.click(within(await slot.findByRole('region', { name:'Questions for you' })).getByRole('button', { name:/^Yes/ }));
   expect(slot.queryByRole('region', { name:'Questions for you' })).toBeNull();
-  expect(within(slot.getByRole('list', { name:'History' })).getByText('Ship it?')).toBeTruthy();
+  expect(within(slot.getByRole('list', { name:'History' })).queryByText('Ship it?')).toBeNull();
   await act(async () => { reject(new Error('Offline')); });
   const card = await slot.findByRole('region', { name:'Questions for you' });
   expect(within(card).getByRole('alert').textContent).toContain('Offline');
   expect(within(slot.getByRole('list', { name:'History' })).queryByText('Ship it?')).toBeNull();
+});
+describe('an answer waiting in the queue', () => {
+  const open = { ...base, id:'ans_open', kind:'for_me' as const, status:'open' as const, question:'Ship it?', answer:null, answerSeq:null, options:['Yes', 'No'], createdAt:10, updatedAt:10 };
+  const waiting = { ...open, status:'replied' as const, answer:'Yes', answerSource:'user' as const, answeredAt:20, updatedAt:20, ownerAnswerQueueId:'q_answer' };
+  const delivered = { ...waiting, ownerAnswerQueueId:null, answeredAt:30, updatedAt:30 };
+  const row = { id:'q_answer', threadId:'thr_one', content:[{ type:'text', text:'> Ship it?\n\nYes', mentions:[] }], model:'opus', reasoningLevel:'high', serviceTier:'default', permissionMode:'auto', createdAt:21, updatedAt:21 };
+  const history = (slot: any) => within(slot.getByRole('list', { name:'History' }));
+  it('keeps the question out of the history and the stack until bb delivers it, then shows it in the history', async () => {
+    let item: any = waiting, rows: any[] = [row];
+    const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? (item.status === 'open' ? [item] : []) : [base, item], nextCursor:null }), queuedMessages: { list: async () => rows } });
+    fireEvent.click(await recipients.findByRole('option'));
+    const queue = await slot.findByRole('region', { name:'Queued messages' });
+    expect(within(queue).getByText(/Yes/)).toBeTruthy();
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+    expect(slot.queryByRole('region', { name:'Questions for you' })).toBeNull();
+    item = delivered; rows = [];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+    expect(await history(slot).findByText('Ship it?')).toBeTruthy();
+  });
+  it('stays hidden after a reload whichever of the page and the queue arrives first, and when the queue cannot be read', async () => {
+    for (const queue of [async () => [row], async () => { await new Promise(resolve => setTimeout(resolve, 50)); return [row]; }, async () => []]) {
+      const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, waiting], nextCursor:null }), queuedMessages: { list: queue } });
+      fireEvent.click(await recipients.findByRole('option'));
+      await slot.findByRole('list', { name:'History' });
+      await new Promise(resolve => setTimeout(resolve, 80));
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      cleanup();
+    }
+  });
+  it('brings the question back to the stack when the answer is removed from the queue, and it can be answered again', async () => {
+    const reopened = { ...open, updatedAt:40 };
+    let item: any = open, stamp = 0;
+    const reply = vi.fn(() => { item = waiting; stamp++; return { delivery:'queued' }; });
+    const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? (item.status === 'open' ? [item] : []) : [base, item], nextCursor:null }), queuedMessages: { list: async () => item === waiting ? [row] : [] }, rpc: { reply, queueStamp: () => ({ stamp }) } });
+    fireEvent.click(await recipients.findByRole('option'));
+    fireEvent.click(within(await slot.findByRole('region', { name:'Questions for you' })).getByRole('button', { name:/^Yes/ }));
+    await waitFor(() => expect(reply).toHaveBeenCalledTimes(1));
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+    await slot.findByRole('region', { name:'Queued messages' });
+    expect(slot.queryByRole('region', { name:'Questions for you' })).toBeNull();
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+    item = reopened; stamp++;
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+    const card = await slot.findByRole('region', { name:'Questions for you' });
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+    fireEvent.click(within(card).getByRole('button', { name:/^Yes/ }));
+    await waitFor(() => expect(reply).toHaveBeenCalledTimes(2));
+  });
+  it('keeps the question hidden while its queue row sits there with a send failure', async () => {
+    const failed = { ...row, failureReason:'Provider offline', state:'failed' };
+    const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, waiting], nextCursor:null }), queuedMessages: { list: async () => [failed] } });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByRole('region', { name:'Queued messages' });
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+  });
+  it('shows a delivered question in the history even when its answer message was never ingested', async () => {
+    const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, delivered], nextCursor:null }) });
+    fireEvent.click(await recipients.findByRole('option'));
+    expect(await history(slot).findByText('Ship it?')).toBeTruthy();
+  });
+  it('offers no search result for the question until its answer is delivered, then jumps to it', async () => {
+    let item: any = waiting, rows: any[] = [row];
+    const { slot, recipients, list } = setup({ list: (input: any) => input.query ? { items:[item].filter(found => !found.ownerAnswerQueueId), nextCursor:null } : input.anchor ? { items:[item], nextCursor:null, newerCursor:'1|ans_open' } : { items: input.view === 'for_me' ? [] : [base, item], nextCursor:null }, queuedMessages: { list: async () => rows } });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByRole('region', { name:'Queued messages' });
+    fireEvent.click(slot.getByRole('button', { name:'Search conversation' }));
+    const box = slot.getByRole('textbox', { name:'Search conversation' });
+    change(box, { target:{ value:'Ship' } });
+    await waitFor(() => expect(list).toHaveBeenCalledWith(expect.objectContaining({ query:'Ship' })));
+    const results = await slot.findByRole('listbox', { name:'Search results' });
+    await act(async () => { await new Promise(done => setTimeout(done, 0)); });
+    expect(within(results).queryByRole('option')).toBeNull(); // the card is not in the history, so there is nothing to jump to
+    item = delivered; rows = [];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+    // The query stays as typed: the open search follows the delivery by itself.
+    fireEvent.click(await within(results).findByRole('option', { name:/Yes/ }));
+    await waitFor(() => expect(document.querySelector('[data-history-ids~="ans_open"]')?.hasAttribute('data-flash')).toBe(true));
+  });
+  it('shows the question once the server drops its link, though the page that holds it is unchanged', async () => {
+    let linked = true;
+    const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, waiting], nextCursor:null }), rpc: { queueRowLinks: () => ({ linked: linked ? ['q_answer'] : [], replying:false }) }, queuedMessages: { list: async () => [row] } });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByRole('region', { name:'Queued messages' });
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+    linked = false;
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    expect(await history(slot).findByText('Ship it?')).toBeTruthy();
+  });
+  it('checks every question beyond the first 500 awaiting ones, so a linked one stays hidden and shows once its link clears', async () => {
+    // 501 awaiting questions: the last one by id falls past the 500-id cap of one check, with its queue id as well.
+    const filler = Array.from({ length: 500 }, (_, index) => ({ ...waiting, id:`ans_a${String(index).padStart(3, '0')}`, question:`Filler ${index}`, ownerAnswerQueueId:`q_a${String(index).padStart(3, '0')}` }));
+    const last = { ...waiting, id:'ans_zlast', ownerAnswerQueueId:'q_zlast' };
+    let linked = true;
+    const requested: string[][] = [];
+    const { slot, recipients } = setup({
+      list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, ...filler, last], nextCursor:null }),
+      // Like the server: only the requested ids come back, over the cap the request would be refused.
+      rpc: { queueRowLinks: (input: any) => {
+        if (input.ids.length > 500 || input.itemIds.length > 500) throw new Error('over the cap');
+        requested.push(input.itemIds);
+        return { linked: input.ids.filter((id: string) => id !== 'q_zlast' || linked), replying:false, items: input.itemIds.map((id: string) => id === 'ans_zlast' ? { id, status:'replied', answeredAt: linked ? 20 : 30, ownerAnswerQueueId: linked ? 'q_zlast' : null } : { id, status:'replied', answeredAt:20, ownerAnswerQueueId:`q_${id.slice(4)}` }) };
+      } },
+      queuedMessages: { list: async () => [row] } });
+    fireEvent.click(await recipients.findByRole('option'));
+    await slot.findByText('Question one');
+    await waitFor(() => expect(requested.flat()).toContain('ans_zlast'));
+    await new Promise(resolve => setTimeout(resolve, 50));
+    expect(history(slot).queryByText('Ship it?')).toBeNull();
+    linked = false;
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    expect(await history(slot).findByText('Ship it?')).toBeTruthy();
+  });
+  describe('an older page that stays as it was read', () => {
+    // Load earlier freezes the page holding the question; the server's own word on the question decides what the chat shows.
+    const progress = { ...base, id:'ans_progress', kind:'update' as const, question:'Progress', answer:'Progress', createdAt:25, answeredAt:25, updatedAt:25 };
+    const older = async (real: () => any) => {
+      const { slot, recipients } = setup({
+        list: (input: any) => input.view === 'for_me' ? { items: real().status === 'open' ? [real()] : [], nextCursor:null } : input.cursor ? { items:[waiting], nextCursor:null } : { items:[base, progress], nextCursor:'25|ans_progress' },
+        rpc: { queueRowLinks: () => ({ linked: real().ownerAnswerQueueId ? [real().ownerAnswerQueueId] : [], replying:false, items:[{ id:'ans_open', status:real().status, answeredAt:real().answeredAt ?? null, ownerAnswerQueueId:real().ownerAnswerQueueId ?? null }] }) },
+        queuedMessages: { list: async () => real().ownerAnswerQueueId ? [row] : [] } });
+      fireEvent.click(await recipients.findByRole('option'));
+      await slot.findByRole('region', { name:'Queued messages' });
+      fireEvent.click(await slot.findByRole('button', { name:'Load earlier' }));
+      await waitFor(() => expect(slot.queryByRole('button', { name:'Load earlier' })).toBeNull());
+      return slot;
+    };
+    it('leaves a question the owner got back out of the history, and shows it in the stack, whatever the page still holds', async () => {
+      let real: any = waiting;
+      const slot = await older(() => real);
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      real = { ...open, updatedAt:40 };
+      await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+      expect(await slot.findByRole('region', { name:'Questions for you' })).toBeTruthy();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+    });
+    it('places a delivered question at its real delivery time, whatever the page still holds', async () => {
+      let real: any = waiting;
+      const slot = await older(() => real);
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      real = delivered; // delivered at 30, after the progress message at 25; the page still says it was answered at 20
+      await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+      const question = await history(slot).findByText('Ship it?'), between = history(slot).getByText('Progress');
+      expect(between.compareDocumentPosition(question) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    });
+    it('keeps a re-answered question out of the history while the new answer waits, and shows it once that one is delivered', async () => {
+      let real: any = waiting;
+      const requested: string[][] = [];
+      const { slot, recipients } = setup({
+        list: (input: any) => input.view === 'for_me' ? { items: real.status === 'open' ? [real] : [], nextCursor:null } : input.cursor ? { items:[waiting], nextCursor:null } : { items:[base, progress], nextCursor:'25|ans_progress' },
+        // Like the server: only the requested links come back, and the item's live state with its live link.
+        rpc: { queueRowLinks: (input: any) => { requested.push(input.ids); return { linked: input.ids.filter((id: string) => id === real.ownerAnswerQueueId), replying:false, items:[{ id:'ans_open', status:real.status, answeredAt:real.answeredAt ?? null, ownerAnswerQueueId:real.ownerAnswerQueueId ?? null }] }; } },
+        queuedMessages: { list: async () => real.ownerAnswerQueueId ? [row] : [] } });
+      fireEvent.click(await recipients.findByRole('option'));
+      await slot.findByRole('region', { name:'Queued messages' });
+      fireEvent.click(await slot.findByRole('button', { name:'Load earlier' }));
+      await waitFor(() => expect(slot.queryByRole('button', { name:'Load earlier' })).toBeNull());
+      const refresh = () => act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      real = { ...open, updatedAt:40 }; // the first answer is cancelled
+      await refresh();
+      await slot.findByRole('region', { name:'Questions for you' });
+      real = { ...waiting, ownerAnswerQueueId:'q_second', updatedAt:50 }; // answered again, the thread is still busy
+      await refresh();
+      await new Promise(resolve => setTimeout(resolve, 50));
+      expect(requested.every(ids => !ids.includes('q_second'))).toBe(true); // the frozen snapshot only knows the first link
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      real = delivered;
+      await refresh();
+      expect(await history(slot).findByText('Ship it?')).toBeTruthy();
+    });
+  });
+  describe('live updates around the delivery of an edited answer', () => {
+    const edited = { ...row, content:[{ type:'text', text:'> Ship it?\n\nYes edited', mentions:[] }] };
+    const answerMessage = { ...base, id:'ans_mine', kind:'mine' as const, status:'answered' as const, question:'> Ship it?\n\nYes edited', questionSeq:5, answer:'Done', answerSeq:6, turnId:'turn_x', createdAt:35, updatedAt:35 };
+    // The server settles the question and ingest adds the delivered message in either order; the question is out of the history
+    // exactly until the server says its answer was delivered, whichever of the two updates lands first.
+    const flow = async (order: 'question first' | 'message first', how: 'wait' | 'send now') => {
+      let item: any = waiting, rows: any[] = [edited], message: Item | null = null;
+      const sendNow = vi.fn(async () => ({ ok:true, delivery:'queued' }));
+      const { slot, recipients } = setup({ list: (input: any) => ({ items: input.view === 'for_me' ? [] : [base, item, ...(message ? [message] : [])], nextCursor:null }), queuedMessages: { list: async () => rows, send:sendNow } });
+      fireEvent.click(await recipients.findByRole('option'));
+      const queue = await slot.findByRole('region', { name:'Queued messages' });
+      expect(within(queue).getByText(/Yes edited/)).toBeTruthy();
+      expect(history(slot).queryByText('Ship it?')).toBeNull();
+      if (how === 'send now') {
+        fireEvent.click(within(queue).getByRole('button', { name:'Send queued message 1 now' }));
+        await waitFor(() => expect(sendNow).toHaveBeenCalledWith({ threadId:'thr_one', queuedMessageId:'q_answer', mode:'auto' }));
+        expect(history(slot).queryByText('Ship it?')).toBeNull(); // the row is on its way, the server has not said it arrived
+      }
+      const refresh = () => act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items', 'answers:queue']); });
+      rows = [];
+      if (order === 'question first') {
+        item = delivered; await refresh();
+        expect(await history(slot).findByText('Ship it?')).toBeTruthy(); // visible before the answer message is ingested
+        expect(history(slot).queryByText(/Yes edited/)).toBeNull();
+        message = answerMessage; await refresh();
+      } else {
+        message = answerMessage; await refresh();
+        expect(await history(slot).findByText(/Yes edited/)).toBeTruthy();
+        // Still waiting for the server's word: the only "Ship it?" is the quote inside the answer message, not a question of its own.
+        const quoted = history(slot).getAllByText('Ship it?');
+        expect(quoted).toHaveLength(1); expect(quoted[0]!.closest('li')?.textContent).toContain('Yes edited');
+        item = delivered; await refresh();
+      }
+      // The question is its own entry once delivered, so the answer message no longer quotes it.
+      await waitFor(() => { const [only] = history(slot).getAllByText('Ship it?'); expect(history(slot).getAllByText('Ship it?')).toHaveLength(1); expect(only!.closest('li')?.textContent ?? 'Yes edited').not.toContain('Yes edited'); });
+      const question = history(slot).getByText('Ship it?'), text = await history(slot).findByText(/Yes edited/);
+      expect(history(slot).queryByText('Yes')).toBeNull(); // the original answer text never shows, only the edited message
+      expect(question.compareDocumentPosition(text) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+    };
+    it.each(['question first', 'message first'] as const)('shows the question with the delivered edited text when the %s update lands first', order => flow(order, 'wait'));
+    it.each(['question first', 'message first'] as const)('does the same after Send now, when the %s update lands first', order => flow(order, 'send now'));
+  });
+  describe('where the delivered question sits', () => {
+    const mine = (createdAt: number) => ({ ...base, id:'ans_mine', kind:'mine' as const, status:'answered' as const, question:'> Ship it?\n\nYes', questionSeq:5, answer:'Done', answerSeq:6, turnId:'turn_x', createdAt, updatedAt:createdAt });
+    const placed = (question: Item, answer: Item, others: Item[] = []) => conversation([question, ...others, answer].sort((a, b) => (a.answeredAt ?? a.createdAt) - (b.answeredAt ?? b.createdAt)).map(item => [item]), false).entries.map(entry => entry.group[0]!.id);
+    it('puts the question right above its answer whether bb reported the delivery before or after the request event', () => {
+      expect(placed({ ...delivered, answeredAt:100 }, mine(150))).toEqual(['ans_open', 'ans_mine']);
+      expect(placed({ ...delivered, answeredAt:200 }, mine(150))).toEqual(['ans_open', 'ans_mine']);
+    });
+    it('puts a message that arrived before the delivery ahead of the question, and the question alone when the answer never arrives', () => {
+      const between = { ...base, id:'ans_between', kind:'update' as const, question:'Progress', answer:'Progress', createdAt:50, answeredAt:50 };
+      expect(placed({ ...delivered, answeredAt:100 }, mine(150), [between])).toEqual(['ans_between', 'ans_open', 'ans_mine']);
+      expect(conversation([[between], [{ ...delivered, answeredAt:100 }]], false).entries.map(entry => entry.group[0]!.id)).toEqual(['ans_between', 'ans_open']);
+    });
+    it('keeps an ordinary reply in its place, and lets a question recorded later stay with it', () => {
+      const between = { ...base, id:'ans_between', kind:'update' as const, question:'Progress', answer:'Progress', createdAt:150, answeredAt:150 };
+      // The reply was ingested at 100, an independent message came at 150, the question was recorded at 200.
+      expect(placed({ ...delivered, answeredAt:200 }, mine(100), [between])).toEqual(['ans_open', 'ans_mine', 'ans_between']);
+    });
+    it('stands the pair at the request event, whatever came between the request and the delivery', () => {
+      // A window of milliseconds in practice (bb creates the request when it dispatches the row), so this order is accepted as is.
+      const between = { ...base, id:'ans_between', kind:'update' as const, question:'Progress', answer:'Progress', createdAt:175, answeredAt:175 };
+      expect(placed({ ...delivered, answeredAt:200 }, mine(150), [between])).toEqual(['ans_open', 'ans_mine', 'ans_between']);
+    });
+    it('shows every question answered by one pooled row', () => {
+      const second = { ...delivered, id:'ans_second', question:'Ship it too?', answeredAt:100 };
+      expect(conversation([[{ ...delivered, answeredAt:100 }], [second]], false).entries.map(entry => entry.group[0]!.id)).toEqual(['ans_open', 'ans_second']);
+    });
+  });
 });
 it('starts reading a contact\'s first page when the pointer goes down on it, with the input the chat then reads', async () => {
   const two = { ...one, threadId:'thr_two', threadTitle:'Two', preview:'Second preview' };
@@ -2781,7 +3024,7 @@ describe('merging queued messages', () => {
     origin: 'plugin', originPluginId: 'agent-hub',
     content: [{ type: 'text', text: '\n@thread:thr_one second', mentions: [{ ...mention, start: 1, end: 16 }] }],
   };
-  async function openQueue(outcome?: 'update-fails' | 'delete-fails' | 'later-changed' | 'hold-expired', more: object[] = []) {
+  async function openQueue(outcome?: 'update-fails' | 'delete-fails' | 'later-changed' | 'hold-expired', more: object[] = [], rpc: object = {}) {
     // Serve rows in storage order, with the schedule rendering the pair in reverse.
     let rows = [later, earlier, ...more] as typeof earlier[];
     const queueList = vi.fn(async () => rows);
@@ -2801,7 +3044,7 @@ describe('merging queued messages', () => {
       rows = rows.filter(row => row.id !== later.id);
       return { ok: true };
     });
-    const { slot, recipients } = setup({ queuedMessages: {
+    const { slot, recipients } = setup({ rpc, queuedMessages: {
       list: queueList, update, delete: remove, experimental_holdForEdit: hold, experimental_releaseEditHold: release,
     } });
     fireEvent.click(await recipients.findByRole('option'));
@@ -2901,6 +3144,49 @@ describe('merging queued messages', () => {
     await slot.findByRole('textbox', { name: 'Edit queued message' });
     fireEvent.click(slot.getByRole('button', { name: 'Stop editing queued message' }));
     await waitFor(() => expect(release).toHaveBeenCalledExactlyOnceWith(first));
+  });
+
+  describe('rows that hold an answer to an agent question', () => {
+    const settle = () => act(async () => { await new Promise(resolve => setTimeout(resolve, 30)); });
+    it.each([
+      ['a linked row, with no question on any loaded page', { linked: ['late'], replying: false }],
+      ['an answer being sent to the thread', { linked: [], replying: true }],
+    ])('does not offer to merge for %s', async (_, links) => {
+      const { slot } = await openQueue(undefined, [], { queueRowLinks: () => links });
+      await slot.findByText('First'); await settle();
+      expect(slot.queryByRole('button', { name: /^Merge queued message/ })).toBeNull();
+    });
+    it('waits for the server to say whether a row holds an answer', async () => {
+      let answer!: (links: object) => void;
+      const { slot } = await openQueue(undefined, [], { queueRowLinks: () => new Promise(resolve => { answer = resolve; }) });
+      await slot.findByText('First'); await settle();
+      expect(slot.queryByRole('button', { name: /^Merge queued message/ })).toBeNull();
+      await act(async () => answer({ linked: [], replying: false }));
+      expect(await slot.findByRole('button', { name: 'Merge queued message 2' })).toBeTruthy();
+    });
+    it('offers the merge again once a failed send releases the thread, though the queue itself did not change', async () => {
+      let links: object = { linked: [], replying: true };
+      const { slot } = await openQueue(undefined, [], { queueRowLinks: () => links });
+      await slot.findByText('First'); await settle();
+      expect(slot.queryByRole('button', { name: /^Merge queued message/ })).toBeNull();
+      links = { linked: [], replying: false }; // the send rejected: no queue event, no item change, only the tag the server raises
+      await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:queue']); });
+      expect(await slot.findByRole('button', { name: 'Merge queued message 2' })).toBeTruthy();
+    });
+    it.each([
+      ['a row linked after the button was offered', { linked: ['late'], replying: false }],
+      ['an answer sent after the button was offered', { linked: [], replying: true }],
+    ])('stops the merge before any change for %s and releases its holds', async (_, later) => {
+      let links: object = { linked: [], replying: false };
+      const { slot, update, remove, release } = await openQueue(undefined, [], { queueRowLinks: () => links });
+      await slot.findByRole('button', { name: 'Merge queued message 2' });
+      links = later;
+      await merge(slot);
+      expect((await slot.findByRole('alert')).textContent).toBe('A queued message holds an answer to an agent question, so these messages cannot be merged.');
+      await waitFor(() => expect(release.mock.calls).toEqual([[first], [second]]));
+      expect(update).not.toHaveBeenCalled();
+      expect(remove).not.toHaveBeenCalled();
+    });
   });
 
   it('keeps ineligible rows out of merge mode and cancels without writing', async () => {

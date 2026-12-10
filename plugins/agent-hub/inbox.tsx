@@ -27,7 +27,7 @@ import { CSS as DndCSS } from '@dnd-kit/utilities';
 import { ContextRing, type ContextUsage } from './context-ring';
 import { ThreadCostLabel, useThreadCost } from './cost';
 import { CompactButton } from './compact-button';
-import { AskQuestionsContext, answerable, unlabel, echoLine, UserText, ReplyMessageContext, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, type Answering, type ReplyTarget, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
+import { AskQuestionsContext, answerable, unlabel, echoLine, UserText, ReplyMessageContext, EditSentContext, SentEditorContext, RefreshContext, AnsweringContext, useAwaitingResolver, type Answering, type ReplyTarget, WorkBoardContext, useWorkBoardQuery, ItemCard, ThreadQuestions, UpdateGroup, InlineCommentText, isUnread, quoteSegments, usePluginBrands, useSteadyError, EarlierLoader } from './app';
 import { ActivityContext, ActivityLabelContext, RobotLoader } from './robot-loader';
 import { WorkLog, ThreadPlan } from './work-log';
 import { useAgentActivity } from './activity';
@@ -144,6 +144,7 @@ type Draft = { threadId: string; projectId?: string | null; itemId: string; quot
 // Each page follows the freshly returned cursor of its predecessor; depth lives above the chain.
 export function receivePage(old: { threadId?: string; pages: ListResult[] }, threadId: string, index: number, data: ListResult) { if (old.threadId === threadId && old.pages[index] === data) return old; const next = old.threadId === threadId ? [...old.pages] : []; next[index] = data; if (!data.nextCursor) next.length = index + 1; return { threadId, pages: next }; }
 const NO_PAGES: ListResult[] = [];
+const NO_ROWS = new Set<string>();
 // Pages can land out of order (an older one from cache while the newest refetches); only the unbroken run from the newest is shown.
 export const unbroken = (pages: ListResult[]) => { const gap = pages.findIndex(page => !page); return gap < 0 ? pages : pages.slice(0, gap); };
 const CONTACTS_MIN = 170, CONTACTS_MAX = 560, CONTACTS_DEFAULT = 230;
@@ -208,7 +209,7 @@ function Reveal({ show, id, children, retainOnHide = true }: { show: boolean | n
 // card actions), so nothing jumps when the real one replaces it; the list holding it is inert until then.
 function sendingItem(b: { threadId: string; text: string; id: number }, recipient?: { threadTitle: string | null; projectId: string | null; projectName: string | null }): Item {
   const at = Math.floor(b.id);
-  return { id: `ans_sending${at}`, notice: null, kind: 'mine', threadId: b.threadId, projectId: recipient?.projectId ?? null, threadTitle: recipient?.threadTitle ?? null, projectName: recipient?.projectName ?? null, status: 'waiting', question: b.text, attachments: [], questionSeq: 0, requestId: null, turnId: null, candidate: null, candidateSeq: null, interim: null, interimSeq: null, answer: null, answerSeq: null, answerSource: null, resolveTurnId: null, note: null, snoozedUntil: null, declinedAt: null, failedAt: null, failureReason: null, interruptedAt: null, likelyInterim: false, options: null, questions: null, recommended: null, recommendReason: null, deadlineAt: null, urgency: null, taskKey: null, trigger: null, answeredAt: null, asks: false, chatAsked: false, readAt: null, pinned: false, dismissedAt: null, threadDeleted: false, createdAt: at, updatedAt: at };
+  return { id: `ans_sending${at}`, notice: null, kind: 'mine', threadId: b.threadId, projectId: recipient?.projectId ?? null, threadTitle: recipient?.threadTitle ?? null, projectName: recipient?.projectName ?? null, status: 'waiting', question: b.text, attachments: [], questionSeq: 0, requestId: null, turnId: null, candidate: null, candidateSeq: null, interim: null, interimSeq: null, answer: null, answerSeq: null, answerSource: null, resolveTurnId: null, note: null, snoozedUntil: null, declinedAt: null, failedAt: null, failureReason: null, interruptedAt: null, likelyInterim: false, options: null, questions: null, recommended: null, recommendReason: null, deadlineAt: null, urgency: null, taskKey: null, trigger: null, ownerAnswerQueueId: null, answeredAt: null, asks: false, chatAsked: false, readAt: null, pinned: false, dismissedAt: null, threadDeleted: false, createdAt: at, updatedAt: at };
 }
 const stackShell = 'mb-2 overflow-hidden rounded-xl border border-border bg-surface-raised-solid shadow-lift';
 // bb previews a queued message as one truncated line of inline Markdown: blocks flatten to spans, links read as text, code stays a chip.
@@ -635,9 +636,9 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const windowRequest = useRef(0), jumpOffset = useRef<number | null>(null);
   const loadedPages = useMemo(() => unbroken(loaded.pages), [loaded.pages]), pages = useMemo(() => activeWindow ? [{...activeWindow.page, items: activeWindow.page.newerCursor ? activeWindow.page.items : [...loadedPages.flatMap(p => p.items), ...activeWindow.page.items]}] : loaded.threadId === selected ? loadedPages : NO_PAGES, [activeWindow, loaded.threadId, selected, loadedPages]);
   // Questions answered here while bb delivers the reply; a failed one comes back with its error.
-  const [answered, setAnswered] = useState<ReadonlyMap<string, string>>(new Map()), [answerFailed, setAnswerFailed] = useState<ReadonlyMap<string, string>>(new Map());
+  const [answered, setAnswered] = useState<ReadonlyMap<string, number>>(new Map()), [answerFailed, setAnswerFailed] = useState<ReadonlyMap<string, string>>(new Map());
   const answering = useMemo<Answering>(() => ({ answered, failed: answerFailed,
-    answer: (id, text) => { setAnswered(old => new Map(old).set(id, text)); setAnswerFailed(old => { const next = new Map(old); next.delete(id); return next; }); },
+    answer: (id, updatedAt) => { setAnswered(old => new Map(old).set(id, updatedAt)); setAnswerFailed(old => { const next = new Map(old); next.delete(id); return next; }); },
     fail: (id, error) => { setAnswered(old => { const next = new Map(old); next.delete(id); return next; }); setAnswerFailed(old => new Map(old).set(id, error)); } }), [answered, answerFailed]);
   // Real queue rows that already stood in for a placeholder; each does so once, across re-reads.
   const reconciled = useRef(new Set<string>());
@@ -672,7 +673,7 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
       default: return null;
     }
   };
-  const [composeError, setComposeError] = useState(''), [composePending, setComposePending] = useState(false), [ownSearch, setOwnSearch] = useState(false), [query, setQuery] = useState(''), [matches, setMatches] = useState<Item[]>([]), [searchError, setSearchError] = useState(''), [jump, setJump] = useState<string | null>(null), [older, setOlder] = useState(false), [flash, setFlash] = useState<string | null>(null);
+  const [composeError, setComposeError] = useState(''), [composePending, setComposePending] = useState(false), [ownSearch, setOwnSearch] = useState(false), [query, setQuery] = useState(''), [debouncedQuery, setDebouncedQuery] = useState(''), [searchError, setSearchError] = useState(''), [jump, setJump] = useState<string | null>(null), [older, setOlder] = useState(false), [flash, setFlash] = useState<string | null>(null);
   const search = searchProp ?? ownSearch, setSearch = onSearch ?? setOwnSearch;
 
   const [drafts] = useState(composeDrafts), draftTimer = useRef<ReturnType<typeof setTimeout>>(undefined), scrollTimer = useRef<ReturnType<typeof setTimeout>>(undefined), scrollPending = useRef<({ threadId: string } & Scroll) | null>(null);
@@ -690,11 +691,15 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   useEffect(() => { saveDrafts(); return () => { saveDrafts(); saveScroll(); }; }, []);
   // A jump still looking for its message belongs to the chat it was asked in.
 
+  // The search reads like any list: a delivery or the timer settling a question refreshes it, whatever page is loaded.
   useEffect(() => {
-    if (!selected || !search || !query.trim()) { setMatches([]); setSearchError(''); return; }
-    let active = true; const timer = setTimeout(() => { void rpc.call('list', { view: 'all', threadId: selected, query: query.trim(), limit: 20 }).then(data => { if (active) { setMatches(data.items); setSearchError(''); } }).catch(e => { if (active) setSearchError(errorText(e)); }); }, 200);
-    return () => { active = false; clearTimeout(timer); };
-  }, [selected, search, query, rpc]);
+    if (!selected || !search || !query.trim()) { setDebouncedQuery(''); setSearchError(''); return; }
+    const timer = setTimeout(() => setDebouncedQuery(query.trim()), 200);
+    return () => clearTimeout(timer);
+  }, [selected, search, query]);
+  const searchResult = useQuery({ contract: rpcContract, method: 'list', input: { view: 'all', threadId: selected ?? 'thr_none', query: debouncedQuery, limit: 20 }, enabled: !!selected && search && !!debouncedQuery });
+  const matches = search && debouncedQuery ? searchResult.data?.items ?? [] : [];
+  const searchFailure = searchError || (searchResult.error ? errorText(searchResult.error) : '');
   const jumpTo = useCallback((token: string, offset?: number) => {
     if (!selected) return;
     const request = ++windowRequest.current; jumpOffset.current = offset ?? null;
@@ -947,6 +952,11 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   // Use core's terminal event for a handoff. A list can omit a claimed or cancelled row without dispatching it.
   const queueActivity = useQuery({ contract: rpcContract, method:'queueStamp', input:{ threadId:selected ?? 'thr_none' }, enabled:!!selected }).data;
   const queueStamp = queueActivity?.stamp;
+  // Queue rows holding an owner's answer to an agent question cannot be merged (deleting the later row would reopen the question), so the
+  // button waits for the server's answer about the rows of this thread; the merge itself asks again.
+  const mergeIds = useMemo(() => queue.filter(row => row.threadId === selected).map(row => row.id).sort(), [queue, selected]);
+  const linkQuery = useQuery({ contract: rpcContract, method: 'queueRowLinks', input: { threadId: selected ?? 'thr_none', ids: mergeIds }, enabled: !!selected && mergeIds.length > 1 });
+  const rowLinks = linkQuery.data && !linkQuery.isFetching ? linkQuery.data : null;
   const outcomes = queueActivity?.outcomes;
   useEffect(() => {
     if (!selected || !visible) return;
@@ -1095,6 +1105,9 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
               !eligible.has(earlier.id) || !eligible.has(later.id)) {
             throw new Error('The selected messages changed or are no longer available to merge.');
           }
+          // Authoritative and independent of any loaded page: an answer to an agent question waits in one of the rows, or is being sent now.
+          const links = await rpc.call('queueRowLinks', { threadId, ids: [earlier.id, later.id] });
+          if (links.replying || links.linked.length) throw new Error('A queued message holds an answer to an agent question, so these messages cannot be merged.');
           if (holds.some(hold => Date.now() >= hold.expiresAt)) throw new Error('The merge hold expired. Try again.');
           await messages.update({
             ...first,
@@ -1476,7 +1489,12 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
   const shownQueue = useMemo(() => liveRows.filter(row => !sentNow.includes(row.id) && !landedRows.has(row.id)), [liveRows, sentNow, landedRows]);
   const waitingHandoffs = useMemo(() => handoffs.filter(row => !landedRows.has(row.id)), [handoffs, landedRows]);
   const held = waitingHandoffs.map(row => rowText(row).trim());
-  const items = useMemo(() => { const seen = new Set<string>(); return shown.flatMap(page => page.items).map(item => item.kind === 'for_me' && item.status === 'open' && answered.has(item.id) ? { ...item, status: 'replied' as const, answer: answered.get(item.id)!, answerSource: 'user' as const, updatedAt: Date.now() } : item).filter(item => (item.kind !== 'for_me' || !answerable(item)) && !(item.kind === 'mine' && item.questionSeq === null && held.includes(item.question.trim())) && !seen.has(item.id) && !!seen.add(item.id)).reverse(); }, [pages, loadedPages, depth, held.join('\n'), answered]);
+  // Pages that stopped refetching, and a jump window, keep the answer's link as of their read: the server says which links still stand.
+  const resolveAwaiting = useAwaitingResolver(selected ?? undefined, shown.flatMap(page => page.items));
+  // A frozen page keeps the question as read while its answer waited; once the link is gone, the server's own state decides:
+  // open again (the answer was cancelled) leaves the history for the questions, delivered shows with its real delivery time,
+  // and a question whose live link points at another queued answer stays out of the history until that one is delivered.
+  const items = useMemo(() => { const seen = new Set<string>(); return shown.flatMap(page => page.items).flatMap(resolveAwaiting).filter(item => (item.kind !== 'for_me' || !answerable(item)) && !(item.kind === 'for_me' && answered.get(item.id) === item.updatedAt) && !(item.kind === 'mine' && item.questionSeq === null && held.includes(item.question.trim())) && !seen.has(item.id) && !!seen.add(item.id)).reverse(); }, [pages, loadedPages, depth, held.join('\n'), answered, resolveAwaiting]);
   // The pending row is read-only. Cancelled or genuinely removed queue rows never become history.
   const firstQueued = liveRows.find(row => row.threadId === selected);
   const queueBrief = firstQueued?.originPluginId === 'spawn-gate' ? spawnGateBrief(visibleQueueText(firstQueued)) : null;
@@ -1554,12 +1572,12 @@ function InboxChat({ onBulkRead, bbChat = false, search: searchProp, onSearch, t
     const observer = typeof ResizeObserver === 'undefined' ? null : new ResizeObserver(measure); observer?.observe(node);
     return () => observer?.disconnect();
   }, [selected, mergedHeader]);
-  const searchControls = <div className="relative flex min-w-0 items-center gap-1"><Button size="sm" variant="ghost" className="text-xs" aria-label="Full transcript" {...{ title: "Full transcript" }} onClick={openTranscript}><Icon name="FileText" aria-hidden /></Button>{search && <input aria-label="Search conversation" autoFocus className="w-32 min-w-0 rounded border border-border-seam bg-background px-2 text-sm max-[639px]:min-w-0 max-[639px]:w-20" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setSearch(false); setQuery(''); setOlder(false); } }} />}{search && query.trim() && <div role="listbox" aria-label="Search results" className="absolute right-3 top-full z-10 max-h-64 w-72 overflow-auto rounded border border-border-seam bg-background shadow-lg">{searchError && <p role="alert">{searchError}</p>}{matches.map(match => <button key={match.id} role="option" aria-selected={false} className="answers-hit block w-full border-b border-border-seam p-2 text-left text-xs hover:bg-state-hover" onClick={() => { jumpTo(match.id); setSearch(false); }}>{(match.answer || match.question).slice(0, 160)} <time className="block text-muted-foreground">{new Date(match.updatedAt).toLocaleDateString()}</time></button>)}</div>}{selected && <ConversationOutline key={selected} threadId={selected} onJump={seq => jumpTo(`seq:${seq}`)} />}<Button size="sm" variant="ghost" aria-label="Search conversation" {...{ title: `Search conversation (${chatShortcut('f')})` }} aria-pressed={search} onClick={() => { setSearch(!search); setOlder(false); }}><Icon name="Search" aria-hidden /></Button></div>;
+  const searchControls = <div className="relative flex min-w-0 items-center gap-1"><Button size="sm" variant="ghost" className="text-xs" aria-label="Full transcript" {...{ title: "Full transcript" }} onClick={openTranscript}><Icon name="FileText" aria-hidden /></Button>{search && <input aria-label="Search conversation" autoFocus className="w-32 min-w-0 rounded border border-border-seam bg-background px-2 text-sm max-[639px]:min-w-0 max-[639px]:w-20" value={query} onChange={e => setQuery(e.target.value)} onKeyDown={e => { if (e.key === 'Escape') { setSearch(false); setQuery(''); setOlder(false); } }} />}{search && query.trim() && <div role="listbox" aria-label="Search results" className="absolute right-3 top-full z-10 max-h-64 w-72 overflow-auto rounded border border-border-seam bg-background shadow-lg">{searchFailure && <p role="alert">{searchFailure}</p>}{matches.map(match => <button key={match.id} role="option" aria-selected={false} className="answers-hit block w-full border-b border-border-seam p-2 text-left text-xs hover:bg-state-hover" onClick={() => { jumpTo(match.id); setSearch(false); }}>{(match.answer || match.question).slice(0, 160)} <time className="block text-muted-foreground">{new Date(match.updatedAt).toLocaleDateString()}</time></button>)}</div>}{selected && <ConversationOutline key={selected} threadId={selected} onJump={seq => jumpTo(`seq:${seq}`)} />}<Button size="sm" variant="ghost" aria-label="Search conversation" {...{ title: `Search conversation (${chatShortcut('f')})` }} aria-pressed={search} onClick={() => { setSearch(!search); setOlder(false); }}><Icon name="Search" aria-hidden /></Button></div>;
   const headerTitle = selected && <><ThreadHeader thread={openThread} parent={sidebarThreads.find(thread => thread.id === openThread?.parentThreadId)} title={current?.threadTitle ?? 'Untitled thread'} onSelect={setSelected} actionsTarget={mergedHeader ? toolbarTargets!.actions : null} trailing={mergedHeader ? undefined : searchControls} /></>;
   const mobileHeader = selected && (mergedHeader ? <>{createPortal(headerTitle, toolbarTargets!.title!)}{createPortal(searchControls, toolbarTargets!.search!)}</> : <div ref={headerRef} className="sticky top-0 z-[2] flex items-center gap-2.5 border-b border-border-seam bg-background px-4 py-2"><Button size="sm" variant="ghost" className="min-[640px]:hidden" aria-label="Back" onClick={() => setSelected(undefined)}><Icon name="ArrowLeft" aria-hidden /></Button>{headerTitle}</div>);
   // The poll tick still refreshes scheduled labels even when the queue snapshot is identical.
   const scheduledLabelTick = scheduledQueue ? queueVersion : 0;
-  const queueCard = useMemo(() => (<QueueCard reorderEpoch={reorderEpoch} scheduleEpoch={scheduleEpoch} briefRowId={briefRowId} rows={shownQueue.filter(row => row.threadId === selected)} mergeable={mergeableQueueRows(queue.filter(row => row.threadId === selected))} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }).catch(e => { setScheduleEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — send time did not change.'); else throw e; }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }).catch(e => { setReorderEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — order did not change.'); else throw e; }))} />), [reorderEpoch, scheduleEpoch, briefRowId, scheduledLabelTick, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
+  const queueCard = useMemo(() => (<QueueCard reorderEpoch={reorderEpoch} scheduleEpoch={scheduleEpoch} briefRowId={briefRowId} rows={shownQueue.filter(row => row.threadId === selected)} mergeable={rowLinks && !rowLinks.replying ? new Set([...mergeableQueueRows(queue.filter(row => row.threadId === selected))].filter(id => !rowLinks.linked.includes(id))) : NO_ROWS} onMerge={(earlier, later) => void mergeQueueRows(earlier, later)} merging={merging} pending={[...pendingQueue.filter(row => row.threadId === selected && !landedPending.has(row.id)).map(row => row.text), ...waitingHandoffs.map(rowText)]} waitReason={queueWait} sourceBrand={row => !row.senderThreadId && row.originPluginId && !['agent-hub', 'answers'].includes(row.originPluginId) ? pluginBrands.find(brand => brand.id === row.originPluginId) ?? null : null} sourceName={row => row.senderThreadId ? sidebarThreads.find(thread => thread.id === row.senderThreadId)?.title ?? null : landsInChat(row) && row.originPluginId ? null : (row.originPluginId ? pluginBrands.find(brand => brand.id === row.originPluginId)?.name ?? row.originPluginId : null) ?? (row.origin === 'cli' ? 'CLI' : null)} projectId={current?.projectId} edit={queueEdit} onEdit={(row, update) => update ? setQueueEdit(current => current?.id === row.id ? { ...current, ...update } : current) : void startQueueEdit(row)} onFinish={(row, save) => void finishQueueEdit(row, save)} onSend={row => void sendQueued(row)} onDelete={row => void deleteQueueRow(row)} onSchedule={(row, sendAt) => void queueAction(() => sdk.threads.queuedMessages.update({ threadId: row.threadId, queuedMessageId: row.id, expectedUpdatedAt: row.updatedAt, sendAt }).catch(e => { setScheduleEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — send time did not change.'); else throw e; }))} onReorder={(row, previousQueuedMessageId, nextQueuedMessageId) => void queueAction(() => sdk.threads.queuedMessages.reorder({ threadId: row.threadId, queuedMessageId: row.id, previousQueuedMessageId, nextQueuedMessageId }).catch(e => { setReorderEpoch(n => n + 1); if (alreadyBeingSent(e)) setQueueNotice('Already sent — order did not change.'); else throw e; }))} />), [reorderEpoch, scheduleEpoch, briefRowId, scheduledLabelTick, rowLinks, queue, pendingQueue, landedPending, sentNow, liveRows, waitingHandoffs, selected, queueEdit, merging, openThread?.providerId, openThread?.environment?.id, openThread?.host?.id, sidebarThreads, pluginBrands, current?.projectId, sdk, rpc]);
   // Activity uses display:none, so restore the offset before the first visible paint.
   const keptTop = useRef<number | null>(null);
   useLayoutEffect(() => {

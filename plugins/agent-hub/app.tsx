@@ -13,7 +13,7 @@ import { CONTACT_SELECTED, ContactPageProvider, requestJump, threadLink, useCont
 import { defaultAnswer } from './contract';
 import { InfoTab, DiffTab, WorkBoardTab, requestWorkBoardTask, workBoardTask } from './chat-tabs';
 import { taskKeyRegex, useWorkBoard } from './task-links';
-import { Component, Fragment, createContext, useContext, useEffect, useLayoutEffect, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
+import { Component, Fragment, createContext, useContext, useEffect, useLayoutEffect, useMemo, useRef, useState, type ErrorInfo, type MouseEvent as ReactMouseEvent, type ReactNode } from 'react';
 import { createPortal } from 'react-dom';
 import { definePluginApp, experimental_saveFile, experimental_resolveThreadStatus, experimental_Icon as Icon, experimental_PluginIcon as PluginIcon, experimental_describePromptMention, experimental_PromptMentionIcon as PromptMentionIcon, experimental_ThreadTitleText as ThreadTitleText, experimental_ImageLightbox as ImageLightbox, experimental_ThreadStatusGlyph as ThreadStatusGlyph, Markdown, UrlLink, useRpc, useSdk, experimental_useRpcQuery as useQuery, experimental_useSidebarThreads, experimental_useProviders, experimental_useAppPanel, experimental_usePanelTabs, experimental_useRpcRefresh, useComposer } from '@get-bb/plugin-sdk/app';
 import { rpcContract, NOTICE_THREAD, type AgentHubRpcContract, type Item, type ItemAttachment, type View, type Attachment, type SendOptions } from './contract';
@@ -152,7 +152,38 @@ function SentEditor() { return <>{useContext(SentEditorContext)}</>; }
 // A chat shares one refresh: a useRpcRefresh in every card subscribes it to fetch state and re-renders it on each fetch.
 export const RefreshContext = createContext<(() => void) | null>(null);
 // A chat answers its open questions at once: the question leaves the stack and shows answered while bb delivers the reply.
-export type Answering = { answered: ReadonlyMap<string, string>; failed: ReadonlyMap<string, string>; answer: (id: string, text: string) => void; fail: (id: string, error: string) => void };
+// answered: the question's updatedAt when the owner answered it here; the question stays out of the stack and the history while its row is unchanged (the server changes the row once the answer is recorded or cancelled).
+export type Answering = { answered: ReadonlyMap<string, number>; failed: ReadonlyMap<string, string>; answer: (id: string, updatedAt: number) => void; fail: (id: string, error: string) => void };
+// A question whose owner answer waits in bb's queue is out of the history until that row is delivered; deleting the row reopens it.
+export const awaitsDelivery = (item: Item) => item.kind === 'for_me' && item.status === 'replied' && item.answerSource === 'user' && item.ownerAnswerQueueId !== null;
+// queueRowLinks takes at most 500 queue ids and 500 question ids, so the checks go out in batches of one question id and its own queue id each,
+// one query per batch (a fixed number of them, so the hooks keep their order); a question that fits no batch shows as its page read it.
+const CHECK_BATCH = 500, CHECK_BATCHES = 4;
+function useStandingLinks(threadId: string | undefined, batch: readonly (readonly [string, string])[]) {
+  const queueKey = [...new Set(batch.map(([, queue]) => queue))].sort().join('\n'), itemKey = batch.map(([id]) => id).join('\n');
+  const ids = useMemo(() => queueKey ? queueKey.split('\n') : [], [queueKey]);
+  const itemIds = useMemo(() => itemKey ? itemKey.split('\n') : [], [itemKey]);
+  return useQuery({ contract: rpcContract, method: 'queueRowLinks', input: { threadId: threadId ?? 'thr_none', ids, itemIds }, enabled: !!threadId && ids.length > 0 });
+}
+// Pages that stopped refetching keep a question's link as of their read: the server says which links still stand and the question's real state.
+// The returned function turns one such row into what the history shows: nothing while its link stands (or while that is unknown) or once the question
+// is open again or waits on another queued answer, otherwise the row with its delivered state.
+export function useAwaitingResolver(threadId: string | undefined, source: readonly Item[]): (item: Item) => Item[] {
+  const awaiting = [...new Map(source.filter(awaitsDelivery).map(item => [item.id, item.ownerAnswerQueueId!] as const))].sort(([a], [b]) => a < b ? -1 : a > b ? 1 : 0);
+  const batches = Array.from({ length: CHECK_BATCHES }, (_, index) => awaiting.slice(index * CHECK_BATCH, (index + 1) * CHECK_BATCH));
+  const standing = batches.map(batch => useStandingLinks(threadId, batch));
+  const settled = !!threadId && standing.every((query, index) => !batches[index]!.length || (query.data && !query.isFetching));
+  const links = settled ? new Set(standing.flatMap(query => query.data?.linked ?? [])) : null;
+  const states = settled ? new Map(standing.flatMap(query => (query.data?.items ?? []).map(state => [state.id, state] as const))) : null;
+  return useMemo(() => (item: Item): Item[] => {
+    if (!awaitsDelivery(item)) return [item];
+    if (!links) return [];
+    if (links.has(item.ownerAnswerQueueId!)) return [];
+    const state = states?.get(item.id);
+    if (!state) return [item];
+    return state.status === 'replied' && !state.ownerAnswerQueueId ? [{ ...item, ownerAnswerQueueId: state.ownerAnswerQueueId, answeredAt: state.answeredAt }] : [];
+  }, [...standing.map(query => query.data), ...standing.map(query => query.isFetching)]);
+}
 // The conversation's agent questions: the owner's answer message quotes its question, which the chat already shows above it.
 export const AskQuestionsContext = createContext<readonly string[]>([]);
 export function stripMatchingAskQuote(text: string, askQuestions: readonly string[]) {
@@ -387,7 +418,7 @@ export function ItemCard({ item, members, late, live = true, chat = false, marka
     sending.current = true;
     setPending(true); setError(''); setFeedback('');
     const early = item.kind === 'for_me' && !options ? answering : null;
-    early?.answer(last.id, quick ?? text);
+    early?.answer(last.id, last.updatedAt);
     try {
       const result = await rpc.call('reply', { id: last.id, text: quick ?? text, ...(files.length ? { attachments: files } : {}), ...(options ? { send: options } : {}) });
       refresh(); setFeedback(options?.mode === 'draft' ? 'Draft saved' : options?.sendAt ? 'Scheduled' : result.delivery === 'sent' ? 'Sent' : 'Queued'); setText(''); setFiles([]); setReplyMode('closed');
@@ -603,7 +634,12 @@ function Page({ threadId, view, projectId, query, cursor, orphans }: { threadId?
   const below = (id: string): typeof sidebar => sidebar.filter(t => t.parentThreadId === id).flatMap(t => [t, ...below(t.id)]);
   const busy = !!thread && experimental_resolveThreadStatus({ thread, hiddenThreads: below(thread.id), hasUnsubmittedDraft: false, rowStatus: null }).isWorking;
   // Open agent questions live in the Questions section; the thread feed shows them once replied.
-  const items = result.data ? (chronological ? [...result.data.items].reverse().filter(item => item.kind !== 'for_me' || item.status !== 'open') : result.data.items) : [];
+  // In History, a question whose answer still waits in the queue is not shown until bb delivers it, as in the Inbox chat; Saved and Pinned keep it.
+  // A settled older page keeps the link as read, so its awaiting rows take the server's live state instead of staying hidden for good.
+  const frozen = !!threadId && !!cursor && settled;
+  const resolve = useAwaitingResolver(frozen ? threadId : undefined, result.data?.items ?? []);
+  const delivered = result.data?.items.flatMap(item => view !== 'all' ? [item] : frozen ? resolve(item) : awaitsDelivery(item) ? [] : [item]) ?? [];
+  const items = result.data ? (chronological ? [...delivered].reverse().filter(item => item.kind !== 'for_me' || item.status !== 'open') : delivered) : [];
   if (chronological && !cursor && result.data && firstUnread.current === undefined) firstUnread.current = items.find(isUnread)?.id ?? null;
   // Pages render apart, so a split question older than this page goes on to the earlier one.
   // As in the Inbox chat: an update shown in full at the end stays so when a turn starts (see conversation's keep).
@@ -807,7 +843,7 @@ export function ThreadQuestions({ threadId, shell }: { threadId: string; shell?:
   const stack = sharedStack ?? { collapsed, toggle: () => setCollapsed(!collapsed) };
   const { data } = useQuery({ contract: rpcContract, method: 'list', input: { view: 'for_me', threadId, limit: 50, answerable: true } });
   const answering = useContext(AnsweringContext);
-  const items = (data?.items ?? []).filter(item => answerable(item) && !answering?.answered.has(item.id)).sort((a, b) => Number(b.urgency === 'blocking') - Number(a.urgency === 'blocking') || a.createdAt - b.createdAt);
+  const items = (data?.items ?? []).filter(item => answerable(item) && answering?.answered.get(item.id) !== item.updatedAt).sort((a, b) => Number(b.urgency === 'blocking') - Number(a.urgency === 'blocking') || a.createdAt - b.createdAt);
   if (!items.length) return null;
   const waiting = items.length;
   const card = <section aria-label="Questions for you"><button type="button" aria-expanded={!stack?.collapsed} onClick={stack?.toggle} className="answers-hit flex min-h-9 w-full text-left items-center gap-2 px-3 py-1.5 text-xs text-muted-foreground"><Icon name="MessageQuestion" aria-hidden className="size-3.5 shrink-0" /><span className="min-w-0 flex-1 truncate font-medium text-foreground">{waiting === 1 ? 'Question for you' : 'Questions for you'}</span><span className="rounded-full bg-surface-recessed px-1.5 text-2xs">{waiting}</span><Icon name={stack?.collapsed ? 'ChevronRight' : 'ChevronDown'} aria-hidden className="size-3.5" /></button><ul hidden={stack?.collapsed} aria-label="Questions for you" className="max-h-[min(32rem,50dvh)] divide-y divide-border-seam overflow-y-auto overscroll-contain border-t border-border-hairline px-2">{items.map(item => <ItemCard key={item.id} item={item} chat compact open={shell ? undefined : { href: answersThreadHref(threadId), label: 'Open in Agent Hub' }} />)}</ul></section>;

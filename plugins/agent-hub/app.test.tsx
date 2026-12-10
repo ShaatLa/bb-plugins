@@ -41,6 +41,54 @@ async function setup(overrides: Record<string, (...args: any[]) => any> = {}) {
 }
 
 describe('Answers app', () => {
+  it('keeps a question whose answer waits in the queue out of the thread history until the answer is dispatched', async () => {
+    const asked = { ...item, id: 'ans_ask', kind: 'for_me' as const, status: 'replied' as const, question: 'Ship it?', answer: 'Yes', answerSource: 'user' as const, answeredAt: 20, ownerAnswerQueueId: 'q_answer' };
+    let current: Item = asked;
+    const { slot } = await setup({ list: () => ({ items: [item, current], nextCursor: null }) });
+    expect(slot.queryByText('Ship it?')).toBeNull();
+    current = { ...asked, ownerAnswerQueueId: null, answeredAt: 30, updatedAt: asked.updatedAt + 1 };
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    expect(await slot.findByText('Ship it?')).toBeTruthy();
+  });
+
+  it('shows a linked question on an older settled page once the unknown-outcome sweep clears its link, with the first page unchanged', async () => {
+    const asked = { ...item, id: 'ans_ask', kind: 'for_me' as const, status: 'replied' as const, question: 'Ship it?', answer: 'Yes', answerSource: 'user' as const, answeredAt: 20, ownerAnswerQueueId: 'q_answer' };
+    const middle = { ...item, id: 'ans_middle', question: 'Middle message', createdAt: item.createdAt - 1 };
+    let current: Item = asked;
+    const pageCalls: Record<string, number> = {};
+    const list = vi.fn((input: any) => {
+      pageCalls[input.cursor ?? 'first'] = (pageCalls[input.cursor ?? 'first'] ?? 0) + 1;
+      return input.cursor === '8|ans_c2' ? { items: [current], nextCursor: null } : input.cursor === '9|ans_c1' ? { items: [middle], nextCursor: '8|ans_c2' } : { items: [item], nextCursor: '9|ans_c1' };
+    });
+    // Like the server: only the requested links come back, with the live state of the requested questions.
+    const queueRowLinks = vi.fn((input: any) => ({ linked: input.ids.filter((id: string) => id === current.ownerAnswerQueueId), replying: false, items: input.itemIds.map((id: string) => ({ id, status: current.status, answeredAt: current.answeredAt, ownerAnswerQueueId: current.ownerAnswerQueueId })) }));
+    const { slot } = await setup({ list, queueRowLinks });
+    for (const cursor of ['9|ans_c1', '8|ans_c2']) {
+      fireEvent.click(await slot.findByRole('button', { name: 'Load earlier' }));
+      await waitFor(() => expect(list).toHaveBeenCalledWith(expect.objectContaining({ cursor })));
+    }
+    await slot.findByText('Middle message');
+    await waitFor(() => expect(queueRowLinks).toHaveBeenCalledWith(expect.objectContaining({ ids: ['q_answer'], itemIds: ['ans_ask'] })));
+    await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
+    expect(slot.queryByText('Ship it?')).toBeNull();
+    // The sweep clears the link; the row keeps its sort position, so the first page's cursor stays the same and the older page does not refetch.
+    current = { ...asked, ownerAnswerQueueId: null, updatedAt: asked.updatedAt + 1 };
+    const older = pageCalls['8|ans_c2'];
+    await act(async () => { await slot.behavior.experimental_invalidateRpc(['answers:items']); });
+    expect(await slot.findByText('Ship it?')).toBeTruthy();
+    expect(pageCalls['8|ans_c2']).toBe(older);
+    expect(list.mock.calls.filter(call => (call[0] as any).cursor === undefined).length).toBeGreaterThan(1);
+  });
+
+  it('keeps a pinned question whose answer waits in the queue in Saved', async () => {
+    const pinned = { ...item, id: 'ans_pin', kind: 'for_me' as const, status: 'replied' as const, question: 'Pinned question', answer: 'Yes', answerSource: 'user' as const, answeredAt: 20, ownerAnswerQueueId: 'q_answer', pinned: true };
+    const list = vi.fn((input: any) => ({ items: input.view === 'saved' ? [pinned] : [item, pinned], nextCursor: null }));
+    const { slot } = await setup({ list });
+    expect(slot.queryByText('Pinned question')).toBeNull();
+    pickView(slot, 'Saved');
+    expect(await slot.findByText('Pinned question')).toBeTruthy();
+  });
+
   it('shows inline comment passage and comment without plugin boilerplate', async () => {
     const question = '@short\nContext for @short (resolved by plugin "inline-comments"):\n\nThe user attached this passage from the conversation to their message:\n\n> Quoted passage\n\nTheir comment on it: My comment';
     const { slot } = await setup({ list: () => ({ items: [{ ...item, question }], nextCursor: null }) });

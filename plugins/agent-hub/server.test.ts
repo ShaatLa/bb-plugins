@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { createFakePluginHost, makeThreadResponse } from '@get-bb/plugin-sdk/testing';
 import plugin, { INSTRUCTIONS, buildReplyMessage } from './server';
-import { ITEMS_TAG, COUNTS_TAG, POOLS_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, inputs, rpcContract } from './contract';
+import { ITEMS_TAG, COUNTS_TAG, POOLS_TAG, QUEUE_TAG, RECIPIENTS_TAG, RECIPIENTS_THROTTLE_MS, inputs, rpcContract } from './contract';
 import { createDriver } from './driver';
 import { migrations } from './schema';
 import Database from 'better-sqlite3';
@@ -300,6 +300,272 @@ describe('server',()=>{
   expect(output).toContain('ans_first');
   expect(output).toContain('ans_second');
  });
+describe('owner answer waiting in the queue',()=>{
+ const queuedSend=(id:string)=>vi.fn(async()=>({ok:true,delivery:'queued' as const,queuedMessage:{id}}));
+ const entryOf=(id:string,text='Yes')=>({id,threadId:'t',createdAt:5,content:[{type:'text',text,mentions:[]}],payload:{kind:'inline'}}) as any;
+ const state=(db:Database.Database,id='ans_q')=>db.prepare('SELECT status,answer,answer_source,answered_at,updated_at,owner_answer_queue_id AS link,deadline_at,reminders,reminded_at,declined_at FROM items WHERE id=?').get(id) as any;
+ const invalidations=(harness:any)=>harness.inspection.experimental_rpcInvalidations.filter((tags:string[])=>tags?.includes(ITEMS_TAG)).length;
+ const answered=async(id='qmsg_a')=>{const r=setup(queuedSend(id) as any); seed(r.db,'ans_q'); await r.harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'}); return r;};
+ it('records a queued answer with its queue row and shows the link to clients',async()=>{
+  const {harness,db}=await answered();
+  expect(state(db)).toMatchObject({status:'replied',answer:'Yes',answer_source:'user',link:'qmsg_a'});
+  const data=await harness.behavior.callRpc('list',{view:'all',threadId:'t'}) as any;
+  expect(data.items[0]).toMatchObject({id:'ans_q',status:'replied',ownerAnswerQueueId:'qmsg_a'});
+ });
+ it('leaves questions awaiting delivery out of a history search before the limit, not out of other views',async()=>{
+  const {harness,db}=setup();
+  for(let n=0;n<25;n++){seed(db,`ans_w${n}`,'for_me'); db.prepare("UPDATE items SET status='replied',answer='ship it',answer_source='user',owner_answer_queue_id=?,question='ship it',created_at=?,answered_at=? WHERE id=?").run(`qmsg_${n}`,100+n,100+n,`ans_w${n}`);}
+  seed(db,'ans_old','for_me'); db.prepare("UPDATE items SET status='replied',answer='ship it',answer_source='user',question='ship it' WHERE id='ans_old'").run();
+  const found=await harness.behavior.callRpc('list',{view:'all',threadId:'t',query:'ship',limit:20}) as any;
+  expect(found.items.map((item:any)=>item.id)).toEqual(['ans_old']);
+  expect((await harness.behavior.callRpc('list',{view:'all',threadId:'t',limit:50}) as any).items).toHaveLength(26);
+  db.prepare("UPDATE items SET pinned=1 WHERE id='ans_w0'").run();
+  expect((await harness.behavior.callRpc('list',{view:'pinned',threadId:'t',query:'ship'}) as any).items.map((item:any)=>item.id)).toEqual(['ans_w0']);
+ });
+ it('reopens the question when its queue row is deleted, and agents see it open again',async()=>{
+  const {harness,db,send}=setup(queuedSend('qmsg_a') as any); seed(db,'ans_q');
+  const past=Date.now()-1000; db.prepare('UPDATE items SET deadline_at=?,reminders=2,declined_at=5 WHERE id=?').run(past,'ans_q');
+  await harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  const before=invalidations(harness);
+  const time=Date.now();
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_a',threadId:'t'}} as any);
+  expect(state(db)).toMatchObject({status:'open',answer:null,answer_source:null,answered_at:null,link:null,deadline_at:null,reminders:0,declined_at:null});
+  expect(state(db).reminded_at).toBeGreaterThanOrEqual(time); expect(state(db).updated_at).toBeGreaterThanOrEqual(time);
+  await vi.waitFor(()=>expect(invalidations(harness)).toBeGreaterThan(before));
+  expect(send).toHaveBeenCalledTimes(1); // the overdue deadline is gone, so nothing answers it by default
+  const listed=String(await harness.behavior.callAgentTool('agent_hub_list',{},{threadId:'t'}));
+  expect(listed).toContain('Your open questions to the user:\nans_q'); expect(listed).not.toContain('delivery pending');
+ });
+ it('keeps a deadline that has not passed when the question reopens',async()=>{
+  const {harness,db}=setup(queuedSend('qmsg_a') as any); seed(db,'ans_q'); const later=Date.now()+3_600_000; db.prepare('UPDATE items SET deadline_at=? WHERE id=?').run(later,'ans_q');
+  await harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_a',threadId:'t'}} as any);
+  expect(state(db)).toMatchObject({status:'open',deadline_at:later});
+ });
+ it('keeps a withdrawn question withdrawn when its answer row is deleted',async()=>{
+  const {harness,db}=setup(queuedSend('qmsg_a') as any); seed(db,'ans_q'); db.prepare("UPDATE items SET dismissed_at=5,answer_source='agent' WHERE id='ans_q'").run();
+  await harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_a',threadId:'t'}} as any);
+  expect(state(db)).toMatchObject({status:'open',answer_source:'agent',link:null});
+  expect(db.prepare('SELECT dismissed_at FROM items WHERE id=?').get('ans_q')).toEqual({dismissed_at:5});
+ });
+ it('moves the question into the history at delivery: link released, answer and update time at that moment',async()=>{
+  const {harness,db}=await answered();
+  const before=invalidations(harness), time=vi.spyOn(Date,'now').mockReturnValue(2_000_000_000_000);
+  try {await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_a','Yes edited')} as any);} finally {time.mockRestore();}
+  expect(state(db)).toMatchObject({status:'replied',answer:'Yes',link:null,answered_at:2_000_000_000_000,updated_at:2_000_000_000_000});
+  await vi.waitFor(()=>expect(invalidations(harness)).toBeGreaterThan(before));
+  // The edited row text reaches the history as the delivered message; the question keeps the text it was answered with.
+  expect(state(db).answer).toBe('Yes');
+  const stamp=await harness.behavior.callRpc('queueStamp',{threadId:'t'}) as any;
+  expect(stamp.outcomes).toEqual([expect.objectContaining({id:'qmsg_a',kind:'dispatched',owner:expect.objectContaining({text:expect.stringContaining('Yes edited')})})]);
+  expect(stamp.outcomes[0].owner.text).not.toBe('Yes');
+ });
+ it('applies an outcome that arrived before the answer was recorded',async()=>{
+  let ref:any; const early=(kind:'cancelled'|'dispatched')=>vi.fn(async()=>{await ref.behavior.emitThreadEvent(`message.${kind}` as any,{entry:entryOf('qmsg_early')} as any); return {ok:true,delivery:'queued' as const,queuedMessage:{id:'qmsg_early'}};});
+  const gone=setup(early('cancelled') as any); ref=gone.harness; seed(gone.db,'ans_q');
+  await gone.harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  expect(state(gone.db)).toMatchObject({status:'open',answer:null,link:null}); expect(state(gone.db).updated_at).toBeGreaterThan(1);
+  const sent=setup(early('dispatched') as any); ref=sent.harness; seed(sent.db,'ans_q');
+  await sent.harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  expect(state(sent.db)).toMatchObject({status:'replied',answer:'Yes',link:null}); expect(state(sent.db).answered_at).toBeGreaterThan(1);
+ });
+ it('keeps an early deletion for the send in flight after the short outcome list dropped it',async()=>{
+  const gate=deferred<{ok:true;delivery:'queued';queuedMessage:{id:string}}>();
+  const {harness,db,send}=setup(vi.fn(()=>gate.promise) as any); seed(db,'ans_q');
+  const reply=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  await vi.waitFor(()=>expect(send).toHaveBeenCalled());
+  await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_early',threadId:'t'}} as any);
+  for (let n=0;n<70;n++) await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf(`qmsg_other${n}`)} as any);
+  expect(((await harness.behavior.callRpc('queueStamp',{threadId:'t'})) as any).outcomes.some((outcome:any)=>outcome.id==='qmsg_early')).toBe(false);
+  gate.resolve({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_early'}}); await reply;
+  expect(state(db)).toMatchObject({status:'open',answer:null,link:null});
+ });
+ it('keeps an early delivery for the send in flight after the short outcome list dropped it',async()=>{
+  const gate=deferred<{ok:true;delivery:'queued';queuedMessage:{id:string}}>();
+  const {harness,db,send}=setup(vi.fn(()=>gate.promise) as any); seed(db,'ans_q');
+  const reply=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  await vi.waitFor(()=>expect(send).toHaveBeenCalled());
+  await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_early')} as any);
+  for (let n=0;n<70;n++) await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:`qmsg_other${n}`,threadId:'t'}} as any);
+  gate.resolve({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_early'}}); await reply;
+  expect(state(db)).toMatchObject({status:'replied',answer:'Yes',link:null});
+ });
+ it.each([['deletion','message.cancelled',{ok:true,delivery:'queued'} as const,{status:'open',answer:null,link:null}],['delivery','message.dispatched',{ok:true,delivery:'queued'} as const,{status:'replied',answer:'Yes',link:null}]] as const)('keeps an early %s for the send in flight through any number of unrelated events',async(_,name,_r,expected)=>{
+  const gate=deferred<{ok:true;delivery:'queued';queuedMessage:{id:string}}>();
+  const {harness,db,send}=setup(vi.fn(()=>gate.promise) as any); seed(db,'ans_q');
+  const other=(n:number)=>harness.behavior.emitThreadEvent((name==='message.cancelled' ? 'message.dispatched' : 'message.cancelled') as any,{entry:name==='message.cancelled' ? entryOf(`qmsg_other${n}`) : {id:`qmsg_other${n}`,threadId:'t'}} as any);
+  const reply=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  await vi.waitFor(()=>expect(send).toHaveBeenCalled());
+  for (let n=0;n<300;n++) await other(n); // more than the in-flight list ever held
+  await harness.behavior.emitThreadEvent(name,{entry:name==='message.cancelled' ? {id:'qmsg_early',threadId:'t'} : entryOf('qmsg_early')} as any);
+  for (let n=300;n<400;n++) await other(n); // and more than the chat's short list holds after it
+  expect(((await harness.behavior.callRpc('queueStamp',{threadId:'t'})) as any).outcomes.some((outcome:any)=>outcome.id==='qmsg_early')).toBe(false);
+  gate.resolve({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_early'}}); await reply;
+  expect(state(db)).toMatchObject(expected);
+ });
+ it('forgets an early outcome once the send has ended',async()=>{
+  let fail!:(error:Error)=>void; const stuck=new Promise<never>((_,reject)=>{fail=reject;});
+  const {harness,db,send}=setup(vi.fn(()=>stuck) as any); seed(db,'ans_q');
+  const failing=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'}); failing.catch(()=>{}); await vi.waitFor(()=>expect(send).toHaveBeenCalled()); await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_x',threadId:'t'}} as any);
+  fail(new Error('network')); await expect(failing).rejects.toThrow();
+  harness.sdk.stub('threads.send',(async()=>({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_x'}})) as any);
+  for (let n=0;n<70;n++) await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf(`qmsg_other${n}`)} as any);
+  await harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  expect(state(db)).toMatchObject({status:'replied',link:'qmsg_x'});
+ });
+ it('refreshes queueRowLinks when a send fails without any queue event',async()=>{
+  let fail!:(error:Error)=>void; const stuck=new Promise<never>((_,reject)=>{fail=reject;});
+  const {harness,db,send}=setup(vi.fn(()=>stuck) as any); seed(db,'ans_q');
+  const links=()=>harness.behavior.callRpc('queueRowLinks',{threadId:'t',ids:['qmsg_a']}) as Promise<any>;
+  const queueInvalidations=()=>harness.inspection.experimental_rpcInvalidations.filter(tags=>tags?.includes(QUEUE_TAG)).length;
+  const reply=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'}); reply.catch(()=>{}); await vi.waitFor(()=>expect(send).toHaveBeenCalled());
+  expect((await links()).replying).toBe(true); const before=queueInvalidations();
+  fail(new Error('network')); await expect(reply).rejects.toThrow();
+  expect(queueInvalidations()).toBeGreaterThan(before);
+  expect(await links()).toEqual({linked:[],replying:false,items:[]});
+ });
+ it('refreshes queueRowLinks when a send that links no question succeeds, though no event follows it',async()=>{
+  const gate=deferred<{ok:true;delivery:'queued';queuedMessage:{id:string}}>();
+  const {harness,db,send}=setup(vi.fn(()=>gate.promise) as any); seed(db,'ans_m','mine');
+  const links=()=>harness.behavior.callRpc('queueRowLinks',{threadId:'t',ids:['qmsg_m']}) as Promise<any>;
+  const queueInvalidations=()=>harness.inspection.experimental_rpcInvalidations.filter(tags=>tags?.includes(QUEUE_TAG)).length;
+  const reply=harness.behavior.callRpc('reply',{id:'ans_m',text:'Follow-up'}); await vi.waitFor(()=>expect(send).toHaveBeenCalled());
+  await harness.behavior.emitThreadEvent('message.queued',{entry:{id:'qmsg_m',threadId:'t'}} as any); // the row's own event comes before the send returns
+  expect((await links()).replying).toBe(true); const before=queueInvalidations();
+  gate.resolve({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_m'}}); await reply;
+  expect(queueInvalidations()).toBeGreaterThan(before);
+  expect(await links()).toEqual({linked:[],replying:false,items:[]});
+ });
+ it('leaves an immediate answer, a draft and a scheduled answer as before',async()=>{
+  const {harness,db}=setup(vi.fn(async()=>({ok:true,delivery:'sent'})) as any); seed(db,'ans_q');
+  await harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+  expect(state(db)).toMatchObject({status:'replied',link:null}); expect(state(db).answered_at).toBeGreaterThan(1);
+ });
+ it('applies delivery and deletion to every question of a pooled row',async()=>{
+  const pooled=async()=>{const r=setup(queuedSend('qmsg_pool') as any); seed(r.db,'ans_first'); seed(r.db,'ans_second');
+   for (const id of ['ans_first','ans_second']) await r.harness.behavior.callRpc('poolAdd',{threadId:'t',itemId:id,quote:'Question',note:'Yes'});
+   expect(r.db.prepare('SELECT owner_answer_queue_id FROM items').all()).toEqual([{owner_answer_queue_id:null},{owner_answer_queue_id:null}]);
+   await r.harness.behavior.callRpc('poolSend',{threadId:'t'}); return r;};
+  const cancelled=await pooled();
+  await cancelled.harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_pool',threadId:'t'}} as any);
+  expect(cancelled.db.prepare('SELECT status,owner_answer_queue_id AS link FROM items').all()).toEqual([{status:'open',link:null},{status:'open',link:null}]);
+  const delivered=await pooled();
+  await delivered.harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_pool')} as any);
+  const rows=delivered.db.prepare('SELECT status,answered_at,updated_at,owner_answer_queue_id AS link FROM items').all() as any[];
+  expect(rows[0]).toEqual(rows[1]); expect(rows[0]).toMatchObject({status:'replied',link:null,answered_at:rows[0].updated_at});
+ });
+ describe('an outcome nobody reported',()=>{
+  const sweeping=async()=>{
+   vi.useFakeTimers({toFake:['setTimeout','clearTimeout','Date']});
+   const r=await answered(); let rows:any[]=[]; r.harness.sdk.stub('threads.queuedMessages.list',(async()=>rows) as any);
+   return {...r,show:(row:boolean)=>{rows=row ? [{id:'qmsg_a',threadId:'t'}] : [];},minutes:(n:number)=>vi.advanceTimersByTimeAsync(n*60_000)};
+  };
+  it('keeps the link while the row is missing for under ten minutes, then applies a delivery that arrives',async()=>{
+   const {harness,db,show,minutes}=await sweeping(); show(false); await minutes(9);
+   expect(state(db)).toMatchObject({status:'replied',link:'qmsg_a'});
+   await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_a')} as any);
+   expect(state(db)).toMatchObject({status:'replied',link:null});
+  });
+  it('keeps the link while the row is missing for under ten minutes, then applies a deletion that arrives',async()=>{
+   const {harness,db,show,minutes}=await sweeping(); show(false); await minutes(9);
+   await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_a',threadId:'t'}} as any);
+   expect(state(db)).toMatchObject({status:'open',link:null});
+  });
+  it('drops the link after ten minutes without any event, keeps the question answered, and refreshes open pages',async()=>{
+   const {harness,db,show,minutes}=await sweeping(); show(false); const before=invalidations(harness);
+   await minutes(11);
+   expect(state(db)).toMatchObject({status:'replied',answer:'Yes',link:null}); expect(invalidations(harness)).toBeGreaterThan(before);
+   await harness.behavior.emitThreadEvent('message.cancelled',{entry:{id:'qmsg_a',threadId:'t'}} as any);
+   expect(state(db).status).toBe('replied'); // never reopens once the outcome is unknown
+  });
+  it('restarts the ten minutes whenever the row shows up in the queue again',async()=>{
+   const {db,show,minutes}=await sweeping(); show(false); await minutes(9); show(true); await minutes(1); show(false);
+   await minutes(9); expect(state(db).link).toBe('qmsg_a'); // without the restart the link would be gone ten minutes after the first miss
+   await minutes(2); expect(state(db).link).toBeNull();
+  });
+  it('learns nothing from a queue read that fails',async()=>{
+   const {harness,db,minutes}=await sweeping(); harness.sdk.stub('threads.queuedMessages.list',(async()=>{throw new Error('offline');}) as any);
+   await minutes(30); expect(state(db)).toMatchObject({status:'replied',link:'qmsg_a'});
+  });
+  it('restarts the ten minutes after a stretch of failed queue reads',async()=>{
+   const {harness,db,show,minutes}=await sweeping(); const list=vi.fn(async()=>[] as any[]); harness.sdk.stub('threads.queuedMessages.list',list as any);
+   await minutes(2); // the first miss
+   harness.sdk.stub('threads.queuedMessages.list',(async()=>{throw new Error('offline');}) as any); await minutes(12);
+   harness.sdk.stub('threads.queuedMessages.list',(async()=>[]) as any); show(false); await minutes(2); // a second, separate miss
+   expect(state(db).link).toBe('qmsg_a'); await minutes(8); expect(state(db).link).toBe('qmsg_a');
+   await minutes(3); expect(state(db).link).toBeNull();
+  });
+  it('treats a stalled queue read as a failed one and still reaches the other threads',async()=>{
+   const {harness,db,minutes}=await sweeping(); seed(db,'ans_u','for_me','u');
+   db.prepare("UPDATE items SET status='replied',answer='Yes',answer_source='user',owner_answer_queue_id='qmsg_u' WHERE id='ans_u'").run();
+   harness.sdk.stub('threads.queuedMessages.list',(async({threadId}:{threadId:string})=>threadId==='t' ? new Promise(()=>{}) : []) as any);
+   await minutes(12);
+   expect(db.prepare("SELECT owner_answer_queue_id AS link FROM items WHERE id='ans_u'").get()).toEqual({link:null});
+   expect(state(db).link).toBe('qmsg_a'); // the stalled thread's row stays linked
+  });
+  it('stops a sweep whose read is still out when the plugin is disposed',async()=>{
+   const {harness,db,show,minutes}=await sweeping(); show(false); await minutes(10); // the row has been missing for nine minutes
+   let signal: AbortSignal|undefined; const gate=deferred<any[]>(); const list=vi.fn(async(args:any)=>{signal=args.signal; return gate.promise;});
+   harness.sdk.stub('threads.queuedMessages.list',list as any);
+   await vi.advanceTimersByTimeAsync(60_000); expect(list).toHaveBeenCalledTimes(1); // the sweep that would reach ten minutes
+   const writes=vi.spyOn(db,'prepare'); // the database closes with the plugin, so a sweep that went on would fail on it or start new reads
+   await harness.lifecycle.dispose(); expect(signal?.aborted).toBe(true); writes.mockClear();
+   gate.resolve([]); await minutes(30);
+   expect(writes).not.toHaveBeenCalled(); expect(list).toHaveBeenCalledTimes(1);
+  });
+  it('runs one sweep at a time, though a link is recorded while a slow one is still reading',async()=>{
+   const {harness,db,send,show,minutes}=await sweeping(); show(true); send.mockImplementation(async()=>({ok:true,delivery:'queued' as const,queuedMessage:{id:'qmsg_new'}}));
+   for (let n=0;n<13;n++) {seed(db,`ans_s${n}`,'for_me',`s${n}`); db.prepare("UPDATE items SET status='replied',answer='Yes',answer_source='user',owner_answer_queue_id=? WHERE id=?").run(`qmsg_s${n}`,`ans_s${n}`);}
+   let active=0, most=0; const threads:string[]=[];
+   harness.sdk.stub('threads.queuedMessages.list',(async({threadId,signal}:{threadId:string;signal:AbortSignal})=>{active++; most=Math.max(most,active); threads.push(threadId); signal.addEventListener('abort',()=>{active--;},{once:true}); return new Promise(()=>{});}) as any);
+   await vi.advanceTimersByTimeAsync(62_000); // 14 stalled reads of five seconds each: this sweep outlasts the one-minute interval
+   seed(db,'ans_new','for_me','z'); await harness.behavior.callRpc('reply',{id:'ans_new',text:'Yes'});
+   await minutes(5);
+   expect(most).toBe(1); expect(threads).toContain('z'); expect(state(db,'ans_new').link).toBe('qmsg_new');
+  });
+  it('stops sweeping once no question is linked',async()=>{
+   const {harness,show,minutes}=await sweeping(); show(true); const list=vi.fn(async()=>[{id:'qmsg_a',threadId:'t'}]); harness.sdk.stub('threads.queuedMessages.list',list as any);
+   await minutes(2); const calls=list.mock.calls.length; expect(calls).toBeGreaterThan(0);
+   await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_a')} as any); await minutes(10);
+   expect(list).toHaveBeenCalledTimes(calls);
+  });
+ });
+ describe('queueRowLinks',()=>{
+  it('reports linked rows from the database, whatever pages a client has loaded',async()=>{
+   const {harness}=await answered();
+   const links=(threadId:string,ids:string[])=>harness.behavior.callRpc('queueRowLinks',{threadId,ids}) as Promise<any>;
+   expect(await links('t',['qmsg_a','qmsg_b'])).toEqual({linked:['qmsg_a'],replying:false,items:[]});
+   expect(await links('t',['qmsg_b'])).toEqual({linked:[],replying:false,items:[]});
+   expect(await links('other',['qmsg_a'])).toEqual({linked:[],replying:false,items:[]});
+   expect(await links('t',[])).toEqual({linked:[],replying:false,items:[]});
+   await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_a')} as any);
+   expect(await links('t',['qmsg_a'])).toEqual({linked:[],replying:false,items:[]});
+  });
+  it('reports the real state of the questions a client asks about: linked, delivered, or open again',async()=>{
+   const {harness}=await answered();
+   const state=(itemIds:string[],threadId='t')=>harness.behavior.callRpc('queueRowLinks',{threadId,ids:['qmsg_a'],itemIds}).then((out:any)=>out.items) as Promise<any[]>;
+   expect(await state(['ans_q'])).toEqual([{id:'ans_q',status:'replied',answeredAt:expect.any(Number),ownerAnswerQueueId:'qmsg_a'}]);
+   expect(await state(['ans_q'],'other')).toEqual([]);
+   await harness.behavior.emitThreadEvent('message.dispatched',{entry:entryOf('qmsg_a')} as any);
+   expect(await state(['ans_q'])).toEqual([{id:'ans_q',status:'replied',answeredAt:expect.any(Number),ownerAnswerQueueId:null}]);
+  });
+  it('reports a question open again once its queued answer is cancelled',async()=>{
+   const {harness}=await answered();
+   await harness.behavior.emitThreadEvent('message.cancelled',{entry:entryOf('qmsg_a')} as any);
+   expect(await harness.behavior.callRpc('queueRowLinks',{threadId:'t',ids:['qmsg_a'],itemIds:['ans_q']})).toEqual({linked:[],replying:false,items:[{id:'ans_q',status:'open',answeredAt:null,ownerAnswerQueueId:null}]});
+  });
+  it('says an answer is being sent while its queue row is already visible but not yet linked',async()=>{
+   const gate=deferred<{ok:true;delivery:'queued';queuedMessage:{id:string}}>();
+   const {harness,db}=setup(vi.fn(()=>gate.promise) as any); seed(db,'ans_q');
+   const links=()=>harness.behavior.callRpc('queueRowLinks',{threadId:'t',ids:['qmsg_a']}) as Promise<any>;
+   const reply=harness.behavior.callRpc('reply',{id:'ans_q',text:'Yes'});
+   expect(await links()).toEqual({linked:[],replying:true,items:[]});
+   gate.resolve({ok:true,delivery:'queued',queuedMessage:{id:'qmsg_a'}}); await reply;
+   expect(await links()).toEqual({linked:['qmsg_a'],replying:false,items:[]});
+  });
+ });
+});
  it('leaves a failed send open, releases its guard and never retries automatically',async()=>{
   const send=vi.fn(async()=>{throw new Error('network');}); const {harness,db}=setup(send); seed(db);
   await expect(harness.behavior.callRpc('reply',{id:'ans_one',text:'reply'})).rejects.toThrow('Delivery uncertain');
@@ -330,7 +596,7 @@ describe('server',()=>{
   await harness.behavior.callAgentTool('agent_hub_ask',{question:'hello'},{threadId:'t'});
   await harness.behavior.emitThreadEvent('thread.deleted',{thread:makeThreadResponse({id:'t'})});
   await vi.waitFor(()=>expect(seen.at(-1)).toBe('deleted')); // the burst collapses into one trailing invalidate
-  expect(harness.inspection.experimental_rpcInvalidations.every(tags=>JSON.stringify(tags)===JSON.stringify([ITEMS_TAG,COUNTS_TAG]) || JSON.stringify(tags)===JSON.stringify([RECIPIENTS_TAG]) || JSON.stringify(tags)===JSON.stringify([POOLS_TAG]))).toBe(true); off();
+  expect(harness.inspection.experimental_rpcInvalidations.every(tags=>JSON.stringify(tags)===JSON.stringify([ITEMS_TAG,COUNTS_TAG]) || JSON.stringify(tags)===JSON.stringify([RECIPIENTS_TAG]) || JSON.stringify(tags)===JSON.stringify([POOLS_TAG]) || JSON.stringify(tags)===JSON.stringify([QUEUE_TAG]))).toBe(true); off(); // QUEUE_TAG: the send guard's release
  });
  it('coalesces a burst of invalidations into a leading and one trailing call',async()=>{
   const {harness}=setup();
@@ -676,7 +942,7 @@ describe('reply pools and inbox',()=>{
   gate.resolve({ok:true,delivery:'queued'});
   expect(await pending).toEqual({delivery:'queued',sent:2,keptEdited:1}); off();
   expect(send.mock.calls[0][0]).toMatchObject({input:[{text:'> a\n\nfirst\n\n> b\n\nsecond'}]});
-  expect(observations).toHaveLength(3); // pools, items and recipients
+  expect(observations).toHaveLength(4); // pools, items, recipients and the queue link query, refreshed as the send guard is released
   for (const state of observations) {expect(state.item).toEqual({status:'replied',answer:'first\n\nsecond'}); expect(state.rows.map((r:any)=>r.id)).toEqual([a.id,c.id]);}
  });
  it('forwards attachments on quote replies and pooled sends',async()=>{
