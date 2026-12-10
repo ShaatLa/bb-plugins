@@ -115,11 +115,18 @@ def role_route(config, role, excluded, provider, model, reason):
         for item in candidates
     ) or len({item["providerId"] for item in candidates}) != len(candidates):
         raise Refusal("invalid_config", "Set distinct provider IDs and models for each role in the local config.")
+    author_fallback = excluded and os.environ.get("BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK") == "1"
     eligible = [item for item in candidates if item["providerId"] != excluded]
+    if author_fallback:
+        eligible += [item for item in candidates if item["providerId"] == excluded]
     if not eligible:
         raise Refusal("no_eligible_provider", "Configure an eligible reviewer provider distinct from the author's.")
     policy = {"eligible": [{"providerId": item["providerId"], "model": item["model"]} for item in eligible]}
+    if author_fallback and any(item["providerId"] == excluded for item in eligible):
+        policy["reviewAuthorFallback"] = excluded
     if provider:
+        if author_fallback and provider == excluded and not (reason or "").strip():
+            raise Refusal("reason_required", "Give a reason for selecting the review author's provider.")
         for item in eligible:
             if item["providerId"] == provider and (model is None or item["model"] == model):
                 policy["pinned"] = True
@@ -129,7 +136,7 @@ def role_route(config, role, excluded, provider, model, reason):
         choices = ", ".join(f'{item["providerId"]} ({item["model"]})' for item in eligible)
         raise Refusal("provider_not_allowed", f"Choose an eligible provider and model for {role}: {choices}.")
     if len(eligible) > 1 and os.environ.get("BB_SPAWN_GATE_ORDERED_FALLBACK") == "1":
-        policy = {"eligible": eligible, "orderedFallback": True}
+        policy = {**policy, "eligible": eligible, "orderedFallback": True}
     return eligible[0], policy
 
 

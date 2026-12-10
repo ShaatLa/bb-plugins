@@ -407,9 +407,9 @@ fi
       "Use earlier ranges and findings on the card only as historical context.",
     ),
     spawn: { providerId: "claude-code" },
-    providerPolicy: { eligible: [models[1]] },
+    providerPolicy: { eligible: [models[1], models[0]], reviewAuthorFallback: "codex" },
   } });
-  expect(review).not.toMatchObject({ build: { providerPolicy: { orderedFallback: true } } });
+  expect(review).toMatchObject({ build: { providerPolicy: { orderedFallback: true } } });
   expect(review).not.toMatchObject({ build: { brief: expect.stringContaining(previousHead) } });
   expect(review).not.toMatchObject({ build: { brief: expect.stringContaining("Branch example-review.") } });
   expect(await launch("check", false)).toMatchObject({ dryRun: false, threadId: "thr_child" });
@@ -447,14 +447,14 @@ fi
   await expect(launch("review")).rejects.toThrow('{"reasonCode": "missing_review_range"}');
   card.comments = comments; await saveCard();
   await writeFile(configPath, JSON.stringify({ ...config, roles: { ...config.roles, review: [models[0]] } }));
-  await expect(launch("review")).rejects.toThrow('{"reasonCode": "no_eligible_provider"}');
+  expect(await launch("review")).toMatchObject({ build: { spawn: { providerId: "codex" }, providerPolicy: { reviewAuthorFallback: "codex" } } });
   task.description = "Scope: plugins/other/"; await saveCard();
   await expect(launch("impl")).rejects.toThrow(/Register the owner|Have the live plugin owner/);
   expect(f.spawn).toHaveBeenCalledTimes(2);
   const report = await f.report({ events: true });
-  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 3, blockedStarts: 0 });
+  expect(report.projects[0]).toMatchObject({ starts: 2, dryRuns: 4, blockedStarts: 0 });
   expect(report.events?.map(event => event.reason).sort()).toEqual([
-    "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan", "builder:no_eligible_provider",
+    "builder:card_closed", "builder:missing_review_range", "builder:no_approved_plan",
     "builder:open_dependency", "builder:open_dependency", "builder:open_dependency",
     "builder:scope_not_allowed", "builder:scope_not_allowed", "builder:unknown_role", "builder:unsupported_card_type",
     "wrong_project",
@@ -474,7 +474,9 @@ fi
   for (const options of [["--provider", "unknown"], ["--provider", "claude-code", "--model", "codex-model"]]) {
     await expect(launch("impl", true, ...options)).rejects.toThrow("Choose an eligible provider and model for impl: codex (codex-model), claude-code (claude-model).");
   }
-  await expect(launch("review", true, "--provider", "codex")).rejects.toThrow("Choose an eligible provider and model for review: claude-code (claude-model).");
+  await expect(launch("review", true, "--provider", "codex")).rejects.toThrow('Give a reason for selecting');
+  const authorPin = await launch("review", true, "--provider", "codex", "--reason", "Requested review");
+  expect(authorPin).toMatchObject({ build: { spawn: { providerId: "codex" }, brief: expect.stringContaining("Requested review") } });
   await expect(launch("impl", true, "--reason", "No pin")).rejects.toThrow('{"reasonCode": "invalid_arguments"}');
 
   const reused = { type: "reuse", environmentId: "env_example" };
@@ -744,6 +746,67 @@ it("ranks ordinary Script starts by verified quota and reports each decision", a
     ] },
     { state: "held", reasonCode: "quota_unavailable", evidenceAt: expect.any(Number), selected: null },
   ]);
+});
+
+it("routes an author only with verified room and records an explicit pin", async () => {
+  const f = await machineFixture();
+  const hostId = f.host.id;
+  const eligible = [{ providerId: "codex", model: "model-a" }, { providerId: "claude-code", model: "model-b" }];
+  f.harness.sdk.stub("threads.get", async () => makeThreadResponse({ projectId: f.request.projectId, environmentId: "env_parent" }));
+  f.harness.sdk.stub("environments.get", async () => ({ hostId }));
+  f.harness.sdk.stub("system.providerStates", async () => ({ providers: eligible.map(row => ({ providerId: row.providerId, status: "ready" })) }));
+  f.harness.sdk.stub("providers.models", async ({ providerId }: { providerId: string }) => ({ models: [{ id: eligible.find(row => row.providerId === providerId)?.model }] }));
+  f.harness.sdk.stub("providers.list", async () => []);
+  let otherScore = 0;
+  let authorScore = 0.8;
+  f.harness.sdk.stub("plugins.callRpc", async ({ input }: { input: { roomFor?: { providerId: string }[] } }) => {
+    if (!input.roomFor) throw new Error("Unavailable");
+    return { version: 1, roomScores: input.roomFor.map(row => ({ ...row, hostId, state: "known", score: row.providerId === "codex" ? otherScore : authorScore,
+      reasonCode: null, observedAt: Date.now() - 10, validUntil: Date.now() + 10000,
+      coverage: { usable: 1, measured: 1, paidKeys: 0 }, windows: [{ key: "weekly", accountId: "example", usedPercent: 20, observedAt: 1, resetsAt: 4_000_000_000_000, lengthMs: 604_800_000 }] })) };
+  });
+  const policy = { eligible, reviewAuthorFallback: "claude-code" };
+  await f.write("Author fallback.", undefined, policy, undefined, { model: "model-a" });
+  const fallback = await f.start({ ...f.request, dryRun: true });
+  expect(fallback).toMatchObject({ build: { spawn: { providerId: "claude-code", model: "model-b" }, brief: expect.stringContaining("other providers lack confirmed readiness") } });
+  expect((await f.report({ events: true })).selectionEvents).toMatchObject([{ reasonCode: "author_fallback", operation: "dry-run", selected: { providerId: "claude-code", modelId: "model-b" } }]);
+  otherScore = 0.1;
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { spawn: { providerId: "codex" } } });
+  otherScore = 0; authorScore = 0;
+  await expect(f.v2()).resolves.toMatchObject({ outcome: "refused", reasonCode: "quota_unavailable" });
+  await f.write("Pin author.", undefined, { ...policy, pinned: true, reason: "Requested review" }, undefined, { providerId: "claude-code", model: "model-b" });
+  expect(await f.start({ ...f.request, dryRun: true })).toMatchObject({ build: { brief: expect.stringContaining("Requested review") } });
+  expect((await f.report({ events: true })).selectionEvents?.[0]).toMatchObject({ reasonCode: "author_pin", selectionReason: "Requested review", selected: { providerId: "claude-code", modelId: "model-b" } });
+});
+
+it("keeps old builder compatibility and checks review author pins", () => {
+  const script = `import importlib.util, os
+spec = importlib.util.spec_from_file_location('builder', 'examples/work-board/build.py')
+b = importlib.util.module_from_spec(spec); spec.loader.exec_module(b)
+a = {'providerId':'author','model':'a','reasoningLevel':'high'}
+c = {'providerId':'other','model':'b'}
+config = {'roles': {'review':[a,c], 'plan-review':[a,c]}}
+for role in config['roles']:
+ os.environ.pop('BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK', None)
+ choice, policy = b.role_route(config, role, 'author', None, None, None)
+ assert choice == c and policy['eligible'] == [c] and 'reviewAuthorFallback' not in policy
+ os.environ['BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK'] = '1'
+ choice, policy = b.role_route(config, role, 'author', None, None, None)
+ assert choice == c and policy['reviewAuthorFallback'] == 'author'
+ choice, policy = b.role_route(config, role, 'author', 'author', None, 'reason')
+ assert choice == a and policy['pinned']
+ try: b.role_route(config, role, 'author', 'author', None, None)
+ except b.Refusal: pass
+ else: raise AssertionError('author pin requires reason')
+only = {'roles': {'review':[a]}}
+os.environ.pop('BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK')
+try: b.role_route(only, 'review', 'author', None, None, None)
+except b.Refusal: pass
+else: raise AssertionError('old server excludes author')
+os.environ['BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK'] = '1'
+assert b.role_route(only, 'review', 'author', None, None, None)[0] == a
+`;
+  execFileSync("python3", ["-B", "-c", script], { cwd: process.cwd() });
 });
 
 it("retains pace notices and pinned reason checks for explicit selections", async () => {

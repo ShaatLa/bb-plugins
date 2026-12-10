@@ -403,6 +403,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
         const env = {
           ...await builderEnvironment(), BB_PROJECT_ID: request.projectId, BB_THREAD_ID: request.parentThreadId,
           BB_SPAWN_GATE_ORDERED_FALLBACK: "1",
+          BB_SPAWN_GATE_REVIEW_AUTHOR_FALLBACK: "1",
           ...(host ? { BB_SPAWN_HOST_ID: host.id } : {}),
         };
         if (rules.script === workBoardBuilderPath && inside !== workBoardBuilderPath) {
@@ -542,7 +543,16 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           }));
         }
         let pacePolicy = build.providerPolicy;
-        if (!staffed && rules.method !== "card" && !pacePolicy.pinned && pacePolicy.eligible.length > 1) {
+        const reviewAuthor = !staffed && rules.method === "script" ? pacePolicy.reviewAuthorFallback : undefined;
+        if (reviewAuthor && (!pacePolicy.eligible.some(item => item.providerId === reviewAuthor) ||
+          pacePolicy.eligible.at(-1)?.providerId !== reviewAuthor)) {
+          throw new StartRefusal("invalid_builder_output", "The review author must be the last eligible provider.");
+        }
+        if (reviewAuthor && pacePolicy.pinned && selected === reviewAuthor && !pacePolicy.reason?.trim()) {
+          throw new StartRefusal("reason_required", "Give a reason for selecting the review author's provider.");
+        }
+        let selectionNote = "";
+        if (!staffed && rules.method !== "card" && !pacePolicy.pinned && (pacePolicy.eligible.length > 1 || !!reviewAuthor)) {
           const deadline = AbortSignal.any([signal, AbortSignal.timeout(8_000)]);
           const [routing, primaryHost, providerStates] = await Promise.all([
             quotaRouting(bb, hostId ?? undefined, deadline),
@@ -575,7 +585,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
                 model.supportedReasoningEfforts.some(item => item.reasoningEffort === effort))),
             };
           }));
-          const decision = await selectCandidate(bb, candidates, signal);
+          const decision = await selectCandidate(bb, candidates, signal, Date.now, Math.random, reviewAuthor);
           const base = { projectId: request.projectId, parentThreadId: request.parentThreadId,
             card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
             operation: request.dryRun ? "dry-run" as const : "start" as const,
@@ -587,9 +597,12 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             throw new StartRefusal(decision.reasonCode, "No eligible provider has verified quota room or a free local-model slot. Retry the same start later.");
           }
           const winner = decision.candidate;
-          recordSelection({ ...base, state: "selected", reasonCode: decision.reasonCode,
+          const authorFallback = winner.providerId === reviewAuthor;
+          if (authorFallback) selectionNote = `\nReview author provider selected: other providers lack confirmed readiness. Tuple: ${winner.providerId} / ${winner.modelId} / ${winner.effort ?? "default"}.`;
+          recordSelection({ ...base, state: "selected", reasonCode: authorFallback ? "author_fallback" : decision.reasonCode,
+            ...(authorFallback ? { selectionReason: "other providers lack confirmed readiness" } : {}),
             selected: { providerId: winner.providerId, modelId: winner.modelId,
-              hostId: winner.hostId ?? null, device: winner.local?.device ?? null } });
+              hostId: winner.hostId ?? null, device: winner.local?.device ?? null, reasoningLevel: winner.effort ?? null } });
           if (winner.providerId !== selected) delete build.spawn.serviceTier;
           selected = build.spawn.providerId = winner.providerId;
           build.spawn.model = winner.modelId;
@@ -607,6 +620,15 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
           }
           throw error;
         });
+        if (reviewAuthor && pacePolicy.pinned && selected === reviewAuthor) {
+          const pinReason = pacePolicy.reason!.trim();
+          selectionNote = `\nReview author provider pinned: ${pinReason}. Tuple: ${selected} / ${build.spawn.model ?? "default"} / ${build.spawn.reasoningLevel ?? "default"}.`;
+          recordSelection({ projectId: request.projectId, parentThreadId: request.parentThreadId,
+            card: cardScope?.cardKey ?? null, sourceCommit, attemptId: request.workBoardLaunchId ?? null,
+            operation: request.dryRun ? "dry-run" : "start", evidenceAt: Date.now(), candidates: [],
+            state: "selected", reasonCode: "author_pin", selectionReason: pinReason,
+            selected: { providerId: selected, modelId: build.spawn.model ?? "", hostId: hostId ?? null, device: null, reasoningLevel: build.spawn.reasoningLevel ?? null } });
+        }
         if (staffed && !fallback && !report.overridden && staffed.selected.equivalents.length &&
           (report.providers.find(item => item.providerId === selected)?.pace ?? 0) >= threshold) {
           throw new StaffingRefusal("no_valid_equivalent", "No approved equivalent can run for this role at the same ceiling and effort.");
@@ -641,7 +663,7 @@ export function createStart(bb: BbPluginApi, mint: (request: { projectId: string
             staffingFallback = fallbackNote.trim();
           }
         }
-        build.brief = briefInput.parse(`${build.brief}\n\n## Provider pace\n${summary}${overrideNote}${fallbackNote}`);
+        build.brief = briefInput.parse(`${build.brief}\n\n## Provider pace\n${summary}${overrideNote}${fallbackNote}${selectionNote}`);
       }
       const used = build.spawn.providerId ? peaks[build.spawn.providerId] : undefined;
       if (quotaLimit !== undefined && used != null && used >= quotaLimit) {

@@ -18,6 +18,7 @@ export const providerPolicy = z.object({
   reason: z.string().max(2000).optional(),
   orderedFallback: z.boolean().optional(),
   pinned: z.boolean().optional(),
+  reviewAuthorFallback: providerId.optional(),
 }).strict();
 
 const usageWindow = z.object({

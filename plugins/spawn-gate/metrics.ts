@@ -59,6 +59,7 @@ const selectionEvent = z.object({
   operation: z.enum(["dry-run", "start"]),
   attemptId: z.string().nullable(),
   evidenceAt: z.number(),
+  selectionReason: z.string().max(2000).optional(),
   candidates: z.array(z.object({
     providerId: z.string(), modelId: z.string(), hostId: z.string().nullable(), device: z.string().nullable(),
     localReady: z.boolean(), scoreState: z.enum(["known", "unknown"]), score: z.number().nullable(),
@@ -66,9 +67,9 @@ const selectionEvent = z.object({
   })),
 }).and(z.discriminatedUnion("state", [
   z.object({ state: z.literal("held"), reasonCode: heldCodesV2, selected: z.null() }),
-  z.object({ state: z.literal("selected"), reasonCode: z.enum(["local_ready", "quota_room"]),
+  z.object({ state: z.literal("selected"), reasonCode: z.enum(["local_ready", "quota_room", "author_fallback", "author_pin"]),
     selected: z.object({ providerId: z.string(), modelId: z.string(), hostId: z.string().nullable(),
-      device: z.string().nullable() }) }),
+      device: z.string().nullable(), reasoningLevel: z.string().nullable().optional() }) }),
 ]));
 type SelectionEventInput = z.infer<typeof selectionEvent> extends infer Event
   ? Event extends { timestamp: string } ? Omit<Event, "timestamp"> : never : never;

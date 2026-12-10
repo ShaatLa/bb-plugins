@@ -91,6 +91,7 @@ async function rooms(bb: BbPluginApi, candidates: SelectionCandidate[], signal: 
 
 export async function selectCandidate<T extends SelectionCandidate>(
   bb: BbPluginApi, candidates: T[], signal: AbortSignal, now = Date.now, choose = Math.random,
+  authorProviderId?: string,
 ) {
   const deadline = AbortSignal.any([signal, AbortSignal.timeout(3_000)]);
   const checks = new Map<string, Promise<boolean>>();
@@ -127,9 +128,12 @@ export async function selectCandidate<T extends SelectionCandidate>(
   });
 
   const indices = candidates.map((_, index) => index);
-  const local = indices.filter(index => ready[index]);
-  const best = Math.max(0, ...evidence.map(row => row.score ?? 0));
-  const winners = local.length ? local : indices.filter(index => best > 0 && evidence[index].score === best);
+  const readyIndices = indices.filter(index => ready[index] || (evidence[index].score ?? 0) > 0);
+  const otherReady = readyIndices.filter(index => candidates[index].providerId !== authorProviderId);
+  const pool = otherReady.length ? otherReady : readyIndices;
+  const local = pool.filter(index => ready[index]);
+  const best = Math.max(0, ...pool.map(index => evidence[index].score ?? 0));
+  const winners = local.length ? local : pool.filter(index => best > 0 && evidence[index].score === best);
   if (!winners.length) return { state: "held" as const, reasonCode: "quota_unavailable" as const, evidenceAt, evidence };
   const index = winners.length === 1 ? winners[0] : winners[Math.floor(choose() * winners.length)];
   return {

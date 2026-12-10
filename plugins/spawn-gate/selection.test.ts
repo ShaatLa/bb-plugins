@@ -21,8 +21,8 @@ function selector(roomScores: unknown[], deviceReady = false, fail = false) {
     return { version: 1, roomScores };
   });
   const bb = { sdk: { plugins: { callRpc } } } as unknown as BbPluginApi;
-  const select = (candidates: SelectionCandidate[], choose?: () => number) =>
-    selectCandidate(bb, candidates, new AbortController().signal, () => now, choose);
+  const select = (candidates: SelectionCandidate[], choose?: () => number, author?: string) =>
+    selectCandidate(bb, candidates, new AbortController().signal, () => now, choose, author);
   return { select, callRpc };
 }
 
@@ -64,6 +64,17 @@ describe("candidate selection", () => {
       { ...known(second, 2), route: "direct" },
     ]);
     await expect(select([first, second])).resolves.toMatchObject({ state: "held" });
+  });
+
+  it("uses an author only after all other candidates lack confirmed readiness", async () => {
+    const author = first.providerId;
+    await expect(selector([known(first, 9), known(second, 1)]).select([first, second], undefined, author))
+      .resolves.toMatchObject({ state: "selected", candidate: second });
+    await expect(selector([known(first, 9), known(second, 0)]).select([second, first], undefined, author))
+      .resolves.toMatchObject({ state: "selected", candidate: first });
+    await expect(selector([]).select([first], undefined, author)).resolves.toMatchObject({ state: "held" });
+    await expect(selector([known(first, 1)]).select([first], undefined, author))
+      .resolves.toMatchObject({ state: "selected", candidate: first });
   });
 
   it("samples equally ranked choices without a fixed winner", async () => {

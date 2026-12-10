@@ -519,3 +519,8 @@ admissions, their experiment arms, and launch and staffing replay records
 are preserved. The server logs each successful pass with its cutoffs and
 deletion counts. The local SQLite row in `gate_retention_status` records the
 last successful pass. SQLite can reuse freed pages within the existing file.
+
+For Script review builders that opt into author fallback, the author's provider
+is considered only after other providers lack confirmed readiness. Unknown
+quota is not confirmation. A pin to the author requires a reason; the selection
+log and brief record the choice. Card mode retains its own routing rules.

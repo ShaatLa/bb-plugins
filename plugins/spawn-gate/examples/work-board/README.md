@@ -9,7 +9,8 @@ version of the builder. The caller supplies no brief text.
 Put the configuration on the BB server at
 `$HOME/.bb/spawn-gate/work-board/<projectId>.json`. Keep it outside Git.
 Replace the example identifiers and select provider/model pairs available in
-your project. Each role uses the first eligible pair in its list. For local
+your project. The first eligible pair is the initial choice; supported servers
+select among candidates with confirmed readiness. For local
 builder tests, set `BB_SPAWN_GATE_WORK_BOARD_CONFIG` to a private fixture path.
 
 ```json
@@ -95,9 +96,9 @@ epic returns `unsupported_card_type`; use a task key from the epic.
 - `review` reviews code. The implementation agent must begin its comment with
   `Review range: <full BASE SHA>..<full HEAD SHA>`. Optional notes can follow
   after whitespace. The newest matching agent comment by creation time
-  supplies the only range to review and the author's provider to exclude.
+  supplies the only range to review and identifies the author's provider.
 - `check` runs the checks or captures in the approved plan.
-- `plan-review` starts a reviewer on a different provider from the caller.
+- `plan-review` identifies the caller as the plan author.
   Save the draft, launch the reviewer, and submit the plan to its thread ID.
 
 Every role must message its parent when done or blocked, even if the result
@@ -116,3 +117,10 @@ Wait for the child to finish before editing that checkout.
 Spawn Gate counts successful starts, dry-runs and builder refusals with
 enforcement disabled. In this mode, project instructions must tell agents how
 to use the card builder. Direct launches remain outside these metrics.
+
+For review and plan-review, supported Spawn Gate servers place the author's
+provider last among configured candidates. A different provider with confirmed
+readiness wins; the author is selected only when no other provider has confirmed
+readiness and the author does. Unknown quota is not confirmation. A pin to the
+author requires `--reason`; the choice and reason appear in the selection log
+and brief. Older servers continue to exclude the author.
