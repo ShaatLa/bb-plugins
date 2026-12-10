@@ -614,12 +614,14 @@ Binding after a successful probe can still race another application.
 
 ## Settings
 
-The custom Machine Slots settings section groups Slots, Machine check (with
-collapsed Advanced checks), Leases, Load watch, Manager / observer, Grant mode and Dev-server
-ports. Load watch policy is off or warn; threshold is 1–CPU cores, window 60–900 seconds, and idle lease notice 10–240 minutes. Defaults are machine-derived for cores, 120 seconds for the window and 30 minutes for idle notice. Observer events include Unleased load and Idle heavy lease. Changes apply immediately; server validation errors appear inline. Reset
+The custom Machine Slots settings section groups This Mac, Other machines (one block per
+machine with labelled fields), Machine check (with collapsed Advanced checks), Observer and
+notifications, Leases and a collapsed Advanced section (Load watch, Docker and remote jobs,
+Dev-server ports). Layout follows the width of the panel, not of the window. Load watch policy is off or warn; threshold is 1–CPU cores, window 60–900 seconds, and idle lease notice 10–240 minutes. Defaults are machine-derived for cores, 120 seconds for the window and 30 minutes for idle notice. Observer events include Unleased load and Idle heavy lease. Changes apply immediately, on blur or Enter; an invalid value stays in its field with an error under it and is not saved, and a server refusal shows at the field that wrote. Reset
 to default unsets the key so machine defaults follow the next start. The observer
-picker lists active sessions across projects; the server rejects sessions on other
-hosts. Clear disables the observer without changing event preferences.
+picker lists the top-level sessions of every project, grouped by project, with sub-sessions in a
+collapsed group; its filter also reads further pages of each project, up to 1000 sessions, and a
+thread id is looked up directly. The server rejects sessions on other hosts. Clear disables the observer without changing event preferences.
 
 Only the grouped editor is shown: Machine Slots no longer defines host-rendered
 settings descriptors. Configuration lives in atomic `config.json` beside `state.json`,

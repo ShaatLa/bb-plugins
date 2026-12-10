@@ -431,6 +431,22 @@ it("settings RPC validates before saving, unsets defaults, and validates observe
   expect(await invoke("settingsRead", {})).toMatchObject({ ok: true, data: { values: { heavyCapacity: 6 } } });
 });
 
+it("settingsWrite accepts an observer from another project on a Slots host, refuses one on an unlisted host, and settingsRead returns it", async () => {
+  const h = await setup();
+  const own = h.threads.get("a")!;
+  h.threads.set("other_project", makeThreadResponse({ id: "other_project", title: "Manager of another project", projectId: `${own.projectId}_other`, environmentId: "env" }));
+  h.threads.set("other_far", makeThreadResponse({ id: "other_far", title: "Elsewhere", projectId: `${own.projectId}_other`, environmentId: "env-far" }));
+  expect(h.threads.get("other_project")!.projectId).not.toBe(own.projectId);
+  expect(await h.invoke("settingsWrite", { values: { observerThreadId: "other_project" } })).toMatchObject({ ok: true, data: { values: { observerThreadId: "other_project" } } });
+  expect(await h.invoke("settingsRead", {})).toMatchObject({ ok: true, data: { values: { observerThreadId: "other_project" } } });
+  expect(await h.invoke("settingsWrite", { values: { observerThreadId: "other_far" } }))
+    .toMatchObject({ ok: false, error: { message: expect.stringContaining("Slots leases only on the BB server host (local) and machines listed in the remoteHosts setting; thread other_far is on host_example") } });
+  expect(await h.invoke("settingsRead", {})).toMatchObject({ ok: true, data: { values: { observerThreadId: "other_project" } } });
+  // The same session is accepted once its machine is listed in Other machines.
+  await h.configure({ remoteHosts: "host_example=2" });
+  expect(await h.invoke("settingsWrite", { values: { observerThreadId: "other_far" } })).toMatchObject({ ok: true, data: { values: { observerThreadId: "other_far" } } });
+});
+
 
 
 

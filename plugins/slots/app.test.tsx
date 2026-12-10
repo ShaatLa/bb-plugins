@@ -398,11 +398,14 @@ test("settings sections, collapsed summaries, bb selects, bounded steppers, even
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: {
     settingsRead: () => ({ ok: true, data: form(settingValues) }), settingsWrite: write,
     status: () => ({ ok: true, data: fixture }),
-  }, sdk: { threads: { list: async () => [{ id: "manager", title: "Manager session", status: "idle" }] as any,
-    get: async () => ({ title: "Manager session" }) as any } } });
-  await slot.findByRole("heading", { name: "Slots" });
-  expect(slot.getByRole("heading", { name: "Machine check" })).toBeTruthy();
-  for (const text of ["Warn · 3 cores for 120 s · idle notice 30 min", "30 min · heartbeat 10 min · longest 12 h", "No observer · 2 of 11 events on", "41000–41099", "Events · 2 of 11 on", "Advanced"])
+  }, sdk: { projects: { list: async () => [{ id: "proj_a", name: "Project A", updatedAt: 1 }] as any, get: async () => ({ name: "Project A" }) as any },
+    threads: { list: async () => [{ id: "manager", projectId: "proj_a", title: "Manager session", status: "idle", deletedAt: null, archivedAt: null, visibility: "visible" }] as any,
+    get: async () => ({ title: "Manager session", projectId: "proj_a" }) as any } } });
+  await slot.findByRole("heading", { name: "This Mac" });
+  expect(slot.getAllByRole("heading").map(heading => heading.textContent?.trim()).filter(text => ["This Mac", "Other machines", "Machine check", "Observer and notifications", "Leases", "Advanced"].includes(text ?? "")))
+    .toEqual(["This Mac", "Other machines", "Machine check", "Observer and notifications", "Leases", "Advanced"]);
+  expect(slot.getByText("No observer · 2 of 11 events on").closest("details")?.open).toBe(true);
+  for (const text of ["Load watch warn · Docker resync on · ports 41000–41099", "Load watch · Warn · 3 cores for 120 s · idle notice 30 min", "Dev-server ports · 41000–41099", "Events · 2 of 11 on"])
     expect(slot.getByText(text).closest("details")?.open).toBe(false);
   expect(slot.getByText("Local model capacity (this Mac)")).toBeTruthy();
   expect(slot.getByText("Default 1 · max 16. Zero disables the pool.")).toBeTruthy();
@@ -413,29 +416,38 @@ test("settings sections, collapsed summaries, bb selects, bounded steppers, even
   await pick(slot.getByRole("combobox", { name: "Grant mode" }), "Manual (manager grants)");
   expect(write).toHaveBeenLastCalledWith({ values: { grantMode: "manual" } });
   write.mockClear();
-  const heavy = slot.getByRole("spinbutton", { name: "Heavy jobs capacity" });
+  const heavy = slot.getByRole("textbox", { name: "Heavy jobs capacity" });
   fireEvent.change(heavy, { target: { value: "19" } });
   fireEvent.blur(heavy);
   expect(write).not.toHaveBeenCalled();
-  expect((heavy as HTMLInputElement).value).toBe("4");
+  // A bad number stays in the field with its error at the field; it is not reset and not written.
+  expect((heavy as HTMLInputElement).value).toBe("19");
+  expect(heavy.getAttribute("aria-invalid")).toBe("true");
+  expect(document.getElementById(heavy.getAttribute("aria-describedby")!)!.textContent).toBe("Enter a whole number from 0 to 18.");
+  fireEvent.change(heavy, { target: { value: "4" } });
+  expect(heavy.getAttribute("aria-invalid")).toBeNull();
   await act(async () => { fireEvent.click(slot.getByRole("switch", { name: "Expiry warning" })); });
   expect(write).toHaveBeenLastCalledWith({ values: { observerEvents: "expire" } });
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Choose thread…" })); });
   await act(async () => { fireEvent.click(slot.getByRole("button", { name: /Manager session/ })); });
   expect(write).toHaveBeenLastCalledWith({ values: { observerThreadId: "manager" } });
-  const from = slot.getByRole("spinbutton", { name: "From port" });
+  const from = slot.getByRole("textbox", { name: "From port" });
   fireEvent.change(from, { target: { value: "42000" } });
   await act(async () => { fireEvent.keyDown(from, { key: "Enter" }); });
-  expect(slot.getByRole("alert").textContent).toBe("Invalid port range");
+  // The refusal shows at the field that wrote, the draft stays, and nothing shows at the top of the page.
+  expect(from.getAttribute("aria-invalid")).toBe("true");
+  expect((from as HTMLInputElement).value).toBe("42000");
+  expect(document.getElementById(from.getAttribute("aria-describedby")!)!.textContent).toBe("Invalid port range");
+  expect(slot.getAllByRole("alert").map(alert => alert.textContent)).toEqual(["Invalid port range"]);
 });
 
 test("Reset appears exactly on fields that differ from their default and unsets them", async () => {
   const write = vi.fn(() => ({ ok: true, data: form(changed) }));
   const changed = { ...settingValues, watchCores: 5, leaseTtlMinutes: 45, grantMode: "manual", remoteHosts: "host_a=2" };
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form(changed) }), settingsWrite: write, status: () => ({ ok: true, data: fixture }) } });
-  await slot.findByRole("heading", { name: "Slots" });
+  await slot.findByRole("heading", { name: "This Mac" });
   expect(slot.getAllByRole("button", { name: /^Reset / }).map(button => button.getAttribute("aria-label")))
-    .toEqual(["Reset Other machines to default", "Reset Cores threshold to default", "Reset Lease time (minutes) to default", "Reset Grant mode to default"]);
+    .toEqual(["Reset Other machines to default", "Reset Lease time (minutes) to default", "Reset Grant mode to default", "Reset Cores threshold to default"]);
   expect(slot.getByText("Default 30 · a lease lasts the longer of this or its estimate + 15 minutes")).toBeTruthy();
   for (const [name, key] of [["Cores threshold", "watchCores"], ["Grant mode", "grantMode"], ["Other machines", "remoteHosts"]]) {
     await act(async () => { fireEvent.click(slot.getByRole("button", { name: `Reset ${name} to default` })); });
@@ -456,7 +468,7 @@ test("other machines are picked by name, edited, removed, and unknown ids stay l
   expect((await within(document.body).findAllByRole("option")).map(option => option.textContent)).toEqual(["Spare Mac"]);
   await act(async () => { fireEvent.keyDown(within(document.body).getByRole("option", { name: "Spare Mac" }), { key: "Enter" }); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=2,host_gone=3,host_b=2" } });
-  const capacity = slot.getByRole("spinbutton", { name: "Build box heavy jobs capacity" });
+  const capacity = slot.getByRole("textbox", { name: "Build box heavy jobs capacity" });
   fireEvent.change(capacity, { target: { value: "5" } });
   await act(async () => { fireEvent.keyDown(capacity, { key: "Enter" }); });
   expect(write).toHaveBeenLastCalledWith({ values: { remoteHosts: "host_a=5,host_gone=3" } });
@@ -483,7 +495,7 @@ function settingsSlot(extra: Record<string, unknown> = {}) {
 
 test("numeric settings commit once on blur or Enter, not per keystroke", async () => {
   const { slot, write } = settingsSlot();
-  const input = (await slot.findByRole("spinbutton", { name: "Window (seconds)" })) as HTMLInputElement;
+  const input = (await slot.findByRole("textbox", { name: "Window (seconds)" })) as HTMLInputElement;
   for (const text of ["1", "15", "150"]) fireEvent.change(input, { target: { value: text } });
   expect(input.value).toBe("150");
   expect(write).not.toHaveBeenCalled();
@@ -504,7 +516,7 @@ test("numeric settings commit once on blur or Enter, not per keystroke", async (
 test("the settings form does not run the 1 s clock", async () => {
   const interval = vi.spyOn(globalThis, "setInterval");
   const { slot } = settingsSlot();
-  await slot.findByRole("heading", { name: "Slots" });
+  await slot.findByRole("heading", { name: "This Mac" });
   expect(interval.mock.calls.map(call => call[1])).not.toContain(1000);
 });
 
@@ -531,7 +543,7 @@ test("settings refetch is debounced, single-flight and deferred while hidden", a
 
 test("Reset to default after typing drops the draft and resets instead of committing it", async () => {
   const { slot, write } = settingsSlot();
-  const input = (await slot.findByRole("spinbutton", { name: "Cores threshold" })) as HTMLInputElement;
+  const input = (await slot.findByRole("textbox", { name: "Cores threshold" })) as HTMLInputElement;
   fireEvent.change(input, { target: { value: "7" } });
   const reset = slot.getByRole("button", { name: "Reset Cores threshold to default" });
   expect(fireEvent.mouseDown(reset)).toBe(false); // default prevented: the input keeps focus, so no blur-commit
