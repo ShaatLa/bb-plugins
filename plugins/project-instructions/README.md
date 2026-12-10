@@ -76,10 +76,12 @@ The first failing check sets `state`:
 | `missing` | The clone does not exist or is not a git work tree. |
 | `wrong_branch` | The branch identity rule above fails. |
 | `dirty` | Tracked files are changed (untracked files are ignored). |
-| `unreachable` | `git ls-remote origin refs/heads/<branch>` failed, timed out (10 s) or found no such branch. |
+| `unreachable` | `git ls-remote origin refs/heads/<branch>` failed, did not answer within its 10 s window or found no such branch. |
 | `stale` | HEAD is not the origin tip just read: behind, ahead, diverged, or the tip is not fetched yet. |
 | `fresh` | HEAD is exactly the origin tip just read. |
 | `error` | Anything unexpected; `reason` has its first line. |
+
+The read of the origin tip is hedged: if the first `ls-remote` has not answered after 3 s, a second identical one starts for the rest of the same 10 s window, the first definitive answer (the tip, or the branch missing) wins and the other read is killed with its whole process group. A first read that fails fast, for example with an SSH or authentication error, is final and starts no second read. When neither read answers within the window the state is `unreachable` with `git timed out`; when a read fails with an error and the other times out, the error text is the reason. A call that started a second read logs one more line: `source.get <id>: ls-remote hedged, A <ms> <outcome>, B <ms> <outcome>, winner A|B|none, outcome <state>`. A dirty clone, another branch and a missing clone are refused before any `ls-remote`, as before.
 
 This is stricter than root injection: `fresh` needs the live origin tip, so between a push to the branch and the clone's next checkout the state is `stale`. `reason` is null only for `fresh`; `originHead` is set only when `ls-remote` succeeded; `fetchedAt` (mtime of `FETCH_HEAD`) is diagnostic only. The root file plays no part. Nothing here fetches or writes to the clone. Each call that probes logs `source.get <id>: probed, state <state>`, and every `config set` logs the change.
 

@@ -1,12 +1,12 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
+import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import matter from "gray-matter";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server.js";
-import { DOC_SKILL, GRACE_MS, ROOT_CAP, realProbes, runGit, scanSkill, type Limits, type Probes } from "./core.js";
+import { DOC_SKILL, GRACE_MS, ROOT_CAP, realProbes, runGit, scanSkill, sourceGet, type GitResult, type Limits, type Probes } from "./core.js";
 
 const dirs: string[] = [], cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const c of cleanups.splice(0)) await c(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -719,3 +719,268 @@ it("ignores a completed sync for a source changed while the call was in flight",
   expect(await sync).toMatchObject({ state: "fresh" });
   expect(await s.h.rpc("status.detail", { projectId: "proj_example" })).toMatchObject({ sync: null });
 });
+
+// ---- hedged ls-remote ----
+
+const HEAD = "a".repeat(40), OTHER = "b".repeat(40);
+const lsTip = (sha = HEAD): GitResult => ({ code: 0, out: `${sha}\trefs/heads/main\n`, err: "" });
+type LsStep = { after: number; res: GitResult };
+/** Probes whose local checks pass for a clean clone at HEAD; the n-th ls-remote does what steps[n] says, ending early with `git aborted` when its signal fires. */
+function hedgeProbes(steps: LsStep[], local: { dirty?: boolean; branch?: string } = {}) {
+  const lsCalls: { limit: number; signal: AbortSignal | undefined; at: number }[] = [], started = Date.now();
+  const probes: Probes = {
+    realpath: p => p, mtime: () => null, now: () => Date.now(),
+    run: (_clone, args, limit, _cleanup, signal) => {
+      const ok = (out = ""): Promise<GitResult> => Promise.resolve({ code: 0, out, err: "" });
+      if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") return ok("true\n");
+      if (args[0] === "rev-parse" && args[1] === "--symbolic-full-name") return ok(`refs/heads/${local.branch ?? "main"}\n`);
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return ok(HEAD + "\n");
+      if (args[0] === "rev-parse" && args.includes("--verify")) return Promise.resolve({ code: 1, out: "", err: "" });
+      if (args[0] === "rev-parse") return ok(".git\n");
+      if (args[0] === "status") return ok(local.dirty ? " M a.txt\n" : "");
+      if (args[0] !== "ls-remote") throw new Error("unexpected git call " + args.join(" "));
+      const step = steps[lsCalls.length]!;
+      lsCalls.push({ limit, signal, at: Date.now() - started });
+      return new Promise(resolve => {
+        const end = (res: GitResult) => { clearTimeout(timer); clearTimeout(done); resolve(res); };
+        const timer = setTimeout(() => end({ code: -1, out: "", err: "git timed out" }), limit);
+        const done = setTimeout(() => end(step.res), step.after);
+        signal?.addEventListener("abort", () => end({ code: -1, out: "", err: "git aborted" }), { once: true });
+      });
+    },
+  };
+  return { probes, lsCalls };
+}
+const HL = { lsRemote: 600, lsRemoteHedge: 100, cleanup: 100 };
+const cfg = { clonePath: "/clone", branch: "main", enabled: true };
+const hedgeRun = (steps: LsStep[], local?: { dirty?: boolean; branch?: string }, limits: Partial<Limits> = HL) => {
+  const h = hedgeProbes(steps, local), logs: string[] = [], started = Date.now();
+  return sourceGet("proj_example", cfg, h.probes, { limits, log: l => logs.push(l) }).then(r => ({ r, logs, ms: Date.now() - started, lsCalls: h.lsCalls }));
+};
+const never = 60_000;
+
+it("hedges: a first read that hangs past the stagger loses to a second that answers", async () => {
+  const x = await hedgeRun([{ after: never, res: lsTip() }, { after: 50, res: lsTip() }]);
+  expect(x.r).toMatchObject({ state: "fresh", reason: null, originHead: HEAD });
+  expect(x.lsCalls).toHaveLength(2);
+  expect(x.lsCalls[0]!.signal!.aborted).toBe(true);
+  expect(x.lsCalls[1]!.limit).toBeLessThanOrEqual(HL.lsRemote - HL.lsRemoteHedge + 20);
+  expect(x.ms).toBeLessThan(HL.lsRemote);
+  expect(x.logs).toEqual([expect.stringMatching(/^source\.get proj_example: ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/)]);
+});
+
+it("hedges: a first read slower than the whole window still loses to a second that answers inside it", async () => {
+  const x = await hedgeRun([{ after: HL.lsRemote + 400, res: lsTip() }, { after: 300, res: lsTip() }]);
+  expect(x.r.state).toBe("fresh");
+  expect(x.lsCalls[0]!.signal!.aborted).toBe(true);
+});
+
+it("hedges: two slow reads end unreachable with git timed out inside the window plus cleanup", async () => {
+  const x = await hedgeRun([{ after: never, res: lsTip() }, { after: never, res: lsTip() }]);
+  expect(x.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out", originHead: null });
+  expect(x.ms).toBeLessThan(HL.lsRemote + HL.cleanup + 100);
+  expect(x.logs[0]).toMatch(/A \d+ms timeout, B \d+ms timeout, winner none, outcome unreachable$/);
+});
+
+it("does not hedge when the first read fails fast: the error is final and no second read starts", async () => {
+  const x = await hedgeRun([{ after: 10, res: { code: 128, out: "", err: "fatal: no route" } }, { after: 10, res: lsTip() }]);
+  expect(x.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: fatal: no route" });
+  expect(x.lsCalls).toHaveLength(1);
+  expect(x.logs).toEqual([]);
+});
+
+it("hedges: the first definitive answer wins in either order and the other read is aborted", async () => {
+  // B says the branch is missing while A runs.
+  const a = await hedgeRun([{ after: never, res: lsTip() }, { after: 30, res: { code: 2, out: "", err: "" } }]);
+  expect(a.r).toMatchObject({ state: "unreachable", reason: "branch main does not exist on origin" });
+  expect(a.lsCalls[0]!.signal!.aborted).toBe(true);
+  // A says missing after B started, while B still runs.
+  const b = await hedgeRun([{ after: 200, res: { code: 2, out: "", err: "" } }, { after: never, res: lsTip() }]);
+  expect(b.r).toMatchObject({ state: "unreachable", reason: "branch main does not exist on origin" });
+  expect(b.lsCalls[1]!.signal!.aborted).toBe(true);
+  // B returns the tip first; A's later "missing" is dropped.
+  const c = await hedgeRun([{ after: 400, res: { code: 2, out: "", err: "" } }, { after: 30, res: lsTip() }]);
+  expect(c.r.state).toBe("fresh");
+  expect(c.logs[0]).toContain("winner B");
+});
+
+it("hedges: errors after the second read started wait for the other read and report the real cause", async () => {
+  // B fails late with an SSH error while A runs out its window: the error text, not the timeout.
+  const a = await hedgeRun([{ after: never, res: lsTip() }, { after: 50, res: { code: 128, out: "", err: "ssh: connection reset" } }]);
+  expect(a.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: ssh: connection reset" });
+  // A fails after B started, B times out: A's error text.
+  const b = await hedgeRun([{ after: 200, res: { code: 128, out: "", err: "fatal: auth" } }, { after: never, res: lsTip() }]);
+  expect(b.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: fatal: auth" });
+  // A fails after B started, then B answers: fresh.
+  const c = await hedgeRun([{ after: 200, res: { code: 128, out: "", err: "fatal: auth" } }, { after: 300, res: lsTip() }]);
+  expect(c.r.state).toBe("fresh");
+});
+
+it("hedges: a fresh tip that differs from HEAD stays stale, and the log shows that outcome", async () => {
+  const x = await hedgeRun([{ after: never, res: lsTip() }, { after: 30, res: lsTip(OTHER) }]);
+  expect(x.r).toMatchObject({ state: "stale", originHead: OTHER });
+  expect(x.logs[0]).toMatch(/outcome stale$/);
+});
+
+it("a fast first read starts exactly one ls-remote and leaves no timer behind", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = hedgeProbes([{ after: 0, res: lsTip() }]);
+    const pending = sourceGet("proj_example", cfg, h.probes, { limits: HL, log: () => {} });
+    await vi.advanceTimersByTimeAsync(0);
+    expect(await pending).toMatchObject({ state: "fresh" });
+    expect(h.lsCalls).toHaveLength(1);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("never starts the second read when a small deadline leaves less than the stagger", async () => {
+  // The deadline leaves 250 ms for ls-remote (350 - cleanup 100), less than the stagger of 400 ms.
+  const a = await hedgeRun([{ after: never, res: lsTip() }, { after: 10, res: lsTip() }], undefined, { ...HL, lsRemoteHedge: 400, deadline: 350 });
+  expect(a.lsCalls).toHaveLength(1);
+  expect(a.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out" });
+  expect(a.ms).toBeLessThan(350 + 100);
+});
+
+it("a wall clock that steps back before the stagger does not extend the window of the second read", async () => {
+  // The clock the call reads (probes.now) jumps back 3 s while the first read runs: the window is fixed on the monotonic clock.
+  const h = hedgeProbes([{ after: never, res: lsTip() }, { after: never, res: lsTip() }]);
+  let back = 0;
+  const timer = setTimeout(() => { back = 3000; }, 30);
+  const started = Date.now();
+  const r = await sourceGet("proj_example", cfg, { ...h.probes, now: () => Date.now() - back }, { limits: HL, log: () => {} });
+  clearTimeout(timer);
+  expect(h.lsCalls).toHaveLength(2);
+  expect(h.lsCalls[1]!.limit).toBeLessThanOrEqual(HL.lsRemote - HL.lsRemoteHedge + 20);
+  expect(r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out" });
+  expect(Date.now() - started).toBeLessThan(HL.lsRemote + HL.cleanup + 100);
+});
+
+it("hedges: the call returns only after the aborted read has settled, however late it answers the abort", async () => {
+  const h = hedgeProbes([{ after: never, res: lsTip() }, { after: 50, res: lsTip() }]), inner = h.probes.run;
+  let lsCalls = 0, settledA = false;
+  const probes: Probes = { ...h.probes, run: (c, args, limit, cleanup, signal) => {
+    const first = args[0] === "ls-remote" && lsCalls++ === 0, r = inner(c, args, limit, cleanup, signal);
+    // The first read answers the abort 250 ms late, as a git that needs time to be killed.
+    return first ? r.then(async res => { if (res.err === "git aborted") await new Promise(x => setTimeout(x, 250)); settledA = true; return res; }) : r;
+  } };
+  const r = await sourceGet("proj_example", cfg, probes, { limits: HL, log: () => {} });
+  expect(r.state).toBe("fresh");
+  expect(settledA).toBe(true);
+});
+
+it("a dirty clone, another branch or a missing clone refuse before any ls-remote", async () => {
+  const dirty = await hedgeRun([{ after: 10, res: lsTip() }], { dirty: true });
+  expect(dirty.r.state).toBe("dirty");
+  const wrong = await hedgeRun([{ after: 10, res: lsTip() }], { branch: "other" });
+  expect(wrong.r.state).toBe("wrong_branch");
+  const missing = await sourceGet("proj_example", cfg, { ...hedgeProbes([]).probes, realpath: () => { throw new Error("ENOENT"); } }, { limits: HL });
+  expect(missing.state).toBe("missing");
+  expect(dirty.lsCalls.length + wrong.lsCalls.length).toBe(0);
+});
+
+/**
+ * True while the process is RUNNING: an exited process that is only waiting to be reaped (a zombie, state Z) does
+ * not count, and on macOS `kill(pid, 0)` still succeeds for one. `ps` exiting 1 means there is no such process;
+ * any other failure of `ps` is rethrown, so a sandbox without `ps` fails loudly instead of passing vacuously.
+ */
+function running(pid: number): boolean {
+  try { process.kill(pid, 0); } catch { return false; }
+  try { const stat = execFileSync("ps", ["-o", "stat=", "-p", String(pid)], { encoding: "utf8" }).trim(); return stat !== "" && !stat.startsWith("Z"); }
+  catch (e) { if ((e as { status?: number }).status === 1) return false; throw e; }
+}
+
+it("runGit answers git aborted for an aborted signal, before and after the spawn, and kills the group", async () => {
+  const repo = tmp(); git(repo, "init", "-q");
+  const pre = new AbortController(); pre.abort();
+  expect(await runGit(repo, ["status"], 5000, 300, pre.signal)).toEqual({ code: -1, out: "", err: "git aborted" });
+  const base = tmp(), pidFile = join(base, "pid");
+  git(repo, "config", "protocol.ext.allow", "always");
+  git(repo, "config", "remote.origin.url", "ext::sh -c " + `sleep 300 & echo $! > ${pidFile}; sleep 300`.replaceAll("%", "%%").replaceAll(" ", "% "));
+  const ac = new AbortController(), started = Date.now(), run = runGit(repo, ["ls-remote", "origin"], 20_000, 300, ac.signal);
+  await vi.waitFor(() => expect(existsSync(pidFile)).toBe(true));
+  ac.abort();
+  expect(await run).toEqual({ code: -1, out: "", err: "git aborted" });
+  expect(Date.now() - started).toBeLessThan(3000);
+  const pid = Number(readFileSync(pidFile, "utf8").trim());
+  expect(running(pid)).toBe(false);
+}, 20_000);
+
+/**
+ * A clone whose origin is a local bare repository, read through a wrapper around git-upload-pack. The delay
+ * belongs to the ATTEMPT, not to the order in which the gits reach upload-pack: the probes below pass the wrapper
+ * to each ls-remote as `-c remote.origin.uploadpack=<wrapper> A|B`, the first ls-remote call being attempt A and the
+ * second attempt B. An attempt with a delay records its own and its child's pid and sleeps `delays[attempt]` seconds
+ * (0 means answer at once), then runs the real git-upload-pack, so a read that is not aborted would still answer;
+ * a test can prove that an aborted read's whole process group is dead. Read A publishes the marker `ready.A` once
+ * both of its pids are recorded; an attempt other than A that would answer at once first waits for that marker
+ * (bounded, 10 s), so a quick answer of B can never cancel A before A's pids exist.
+ */
+function slowOrigin(delays: { A: number; B: number }) {
+  const o = makeOrigin(), dir = tmp(), wrapper = join(dir, "upload-pack.sh");
+  for (const att of ["A", "B"] as const) writeFileSync(join(dir, `delay.${att}`), `${delays[att]}\n`);
+  writeFileSync(wrapper, `#!/bin/sh
+D=${dir}
+att=$1; shift
+mkdir "$D/slot.$att"
+d=$(cat "$D/delay.$att")
+if [ "$d" = 0 ]; then
+  if [ "$att" != A ] && [ "$(cat "$D/delay.A")" != 0 ]; then
+    n=0
+    while [ ! -e "$D/ready.A" ] && [ $n -lt 200 ]; do sleep 0.05; n=$((n + 1)); done
+  fi
+  exec git-upload-pack "$@"
+fi
+echo $$ > "$D/wrapper.$att"
+sleep $d &
+echo $! > "$D/sleep.$att"
+if [ "$att" = A ]; then : > "$D/ready.A"; fi
+wait
+exec git-upload-pack "$@"
+`);
+  chmodSync(wrapper, 0o755);
+  let lsCalls = 0;
+  const probes: Probes = { ...realProbes, run: (clone, args, timeoutMs, cleanupMs, signal) => {
+    if (args[0] !== "ls-remote") return realProbes.run(clone, args, timeoutMs, cleanupMs, signal);
+    const att = ["A", "B"][lsCalls++];
+    if (!att) throw new Error("a third ls-remote was started");
+    return realProbes.run(clone, ["-c", `remote.origin.uploadpack=${wrapper} ${att}`, ...args], timeoutMs, cleanupMs, signal);
+  } };
+  const pids = (att: "A" | "B") => ["wrapper", "sleep"].map(k => Number(readFileSync(join(dir, `${k}.${att}`), "utf8").trim()));
+  return { ...o, probes, pids, reads: () => readdirSync(dir).filter(f => f.startsWith("slot.")).sort() };
+}
+// Roomy on purpose: the machine may be loaded, and a git that is slow to start must not turn these into timing tests.
+const realLimits = { lsRemote: 3000, lsRemoteHedge: 500, cleanup: 500 };
+const realRun = (clone: string, probes: Probes) => { const logs: string[] = [], started = Date.now(); return sourceGet("proj_example", { clonePath: clone, branch: "main", enabled: true }, probes, { limits: realLimits, log: l => logs.push(l) }).then(r => ({ r, logs, ms: Date.now() - started })); };
+const HEDGE = (a: string, b: string, winner: string, outcome: string) => new RegExp(`ls-remote hedged, A \\d+ms ${a}, B \\d+ms ${b}, winner ${winner}, outcome ${outcome}$`);
+
+it("real git: a read slower than the whole window loses to a second read, and its processes are dead", async () => {
+  const s = slowOrigin({ A: 8, B: 0 });
+  const x = await realRun(s.clone, s.probes);
+  expect(x.r).toMatchObject({ state: "fresh", originHead: git(s.origin, "rev-parse", "main") });
+  expect(x.ms).toBeLessThan(realLimits.lsRemote);
+  expect(s.reads()).toEqual(["slot.A", "slot.B"]);
+  expect(x.logs[0]).toMatch(HEDGE("aborted", "tip", "B", "fresh"));
+  // At return, with no waiting: the aborted read's wrapper and its child are not running (a zombie that the OS has
+  // not reaped yet does not count as running, and nothing here waits for the OS to reap it).
+  for (const pid of s.pids("A")) expect(running(pid)).toBe(false);
+}, 20_000);
+
+it("real git: a read that could still have won is aborted when the second read answers sooner", async () => {
+  const s = slowOrigin({ A: 2, B: 0 });
+  const x = await realRun(s.clone, s.probes);
+  expect(x.r.state).toBe("fresh");
+  expect(x.ms).toBeLessThan(1800);
+  expect(s.reads()).toEqual(["slot.A", "slot.B"]);
+  expect(x.logs[0]).toMatch(HEDGE("aborted", "tip", "B", "fresh"));
+  for (const pid of s.pids("A")) expect(running(pid)).toBe(false);
+}, 20_000);
+
+it("real git: two slow reads end unreachable inside the window plus cleanup with every process dead", async () => {
+  const s = slowOrigin({ A: 8, B: 8 });
+  const x = await realRun(s.clone, s.probes);
+  expect(x.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out" });
+  expect(x.ms).toBeLessThan(realLimits.lsRemote + realLimits.cleanup + 300);
+  expect(x.logs[0]).toMatch(HEDGE("timeout", "timeout", "none", "unreachable"));
+  for (const att of ["A", "B"] as const) for (const pid of s.pids(att)) expect(running(pid)).toBe(false);
+}, 20_000);

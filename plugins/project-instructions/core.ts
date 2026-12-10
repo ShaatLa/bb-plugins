@@ -84,31 +84,44 @@ export function computeStatus(c: ProjectConfig): Status {
   return { ok: true, rootPath, rootDir: resolve(rootPath, ".."), branch: s.branch, text };
 }
 
-/** Time limits of source.get, in ms; tests pass smaller ones. */
-export const LIMITS = { local: 2000, lsRemote: 10_000, fetch: 20_000, move: 20_000, cleanup: 1000, deadline: 50_000, fetchInterval: 10_000 };
+/**
+ * Time limits of source.get, in ms; tests pass smaller ones. `lsRemote` is the window of the whole ls-remote step;
+ * a second identical read starts after `lsRemoteHedge` if the first has not answered by then.
+ */
+export const LIMITS = { local: 2000, lsRemote: 10_000, lsRemoteHedge: 3000, fetch: 20_000, move: 20_000, cleanup: 1000, deadline: 50_000, fetchInterval: 10_000 };
 export type Limits = typeof LIMITS;
 
 /**
  * Runs git as the leader of its own process group, so ssh, credential and remote helpers it starts share it.
  * On timeout the whole group is killed; a helper still holding git's pipes after git exits gets `cleanupMs`,
  * then the group is killed and the pipes are dropped. Resolves only after that, never earlier.
+ * An aborted `signal` does exactly the same as the timeout and answers `git aborted`; a signal that is already
+ * aborted answers at once without a spawn. The first stop cause (timeout or abort) names the result: a later
+ * one, during the cleanup, never relabels it. The bounded cleanup starts when the group is killed, not when
+ * git's exit is noticed, so a stopped read settles within `cleanupMs` of the stop.
  */
-export function runGit(clone: string, args: string[], timeoutMs: number, cleanupMs = LIMITS.cleanup): Promise<GitResult> {
+export function runGit(clone: string, args: string[], timeoutMs: number, cleanupMs = LIMITS.cleanup, signal?: AbortSignal): Promise<GitResult> {
   return new Promise(done => {
+    if (signal?.aborted) return done({ code: -1, out: "", err: "git aborted" });
     if (timeoutMs <= 0) return done({ code: -1, out: "", err: "git timed out" });
     const child = spawn("git", ["-C", clone, ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: gitEnv() });
-    let out = "", err = "", timedOut = false, settled = false, grace: ReturnType<typeof setTimeout> | undefined;
+    let out = "", err = "", stopped: "git timed out" | "git aborted" | undefined, settled = false, grace: ReturnType<typeof setTimeout> | undefined, exitCode: number | null = null;
     const killGroup = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is already gone */ } };
-    const timer = setTimeout(() => { timedOut = true; killGroup(); }, timeoutMs);
+    // Bounded cleanup: after `cleanupMs` the group is killed again, the pipes are dropped and the call settles.
+    const startGrace = () => { if (!grace) grace = setTimeout(() => { killGroup(); child.stdout!.destroy(); child.stderr!.destroy(); finish(exitCode); }, cleanupMs); };
+    const stop = (cause: "git timed out" | "git aborted") => { if (stopped || settled) return; stopped = cause; killGroup(); startGrace(); };
+    const onAbort = () => stop("git aborted");
+    const timer = setTimeout(() => stop("git timed out"), timeoutMs);
+    signal?.addEventListener("abort", onAbort, { once: true });
     const finish = (code: number | null) => {
       if (settled) return;
-      settled = true; clearTimeout(timer); clearTimeout(grace);
-      done(timedOut ? { code: -1, out: "", err: "git timed out" } : code === 0 ? { code: 0, out, err: "" } : { code: code ?? -1, out: "", err: err.trim().split("\n")[0]!.slice(0, 200) });
+      settled = true; clearTimeout(timer); clearTimeout(grace); signal?.removeEventListener("abort", onAbort);
+      done(stopped ? { code: -1, out: "", err: stopped } : code === 0 ? { code: 0, out, err: "" } : { code: code ?? -1, out: "", err: err.trim().split("\n")[0]!.slice(0, 200) });
     };
     child.stdout!.setEncoding("utf8").on("data", d => { out += d; });
     child.stderr!.setEncoding("utf8").on("data", d => { err += d; });
-    child.on("error", e => { if (!settled) { settled = true; clearTimeout(timer); done(gitFailure(e)); } });
-    child.on("exit", code => { grace = setTimeout(() => { killGroup(); child.stdout!.destroy(); child.stderr!.destroy(); finish(code); }, cleanupMs); });
+    child.on("error", e => { if (!settled) { settled = true; clearTimeout(timer); clearTimeout(grace); signal?.removeEventListener("abort", onAbort); done(gitFailure(e)); } });
+    child.on("exit", code => { exitCode = code; startGrace(); });
     child.on("close", code => finish(code));
   });
 }
@@ -116,13 +129,13 @@ export function runGit(clone: string, args: string[], timeoutMs: number, cleanup
 /** Every filesystem, git and clock access of sourceGet, so tests can count and steer them. */
 export type Probes = {
   realpath(path: string): string;
-  run(clone: string, args: string[], timeoutMs: number, cleanupMs: number): Promise<GitResult>;
+  run(clone: string, args: string[], timeoutMs: number, cleanupMs: number, signal?: AbortSignal): Promise<GitResult>;
   mtime(path: string): number | null;
   now(): number;
 };
 export const realProbes: Probes = {
   realpath: p => realpathSync(p),
-  run: (clone, args, timeoutMs, cleanupMs) => runGit(clone, args, timeoutMs, cleanupMs),
+  run: (clone, args, timeoutMs, cleanupMs, signal) => runGit(clone, args, timeoutMs, cleanupMs, signal),
   mtime: p => { try { return Math.round(statSync(p).mtimeMs); } catch { return null; } },
   now: () => Date.now(),
 };
@@ -154,6 +167,73 @@ async function withLock<T>(locks: Map<string, Promise<void>>, key: string, waitM
   try { return await fn(); } finally { free(); }
 }
 const LOCK_TIMEOUT = Symbol("lock timeout");
+
+type LsKind = "tip" | "missing" | "error" | "timeout" | "aborted";
+type LsSeen = { kind: LsKind; ms: number; tip?: string; err: string };
+type LsRemote = { tip: string } | { missing: true } | { fail: string };
+
+function classifyLs(g: GitResult, ref: string, ms: number): LsSeen {
+  if (g.code === 0) {
+    const tip = g.out.split("\n").map(l => l.split("\t")).find(([, name]) => name === ref)?.[0];
+    return tip ? { kind: "tip", ms, tip, err: "" } : { kind: "missing", ms, err: "" };
+  }
+  if (g.code === 2) return { kind: "missing", ms, err: "" };
+  const err = g.err || "exit " + g.code;
+  return { kind: g.code === -1 && g.err === "git aborted" ? "aborted" : g.code === -1 && g.err === "git timed out" ? "timeout" : "error", ms, err };
+}
+const lsVerdict = (x: LsSeen): LsRemote => x.kind === "tip" ? { tip: x.tip! } : x.kind === "missing" ? { missing: true } : { fail: x.err };
+const definitive = (x: LsSeen) => x.kind === "tip" || x.kind === "missing";
+
+/**
+ * The ls-remote step as a hedged read. Read A starts at once with the whole window `first`; the end of that window
+ * is fixed once, on the monotonic clock, so a step of the wall clock cannot move it. If A has not answered after
+ * `L.lsRemoteHedge`, read B starts with what is left of that fixed window (B is not started at 0 or less).
+ * The first definitive answer (the ref's sha, or the branch missing) wins and the other read is aborted and
+ * awaited: runGit settles an aborted read within its cleanup time, and the call returns only after that. An error
+ * while the other read still runs is not final: the other read decides, and when neither answers, an error text
+ * is reported before a timeout (it names the cause). A alone failing fast is final. Nothing, neither timer nor
+ * process, outlives the call.
+ */
+async function lsRemoteHedged(read: (limit: number, signal: AbortSignal) => Promise<GitResult>, ref: string, first: number, L: Limits): Promise<{ result: LsRemote; hedge: string | null }> {
+  const acA = new AbortController(), acB = new AbortController();
+  const cutoff = performance.now() + first;
+  let a: Promise<LsSeen> | undefined, b: Promise<LsSeen> | undefined, seenA: LsSeen | undefined, seenB: LsSeen | undefined, stagger: ReturnType<typeof setTimeout> | undefined, winner = "none";
+  const begin = (limit: number, ac: AbortController, keep: (x: LsSeen) => void) => {
+    const t = performance.now();
+    const p = (async () => classifyLs(await read(limit, ac.signal), ref, Math.round(performance.now() - t)))();
+    return p.then(x => { keep(x); return x; });
+  };
+  let result: LsRemote;
+  try {
+    a = begin(first, acA, x => { seenA = x; });
+    if (L.lsRemoteHedge >= first) return { result: lsVerdict(await a), hedge: null };
+    const wake = new Promise<"stagger">(r => { stagger = setTimeout(() => r("stagger"), L.lsRemoteHedge); });
+    const started = a;
+    const early = await Promise.race([started, wake]);
+    if (early !== "stagger") return { result: lsVerdict(early), hedge: null };
+    const limit = Math.floor(cutoff - performance.now());
+    if (limit <= 0) return { result: lsVerdict(await started), hedge: null };
+    const second = begin(limit, acB, x => { seenB = x; });
+    b = second;
+    const firstDone = await Promise.race([started.then(x => ({ who: "A", x, other: second })), second.then(x => ({ who: "B", x, other: started }))]);
+    if (definitive(firstDone.x)) { winner = firstDone.who; result = lsVerdict(firstDone.x); }
+    else {
+      const other = await firstDone.other, win = definitive(other) ? other : null;
+      if (win) { winner = firstDone.who === "A" ? "B" : "A"; result = lsVerdict(win); }
+      else result = lsVerdict(firstDone.x.kind === "error" ? firstDone.x : other.kind === "error" ? other : firstDone.x);
+    }
+  } finally {
+    clearTimeout(stagger);
+    acA.abort(); acB.abort();
+    // Await the stopped reads: runGit settles an aborted read within its cleanup time. The bound below only
+    // covers a probe that ignores the signal, so that one cannot hold the call forever.
+    let guard: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled([a, b]), new Promise(r => { guard = setTimeout(r, L.cleanup * 2 + 500); })]);
+    clearTimeout(guard);
+  }
+  const text = (x: LsSeen | undefined) => `${x ? x.ms : "?"}ms ${x?.kind ?? "aborted"}`;
+  return { result, hedge: `ls-remote hedged, A ${text(seenA)}, B ${text(seenB)}, winner ${winner}` };
+}
 
 /**
  * The resolved process source for launch material, strict: `fresh` only when HEAD is the origin tip read live
@@ -193,7 +273,14 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
     };
     const changedFiles = async () => (await must(["status", "--porcelain", "--untracked-files=no"])).split("\n").filter(Boolean).length;
 
+    // Set when a second ls-remote read was started; logged once the state of the call is known.
+    let hedged: string | undefined;
     const evaluate = async (): Promise<SourceResult> => {
+      hedged = undefined;
+      let outcome = "error";
+      try { const res = await probe(); outcome = res.state; return res; } finally { if (hedged) log(`source.get ${projectId}: ${hedged}, outcome ${outcome}`); }
+    };
+    const probe = async (): Promise<SourceResult> => {
       const inside = await git(["rev-parse", "--is-inside-work-tree"]);
       if (inside.code !== 0 || inside.out.trim() !== "true") return done("missing", `${clone} is not a git work tree`);
       r.clonePath = clone;
@@ -205,9 +292,12 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
       if ("wrong" in id) return done("wrong_branch", id.wrong);
       const changed = await changedFiles();
       if (changed) return done("dirty", `${changed} tracked file${changed === 1 ? "" : "s"} changed in ${clone}`);
-      const ls = await git(["ls-remote", "--exit-code", "origin", ref], L.lsRemote);
-      const tip = ls.code === 0 ? ls.out.split("\n").map(l => l.split("\t")).find(([, name]) => name === ref)?.[0] : undefined;
-      if (!tip) return done("unreachable", ls.code === 2 || ls.code === 0 ? `branch ${branch} does not exist on origin` : `git ls-remote origin failed: ${ls.err || "exit " + ls.code}`);
+      const lsArgs = ["ls-remote", "--exit-code", "origin", ref];
+      const ls = await lsRemoteHedged((limit, signal) => p.run(clone, lsArgs, limit, L.cleanup, signal), ref, budget(L.lsRemote), L);
+      if (ls.hedge) hedged = ls.hedge;
+      if ("missing" in ls.result) return done("unreachable", `branch ${branch} does not exist on origin`);
+      if ("fail" in ls.result) return done("unreachable", `git ls-remote origin failed: ${ls.result.fail}`);
+      const tip = ls.result.tip;
       r.originHead = tip;
       if (tip === head) return done("fresh", null);
       const short = tip.slice(0, 12);
