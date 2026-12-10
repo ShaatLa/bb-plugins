@@ -45,6 +45,26 @@ finish_use() {
     attempt=2
   done
 }
+# Wall-clock seconds, so a wrapper that slept or was stopped sees the real elapsed time. SLOTS_RUN_TEST_CLOCK names a file holding the time.
+now() { if [ -n "${SLOTS_RUN_TEST_CLOCK:-}" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; else date +%s; fi; }
+# bounded <deadline> <command...>: run a command (its stdin, stdout and stderr as the caller set them), killing it at that wall-clock time, in seconds
+# since the epoch (status 124). The deadline is absolute and is tested before the command is started: a wrapper that was stopped between the moment its
+# caller worked the deadline out and this call never starts the command late, and never gets more time than the caller meant.
+bounded() {
+  b_deadline=$1; shift
+  [ "$(now)" -lt "$b_deadline" ] || return 124
+  exec 3<&0
+  "$@" <&3 & b_pid=$!
+  exec 3<&-
+  while kill -0 "$b_pid" 2>/dev/null && [ "$(now)" -lt "$b_deadline" ]; do sleep "$interval"; done
+  if kill -0 "$b_pid" 2>/dev/null; then kill -TERM "$b_pid" 2>/dev/null; sleep "$interval"; kill -KILL "$b_pid" 2>/dev/null; wait "$b_pid" 2>/dev/null; return 124; fi
+  b_rc=0; wait "$b_pid" || b_rc=$?
+  # A wrapper that was stopped while the command finished sees it done after its limit: that counts as timed out, never as success.
+  [ "$b_rc" -ne 0 ] || [ "$(now)" -lt "$b_deadline" ] || return 124
+  return "$b_rc"
+}
+# bounded_for <seconds> <command...>: bounded, for work that has no deadline of its own, counted from now.
+bounded_for() { bf_secs=$1; shift; bounded $(($(now) + bf_secs)) "$@"; }
 # Closed codes of the phase that failed before the command started; the RUNNER marker and `done --setup-step` use the same list.
 SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd input-stage'
 # setup_marker <line>: true for this run's setup-failed marker. Sets setup_step to its code, or empty for an old or unrecognized form.
@@ -60,17 +80,191 @@ setup_marker() {
 }
 # Perl for the other machine, one script with several modes. It travels as an argument, so it holds no single quote.
 PL='
-use strict; use warnings; use Digest::SHA; use Fcntl qw(:flock);
+use strict; use warnings; use Digest::SHA; use Cwd (); use Fcntl qw(:flock :DEFAULT F_SETFD);
+# take_lock <legacy lock directory>: removes the lock directory of a runner of this version that died. Called with the flock held, so no such
+# runner is alive. Only a real directory (never a link) holding nothing but a plain marker file goes, and the contents are checked before the marker
+# is touched. Returns 0: removed; 1: left as it was (no marker: the lock of an older runner; or more than the marker in it); 3: not a real
+# directory, or a marker that is not a plain file. A removal that fails after the marker went puts the marker back.
+sub take_lock {
+  my ($lk) = @_;
+  my @d = lstat($lk);
+  return 3 unless @d && -d _ && !-l _;
+  my @m = lstat("$lk/flock-owner");
+  return 1 unless @m;
+  return 3 unless -f _ && !-l _;
+  opendir(my $dh, $lk) or return 1;
+  my @e = grep { $_ ne "." && $_ ne ".." } readdir $dh; closedir $dh;
+  return 1 unless @e == 1 && $e[0] eq "flock-owner";
+  unlink "$lk/flock-owner" or return 1;
+  unless (rmdir $lk) { if (sysopen(my $o, "$lk/flock-owner", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)) { close $o } return 1 }
+  return 0;
+}
+# norm_path <path>: the absolute path without empty or . components, or undef when it is relative or has a .. component. Every check of a
+# managed folder is made on this form, so a trailing slash or a doubled one never changes what the check sees (a link followed by a slash is
+# the folder it points to, not the link).
+sub norm_path {
+  my ($p) = @_;
+  return undef unless defined $p && $p =~ m{\A/};
+  my @n;
+  for my $c (split m{/+}, $p) { next if $c eq "" || $c eq "."; return undef if $c eq ".."; push @n, $c }
+  return undef unless @n;
+  return "/" . join("/", @n);
+}
+# trusted_prefix <normalized path> <1 to accept the temp directories>: the longest of $HOME and, when asked, /tmp, /var/tmp and $TMPDIR that the path
+# starts with (on a component boundary), or undef. Those are the only places where a link may stand in the path, because the platform or the owner
+# put it there (for example /tmp for /private/tmp); everything below them is ours.
+sub trusted_prefix {
+  my ($q, $alias) = @_;
+  my @c; my $h = norm_path($ENV{HOME}); push @c, $h if defined $h;
+  if ($alias) { push @c, "/tmp", "/var/tmp"; my $t = norm_path($ENV{TMPDIR}); push @c, $t if defined $t }
+  my $best;
+  for my $c (@c) { next unless $q eq $c || index($q, "$c/") == 0; $best = $c if !defined $best || length($c) > length($best) }
+  return $best;
+}
+# checked_path <path> <1 to accept the temp directories> <1 when the path may be missing or end in a file>: the real path of a managed folder, or
+# undef. Every component below the trusted prefix (or below / when there is none) is looked at with lstat and must be a real directory, never a
+# link: checking only the last component would let a link further up carry every later step out of the managed tree. A missing tail is accepted
+# only when asked, and then the result is just the path that was checked.
+sub checked_path {
+  my ($p, $alias, $loose) = @_;
+  my $q = norm_path($p); return undef unless defined $q;
+  my $pre = trusted_prefix($q, $alias);
+  my ($cur, $rest);
+  if (defined $pre) {
+    $cur = Cwd::abs_path($pre); return undef unless defined $cur;
+    my @s = lstat($cur); return undef unless @s && -d _ && !-l _;
+    $rest = substr($q, length($pre));
+  } else { $cur = ""; $rest = $q }
+  my @parts = grep { length } split m{/}, $rest;
+  for my $i (0 .. $#parts) {
+    my $next = "$cur/$parts[$i]";
+    my @s = lstat($next);
+    unless (@s) { return $loose ? "$next/" . join("/", @parts[$i + 1 .. $#parts]) : undef }
+    return undef if -l _;
+    return undef unless -d _ || ($loose && $i == $#parts);
+    $cur = $next;
+  }
+  return $cur eq "" ? undef : $cur;
+}
+# managed_root <path> <1 to accept the temp directories>: the real directory a fixed managed folder stands for, or undef.
+sub managed_root { my ($p, $alias) = @_; return checked_path($p, $alias, 0) }
+# list_dir <verified directory>: its entries, only when the directory opened is the one at that path (never a link put there since the check).
+sub list_dir {
+  my ($p) = @_;
+  my @a = lstat($p); return () unless @a && -d _ && !-l _;
+  opendir(my $d, $p) or return ();
+  my @b = stat($d);
+  unless (@b && $a[0] == $b[0] && $a[1] == $b[1]) { closedir $d; return () }
+  my @n = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d; return @n;
+}
 my $mode = shift @ARGV;
 if ($mode eq "lock") {
   my $n = @ARGV ? $ARGV[0] : 9;
   open(my $f, ">&=", $n) or do { print STDERR "fd $n: $!\n"; exit 1 };
   flock($f, LOCK_EX) or do { print STDERR "flock: $!\n"; exit 1 };
   # With a path (the input lock): it must still be the file at that path, and a cleaner fence in it (exit 3) means the copy was already removed.
+  # A third argument plain (the mirror lock) skips the fence check: that file is always empty.
   if (defined $ARGV[1]) {
     my @a = stat($f); my @b = lstat($ARGV[1]);
     unless (@a && @b && !-l _ && -f _ && $a[0] == $b[0] && $a[1] == $b[1]) { print STDERR "the lock file was replaced\n"; exit 1 }
-    exit 3 if $a[7] > 0;
+    exit 3 if $a[7] > 0 && !(defined $ARGV[2] && $ARGV[2] eq "plain");
+  }
+  exit 0;
+}
+if ($mode eq "nolink") {
+  # nolink <path> [1 to accept the temp directories]: exit 0 when no existing component of the path is a link (a missing tail is fine), 1 otherwise.
+  exit(defined(checked_path($ARGV[0], $ARGV[1] ? 1 : 0, 1)) ? 0 : 1);
+}
+if ($mode eq "takeover") {
+  # takeover <legacy lock directory>: see take_lock; the exit code is its result.
+  exit take_lock($ARGV[0]);
+}
+if ($mode eq "reap") {
+  # reap <work folder> <own key> <1 to reap other keys too>: drops the expired unreturned markers of this key and, for every other checkout key
+  # whose mirror (or the metadata left from a cut-short removal) is 8 days old, removes it. A key is touched only under the same
+  # non-blocking flock as the runner and its legacy directory lock, held until the end of the removal; an active, ambiguous or
+  # unreturned key is skipped without waiting.
+  my ($base, $own, $others) = @ARGV;
+  # The work folder must be a real directory; a link there means nothing here is ours to remove.
+  $base = managed_root($base, 0); exit 0 unless defined $base;
+  my $now = time; my $age = 8 * 86400;
+  my $old = sub { my @s = lstat($_[0]); return (@s && $now - $s[9] >= $age) ? 1 : 0 };
+  my $isdir = sub { return (-d $_[0] && !-l $_[0]) ? 1 : 0 };
+  my $names = sub { return list_dir($base) };
+  my $marks = sub { my $k = $_[0]; return grep { /\A\Q$k\E\.unreturned\.[a-z0-9]+\z/ } $names->() };
+  for my $mk ($marks->($own)) { unlink "$base/$mk" if $old->("$base/$mk") }
+  exit 0 unless $others;
+  my @art = qw(hash manifest snap tgz new new.raw);
+  my %keys;
+  for my $n ($names->()) { $keys{$1} = 1 if $n =~ /\A([0-9a-f]{16}(?:-git)?)(?:\.(?:hash|manifest|snap|tgz|new|new\.raw|unreturned\.[a-z0-9]+))?\z/ }
+  for my $key (sort keys %keys) {
+    next if $key eq $own;
+    my $dir = "$base/$key";
+    # What may go now, in removal order; empty when the key is active-looking, unreturned or not old enough.
+    my $plan = sub {
+      return () if grep { !$old->("$base/$_") } $marks->($key);
+      my @dead = map { "$base/$_" } $marks->($key);
+      my @side = map { "$dir.$_" } grep { -e "$dir.$_" || -l "$dir.$_" } @art;
+      if ($isdir->($dir)) {
+        return () unless $old->($dir);
+        return ((grep { /\.(?:hash|manifest)$/ } @side), $dir, (grep { !/\.(?:hash|manifest)$/ } @side), @dead);
+      }
+      return () if -e $dir || -l $dir;
+      return ((grep { $old->($_) } @side), @dead);
+    };
+    my @first = $plan->(); next unless @first;
+    # The lock file is opened without following a link and must be the very file at its path; the lock stays on the open file, which the
+    # removal below inherits (close-on-exec off), so it is held until the removal ends even if this process is killed first.
+    # O_NONBLOCK: a pipe or device put at the path must never hold this scan; it is refused after the open, by what the open file is.
+    sysopen(my $f, "$dir.flock", O_WRONLY | O_CREAT | O_APPEND | O_NOFOLLOW | O_NONBLOCK) or next;
+    my @fs = stat($f); next unless @fs && -f _;
+    my @fl = lstat("$dir.flock");
+    next unless @fl && -f _ && !-l _ && $fs[0] == $fl[0] && $fs[1] == $fl[1];
+    fcntl($f, F_SETFD, 0);
+    flock($f, LOCK_EX | LOCK_NB) or next;
+    my $lk = "$dir.lock";
+    unless (mkdir $lk) {
+      # Only the lock directory of a dead runner of this version (a real directory with just the marker) is taken over.
+      next unless take_lock($lk) == 0;
+      mkdir $lk or next;
+    }
+    if (sysopen(my $o, "$lk/flock-owner", O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW)) { close $o }
+    for my $p ($plan->()) { if ($p eq $dir) { system("rm", "-rf", "--", $dir) } else { unlink $p } }
+    unlink "$lk/flock-owner"; rmdir $lk;
+  }
+  exit 0;
+}
+if ($mode eq "sweep") {
+  # sweep <transfer folder> <returns folder> <current attempt>: removes sets nobody can still be using. A set is old by its newest
+  # entry, measured again just before it goes. Only managed names that are real folders (or, for the old protocol, plain files) match.
+  my ($ud, $rd, $cur) = @ARGV;
+  # Each fixed folder must be a real directory (the temp directory may be an alias); a link or a missing folder is left alone, and every
+  # path below is built from the resolved folder.
+  $ud = managed_root($ud, 1); $rd = managed_root($rd, 0);
+  my $now = time;
+  my $newest; $newest = sub {
+    my @s = lstat($_[0]); return 0 unless @s;
+    my $n = $s[9];
+    if (-d _ && !-l _ && opendir(my $d, $_[0])) {
+      my @e = grep { $_ ne "." && $_ ne ".." } readdir $d; closedir $d;
+      for my $e (@e) { my $c = $newest->("$_[0]/$e"); $n = $c if $c > $n }
+    }
+    return $n;
+  };
+  my $list = sub { return defined $_[0] ? list_dir($_[0]) : () };
+  my $drop = sub { my ($p, $ttl) = @_; return unless -d $p && !-l $p; return if $now - $newest->($p) < $ttl; return if $now - $newest->($p) < $ttl; system("rm", "-rf", "--", $p) };
+  # Terminal ids are 10 characters of the alphabet the wrapper draws from; nothing else matches.
+  my $tid = "term_[2-9a-kmnp-z]{10}";
+  for my $e ($list->($ud)) { $drop->("$ud/$e", 2 * 86400) if $e =~ /\Abb-slots-u-$tid\z/ && $e ne "bb-slots-u-$cur" }
+  for my $e ($list->($rd)) { $drop->("$rd/$e", 8 * 86400) if $e =~ /\A$tid\z/ && $e ne $cur }
+  # The names of the old protocol: bb-slots-<id>.b64.part.<n>, .in.b64 and the .ret.* files of the result (meta, del, numbered parts, and what
+  # an interrupted pack leaves: info, list, delraw, tar, tgz, p.<letters>).
+  my %set;
+  for my $e ($list->($ud)) { push @{$set{$1}}, "$ud/$e" if $e =~ /\Abb-slots-($tid)\.(?:b64\.part\.[0-9]+|in\.b64|ret\.(?:meta|meta\.tmp|del|delraw|info|list|tar|tgz|[0-9]+|p\.[a-z]+))\z/ && -f "$ud/$e" && !-l "$ud/$e" }
+  for my $id (sort keys %set) {
+    my $young = sub { return scalar grep { my @s = lstat($_); @s && $now - $s[9] < 8 * 86400 } @{$set{$id}} };
+    next if $young->() || $young->();
+    unlink @{$set{$id}};
   }
   exit 0;
 }
@@ -197,7 +391,7 @@ if ($mode eq "diff") {
     open(my $d, ">", "$ret.delraw") or die "$ret.delraw: $!\n"; binmode $d; print $d $dl; close $d or die;
   }
   open(my $n, ">", "$ret.info") or die "$ret.info: $!\n";
-  print $n "status=$status\ncount=" . scalar(@chg) . "\nbytes=$bytes\ndirty=$dirty\n"; close $n or die;
+  print $n "status=$status\ncount=" . scalar(@chg) . "\nbytes=$bytes\ndelcount=" . scalar(@del) . "\ndelbytes=" . length($dl) . "\ndirty=$dirty\n"; close $n or die;
   exit 0;
 }
 # The carried inputs: a complete walk (hidden files, empty folders and links included) and a per-entry record, so a change of any kind shows.
@@ -255,24 +449,44 @@ RUNNER='
 key=$1 rel=$2 hash=$3 upload=$4 nonce=$5 retmax=$6 pl=$7 gitmode=$8 upload_parts=$9 reg=${10}; shift 10
 # A carried input copy: the use it belongs to, its lease, the placeholder the arguments use for its folder, and its uploaded archive. All empty without --input.
 iuse=$1 ilease=$2 itoken=$3 ifile=$4; shift 4
-base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key ret=${upload%.b64}.ret
+# The id of this attempt, 1 to skip the sweeps of leftovers from other sessions, the upload age limit in minutes, and the absolute time
+# (seconds since the epoch) after which this attempt may not start any more.
+attempt=$1 nosweep=$2 upmin=$3 updead=$4; shift 4
+base=$HOME/.bb-slots/work m=$HOME/.bb-slots/work/$key updir=${upload%/*}
+# The result files of this attempt live in their own folder, kept 8 days; the wrapper removes it once everything is applied.
+retdir=$HOME/.bb-slots/returns/$attempt ret=$HOME/.bb-slots/returns/$attempt/ret
+mark=$m.unreturned.$nonce
 perl=/usr/bin/perl; [ -x "$perl" ] || perl=$(command -v perl)
-legacy=
+# legacy: this run holds the directory lock and removes it on exit. prep: this run began changing the mirror (its Git metadata and the sidecars
+# of the unpack), and only then are those its own to remove: a run that ended before that, for example on an expired budget, leaves a mirror
+# it never prepared exactly as it found it.
+legacy= prep=
+# upload_ok: the upload path was validated, so this run may remove what it names. ifile_ok: the same for the input upload. made_ret: this run created
+# its result folder. Nothing is removed by a path that was not validated, and nothing is removed that this run did not make or was not handed.
+upload_ok= ifile_ok= made_ret=
 # The phase now running; the setup-failed marker names it. Empty means unknown.
 setup_step=mirror-init
 cleanup_mirror() {
   [ -n "$legacy" ] || return
-  if [ -n "$gitmode" ]; then rm -rf "$m/.git"; fi
+  if [ -n "$prep" ] && [ -n "$gitmode" ]; then rm -rf "$m/.git"; fi
   rm -f "$m.lock/flock-owner"; rmdir "$m.lock" 2>/dev/null
 }
 trap cleanup_mirror EXIT
 remove_upload() {
+  [ -n "$upload_ok" ] || return 0
   if [ -n "$gitmode" ]; then rm -f "$upload".part.*; else rm -f "$upload"; fi
+}
+# The whole transfer folder of this attempt (managed name only).
+drop_updir() {
+  [ -n "$upload_ok" ] || return 0
+  case $updir in */bb-slots-u-"$attempt") rm -rf "$updir" ;; esac
 }
 fail() {
   remove_upload
-  [ -z "$ifile" ] || rm -f "$ifile"
-  if [ -n "$legacy" ]; then rm -f "$m.tgz" "$m.new.raw"; fi
+  [ -z "$ifile" ] || [ -z "$ifile_ok" ] || rm -f "$ifile"
+  drop_updir
+  [ -z "$made_ret" ] || rmdir "$retdir" 2>/dev/null
+  if [ -n "$prep" ]; then rm -f "$m.tgz" "$m.new.raw"; fi
   echo "slots-run: $1" >&2; echo "slots-run setup-failed $nonce${setup_step:+ $setup_step}"; exit 69
 }
 decode_upload() {
@@ -282,26 +496,106 @@ decode_upload() {
     part=$((part + 1))
   done
 }
-mkdir -p "$m" || fail "cannot create $m"
+case $attempt in term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]) ;; *) fail "invalid attempt id" ;; esac
+# The mirror key is 16 hexadecimal digits, with -git after them for a Git snapshot.
+kd=${key%-git}
+case ${kd:-x} in *[!0-9a-f]*) fail "invalid mirror key" ;; esac
+[ "${#kd}" -eq 16 ] || fail "invalid mirror key"
+case ${updead:-x} in *[!0-9]*) fail "invalid transfer deadline" ;; esac
+# The folder of a relative path never leaves the mirror.
+case /$rel/ in */../*) fail "invalid relative path" ;; esac
+# Nothing is removed by an upload path until it has passed every check: absolute, without . or .. components, named for this attempt and the
+# file the wrapper writes, and with no link anywhere in the path below the platform temp directory or the home folder.
+case $upload in /*) ;; *) fail "invalid upload path" ;; esac
+case /$upload/ in */../*|*/./*) fail "invalid upload path" ;; esac
+case $updir in */bb-slots-u-"$attempt") ;; *) fail "invalid upload path" ;; esac
+[ "$upload" = "$updir/upload.b64" ] || fail "invalid upload path"
+"$perl" -e "$pl" nolink "$updir" 1 || fail "the transfer folder $updir is or goes through a link"
+upload_ok=1
+case $ifile in "") ;; "$updir"/*) case /$ifile/ in */../*|*/./*) fail "invalid input upload path" ;; esac; ifile_ok=1 ;; *) fail "invalid input upload path" ;; esac
+# The clock of this machine, in seconds. SLOTS_RUN_TEST_CLOCK names a file holding the time, as in the wrapper.
+rnow() { if [ -n "${SLOTS_RUN_TEST_CLOCK:-}" ]; then cat "$SLOTS_RUN_TEST_CLOCK"; else date +%s; fi; }
+# The transfer budget is absolute: nothing on this machine changes after it, however long the wrapper was stopped or the locks were waited for.
+expired() { [ "$(rnow)" -ge "$updead" ]; }
+# The upload must be complete (the control file is written last) and no part older than the wrapper allows.
+setup_step=upload
+[ -f "$updir/ready" ] || fail "the upload to this machine is not complete"
+if [ -n "$gitmode" ]; then
+  part=1
+  while [ "$part" -le "$upload_parts" ]; do [ -f "$upload.part.$part" ] || fail "an upload part is missing on this machine"; part=$((part + 1)); done
+else
+  [ -f "$upload" ] || fail "the upload is missing on this machine"
+fi
+[ -z "$(find "$updir" -type f -mmin +"$upmin" 2>/dev/null)" ] || fail "the upload on this machine is older than $upmin minutes"
+! expired || fail "the transfer budget of this attempt ended before it started here"
+setup_step=mirror-init
+# Nothing below ~/.bb-slots is reached through a link, and nothing is created before every path this run will use has been checked: the folder of
+# results of this attempt and the work folder, each with every component of its path.
+"$perl" -e "$pl" nolink "$retdir" || fail "the results folder $HOME/.bb-slots/returns is or goes through a link"
+"$perl" -e "$pl" nolink "$base" || fail "the work folder $base is or goes through a link"
+# Only a folder this run made is removed again when it fails.
+if [ ! -e "$retdir" ]; then (umask 077; mkdir -p "$retdir") || fail "cannot create $retdir"; made_ret=1; fi
+[ -d "$retdir" ] || fail "cannot use $retdir"
+mkdir -p "$base" || fail "cannot create $base"
 # A kernel lock on fd 9 serializes runs on this mirror. It is dropped when this shell exits, whatever the cause.
 # A failed redirection of `exec` would end this shell without a marker, so probe the file in a subshell first.
+# Neither lock path is ever followed through a link: a link there refuses the run, and the file that was opened must be the one at the path.
+[ ! -L "$m.flock" ] || fail "the mirror lock file $m.flock is a link"
+[ ! -e "$m.flock" ] || [ -f "$m.flock" ] || fail "the mirror lock file $m.flock is not a regular file"
 ( : >>"$m.flock" ) 2>/dev/null || fail "could not open the mirror lock file $m.flock"
 exec 9>>"$m.flock"
-"$perl" -e "$pl" lock || fail "could not lock the mirror $m (is perl installed?)"
+"$perl" -e "$pl" lock 9 "$m.flock" plain || fail "could not lock the mirror $m (is perl installed?)"
 # Runners of older versions know only this directory lock. Hold it too, so they never refresh the mirror under this run.
 n=0
 while ! mkdir "$m.lock" 2>/dev/null; do
-  # A lock with this marker belongs to a runner of this version that died; we hold the flock, so no such runner is alive.
-  if [ -e "$m.lock/flock-owner" ]; then rm -f "$m.lock/flock-owner"; rmdir "$m.lock" 2>/dev/null || sleep 1; continue; fi
+  # A real directory with this marker belongs to a runner of this version that died; we hold the flock, so no such runner is alive.
+  "$perl" -e "$pl" takeover "$m.lock"
+  case $? in
+    0) continue ;;
+    3) fail "the mirror lock $m.lock is not a plain lock directory; remove it if no run is active" ;;
+  esac
   n=$((n + 1))
   [ "$n" -lt 600 ] || fail "mirror $m is locked; remove $m.lock if no run is active"
   sleep 1
 done
 : >"$m.lock/flock-owner"; legacy=1
+# The mirror is created only under both locks, so a cleaner never finds a half-made one it may remove. A budget that ended while waiting
+# for the locks ends the attempt before the first change here.
+! expired || fail "the transfer budget of this attempt ended while waiting for the mirror"
+# A run from this worktree whose files may not have come back. When its result folder holds them (a packed result) this run only says where
+# they are; when they exist only in the mirror (a result over the limit, a failed pack, a run that never wrote its summary) the mirror is
+# not refreshed until the owner has recovered them and removed the marker, so this run is refused here, before anything is changed, and
+# the wrapper runs the command locally.
+for u in "$m".unreturned.*; do
+  [ -f "$u" ] || continue
+  if [ -n "$(find "$u" -maxdepth 0 -mtime +7 2>/dev/null)" ]; then rm -f "$u"; continue; fi
+  ua=$(sed -n "s/^attempt=//p" "$u")
+  ustate=missing
+  case $ua in
+    term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
+      ur=$HOME/.bb-slots/returns/$ua/ret
+      ustate=$(sed -n "s/^status=//p" "$ur.meta" 2>/dev/null); up=$(sed -n "s/^parts=//p" "$ur.meta" 2>/dev/null); ud=$(sed -n "s/^del=//p" "$ur.meta" 2>/dev/null)
+      case $ustate in
+        none) ;;
+        packed)
+          case ${up:-x} in *[!0-9]*) ustate=unreadable ;; *)
+            i=1; while [ "$i" -le "$up" ]; do [ -f "$ur.$i" ] || ustate=incomplete; i=$((i + 1)); done
+            [ "$ud" != 1 ] || [ -f "$ur.del" ] || ustate=incomplete ;; esac ;;
+        *) ustate=${ustate:-missing} ;;
+      esac ;;
+  esac
+  case $ustate in
+    none|packed) ;;
+    *) fail "an earlier run from this worktree on this machine left files that exist only in the mirror $m (its result: $ustate); this run does not refresh the mirror over them. Copy out what you need, remove $u, and run again" ;;
+  esac
+  echo "slots-run: an earlier run from this worktree on this machine did not confirm that its files came back; they may be in $(sed -n "s/^returns=//p" "$u") or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
+done
+mkdir -p "$m" || fail "cannot create $m"
 trap "fail \"stopped while preparing the mirror\"" HUP INT TERM
 # An unchanged worktree is not unpacked again.
 if [ -n "$gitmode" ] || [ "$(cat "$m.hash" 2>/dev/null)" != "$hash" ] || [ ! -f "$m.manifest" ]; then
   setup_step=mirror-unpack
+  prep=1
   rm -f "$m.hash"
   if [ -n "$gitmode" ]; then
     rm -rf "$m/.git" || fail "could not reset Git metadata"
@@ -340,8 +634,10 @@ trap - HUP INT TERM
 setup_step=mirror-index
 if [ -z "$gitmode" ]; then remove_upload; fi
 touch "$m"
-find "$base" -mindepth 1 -maxdepth 1 -mtime +7 ! -name "*.flock" ! -name "*.lock" ! -name "$key*" -exec rm -rf {} + 2>/dev/null
-find "$(dirname "$upload")" -maxdepth 1 \( -name "bb-slots-*.ret.*" -o -name "bb-slots-*.b64.part.*" -o -name "bb-slots-*.in.b64" \) -mtime +1 -exec rm -rf {} + 2>/dev/null
+# Sweeps of leftovers from other sessions; --no-sweep skips them (the parts and results of this attempt are removed regardless).
+others=1; [ -z "$nosweep" ] || others=
+"$perl" -e "$pl" reap "$base" "$key" "$others" >/dev/null 2>&1
+[ -n "$nosweep" ] || "$perl" -e "$pl" sweep "${updir%/*}" "$HOME/.bb-slots/returns" "$attempt" >/dev/null 2>&1
 "$perl" -e "$pl" clean "$m" "$m.manifest" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
 setup_step=git-verify
 if [ -n "$gitmode" ]; then
@@ -392,8 +688,17 @@ if [ -n "$iuse" ]; then
     set -- "$@" "$a"; n=$((n - 1))
   done
 fi
+# Nothing in the transfer folder is needed any more (the input archive was removed after it was unpacked).
+drop_updir
 setup_step=remote-cwd
 mkdir -p "$m/$rel" && cd "$m/$rel" || { echo "slots-run setup-failed $nonce $setup_step"; exit 69; }
+setup_step=
+# From here the files the command writes exist only here until the wrapper confirms they were applied: the marker protects the mirror from
+# the cleaner for 8 days from its last stamp (the end of this run), the wrapper removes it when the return is complete.
+# The marker is the protection of those files: no marker, no command.
+setup_step=mirror-init
+! expired || fail "the transfer budget of this attempt ended before the command could start"
+{ [ ! -L "$mark" ] && printf "attempt=%s\nreturns=%s\n" "$attempt" "$retdir" >"$mark"; } 2>/dev/null || { rm -f "$mark"; fail "could not record the unreturned marker $mark"; }
 setup_step=
 # The mirror may stop matching its hash while the command runs; the hash comes back only if no uploaded file changed.
 rm -f "$m.hash"
@@ -413,10 +718,11 @@ if [ -n "$iuse" ]; then
   input=$("$perl" -e "$pl" icheck "$istage/in" "$istage/manifest" 2>/dev/null) || input=unknown
   case $input in same|changed|unknown) ;; *) input=unknown ;; esac
 fi
-status=failed count=0 bytes=0 parts=0 dirty=1 del=0
+status=failed count=0 bytes=0 parts=0 dirty=1 del=0 delcount=0 delbytes=0
 if "$perl" -e "$pl" diff "$m" "$m.snap" "$ret" "$retmax" 2>/dev/null; then
   status=$(sed -n "s/^status=//p" "$ret.info"); count=$(sed -n "s/^count=//p" "$ret.info")
   bytes=$(sed -n "s/^bytes=//p" "$ret.info"); dirty=$(sed -n "s/^dirty=//p" "$ret.info")
+  delcount=$(sed -n "s/^delcount=//p" "$ret.info"); delbytes=$(sed -n "s/^delbytes=//p" "$ret.info")
   if [ "$status" = changed ]; then
     status=failed
     # The deletion list travels as its own file, outside the path space of the archive, so no worktree file can collide with it.
@@ -434,8 +740,9 @@ if "$perl" -e "$pl" diff "$m" "$m.snap" "$ret" "$retmax" 2>/dev/null; then
   fi
 fi
 rm -rf "$ret.info" "$ret.list" "$ret.delraw" "$ret.tar" "$ret.tgz" "$ret".p.*
-printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\ninput=%s\n" "$nonce" "$status" "$count" "$bytes" "$parts" "$del" "$input" >"$ret.meta.tmp" && mv "$ret.meta.tmp" "$ret.meta"
+printf "nonce=%s\nstatus=%s\ncount=%s\nbytes=%s\nparts=%s\ndel=%s\ndelcount=%s\ndelbytes=%s\ninput=%s\nended=%s\n" "$nonce" "$status" "$count" "$bytes" "$parts" "$del" "$delcount" "$delbytes" "$input" "$(rnow)" >"$ret.meta.tmp" && mv "$ret.meta.tmp" "$ret.meta"
 [ "$dirty" = 0 ] && printf %s "$hash" >"$m.hash"
+touch "$mark"
 exit "$rc"
 '
 # BB Terminal rejects an argument over 10000 characters and a command over 256 elements, and RUNNER and PL together are longer than one argument.
@@ -935,7 +1242,7 @@ if(bad.length){
 # Local side: check the returned archive completely, then apply it without overwriting anything changed here during the run.
 APPLY_JS='
 const fs=require("fs"),cr=require("crypto"),zlib=require("zlib"),cp=require("child_process"),path=require("path");
-const [rootArg,baseF,filesF,delF,countS,bytesS,machine,mirror,...parts]=process.argv.slice(1);
+const [rootArg,baseF,filesF,delF,countS,bytesS,delCountS,delBytesS,machine,mirror,...parts]=process.argv.slice(1);
 const clean=s=>String(s).replace(/[\u0000-\u001f\u007f]/g,"?");
 const list=a=>(a.length>20?a.slice(0,20).map(clean).join(", ")+" and "+(a.length-20)+" more":a.map(clean).join(", "));
 const bad=m=>{console.error("slots-run: rejected the files from "+machine+": "+m+"; nothing was written");process.exit(3)};
@@ -943,7 +1250,8 @@ const root=fs.realpathSync(rootArg);
 const base=new Map(Object.entries(JSON.parse(fs.readFileSync(baseF,"utf8"))));
 // Only files that were uploaded can be deleted by the other machine; the baseline also lists ignored files, so it cannot vouch for a deletion.
 const uploaded=new Set(fs.readFileSync(filesF,"utf8").split("\n").filter(Boolean));
-const count=Number(countS),bytes=Number(bytesS);
+const count=Number(countS),bytes=Number(bytesS),delCount=Number(delCountS),delBytes=Number(delBytesS);
+for(const n of [count,bytes,delCount,delBytes])if(!Number.isSafeInteger(n)||n<0)bad("the announced counts are unreadable");
 let buf;
 try{buf=!parts.length?Buffer.alloc(0):zlib.gunzipSync(Buffer.concat(parts.map(f=>Buffer.from(fs.readFileSync(f,"latin1"),"base64"))),{maxOutputLength:bytes+(count+1)*8192+20480})}catch(e){bad("unreadable archive ("+e.message+")")}
 const str=(b,s,l)=>{let e=s;while(e<s+l&&b[e]!==0)e++;return b.toString("utf8",s,e)};
@@ -977,9 +1285,13 @@ while(off+512<=buf.length){
   if(type==="0")total+=size;
   entries.set(name,type==="2"?{kind:"l",link}:{kind:"f",data,mode:mode&0o777});
 }
-deleted=Buffer.from(fs.readFileSync(delF,"latin1"),"base64").toString("utf8").split("\0").filter(Boolean);
-if(entries.size>count)bad("more entries than announced");
-if(total>bytes)bad("more data than announced");
+const delBuf=Buffer.from(fs.readFileSync(delF,"latin1"),"base64");
+deleted=delBuf.toString("utf8").split("\0").filter(Boolean);
+// What came back must be exactly what the runner announced, entry for entry and byte for byte, before the first write: a record that was cut short
+// would otherwise apply what it still holds and be reported as complete.
+if(entries.size!==count)bad(entries.size>count?"more entries than announced":"fewer entries than announced");
+if(total!==bytes-delBytes)bad(total>bytes-delBytes?"more data than announced":"less data than announced");
+if(delBuf.length!==delBytes||deleted.length!==delCount||(delBuf.length&&delBuf[delBuf.length-1]!==0))bad("the deletion record does not match what was announced");
 for(const p of deleted){if(!okPath(p)||entries.has(p))bad("unsafe deleted path "+clean(p));if(!uploaded.has(p))bad("deleted path was never uploaded: "+clean(p))}
 for(const p of entries.keys()){const segs=p.split("/");for(let i=1;i<segs.length;i++)if(entries.has(segs.slice(0,i).join("/")))bad("entry below another entry: "+clean(p))}
 const hashOf=p=>{const h=cr.createHash("sha256"),fd=fs.openSync(p,"r"),b=Buffer.alloc(1<<20);try{for(let n;(n=fs.readSync(fd,b,0,b.length,null))>0;)h.update(b.subarray(0,n))}finally{fs.closeSync(fd)}return h.digest("hex")};
@@ -1057,6 +1369,16 @@ function install(rel,abs,e){
     if(moved)restore(rel,abs,aside);
   }
 }
+// The return budget is absolute: a wrapper that was stopped after its last check still writes nothing here once it ended.
+const deadline=Number(process.env.SLOTS_RUN_APPLY_DEADLINE||0);
+if(deadline>0){
+  let t;try{t=process.env.SLOTS_RUN_TEST_CLOCK?Number(fs.readFileSync(process.env.SLOTS_RUN_TEST_CLOCK,"utf8")):Math.floor(Date.now()/1000)}catch{t=deadline}
+  if(!(t<deadline)){
+    console.error("slots-run: the return window ended before the files from "+machine+" could be applied; nothing was written here, and they stay in "+mirror+" there (kept 8 days)");
+    if(process.env.SLOTS_RUN_APPLY_RESULT){try{fs.writeFileSync(process.env.SLOTS_RUN_APPLY_RESULT,"late")}catch{}}
+    process.exit(0);
+  }
+}
 for(const [rel,e] of entries){
   const abs=path.join(root,rel);
   try{
@@ -1095,58 +1417,126 @@ for(const rel of deleted){
 const out=[];
 if(written.length)out.push("brought back "+written.length+" file"+(written.length===1?"":"s")+" from "+machine);
 if(kept.length)out.push("kept your local version of: "+list(kept));
-// Outputs that could not be written here are still in the mirror on the other machine until the next run from this worktree cleans it.
-if(skipped.length)out.push("not applied: "+list(skipped)+" (the new content stays on "+machine+" in "+mirror+" until the next run from this worktree)");
+// Outputs that could not be written here stay in the returned set on the other machine, which it keeps for 8 days.
+if(skipped.length)out.push("not applied: "+list(skipped)+" (the new content stays on "+machine+" in "+mirror+" for 8 days)");
 if(skippedDel.length)out.push("not applied: "+list(skippedDel)+" (deletion not done here)");
 if(trashed.length)out.push("moved to Trash: "+list(trashed));
 if(saved.length)out.push("your changed copy was left beside the original of: "+list(saved));
 if(out.length)console.error("slots-run: "+out.join("; "));
+// The machine-readable answer the wrapper needs before it lets the other machine drop the result files: everything was applied.
+// Complete only when every announced entry and every announced deletion was done here.
+const whole=!kept.length&&!skipped.length&&!skippedDel.length&&written.length===entries.size&&trashed.length===deleted.length;
+if(process.env.SLOTS_RUN_APPLY_RESULT){try{fs.writeFileSync(process.env.SLOTS_RUN_APPLY_RESULT,whole?"complete":"partial")}catch{}}
 '
+# An interrupted wrapper stops reading and applying and leaves everything on the other machine, in every placement.
 return_interrupted() {
-  if [ -n "$target_host" ] && [ -n "$interrupted" ]; then
-    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2
+  if [ -n "$interrupted" ]; then
+    echo "slots-run: files written on ${name:-$host} may not have come back; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2
     return 0
   fi
   return 1
 }
-# After a remote run: read the result files the runner left, check them, and apply them here.
+# One bounded read of a result file: at most 3 minutes and never past the return deadline; false when it failed or finished late.
+ret_read() {
+  rd_start=$(now)
+  [ "$rd_start" -lt "$ret_deadline" ] || { ret_late=1; return 1; }
+  # The read ends at the sooner of its own limit, counted from the sample above, and the return deadline: one absolute time, tested before the start.
+  rd_end=$((rd_start + ret_read_limit)); [ "$rd_end" -le "$ret_deadline" ] || rd_end=$ret_deadline
+  bounded "$rd_end" bb file read --host "$host" "$1" >"$2" 2>/dev/null || { [ "$(now)" -lt "$ret_deadline" ] || ret_late=1; return 1; }
+  [ "$(now)" -lt "$ret_deadline" ] || { ret_late=1; return 1; }
+}
+# ret_cutoff <the end of the run, runner's clock>: moves the return deadline up when the age of the result, measured on the runner's clock (the time
+# of the probe in $dir/home.now minus that stamp), leaves less than the window counted from the probe; never moves it later.
+ret_cutoff() {
+  rc_ended=$1; rc_probe=$(cat "$dir/home.now" 2>/dev/null)
+  case ${rc_ended:-x} in *[!0-9]*) return ;; esac
+  case ${rc_probe:-x} in *[!0-9]*) return ;; esac
+  rc_age=$((rc_probe - rc_ended)); [ "$rc_age" -ge 0 ] || rc_age=0
+  rc_alt=$((probe_local + ${SLOTS_RUN_TEST_RETURN_LIMIT:-1800} - rc_age))
+  [ "$rc_alt" -ge "$ret_deadline" ] || ret_deadline=$rc_alt
+}
+# After a remote run: read the result files the runner left, check them, and apply them here. The runner's unreturned marker and the
+# result folder are removed only when everything was applied (complete); any other end leaves them for the owner to recover from.
 bring_back() {
-  ret=${upload%.b64}.ret
-  if ! bb file read --host "$host" "$ret.meta" >"$dir/meta" 2>/dev/null || [ "$(sed -n 's/^nonce=//p' "$dir/meta")" != "$nonce" ]; then
-    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/work/$key there" >&2; input_after unknown; return
+  recover="~/.bb-slots/returns/$term"
+  ret_deadline=$((${ret_start:-$(now)} + ${SLOTS_RUN_TEST_RETURN_LIMIT:-1800})) ret_read_limit=${SLOTS_RUN_TEST_READ_LIMIT:-180} ret_late= complete=
+  # bb file paths must be absolute, so ask the machine for its home folder first.
+  : >"$dir/home.now"; : >"$dir/home.ended"; : >"$dir/home.link"; probe_local=$(now)
+  if ! rhome=$(remote_home); then
+    echo "slots-run: files written on ${name:-$host} may not have come back; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
+  fi
+  if [ "$(cat "$dir/home.link" 2>/dev/null)" = linked ]; then
+    echo "slots-run: ~/.bb-slots on ${name:-$host} is or goes through a link, so nothing was read or removed there; the files written there may not have come back: look in $recover and ~/.bb-slots/work/$key (kept 8 days)" >&2; input_after unknown; return
+  fi
+  # The 30 minutes count from the end of the run as the runner stamped it, on the clock of that machine, which also told the time at this probe:
+  # a wrapper that was stopped between the end of the run and its own stamp gets no new window. The cutoff is worked out here, before the first
+  # file is read. A runner that stamps nothing leaves the wrapper's own stamp as the start.
+  ret_cutoff "$(cat "$dir/home.ended" 2>/dev/null)"
+  if [ "$(now)" -ge "$ret_deadline" ]; then
+    [ "$(now)" -lt "$ret_deadline" ] || ret_late=1
+    echo "slots-run: files written on ${name:-$host} may not have come back${ret_late:+ within 30 minutes}; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
+  fi
+  ret=$rhome/.bb-slots/returns/$term/ret
+  if ! ret_read "$ret.meta" "$dir/meta" || [ "$(sed -n 's/^nonce=//p' "$dir/meta")" != "$nonce" ]; then
+    echo "slots-run: files written on ${name:-$host} may not have come back${ret_late:+ within 30 minutes}; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; input_after unknown; return
   fi
   input_after "$(sed -n 's/^input=//p' "$dir/meta")"
+  # The summary has the same stamp; it settles the cutoff when the probe could not read it.
+  ret_cutoff "$(sed -n 's/^ended=//p' "$dir/meta")"
+  if [ "$(now)" -ge "$ret_deadline" ]; then
+    echo "slots-run: files written on ${name:-$host} may not have come back within 30 minutes; look in $recover and ~/.bb-slots/work/$key there (kept 8 days)" >&2; return
+  fi
   if return_interrupted; then return; fi
   rstatus=$(sed -n 's/^status=//p' "$dir/meta"); rcount=$(sed -n 's/^count=//p' "$dir/meta")
   rbytes=$(sed -n 's/^bytes=//p' "$dir/meta"); rparts=$(sed -n 's/^parts=//p' "$dir/meta"); rdel=$(sed -n 's/^del=//p' "$dir/meta")
+  rdelcount=$(sed -n 's/^delcount=//p' "$dir/meta"); rdelbytes=$(sed -n 's/^delbytes=//p' "$dir/meta")
   : >"$dir/del"
   keep=
   case $rstatus in
-    none) ;;
-    skipped) echo "slots-run: files written on ${name:-$host} were not brought back: $rbytes bytes is over SLOTS_RUN_RETURN_MAX; they stay in ~/.bb-slots/work/$key there" >&2 ;;
+    none)
+      # Nothing changed is a claim about the counts too: any announced entry, byte or deletion makes it unverifiable, and the copies stay.
+      if [ "$rcount" = 0 ] && [ "$rbytes" = 0 ] && [ "$rdelcount" = 0 ] && [ "$rdelbytes" = 0 ]; then complete=1
+      else echo "slots-run: the result of ${name:-$host} says nothing changed but announces files; they stay in $recover there (kept 8 days)" >&2; fi ;;
+    skipped) echo "slots-run: files written on ${name:-$host} were not brought back: $rbytes bytes is over SLOTS_RUN_RETURN_MAX; they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
     packed)
-      case $rcount$rbytes$rparts in ''|*[!0-9]*) keep=1; echo "slots-run: the file list from ${name:-$host} is unreadable; files stay in ~/.bb-slots/work/$key there" >&2 ;; esac
-      if [ -z "$keep" ] && [ ! -s "$dir/base.json" ]; then keep=1; echo "slots-run: could not record this worktree before the run; files written on ${name:-$host} stay in ~/.bb-slots/work/$key there" >&2; fi
+      for rv in "$rcount" "$rbytes" "$rparts" "$rdelcount" "$rdelbytes" "$rdel"; do
+        case ${rv:-x} in *[!0-9]*) keep=1 ;; esac
+      done
+      [ -z "$keep" ] || echo "slots-run: the file list from ${name:-$host} is unreadable; files stay in $recover there" >&2
+      if [ -z "$keep" ] && [ ! -s "$dir/base.json" ]; then keep=1; echo "slots-run: could not record this worktree before the run; files written on ${name:-$host} stay in $recover there" >&2; fi
       if [ -z "$keep" ]; then
-        if [ "$rdel" = 1 ] && ! bb file read --host "$host" "$ret.del" >"$dir/del" 2>/dev/null; then keep=1; fi
+        if [ "$rdel" = 1 ] && ! ret_read "$ret.del" "$dir/del"; then keep=1; fi
         set --; i=1
         while [ -z "$keep" ] && [ "$i" -le "$rparts" ]; do
           if return_interrupted; then return; fi
-          bb file read --host "$host" "$ret.$i" >"$dir/p$i" 2>/dev/null || { keep=1; break; }
+          ret_read "$ret.$i" "$dir/p$i" || { keep=1; break; }
           set -- "$@" "$dir/p$i"; i=$((i + 1))
         done
         if return_interrupted; then return; fi
-        if [ -n "$keep" ]; then echo "slots-run: could not read the files written on ${name:-$host}; they stay in $ret.* there" >&2
-        else node -e "$APPLY_JS" "$root" "$dir/base.json" "$dir/files" "$dir/del" "$rcount" "$rbytes" "${name:-$host}" "~/.bb-slots/work/$key" "$@" || { keep=1; echo "slots-run: files from ${name:-$host} stay in $ret.* there" >&2; }; fi
+        [ -n "$keep" ] || [ "$(now)" -lt "$ret_deadline" ] || { keep=1; ret_late=1; }
+        if [ -n "$keep" ]; then echo "slots-run: could not read the files written on ${name:-$host}${ret_late:+ within 30 minutes}; they stay in $recover there (kept 8 days)" >&2
+        else
+          rm -f "$dir/apply-result"
+          SLOTS_RUN_APPLY_DEADLINE=$ret_deadline SLOTS_RUN_APPLY_RESULT=$dir/apply-result node -e "$APPLY_JS" "$root" "$dir/base.json" "$dir/files" "$dir/del" "$rcount" "$rbytes" "$rdelcount" "$rdelbytes" "${name:-$host}" "$recover" "$@" || { keep=1; echo "slots-run: files from ${name:-$host} stay in $recover there" >&2; }
+          [ -n "$keep" ] || [ "$(cat "$dir/apply-result" 2>/dev/null)" != complete ] || complete=1
+          # Whatever was not applied (a kept local version, a skipped file or deletion) is still in the result folder there.
+          [ -n "$keep" ] || [ -n "$complete" ] || [ "$(cat "$dir/apply-result" 2>/dev/null)" = late ] || echo "slots-run: what was not applied from ${name:-$host} stays in $recover there (kept 8 days; the README, \"Cleanup on the other machine\", says how to unpack it)" >&2
+        fi
       fi ;;
-    *) echo "slots-run: files written on ${name:-$host} were not brought back (packing failed); they stay in ~/.bb-slots/work/$key there" >&2 ;;
+    *) echo "slots-run: files written on ${name:-$host} were not brought back (packing failed); they stay in ~/.bb-slots/work/$key there, and the result folder is $recover (kept 8 days)" >&2 ;;
   esac
-  [ -n "$keep" ] && return
-  [ "$rdel" = 1 ] && bb file remove --yes --host "$host" "$ret.del" >/dev/null 2>&1
-  i=0; while [ "$i" -le "${rparts:-0}" ]; do
-    if [ "$i" -eq 0 ]; then f=$ret.meta; else f=$ret.$i; fi
-    bb file remove --yes --host "$host" "$f" >/dev/null 2>&1; i=$((i + 1))
-  done
+  [ -n "$complete" ] || return
+  # The files are applied; an interrupted wrapper leaves the copies on the other machine, which expire there after 8 days. The marker goes
+  # first, so a cut-short cleanup never leaves a warning for files that are already here.
+  if [ -n "$interrupted" ]; then echo "slots-run: the files from ${name:-$host} are applied here, but the copies in $recover on that machine were not removed (kept 8 days)" >&2; return; fi
+  # The result folder goes only after the marker that points at it is confirmed gone; otherwise the marker would outlive what it names and the next
+  # run of this worktree would take it for files that exist only in the mirror.
+  if ! bounded_for 60 bb file remove --yes --host "$host" "$rhome/.bb-slots/work/$key.unreturned.$nonce" >/dev/null 2>&1; then
+    echo "slots-run: the files from ${name:-$host} are applied here, but the unreturned marker on that machine could not be removed; the copies stay in $recover (kept 8 days) and the marker ~/.bb-slots/work/$key.unreturned.$nonce there goes with them" >&2; return
+  fi
+  if [ -n "$interrupted" ]; then echo "slots-run: the files from ${name:-$host} are applied here, but the copies in $recover on that machine were not removed (kept 8 days)" >&2; return; fi
+  bounded_for 60 bb file remove --yes --recursive --host "$host" "$rhome/.bb-slots/returns/$term" >/dev/null 2>&1 ||
+    echo "slots-run: the files from ${name:-$host} are applied here; the copies in $recover on that machine could not be removed and expire there after 8 days" >&2
 }
 # Copy the Git worktree to the leased machine and run the command there.
 git_snapshot() (
@@ -1230,6 +1620,16 @@ git_worktree_list() (
   ' "$dir/paths" >"$dir/files"
 )
 
+# upload_write <path on the machine>: stdin to that file, within what is left of the 2-hour budget for the whole transfer. The deadline is
+# checked before and after the write; a write that ends late counts as failed, so no part of an expired attempt is ever the last one written.
+upload_write() {
+  # The deadline is absolute and tested before the write is dispatched (in bounded), so a wrapper stopped past it sends nothing.
+  bounded "$up_deadline" bb file write --create-parents --host "$host" --stdin "$1" >/dev/null 2>"$dir/err" || {
+    [ "$(now)" -lt "$up_deadline" ] || echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"
+    return 1
+  }
+  [ "$(now)" -lt "$up_deadline" ] || { echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; return 1; }
+}
 # Base64 expands each 15 MB part to about 20 MB, below the file API limit.
 upload_git_archive() {
   if ! { gzip -c "$dir/upload.tar" || touch "$dir/compress-failed"; } |
@@ -1244,7 +1644,7 @@ upload_git_archive() {
     upload_parts=$((upload_parts + 1))
     if [ -n "$interrupted" ]; then remove_git_upload; return 1; fi
     if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then setup_step=archive; remove_git_upload; return 1; fi
-    if ! bb file write --host "$host" --stdin "$upload.part.$upload_parts" <"$dir/encoded" >/dev/null 2>"$dir/err"; then setup_step=upload; remove_git_upload; return 1; fi
+    if ! upload_write "$upload.part.$upload_parts" <"$dir/encoded"; then setup_step=upload; remove_git_upload; return 1; fi
     rm -f "$piece"
   done
   rm -f "$dir/encoded"
@@ -1252,7 +1652,7 @@ upload_git_archive() {
 }
 
 remove_input_upload() {
-  [ -z "$input_file" ] || bb file remove --yes --host "$host" "$input_file" >/dev/null 2>&1
+  [ -z "$input_file" ] || remove_git_upload
 }
 # What the command did to a carried input copy: say so once and record it. The copy itself is removed by Slots when the use ends.
 input_after() {
@@ -1269,12 +1669,9 @@ input_after() {
   esac
   return 0
 }
+# The whole transfer folder of this attempt, parts, control file and input archive.
 remove_git_upload() {
-  part=$upload_parts
-  while [ "$part" -gt 0 ]; do
-    bb file remove --yes --host "$host" "$upload.part.$part" >/dev/null 2>&1
-    part=$((part - 1))
-  done
+  bounded_for 60 bb file remove --yes --recursive --host "$host" "$updir" >/dev/null 2>&1
 }
 
 # Colima identity of the Docker engine on the remote host: `colima-vm <profile> <machine-id>`, or `clock-skip <cause>`.
@@ -1559,10 +1956,10 @@ CLOCK_PROBE
 }
 
 # terminal_command_fits <chunk count> <command arguments...>: the command line BB Terminal gets is sh -c LOADER sh, 4 loader arguments, the chunks,
-# 13 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
+# 17 fixed runner arguments and the command, which stays within 256 elements of at most 10000 characters. Sizes are counted in bytes, never less than characters.
 terminal_command_fits() {
   chunk_total=$1; shift
-  elements=$((4 + 4 + chunk_total + 13 + $#))
+  elements=$((4 + 4 + chunk_total + 17 + $#))
   if [ "$elements" -gt "$TERMINAL_ARGS_MAX" ]; then
     echo "slots-run: the command has $# arguments; with the runner it would be $elements elements, over the $TERMINAL_ARGS_MAX the terminal on $host accepts" >&2
     return 1
@@ -1579,6 +1976,21 @@ terminal_command_fits() {
   return 0
 }
 
+# The absolute home folder of the machine's user (bb file paths must be absolute); also makes the folder the runner keeps results in.
+remote_home() {
+  hterm=term_$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 10)
+  # The probe only reads: it creates nothing and goes through no link. The lines are the home folder, the time on that machine (the clock the runner
+  # stamps the end of its run with), that stamp read from the summary of this attempt (empty when there is none), and whether ~/.bb-slots, its
+  # results folder, the result folder of this attempt or its work folder is a link (linked or clean). The return deadline is worked out from the
+  # first three before anything else is read; a link means nothing is read or removed there.
+  hout=$(bb terminal run --machine "$host" --id "$hterm" --timeout 60s --max-output-bytes 4096 -- sh -c 'b="$HOME/.bb-slots"; l=clean; for p in "$b" "$b/returns" "$b/returns/$1" "$b/work"; do [ ! -L "$p" ] || l=linked; done; printf "%s\n%s\n%s\n%s\n" "$HOME" "$(date +%s)" "$(if [ $l = clean ]; then sed -n "s/^ended=//p" "$b/returns/$1/ret.meta" 2>/dev/null; fi)" "$l"' slots-home "$term" 2>/dev/null)
+  bb terminal close "$hterm" >/dev/null 2>&1
+  printf '%s\n' "$hout" | sed -n 2p >"$dir/home.now"
+  printf '%s\n' "$hout" | sed -n 3p >"$dir/home.ended"
+  printf '%s\n' "$hout" | sed -n 4p >"$dir/home.link"
+  hout=$(printf '%s\n' "$hout" | sed -n 1p)
+  case $hout in /*) printf '%s\n' "$hout" ;; *) return 1 ;; esac
+}
 # The staged copy replaces each declared input in the command. Evaluated where "$@" must change: remote_prepare (to size the command) and
 # remote_go (to run it); the caller's own "$@" stays as typed, so a local retry runs the original command.
 rewrite_args='idx=0 n=$#
@@ -1641,8 +2053,11 @@ remote_prepare() {
   (cd "$root" && git ls-files -z -o -i --exclude-standard) >"$dir/ignored" 2>/dev/null || : >"$dir/ignored"
   # What each returnable path looks like now; a returned file overwrites only a local copy that still matches this.
   node -e "$BASE_JS" "$root" "$dir/files" "$dir/ignored" "$dir/base.json" "${SLOTS_RUN_BASELINE_MAX:-536870912}" "$dir/include-stage" "$dir/include-files" 2>/dev/null || rm -f "$dir/base.json"
-  upload=${SLOTS_RUN_UPLOAD_DIR:-/tmp}/bb-slots-$term.b64
+  # Every attempt has a folder of its own with a managed name; the runner checks the control file `ready`, written last, before it unpacks.
+  updir=${SLOTS_RUN_UPLOAD_DIR:-/tmp}/bb-slots-u-$term
+  upload=$updir/upload.b64
   upload_parts=0
+
   if [ -n "$gitmode" ]; then
     hash=git
     worktree_files=$dir/files
@@ -1673,18 +2088,21 @@ remote_prepare() {
   if ! node -e "$ARCHIVE_JS" "$dir/upload.tar"; then rm -f "$dir/upload.tar"; input_carry=; setup_step=archive; retry=1; return 69; fi
 }
 remote_exec() {
+  # The transfer budget starts when the transfer does, after the archive was built and checked.
+  up_limit=${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200} up_deadline=$(($(now) + ${SLOTS_RUN_TEST_UPLOAD_LIMIT:-7200}))
+  up_min=$(((up_limit + 59) / 60))
   if [ -n "$gitmode" ]; then
     if [ -n "$input_carry" ]; then
       # Slots records the copy before the first remote write for it, so a crash after this point is cleaned up from that record.
       if ! bb slots input --use "$use" --event staged --files "${input_files:-0}" --bytes "${input_bytes:-0}" --class "$input_classes" >/dev/null 2>"$dir/err"; then
         echo "slots-run: Slots did not accept the input copy: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
-      input_file=${upload%.b64}.in.b64
+      input_file=$updir/input.b64
       if [ -z "$interrupted" ] && { ! gzip -c "$dir/input.tar" >"$dir/input.tgz" 2>"$dir/err" || ! base64 <"$dir/input.tgz" >"$dir/input.b64" 2>>"$dir/err"; }; then
         echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
       if [ -n "$interrupted" ]; then return 130; fi
-      if ! bb file write --host "$host" --stdin "$input_file" <"$dir/input.b64" >/dev/null 2>"$dir/err"; then
+      if ! upload_write "$input_file" <"$dir/input.b64"; then
         remove_input_upload
         echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
@@ -1700,11 +2118,14 @@ remote_exec() {
     rm -f "$dir/upload.tar" "$dir/upload.tgz"
     # A signal that arrived while the archive was compressed stops the run here, before anything is sent.
     if [ -n "$interrupted" ]; then rm -f "$dir/upload.b64"; return 130; fi
-    bb file write --host "$host" --stdin "$upload" <"$dir/upload.b64" >/dev/null 2>"$dir/err"
+    upload_write "$upload" <"$dir/upload.b64"
     sent=$?; rm -f "$dir/upload.b64"; [ "$sent" -eq 0 ]
   fi
-  if [ "$?" -ne 0 ]; then
-    remove_input_upload
+  upload_rc=$?
+  if [ "$upload_rc" -eq 0 ]; then printf ready | upload_write "$updir/ready"; upload_rc=$?; fi
+  if [ "$upload_rc" -eq 0 ] && [ "$(now)" -ge "$up_deadline" ]; then echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; upload_rc=1; fi
+  if [ "$upload_rc" -ne 0 ]; then
+    remove_git_upload
     if [ -n "$interrupted" ]; then return 130; fi
     echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
@@ -1717,14 +2138,21 @@ remote_exec() {
     echo "slots-run: carrying ${input_files:-0} read-only input file(s), ${input_bytes:-0} bytes, to ${name:-$host}; writes to the copy are not returned, so write results in the worktree; the copy is removed after the run" >&2
   fi
   # The last point before the command can start on the other host: a signal that came in since the upload ends the run and takes the copy away.
+  if [ -n "$interrupted" ]; then remove_git_upload; return 130; fi
+  # The attempt may not start after its transfer budget; the runner checks the age of the parts again on its own machine.
+  if [ "$(now)" -ge "$up_deadline" ]; then
+    remove_git_upload
+    echo "slots-run: could not start on $host: the transfer took longer than $((up_limit / 60)) minutes" >&2; setup_step=upload; retry=1; return 69
+  fi
+  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$@" >"$dir/out" 2>&1
+  code=$?
+  # The return window of 30 minutes starts when the runner answers, not when this wrapper gets to read it.
+  ret_start=$(now)
   if [ -n "$interrupted" ]; then
-    if [ -n "$gitmode" ]; then remove_git_upload; else bb file remove --yes --host "$host" "$upload" >/dev/null 2>&1; fi
-    remove_input_upload
+    bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"
+    echo "slots-run: interrupted; files written on ${name:-$host} may not have come back; look in ~/.bb-slots/returns/$term and ~/.bb-slots/work/$key there (kept 8 days)" >&2
     return 130
   fi
-  bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
-  code=$?
-  if [ -n "$interrupted" ]; then bb terminal close "$term" >/dev/null 2>&1; grep -v "^Terminal $term " "$dir/out"; return 130; fi
   # bb prints no status line for exit 0: the captured output is the result, no terminal lookup.
   if [ "$code" -eq 0 ]; then known=1; sed "\$s/Terminal $term exited with code 0\.\$//; \${/^\$/d;}" "$dir/out"; return 0; fi
   # bb appends its status even when the command did not end its last line.
@@ -1758,7 +2186,7 @@ remote_exec() {
       running)
         # Re-attach at most twice; a wait that keeps failing leaves the outcome unknown.
         waits=$((${waits:-0} + 1)); [ "$waits" -le 2 ] || break
-        bb terminal wait "$term" --timeout 12h >"$dir/out" 2>&1; code=$?
+        bb terminal wait "$term" --timeout 12h >"$dir/out" 2>&1; code=$?; ret_start=$(now)
         if [ "$code" -eq 0 ]; then known=1; sed "\$s/Terminal $term exited with code 0\.\$//; \${/^\$/d;}" "$dir/out"; return 0; fi ;;
       *) break ;;
     esac
@@ -1773,7 +2201,10 @@ remote_run() {
   known=
   remote_exec "$@"; rcode=$?
   if [ -n "$known" ] && [ -z "$retry" ] && [ -z "$interrupted" ]; then bring_back
-  elif [ -z "$retry" ] && [ -z "$interrupted" ]; then input_after unknown; fi
+  elif [ -z "$retry" ] && [ -z "$interrupted" ]; then
+    echo "slots-run: files written on ${name:-$host} may not have come back; look in ~/.bb-slots/returns/$term and ~/.bb-slots/work/$key there (kept 8 days)" >&2
+    input_after unknown
+  fi
   return "$rcode"
 }
 trap 'cleanup "$?"' EXIT
@@ -1785,6 +2216,7 @@ interrupt() {
   fi
 }
 trap interrupt INT TERM HUP
+nosweep=
 pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= setup_step= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
 while [ "$#" -gt 0 ]; do
   case $1 in
@@ -1797,6 +2229,7 @@ while [ "$#" -gt 0 ]; do
       case $1 in ""|*[!A-Za-z0-9._-]*) echo "slots-run: --target-host requires a configured host ID" >&2; exit 64 ;; esac
       target_host=$1; shift ;;
     --git) gitmode=1; shift ;;
+    --no-sweep) nosweep=1; shift ;;
     --include) shift; [ "$#" -gt 0 ] || { echo "slots-run: --include needs a path relative to the worktree root" >&2; exit 64; }
       printf '%s\0' "$1" >>"$dir/include-args" || exit 70; shift ;;
     --input) shift; [ "$#" -gt 0 ] || { echo "slots-run: --input needs a path" >&2; exit 64; }

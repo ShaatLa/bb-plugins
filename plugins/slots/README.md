@@ -428,7 +428,8 @@ its own ignored output directories. `SLOTS_RUN_RETURN_MAX` (default 1 GiB uncomp
 return; `SLOTS_RUN_BASELINE_MAX` (default 512 MiB of ignored files) bounds the local record
 before the run, above it existing ignored files are kept and reported instead of overwritten.
 A run on the other machine holds a kernel lock on its mirror, so two runs from one worktree
-queue; a lost or interrupted run returns nothing and leaves its result files there.
+queue; a lost or interrupted run returns nothing and leaves its result files there (see
+"Cleanup on the other machine" for how long and where).
 The wrapper retries locally only if copying fails or remote setup proves the
 command did not start; ambiguous failures are never retried. Exit codes include
 69 for a lost machine, 124 for timeout and 130 for interruption. Limits: output
@@ -436,6 +437,109 @@ arrives when the command ends (stdout and stderr merged, last 1 MB), environment
 into this worktree, git submodules, paths with newlines, ports and dev servers
 are not supported, and the job runs as your user on that machine. A lease is
 never transferred to a child on another machine; that child leases its own.
+
+**Cleanup on the other machine.** A remote run removes only what nobody can still be using,
+and never touches anything a live run or an unfinished transfer holds:
+
+- *Mirrors* (`~/.bb-slots/work/<key>`, one per worktree key, plus `<key>-git`). A mirror is removed
+  when it is 8 days old by its own modification time (a stale `.hash` or `.manifest` beside a fresh
+  mirror does not count). The cleaner first takes the same non-blocking kernel lock as the run and
+  the legacy `<key>.lock` directory lock, and keeps both while it checks name, type, age and marker
+  again and removes the mirror: an active run, or a legacy lock that cannot be shown stale, is
+  skipped without waiting. The removal runs as a child that inherits the kernel lock, so a cleaner
+  that is stopped or killed during it leaves the mirror locked until the removal itself ends. A lock
+  file or lock directory that is a link is never opened or taken over, and a legacy lock directory is
+  taken over only when it is a real directory holding nothing but the marker of a dead run of this
+  version, with the kernel lock held and nothing else in it. A lock file that is a pipe or another
+  non-regular file is passed by without waiting on it, and the runner refuses it. If the takeover
+  cannot finish, the marker is put back. A run creates its mirror only after it holds the locks.
+  Metadata left by a cut-short removal is removed under the same locks, by age.
+- *Unreturned marker.* Before the command starts the runner writes `<key>.unreturned.<nonce>` beside
+  the mirror and stamps it again when the run ends. The wrapper removes its own marker only when
+  every returned upload and deletion was applied, or nothing changed: a kept local version, a
+  skipped file, an over-limit result, a failed read, an interruption or a lost connection leaves it.
+  A mirror with a marker under 8 days since its last stamp is not removed. The next run of the same
+  worktree on that machine looks at the earlier result first. When the result folder holds the files (a
+  packed result, with every part), it prints a warning with the result folder and the marker and
+  refreshes the mirror. When the files exist only in the mirror (a result over the limit, a failed
+  pack, a run that never wrote its summary), it does not refresh the mirror: the run is refused
+  before anything is changed, with a setup failure that makes the wrapper run the command locally,
+  until you have copied the files out and removed the marker. A marker that cannot be written fails the setup before the command starts, with the
+  usual local retry. The mirror is a cache, not storage: recover what you need from the result
+  folder, or from the mirror (see "Results"). A run that ends before it began changing the mirror
+  (for example when its transfer budget ends while it waits for the lock) leaves the mirror and its
+  files exactly as it found them; only what a run prepared itself is removed when it ends.
+- *Transfers.* Each attempt uploads into its own folder `bb-slots-u-<attempt>` in the transfer
+  directory (`SLOTS_RUN_UPLOAD_DIR`, default `/tmp`); the last file written is a control file
+  `ready`. The runner refuses an attempt whose control file or a part is missing, or whose oldest
+  part is older than the transfer budget, before anything is unpacked, and the wrapper then retries
+  locally. The wrapper bounds upload and launch to 2 hours from the start of the transfer, checks
+  the deadline before and after each file write and before sending the command, and a wrapper that
+  was stopped past it starts no new transfer under the same attempt. The deadline travels to the
+  runner as an absolute time: the runner checks it again after it holds both locks, before its
+  first change on that machine, and once more before it starts the command, so a long wait for the
+  lock never ends in an expired transfer being unpacked.
+- *Results.* A result is written to `~/.bb-slots/returns/<attempt>` on the other machine. The
+  wrapper has 30 minutes from the end of the run to read it (3 minutes per read, never past the
+  deadline). The runner stamps the end of the run on its own clock and the wrapper measures the age
+  of the result against the same clock, so a wrapper that was stopped just after the run ended gets
+  no new window; that cutoff is settled in the same call that asks the machine for its home folder,
+  before the first result file is read (a runner that stamps nothing leaves the wrapper's own stamp as the start), checks the deadline before and after every read, and applies nothing from an expired
+  or incomplete read. A result counts as complete only when what came back is exactly what the runner
+  announced, entry for entry and byte for byte, deletions included (their number and their length are
+  in the summary); anything else is refused before the first write and the copies stay. Every wait is one absolute time worked out from a clock sample taken before it starts and tested before the
+  command is dispatched, so a wrapper stopped in between never sends or reads late. A read that ends after its limit counts as failed even when it succeeded,
+  so a wrapper that was stopped for a while never takes a late result. The deadline also travels to the step that writes into the worktree, which
+  checks it once more right before its first change: a wrapper that was stopped between its last
+  check and that step writes nothing. After a complete return it removes the unreturned marker and, only
+  when that removal is confirmed, the folder; if the marker cannot be removed both stay, the wrapper
+  says so, and the next run of that worktree still finds the packed result. Anything that stays is kept 8 days and the wrapper prints its path. An interrupt
+  during the command or the return, in any placement, stops reading and applying and leaves
+  everything where it is; after a complete apply it skips only the removals. Every return that does
+  not complete (a kept local version, a skipped file or deletion, an over-limit or failed pack, a
+  failed or late read, a lost connection, an interrupt) prints the result folder and the mirror path.
+  The folder holds `ret.meta` (status, counts and the nonce of the run), `ret.<n>` (the changed
+  files: a gzip tar, split into parts of 15 MB and encoded as base64, one part per file, numbered
+  from 1) and `ret.del` (the paths the command deleted, NUL-separated and encoded as base64; nothing
+  is deleted by hand recovery). To recover by hand, decode and unpack the parts in order:
+  `i=1; while [ -f ret.$i ]; do base64 -d <ret.$i; i=$((i + 1)); done | tar xzf - -C <folder>`, and read
+  the deletions with `base64 -d <ret.del | tr '\0' '\n'`. If the folder is gone, the mirror
+  `~/.bb-slots/work/<key>` still holds the command's files while the marker lives (every file that is
+  not listed in `<key>.manifest`, or whose content differs from your worktree); copy them out before
+  the next run of that worktree on that machine, which refreshes the mirror.
+- *Leftovers.* An orphaned transfer folder is removed 48 hours after its newest entry and a result
+  folder 8 days after; a set counts as old by its newest member. Old-protocol names go 8 days after
+  the newest file of their set; the operating system may remove them from `/tmp` sooner. They are
+  exactly `bb-slots-<id>.b64.part.<n>`, `bb-slots-<id>.in.b64` and `bb-slots-<id>.ret.<suffix>`,
+  where `<id>` is `term_` and 10 characters of the alphabet the wrapper draws terminal ids from, and
+  the suffix is `meta`, `meta.tmp`, `del`, `delraw`, `info`, `list`, `tar`, `tgz`, a number or
+  `p.<letters>`, matched as whole names: a trailing newline or an extra suffix makes a name
+  unmanaged. Any other name, even one that looks similar, links and anything outside the managed
+  folders are never touched. Every component of the path of each fixed folder the cleanup works in
+  (the work folder, the returns folder and the transfer directory) must be a real directory, never a
+  link, below the places the platform or the owner put there: the home folder and, for the transfer
+  directory, `/tmp`, `/var/tmp` and `$TMPDIR` (such as `/tmp` for `/private/tmp`), which may be links
+  themselves. A link anywhere else above or at the folder leaves the cleanup alone, and everything is
+  done under the resolved path. Before the runner creates or removes anything by a path (the transfer folder, the folder of
+  results, the work folder) that path has passed every check, with every component, and the runner
+  removes only the transfer folder and the input upload it was handed under a path that passed, and
+  the results folder of its own attempt, the latter only when it made it. The wrapper's probe of the
+  other machine only reads: it creates nothing, and when `~/.bb-slots`, its results folder, the folder
+  of the attempt or the work folder is a link, nothing is read or removed there.
+  Every folder is checked on its normalized form: a trailing or doubled slash or a `.` component
+  never turns a link into its target, and a relative path or one with `..` is no managed folder.
+  The runner also refuses an upload path that is relative or has a `.` or `..` component, and a work
+  or results folder that is a link.
+- *Measurements.* `slots-run --no-sweep` skips the cleanup of other sessions' mirrors, transfer
+  and result folders for that one run; the removal of the run's own temporary parts still happens.
+  It does not change other runs and does not replace an exclusive window: another run without the
+  flag may still clean. Without the flag, agree an exclusive window for the whole run (preparation to
+  return), or touch the mirror you depend on first so it is fresh.
+- *Upgrading.* The runner travels with each command, so a wrapper of an older version still starts
+  the broad cleanup. Before relying on the guarantees above, update every machine that can start a
+  `slots-run` against this host and let running older wrappers finish, return included. The
+  protocol covers normal transfers inside the stated limits; it does not promise a live run through
+  a stopped host.
 
 **Inference devices.** The local-models plugin registers each other machine
 that serves models (for example `M1`, the prefix of `M1/owner/Model-GGUF:QUANT`)
@@ -983,7 +1087,7 @@ sh -c "$(bb slots wrapper)" slots-run --git --input "$BB_THREAD_STORAGE/slots-in
   Slots host entry of this version; an older one answers `unsupported-entry` and the record stays
   pending. The archive uploaded to the machine's temporary folder is removed by the runner right
   after it is unpacked, or by the wrapper on a failed upload; an interrupted run leaves it until the
-  daily sweep.
+  cleanup of the other machine removes it (48 hours, see "Cleanup on the other machine").
 - **Audit and report.** One `input` event per step with `outcome` `staged` (files and bytes),
   `refused` (the reason), `modified-discarded`, `check-unknown`, `cleaned`, `cleanup-retry` or
   `cleanup-pending`, with use, machine and thread, never a path, name, argument or content.

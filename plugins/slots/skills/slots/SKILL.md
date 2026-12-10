@@ -69,6 +69,10 @@ version of: ...`), and a file the command deleted goes to the Trash here only if
 you did not change it. Results over 1 GiB (`SLOTS_RUN_RETURN_MAX`) stay on the
 other machine and the run says where. The other machine keeps only the uploaded
 files plus `node_modules/` between runs, so build caches elsewhere are rebuilt.
+Files that did not come back stay in `~/.bb-slots/returns/<attempt>` there for 8 days and the
+run prints the path (the README, "Cleanup on the other machine", describes the packed parts, the
+deletion record and recovery from the mirror before the next run refreshes it). `--no-sweep` skips the cleanup of other sessions' leftovers for one run
+(see the README, "Cleanup on the other machine"); it does not replace an exclusive window.
 For ignored input files, pass repeatable `--git --include <path>` with paths
 relative to the worktree root. A directory sends its regular files recursively,
 including hidden files. Select only the files needed by the command. Includes
