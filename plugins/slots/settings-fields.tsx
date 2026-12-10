@@ -78,6 +78,8 @@ export function useNumberField({ value, min, max, step = 1, onCommit, error, onE
   return {
     error: shown,
     discard: () => { setDraft(null); setProblem(null); },
+    // A refused reset is the latest answer: the server's sentence replaces an older local one, and the draft stays.
+    refused: () => { setProblem(null); },
     inputProps: {
       // A text input keeps whatever was typed on screen, so an invalid draft stays visible beside its error (a number input would blank it).
       inputMode: "decimal" as const, value: draft ?? String(value), "aria-invalid": shown ? true : undefined,
@@ -122,7 +124,7 @@ export function NumberRow({ settingKey, label, description, value, fallback, min
   const errorId = useId();
   const field = useNumberField({ value, min, max, step, onCommit, error, onEdit });
   return <Row label={label} description={description} error={field.error} errorId={errorId}>
-    {onReset && Number(value) !== Number(fallback) && <ResetButton label={label} onReset={() => { void onReset().then(() => field.discard()).catch(() => { /* refused: the draft stays and the page shows the refusal at this field */ }); }} />}
+    {onReset && Number(value) !== Number(fallback) && <ResetButton label={label} onReset={() => { void onReset().then(() => field.discard()).catch(() => { field.refused(); /* the draft stays and the page shows the refusal at this field */ }); }} />}
     {action}
     <Input data-setting={settingKey} aria-label={label} aria-describedby={field.error ? errorId : undefined} placeholder={placeholder} className="w-24" {...field.inputProps} />
   </Row>;

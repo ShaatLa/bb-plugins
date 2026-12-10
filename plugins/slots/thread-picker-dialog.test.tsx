@@ -243,24 +243,30 @@ test("the 1000 cap stops only the filter's own paging: Load more goes on past it
   const fake = bb([big], [...many("proj_big", 1100, "h"), ...kids("proj_big", 1100, "h")]);
   const { slot } = open(fake);
   await slot.findByText("h session 1");
-  await filter(slot, "zzz-no-match");
-  expect(await slot.findByText("Showing the first 1000 sessions of Huge", {}, { timeout: 8000 })).toBeTruthy();
-  expect(Math.max(...(tops(fake.calls, "proj_big") as number[]))).toBe(950);
-  await filter(slot, "");
-  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Load more sessions" })); });
-  expect(await slot.findByText("h session 1001")).toBeTruthy();
-  expect(tops(fake.calls, "proj_big").at(-1)).toBe(1000);
-  expect(slot.queryByText("Showing the first 1000 sessions of Huge")).toBeNull();
+  const group = slot.getByRole("region", { name: "Huge", hidden: true });
+  const subRequests = () => fake.calls.filter(call => call.hasParent && !call.threadIds).map(call => call.offset);
+  const pages = (last: number) => Array.from({ length: last / PICKER_PAGE + 1 }, (_, i) => i * PICKER_PAGE);
+  // A filter that few rows match keeps the dialog small while the background reads every page up to the cap.
+  await filter(slot, "h session 10");
+  expect(await within(group).findByText("Showing the first 1000 sessions of Huge", {}, { timeout: 8000 })).toBeTruthy();
+  expect(tops(fake.calls, "proj_big")).toEqual(pages(950)); // the background stops after offset 950
+  expect(within(group).queryByText("h session 1001")).toBeNull();
+  // Load more is still offered at the cap: a manual request at offset 1000 shows rows past it.
+  await act(async () => { fireEvent.click(within(group).getByRole("button", { name: "Load more sessions" })); });
+  expect(await within(group).findByText("h session 1001")).toBeTruthy();
+  expect(tops(fake.calls, "proj_big")).toEqual(pages(1000));
+  expect(within(group).queryByText("Showing the first 1000 sessions of Huge")).toBeNull();
   // Sub-sessions: no filter pages them, so a manual Load more passes 1000 as well.
-  const details = slot.getByText("Sub-sessions").closest("details")!;
+  const details = within(group).getByText("Sub-sessions").closest("details")!;
   await act(async () => { details.open = true; fireEvent(details, new Event("toggle")); });
-  await slot.findByText("h child 1");
-  for (let page = 1; page < 22; page++) {
-    const buttons = slot.getAllByRole("button", { name: "Load more sessions" });
-    await act(async () => { fireEvent.click(buttons[buttons.length - 1]); });
+  for (let page = 1; page <= 1000 / PICKER_PAGE; page++) {
+    const more = await within(details).findByRole("button", { name: "Load more sessions" });
+    await act(async () => { fireEvent.click(more); });
   }
-  expect(await slot.findByText("h child 1051")).toBeTruthy();
-  expect(fake.calls.filter(call => call.hasParent).map(call => call.offset).at(-1)).toBe(1050);
+  await filter(slot, "h child 10"); // the group stays: a sub-session matches, and the 20th page is on screen
+  expect(await within(group).findByText("h child 1001")).toBeTruthy();
+  expect(subRequests()).toEqual(pages(1000));
+  expect(tops(fake.calls, "proj_big")).toEqual(pages(1000)); // the new filter paged no top-level sessions: the cap holds
 }, 30000);
 
 const orphanFixture = () => [

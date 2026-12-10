@@ -292,6 +292,24 @@ test("a refused reset keeps the draft: the field is cleared only after the reset
   expect(describedBy(from)).toBe("From port must stay below the To port");
 });
 
+test("a refused reset shows the server's refusal over an older local error on the same field; the draft stays and the next edit clears both", async () => {
+  const { slot, write } = page({ portFrom: 40000, portTo: 40500 }, { portFrom: "From port must stay below the To port" });
+  await slot.findByText(/now 40% free/);
+  const from = field(slot, "From port");
+  typed(from, "abc"); await blur(from);
+  expect(describedBy(from)).toBe("Enter a whole number from 1 to 65535.");
+  expect(write).not.toHaveBeenCalled();
+  await act(async () => { fireEvent.click(slot.getByRole("button", { name: "Reset From port to default" })); });
+  expect(write).toHaveBeenLastCalledWith({ unset: ["portFrom"] });
+  expect(from.value).toBe("abc");
+  expect(from.getAttribute("aria-invalid")).toBe("true");
+  expect(describedBy(from)).toBe("From port must stay below the To port");
+  expect(slot.getAllByRole("alert").map(alert => alert.textContent)).toEqual(["From port must stay below the To port"]);
+  typed(from, "40100");
+  expect(from.getAttribute("aria-invalid")).toBeNull();
+  expect(slot.queryAllByRole("alert")).toEqual([]);
+});
+
 test("a lost connection while saving shows a page-level error and keeps the draft", async () => {
   const slot = renderSlot(app.settingsSections[0], {}, { rpc: { settingsRead: () => ({ ok: true, data: form() }), settingsWrite: () => { throw new Error("Connection lost"); }, status: () => ({ ok: true, data: status }) } });
   const from = (await slot.findByRole("textbox", { name: "From port" })) as HTMLInputElement;
