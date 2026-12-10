@@ -794,6 +794,144 @@ const hash=total<=Number(cap);
 ig.forEach((rel,i)=>{const e=sts[i]&&mk(rel,sts[i],hash);if(e)res[rel]=e});
 fs.writeFileSync(out,JSON.stringify(res));
 '
+# Local side: refuse a tar archive that holds a link the mirror on another host could not use: an absolute target, a target that leaves the tree
+# (symlinks in the middle of a chain followed inside the archive), a loop, or a hard link to a path the archive does not hold. Exit 1: such a link
+# (named on stderr); 2: the archive could not be read. Headers are read one at a time; only PAX and GNU name records are held in memory.
+ARCHIVE_JS='
+const fs=require("fs");
+const file=process.argv[1],LIMIT=1048576;
+const esc=s=>s.replace(/[\u0000-\u001f\u007f-\u009f\u2028\u2029\\]/g,c=>c==="\\"?"\\\\":"\\u"+c.charCodeAt(0).toString(16).padStart(4,"0"));
+const stop=m=>{console.error("slots-run: could not check the archive before sending it: "+m);process.exit(2)};
+const fd=fs.openSync(file,"r"),total=fs.fstatSync(fd).size,head=Buffer.alloc(512);
+const readAt=(buf,n,at)=>{for(let got=0;got<n;){const r=fs.readSync(fd,buf,got,n-got,at+got);if(!r)stop("truncated archive");got+=r}};
+// Names and targets stay byte strings (latin1: one character per byte), so two different byte sequences are never merged by decoding.
+const str=(b,o,n)=>{let e=o;while(e<o+n&&b[e]!==0)e++;return b.toString("latin1",o,e)};
+const num=(b,o,n)=>{
+  if(b[o]&128){let v=BigInt(b[o]&127);for(let i=o+1;i<o+n;i++)v=v*256n+BigInt(b[i]);return v}
+  const s=b.toString("latin1",o,o+n).replace(/[\0 ]+$/,"").replace(/^ +/,"");
+  if(!/^[0-7]*$/.test(s))stop("bad number in a tar header");
+  return BigInt("0o"+(s||"0"))};
+const pax=b=>{const r=Object.create(null);let i=0;while(i<b.length){const sp=b.indexOf(32,i),len=Number(b.toString("latin1",i,sp<0?i:sp));
+  if(sp<0||!(len>sp-i+1)||i+len>b.length||b[i+len-1]!==10)stop("bad PAX record");
+  const kv=b.toString("latin1",sp+1,i+len-1),eq=kv.indexOf("=");if(eq<0)stop("bad PAX record");r[kv.slice(0,eq)]=kv.slice(eq+1);i+=len}return r};
+const parts=p=>p.split("/").filter(c=>c!==""&&c!==".");
+// The names of the archive are read twice, once for each kind of host the files may land on. A case-sensitive host looks every name up byte
+// for byte. A macOS host looks names up without regard to canonical Unicode form or letter case (full case folding, but not the Turkic dotless
+// i, which stays its own letter); a name that is not valid UTF-8 cannot exist on such a volume and is compared byte for byte there too, and a
+// leading U+FEFF is part of the name. A link is refused when either reading says it cannot be followed, and on the macOS reading a link whose
+// path matches another path only by that folding is refused as ambiguous.
+const dec=new TextDecoder("utf-8",{fatal:true,ignoreBOM:true});
+const DOTLESS=String.fromCharCode(305);
+const fold1=t=>[...t].map(ch=>ch===DOTLESS?ch:ch.toUpperCase().toLowerCase()).join("");
+const folded=c=>{let u;try{u=dec.decode(Buffer.from(c,"latin1"))}catch{return "\u0000"+c}return fold1(fold1(u.normalize("NFD"))).normalize("NFD")};
+const show=t=>{try{return dec.decode(Buffer.from(t,"latin1"))}catch{return t}};
+const ents=[];
+
+let pos=0,px,gn,gt;
+for(;;){
+  if(pos+512>total)stop("truncated archive");
+  readAt(head,512,pos);
+  if(head.every(x=>x===0))break;
+  let sum=0,sign=0;for(let i=0;i<512;i++){const v=i>=148&&i<156?32:head[i];sum+=v;sign+=v>127?v-256:v}
+  const want=Number(num(head,148,8));
+  if(want!==sum&&want!==sign)stop("bad tar header checksum");
+  const type=head[156]===0?"0":String.fromCharCode(head[156]),meta="xgLK".includes(type);
+  let size=num(head,124,12),name=str(head,0,100),target=str(head,157,100);
+  if(head.toString("latin1",257,263)==="ustar\0"){const pre=str(head,345,155);if(pre)name=pre+"/"+name}
+  pos+=512;
+  if(!meta&&(type==="1"||type==="2"))size=0n;
+  else if(!meta&&px&&px.size!==undefined){if(!/^\d+$/.test(px.size))stop("bad PAX size");size=BigInt(px.size)}
+  if(size>BigInt(total))stop("truncated archive");
+  const n=Number(size),span=Math.ceil(n/512)*512;
+  if(pos+span>total)stop("truncated archive");
+  if(meta){
+    if(n>LIMIT)stop("oversized header record");
+    const b=Buffer.alloc(n);if(n)readAt(b,n,pos);
+    if(type==="x")px=pax(b);else if(type==="L")gn=str(b,0,n);else if(type==="K")gt=str(b,0,n);
+  }else{
+    if(px&&px.path!==undefined)name=px.path;else if(gn!==undefined)name=gn;
+    if(px&&px.linkpath!==undefined)target=px.linkpath;else if(gt!==undefined)target=gt;
+    px=gn=gt=undefined;
+    const p=parts(name);if(p.includes(".."))stop("a path with .. in the archive");
+    const key=p.join("/");
+    if(type==="1"||type==="2"){if(!key)stop("a link without a name");if(type==="2"&&target==="")stop("a symlink without a target");ents.push([type,key,target])}
+    else if(key)ents.push([type,key,""]);
+  }
+  pos+=span;
+}
+if(px||gn||gt)stop("a name record without an entry");
+// One reading of the archive: comp maps a name component to the name the host compares it by; macOS also refuses an ambiguous path.
+const analyze=(comp,macos)=>{
+  const fkey=k=>k.split("/").map(comp).join("/");
+  // The most links a chain may have, the starting link included. A lookup that crosses more than 32 links on macOS or 40 on Linux ends in ELOOP, and
+  // the links of the directories above the tree count too: measured with real tar and open(), a chain of 32 links resolves from a real path but not
+  // from one under a symlinked directory such as /tmp or /var, so one link is kept in reserve. A walk that comes back to a state it was already
+  // in is a loop; one that only runs out of this budget is too deep a chain, and is named that.
+  const LINKS=macos?31:39;
+  const names=new Set(),links=new Map(),kinds=new Map(),syms=[],bad=[],spell=new Map(),symKeys=new Map();
+  // symKeys holds each spelling of a link with its target text; two spellings of one link that read the same target from the same folded
+  // directory resolve to the same place, so they are harmless and not refused.
+  const claim=(key,isLink,target)=>{if(!macos)return;const c=key.split("/");let at="";
+    for(let i=0;i<c.length;i++){at=at?at+"/"+c[i]:c[i];const f=fkey(at),set=spell.get(f)||new Set(),mine=isLink&&i===c.length-1;
+      for(const o of set)if(o!==at&&(mine||symKeys.has(o))&&!(mine&&symKeys.get(o)===target)){
+        // Name the link entry itself with its target: the new entry when it is a link, otherwise the link o that a path of the new entry goes through.
+        if(mine)bad.push([key,target,"its path matches "+(symKeys.has(o)?"the link "+show(o)+" -> "+show(symKeys.get(o)):show(o))+" apart from letter case or Unicode form"]);
+        else bad.push([o,symKeys.get(o),"the path "+show(key)+" matches it apart from letter case or Unicode form"]);
+        i=c.length;break}
+      set.add(at);spell.set(f,set)}
+    if(isLink)symKeys.set(key,target)};
+  // What each path holds, as the file system would answer: d a directory (also implied by a longer path), f anything that is not a directory,
+  // x contested: two spellings of one name disagree, so the walk treats it as a directory rather than let a file hide one; a contested name stays
+  // contested whatever entry comes next. A link is in links.
+  const setKind=(key,k)=>{const f=fkey(key),o=kinds.get(f);kinds.set(f,o&&o.k==="x"?o:o&&o.k!==k&&o.s!==key?{k:"x",s:key}:{k,s:key})};
+  const unkind=f=>{const o=kinds.get(f);if(!o||o.k!=="x")kinds.delete(f)};
+  const kindOf=key=>(kinds.get(fkey(key))||{}).k;
+  // A path the archive holds twice must not hide a link: the later entry would replace it in this table, and the file system could have kept either.
+  // Two links with one target are the same entry; any other pair that involves a link is refused.
+  const held=new Map();
+  const again=(key,link,t)=>{const o=held.get(key);held.set(key,{link,t});
+    if(o&&(o.link||link)&&!(o.link&&link&&o.t===t))bad.push([key,link?t:o.t,"the archive holds this path twice and the entries differ, one of them a link"])};
+  const implied=key=>{const c=key.split("/");let at="";for(let i=0;i<c.length-1;i++){at=at?at+"/"+c[i]:c[i];if(!links.has(fkey(at)))setKind(at,"d")}};
+  for(const [type,key,target] of ents){
+    const f=fkey(key);
+    if(type==="2"){again(key,true,target);claim(key,true,target);syms.push([key,target]);links.set(f,target);unkind(f);names.add(key);implied(key)}
+    else if(type==="1"){const tk=parts(target).join("/");
+      if(target.startsWith("/")||!names.has(tk))bad.push([key,target,"hard link to a path the archive does not hold"]);
+      // On a macOS host the name and its target are one name: extracting the entry removes the original first and then has nothing to link to.
+      else if(macos&&f===fkey(tk))bad.push([key,target,"a hard link whose name matches its target apart from letter case or Unicode form"]);
+      else{const t=links.get(fkey(tk));
+        // A hard link to a symlink is a symlink of its own, with the same target text read from its own directory.
+        if(t!==undefined){again(key,true,t);claim(key,true,t);syms.push([key,t]);links.set(f,t);unkind(f)}
+        else{again(key,false);claim(key,false);links.delete(f);setKind(key,kindOf(tk)||"f")}}
+      names.add(key);implied(key)}
+    else{again(key,false);claim(key,false);names.add(key);links.delete(f);setKind(key,type==="5"||type==="D"?"d":"f");implied(key)}
+  }
+  // Walk a path inside the archive the way a file system would: a symlink met on the way is replaced by its target, and a path that goes on past
+  // a name that is not a directory fails there (ENOTDIR): null, a link that resolves nowhere, which cannot leave the tree or loop.
+  const walk=(cur,queue,hops)=>{queue=queue.slice();while(queue.length){const c=queue.shift();if(c===""||c===".")continue;
+    if(c===".."){if(!cur.length)return "its target leaves the tree";cur.pop();continue}
+    cur.push(c);const k=cur.join("/"),t=links.get(fkey(k));
+    if(t!==undefined){const st=fkey(k)+"\0"+queue.join("/");if(hops.seen.has(st))return "its target loops";hops.seen.add(st);if(++hops.n>LINKS)return "its path crosses more than "+LINKS+" links in a row";cur.pop();if(t.startsWith("/"))return "an absolute target";queue.unshift(...t.split("/"))}
+    else if(kindOf(k)==="f"&&queue.length)return null}return ""};
+  const seen=new Set();
+  for(const [key,t] of syms){
+    const fk=fkey(key);if(links.get(fk)!==t||seen.has(fk))continue;seen.add(fk);
+    const hops={n:1,seen:new Set()},cur=[];
+    let why="an absolute target";
+    if(!t.startsWith("/")){why=walk(cur,key.split("/").slice(0,-1),hops);if(why===null)continue;if(!why){why=walk(cur,t.split("/"),hops);if(why===null)continue}}
+    if(why)bad.push([key,t,why]);
+  }
+  return bad};
+const bad=[],told=new Set();
+for(const [comp,macos] of [[c=>c,false],[folded,true]])for(const b of analyze(comp,macos)){const id=b.join("\0");if(!told.has(id)){told.add(id);bad.push(b)}}
+if(bad.length){
+  console.error("slots-run: not sending the worktree: it holds a link the other host could not follow");
+  for(const [k,t,w] of bad.slice(0,10))console.error("slots-run:   "+esc(show(k))+(t===""?"":" -> "+esc(show(t)))+" ("+esc(w)+")");
+  if(bad.length>10)console.error("slots-run:   and "+(bad.length-10)+" more");
+  console.error("slots-run: exclude an untracked link with a rule without a trailing slash in .git/info/exclude (for example node_modules), remove or replace the link, or run the underlying command locally without slots-run; an ignore rule does not apply to a tracked link");
+  process.exit(1);
+}
+'
 # Local side: check the returned archive completely, then apply it without overwriting anything changed here during the run.
 APPLY_JS='
 const fs=require("fs"),cr=require("crypto"),zlib=require("zlib"),cp=require("child_process"),path=require("path");
@@ -1441,7 +1579,20 @@ terminal_command_fits() {
   return 0
 }
 
-remote_exec() {
+# The staged copy replaces each declared input in the command. Evaluated where "$@" must change: remote_prepare (to size the command) and
+# remote_go (to run it); the caller's own "$@" stays as typed, so a local retry runs the original command.
+rewrite_args='idx=0 n=$#
+while [ "$idx" -lt "$n" ]; do
+  idx=$((idx + 1)); a=$1; shift
+  [ ! -f "$dir/argrw-$idx" ] || a=$(cat "$dir/argrw-$idx")
+  set -- "$@" "$a"
+done'
+remote_go() {
+  [ -z "$input_carry" ] || eval "$rewrite_args"
+  register_run "$host"; remote_run "$@"
+}
+# Build and check the archive on this machine before anything is sent or started on the other host.
+remote_prepare() {
   root=$(git rev-parse --show-toplevel 2>/dev/null) || { echo "slots-run: the lease is on $host, but this directory is not in a git worktree" >&2; return 69; }
   here=$(pwd -P)
   case $here in "$root") rel=. ;; "$root"/*) rel=${here#"$root"/} ;; *) rel=. ;; esac
@@ -1475,12 +1626,7 @@ remote_exec() {
     fi
     input_carry=1
     # The command sees the copy's folder in place of each declared path it named; the placeholder is expanded on the other machine.
-    idx=0 n=$#
-    while [ "$idx" -lt "$n" ]; do
-      idx=$((idx + 1)); a=$1; shift
-      [ ! -f "$dir/argrw-$idx" ] || a=$(cat "$dir/argrw-$idx")
-      set -- "$@" "$a"
-    done
+    eval "$rewrite_args"
   fi
   # BB Terminal would refuse this command with an HTTP 400 after the files were already copied: decide here, before anything is written on the other machine.
   if ! pack_script "$RUNNER"; then
@@ -1508,28 +1654,58 @@ remote_exec() {
         COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" --no-recursion -C "$dir/include-stage" --null -T "$dir/include-files0";
       }; } &&
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
+      rm -f "$dir/upload.tar"
       echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; retry=1; return 69
     fi
+  else
+    # One archive file feeds both the hash and the upload, so what was checked is what is sent.
+    # A tar that fails can leave a partial archive that still parses: its exit status decides, not the file.
+    if ! tar cf "$dir/upload.tar" -C "$root" -T "$dir/files"; then
+      rm -f "$dir/upload.tar"
+      echo "slots-run: could not archive the worktree" >&2; setup_step=archive; retry=1; return 69
+    fi
+    if ! hash=$(shasum <"$dir/upload.tar") || [ -z "$hash" ]; then
+      rm -f "$dir/upload.tar"
+      echo "slots-run: could not hash the worktree archive" >&2; setup_step=archive; retry=1; return 69
+    fi
+    hash=${hash%% *}
+  fi
+  if ! node -e "$ARCHIVE_JS" "$dir/upload.tar"; then rm -f "$dir/upload.tar"; input_carry=; setup_step=archive; retry=1; return 69; fi
+}
+remote_exec() {
+  if [ -n "$gitmode" ]; then
     if [ -n "$input_carry" ]; then
       # Slots records the copy before the first remote write for it, so a crash after this point is cleaned up from that record.
       if ! bb slots input --use "$use" --event staged --files "${input_files:-0}" --bytes "${input_bytes:-0}" --class "$input_classes" >/dev/null 2>"$dir/err"; then
         echo "slots-run: Slots did not accept the input copy: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
       input_file=${upload%.b64}.in.b64
-      if ! { gzip -c "$dir/input.tar" | base64 >"$dir/input.b64"; } 2>"$dir/err" ||
-         ! bb file write --host "$host" --stdin "$input_file" <"$dir/input.b64" >/dev/null 2>"$dir/err"; then
+      if [ -z "$interrupted" ] && { ! gzip -c "$dir/input.tar" >"$dir/input.tgz" 2>"$dir/err" || ! base64 <"$dir/input.tgz" >"$dir/input.b64" 2>>"$dir/err"; }; then
+        echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
+      fi
+      if [ -n "$interrupted" ]; then return 130; fi
+      if ! bb file write --host "$host" --stdin "$input_file" <"$dir/input.b64" >/dev/null 2>"$dir/err"; then
         remove_input_upload
         echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
     fi
     upload_git_archive
   else
-    hash=$(tar cf - -C "$root" -T "$dir/files" | shasum | cut -c1-40)
-    tar czf - -C "$root" -T "$dir/files" | base64 | bb file write --host "$host" --stdin "$upload" >/dev/null 2>"$dir/err"
+    # Each stage finishes and is checked before anything is sent: a pipe would hide a failed compressor behind the writer's status and start the
+    # runner on an empty archive. The scratch files are released as soon as the next stage has what it needs.
+    if ! gzip -c "$dir/upload.tar" >"$dir/upload.tgz" 2>"$dir/err" || ! base64 <"$dir/upload.tgz" >"$dir/upload.b64" 2>>"$dir/err"; then
+      rm -f "$dir/upload.tar" "$dir/upload.tgz" "$dir/upload.b64"
+      echo "slots-run: could not compress the worktree: $(tail -n 1 "$dir/err")" >&2; setup_step=archive; retry=1; return 69
+    fi
+    rm -f "$dir/upload.tar" "$dir/upload.tgz"
+    # A signal that arrived while the archive was compressed stops the run here, before anything is sent.
+    if [ -n "$interrupted" ]; then rm -f "$dir/upload.b64"; return 130; fi
+    bb file write --host "$host" --stdin "$upload" <"$dir/upload.b64" >/dev/null 2>"$dir/err"
+    sent=$?; rm -f "$dir/upload.b64"; [ "$sent" -eq 0 ]
   fi
   if [ "$?" -ne 0 ]; then
     remove_input_upload
-    if [ -n "$gitmode" ] && [ -n "$interrupted" ]; then return 130; fi
+    if [ -n "$interrupted" ]; then return 130; fi
     echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
   nonce=$(LC_ALL=C tr -dc 23456789abcdefghijkmnpqrstuvwxyz </dev/urandom | head -c 24)
@@ -1539,6 +1715,12 @@ remote_exec() {
   if [ -n "$input_carry" ]; then
     iuse=$use ilease=$lease
     echo "slots-run: carrying ${input_files:-0} read-only input file(s), ${input_bytes:-0} bytes, to ${name:-$host}; writes to the copy are not returned, so write results in the worktree; the copy is removed after the run" >&2
+  fi
+  # The last point before the command can start on the other host: a signal that came in since the upload ends the run and takes the copy away.
+  if [ -n "$interrupted" ]; then
+    if [ -n "$gitmode" ]; then remove_git_upload; else bb file remove --yes --host "$host" "$upload" >/dev/null 2>&1; fi
+    remove_input_upload
+    return 130
   fi
   bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$@" >"$dir/out" 2>&1
   code=$?
@@ -2029,7 +2211,13 @@ if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$why" ]; then
   exit 69
 fi
 start_heartbeat
-if [ -n "$host" ] && [ -n "$check_clock" ]; then
+prepared=0
+if [ -n "$host" ]; then
+  remote_prepare "$@"; prepared=$?
+  # A signal recorded while the archive was built stops the run here, whether or not the build succeeded, before any clock probe or upload.
+  [ -z "$interrupted" ] || exit 130
+fi
+if [ -n "$host" ] && [ -n "$check_clock" ] && [ "$prepared" -eq 0 ]; then
   if ! clock_gate; then
     [ -z "$interrupted" ] || exit 130
     if [ -n "$target_host" ]; then
@@ -2041,8 +2229,9 @@ if [ -n "$host" ] && [ -n "$check_clock" ]; then
   fi
   [ -z "$interrupted" ] || exit 130
 fi
-if [ -n "$clock_fallback" ]; then status=69
-elif [ -n "$host" ]; then register_run "$host"; remote_run "$@"; status=$?
+if [ -n "$clock_fallback" ]; then rm -f "$dir/upload.tar"; input_carry=; status=69
+elif [ -n "$host" ]; then
+  if [ "$prepared" -ne 0 ]; then status=$prepared; else remote_go "$@"; status=$?; fi
 else register_run; run_local "$@"; status=$?
 fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi

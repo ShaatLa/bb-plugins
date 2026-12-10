@@ -288,7 +288,7 @@ stderr text:
 | --- | --- |
 | `git-snapshot` | Git snapshot or the file list |
 | `include-stage` | `--include` preparation or merging the file lists |
-| `archive` | archiving or encoding on the source machine |
+| `archive` | archiving or encoding on the source machine, or a symlink the other machine could not follow (see below) |
 | `upload` | transferring the archive parts |
 | `mirror-init` | creating the mirror, opening or taking its lock, a stale lock timing out |
 | `mirror-unpack` | resetting Git metadata, decoding, listing and unpacking the archive |
@@ -361,6 +361,57 @@ the returned files. When a `--git` command runs locally, the wrapper writes
 `slots-run: placement=local` to stderr and preserves the command's exit status.
 Git attributes stored outside the worktree and local filters such as Git LFS
 can change status and cause a local retry.
+
+**Links in the shipped tree.** Before anything is sent, the wrapper reads the archive it just wrote (the one
+it hashes and uploads, `--include` entries too) and refuses a symlink whose target the other machine cannot
+use: an absolute target, a target that leaves the tree (links met on the way are followed inside the archive, and
+a path that goes on past a regular file stops there, as the file system does), a loop, or a hard link to a path
+the archive does not hold. A hard link to a symlink is checked as a symlink of its own, from its own directory.
+It names each link and its target on stderr, before the clock check, the upload and the remote terminal, and
+ends as `setup-failed` at step `archive`: a plain run retries locally, `--target-host` exits 69 and releases its
+use. A link that stays inside the tree, dangling or not, is shipped as before. To keep an untracked link out, add
+a rule without a trailing slash (for example `node_modules`) to `.git/info/exclude`, or remove or replace the
+link; an ignore rule does not apply to a tracked link. To run without the check, run the underlying command
+locally, outside `slots-run`; a bare `--local` without a supported reason may still be placed on a remote host, so it is no way around the check.
+
+How names are compared. The archive is read twice, once for each kind of host it may land on, and a link is refused
+when either reading says it cannot be followed. A case-sensitive host (the first reading) looks every name up byte
+for byte. A macOS host (APFS, case-insensitive; the second reading) compares a name that is valid UTF-8 after
+canonical decomposition and full case folding, except that the Turkic dotless `ı` stays distinct from `I` (so `ß`
+and `ẞ` are one name, `ı` and `I` are two); a leading U+FEFF is part of the name. On that reading a link whose path
+matches another path only by the folding is refused as ambiguous, because the extraction could not tell them
+apart, and a name that two spellings give different kinds (a directory `D` and a file `d`) is treated as a
+directory for good, however often the file is listed again, so a file can never hide the directory a link walks
+through. Two spellings of one link that read the same target text (`Alias` and `alias`, both to `inside.txt`) are
+harmless, since they resolve to the same place, and are not refused; two spellings with different targets, or a
+link and a file or directory, are. A hard link whose name matches its own target only by that folding is refused too,
+because extracting it removes the original first. The message names the link entry and its target. A path the archive holds twice is refused when one of
+the two entries is a link and they differ (a link and then a file of the same name, or two links with different
+targets), because the later entry would hide the link; two identical links are one entry. A regular file `file`
+together with a link `File -> file` is refused as well: on a case-insensitive host the two names are one, so the
+link would replace the file and point at itself, and the destination host is not known before the upload, so the
+pair is refused even when the destination is case-sensitive and the two names would be harmless. This is a known limit that fails closed. A name that is not valid UTF-8 cannot exist
+on a macOS volume and is compared byte for byte, never decoded, so two different byte sequences are never merged.
+The macOS rule was compared with a case-insensitive APFS volume over about 8,500 cased code points with no
+difference, but it is a model: a destination with another Unicode table, or a case-folding Linux directory, may
+differ at the margins. How deep a chain of links may be. A lookup crosses at most 32 links on a macOS host and 40 on a Linux host before
+the host answers ELOOP, and the links in the directories above the tree count as well. Measured with a real `tar`
+and `open()` on two macOS machines, a chain of 32 links opens from a real path but fails from a path under a symlinked
+directory such as `/tmp` or `/var`, and 33 fails from both. So the check keeps one link in reserve and counts the
+starting link: a chain of more than 31 links is refused on the macOS reading and one of more than 39 on the Linux
+reading, with `its path crosses more than N links in a row`; a path that comes back to a state it was already in is a
+loop, reported as `its target loops`. A destination whose directory path holds two or more symlinks, or whose limit
+differs, may still refuse a chain the check accepts.
+
+Shipping contract. Because the destination OS is not known before the upload, the strictest reading of each rule
+applies to every destination, including one that would have allowed more: a tree in which a link and another entry
+differ only by letter case or Unicode form (for example a file `file` and a link `File -> file`), or two such links
+with different targets, is refused; and a chain of links longer than the smaller of the two limits (31) is refused,
+although a Linux host alone would take up to 39. Both are known limits that fail closed. The check does not model the
+destination volume.
+
+The cost of reading twice is that a link is refused when it would leave the tree on only one
+kind of host, even if the actual destination is the other kind: the destination OS is not known before the upload.
 
 **Files from a remote run.** When a remote command ends with a known exit code (including a
 non-zero one) the files it created or changed come back into the worktree, ignored directories
