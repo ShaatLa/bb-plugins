@@ -169,7 +169,9 @@ it("exempts only human top-level starts, other projects, and existing provider s
   expect((await h.check({ thread: { id: "thr_other" }, project: { id: "proj_other" } })).action).toBe("proceed");
   expect((await h.check({ thread: { id: "thr_cli" }, initiator: "user", senderThreadId: null, parentThreadId: null, origin: "cli" })).action).toBe("reject");
   const old = await setup(true, true);
-  expect((await old.check()).action).toBe("proceed");
+  // An idle thread is a session the host restarts; a pending one is a new start.
+  expect((await old.check({ thread: { status: "idle" } })).action).toBe("proceed");
+  expect((await old.check({ thread: { status: "active" }, attempt: "join-turn" })).action).toBe("proceed");
 });
 it("accepts an exact minted brief once, survives reload, allows follow-ups and rejects replay", async () => {
   const h = await setup(), minted = await h.mint();
@@ -647,9 +649,9 @@ it("blocks bare and old admissions for a verified card policy and persists its c
   await h.setSettings({ templateFile_proj_sample: "brief.md" });
   await h.reload();
   h.harness.sdk.stub("plugins.list", async () => ({ plugins: [{ id: "project-instructions" }] }));
-  // The missing RPC has no clone path. Dispatch must report the durable path and hold.
+  // The hook never reads the source: the saved Card verification still blocks a token without a proof.
   expect(await h.check({ input: { text: old.prompt } })).toMatchObject({
-    action: "reject", message: expect.stringContaining(`unavailable) in process clone ${clonePath}`),
+    action: "reject", message: expect.stringContaining("card_admission_required"),
   });
   setSource();
   const fakeCli = join(clonePath, "bb-fixture");

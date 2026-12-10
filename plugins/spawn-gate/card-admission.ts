@@ -17,6 +17,7 @@ export function createCardEnrollment(db: DB, resolveSource: ResolveProcessSource
   );`);
   const previous = db.prepare<[string], Enrollment>(
     "SELECT enrolled, clone_path AS clonePath FROM card_admission_enrollment_v1 WHERE project = ?");
+  const saved = db.prepare<[string], { enrolled: number }>("SELECT enrolled FROM card_admission_enrollment_v1 WHERE project = ?");
   const verify = db.prepare(`INSERT INTO card_admission_enrollment_v1 VALUES (?, ?, ?, ?, ?, ?)
     ON CONFLICT(project) DO UPDATE SET enrolled=excluded.enrolled, commit_sha=excluded.commit_sha,
       clone_path=excluded.clone_path, template_path=excluded.template_path, observed_at=excluded.observed_at`);
@@ -60,16 +61,18 @@ export function createCardEnrollment(db: DB, resolveSource: ResolveProcessSource
 
   return {
     resolve,
-    async required(project: string) {
+    /**
+     * The dispatch hook's input: the check `start` and `mint` last saved, and nothing else. The host gives the
+     * hook 10 seconds and a slow source read took all of them, so the hook never reads the process source,
+     * Git or a provider, never compares the template setting and never writes the record. Without a saved
+     * record, a policy that needs one is unverified.
+     */
+    savedRequired(project: string) {
       if (!needsPolicy(project)) return false;
-      try {
-        return (await resolve(project))?.cardAdmissionRequired === true;
-      } catch (error) {
-        // Legacy dispatch had no process-source dependency. A verified Off
-        // record permits that behavior until a different policy is verified.
-        if (previous.get(project)?.enrolled === 0) return false;
-        throw error;
-      }
+      const last = saved.get(project);
+      if (last) return last.enrolled === 1;
+      throw new StartRefusal("card_policy_unverified",
+        "Cannot verify the card admission policy from the saved check. Start the launch again so Spawn Gate verifies it, then retry.");
     },
   };
 }
@@ -98,6 +101,8 @@ export function createCardProofs(db: DB, ledger: Ledger) {
       }
       add.run(digest, project, row.cardKey, row.role, parent, brief, row.attemptId, localId);
     },
+    /** A proof issued with the token makes its check strict, whatever the saved policy says now. */
+    exists: (digest: string) => get.get(digest) !== undefined,
     matches(digest: string, project: string, parent: string, brief: string, child: string) {
       const proof = get.get(digest);
       if (!proof || proof.digest !== digest || proof.project !== project || proof.parent !== parent || proof.brief !== brief) return false;

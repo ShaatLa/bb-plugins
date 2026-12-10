@@ -182,7 +182,8 @@ Use the configured workflow. Changing gate settings to get a child started chang
   });
   const consume = db.transaction((token: string, project: string, parent: string, brief: string, thread: string, cardRequired: boolean) => {
     const digest = hash(token), briefDigest = hash(brief);
-    if (cardRequired && !proofs.matches(digest, project, parent, briefDigest, thread)) return "unverified_card";
+    // A token with a proof is always checked strictly, whatever the saved policy says now.
+    if ((cardRequired || proofs.exists(digest)) && !proofs.matches(digest, project, parent, briefDigest, thread)) return "unverified_card";
     const result = db.prepare("DELETE FROM tokens WHERE digest = ? AND project = ? AND parent = ? AND brief = ? AND expires > ?")
       .run(digest, project, parent, briefDigest, Date.now());
     if (!result.changes) return false;
@@ -631,18 +632,52 @@ Use the configured workflow. Changing gate settings to get a child started chang
     "staffing.outcome.v2": v2.outcome,
     report: metrics.report,
   }, { experimental_discoverable: true });
+  // The host decides within 10 seconds and refuses the start when a hook is late, so this handler reads only
+  // local state: its saved policy check, its own database and, for a thread with history, the host's local
+  // event log within a short limit. It never reads the process source, Git or a provider.
+  // The two failures are told apart by stable codes only; the SDK's error text is never copied.
+  const startedBefore = async (threadId: string): Promise<"started" | "none" | "history_timeout" | "history_unavailable"> => {
+    const controller = new AbortController();
+    let timedOut = false;
+    const timer = setTimeout(() => { timedOut = true; controller.abort(); }, 1_000);
+    try {
+      const events = await Promise.race([
+        bb.sdk.threads.events.list({ threadId, types: ["thread/started"], limit: "1", signal: controller.signal }),
+        new Promise<never>((_, reject) => controller.signal.addEventListener("abort", () => reject(new Error("aborted")), { once: true })),
+      ]);
+      return events.length > 0 ? "started" : "none";
+    } catch { return timedOut ? "history_timeout" : "history_unavailable"; } finally { clearTimeout(timer); }
+  };
+  const historyRefusals = {
+    history_timeout: "The thread's history did not answer within one second.",
+    history_unavailable: "The thread's history could not be read.",
+  } as const;
   bb.experimental_hooks.on("message.dispatch", async (ctx: MessageDispatchHookContext) => {
     const rules = policy(ctx.project.id);
     if (!rules.enabled || admitted.get(ctx.thread.id)) return { action: "proceed" };
-    // Existing provider sessions predate this gate; rejected starts have no thread/started event.
-    if ((await bb.sdk.threads.events.list({ threadId: ctx.thread.id, types: ["thread/started"], limit: "1" })).length) {
-      remember.run(ctx.thread.id);
-      return { action: "proceed" };
-    }
-    // Core labels agent CLI starts as user/no-sender; only non-CLI human windows are exempt.
+    // Core labels agent CLI starts as user/no-sender; only non-CLI human windows are exempt, and before any history read.
     if (ctx.initiator === "user" && ctx.senderThreadId === null && ctx.parentThreadId === null && ctx.origin !== "cli" && ctx.origin !== "mixed") {
       remember.run(ctx.thread.id);
       return { action: "proceed" };
+    }
+    // A pending thread's first start-turn is a new session. The host also starts turns on idle existing
+    // threads, so the attempt alone does not say which one this is.
+    const firstDispatch = ctx.thread.status === "pending" && ctx.attempt === "start-turn";
+    if (!firstDispatch) {
+      // Existing provider sessions predate this gate; rejected starts have no thread/started event.
+      const started = await startedBefore(ctx.thread.id);
+      if (started === "history_timeout" || started === "history_unavailable") {
+        metrics.record(ctx.project.id, "dispatch", started, { parentThreadId: ctx.parentThreadId });
+        return { action: "reject", message: `Spawn Gate (${started}): ${historyRefusals[started]} Send the message again.` };
+      }
+      if (started === "started") {
+        remember.run(ctx.thread.id);
+        return { action: "proceed" };
+      }
+      // An admission opens a new session. An existing thread that never started is not one, so it never
+      // reaches the token: consuming it there would bind the wrong child to an in-flight attempt.
+      metrics.record(ctx.project.id, "dispatch", "existing_thread_not_started", { parentThreadId: ctx.parentThreadId });
+      return { action: "reject", message: "Spawn Gate (existing_thread_not_started): An admission starts a new thread. This thread exists but has not started, so it cannot use one." };
     }
     // Checked before the admission is consumed, so a refused start can retry with a tier.
     const refusal = Object.keys(rules.modelTiers).length
@@ -655,13 +690,17 @@ Use the configured workflow. Changing gate settings to get a child started chang
     const hasMarker = lines[1]?.startsWith("agent-admission ");
     lines.splice(1, 1);
     if (parent && token) {
-      let required: boolean;
-      try {
-        required = await enrollment.required(ctx.project.id);
-      } catch (error) {
-        if (!(error instanceof StartRefusal)) throw error;
-        metrics.record(ctx.project.id, "dispatch", error.reasonCode, { parentThreadId: parent });
-        return { action: "reject", message: `Spawn Gate (${error.reasonCode}): ${error.message}` };
+      // A token with a proof is checked against that proof alone, strictly, so a template change or a missing
+      // saved check cannot strand a launch `start` already verified. Any other token needs the saved check.
+      let required = false;
+      if (!proofs.exists(hash(token))) {
+        try {
+          required = enrollment.savedRequired(ctx.project.id);
+        } catch (error) {
+          if (!(error instanceof StartRefusal)) throw error;
+          metrics.record(ctx.project.id, "dispatch", error.reasonCode, { parentThreadId: parent });
+          return { action: "reject", message: `Spawn Gate (${error.reasonCode}): ${error.message}` };
+        }
       }
       const result = consume(token, ctx.project.id, parent, lines.join("\n"), ctx.thread.id, required);
       if (result === true) return { action: "proceed" };

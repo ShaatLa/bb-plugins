@@ -442,6 +442,34 @@ are grandfathered using their `thread/started` event.
 The hook rejects dispatch before provider execution across providers. Thread
 creation itself is unhooked: a rejected start can leave an idle row to archive.
 
+The host gives the hook 10 seconds, so it reads only local state and never the
+process source, Git, Project Instructions or a provider. `start` and the public
+`mint` still verify the source afresh and save the result; the hook uses the
+check they last saved (`card_admission_enrollment_v1`), never compares the
+template setting and never writes it. A token is handled in this order:
+
+| Local state | Hook answer |
+| --- | --- |
+| The token has a card proof | Strict check of the token, expiry, project, parent, full brief, exact attempt and proof, whatever the saved policy says now (a confirmed Off or a template change does not relax it). A proof that does not match refuses with `card_admission_required`; an expired or wrong token gets its usual refusal. Nothing is spent on a refusal. |
+| No proof, saved Off | The ordinary admission check, including after a template change. |
+| No proof, saved On | `card_admission_required`, token not spent. |
+| No proof, no saved check, policy needs one | `card_policy_unverified`, token not spent. |
+| No proof, no saved check, policy needs none | The ordinary admission check. |
+
+A pending thread's first `start-turn` is a new session and reads no history.
+Any other thread is checked for `thread/started` first, before its token line is
+looked at, and a thread that already started proceeds. That local read is
+cancelled after one second. Either failure refuses the message, so the sender
+can send it again, and each has its own stable code in the refusal and in the
+dispatch diagnostics: `history_timeout` when the read did not answer within the
+second, `history_unavailable` when the read failed at once. The sender sees only
+the code and a fixed sentence, never the underlying error. A token line that
+belongs to another attempt is never spent or bound by an existing thread.
+An admission opens a new session, so an existing thread whose history shows no
+`thread/started` never reaches the token either: it is refused with
+`existing_thread_not_started`, the token stays unspent, and an in-flight attempt
+keeps its own child.
+
 Tokens prove admission for the exact brief, not execution of a trusted script.
 An RPC-capable agent can mint directly. Strong script attestation needs a
 protected credential or trusted caller identity from core. A caller able to
