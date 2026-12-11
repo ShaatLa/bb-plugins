@@ -183,8 +183,13 @@ const RESUME_REASONS = new Set(["resume", "expired", "signal_cleared", "mode_cha
 export function resumeHold(db: Database, taskId: string, ending: readonly string[], reason: string): { occupied: number; limit: number } | null {
   if (!RESUME_REASONS.has(reason)) return null;
   const now = new Date().toISOString();
-  const others = db.prepare<[string, string], { id: string }>("SELECT id FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
-  if (others.length) return null;
+  const others = db.prepare<[string, string], { id: string; signal: string }>("SELECT id, signal FROM task_pauses WHERE task_id=? AND applied=1 AND (until IS NULL OR until>?) AND signal<>'held'").all(taskId, now).filter((row) => !ending.includes(row.id));
+  if (others.some((row) => row.signal !== "background")) return null;
+  if (others.length) {
+    // Only background rows remain. Ending the others gives the card a slot only if those rows would keep one for it (the retention) and it does not hold one already: a new hold needs a free slot.
+    const card = cardOf(db, taskId);
+    if (!card || !computeOccupancy(db, card.project_id, undefined, true, Date.now(), { paused: new Set([taskId]), ignorePauses: new Set(ending) }).holders.some((holder) => holder.taskId === taskId)) return null;
+  }
   const result = inspectAdmission(db, taskId, undefined, true, { paused: new Set([taskId]) });
   return result.kind === "full" ? { occupied: result.occupancy.count, limit: result.limit } : null;
 }

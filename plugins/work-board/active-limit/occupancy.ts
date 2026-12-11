@@ -39,7 +39,7 @@ function hasNegative(db: Database, id: string): boolean {
 /**
  * Why a card holds one of the project's slots:
  * - `lead`: an available current lead, even idle in Planning, In Review or In Testing;
- * - `work`: a qualifying working or starting session (verified focus), or a legacy worker doing card work;
+ * - `work`: a qualifying working or starting session (verified focus), a legacy worker doing card work, or a lead's slot kept through a background auto-pause (see `backgroundRetained`);
  * - `reservation`: an admitted launch whose session does not exist yet;
  * - `delivery`: a start in flight or unconfirmed (queue start, scheduled or manual start);
  * - `open_pr`: a paused card whose lead's delivery PR is still open (or its state is unknown);
@@ -127,9 +127,9 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
 
 /**
  * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work
- * (a turn is about to start on a session of it). `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
+ * (a turn is about to start on a session of it). `ignorePauses` are pause rows about to end, counted as already gone. `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
  */
-export interface OccupancyOptions { paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean }
+export interface OccupancyOptions { paused?: ReadonlySet<string>; resumed?: ReadonlySet<string>; working?: ReadonlySet<string>; ignoreLaunchId?: string; ignoreClaims?: boolean; ignorePauses?: ReadonlySet<string> }
 
 const idSet = <T>(rows: T[], pick: (row: T) => string) => new Set(rows.map(pick));
 
@@ -162,7 +162,27 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
   const inFlight = idSet(db.prepare<[string, string | null, string | null, string], { task_id: string }>(
     `SELECT task_id FROM scheduled_starts WHERE project_id=? AND (? IS NULL OR launch_id IS NOT ?) AND (state IN ('launching','unknown') OR (state='launched' AND attached=0))
      UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
-  const paused = idSet(db.prepare<[string, string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_pauses WHERE applied=1 AND (until IS NULL OR until>?) AND signal<>'held' AND ${inProject}`).all(now, projectId), (row) => row.task_id);
+  // `ignorePauses` are rows about to end (a what-if): they count as already gone.
+  const pauseRows = db.prepare<[string], { id: string; task_id: string; signal: string; until: string | null }>(`SELECT id, task_id, signal, until FROM task_pauses WHERE applied=1 AND signal<>'held' AND ${inProject}`).all(projectId)
+    .filter((row) => !options.ignorePauses?.has(row.id));
+  const paused = idSet(pauseRows.filter((row) => row.until === null || row.until > now), (row) => row.task_id);
+  // A background auto-pause the card's own session runs keeps the slot its lead would otherwise lose to that pause. The evidence is the pause row itself: applied, automatic, not past its deadline,
+  // on a current nonterminal lead or worker link of the same card (never a manager, an inherited reference, a retired lead or a detached or finished link). A background row that is not evidence
+  // (a manager's, say) gives no hold of its own and does not take one away. The card keeps the slot only when no other kind of pause is on it: a manual or owner-question pause keeps its ordinary
+  // effect, and a manual pause past its deadline that is still there (its end waits for the resume admission) is still that pause, so a background row seen beside it never owns the slot it released.
+  const evidenceRows = new Map(db.prepare<[string, string], { id: string; thread_id: string }>(
+    `SELECT p.id, p.thread_id FROM task_pauses p JOIN task_threads x ON x.task_id=p.task_id AND x.thread_id=p.thread_id
+     WHERE p.source='auto' AND p.signal='background' AND p.applied=1 AND (p.until IS NULL OR p.until>?) AND x.live_status NOT IN ('completed','failed')
+       AND ((x.role='lead' AND x.historical_lead=0) OR ${workerAttachmentSql("x")}) AND p.${inProject}`).all(now, projectId).map((row) => [row.id, row.thread_id] as const));
+  // The threads whose qualifying episodes keep each card's slot (the originating identity, so the host's facts can rule one out).
+  const backgroundRetained = new Map<string, string[]>();
+  if (evidenceRows.size) {
+    const vetoed = idSet(pauseRows.filter((row) => row.signal !== "background"), (row) => row.task_id);
+    for (const row of pauseRows) {
+      const origin = evidenceRows.get(row.id);
+      if (origin !== undefined && !vetoed.has(row.task_id)) backgroundRetained.set(row.task_id, [...(backgroundRetained.get(row.task_id) ?? []), origin]);
+    }
+  }
   const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
   const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR (p.require_recap_approval='on' AND ${RECAP_WAITING}))`).all(projectId), (row) => row.id);
   // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
@@ -194,10 +214,15 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
     const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
     // An open delivery is outstanding work beside the owner's input: it keeps the slot.
-    if (ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn")) {
+    const ownerReleases = ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn");
+    if (ownerReleases) {
       const index = reasons.indexOf("lead");
       if (index >= 0) reasons.splice(index, 1);
     }
+    // The pause alone took the lead's slot: it stays, once, under the existing `work` reason. The hypothetical resumed view drops it (the pauses it would end no longer hold the slot),
+    // and a lead that the ordinary rules would not count (unavailable, or released while only the owner is awaited) gives nothing.
+    // An origin the host confirms inactive (archived, deleted or gone: valid facts only) is an obsolete episode, not work; another live origin may still keep the hold. Without valid facts the local row stands.
+    if (isPaused && !reasons.includes("work") && lead && (!valid || !seen?.inactive.has(lead)) && !ownerReleases && (backgroundRetained.get(card.id) ?? []).some((origin) => !valid || !seen?.inactive.has(origin))) reasons.push("work");
     if (reasons.length) holders.push({ taskId: card.id, key: card.key, title: card.title, status: card.status, reasons });
   }
   // A card that closed, moved, was archived or deleted keeps its attempt's slot (an epic is exempt and holds none).
