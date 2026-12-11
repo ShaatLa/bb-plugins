@@ -1,6 +1,8 @@
 import { execFileSync, spawn } from "node:child_process";
-import { lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync } from "node:fs";
-import { isAbsolute, join, relative, resolve } from "node:path";
+import { accessSync, constants, lstatSync, mkdirSync, readFileSync, readdirSync, readlinkSync, realpathSync, statSync, symlinkSync, unlinkSync } from "node:fs";
+import { mkdtemp, rm } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from "node:path";
 import matter from "gray-matter";
 import { z } from "zod";
 import { textConfigSchemas } from "./config-fields";
@@ -98,13 +100,14 @@ export type Limits = typeof LIMITS;
  * An aborted `signal` does exactly the same as the timeout and answers `git aborted`; a signal that is already
  * aborted answers at once without a spawn. The first stop cause (timeout or abort) names the result: a later
  * one, during the cleanup, never relabels it. The bounded cleanup starts when the group is killed, not when
- * git's exit is noticed, so a stopped read settles within `cleanupMs` of the stop.
+ * git's exit is noticed, so a stopped read settles within `cleanupMs` of the stop. `env` replaces the default
+ * environment (the HTTPS read passes its own isolated one).
  */
-export function runGit(clone: string, args: string[], timeoutMs: number, cleanupMs = LIMITS.cleanup, signal?: AbortSignal): Promise<GitResult> {
+export function runGit(clone: string, args: string[], timeoutMs: number, cleanupMs = LIMITS.cleanup, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<GitResult> {
   return new Promise(done => {
     if (signal?.aborted) return done({ code: -1, out: "", err: "git aborted" });
     if (timeoutMs <= 0) return done({ code: -1, out: "", err: "git timed out" });
-    const child = spawn("git", ["-C", clone, ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: gitEnv() });
+    const child = spawn("git", ["-C", clone, ...args], { detached: true, stdio: ["ignore", "pipe", "pipe"], env: env ?? gitEnv() });
     let out = "", err = "", stopped: "git timed out" | "git aborted" | undefined, settled = false, grace: ReturnType<typeof setTimeout> | undefined, exitCode: number | null = null;
     const killGroup = () => { try { process.kill(-child.pid!, "SIGKILL"); } catch { /* the group is already gone */ } };
     // Bounded cleanup: after `cleanupMs` the group is killed again, the pipes are dropped and the call settles.
@@ -129,16 +132,33 @@ export function runGit(clone: string, args: string[], timeoutMs: number, cleanup
 /** Every filesystem, git and clock access of sourceGet, so tests can count and steer them. */
 export type Probes = {
   realpath(path: string): string;
-  run(clone: string, args: string[], timeoutMs: number, cleanupMs: number, signal?: AbortSignal): Promise<GitResult>;
+  run(clone: string, args: string[], timeoutMs: number, cleanupMs: number, signal?: AbortSignal, env?: NodeJS.ProcessEnv): Promise<GitResult>;
   mtime(path: string): number | null;
   now(): number;
+  /** The `gh` executable, or null; a probe without it never reads over HTTPS. */
+  ghPath?(): string | null;
+  /** Removes the temporary directory of an HTTPS read; may fail, and a failure never changes a result. */
+  removeDir?(dir: string): Promise<void> | void;
+  /** Creates the temporary directory of an HTTPS read under `base`. */
+  makeReadDir?(base: string): Promise<string>;
 };
 export const realProbes: Probes = {
   realpath: p => realpathSync(p),
-  run: (clone, args, timeoutMs, cleanupMs, signal) => runGit(clone, args, timeoutMs, cleanupMs, signal),
+  run: (clone, args, timeoutMs, cleanupMs, signal, env) => runGit(clone, args, timeoutMs, cleanupMs, signal, env),
   mtime: p => { try { return Math.round(statSync(p).mtimeMs); } catch { return null; } },
   now: () => Date.now(),
+  ghPath: () => findGh(),
 };
+
+/** `gh` on PATH or in the usual Homebrew directories; null when there is none. */
+export function findGh(env: NodeJS.ProcessEnv = process.env): string | null {
+  for (const dir of [...(env.PATH ?? "").split(delimiter), "/opt/homebrew/bin", "/usr/local/bin"]) {
+    if (!isAbsolute(dir)) continue;
+    const file = join(dir, "gh");
+    try { if (statSync(file).isFile()) { accessSync(file, constants.X_OK); return file; } } catch { /* not here */ }
+  }
+  return null;
+}
 
 /** In-process state of syncs: one at a time per clone, and when each clone was last fetched. */
 export type SyncState = { locks: Map<string, Promise<void>>; lastFetch: Map<string, number> };
@@ -168,6 +188,79 @@ async function withLock<T>(locks: Map<string, Promise<void>>, key: string, waitM
 }
 const LOCK_TIMEOUT = Symbol("lock timeout");
 
+/** The HTTPS URL of a GitHub remote URL, or null for any other host, shape, port or embedded credential. */
+export function githubHttps(url: string): string | null {
+  const m = /^(?:git@github\.com:|ssh:\/\/git@github\.com\/|https:\/\/github\.com\/)([A-Za-z0-9][A-Za-z0-9-]*)\/([A-Za-z0-9._-]+?)(?:\.git)?$/.exec(url);
+  if (!m || m[2] === "." || m[2] === "..") return null;
+  return `https://github.com/${m[1]}/${m[2]}`;
+}
+
+/**
+ * The HTTPS URL of the repository that a read of `origin` would read: built from the effective URL that git
+ * resolves for `origin` (after every `insteadOf` rule), never from `remote.origin.url` alone. Three local reads, no
+ * network; `run` bounds each by what is left of the preparation budget. Null means "read over SSH only". The values
+ * are read NUL-delimited and the effective URL is stripped of its terminating newline only, so whitespace that
+ * belongs to a configured URL is never lost (such a URL is rejected, not repaired).
+ */
+export async function httpsOrigin(run: (args: string[]) => Promise<GitResult>): Promise<string | null> {
+  const urls = await run(["config", "--get-all", "-z", "remote.origin.url"]);
+  if (urls.code !== 0) return null;
+  const values = urls.out.endsWith("\0") ? urls.out.slice(0, -1).split("\0") : urls.out.split("\0");
+  if (values.length !== 1 || values[0] === "") return null;
+  // `remote.origin.vcs` hands `origin` to a remote helper, which a direct HTTPS read would bypass: any value, or no answer, means SSH only.
+  const vcs = await run(["config", "--get-all", "-z", "remote.origin.vcs"]);
+  if (vcs.code !== 1 || vcs.out !== "") return null;
+  const eff = await run(["ls-remote", "--get-url", "origin"]);
+  return eff.code === 0 ? githubHttps(eff.out.replace(/\n$/, "")) : null;
+}
+
+/**
+ * The environment of the local preparation reads: the default one without `GIT_CONFIG`, which `git config` obeys
+ * and `ls-remote` ignores, so both reads see the configuration that the read of `origin` sees.
+ */
+export function prepEnv(base: NodeJS.ProcessEnv = process.env): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = { ...base, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0" };
+  delete env.GIT_CONFIG;
+  return env;
+}
+
+/**
+ * A fresh empty directory for the HTTPS read to run in; the caller removes it. Its parent becomes the one entry of
+ * `GIT_CEILING_DIRECTORIES`, a path list, so a parent that contains the list separator is refused: such a list
+ * would be read as several entries and could let git discover a surrounding repository.
+ */
+export async function makeReadDir(base = tmpdir()): Promise<string> {
+  if (!usableReadBase(base)) throw new Error("the temporary directory cannot be one ceiling entry");
+  return mkdtemp(join(base, "pi-https-"));
+}
+/** One entry of the ceiling list: an absolute path without the list separator. Decides both whether HTTPS is offered and what `makeReadDir` accepts. */
+export const usableReadBase = (base: string) => isAbsolute(base) && !base.includes(delimiter);
+
+const ISOLATED_DROP = /^(?:GIT_DIR|GIT_WORK_TREE|GIT_INDEX_FILE|GIT_CONFIG|GIT_CONFIG_PARAMETERS|GIT_CONFIG_COUNT|GIT_CONFIG_(?:KEY|VALUE)_\d+|GIT_SSH)$/;
+/**
+ * The environment of the HTTPS read, built for it and not inherited: nothing that redirects git to another
+ * repository or injects configuration, no global or system configuration, only the given transport, no SSH and no
+ * prompt of any kind. `protocol` is `https` in production; a test may allow another one for a local repository.
+ * `cwd` is the empty directory the read runs in: its parent becomes `GIT_CEILING_DIRECTORIES`, so git never looks
+ * for a repository above it, however the temporary directory is placed.
+ */
+export function httpsReadEnv(base: NodeJS.ProcessEnv, protocol = "https", cwd?: string): NodeJS.ProcessEnv {
+  const env: NodeJS.ProcessEnv = {};
+  for (const [k, v] of Object.entries(base)) if (!ISOLATED_DROP.test(k)) env[k] = v;
+  return {
+    ...env, GIT_OPTIONAL_LOCKS: "0", GIT_TERMINAL_PROMPT: "0", GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1",
+    GIT_ALLOW_PROTOCOL: protocol, GIT_SSH_COMMAND: "false", GIT_ASKPASS: "/usr/bin/false", SSH_ASKPASS: "/usr/bin/false",
+    ...(cwd ? { GIT_CEILING_DIRECTORIES: dirname(cwd) } : {}),
+  };
+}
+
+/** The arguments (after `-C <dir>`) of the HTTPS read: the existing `gh` login is the credential helper. Null when `gh` cannot be quoted as one word. */
+export function httpsReadArgs(url: string, ref: string, gh: string): string[] | null {
+  if (/[\n\r\0]/.test(gh)) return null;
+  const word = "'" + gh.replaceAll("'", "'\\''") + "'";
+  return ["-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", `credential.helper=!${word} auth git-credential`, "-c", "core.askPass=/usr/bin/false", "ls-remote", "--exit-code", url, ref];
+}
+
 type LsKind = "tip" | "missing" | "error" | "timeout" | "aborted";
 type LsSeen = { kind: LsKind; ms: number; tip?: string; err: string };
 type LsRemote = { tip: string } | { missing: true } | { fail: string };
@@ -185,54 +278,117 @@ const lsVerdict = (x: LsSeen): LsRemote => x.kind === "tip" ? { tip: x.tip! } : 
 const definitive = (x: LsSeen) => x.kind === "tip" || x.kind === "missing";
 
 /**
- * The ls-remote step as a hedged read. Read A starts at once with the whole window `first`; the end of that window
- * is fixed once, on the monotonic clock, so a step of the wall clock cannot move it. If A has not answered after
- * `L.lsRemoteHedge`, read B starts with what is left of that fixed window (B is not started at 0 or less).
- * The first definitive answer (the ref's sha, or the branch missing) wins and the other read is aborted and
- * awaited: runGit settles an aborted read within its cleanup time, and the call returns only after that. An error
- * while the other read still runs is not final: the other read decides, and when neither answers, an error text
- * is reported before a timeout (it names the cause). A alone failing fast is final. Nothing, neither timer nor
- * process, outlives the call.
+ * What an HTTPS read may report: git's own error text names the repository address (a refused request puts the whole
+ * URL in its first line), so a failed HTTPS read carries a fixed neutral text with its exit code instead. A success, the
+ * "branch missing" answer and the timeout and abort causes pass unchanged: none of them carries an address.
  */
-async function lsRemoteHedged(read: (limit: number, signal: AbortSignal) => Promise<GitResult>, ref: string, first: number, L: Limits): Promise<{ result: LsRemote; hedge: string | null }> {
-  const acA = new AbortController(), acB = new AbortController();
-  const cutoff = performance.now() + first;
-  let a: Promise<LsSeen> | undefined, b: Promise<LsSeen> | undefined, seenA: LsSeen | undefined, seenB: LsSeen | undefined, stagger: ReturnType<typeof setTimeout> | undefined, winner = "none";
-  const begin = (limit: number, ac: AbortController, keep: (x: LsSeen) => void) => {
+export function neutralHttps(g: GitResult): GitResult {
+  if (g.code === 0 || g.code === 2 || (g.code === -1 && (g.err === "git timed out" || g.err === "git aborted"))) return g;
+  return { code: g.code, out: "", err: `the HTTPS read failed (exit ${g.code})` };
+}
+
+/** The HTTPS side of the ls-remote step: `prepare` finds the URL within the budget left (null: SSH only); `read` is the read over it. */
+export type HttpsRead = {
+  prepare(left: () => number, signal: AbortSignal): Promise<string | null>;
+  read(url: string, limit: number, signal: AbortSignal): Promise<GitResult>;
+  /** Cleanups that `read` left running in the background (they never reject); the call awaits them, bounded, only after it has decided. */
+  background: Promise<unknown>[];
+};
+
+/**
+ * The ls-remote step. The SSH read S of `origin` starts at once with the whole window `first`; the end of that window
+ * is fixed once, on the monotonic clock, so a step of the wall clock cannot move it. When `L.lsRemoteHedge` leaves no
+ * room, S is the only read. Otherwise the HTTPS preparation P (absent without an HTTPS side: the same as null) runs
+ * next to S for at most `L.lsRemoteHedge`, and one of three things happens:
+ *  - P yields an HTTPS URL: the HTTPS read H starts with what is left of the window. There is no second SSH read.
+ *  - P yields null: SSH-only, as before: if S has not answered at `L.lsRemoteHedge`, a second SSH read B starts with
+ *    the rest of the window, and a fast S error is final.
+ *  - P is still running at `L.lsRemoteHedge`: P is aborted, HTTPS is off for this call, and B starts as above.
+ * The first definitive answer (the ref's sha, or the branch missing) wins and every other read is aborted and awaited:
+ * runGit settles an aborted read within its cleanup time, and the call returns only after that. An error while
+ * another read still runs is not final: that read decides, and when neither answers, the first error text is reported
+ * before a timeout (it names the cause). Processes and timers never outlive the call. The removal of an HTTPS read's
+ * empty temporary directory is awaited only for the time left until the cutoff of this step (never more than the
+ * bound of the process cleanup): when that time is gone the call returns and the removal finishes in the background.
+ */
+async function lsRemoteStep(read: (limit: number, signal: AbortSignal) => Promise<GitResult>, https: HttpsRead | undefined, ref: string, first: number, L: Limits): Promise<{ result: LsRemote; hedge: string | null }> {
+  type Who = "S" | "B" | "H";
+  type Tagged = { who: Who; x: LsSeen };
+  const ac = { S: new AbortController(), B: new AbortController(), H: new AbortController(), P: new AbortController() };
+  const t0 = performance.now(), cutoff = t0 + first;
+  const seen: Partial<Record<Who, LsSeen>> = {}, runs: Promise<unknown>[] = [], began = new Set<Who>();
+  let wakeTimer: ReturnType<typeof setTimeout> | undefined;
+  const begin = (who: Who, limit: number, fn: (limit: number, signal: AbortSignal) => Promise<GitResult>): Promise<Tagged> => {
     const t = performance.now();
-    const p = (async () => classifyLs(await read(limit, ac.signal), ref, Math.round(performance.now() - t)))();
-    return p.then(x => { keep(x); return x; });
+    began.add(who);
+    // A throw or rejection of the HTTPS runner is an ordinary read error, so SSH keeps deciding; the SSH read is left as it was.
+    const guarded = who === "H" ? async (l: number, sig: AbortSignal): Promise<GitResult> => { try { return neutralHttps(await fn(l, sig)); } catch { return { code: 128, out: "", err: "the HTTPS read could not run" }; } } : fn;
+    const run = (async (): Promise<Tagged> => { const x = classifyLs(await guarded(limit, ac[who].signal), ref, Math.round(performance.now() - t)); seen[who] = x; return { who, x }; })();
+    runs.push(run);
+    return run;
   };
-  let result: LsRemote;
+  // Two reads, the first to finish decides; the other is awaited only when the first one did not answer.
+  const decide = async (a: Promise<Tagged>, b: Promise<Tagged>): Promise<{ result: LsRemote; winner: Who | "none" }> => {
+    const f = await Promise.race([a, b]);
+    if (definitive(f.x)) return { result: lsVerdict(f.x), winner: f.who };
+    const [ra, rb] = await Promise.all([a, b]), o = f === ra ? rb : ra;
+    if (definitive(o.x)) return { result: lsVerdict(o.x), winner: o.who };
+    return { result: lsVerdict(f.x.kind === "error" ? f.x : o.x.kind === "error" ? o.x : f.x), winner: "none" };
+  };
+  let result: LsRemote, winner: Who | "none" = "none";
   try {
-    a = begin(first, acA, x => { seenA = x; });
-    if (L.lsRemoteHedge >= first) return { result: lsVerdict(await a), hedge: null };
-    const wake = new Promise<"stagger">(r => { stagger = setTimeout(() => r("stagger"), L.lsRemoteHedge); });
-    const started = a;
-    const early = await Promise.race([started, wake]);
-    if (early !== "stagger") return { result: lsVerdict(early), hedge: null };
-    const limit = Math.floor(cutoff - performance.now());
-    if (limit <= 0) return { result: lsVerdict(await started), hedge: null };
-    const second = begin(limit, acB, x => { seenB = x; });
-    b = second;
-    const firstDone = await Promise.race([started.then(x => ({ who: "A", x, other: second })), second.then(x => ({ who: "B", x, other: started }))]);
-    if (definitive(firstDone.x)) { winner = firstDone.who; result = lsVerdict(firstDone.x); }
+    const s = begin("S", first, read);
+    if (L.lsRemoteHedge >= first) return { result: lsVerdict((await s).x), hedge: null };
+    const wake = new Promise<{ who: "wake" }>(r => { wakeTimer = setTimeout(() => r({ who: "wake" }), L.lsRemoteHedge); });
+    const prepared = (https ? (async () => https.prepare(() => t0 + L.lsRemoteHedge - performance.now(), ac.P.signal))() : Promise.resolve(null)).catch(() => null);
+    runs.push(prepared);
+    const ready = prepared.then(url => ({ who: "P" as const, url }));
+    let url: string | null = null, staggered = false, ended: Tagged | undefined;
+    // A URL is accepted only before the preparation deadline, on the monotonic clock: the timer callback may run later than the deadline.
+    const prepDeadline = t0 + L.lsRemoteHedge;
+    const e1 = await Promise.race([s, ready, wake]);
+    if (e1.who === "S") {
+      // A definitive S answer ends the call; an S error is not final while P can still yield a URL.
+      if (definitive(e1.x)) return { result: lsVerdict(e1.x), hedge: null };
+      ended = e1;
+      const e2 = await Promise.race([ready, wake]);
+      url = e2.who === "P" ? e2.url : null;
+    } else if (e1.who === "P") url = e1.url;
+    else { staggered = true; ac.P.abort(); }
+    if (url && performance.now() >= prepDeadline) { url = null; staggered = true; ac.P.abort(); }
+    if (url) {
+      const limit = Math.floor(cutoff - performance.now());
+      if (limit <= 0) result = lsVerdict((ended ?? await s).x);
+      else {
+        ({ result, winner } = await decide(s, begin("H", limit, (l, signal) => https!.read(url!, l, signal))));
+      }
+    } else if (ended) result = lsVerdict(ended.x);
     else {
-      const other = await firstDone.other, win = definitive(other) ? other : null;
-      if (win) { winner = firstDone.who === "A" ? "B" : "A"; result = lsVerdict(win); }
-      else result = lsVerdict(firstDone.x.kind === "error" ? firstDone.x : other.kind === "error" ? other : firstDone.x);
+      if (!staggered) { const e = await Promise.race([s, wake]); if (e.who === "wake") staggered = true; else return { result: lsVerdict(e.x), hedge: null }; }
+      const limit = Math.floor(cutoff - performance.now());
+      if (limit <= 0) result = lsVerdict((await s).x);
+      else ({ result, winner } = await decide(s, begin("B", limit, read)));
     }
   } finally {
-    clearTimeout(stagger);
-    acA.abort(); acB.abort();
+    clearTimeout(wakeTimer);
+    for (const c of Object.values(ac)) c.abort();
     // Await the stopped reads: runGit settles an aborted read within its cleanup time. The bound below only
     // covers a probe that ignores the signal, so that one cannot hold the call forever.
-    let guard: ReturnType<typeof setTimeout> | undefined;
-    await Promise.race([Promise.allSettled([a, b]), new Promise(r => { guard = setTimeout(r, L.cleanup * 2 + 500); })]);
+    const bound = L.cleanup * 2 + 500;
+    let guard: ReturnType<typeof setTimeout> | undefined, rmGuard: ReturnType<typeof setTimeout> | undefined;
+    await Promise.race([Promise.allSettled(runs), new Promise(r => { guard = setTimeout(r, bound); })]);
     clearTimeout(guard);
+    // Only now is the list of removals complete (an aborted read registers its removal when it ends). They are an
+    // extra: awaited for the time left until the cutoff, never past it; a removal still running then finishes on its own.
+    const left = Math.min(bound, cutoff - performance.now());
+    if (left > 0 && https?.background.length) await Promise.race([Promise.allSettled(https.background), new Promise(r => { rmGuard = setTimeout(r, left); })]);
+    clearTimeout(rmGuard);
   }
   const text = (x: LsSeen | undefined) => `${x ? x.ms : "?"}ms ${x?.kind ?? "aborted"}`;
-  return { result, hedge: `ls-remote hedged, A ${text(seenA)}, B ${text(seenB)}, winner ${winner}` };
+  // HTTPS started: A is the HTTPS read, B the SSH read. SSH-only calls keep the old line (A and B both SSH).
+  if (began.has("H")) return { result, hedge: `ls-remote hedged, A https ${text(seen.H)}, B ssh ${text(seen.S)}, winner ${winner === "H" ? "A" : winner === "S" ? "B" : winner}` };
+  if (began.has("B")) return { result, hedge: `ls-remote hedged, A ${text(seen.S)}, B ${text(seen.B)}, winner ${winner === "S" ? "A" : winner}` };
+  return { result, hedge: null };
 }
 
 /**
@@ -293,7 +449,38 @@ export async function sourceGet(projectId: string, c: ProjectConfig, p: Probes =
       const changed = await changedFiles();
       if (changed) return done("dirty", `${changed} tracked file${changed === 1 ? "" : "s"} changed in ${clone}`);
       const lsArgs = ["ls-remote", "--exit-code", "origin", ref];
-      const ls = await lsRemoteHedged((limit, signal) => p.run(clone, lsArgs, limit, L.cleanup, signal), ref, budget(L.lsRemote), L);
+      const gh = p.ghPath?.() ?? null, readUrl = (url: string) => gh ? httpsReadArgs(url, ref, gh) : null;
+      // The read directory's parent is the one `GIT_CEILING_DIRECTORIES` entry: a temp path that is relative or has the list separator means SSH only.
+      const readBase = tmpdir(); // read once: the same base decides whether HTTPS is offered and is the one the read uses
+      const background: Promise<unknown>[] = [];
+      const https: HttpsRead | undefined = gh && readUrl("https://github.com/o/r") && usableReadBase(readBase) ? {
+        background,
+        prepare: (left, signal) => httpsOrigin(args => { const limit = Math.min(L.local, Math.floor(left())); return limit > 0 ? p.run(clone, args, limit, L.cleanup, signal, prepEnv()) : Promise.resolve({ code: -1, out: "", err: "git timed out" }); }),
+        read: async (url, limit, signal) => {
+          const end = performance.now() + limit, args = readUrl(url)!;
+          const remove = async (dir: string) => { try { await (p.removeDir ?? (d => rm(d, { recursive: true, force: true })))(dir); } catch { /* a cleanup failure never changes what the read found */ } };
+          if (signal.aborted) return { code: -1, out: "", err: "git aborted" };
+          // The directory is made asynchronously and the wait is bounded by the budget and the abort: a slow temporary
+          // filesystem can neither block the event loop nor hold the call; a directory that arrives late is removed.
+          const made = (p.makeReadDir ?? makeReadDir)(readBase);
+          let timer: ReturnType<typeof setTimeout> | undefined, onAbort: (() => void) | undefined;
+          const gate = await Promise.race([
+            made.then(dir => ({ dir }), () => ({ failed: true as const })),
+            new Promise<{ stop: string }>(r => { timer = setTimeout(() => r({ stop: "git timed out" }), Math.max(0, limit)); onAbort = () => r({ stop: "git aborted" }); signal.addEventListener("abort", onAbort, { once: true }); }),
+          ]);
+          clearTimeout(timer); signal.removeEventListener("abort", onAbort!);
+          if ("stop" in gate) { void made.then(remove, () => {}); return { code: -1, out: "", err: gate.stop }; }
+          if ("failed" in gate) return { code: -1, out: "", err: "cannot create a temporary directory" };
+          const dir = gate.dir, left = Math.floor(end - performance.now());
+          try {
+            // Decided or out of time meanwhile: git is not started.
+            if (signal.aborted) return { code: -1, out: "", err: "git aborted" };
+            if (left <= 0) return { code: -1, out: "", err: "git timed out" };
+            return await p.run(dir, args, left, L.cleanup, signal, httpsReadEnv(process.env, "https", dir));
+          } finally { background.push(remove(dir)); } // the outcome of git is published at once; the call awaits the cleanup, bounded, after it has decided
+        },
+      } : undefined;
+      const ls = await lsRemoteStep((limit, signal) => p.run(clone, lsArgs, limit, L.cleanup, signal), https, ref, budget(L.lsRemote), L);
       if (ls.hedge) hedged = ls.hedge;
       if ("missing" in ls.result) return done("unreachable", `branch ${branch} does not exist on origin`);
       if ("fail" in ls.result) return done("unreachable", `git ls-remote origin failed: ${ls.result.fail}`);

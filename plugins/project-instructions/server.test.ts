@@ -1,12 +1,13 @@
 import { execFileSync } from "node:child_process";
+import { createServer, type Server } from "node:http";
 import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { dirname, join } from "node:path";
 import matter from "gray-matter";
 import { afterEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
 import plugin from "./server.js";
-import { DOC_SKILL, GRACE_MS, ROOT_CAP, realProbes, runGit, scanSkill, sourceGet, type GitResult, type Limits, type Probes } from "./core.js";
+import { DOC_SKILL, GRACE_MS, ROOT_CAP, githubHttps, httpsOrigin, httpsReadArgs, httpsReadEnv, makeReadDir, neutralHttps, prepEnv, realProbes, runGit, scanSkill, sourceGet, usableReadBase, type GitResult, type Limits, type Probes } from "./core.js";
 
 const dirs: string[] = [], cleanups: (() => Promise<void>)[] = [];
 afterEach(async () => { for (const c of cleanups.splice(0)) await c(); for (const d of dirs.splice(0)) rmSync(d, { recursive: true, force: true }); });
@@ -446,7 +447,7 @@ it("runs one sync at a time per clone, and a call queued past its deadline touch
   expect(rec2.calls.length).toBe(before);
   unblock();
   expect(await first).toMatchObject({ state: "stale", reason: "sync failed: git timed out" });
-});
+}, 15_000); // its own 3 s deadline plus real git setup takes 4.1-4.7 s, close to the default 5 s timeout, also on the base
 
 it("gives every git call at most the time left of the call's deadline", async () => {
   const rec = recording(), s = await syncSetup(rec.probes), start = Date.now();
@@ -940,7 +941,7 @@ exec git-upload-pack "$@"
 `);
   chmodSync(wrapper, 0o755);
   let lsCalls = 0;
-  const probes: Probes = { ...realProbes, run: (clone, args, timeoutMs, cleanupMs, signal) => {
+  const probes: Probes = { ...realProbes, ghPath: () => null, run: (clone, args, timeoutMs, cleanupMs, signal) => {
     if (args[0] !== "ls-remote") return realProbes.run(clone, args, timeoutMs, cleanupMs, signal);
     const att = ["A", "B"][lsCalls++];
     if (!att) throw new Error("a third ls-remote was started");
@@ -984,3 +985,605 @@ it("real git: two slow reads end unreachable inside the window plus cleanup with
   expect(x.logs[0]).toMatch(HEDGE("timeout", "timeout", "none", "unreachable"));
   for (const att of ["A", "B"] as const) for (const pid of s.pids(att)) expect(running(pid)).toBe(false);
 }, 20_000);
+
+// ---- HTTPS freshness read ----
+
+const GH = "/opt/it's a path/gh";
+const PREP_URL = "git@github.com:example/repo.git", HTTPS_URL = "https://github.com/example/repo";
+type Call = { kind: "S" | "H" | "cfg" | "eff"; clone: string; args: string[]; limit: number; signal: AbortSignal | undefined; at: number; env: NodeJS.ProcessEnv | undefined };
+type HttpsOpts = {
+  s: LsStep[]; h?: LsStep; gh?: string | null; dirty?: boolean; branch?: string;
+  /**
+   * The effective-URL read answers after `after` ms; `urls` is the output of `config --get-all -z`. `lateAbort`: answers the abort that late.
+   * `ignoreLimit`: does not time out at its own limit (a probe that is still pending at the deadline).
+   * `spinTo`: blocks the event loop from `after` until that many ms after the start, then answers: the answer arrives after the
+   * preparation deadline but before the timer callbacks that are due have run.
+   */
+  prep?: { after: number; eff?: string; urls?: string; vcs?: string; lateAbort?: number; ignoreLimit?: boolean; spinTo?: number };
+};
+function httpsProbes(o: HttpsOpts) {
+  const calls: Call[] = [], started = Date.now(), counts = { S: 0 };
+  let prepSettled = false;
+  const later = (call: Call, after: number, res: GitResult, abortDelay = 0, opts: { ignoreLimit?: boolean; spinTo?: number } = {}) => new Promise<GitResult>(resolve => {
+    const end = (r: GitResult) => { clearTimeout(timer); clearTimeout(done); resolve(r); };
+    const timer = opts.ignoreLimit ? undefined : setTimeout(() => end({ code: -1, out: "", err: "git timed out" }), call.limit);
+    const done = setTimeout(() => { while (opts.spinTo && Date.now() - started < opts.spinTo); end(res); }, after);
+    call.signal?.addEventListener("abort", () => { clearTimeout(done); setTimeout(() => end({ code: -1, out: "", err: "git aborted" }), abortDelay); }, { once: true });
+  });
+  const probes: Probes = {
+    realpath: p => p, mtime: () => null, now: () => Date.now(), ghPath: () => o.gh === undefined ? GH : o.gh,
+    run: (clone, args, limit, _cleanup, signal, env) => {
+      const ok = (out = ""): Promise<GitResult> => Promise.resolve({ code: 0, out, err: "" });
+      if (args[0] === "rev-parse" && args[1] === "--is-inside-work-tree") return ok("true\n");
+      if (args[0] === "rev-parse" && args[1] === "--symbolic-full-name") return ok(`refs/heads/${o.branch ?? "main"}\n`);
+      if (args[0] === "rev-parse" && args[1] === "HEAD") return ok(HEAD + "\n");
+      if (args[0] === "rev-parse" && args.includes("--verify")) return Promise.resolve({ code: 1, out: "", err: "" });
+      if (args[0] === "rev-parse") return ok(".git\n");
+      if (args[0] === "status") return ok(o.dirty ? " M a.txt\n" : "");
+      const base = { clone, args, limit, signal, at: Date.now() - started, env };
+      if (args[0] === "config" && args.includes("remote.origin.vcs")) { calls.push({ kind: "cfg", ...base }); return o.prep?.vcs !== undefined ? ok(o.prep.vcs + "\0") : Promise.resolve({ code: 1, out: "", err: "" }); }
+      if (args[0] === "config") { calls.push({ kind: "cfg", ...base }); return ok(o.prep?.urls ?? PREP_URL + "\0"); }
+      if (args[0] === "ls-remote" && args[1] === "--get-url") {
+        const call: Call = { kind: "eff", ...base };
+        calls.push(call);
+        return later(call, o.prep?.after ?? 0, { code: 0, out: (o.prep?.eff ?? PREP_URL) + "\n", err: "" }, o.prep?.lateAbort, o.prep).finally(() => { prepSettled = true; });
+      }
+      if (args[0] === "ls-remote") {
+        const call: Call = { kind: "S", ...base };
+        calls.push(call);
+        return later(call, o.s[counts.S]!.after, o.s[counts.S++]!.res);
+      }
+      if (args[0] === "-c") { const call: Call = { kind: "H", ...base }; calls.push(call); return later(call, o.h!.after, o.h!.res); }
+      throw new Error("unexpected git call " + args.join(" "));
+    },
+  };
+  return { probes, calls, prepSettled: () => prepSettled };
+}
+const HX = { lsRemote: 800, lsRemoteHedge: 300, cleanup: 100, local: 200 };
+const httpsRun = (o: HttpsOpts, limits: Partial<Limits> = HX) => {
+  const h = httpsProbes(o), logs: string[] = [], started = Date.now();
+  return sourceGet("proj_example", cfg, h.probes, { limits, log: l => logs.push(l) }).then(r => ({ r, logs, ms: Date.now() - started, calls: h.calls, prepSettled: h.prepSettled }));
+};
+const kinds = (calls: Call[], k: Call["kind"]) => calls.filter(c => c.kind === k);
+const lsErr = (err: string): GitResult => ({ code: 128, out: "", err });
+const lsMissing: GitResult = { code: 2, out: "", err: "" };
+// A is the HTTPS read, B the SSH read.
+const HLOG = (a: string, b: string, winner: "A" | "B" | "none", outcome: string) => new RegExp(`^source\\.get proj_example: ls-remote hedged, A https \\d+ms ${a}, B ssh \\d+ms ${b}, winner ${winner}, outcome ${outcome}$`);
+
+it("https: the check starts one SSH read and one HTTPS read, the HTTPS answer wins, and nothing is left behind", async () => {
+  vi.useFakeTimers();
+  try {
+    const h = httpsProbes({ s: [{ after: never, res: lsTip() }], h: { after: 60, res: lsTip() }, prep: { after: 40 } }), logs: string[] = [];
+    // The directory comes from the probe (real file system calls do not follow fake timers).
+    const pending = sourceGet("proj_example", cfg, { ...h.probes, makeReadDir: async () => "/probe/read-dir", removeDir: () => {} }, { limits: HX, log: l => logs.push(l) });
+    await vi.advanceTimersByTimeAsync(200);
+    expect(await pending).toMatchObject({ state: "fresh", originHead: HEAD });
+    expect(kinds(h.calls, "S")).toHaveLength(1);
+    expect(kinds(h.calls, "S")[0]!.signal!.aborted).toBe(true);
+    expect(kinds(h.calls, "H")).toHaveLength(1);
+    expect(logs).toEqual([expect.stringMatching(HLOG("tip", "aborted", "A", "fresh"))]);
+    expect(vi.getTimerCount()).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("https: a missing branch is unreachable, a different tip is stale", async () => {
+  const missing = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsMissing } });
+  expect(missing.r).toMatchObject({ state: "unreachable", reason: "branch main does not exist on origin" });
+  const other = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsTip(OTHER) } });
+  expect(other.r).toMatchObject({ state: "stale", originHead: OTHER });
+  expect(other.logs[0]).toMatch(HLOG("tip", "aborted", "A", "stale"));
+});
+
+it("https: a hanging HTTPS read cannot cost an SSH answer that comes late inside the window", async () => {
+  const x = await httpsRun({ s: [{ after: 500, res: lsTip() }], h: { after: never, res: lsTip() } });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "H")[0]!.signal!.aborted).toBe(true);
+  expect(kinds(x.calls, "S")).toHaveLength(1);
+  expect(x.ms).toBeLessThan(HX.lsRemote);
+  expect(x.logs[0]).toMatch(HLOG("aborted", "tip", "B", "fresh"));
+});
+
+it("https: errors are not final while the other read runs, and the first error names the cause", async () => {
+  const a = await httpsRun({ s: [{ after: 400, res: lsTip() }], h: { after: 30, res: lsErr("fatal: no credentials") } });
+  expect(a.r.state).toBe("fresh");
+  const b = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsErr("fatal: no credentials") } });
+  expect(b.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: the HTTPS read failed (exit 128)" });
+  expect(b.ms).toBeLessThan(HX.lsRemote + HX.cleanup + 100);
+  const c = await httpsRun({ s: [{ after: 400, res: lsErr("ssh: reset") }], h: { after: 30, res: lsErr("fatal: no credentials") } });
+  expect(c.r).toMatchObject({ reason: "git ls-remote origin failed: the HTTPS read failed (exit 128)" });
+  const d = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: never, res: lsTip() } });
+  expect(d.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out" });
+  expect(d.ms).toBeLessThan(HX.lsRemote + HX.cleanup + 100);
+  expect(d.logs[0]).toMatch(HLOG("timeout", "timeout", "none", "unreachable"));
+});
+
+it("https: a slow preparation does not delay SSH, and the HTTPS read gets the window that is left", async () => {
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsTip() }, prep: { after: 150 } });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "S")[0]!.limit).toBeGreaterThanOrEqual(HX.lsRemote - 20);
+  expect(kinds(x.calls, "H")[0]!.limit).toBeLessThanOrEqual(HX.lsRemote - 150 + 20);
+  expect(kinds(x.calls, "H")[0]!.limit).toBeGreaterThan(HX.lsRemote - 150 - 150);
+  for (const c of [...kinds(x.calls, "cfg"), ...kinds(x.calls, "eff")]) expect(c.limit).toBeLessThanOrEqual(HX.local);
+});
+
+it("https transitions: (a) a preparation still running at the stagger is aborted and awaited, HTTPS stays off, SSH hedges as before", async () => {
+  // The local read may take longer than the budget (limit 1000 ms), so the preparation is genuinely still pending at the deadline.
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], h: { after: 10, res: lsTip() }, prep: { after: 5000, lateAbort: 150, ignoreLimit: true } }, { ...HX, local: 1000 });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "eff")[0]!.signal!.aborted).toBe(true);
+  expect(x.prepSettled()).toBe(true);
+  expect(kinds(x.calls, "H")).toHaveLength(0);
+  expect(kinds(x.calls, "S")).toHaveLength(2);
+  expect(kinds(x.calls, "S")[1]!.at).toBeGreaterThanOrEqual(HX.lsRemoteHedge - 20);
+  expect(kinds(x.calls, "S")[1]!.limit).toBeLessThanOrEqual(HX.lsRemote - HX.lsRemoteHedge + 20);
+  expect(x.logs).toEqual([expect.stringMatching(/^source\.get proj_example: ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/)]);
+});
+
+it("https transitions: (a') a preparation that ignores the abort and answers a URL late never starts HTTPS", async () => {
+  const h = httpsProbes({ s: [{ after: never, res: lsTip() }, { after: 450, res: lsTip() }], h: { after: 10, res: lsTip() }, prep: { after: 450, ignoreLimit: true } }), inner = h.probes.run;
+  const probes: Probes = { ...h.probes, run: (c, args, limit, cleanup, signal, env) => args[1] === "--get-url" ? inner(c, args, limit, cleanup, undefined, env) : inner(c, args, limit, cleanup, signal, env) };
+  const r = await sourceGet("proj_example", cfg, probes, { limits: { ...HX, local: 1000 }, log: () => {} });
+  expect(r.state).toBe("fresh");
+  expect(kinds(h.calls, "H")).toHaveLength(0);
+});
+
+it("https transitions: (a'') a URL that arrives after the preparation deadline is refused even before the stagger timer has run", async () => {
+  // The preparation answers successfully at 420 ms (deadline 300 ms) while the event loop was blocked, so its answer is
+  // processed before the due stagger timer: without the deadline check HTTPS would start and suppress the second SSH read.
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], h: { after: 10, res: lsTip() }, prep: { after: 250, spinTo: 420, ignoreLimit: true } }, { ...HX, local: 1000 });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "H")).toHaveLength(0);
+  expect(kinds(x.calls, "S")).toHaveLength(2);
+  expect(kinds(x.calls, "S")[1]!.at).toBeGreaterThanOrEqual(HX.lsRemoteHedge - 20);
+  expect(x.logs[0]).toMatch(/ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/);
+});
+
+it("https transitions: (b) a definitive SSH answer during the preparation ends the call, HTTPS never starts", async () => {
+  const x = await httpsRun({ s: [{ after: 100, res: lsTip() }], h: { after: 10, res: lsTip() }, prep: { after: 250 } });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "H")).toHaveLength(0);
+  expect(kinds(x.calls, "eff")[0]!.signal!.aborted).toBe(true);
+  expect(x.prepSettled()).toBe(true);
+  expect(x.logs).toEqual([]);
+});
+
+it("https transitions: (c) an SSH error during the preparation is not final when HTTPS then decides", async () => {
+  const x = await httpsRun({ s: [{ after: 50, res: lsErr("ssh: reset") }], h: { after: 60, res: lsTip() }, prep: { after: 150 } });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "S")).toHaveLength(1);
+  expect(kinds(x.calls, "H")).toHaveLength(1);
+  expect(x.logs).toEqual([expect.stringMatching(HLOG("tip", "error", "A", "fresh"))]);
+});
+
+it("https transitions: (d) an SSH error and no HTTPS URL: the SSH error is the result, no second read", async () => {
+  const x = await httpsRun({ s: [{ after: 50, res: lsErr("ssh: reset") }, { after: 10, res: lsTip() }], prep: { after: 150, eff: "git@mirror.example:example/repo.git" } });
+  expect(x.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: ssh: reset" });
+  expect(kinds(x.calls, "S")).toHaveLength(1);
+  expect(kinds(x.calls, "H")).toHaveLength(0);
+});
+
+it("https transitions: (e) no HTTPS URL: SSH-only, the second SSH read starts at the stagger counted from the step start", async () => {
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], prep: { after: 100, eff: "git@mirror.example:example/repo.git" } });
+  expect(x.r.state).toBe("fresh");
+  expect(kinds(x.calls, "S")).toHaveLength(2);
+  expect(kinds(x.calls, "S")[1]!.at).toBeGreaterThanOrEqual(HX.lsRemoteHedge - 20);
+  expect(kinds(x.calls, "S")[1]!.at).toBeLessThan(HX.lsRemoteHedge + 150);
+  expect(x.logs[0]).toMatch(/ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/);
+});
+
+it("https transitions: (f) without gh, or with two origin URLs, it is exactly the previous behaviour", async () => {
+  const none = await httpsRun({ s: [{ after: 10, res: lsErr("fatal: no route") }, { after: 10, res: lsTip() }], gh: null });
+  expect(none.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: fatal: no route" });
+  expect(none.calls.map(c => c.kind)).toEqual(["S"]);
+  const two = await httpsRun({ s: [{ after: 10, res: lsErr("fatal: no route") }, { after: 10, res: lsTip() }], prep: { after: 0, urls: PREP_URL + "\0git@github.com:example/other.git\0" } });
+  expect(two.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: fatal: no route" });
+  expect(kinds(two.calls, "H")).toHaveLength(0);
+  expect(kinds(two.calls, "S")).toHaveLength(1);
+  // gh at a path that cannot be quoted as one shell word: SSH only, no preparation at all.
+  const odd = await httpsRun({ s: [{ after: 10, res: lsTip() }], gh: "/opt/a\nb/gh" });
+  expect(odd.calls.map(c => c.kind)).toEqual(["S"]);
+});
+
+it("https: the read names the URL and not origin, runs outside any repository, and gets an isolated environment", async () => {
+  vi.stubEnv("GIT_DIR", "/elsewhere/.git"); vi.stubEnv("GIT_WORK_TREE", "/elsewhere"); vi.stubEnv("GIT_INDEX_FILE", "/elsewhere/index");
+  vi.stubEnv("GIT_CONFIG", "/elsewhere/config"); vi.stubEnv("GIT_CONFIG_PARAMETERS", "'a.b=c'"); vi.stubEnv("GIT_CONFIG_COUNT", "1");
+  vi.stubEnv("GIT_CONFIG_KEY_0", "url.x.insteadOf"); vi.stubEnv("GIT_CONFIG_VALUE_0", "y"); vi.stubEnv("GIT_SSH", "/usr/bin/ssh");
+  vi.stubEnv("GIT_ASKPASS", "/tmp/askpass"); vi.stubEnv("HTTPS_PROXY", "http://proxy.example:3128");
+  try {
+    const x = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsTip() } });
+    expect(x.r.state).toBe("fresh");
+    const h = kinds(x.calls, "H")[0]!;
+    // A fresh empty directory in the OS temp directory, outside any repository whatever the temp directory is inside of.
+    expect(dirname(h.clone)).toBe(tmpdir());
+    expect(h.env!.GIT_CEILING_DIRECTORIES).toBe(dirname(h.clone));
+    expect(existsSync(h.clone)).toBe(false);
+    for (const c of [...kinds(x.calls, "cfg"), ...kinds(x.calls, "eff")]) { expect(c.env).not.toHaveProperty("GIT_CONFIG"); expect(c.clone).not.toBe(h.clone); }
+    expect(h.args).not.toContain("origin");
+    expect(h.args).toEqual(["-c", "http.followRedirects=false", "-c", "credential.helper=", "-c", "credential.helper=!'/opt/it'\\''s a path/gh' auth git-credential", "-c", "core.askPass=/usr/bin/false", "ls-remote", "--exit-code", HTTPS_URL, "refs/heads/main"]);
+    for (const k of ["GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_CONFIG", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_COUNT", "GIT_CONFIG_KEY_0", "GIT_CONFIG_VALUE_0", "GIT_SSH"]) expect(h.env).not.toHaveProperty(k);
+    expect(h.env).toMatchObject({ GIT_CONFIG_GLOBAL: "/dev/null", GIT_CONFIG_SYSTEM: "/dev/null", GIT_CONFIG_NOSYSTEM: "1", GIT_ALLOW_PROTOCOL: "https", GIT_SSH_COMMAND: "false", GIT_TERMINAL_PROMPT: "0", GIT_ASKPASS: "/usr/bin/false", SSH_ASKPASS: "/usr/bin/false", HTTPS_PROXY: "http://proxy.example:3128" });
+    expect(httpsReadEnv({}).GIT_ALLOW_PROTOCOL).toBe("https");
+    // The SSH read and the local reads keep the default environment and the clone.
+    expect(kinds(x.calls, "S")[0]!.env).toBeUndefined();
+    expect(kinds(x.calls, "S")[0]!.args).toEqual(["ls-remote", "--exit-code", "origin", "refs/heads/main"]);
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("https: a dirty clone, another branch and a missing clone still make no ls-remote or preparation call", async () => {
+  const dirty = await httpsRun({ s: [{ after: 10, res: lsTip() }], h: { after: 10, res: lsTip() }, dirty: true });
+  expect(dirty.r.state).toBe("dirty");
+  const wrong = await httpsRun({ s: [{ after: 10, res: lsTip() }], h: { after: 10, res: lsTip() }, branch: "other" });
+  expect(wrong.r.state).toBe("wrong_branch");
+  const missing = await sourceGet("proj_example", cfg, { ...httpsProbes({ s: [] }).probes, realpath: () => { throw new Error("ENOENT"); } }, { limits: HX });
+  expect(missing.state).toBe("missing");
+  expect(dirty.calls.length + wrong.calls.length).toBe(0);
+});
+
+it("githubHttps accepts the three GitHub shapes with and without .git, and nothing else", () => {
+  for (const u of ["git@github.com:example/repo.git", "git@github.com:example/repo", "ssh://git@github.com/example/repo.git", "ssh://git@github.com/example/repo", "https://github.com/example/repo.git", "https://github.com/example/repo"]) expect(githubHttps(u)).toBe(HTTPS_URL);
+  expect(githubHttps("git@github.com:example/my.repo-1.git")).toBe("https://github.com/example/my.repo-1");
+  for (const u of ["git@mirror.example:example/repo.git", "https://mirror.example/example/repo", "https://github.com.evil.example/example/repo", "ssh://git@github.com:2222/example/repo.git", "https://user:token@github.com/example/repo.git",
+    "ssh://github.com/example/repo", "git@github.com:example", "git@github.com:example/repo/extra", "http://github.com/example/repo", "git@github.com:/example/repo", "file:///srv/example/repo", "origin", "", "git@github.com:example/..", "git@github.com:example/repo.git\n"]) expect(githubHttps(u), u).toBeNull();
+});
+
+/** A real clone whose origin is `url`; `rules` are `insteadOf` rules set in the clone's own configuration. */
+function originClone(url: string, rules: [string, string][] = [], extraUrls: string[] = []) {
+  const clone = makeClone();
+  git(clone, "remote", "add", "origin", url);
+  for (const u of extraUrls) git(clone, "config", "--add", "remote.origin.url", u);
+  for (const [to, from] of rules) git(clone, "config", `url.${to}.insteadOf`, from);
+  return clone;
+}
+const originOf = (clone: string) => httpsOrigin(args => runGit(clone, args, 5000, 500));
+const effective = (clone: string) => git(clone, "ls-remote", "--get-url", "origin");
+
+it("httpsOrigin: names the repository that git reads for origin, after insteadOf rules", async () => {
+  const plain = originClone("git@github.com:example-org/repo.git");
+  expect(await originOf(plain)).toBe("https://github.com/example-org/repo");
+  expect(await originOf(originClone("ssh://git@github.com/example-org/repo"))).toBe("https://github.com/example-org/repo");
+  expect(await originOf(originClone("https://github.com/example-org/repo.git"))).toBe("https://github.com/example-org/repo");
+  // An organisation rewrite: HTTPS names the rewritten repository, which is what `--get-url` says.
+  const rewritten = originClone("https://github.com/example-org/repo.git", [["git@github.com:example-new/", "https://github.com/example-org/"]]);
+  expect(effective(rewritten)).toBe("git@github.com:example-new/repo.git");
+  expect(await originOf(rewritten)).toBe("https://github.com/example-new/repo");
+  // A host rewrite to a mirror, a port and embedded credentials: SSH-only.
+  const mirror = originClone("git@github.com:example-org/repo.git", [["git@mirror.example:", "git@github.com:"]]);
+  expect(effective(mirror)).toBe("git@mirror.example:example-org/repo.git");
+  expect(await originOf(mirror)).toBeNull();
+  expect(await originOf(originClone("ssh://git@github.com:2222/example-org/repo.git"))).toBeNull();
+  expect(await originOf(originClone("https://user:token@github.com/example-org/repo.git"))).toBeNull();
+  expect(await originOf(originClone("git@mirror.example:example-org/repo.git"))).toBeNull();
+  // Two values of remote.origin.url: not safe to name one of them.
+  expect(await originOf(originClone("git@github.com:example-org/repo.git", [], ["git@github.com:example-org/other.git"]))).toBeNull();
+  // No origin at all.
+  expect(await originOf(makeClone())).toBeNull();
+});
+
+// Real git against local servers: the HTTPS read goes through runGit like production, with the protocol as the only injected difference.
+const fakeTool = (name: string, body: string) => { const dir = join(tmp(), "a b'c"); mkdirSync(dir); const f = join(dir, name); writeFileSync(f, `#!/bin/sh\n${body}\n`); chmodSync(f, 0o755); return f; };
+const hostile = (origin: string, other: string, home: string): NodeJS.ProcessEnv => ({
+  GIT_CONFIG_COUNT: "1", GIT_CONFIG_KEY_0: "url./nonexistent-a/.insteadOf", GIT_CONFIG_VALUE_0: origin, GIT_DIR: join(other, ".git"), HOME: home,
+});
+
+it("real git: the HTTPS read ignores injected and global configuration and a foreign repository, and the unisolated read does not", async () => {
+  const o = makeOrigin(), other = makeClone(), home = tmp(), gh = fakeTool("gh", "exit 1");
+  writeFileSync(join(home, ".gitconfig"), `[url "/nonexistent-b/"]\n\tinsteadOf = ${o.origin}\n`);
+  const bad = hostile(o.origin, other, home), args = httpsReadArgs(o.origin, "refs/heads/main", gh)!;
+  const isolated = await runGit(tmpdir(), args, 15_000, 500, undefined, httpsReadEnv({ ...process.env, ...bad }, "file"));
+  expect(isolated).toMatchObject({ code: 0 });
+  expect(isolated.out).toContain(git(o.origin, "rev-parse", "refs/heads/main") + "\trefs/heads/main");
+  // Control: the same read with an inherited environment fails, so the pass above proves the isolation.
+  const control = await runGit(tmpdir(), args, 15_000, 500, undefined, { ...process.env, ...bad, GIT_ALLOW_PROTOCOL: "file", GIT_TERMINAL_PROMPT: "0" });
+  expect(control.code).not.toBe(0);
+  // The URL itself is unchanged under the production environment and arguments, with no transport involved.
+  const url = "https://github.com/example/repo", show = httpsReadArgs(url, "refs/heads/main", gh)!.map(a => a === "--exit-code" ? "--get-url" : a).slice(0, -1);
+  const prod = await runGit(tmpdir(), show, 15_000, 500, undefined, httpsReadEnv({ ...process.env, ...hostile(url, other, home) }));
+  expect(prod.out.trim()).toBe(url);
+  const rewritten = await runGit(tmpdir(), show, 15_000, 500, undefined, { ...process.env, ...hostile(url, other, home) });
+  expect(rewritten.out.trim()).not.toBe(url);
+}, 30_000);
+
+async function authServer() {
+  const server: Server = createServer((_req, res) => { res.writeHead(401, { "WWW-Authenticate": 'Basic realm="example"' }); res.end(); });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  cleanups.push(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+  return `http://127.0.0.1:${(server.address() as { port: number }).port}/example/repo`;
+}
+
+it("real git: a login prompt is suppressed completely: a failing helper never reaches an askpass script, a control run does", async () => {
+  const url = await authServer(), marker = join(tmp(), "asked"), askpass = fakeTool("askpass", `: > '${marker}'\necho x`), gh = fakeTool("gh", "exit 1");
+  const args = httpsReadArgs(url, "refs/heads/main", gh)!;
+  const isolated = await runGit(tmpdir(), args, 15_000, 500, undefined, httpsReadEnv({ ...process.env, GIT_ASKPASS: askpass, SSH_ASKPASS: askpass }, "http"));
+  expect(isolated.code).not.toBe(0);
+  expect(existsSync(marker)).toBe(false);
+  const i = args.indexOf("core.askPass=/usr/bin/false"), loose = [...args.slice(0, i - 1), ...args.slice(i + 1)];
+  await runGit(tmpdir(), loose, 15_000, 500, undefined, { ...httpsReadEnv({ ...process.env }, "http"), GIT_ASKPASS: askpass, SSH_ASKPASS: askpass });
+  expect(existsSync(marker)).toBe(true);
+}, 30_000);
+
+it("real git: an aborted HTTPS read leaves no credential helper running", async () => {
+  const url = await authServer(), dir = tmp(), pidFile = join(dir, "pid"), sleepFile = join(dir, "sleep");
+  const gh = fakeTool("gh", `echo $$ > '${pidFile}'\nsleep 300 &\necho $! > '${sleepFile}'\nwait`);
+  const ac = new AbortController(), started = Date.now(), run = runGit(tmpdir(), httpsReadArgs(url, "refs/heads/main", gh)!, 20_000, 300, ac.signal, httpsReadEnv({ ...process.env }, "http"));
+  await vi.waitFor(() => expect(existsSync(sleepFile) && readFileSync(sleepFile, "utf8").trim() !== "").toBe(true), { timeout: 10_000 });
+  ac.abort();
+  expect(await run).toEqual({ code: -1, out: "", err: "git aborted" });
+  expect(Date.now() - started).toBeLessThan(5000);
+  for (const f of [pidFile, sleepFile]) expect(running(Number(readFileSync(f, "utf8").trim()))).toBe(false);
+}, 30_000);
+
+it("httpsOrigin: whitespace that belongs to a configured URL is never repaired, and a URL that GIT_CONFIG hides is still seen", async () => {
+  // Git keeps trailing whitespace of a quoted value: this is not the GitHub URL it looks like.
+  const spaced = originClone("git@github.com:example-org/repo.git ");
+  // (`git()` trims its output, so read the raw bytes; the configured value is what a rewrite rule of the machine cannot change.)
+  expect(execFileSync("git", ["-C", spaced, "config", "remote.origin.url"], { encoding: "utf8" })).toBe("git@github.com:example-org/repo.git \n");
+  expect(await originOf(spaced)).toBeNull();
+  expect(await originOf(originClone("git@github.com:example-org/repo.git\t"))).toBeNull();
+  expect(await originOf(originClone(" git@github.com:example-org/repo.git"))).toBeNull();
+  // Two URLs where GIT_CONFIG shows `git config` only one of them: ls-remote ignores GIT_CONFIG, so the preparation must not obey it either.
+  const two = originClone("git@github.com:example-org/repo.git", [], ["git@github.com:example-org/other.git"]);
+  const hidden = join(tmp(), "hidden.config");
+  writeFileSync(hidden, '[remote "origin"]\n\turl = git@github.com:example-org/repo.git\n');
+  vi.stubEnv("GIT_CONFIG", hidden);
+  try {
+    // Control: the default environment obeys GIT_CONFIG and sees one value.
+    expect(await httpsOrigin(args => runGit(two, args, 5000, 500))).not.toBeNull();
+    expect(await httpsOrigin(args => runGit(two, args, 5000, 500, undefined, prepEnv()))).toBeNull();
+    expect(prepEnv()).not.toHaveProperty("GIT_CONFIG");
+  } finally { vi.unstubAllEnvs(); }
+});
+
+it("real git: the HTTPS read cannot discover the repository its temporary directory happens to sit in", async () => {
+  const o = makeOrigin(), repo = tmp(), gh = fakeTool("gh", "exit 1");
+  git(repo, "init", "-q");
+  // The repository's own configuration would send this URL to a path that does not exist.
+  git(repo, "config", "url./nonexistent-c/.insteadOf", o.origin);
+  mkdirSync(join(repo, "tmp"));
+  const dir = await makeReadDir(join(repo, "tmp")), args = httpsReadArgs(o.origin, "refs/heads/main", gh)!, env = httpsReadEnv({ ...process.env }, "file", dir);
+  expect(env.GIT_CEILING_DIRECTORIES).toBe(join(repo, "tmp"));
+  const read = await runGit(dir, args, 15_000, 500, undefined, env);
+  expect(read).toMatchObject({ code: 0 });
+  expect(read.out).toContain(git(o.origin, "rev-parse", "refs/heads/main") + "\trefs/heads/main");
+  // Control: the same read without the ceiling finds the repository, applies its rule and fails.
+  const { GIT_CEILING_DIRECTORIES: _ceiling, ...open } = env;
+  expect((await runGit(dir, args, 15_000, 500, undefined, open)).code).not.toBe(0);
+}, 30_000);
+
+it("https: a failing cleanup of the read directory never discards git's result or the SSH fallback", async () => {
+  const dirs: string[] = [];
+  const run = async (o: HttpsOpts) => {
+    const h = httpsProbes(o), logs: string[] = [];
+    const r = await sourceGet("proj_example", cfg, { ...h.probes, removeDir: d => { dirs.push(d); throw new Error("EIO: storage unavailable"); } }, { limits: HX, log: l => logs.push(l) });
+    return { r, logs, calls: h.calls };
+  };
+  // HTTPS fails and its cleanup throws while SSH is still pending: SSH's tip still gives fresh.
+  const a = await run({ s: [{ after: 400, res: lsTip() }], h: { after: 30, res: lsErr("fatal: no credentials") } });
+  expect(a.r).toMatchObject({ state: "fresh", originHead: HEAD });
+  expect(a.logs[0]).toMatch(HLOG("error", "tip", "B", "fresh"));
+  // HTTPS answers and its cleanup throws: the answer is kept and SSH is aborted.
+  const b = await run({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsTip() } });
+  expect(b.r.state).toBe("fresh");
+  expect(kinds(b.calls, "S")[0]!.signal!.aborted).toBe(true);
+  expect(dirs).toHaveLength(2);
+  for (const d of dirs) rmSync(d, { recursive: true, force: true });
+});
+
+it("https: a temporary directory that is relative or whose path contains the list separator means SSH only", async () => {
+  for (const bad of [join(tmp(), "a:b"), "relative-tmp", "./relative-tmp"]) {
+    vi.stubEnv("TMPDIR", bad);
+    try {
+      const x = await httpsRun({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], h: { after: 10, res: lsTip() } });
+      expect(x.r.state, bad).toBe("fresh");
+      expect(x.calls.map(c => c.kind), bad).toEqual(["S", "S"]);
+      expect(x.logs[0], bad).toMatch(/ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/);
+    } finally { vi.unstubAllEnvs(); }
+  }
+  expect(usableReadBase("/var/tmp")).toBe(true);
+  expect([usableReadBase("tmp"), usableReadBase("/a:b"), usableReadBase("")]).toEqual([false, false, false]);
+  await expect(makeReadDir("relative-tmp")).rejects.toThrow();
+});
+
+it("real git: a temporary path with the list separator under a repository is refused, because its ceiling would not hold", async () => {
+  const o = makeOrigin(), repo = tmp(), gh = fakeTool("gh", "exit 1");
+  git(repo, "init", "-q");
+  git(repo, "config", "url./nonexistent-d/.insteadOf", o.origin);
+  const base = join(repo, "a:b");
+  mkdirSync(base);
+  await expect(makeReadDir(base)).rejects.toThrow();
+  // The hazard: a ceiling list built from that parent is read as `<repo>/a` and `b`, the repository is discovered and its rule applies.
+  const dir = join(base, "x"), args = httpsReadArgs(o.origin, "refs/heads/main", gh)!;
+  mkdirSync(dir);
+  const env = { ...httpsReadEnv({ ...process.env }, "file"), GIT_CEILING_DIRECTORIES: base };
+  expect((await runGit(dir, args, 15_000, 500, undefined, env)).code).not.toBe(0);
+  // A parent without the separator holds, and the read finds the intended tip.
+  const okBase = join(repo, "ok");
+  mkdirSync(okBase);
+  const okDir = await makeReadDir(okBase), read = await runGit(okDir, args, 15_000, 500, undefined, httpsReadEnv({ ...process.env }, "file", okDir));
+  expect(read.out).toContain(git(o.origin, "rev-parse", "refs/heads/main") + "\trefs/heads/main");
+}, 30_000);
+
+it("httpsOrigin: a remote helper (remote.origin.vcs) or an unreadable setting means SSH only", async () => {
+  const url = "git@github.com:example-org/repo.git";
+  expect(await originOf(originClone(url))).toBe("https://github.com/example-org/repo");
+  const helper = originClone(url);
+  git(helper, "config", "remote.origin.vcs", "example");
+  expect(await originOf(helper)).toBeNull();
+  const empty = originClone(url);
+  git(empty, "config", "remote.origin.vcs", "");
+  expect(await originOf(empty)).toBeNull();
+  // The setting cannot be read: not offered either.
+  expect(await httpsOrigin(async args => args.includes("remote.origin.vcs") ? { code: -1, out: "", err: "git timed out" } : { code: 0, out: args[0] === "config" ? url + "\0" : url + "\n", err: "" })).toBeNull();
+  // Fake probes: the call keeps the old SSH hedge.
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], h: { after: 10, res: lsTip() }, prep: { after: 0, vcs: "example" } });
+  expect(x.r.state).toBe("fresh");
+  expect(x.calls.filter(c => c.kind === "H")).toHaveLength(0);
+  expect(x.calls.filter(c => c.kind === "S")).toHaveLength(2);
+});
+
+it("https: a throwing or rejecting HTTPS runner or preparation never costs the SSH answer", async () => {
+  const wrap = (o: HttpsOpts, pick: (args: string[]) => "sync" | "reject" | undefined) => {
+    const h = httpsProbes(o), logs: string[] = [];
+    const probes: Probes = { ...h.probes, run: (c, args, limit, cleanup, signal, env) => {
+      const how = pick(args);
+      if (how === "sync") throw new Error("spawn E2BIG https://secret-user:secret-token@github.com/example/repo");
+      if (how === "reject") return Promise.reject(new Error("spawn E2BIG"));
+      return h.probes.run(c, args, limit, cleanup, signal, env);
+    } };
+    return sourceGet("proj_example", cfg, probes, { limits: HX, log: l => logs.push(l) }).then(r => ({ r, logs, calls: h.calls }));
+  };
+  const isH = (args: string[]) => args[0] === "-c";
+  for (const how of ["sync", "reject"] as const) {
+    const x = await wrap({ s: [{ after: 300, res: lsTip() }], h: { after: 10, res: lsTip() } }, args => isH(args) ? how : undefined);
+    expect(x.r, how).toMatchObject({ state: "fresh", originHead: HEAD });
+    expect(x.logs[0], how).toMatch(HLOG("error", "tip", "B", "fresh"));
+    expect(x.logs.join("\n")).not.toMatch(/secret|github\.com/);
+    // The preparation throws: SSH-only, the old hedge, SSH decides.
+    const y = await wrap({ s: [{ after: never, res: lsTip() }, { after: 50, res: lsTip() }], h: { after: 10, res: lsTip() } }, args => args[0] === "config" ? how : undefined);
+    expect(y.r.state, how).toBe("fresh");
+    expect(y.logs[0], how).toMatch(/ls-remote hedged, A \d+ms aborted, B \d+ms tip, winner B, outcome fresh$/);
+  }
+});
+
+it("https: a read directory that is slower than the budget or than the decision never gets git started", async () => {
+  const made: string[] = [];
+  const slow = (ms: number): Pick<Probes, "makeReadDir" | "removeDir"> => ({
+    makeReadDir: async base => { await sleep(ms); const d = mkdtempSync(join(base, "pi-slow-")); made.push(d); return d; },
+    removeDir: d => rmSync(d, { recursive: true, force: true }),
+  });
+  // SSH answers while the directory is still being made: fresh, git never spawned for HTTPS.
+  const a = httpsProbes({ s: [{ after: 300, res: lsTip() }], h: { after: 10, res: lsTip() } });
+  const ra = await sourceGet("proj_example", cfg, { ...a.probes, ...slow(600) }, { limits: HX, log: () => {} });
+  expect(ra.state).toBe("fresh");
+  expect(kinds(a.calls, "H")).toHaveLength(0);
+  // Nothing answers: the call ends inside the window although the directory is still not there, and git is never spawned.
+  const b = httpsProbes({ s: [{ after: never, res: lsTip() }], h: { after: 10, res: lsTip() } }), started = Date.now();
+  const rb = await sourceGet("proj_example", cfg, { ...b.probes, ...slow(1500) }, { limits: HX, log: () => {} });
+  expect(rb).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: git timed out" });
+  expect(Date.now() - started).toBeLessThan(HX.lsRemote + HX.cleanup + 200);
+  expect(kinds(b.calls, "H")).toHaveLength(0);
+  // A directory that arrives late is removed.
+  await vi.waitFor(() => { expect(made).toHaveLength(2); for (const d of made) expect(existsSync(d)).toBe(false); }, { timeout: 5000 });
+});
+
+// Fake clock for the tests that assert moments: Date and performance move only when the test advances them.
+const FAKE: NonNullable<Parameters<typeof vi.useFakeTimers>[0]> = { toFake: ["setTimeout", "clearTimeout", "setInterval", "clearInterval", "Date", "performance"] };
+const flagOf = (p: Promise<unknown>) => { const f = { done: false }; void p.then(() => { f.done = true; }, () => { f.done = true; }); return f; };
+const fakeDir: Pick<Probes, "makeReadDir"> = { makeReadDir: async () => "/probe/read-dir" };
+
+it("https: a removal of the read directory that never completes does not change the decision and is awaited only to its bound", async () => {
+  // HTTPS matches HEAD at once, SSH errors early, the removal never completes: fresh, and the call waits for the removal only up to its bound (700 ms, before the cutoff at 800 ms).
+  vi.useFakeTimers(FAKE);
+  try {
+    const a = httpsProbes({ s: [{ after: 20, res: lsErr("ssh: reset") }], h: { after: 5, res: lsTip() } }), logs: string[] = [];
+    const call = sourceGet("proj_example", cfg, { ...a.probes, ...fakeDir, removeDir: () => new Promise<void>(() => {}) }, { limits: HX, log: l => logs.push(l) });
+    const flag = flagOf(call);
+    await vi.advanceTimersByTimeAsync(600);
+    expect(flag.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(200);
+    expect(flag.done).toBe(true);
+    expect(await call).toMatchObject({ state: "fresh", originHead: HEAD });
+    expect(logs[0]).toMatch(HLOG("tip", "(?:aborted|error)", "A", "fresh"));
+  } finally { vi.useRealTimers(); }
+});
+
+it("https: an earlier HTTPS answer wins over a later different SSH tip while the removal is slow", async () => {
+  const b = httpsProbes({ s: [{ after: 100, res: lsTip(OTHER) }], h: { after: 5, res: lsTip() } }), logsB: string[] = [];
+  const rb = await sourceGet("proj_example", cfg, { ...b.probes, removeDir: async () => { await sleep(300); } }, { limits: HX, log: l => logsB.push(l) });
+  expect(rb).toMatchObject({ state: "fresh", originHead: HEAD });
+  expect(logsB[0]).toMatch(HLOG("tip", "aborted", "A", "fresh"));
+});
+
+it("https: when SSH wins while the HTTPS git still runs, the call also waits (bounded) for the removal that the aborted read starts", async () => {
+  const dirs: string[] = [];
+  let release!: () => void, asked = false, returned = false;
+  const held = new Promise<void>(r => { release = r; });
+  const h = httpsProbes({ s: [{ after: 150, res: lsTip() }], h: { after: never, res: lsTip() } }), logs: string[] = [];
+  const call = sourceGet("proj_example", cfg, { ...h.probes, removeDir: d => { dirs.push(d); asked = true; return held; } }, { limits: HX, log: l => logs.push(l) }).finally(() => { returned = true; });
+  await vi.waitFor(() => expect(asked).toBe(true));
+  await sleep(150);
+  // SSH has answered and the HTTPS git has been aborted, but the removal is still held: the call is still pending.
+  expect(kinds(h.calls, "S")[0]!.at).toBeLessThan(200);
+  expect(kinds(h.calls, "H")[0]!.signal!.aborted).toBe(true);
+  expect(returned).toBe(false);
+  release();
+  const r = await call;
+  expect(r).toMatchObject({ state: "fresh", originHead: HEAD });
+  expect(logs[0]).toMatch(HLOG("aborted", "tip", "B", "fresh"));
+  expect(dirs).toHaveLength(1);
+  rmSync(dirs[0]!, { recursive: true, force: true });
+});
+
+it("https: a late SSH win is never pushed past the window by a stalled removal", async () => {
+  // SSH answers at 680 ms of an 800 ms window, the HTTPS git is aborted at once, the removal is held: the call returns exactly at the cutoff.
+  vi.useFakeTimers(FAKE);
+  try {
+    let release!: () => void, asked = false, removalDone = false;
+    const held = new Promise<void>(r => { release = r; });
+    const h = httpsProbes({ s: [{ after: 680, res: lsTip() }], h: { after: never, res: lsTip() } });
+    const call = sourceGet("proj_example", cfg, { ...h.probes, ...fakeDir, removeDir: async () => { asked = true; await held; removalDone = true; } }, { limits: HX, log: () => {} });
+    const flag = flagOf(call);
+    await vi.advanceTimersByTimeAsync(679);
+    expect(asked).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(kinds(h.calls, "H")[0]!.signal!.aborted).toBe(true);
+    await vi.advanceTimersByTimeAsync(1); // the aborted HTTPS read settles on the next tick and starts its removal
+    expect(asked).toBe(true);
+    await vi.advanceTimersByTimeAsync(118);
+    expect(flag.done).toBe(false);
+    await vi.advanceTimersByTimeAsync(1);
+    expect(flag.done).toBe(true);
+    expect(await call).toMatchObject({ state: "fresh", originHead: HEAD });
+    expect(removalDone).toBe(false);
+    release();
+    await vi.advanceTimersByTimeAsync(0);
+    expect(removalDone).toBe(true);
+  } finally { vi.useRealTimers(); }
+});
+
+it("https: a removal that is faster than the rest of the window is awaited", async () => {
+  const quick = httpsProbes({ s: [{ after: 150, res: lsTip() }], h: { after: never, res: lsTip() } }), more: string[] = [];
+  let quickDone = false;
+  const q = await sourceGet("proj_example", cfg, { ...quick.probes, removeDir: async d => { more.push(d); await sleep(100); quickDone = true; } }, { limits: HX, log: () => {} });
+  expect(q.state).toBe("fresh");
+  expect(quickDone).toBe(true);
+  for (const d of more) rmSync(d, { recursive: true, force: true });
+});
+
+const SECRETS = "fatal: unable to access 'https://example.invalid/owner/repo/': The requested URL returned error: 403 token=sk-test-0123456789";
+it("https: an HTTPS error never puts the address or a token into the reason, the CLI text or the log", async () => {
+  // HTTPS fails with an address and a token-looking string in its stderr, SSH times out: the reason is neutral.
+  const x = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: 30, res: lsErr(SECRETS) } });
+  expect(x.r).toMatchObject({ state: "unreachable", reason: "git ls-remote origin failed: the HTTPS read failed (exit 128)" });
+  for (const text of [x.r.reason!, ...x.logs]) { expect(text).not.toContain("://"); expect(text).not.toContain("sk-test"); expect(text).not.toContain("example.invalid"); }
+  // Classification and ordering are unchanged: a timeout of HTTPS leaves the SSH error text, an SSH error that came first stays first, timeout and abort pass as they are.
+  const a = await httpsRun({ s: [{ after: 100, res: lsErr("fatal: auth") }], h: { after: never, res: lsTip() } });
+  expect(a.r).toMatchObject({ reason: "git ls-remote origin failed: fatal: auth" });
+  const b = await httpsRun({ s: [{ after: 30, res: lsErr("fatal: auth") }], h: { after: 100, res: lsErr(SECRETS) } });
+  expect(b.r).toMatchObject({ reason: "git ls-remote origin failed: fatal: auth" });
+  const c = await httpsRun({ s: [{ after: never, res: lsTip() }], h: { after: never, res: lsTip() } });
+  expect(c.r).toMatchObject({ reason: "git ls-remote origin failed: git timed out" });
+  expect(neutralHttps({ code: -1, out: "", err: "git aborted" })).toEqual({ code: -1, out: "", err: "git aborted" });
+  expect(neutralHttps({ code: 2, out: "", err: "" })).toEqual({ code: 2, out: "", err: "" });
+  expect(neutralHttps({ code: -1, out: "x", err: "git is not installed" })).toEqual({ code: -1, out: "", err: "the HTTPS read failed (exit -1)" });
+});
+
+it("real git: a refused HTTPS request names the address in git's own text, and the reason of the call does not", async () => {
+  const server: Server = createServer((_req, res) => { res.writeHead(403); res.end(); });
+  await new Promise<void>(r => server.listen(0, "127.0.0.1", r));
+  cleanups.push(() => new Promise<void>(r => { server.closeAllConnections(); server.close(() => r()); }));
+  const loopback = `http://127.0.0.1:${(server.address() as { port: number }).port}/owner/repo`, gh = fakeTool("gh", "exit 1");
+  const dir = await makeReadDir();
+  dirs.push(dir);
+  // The premise: git's first stderr line carries the whole address.
+  const raw = await runGit(dir, httpsReadArgs(loopback, "refs/heads/main", gh)!, 15_000, 500, undefined, httpsReadEnv({ ...process.env }, "http", dir));
+  expect(raw.code).not.toBe(0);
+  expect(raw.err).toContain(loopback);
+  // The call: the HTTPS read goes to the loopback server through real git, SSH never answers.
+  const h = httpsProbes({ s: [{ after: never, res: lsTip() }], h: { after: 10, res: lsTip() } });
+  const probes: Probes = { ...h.probes, run: (c, args, limit, cleanup, signal, env) => args[0] === "-c"
+    ? realProbes.run(c, args.map(a => a === HTTPS_URL ? loopback : a), limit, cleanup, signal, { ...env, GIT_ALLOW_PROTOCOL: "http" })
+    : h.probes.run(c, args, limit, cleanup, signal, env) };
+  const logs: string[] = [], r = await sourceGet("proj_example", cfg, probes, { limits: { ...HX, lsRemote: 1500 }, log: l => logs.push(l) });
+  expect(r).toMatchObject({ state: "unreachable", reason: expect.stringMatching(/^git ls-remote origin failed: the HTTPS read failed \(exit \d+\)$/) });
+  for (const text of [r.reason!, ...logs]) { expect(text).not.toContain("://"); expect(text).not.toContain("127.0.0.1"); }
+}, 30_000);
