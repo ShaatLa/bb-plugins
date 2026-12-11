@@ -294,3 +294,28 @@ describe("staffing v2", () => {
     await expect(f.enable()).rejects.toThrow(/catalog is empty/);
   });
 });
+
+describe.each([1, 2] as const)("fast-path project archive v%i", protocol => {
+  it("exports and imports the new emergency reason", async () => {
+    const f = fixture(); archiveFixture(f); await f.ready();
+    if (protocol === 2) { f.world.v2 = true; f.world.profiles = []; await activate(f); }
+    await declare(f);
+    f.db.prepare("DELETE FROM task_plans WHERE task_id=?").run(f.task.id);
+    f.db.prepare("UPDATE projects SET plan_exemption_policy='manager' WHERE id=?").run(f.project.id);
+    f.db.prepare("INSERT INTO task_plan_exemptions(task_id,reason,by_thread_id,at) VALUES (?,?,?,?)").run(f.task.id, "Small change", LEAD, new Date().toISOString());
+    await f.ok(LEAD, { action: "emergency", key: f.task.key, role: "executor", reason: "Explicit start", inputs: INPUTS, ...(protocol === 1 ? { profile: "standard" } : { pair }) });
+    for (const { id } of f.store.tasks.listTaskThreads(f.task.id)) f.db.prepare("UPDATE task_threads SET id=? WHERE id=?").run(createUlid(), id);
+    const root = await mkdtemp(join(tmpdir(), "staffing-fast-path-"));
+    try {
+      await exportProject(f.bb, f.store, f.project.id, root, undefined, { staffingV2: protocol === 2 });
+      const archive = await readProjectArchive(f.bb, undefined, root);
+      expect(archive.manifest.version).toBe(protocol === 1 ? 38 : 39);
+      expect(archive.records.find(r => r.task.id === f.task.id)!.staffing!.events.find(e => e.kind === "emergency_requested")!.data).toMatchObject({ previous: "fast_path" });
+      const target = fixture(); archiveFixture(target);
+      target.db.prepare("UPDATE projects SET prefix='OTHER'").run();
+      await importProject(target.bb, target.store, root, false);
+      const events = target.db.prepare<[], { data: string }>("SELECT data FROM staffing_events WHERE kind='emergency_requested'").all();
+      expect(events.some(e => JSON.parse(e.data).previous === "fast_path")).toBe(true);
+    } finally { await rm(root, { recursive: true, force: true }); }
+  });
+});

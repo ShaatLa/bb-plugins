@@ -107,7 +107,7 @@ export const archiveEvent = z.discriminatedUnion("kind", [
   event("retry", z.object({ reason, after: previous }).strict(), true),
   event("hold", z.object({ code: z.enum(ALL_HOLDS) }).strict(), true),
   event("refusal", z.object({ kind: kind.optional(), code: z.enum(ALL_REFUSALS) }).strict(), true),
-  event("emergency_requested", z.object({ reason, selection, acting: z.boolean(), previous }).strict(), true),
+  event("emergency_requested", z.object({ reason, selection, acting: z.boolean(), previous: z.enum([...ALL_PREVIOUS, "fast_path"]) }).strict(), true),
   event("successor_requested", z.object({ attemptId: id, previousAttemptId: id, previousThreadId: thread, reason }).strict(), true),
   event("unknown", z.object({ kind }).strict(), true),
   event("started", z.object({ attemptId: id, kind, profile: key.nullable(), threadId: thread, actual, catalogRevision: z.string().max(200).nullable(), fallbackReason: reason.nullable(), attachment }).strict(), true),
@@ -158,7 +158,7 @@ export function staffingRecordProblem(staffing: ArchiveStaffing): string | undef
         break;
       case "emergency_requested":
         if (item.data.selection.kind === (round.protocol === 2 ? "profile" : "pair")) return "A staffing emergency uses a selection from another protocol";
-        if (round.protocol !== 2 && !PREVIOUS.some(code => code === item.data.previous)) return "A v1 staffing emergency uses a v2 hold code";
+        if (round.protocol !== 2 && item.data.previous !== "fast_path" && !PREVIOUS.some(code => code === item.data.previous)) return "A v1 staffing emergency uses a v2 hold code";
         break;
       case "hold":
         if (round.protocol !== 2 && !HOLD_CODES.some(code => code === item.data.code)) return "A v1 staffing hold uses a v2 code";
@@ -305,7 +305,7 @@ export const PROJECTIONS: { [K in EventKind]: Projection<K> } = {
   claim: "local",
   hold: (d) => ({ code: pick(d.code, ALL_HOLDS, "spawn_gate_unavailable") }),
   refusal: (d) => ({ ...(d.kind === "automatic" || d.kind === "emergency" ? { kind: d.kind } : {}), code: pick(d.code, ALL_REFUSALS, "gate_refused") }),
-  emergency_requested: (d) => ({ reason: cut(d.reason, REASON_MAX), selection: selectionOf(d.selection), acting: d.acting === true, previous: pick(d.previous, ALL_PREVIOUS, "unknown") }),
+  emergency_requested: (d) => ({ reason: cut(d.reason, REASON_MAX), selection: selectionOf(d.selection), acting: d.acting === true, previous: pick(d.previous, [...ALL_PREVIOUS, "fast_path"] as const, "unknown") }),
   successor_requested: (d) => ({ attemptId: d.attemptId, previousAttemptId: d.previousAttemptId, previousThreadId: d.previousThreadId, reason: cut(d.reason, REASON_MAX) }),
   unknown: (d) => ({ kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic") }),
   started: (d) => ({ attemptId: d.attemptId, kind: pick(d.kind, ["automatic", "emergency"] as const, "automatic"), profile: d.profile, threadId: d.threadId, actual: actualOf(d.actual), catalogRevision: orNull(d.catalogRevision, 200), fallbackReason: orNull(d.fallbackReason, REASON_MAX), attachment: pick(d.attachment, ["pending", "confirmed", "unconfirmed"] as const, "pending") }),

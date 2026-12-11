@@ -1,5 +1,9 @@
 # Staffing: launch profiles for a card's roles
 
+For a card with no plan and an active plan exemption, declare the executor and explicitly call `work_board_staffing emergency` with a reason, catalog selection and builder inputs. The current lead may do this (the manager only with no lead). Background agreement, including one saved before an update, never launches on this fast path; leave an unwanted role unstarted. Designer and QA still need an approved plan. All other gates and Spawn Gate admission still apply. The manager receives the normal manual-start notice; a successor gets its separate notice. A saved unapproved plan blocks staffing even if an exemption record remains.
+
+An exported `emergency_requested.data.previous` can be `fast_path`. Strict older readers reject this value despite the unchanged archive version; check the destination reader before exchanging such history.
+
 Read this file when a project has staffing on and you are the card's lead or planner, when a staffing reminder reached you, or when a staffed start was refused. Staffing is off by default; with it off every start works as before.
 
 A card that needs a session (executor, designer or QA) is staffed in a round, after its plan is approved. Nobody names a model: the lead and the planner each pick a **profile** by key from Spawn Gate's catalog (`bb agent-spawn-gate profiles list`), and two proposals match when they name the same key. Work Board stores keys, never model ids; the catalog maps a key to a provider, model and effort and may change it for every plugin at once.

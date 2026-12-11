@@ -1147,6 +1147,10 @@ For a CLI attach without a grant, first attach without `--role`. If the native r
 
 ## Staffing: launch profiles for a card's roles (opt-in)
 
+On a card without a plan and with an active plan exemption, the executor starts only when the current lead (or the manager while the lead slot is empty) calls `work_board_staffing emergency` with a reason, catalog selection and launch inputs. Background agreement never starts it, including an agreement saved before an update; leave it unstarted if it is no longer needed. Designer and QA still require an approved plan. Spawn Gate and all other gates apply. The manager receives the usual manual-start notice; a successor has its own notice. A saved unapproved plan still blocks staffing.
+
+The archive event `emergency_requested.data.previous` may now be `fast_path`; strict older readers reject this value even though the archive version is unchanged. Check reader compatibility before exchanging an archive containing it.
+
 After a plan is approved, the lead and the planner agree on a launch profile for each role the card needs, and Work Board starts the session through Spawn Gate. Nobody names a model: both pick a **profile key** from Spawn Gate's shared catalog (`bb agent-spawn-gate profiles list`), and Work Board stores keys, never model ids for choosing or launching. It needs Spawn Gate with the staffing contract.
 
 - **Setting.** The owner turns it on per project in Settings, Staffing (RPC `updateStaffingSetting`, read with `getStaffingSetting`); it is off by default and local to the machine. Turning it on is refused while Spawn Gate does not answer the staffing contract or planning is off; turning it off ends work that has not reached Spawn Gate.

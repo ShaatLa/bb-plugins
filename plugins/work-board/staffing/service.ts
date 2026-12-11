@@ -3,6 +3,7 @@ import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { publishCommentsChanged, publishTasksChanged } from "../api";
 import { isDoneIn } from "../db/status-sql";
+import { planExemptionActive } from "../plan-exemption/record";
 import { recapGateHold } from "../plans/recap-gate";
 import { rowOf, START_QUEUE, managerOf } from "../queue/store";
 import { startQueueCards, startQueueHead } from "../queue/start-queue";
@@ -79,11 +80,12 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
   const planOf = (taskId: string) => db.prepare<[string], { version: number; state: string }>("SELECT version, state FROM task_plans WHERE task_id=?").get(taskId);
   /** A successor start may pass the stale attachment of the one session it replaces, and only that one, once the host showed it is gone. */
   type Replaced = { previousThreadId: string; staleAttachment: boolean; alsoGone?: string[] };
-  function syncHold(task: Task, project: Project, role: LaunchRole, replaced?: Replaced): Hold | null {
+  function syncHold(task: Task, project: Project, role: LaunchRole, replaced?: Replaced, automatic = false): Hold | null {
     if (task.archivedAt || isClosedStatus(project, task.status)) return { code: "stale_claim", message: "The card is archived, Done or canceled." };
     if (!isEnabled(db, project.id)) return { code: "staffing_disabled", message: "Staffing is off for this project." };
     const plan = planOf(task.id);
-    if (!planningOn(project) || !plan || plan.state !== "approved") return { code: "plan_not_approved", message: "The critic has not approved the current plan." };
+    if (!planningOn(project) || (plan ? plan.state !== "approved" : role !== "executor" || !planExemptionActive(db, task, project))) return { code: "plan_not_approved", message: "The critic has not approved the current plan." };
+    if (!plan && automatic) return { code: "plan_not_approved", message: "Fast-path staffing requires an explicit start: the current lead can use work_board_staffing emergency" };
     const recap = recapGateHold(db, store.tasks, task.id);
     if (recap) return { code: "recap_not_approved", message: recap };
     const blockers = unfinishedPredecessors(db, task.id);
@@ -489,7 +491,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       // A superseded attempt never reached Spawn Gate, so it counts as no attempt. An open attempt was refused above.
       const last = latestAttempt(db, task.id, row.role);
       const latest = last?.state === "superseded" ? undefined : last;
-      const previous = latest ? (["refused", "reason_held", "offline_held", "cap_held"].includes(latest.state) ? latest.reason_code ?? latest.state : null) : blockedBy(row);
+      const previous = !planOf(task.id) && !latest ? "fast_path" : latest ? (["refused", "reason_held", "offline_held", "cap_held"].includes(latest.state) ? latest.reason_code ?? latest.state : null) : blockedBy(row);
       if (previous === null) refuse(latest
         ? "A manual start follows an automatic start that was blocked or refused; this role's last attempt is not"
         : "A manual start follows an automatic start that was blocked or refused, or a catalog that cannot be read or has no usable profile for this role; neither applies to this role");
@@ -766,6 +768,14 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
 
   /** Calls Spawn Gate once for a stored claim, as the single winner. A lost answer leaves the attempt in progress for reconciliation; a missing method fails closed. */
   async function dispatch(row: AttemptRow, from: "claimed" | "cap_held" | "in_progress" = row.state as "claimed"): Promise<AttemptRow> {
+    // A recovered v1 automatic claim must pass today’s admission before it is sent.
+    if (row.protocol === 1 && row.kind === "automatic" && from === "claimed") {
+      const current = judge(row.attempt_id);
+      if (current.status !== "ready") {
+        if (current.status === "held" && current.reasonCode === "stale_claim") supersedeExact(row);
+        return attemptById(db, row.attempt_id) ?? row;
+      }
+    }
     if (row.protocol === 2) {
       const current = await claimGetV2(row.attempt_id);
       if (current.status !== "ready") {
@@ -845,7 +855,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
       if (now && (link.attachedRow?.id !== now.id || link.attachedRow.attachedAt !== now.attached_at))
         return held("stale_claim", `${link.previousThreadId} was attached to the card again after the successor was requested.`);
     }
-    const gate = syncHold(task, project, row.role, link && { previousThreadId: link.previousThreadId, staleAttachment: link.staleAttachment });
+    const gate = syncHold(task, project, row.role, link && { previousThreadId: link.previousThreadId, staleAttachment: link.staleAttachment }, binding.kind === "automatic");
     if (gate) return held(gate.code, gate.message);
     const p = participants(task.id, project.id);
     if (parentOf(p) !== binding.parentThreadId) return held("stale_claim", "The card's lead changed after this claim.");
@@ -1000,7 +1010,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
             // A refusal or hold consumed the attempt of this choice; a new revision (edit, override or retry) allows the next one.
             // (Only an attempt of this round: an earlier round's attempt of the same role consumed nothing here.)
             if (latest && latest.round_id === row.round_id && latest.role_revision === row.revision && latest.state !== "superseded") continue;
-            const gate = syncHold(task, project, row.role);
+            const gate = syncHold(task, project, row.role, undefined, true);
             // A live holder fulfils the role only when its launch receipt confirms the agreed variant; any other holder leaves the role agreed (the view and a reminder say why).
             if (gate?.code === "role_filled" && !gate.child) { markFulfilled(task, row, gate.message); continue; }
             if (gate) continue;
@@ -1013,7 +1023,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
               const current = openRound(db, task.id);
               if (!fresh || !current || current.id !== round.id || fresh.revision !== row.revision || fresh.state !== "agreed" || openAttempt(db, task.id, row.role)) return null;
               // The role may have been held again while the parent was confirmed: the occupancy is read once more as the attempt is created.
-              if (syncHold(task, project, row.role)) return null;
+              if (syncHold(task, project, row.role, undefined, true)) return null;
               const choice = roleChoice(fresh, "agreed");
               const parent = parentOf(participants(task.id, project.id));
               if (!choice || !parent || (typeof choice === "string" ? 1 : 2) !== current.protocol || current.protocol !== protocolOf(project.id)) return null;
@@ -1132,7 +1142,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
         // One reminder per round, role, revision and holder set when a live holder is not confirmed to run the agreed variant.
         for (const row of db.prepare<[string], RoleRow>("SELECT * FROM staffing_roles WHERE round_id=? AND state='agreed'").all(round.id)) {
           const checks = holderChecks(db, task.id, row).filter((check) => check.verdict !== "match");
-          const gate = syncHold(task, project, row.role);
+          const gate = syncHold(task, project, row.role, undefined, true);
           const text = holderDiagnosis(row, checks, alsoInTheWay(task, row, gate));
           if (!text) continue;
           const holders = checks.map((check) => check.threadId).join(",");
@@ -1262,7 +1272,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
     for (const row of rows) {
       const task = store.tasks.getTask(row.task_id);
       const project = task && store.tasks.getProject(task.projectId);
-      const gate = task && project ? syncHold(task, project, (JSON.parse(row.ref) as { role: LaunchRole }).role) : null;
+      const gate = task && project ? syncHold(task, project, (JSON.parse(row.ref) as { role: LaunchRole }).role, undefined, true) : null;
       if (!(gate?.code === "role_filled" && !gate.child)) db.prepare<[string]>("UPDATE staffing_notices SET state='canceled', next_at=NULL WHERE notice_id=?").run(row.notice_id);
     }
   }
@@ -1289,7 +1299,7 @@ export function staffingService(bb: BbPluginApi, store: TasksApiStore) {
           : "The role was counted as fulfilled by an earlier session whose launched variant is not confirmed (no launch receipt for this card and role). Nothing starts by itself: once the role is free, the lead or the manager calls retry with a reason to start the agreed variant." };
       }
       if (role.state !== "agreed") return null;
-      const hold = syncHold(task, project, role.role);
+      const hold = syncHold(task, project, role.role, undefined, true);
       // A live holder that is not confirmed to run the agreed variant is explained together with whatever else stands in the way of a start.
       const bad = holderChecks(db, task.id, role).filter((check) => check.verdict !== "match");
       if (bad.length) return { code: hold?.code ?? "role_filled", message: safeText(holderDiagnosis(role, bad, alsoInTheWay(task, role, hold))!) };
