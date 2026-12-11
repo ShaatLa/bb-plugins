@@ -97,6 +97,7 @@ bb slots grant <request>
 bb slots capacity --pool heavy 4
 bb slots log --since 2h --limit 100 --json
 bb slots placement --since 2026-12-01T09:00:00Z --until 2026-12-01T21:00:00Z [--project proj_example] [--json]
+bb slots cpu [--host host_example] [--since 1h] [--until <iso>] [--summary] [--json]   # per-minute whole-machine CPU, see "CPU series of each machine"
 bb slots clock release --host <host-id> --reason "VM checked by hand"
 ```
 
@@ -631,7 +632,7 @@ thread id is looked up directly. The server rejects sessions on other hosts. Cle
 Only the grouped editor is shown: Machine Slots no longer defines host-rendered
 settings descriptors. Configuration lives in atomic `config.json` beside `state.json`,
 with only explicitly set keys. Defaults and maxima continue to follow the machine.
-`bb plugin config slots` no longer applies to settings Slots manages itself; use `bb slots config` or `slots_config` for those. The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`) are the exception: read them with `bb plugin config slots` and write them with `bb plugin config slots set <key> <value>`.
+`bb plugin config slots` no longer applies to settings Slots manages itself; use `bb slots config` or `slots_config` for those. The native Docker health fields (`dockerHealth*`, including `dockerHealthRemote`) and `cpuSampling` are the exception: read them with `bb plugin config slots` and write them with `bb plugin config slots set <key> <value>`.
 
 The frontend RPCs `settingsRead` and `settingsWrite` return values, defaults,
 maxima and explicitly set keys. Writes accept a partial `values` object and/or
@@ -887,6 +888,106 @@ anything that signals a process must first prove the process is not shared. (3) 
 check recorded it, and any run that was never registered, stay invisible.
 
 This release sends no signal, removes no file and changes no lease or port.
+
+## CPU series of each machine (per minute, read only)
+
+Slots records one line a minute per machine for this Mac and every machine in `remoteHosts`: how busy the **whole machine**
+was, from the operating system's CPU counters. It exists so a measurement can show, before and during a run, how much other work
+was on the machine. It stores only machine-wide numbers: no process list, command line, working directory, PID, lease, use or
+thread, and the host operation `cpuSample` takes no input and returns none of them. It changes no lease, gate or warning.
+
+```sh
+bb slots cpu [--host host_example] [--since 1h] [--until 2026-12-01T21:00:00Z] [--limit 10080] [--cursor <c>] [--summary] [--json]
+```
+
+Without `--host` every machine is listed. `--since` is a duration or an ISO UTC time (default `1h`), `--until` an ISO UTC time (default
+now). At most 10 080 records per machine come back per page; `next` (`--cursor` with `--host`) continues. RPC `cpu` takes the
+same fields (`since` and `until` in milliseconds) and is open to any thread. `--summary` prints, per machine, the number of
+records, how many are valid, the share valid, and how many records carry each flag; this is what to read after an install:
+
+```sh
+bb slots cpu --since 1h --summary --json   # per machine: records, valid, validShare, flags
+```
+
+Collection is the native setting `cpuSampling` (`on` by default, or `off`; `bb plugin config slots set cpuSampling off`). `off`
+stops sampling and drops no stored record before it is seven days old. Records are kept seven days in
+`<data dir>/cpu/<machine id>/<UTC day>.jsonl` (one whole line per record; a line cut short by a crash is skipped on read); older
+day files are deleted at start and once a day. Stored lines are read back strictly: a line with an unknown field is skipped
+and counted as `skipped`.
+
+### One record
+
+Times are milliseconds, percentages are derived from the absolute numbers.
+
+| Field | Meaning |
+|---|---|
+| `hostId`, `t`, `jitterMs` | The machine, the UTC minute boundary nearest the start of the window, and how far the window's start was from it. |
+| `fromLoMs`, `fromHiMs`, `toLoMs`, `toHiMs` | The window's two ends **as ranges** in the server's UTC: the counters were read somewhere inside each call. |
+| `cpus`, `tickMs` | Logical CPUs and the counters' granularity (`getconf CLK_TCK`, 10 ms on both Macs). |
+| `busyMs` | Growth of user + nice + system time over all CPUs in the window. |
+| `roundingMs` | `2 × cpus × tickMs`: the quantization of `busyMs` (two counters, each truncated at both ends). |
+| `unaccountedMs` | Elapsed CPU time (`capacityHighMs`) the counters do not account for; counted as possibly busy in the upper bound. |
+| `capacityLowMs`, `capacityHighMs` | `cpus ×` the smallest and the largest true time between the two reads. |
+| `busyMaxPct` | `(busyMs + roundingMs + unaccountedMs) / capacityLowMs`, rounded up to 0.01. Use it for "background is at most X%". |
+| `busyMinPct` | `(busyMs − roundingMs) / capacityHighMs`, rounded down to 0.01. Use it for "load is at least X%". |
+| `busyPct`, `userPct`, `systemPct`, `idlePct`, `load1` | For reading by people: busy share of the middle capacity (user + system + idle is 100), and the one-minute load average. |
+| `valid`, `flags` | `valid` is true exactly when `flags` is empty. |
+
+A valid example (neutral values):
+
+```json
+{"v":1,"hostId":"host_example","t":1796990400000,"jitterMs":145,"valid":true,"flags":[],"cpus":10,"tickMs":10,
+ "fromLoMs":1796990400131,"fromHiMs":1796990400158,"toLoMs":1796990460139,"toHiMs":1796990460162,
+ "busyMs":120000,"roundingMs":200,"unaccountedMs":1500,"capacityLowMs":599960,"capacityHighMs":600040,
+ "busyMaxPct":20.29,"busyMinPct":19.96,"busyPct":20,"userPct":14,"systemPct":6,"idlePct":80,"load1":1.5}
+```
+
+**How the elapsed time is bounded.** The true time between two counter reads is bounded twice: by the machine's own monotonic
+clock around its reads (`readStartMs`/`readEndMs` of the host operation) and by the server's monotonic clock around its two calls.
+The two ranges must overlap (otherwise the window is `clock-drift`), and the records use their hull, from the lower of the two
+lows to the higher of the two highs, so a delayed answer or a slow or fast host clock widens the bounds and can never narrow
+the server's own, instead of passing as exactly 60 s. A true 20.2% background in a 59.1 s window therefore never reads below 20.2% in `busyMaxPct`, and a true
+19.8% load in a 60.9 s window never reads above 19.8% in `busyMinPct`; dividing by 60 s would have got both wrong. The clocks of
+two machines are never compared directly; the machine's own UTC is only checked against the call that fetched it.
+
+**Flags.** A record with any flag is *unknown*, never idle, and carries no measurement; nothing is interpolated.
+
+| Flag | Cause |
+|---|---|
+| `missed` | The window is certainly longer than 72 s: a minute was not read (sampler or server stalled). The window is not split. |
+| `restart` | First read after the server or the sampler started, or after `cpuSampling` was turned on. |
+| `counter-reset` | A counter went down (reboot). |
+| `clock-skew` | The server's UTC clock stepped by more than 100 ms against its monotonic clock, or the machine's UTC is more than 1 s from the call that fetched it. |
+| `clock-drift` | The machine's and the server's monotonic ranges for the window do not overlap. |
+| `cpus-changed` | The number of logical CPUs changed in the window. |
+| `bad-interval` | A call took over 1 s, or the window is not within 48–72 s (80–120% of a minute). |
+| `host-offline` | The read failed or timed out (5 s), or it is the first read after such a failure. |
+| `no-host-sampler` | The machine has no verified sampler: an older host entry (install the server first, then the machines), a platform other than macOS, an unknown tick length, counters that are not whole ticks, or counters that account for under 95% of the elapsed time (or more than all of it). |
+
+A minute with no record at all is just as unknown. After a flagged record the next read starts a new window, so the series is
+usable again one minute later.
+
+**For a consumer.** The series is the machine's, not a test's: `busyMaxPct` includes everything that ran, including the
+measured test itself and any deliberate load. Count every minute that overlaps the run whole (use the window ranges, not `t`),
+take your own processes' CPU from their own run (`rusage`), and treat a flagged or missing minute as unknown. Slots does not subtract
+anything and gives no "background minus test" figure; per-use CPU is not collected.
+
+### What was checked about the counters (verified on this Mac and on an M1 Max)
+
+Both machines: macOS, arm64, Node 22, `CLK_TCK` 100 (10 ms ticks), `os.cpus()` times are exact multiples of 10 ms and `nice`/`irq` are
+always 0. The counters sum to the elapsed CPU time within about 1%: over 10–60 s windows the accounted share was 99.0–99.3% on the
+18-CPU Mac and 99.4–99.95% on the 10-CPU M1 Max, idle or under load, and 99.98% with every CPU spinning on the Mac (idle ~0). The
+missing share therefore appears with idle time (CPUs in deep idle states), not with load, and busy time was never below the CPU time
+that the spinning processes reported for themselves (`rusage`). The upper bound still adds the unaccounted time, because the counters
+do not say which state it was in. Only macOS is accepted; another platform gets `no-host-sampler` until its counters are checked
+the same way.
+
+### Cost of the sampler
+
+Measured with `cpu-sampler.measure.test.ts` (60 whole steps, one hour of records: the host-side read, the window arithmetic and the
+stored line) on this Mac (18 CPUs) and on the M1 Max (10 CPUs): about 0.26–0.28 ms CPU per record, so 16–17 ms an hour, about
+0.0005% of one core at one record a minute. The machine-side read alone is 0.02–0.03 ms. `getconf CLK_TCK` runs once per host process.
+The RPC to another machine is bb's own transport and is not included.
 
 ## Docker health of each machine
 

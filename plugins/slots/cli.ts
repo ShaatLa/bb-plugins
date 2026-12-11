@@ -6,7 +6,8 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
-import type { LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
+import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
+import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
@@ -52,6 +53,20 @@ export function orphanLines(report: OrphanReport): string[] {
     ...(h.skipped ? [`  ${h.skipped} more not shown`] : []),
   ]);
 }
+/** One minute as a line: the window, then either the measured bounds or the flags that make it unknown. */
+export function cpuRecordLine(r: CpuRecord): string {
+  const at = new Date(r.t).toISOString();
+  return r.valid
+    ? `${at} valid · busy ${r.busyPct}% (between ${r.busyMinPct}% and ${r.busyMaxPct}%) · user ${r.userPct}% system ${r.systemPct}% idle ${r.idlePct}% · ${r.cpus} CPUs · load1 ${r.load1}`
+    : `${at} INVALID ${r.flags.join(",")}${r.cpus ? ` · ${r.cpus} CPUs` : ""}`;
+}
+export interface CpuHostSummary extends CpuSummary { hostId: string; local: boolean; skipped: number }
+/** A time endpoint of the CPU series: milliseconds since the epoch or an ISO UTC time; undefined when the text is neither. */
+export function cpuEndpoint(value: string): number | undefined {
+  const at = /^\d{1,16}$/.test(value) ? Number(value) : /^\d{4}-\d\d-\d\dT/.test(value) ? Date.parse(value) : NaN;
+  return Number.isSafeInteger(at) && at >= 0 ? at : undefined;
+}
+const cpuSummaryLine = (h: CpuHostSummary) => `${h.hostId}${h.local ? " (this Mac)" : ""} · ${h.records} records · ${h.valid} valid${h.validShare === null ? "" : ` (${(h.validShare * 100).toFixed(2)}%)`} · flags: ${Object.entries(h.flags).map(([flag, n]) => `${flag} ${n}`).join(", ") || "none"}${h.skipped ? ` · ${h.skipped} stored lines unreadable` : ""}`;
 const line = (text: string) => text.replace(/\s+/g, " ").slice(0, 200);
 const leaseLine = (lease: Lease) => `${lease.id} ${lease.pool}${lease.device ? ` ${lease.device}` : ""} #${lease.slotIndex} · ${lease.holderThreadId} · ${line(lease.job)} · expires ${new Date(lease.expiresAt).toISOString()}${lease.placement ? ` · ${lease.placement}: ${lease.placeReason}` : ""}`;
 /** e.g. `heavy 24h · This Mac 27 (79%) · M1 7 (21%) · reasons: held-lease 8, preferred 7 · avoidable 14` */
@@ -115,6 +130,16 @@ function humanOutput(method: string, data: unknown): string {
       return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
     }
     case "orphans": return orphanLines(data as OrphanReport).join("\n");
+    case "cpu": {
+      const view = data as CpuView;
+      return [`CPU series ${new Date(view.since).toISOString()}..${new Date(view.until).toISOString()} · sampling ${view.sampling}`, ...view.hosts.flatMap(h => [
+        `${h.hostId}${h.local ? " (this Mac)" : ""} · ${h.records.length} records${h.skipped ? ` · ${h.skipped} stored lines unreadable` : ""}${h.next ? ` · more: --host ${h.hostId} --cursor ${h.next}` : ""}`,
+        ...h.records.map(r => `  ${cpuRecordLine(r)}`)])].join("\n");
+    }
+    case "cpuSummary": {
+      const view = data as { since: number; until: number; sampling: string; hosts: CpuHostSummary[] };
+      return [`CPU series ${new Date(view.since).toISOString()}..${new Date(view.until).toISOString()} · sampling ${view.sampling}`, ...view.hosts.map(cpuSummaryLine)].join("\n");
+    }
     case "clock": {
       const outcome = data as { kind?: string; token?: string; canStep?: boolean; reason?: string } | null;
       return !outcome ? "Done." : outcome.kind === "held" ? `held ${outcome.token} canStep ${outcome.canStep}` : outcome.kind === "refused" ? `refused: ${outcome.reason}` : outcome.kind ?? "Done.";
@@ -480,6 +505,37 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;
         if (until !== undefined && (!/^\d{4}-\d\d-\d\dT/.test(i.options.until!) || !Number.isFinite(until))) return renderResult("placement", { ok: false, error: { code: "invalid-input", message: "until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z" } }, !!i.options.json);
         return renderResult("placement", await call("placement", { since: parseSince(i.options.since ?? "24h", now), ...(until !== undefined ? { until } : {}), ...(i.options.project !== undefined ? { projectId: i.options.project } : {}) }, c, false), !!i.options.json);
+      } }),
+    cpu: cliCommand({ summary: "Per-minute whole-machine CPU use of this Mac and the machines in remoteHosts (read only, kept 7 days); --summary gives the share of valid records and the count per flag",
+      options: { json, host: { type: "string", description: "One machine id; default every machine" }, since: { type: "string", description: "Duration (1h) or ISO UTC time; default 1h" }, until: { type: "string", description: "ISO UTC time; default now" },
+        limit: { type: "integer", min: 1, max: 10080, description: "Records per machine per page (default and maximum 10080)" }, cursor: { type: "string", description: "Next-page cursor of one machine (needs --host)" },
+        summary: { type: "boolean", description: "Only per machine: records, valid, share valid and the count per flag" } },
+      async run(i, c) {
+        const now = Date.now(), bad = (message: string) => renderResult("cpu", { ok: false, error: { code: "invalid-input", message } }, !!i.options.json);
+        let until: number | undefined;
+        if (i.options.until) { until = cpuEndpoint(i.options.until); if (until === undefined) return bad("until must be an ISO UTC time, e.g. 2026-12-01T21:00:00Z, or milliseconds since the epoch"); }
+        let since: number;
+        try { since = cpuEndpoint(i.options.since ?? "") ?? parseSince(i.options.since ?? "1h", now); } catch (error) { return bad(String(error instanceof Error ? error.message : error)); }
+        const base = { since, ...(until !== undefined ? { until } : {}), ...(i.options.host !== undefined ? { hostId: i.options.host } : {}), ...(i.options.limit !== undefined ? { limit: i.options.limit } : {}) };
+        if (!i.options.summary) return renderResult("cpu", await call("cpu", { ...base, ...(i.options.cursor !== undefined ? { cursor: i.options.cursor } : {}) }, c, false), !!i.options.json);
+        if (i.options.cursor !== undefined) return bad("--summary reads every page itself; drop --cursor");
+        const first = await call("cpu", base, c, false);
+        if (!first.ok) return renderResult("cpu", first, !!i.options.json);
+        const view = first.data as CpuView, hosts: CpuHostSummary[] = [];
+        // Every page reads the same range: the first response's resolved `until`, so a default "now" does not move between pages.
+        const pageBase = { ...base, until: view.until };
+        for (const h of view.hosts) {
+          let records = [...h.records], skipped = h.skipped, next = h.next;
+          while (next) {
+            const more = await call("cpu", { ...pageBase, hostId: h.hostId, cursor: next }, c, false);
+            if (!more.ok) return renderResult("cpu", more, !!i.options.json);
+            const part = (more.data as CpuView).hosts[0];
+            if (part.next === next) return bad(`the cursor ${next} of ${h.hostId} did not advance; the summary would be incomplete`);
+            records = records.concat(part.records); skipped += part.skipped; next = part.next;
+          }
+          hosts.push({ hostId: h.hostId, local: h.local, skipped, ...summarizeCpu(records) });
+        }
+        return renderResult("cpuSummary", { ok: true, data: { since: view.since, until: view.until, sampling: view.sampling, hosts } }, !!i.options.json);
       } }),
     "local-model-readiness": cliCommand({ summary: "Read-only check: would Slots grant a new local-model lease on this exact device now? Prints ready or not_ready with a reason; both exit 0", options: { json,
         host: { type: "string", required: true, description: "BB server host id that serves the local-model queue" }, device: { type: "string", required: true, description: "Registered device name or `local`, exactly as acquire takes it" } },

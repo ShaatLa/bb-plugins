@@ -20,6 +20,10 @@ import { createOrphanManager, type HostApi } from "./orphan-manager.js";
 import type { OrphanMode } from "./orphans.js";
 import { realpath } from "node:fs/promises";
 import { registerCli } from "./cli.js";
+import { readCpuSample, type CpuReading } from "./cpu-sample.js";
+import { createCpuSampler } from "./cpu-sampler.js";
+import { CPU_HOST_ID } from "./cpu-series.js";
+import { CpuStore } from "./cpu-store.js";
 
 export function formatNotification(message: import("./contract.js").NotificationMessage): string {
   return [`\`${message.title}\``, ...message.lines.map(line => line.label ? `- ${line.label}: ${line.value}` : line.value), ...(message.hint ? [message.hint] : [])].join("\n");
@@ -45,6 +49,11 @@ export interface Runtime {
   orphanSleep?: (ms: number) => Promise<void>;
   /** One machine's Docker health probe; defaults to this plugin's host entry on that machine. */
   dockerProbe?: (hostId: string, input: { profile: string; prefix: string }, signal: AbortSignal) => Promise<DockerProbe>;
+  /** One machine's CPU counters; defaults to a read in this process for this Mac and the host entry's `cpuSample` elsewhere. */
+  cpuRead?: (hostId: string, signal: AbortSignal) => Promise<CpuReading>;
+  cpuStore?: CpuStore;
+  /** Waits in the CPU sampler's loop; tests replace it to run minutes without waiting. */
+  cpuSleep?: (ms: number, signal: AbortSignal) => Promise<void>;
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
 }
@@ -123,7 +132,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const orphanSettings = {
     orphanMode: { type: "select", label: "Orphan sweep", description: "report (default): find processes of finished slots-run uses and only report them; off: no registrations or checks. This release never stops a process or removes a file.", options: ["off", "report"], default: "report" },
   } satisfies Record<string, PluginSettingDescriptor>;
-  const nativeSettings = bb.settings.define({ ...dockerSettings, ...orphanSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
+  const cpuSettings = {
+    cpuSampling: { type: "select", label: "CPU series", description: "on (default): record each machine's whole-system CPU use once a minute (this Mac and the machines in remoteHosts), read with `bb slots cpu`; off: stop sampling. Records already stored stay until they are seven days old.", options: ["on", "off"], default: "on" },
+  } satisfies Record<string, PluginSettingDescriptor>;
+  const nativeSettings = bb.settings.define({ ...dockerSettings, ...orphanSettings, ...cpuSettings, machineTools: descriptors.machineTools, dockerClockSkewLimitMs: dockerClockSkewLimit, dockerClockResync, preferHost: { type: "string", label: "Preferred heavy host", description: "Configured host ID to try first for portable heavy work; empty keeps the default order.", default: "" } });
   let native = await nativeSettings.get();
   nativeSettings.onChange(next => { native = next; bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }); });
   const defaults = Object.fromEntries(SETTING_KEYS.map(key => [key, descriptors[key].default])) as SettingValues;
@@ -482,6 +494,22 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     });
   }
   const invalid = (message: string): Result<never> => ({ ok: false, error: { code: "invalid-input", message } });
+  const cpuStore = runtime.cpuStore ?? new CpuStore(store.dir);
+  const cpuSamplingOn = () => (native.cpuSampling ?? "on") !== "off";
+  /** The retained CPU series: read outside the queue (it never touches Slots state), after the first initialization has told which machine is this one. */
+  async function cpuView(raw: unknown): Promise<Result<unknown>> {
+    const parsed = inputs.cpu.safeParse(raw);
+    if (!parsed.success) return invalid(parsed.error.message);
+    const p = parsed.data;
+    try {
+      await serial(async () => { await initialize(); settings = await getSettings(); });
+      const now = runtime.now(), since = p.since ?? now - 3_600_000, until = p.until ?? now;
+      if (p.hostId !== undefined && !CPU_HOST_ID.test(p.hostId)) return invalid("hostId is a bb machine id: letters, digits, '_' and '-'");
+      const ids = p.hostId !== undefined ? [p.hostId] : [...new Set([localHostId, ...Object.keys(settings.hosts), ...await cpuStore.hosts()])];
+      const hosts = await Promise.all(ids.map(async hostId => ({ hostId, local: hostId === localHostId, ...await cpuStore.read(hostId, { since, until, now, ...(p.limit !== undefined ? { limit: p.limit } : {}), ...(p.cursor !== undefined ? { after: p.cursor } : {}) }) })));
+      return { ok: true, data: { since, until, sampling: cpuSamplingOn() ? "on" : "off", hosts } };
+    } catch (error) { return invalid(String(error)); }
+  }
   /** `hosts`: the machines a thread may be on; default the saved ones, a write passes the list it is about to save. */
   async function localThread(threadId: string, hosts: readonly string[] = Object.keys(settings.hosts)) {
     const thread = await checkThread(threadId);
@@ -535,6 +563,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   }
   const lastWrapperRefusal = new Map<string, number>();
   const invoke: Invoke = async (method, raw, defaultHost = false, client) => {
+    if (method === "cpu") return cpuView(raw);
     const result = await serial<Result<unknown>>(async () => {
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
@@ -828,7 +857,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
     observer: "Show or change the manager (observer) thread and its event filter. Only the manager or owner changes it.",
   };
-  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister"].includes(method));
+  const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "cpu"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
       parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
@@ -1092,6 +1121,17 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       } catch (error) { if (!signal.aborted) bb.log.warn(`Slots orphan sweep: ${String(error)}`); }
       await sleep(5000, undefined, { signal }).catch(() => {});
     }
+  } });
+  /** Machines are read where they are: this Mac in this process, the others through their host entry's `cpuSample`. */
+  const cpuRead = runtime.cpuRead ?? ((hostId: string, signal: AbortSignal) => hostId === localHostId ? readCpuSample() : hostClient().call("cpuSample", {}, { hostId, timeoutMs: 5000, signal }));
+  const cpuSampler = createCpuSampler({ now: runtime.now, monotonic: runtime.monotonic, hosts: () => localHostId ? [localHostId, ...Object.keys(settings.hosts)] : [],
+    enabled: () => initialized && cpuSamplingOn() && !disposed, read: cpuRead, store: cpuStore, warn: message => bb.log.warn(message), ...(runtime.cpuSleep ? { sleep: runtime.cpuSleep } : {}) });
+  bb.background.service("cpu", { async start(signal) {
+    while (!signal.aborted) {
+      try { await serial(initialize); break; }
+      catch (error) { if (!signal.aborted) bb.log.warn(`Slots CPU series initialization: ${String(error)}`); await sleep(5000, undefined, { signal }).catch(() => {}); }
+    }
+    await cpuSampler.start(signal);
   } });
   bb.background.service("sampler", { async start(signal) {
     let lastSample = -Infinity;

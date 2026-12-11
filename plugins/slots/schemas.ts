@@ -1,6 +1,7 @@
 import { inputRootProblem } from "./input-roots.js";
 import { dockerHealthSchema, dockerUnknownCodes } from "./docker-health.js";
 import { z } from "zod";
+import { CPU_CURSOR, CPU_PAGE_MAX } from "./cpu-series.js";
 import { defineRpcContract } from "@get-bb/plugin-sdk";
 import { POOLS, SERVICE_MAX, SETTING_KEYS, LOCAL_MODEL_MAX, OBSERVER_EVENTS, PATH_TRIGGERS, PATH_CLASSES, LOCAL_REASON_STATUSES, PLACE_REASONS, WRAPPER_REASONS, SETUP_STEPS, CLOCK_RESULTS, STEP_STATES, INPUT_REPORTS, INPUT_REFUSALS, INPUT_CLASSES, INPUT_LIMITS, INPUT_PENDING_CODES, type ObserverEvent, type RpcMethods, type State } from "./contract.js";
 const id = z.string().trim().min(1).max(200);
@@ -84,6 +85,9 @@ export const inputs = {
   acquire: z.object({ ...thread, ...host, targetHostId: id.optional(), pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional(), why: z.enum(WRAPPER_REASONS).optional(), localReason: z.string().optional(), retryOf: id.optional(), clockCheck: z.boolean().optional() }).strict(),
   runRegister: z.object({ ...thread, useId: id, hostId: id.optional() }).strict(),
   orphans: z.object({}).strict(),
+  cpu: z.object({ hostId: id.optional(), since: time.optional(), until: time.optional(), limit: z.number().int().min(1).max(CPU_PAGE_MAX).optional(), cursor: z.string().regex(CPU_CURSOR).optional() }).strict()
+    .refine(p => p.cursor === undefined || p.hostId !== undefined, "cursor goes with hostId: each machine has its own cursor")
+    .refine(p => p.since === undefined || p.until === undefined || p.since <= p.until, "since is after until"),
   done: z.object({ ...thread, useId: id }).strict(),
   detach: z.object({ ...thread, useId: id }).strict(),
   heartbeatUse: z.object({ ...thread, useId: id }).strict(),
@@ -117,7 +121,7 @@ export const rpcContract = defineRpcContract({
   config: method("config"), settingsRead: method("settingsRead"), settingsWrite: method("settingsWrite"),
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
-  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"),
+  prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), cpu: method("cpu"),
   clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), orphans: method("orphans"),
 });
 const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };

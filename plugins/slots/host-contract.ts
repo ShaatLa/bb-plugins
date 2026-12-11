@@ -20,6 +20,12 @@ export const procRowSchema = z.object({ pid: int, ppid: int, pgid: int, start: z
 export const proofSchema = z.object({ regId, uid: int, leaderPid: int, leaderStart: z.string().max(40), pgid: int, launcherPid: int, launcherStart: z.string().max(40), createdAt: int }).strict();
 /** One machine's process table slice for the registered runs asked about, plus the launcher proofs on disk. */
 export const procSnapshotSchema = z.object({ at: int, uid: int, complete: z.boolean(), cwdKnown: z.boolean(), selfChain: z.array(int).max(40), rows: z.array(procRowSchema).max(3000), proofs: z.array(proofSchema).max(64), proofStates: z.array(z.object({ regId, state: z.enum(["ok", "missing", "unreadable", "invalid"]) }).strict()).max(8).optional() }).strict();
+const finiteMs = z.number().min(0).max(1e13);
+/** One machine's cumulative CPU counters with its monotonic clock around the read; strict, so a reading of another shape is a failed one. */
+export const cpuSampleSchema = z.object({
+  readStartMs: finiteMs, readEndMs: finiteMs, hostUtcMs: int, cpus: z.number().int().min(1).max(4096), tickMs: z.number().positive().max(1000),
+  ticks: z.object({ user: int, nice: int, system: int, idle: int }).strict(), load1: z.number().min(0).max(1e6),
+}).strict().refine(r => r.readEndMs >= r.readStartMs, "the read ends before it starts");
 /** Methods of Slots' host entry: presence works on its own; dockerHealth reads only the profile's local socket under that machine's home; inputCleanup removes one use's carried input copy under that machine's own staging folder. */
 export const slotsHostContract = defineRpcContract({
   ...presenceHostContract,
@@ -31,6 +37,8 @@ export const slotsHostContract = defineRpcContract({
     input: z.object({ useId: z.string().regex(/^use-\d{1,18}$/) }).strict(),
     output: z.object({ result: z.enum(INPUT_CLEANUP_RESULTS) }).strict(),
   },
+  /** Whole-system CPU counters; no input, no process data. A host with an older entry answers "unknown method", which the series records as `no-host-sampler`. */
+  cpuSample: { input: z.object({}).strict(), output: cpuSampleSchema },
   /** `regIds` drive the run's groups; `peerRegIds` only fetch other live runs' proofs; `launcherPids` are looked up on their own, whatever the proof file says. */
   procSnapshot: { input: z.object({ regIds: z.array(regId).max(8), peerRegIds: z.array(regId).max(56), pgids: z.array(int).max(64), launcherPids: z.array(int).max(8) }).strict(), output: procSnapshotSchema },
 });

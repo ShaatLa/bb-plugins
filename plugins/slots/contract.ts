@@ -1,5 +1,6 @@
 import type { DockerHealth, DockerHostView, DockerUnknownCode } from "./docker-health.js";
 import type { OrphanReport } from "./orphans.js";
+import type { CpuRecord } from "./cpu-series.js";
 export const SLOTS_CHANGED = "slots.changed";
 
 /** Wire and persistence contract. All times and durations are milliseconds. */
@@ -410,7 +411,12 @@ export type LocalModelReadiness = { state: "ready"; reasonCode: null } | { state
 /** Internal reason of a refused grant; the public error keeps its code and message. */
 export type DenyReason = "capacity" | "heavy_drain" | "gate_closed";
 export type ProbeOutcome = { ready: true } | { ready: false; reason: DenyReason | "unknown_device" | "manual_grant" };
+/** One machine's retained CPU records for a window, in write order; `next` is the cursor of the next page, `skipped` counts stored lines that were not strict records. */
+export interface CpuHostView { hostId: string; local: boolean; records: CpuRecord[]; next: string | null; skipped: number }
+export interface CpuView { since: number; until: number; sampling: "on" | "off"; hosts: CpuHostView[] }
 export interface RpcMethods {
+  /** Read-only: the per-minute whole-machine CPU series (this Mac and the machines in remoteHosts); any thread may read it. */
+  cpu: { input: { hostId?: string; since?: number; until?: number; limit?: number; cursor?: string }; output: Result<CpuView> };
   /** slots-run only: a one-time registration id for the granted use; the launcher proves it on its host. `regId` is null when no cleanup right is given. */
   runRegister: { input: { threadId: string; useId: string; hostId?: string }; output: Result<{ regId: string | null; hostId?: string; reason?: string }> };
   orphans: { input: Record<string, never>; output: Result<OrphanReport> };

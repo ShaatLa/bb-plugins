@@ -10,6 +10,8 @@ import { register, formatNotification } from "./server.js";
 import { DiskStore, parseMemoryPressure, parseMeminfo, parseSince, probePort } from "./runtime.js";
 import { DEFAULT_SETTINGS, SLOTS_CHANGED, type StatusView, type Result, type RequestOutcome } from "./contract.js";
 import { stateSchema } from "./schemas.js";
+import { CpuStore } from "./cpu-store.js";
+import { failureRecord } from "./cpu-series.js";
 import type { RawPresence } from "./presence.js";
 import { registerCli, renderResult } from "./cli.js";
 import type { Invoke } from "./server.js";
@@ -2620,6 +2622,147 @@ describe("per-event observer recipients", () => {
       expect((await routesOf(h)).threadId).toBe("b");
       expect(await h.invoke("settingsWrite", { values: { remoteHosts: "", observerThreadId: "far" } })).toMatchObject({ ok: false });
       expect(await h.invoke("config", { operation: "set", key: "observerEventThreads", value: "warn=far" })).toMatchObject({ ok: false });
+    });
+  });
+});
+
+describe("CPU series", () => {
+  const T0 = Date.parse("2026-12-11T12:00:00Z");
+  /** A fake machine for the sampler: counters that follow the test's clocks (the setup's `now` and monotonic clock). */
+  function fakeCpu(h: Awaited<ReturnType<typeof setup>>, busy = 0.2) {
+    let acc = 0, last = 0;
+    const calls: string[] = [];
+    const read = async (hostId: string): Promise<import("./cpu-sample.js").CpuReading> => {
+      calls.push(hostId);
+      const now = h.runtime.now(); acc += last ? now - last : 0; last = now;
+      const total = Math.floor(acc * 10 / 10), b = Math.floor(total * busy);
+      return { readStartMs: 9e9 + now, readEndMs: 9e9 + now + 0.5, hostUtcMs: now, cpus: 10, tickMs: 10, ticks: { user: b, nice: 0, system: 0, idle: total - b }, load1: 1 };
+    };
+    return { read, calls };
+  }
+  /** Sets up Slots with a one-minute-per-wait sampler: each wait moves the setup's clocks forward, `reads` stops the loop. */
+  async function cpuSetup(extra: { settings?: Record<string, number | string>; stored?: Record<string, number | string>; busy?: number } = {}) {
+    let h!: Awaited<ReturnType<typeof setup>>;
+    const state = { cpu: undefined as ReturnType<typeof fakeCpu> | undefined };
+    const controller = new AbortController(); let waits = 0;
+    h = await setup(undefined, undefined, extra.stored, undefined, { ...(extra.settings ? { settings: extra.settings } : {}), runtime: {
+      cpuRead: (id: string) => state.cpu!.read(id),
+      cpuSleep: async (ms: number) => { h.advance(ms); h.advanceMono(ms); if (++waits >= 9) controller.abort(); },
+    } as never });
+    state.cpu = fakeCpu(h, extra.busy);
+    const run = async (limit = 9) => {
+      waits = 0; const service = h.harness.behavior.runService("cpu");
+      await vi.waitFor(() => expect(waits).toBeGreaterThanOrEqual(Math.min(limit, 9)), { timeout: 5000 }).catch(() => {});
+      service.controller.abort(); await service.done;
+    };
+    return { h, run, cpu: state.cpu };
+  }
+  const CLOCK = Date.parse("2026-11-07T12:00:00Z");
+
+  it("samples this Mac once a minute and serves the records, valid from the second one", async () => {
+    const { h, run } = await cpuSetup();
+    await run();
+    const result = await h.invoke("cpu", { since: CLOCK - 1000, until: CLOCK + 3_600_000 });
+    expect(result.ok).toBe(true);
+    const data = (result as Extract<typeof result, { ok: true }>).data as import("./contract.js").CpuView;
+    expect(data.sampling).toBe("on");
+    const local = data.hosts.find(host => host.hostId === "local")!;
+    expect(local.local).toBe(true);
+    expect(local.records.length).toBeGreaterThanOrEqual(4);
+    expect(local.records[0].flags).toEqual(["restart"]);
+    expect(local.records.slice(1).every(r => r.valid && Math.abs(r.busyPct! - 20) < 1)).toBe(true);
+    expect(local.next).toBeNull();
+    // Whole-machine numbers only.
+    expect(JSON.stringify(data)).not.toMatch(/"(pid|command|cwd|useId|leaseId|threadId|process)/);
+  });
+
+  it("reads each machine of remoteHosts as well, and says which one is this Mac", async () => {
+    const { h, run, cpu } = await cpuSetup({ stored: { remoteHosts: "host_example=2" } });
+    await run(4);
+    expect(new Set(cpu.calls)).toEqual(new Set(["local", "host_example"]));
+    const data = ((await h.invoke("cpu", { since: CLOCK - 1000, until: CLOCK + 3_600_000 })) as { data: import("./contract.js").CpuView }).data;
+    expect(data.hosts.map(host => [host.hostId, host.local]).sort()).toEqual([["host_example", false], ["local", true]]);
+    const one = ((await h.invoke("cpu", { hostId: "host_example", since: CLOCK - 1000, limit: 2 })) as { data: import("./contract.js").CpuView }).data;
+    expect(one.hosts).toHaveLength(1); expect(one.hosts[0].records).toHaveLength(2); expect(one.hosts[0].next).toMatch(/^2026-11-07#1$/);
+    const next = ((await h.invoke("cpu", { hostId: "host_example", since: CLOCK - 1000, limit: 2, cursor: one.hosts[0].next! })) as { data: import("./contract.js").CpuView }).data;
+    expect(next.hosts[0].records.every(r => r.t > one.hosts[0].records[1].t)).toBe(true);
+  });
+
+  it("collects nothing with cpuSampling off, keeps what it has, and reports the setting", async () => {
+    const { h, run, cpu } = await cpuSetup({ settings: { cpuSampling: "off" } });
+    await run(4);
+    expect(cpu.calls).toEqual([]);
+    const data = ((await h.invoke("cpu", { since: CLOCK - 1000, until: CLOCK + 3_600_000 })) as { data: import("./contract.js").CpuView }).data;
+    expect(data.sampling).toBe("off"); expect(data.hosts.flatMap(host => host.records)).toEqual([]);
+  });
+
+  it("is a native field with one write point: on by default, changed only through the plugin settings", async () => {
+    const h = await setup();
+    expect(h.harness.inspection.registrations.agentTools.some(t => t.name === "slots_cpu")).toBe(false);
+    const { SETTING_KEYS } = await import("./contract.js");
+    expect(SETTING_KEYS).not.toContain("cpuSampling");
+    const view = ((await h.invoke("cpu", {})) as { data: import("./contract.js").CpuView }).data;
+    expect(view.sampling).toBe("on");
+  });
+
+  it("validates the request: a cursor needs its machine, since cannot follow until, unknown fields are refused", async () => {
+    const h = await setup();
+    for (const bad of [{ cursor: "2026-11-07#3" }, { since: 10, until: 5 }, { limit: 0 }, { limit: 10_081 }, { hostId: "x", cursor: "nonsense" }, { extra: 1 }, { hostId: "../x" }]) expect(await h.invoke("cpu", bad)).toMatchObject({ ok: false });
+  });
+
+  it("is read only and open to any thread: no thread is needed and Slots state is not touched", async () => {
+    const h = await setup(); const before = JSON.stringify((await h.view()).pools);
+    expect(await h.invoke("cpu", {})).toMatchObject({ ok: true });
+    expect(JSON.stringify((await h.view()).pools)).toBe(before);
+  });
+
+  describe("bb slots cpu", () => {
+    it("prints the records, or the share of valid records and the count per flag with --summary, in JSON too", async () => {
+      const { h, run } = await cpuSetup();
+      await run();
+      const asJson = await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z", "--json"], { threadId: "a" });
+      expect(asJson.exitCode).toBe(0); expect(JSON.parse(asJson.stdout!).data.hosts[0].records.length).toBeGreaterThan(2);
+      const summary = await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z", "--summary", "--json"], { threadId: "a" });
+      const row = JSON.parse(summary.stdout!).data.hosts[0];
+      expect(row).toMatchObject({ hostId: "local", local: true, flags: { restart: 1 } });
+      expect(row.valid).toBe(row.records - 1); expect(row.validShare).toBeCloseTo((row.records - 1) / row.records, 3);
+      const text = await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z", "--summary"], { threadId: "a" });
+      expect(text.stdout).toMatch(/local \(this Mac\) · \d+ records · \d+ valid \(\d+\.\d\d%\) · flags: restart 1/);
+      const lines = await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z"], { threadId: "a" });
+      expect(lines.stdout).toMatch(/INVALID restart/); expect(lines.stdout).toMatch(/valid · busy 2\d(\.\d+)?% \(between/);
+    });
+    it("counts every record in --summary whatever the page size, not only the first hundred pages", async () => {
+      const { h } = await cpuSetup();
+      const store = new CpuStore(h.path);
+      for (let i = 0; i < 130; i++) await store.append(failureRecord("host_paged", "host-offline", CLOCK - 3 * 3_600_000 + (i + 1) * 60_000));
+      const args = ["cpu", "--host", "host_paged", "--since", "2026-11-07T08:00:00Z", "--until", "2026-11-07T14:00:00Z"];
+      const summary = await h.harness.behavior.runCli([...args, "--limit", "1", "--summary", "--json"], { threadId: "a" });
+      expect(summary.exitCode).toBe(0);
+      expect(JSON.parse(summary.stdout!).data.hosts[0]).toMatchObject({ hostId: "host_paged", records: 130, valid: 0, flags: { "host-offline": 130 } });
+      const whole = await h.harness.behavior.runCli([...args, "--summary", "--json"], { threadId: "a" });
+      expect(JSON.parse(whole.stdout!).data.hosts[0]).toMatchObject({ records: 130 });
+    });
+    it("takes the endpoints as ISO UTC times or as milliseconds", async () => {
+      const { h, run } = await cpuSetup();
+      await run();
+      const iso = JSON.parse((await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z", "--json"], { threadId: "a" })).stdout!).data;
+      const numeric = await h.harness.behavior.runCli(["cpu", "--since", String(Date.parse("2026-11-07T11:00:00Z")), "--until", String(Date.parse("2026-11-07T14:00:00Z")), "--json"], { threadId: "a" });
+      expect(numeric.exitCode).toBe(0);
+      const data = JSON.parse(numeric.stdout!).data;
+      expect([data.since, data.until]).toEqual([iso.since, iso.until]); expect(data.hosts[0].records).toEqual(iso.hosts[0].records);
+      const summary = await h.harness.behavior.runCli(["cpu", "--since", String(Date.parse("2026-11-07T11:00:00Z")), "--until", String(Date.parse("2026-11-07T14:00:00Z")), "--summary", "--json"], { threadId: "a" });
+      expect(summary.exitCode).toBe(0); expect(JSON.parse(summary.stdout!).data.hosts[0].records).toBe(iso.hosts[0].records.length);
+      for (const bad of ["12.5", "-5", "2026-13-45", "99999999999999999999"]) expect((await h.harness.behavior.runCli(["cpu", "--until", bad], { threadId: "a" })).exitCode).toBe(1);
+    });
+    it("pages in --summary through the cursor, and refuses bad arguments", async () => {
+      const { h, run } = await cpuSetup();
+      await run();
+      const summary = await h.harness.behavior.runCli(["cpu", "--since", "2026-11-07T11:00:00Z", "--until", "2026-11-07T14:00:00Z", "--limit", "2", "--summary", "--json"], { threadId: "a" });
+      expect(JSON.parse(summary.stdout!).data.hosts[0].records).toBeGreaterThan(3);
+      expect((await h.harness.behavior.runCli(["cpu", "--until", "yesterday"], { threadId: "a" })).exitCode).toBe(1);
+      expect((await h.harness.behavior.runCli(["cpu", "--since", "oops"], { threadId: "a" })).exitCode).toBe(1);
+      expect((await h.harness.behavior.runCli(["cpu", "--cursor", "2026-11-07#1", "--summary"], { threadId: "a" })).exitCode).toBe(1);
+      expect((await h.harness.behavior.runCli(["cpu", "--cursor", "2026-11-07#1"], { threadId: "a" })).exitCode).toBe(1);
     });
   });
 });

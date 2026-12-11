@@ -9,6 +9,7 @@ import { dockerSample, REMOTE_DOCKER_CLI } from "./docker-health.js";
 import { slotsHostContract } from "./host-contract.js";
 import { cleanInput } from "./input-cleaner.js";
 import { realDeps, snapshot } from "./orphans-host.js";
+import { readCpuSample } from "./cpu-sample.js";
 
 const orphanDeps = realDeps();
 
@@ -29,6 +30,7 @@ export default experimental_defineHostEntry({
       return { idleSeconds, displayAsleep, media, memFreePct: readings?.memFreePct ?? null, load1: readings?.load1 ?? null, cores: Math.max(1, availableParallelism?.() ?? cpus().length) };
     },
     procSnapshot: input => snapshot(orphanDeps, input),
+    cpuSample: () => readCpuSample(),
     async dockerHealth({ profile, prefix }) {
       const sample = await dockerSample(join(homedir(), ".colima", profile, "docker.sock"), prefix, Date.now(), AbortSignal.timeout(4500), REMOTE_DOCKER_CLI);
       return {

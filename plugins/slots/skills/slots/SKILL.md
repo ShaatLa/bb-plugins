@@ -46,6 +46,12 @@ A remote run copies the worktree and returns output and exit code, and the files
 the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.
 
+`bb slots cpu [--host <id>] [--since 1h] [--summary] [--json]` reads, read only, how busy each machine's whole CPU was each minute
+(this Mac and the machines in `remoteHosts`; kept 7 days). Use `busyMaxPct` for "background at most X%" and `busyMinPct` for "load
+at least X%"; a record with `flags` (or a missing minute) is unknown, not idle. It is the machine's total, so it includes your own
+test: count every overlapping minute whole and take your own processes' CPU from their runs. `--summary` shows the share of valid
+records and the count per flag. No processes, commands or uses are recorded.
+
 Slots records where each heavy run went and why (`bb slots status`, `bb slots placement`). A run kept on this Mac for an avoidable reason (`--local`, a plain lease, an output path outside the worktree, a held lease) while the preferred host had room is counted in the manager's daily digest, so drop `--local` and keep outputs inside the worktree for portable work.
 For an accepted override reason and executable basename, read `place` events
 with `bb slots log --json`. Accepted reasons are excluded from avoidable counts,
