@@ -50,11 +50,15 @@ export function createReadLimiter(max: number) {
 
 export type AcceptedTurn = { seq: number; turnId: string; claimKey: string | null; requestId: string | null };
 export type PendingInteraction = { id: string; turnId: string | null };
+export type ThreadObservation<Thread> = { thread: Thread | null; revision: number; bindings: ReadonlyMap<string, string> };
 
 export function createActivityReads<Thread>(ttlMs = SAMPLE_TTL_MS) {
   return {
     limit: createReadLimiter(MAX_SDK_READS),
-    threads: createSharedCache<Thread | null>(ttlMs),
+    listLimit: createReadLimiter(MAX_SDK_READS),
+    occupancyListLimit: createReadLimiter(MAX_SDK_READS),
+    threads: createSharedCache<ThreadObservation<Thread>>(ttlMs),
+    occupancyThreads: createSharedCache<ThreadObservation<Thread>>(ttlMs),
     accepted: createSharedCache<AcceptedTurn | null>(ttlMs),
     interactions: createSharedCache<PendingInteraction[]>(ttlMs),
     queues: createSharedCache<string[]>(ttlMs),

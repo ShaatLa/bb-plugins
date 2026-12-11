@@ -3,15 +3,18 @@ import { z } from "zod";
 import { dispatchedTask } from "./dispatch.js";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { createActivityReads, MAX_SDK_READS, type AcceptedTurn, type ActivityReads } from "./shared-reads.js";
+import { createActivityReads, MAX_SDK_READS, type AcceptedTurn, type ActivityReads, type ThreadObservation } from "./shared-reads.js";
 import { epicTasksInWork } from "../attention/observe";
 import { isDoneIn } from "../db/status-sql";
 import { isClosed } from "../shared/status-roles";
 import { evaluateTaskActivity, type TaskActivity, type TaskActivitySession } from "../shared/task-activity";
 import { capacityWait } from "../attention/capacity-wait";
+import { lifecycleRevision } from "./lifecycle-revision";
+import type { TaskThread } from "../db";
 
 type Thread = Awaited<ReturnType<BbPluginApi["sdk"]["threads"]["list"]>>[number];
 type Snapshot = { thread: Thread | null; known: boolean; turnId: string | null; claimKey: string | null; requestId: string | null; dispatchTaskId: string | null; interactionIds: string[]; dispatchUnavailable: boolean; pending: boolean; queue: Set<string>; capacity: string | null; complete: boolean };
+export type OccupancySample = { link: TaskThread; thread: Thread | null; revision: number };
 
 // Services are created per call, so sampling state lives per plugin host and is shared by all of them.
 const readsByHost = new WeakMap<object, ActivityReads<Thread>>();
@@ -36,7 +39,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
     // The up-to-50 large request events die here; callers cache only this task id or null.
     return matching ? dispatchedTask(matching.data, accepted.requestId) : null;
   };
-  const invalidate = (threadId: string) => { for (const cache of [reads.threads, reads.accepted, reads.interactions, reads.queues, reads.capacity]) cache.delete(threadId); };
+  const invalidate = (threadId: string) => { for (const cache of [reads.threads, reads.occupancyThreads, reads.accepted, reads.interactions, reads.queues, reads.capacity]) cache.delete(threadId); };
   const active = (thread: Pick<Thread, "status" | "runtime" | "archivedAt" | "deletedAt">) => thread.status === "active" && thread.runtime.displayStatus === "active" && thread.archivedAt == null && thread.deletedAt == null;
   return {
     async start(taskId: string, threadId: string): Promise<void> {
@@ -76,7 +79,7 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
       // A queue sample taken before this row existed must not be used to delete it.
       reads.queues.delete(threadId);
     },
-    async metadata(taskIds: readonly string[], discoveryComplete = true, prefetchedLinks?: ReturnType<typeof store.tasks.listTaskThreadsForTasks>): Promise<Map<string, TaskActivity>> {
+    async metadata(taskIds: readonly string[], discoveryComplete = true, prefetchedLinks?: ReturnType<typeof store.tasks.listTaskThreadsForTasks>, samples?: OccupancySample[]): Promise<Map<string, TaskActivity>> {
       const ids = [...new Set(taskIds)];
       if (!ids.length) return new Map();
       const placeholders = ids.map(() => "?").join(",");
@@ -100,25 +103,53 @@ export function activityService(bb: BbPluginApi, store: TasksApiStore) {
         queuesByThread.set(row.thread_id, tasks);
       }
       const threadIds = [...new Set(links.map((link) => link.threadId))];
+      const revisions = new Map(threadIds.map(id => [id, lifecycleRevision(bb, id)]));
+      // An older shared DTO can only settle a link that existed unchanged when that read was registered.
+      const bindings = new Map<string, Map<string, string>>();
+      const origins = new Map(links.length ? db.prepare<string[], { id: string; link_origin: string | null }>(`SELECT id, link_origin FROM task_threads WHERE task_id IN (${placeholders})`).all(...ids).map(row => [row.id, row.link_origin] as const) : []);
+      for (const link of links) {
+        const group = bindings.get(link.threadId) ?? new Map<string, string>();
+        group.set(link.id, JSON.stringify([link, origins.get(link.id)]));
+        bindings.set(link.threadId, group);
+      }
       const snapshots = new Map<string, Snapshot>();
       // Register every missing thread before yielding, so overlapping calls join these requests instead of repeating them.
-      const pendingThreads = new Map<string, Promise<Thread | null>>();
+      const pendingThreads = new Map<string, Promise<ThreadObservation<Thread>>>();
+      const threadCache = samples ? reads.occupancyThreads : reads.threads;
+      const listLimit = samples ? reads.occupancyListLimit : reads.listLimit;
       const missing: string[] = [];
       for (const id of threadIds) {
-        const shared = reads.threads.peek(id);
+        const shared = threadCache.peek(id);
         if (shared) pendingThreads.set(id, shared); else missing.push(id);
       }
       for (let offset = 0; offset < missing.length; offset += 200) {
         const batch = missing.slice(offset, offset + 200); // SDK list limit
-        const rows = (async () => new Map((await bb.sdk.threads.list({ threadIds: batch, limit: batch.length, includeHidden: true })).map((row) => [row.id, row] as const)))();
-        for (const id of batch) pendingThreads.set(id, reads.threads.set(id, rows.then((byId) => byId.get(id) ?? null)));
+        const rows = listLimit(async () => {
+          const started = new Map(batch.map(id => [id, lifecycleRevision(bb, id)]));
+          const byId = new Map((await bb.sdk.threads.list({ threadIds: batch, limit: batch.length, includeHidden: true })).map((row) => [row.id, row] as const));
+          return { started, byId };
+        });
+        for (const id of batch) {
+          const registered = bindings.get(id) ?? new Map<string, string>();
+          pendingThreads.set(id, threadCache.set(id, rows.then(({ byId, started }) => ({ thread: byId.get(id) ?? null, revision: started.get(id)!, bindings: registered }))));
+        }
       }
       const settledThreads = await Promise.allSettled(threadIds.map((id) => pendingThreads.get(id)!));
       threadIds.forEach((id, index) => {
         const result = settledThreads[index]!;
+        if (result.status === "fulfilled") {
+          const matchingLinks = [...(bindings.get(id) ?? [])].every(([linkId, signature]) => result.value.bindings.get(linkId) === signature);
+          revisions.set(id, samples && (revisions.get(id) !== result.value.revision || !matchingLinks) ? -1 : result.value.revision);
+        }
         // Snapshots are built per call from the shared thread DTO; they are never shared between consumers.
-        snapshots.set(id, { thread: result.status === "fulfilled" ? result.value : null, known: result.status === "fulfilled", turnId: null, claimKey: null, requestId: null, dispatchTaskId: null, interactionIds: [], dispatchUnavailable: false, pending: false, queue: new Set(), capacity: null, complete: result.status === "fulfilled" });
+        snapshots.set(id, { thread: result.status === "fulfilled" ? result.value.thread : null, known: result.status === "fulfilled", turnId: null, claimKey: null, requestId: null, dispatchTaskId: null, interactionIds: [], dispatchUnavailable: false, pending: false, queue: new Set(), capacity: null, complete: result.status === "fulfilled" });
       });
+      if (samples) for (const link of links) {
+        const snapshot = snapshots.get(link.threadId)!;
+        samples.push({ link, thread: snapshot.thread, revision: revisions.get(link.threadId)! });
+        // A list can be partial; an omitted ID does not prove a session absent.
+        if (!snapshot.thread) { snapshot.known = false; snapshot.complete = false; }
+      }
       const work = [...snapshots.entries()].filter(([, snapshot]) => snapshot.thread && snapshot.thread.archivedAt == null && snapshot.thread.deletedAt == null);
       const worker = async () => {
         for (let item = work.shift(); item; item = work.shift()) {

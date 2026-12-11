@@ -9,6 +9,7 @@ import { reconcileTaskThreads, recordThreadLink } from "./thread-links";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { attachNamedTaskThread } from "./discovery";
 import { recoverPendingRestores, restoreSavedRole } from "../session-roles/restore";
+import { advanceLifecycleRevision } from "../activity/lifecycle-revision";
 
 const TERMINAL_LIVE_STATUSES = new Set<TaskThreadLiveStatus>(["completed"]);
 
@@ -203,10 +204,12 @@ export async function registerLifecycle(
   if (unknownNotices) bb.log.warn(`${unknownNotices} closed-card notice(s) were interrupted by a restart; their delivery is unknown and they are not resent`);
   store.tasks.onReattachWithSavedRole((taskId, threadId) => { void restoreSavedRole(bb, store, taskId, threadId); });
   bb.events.on("thread.created", ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     attachNamedTaskThread(bb, store, thread);
     transitionTrackedThread(bb, store, thread.id, liveStatusFromThread(thread));
   });
   bb.events.on("thread.active", async ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     // Before any await: a new turn ends every turn-bound archive intent of this thread, and reserves its comparison.
     const kept = store.tasks.closures.markActive(thread.id);
     const started = store.closures.turnStarted(thread, kept).catch((error) => bb.log.warn(`Could not sample ${thread.id} at its turn start: ${errorMessage(error)}`));
@@ -215,6 +218,7 @@ export async function registerLifecycle(
     await started;
   });
   bb.events.on("thread.idle", async ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     // Claimed synchronously, so the release below keeps the link of a session whose archive is being decided.
     const claimed = store.closures.claimIdle(thread.id);
     // Taken synchronously too; the Git reads and notices run beside the archive decisions, which never wait on them.
@@ -225,15 +229,18 @@ export async function registerLifecycle(
     await ended;
   });
   bb.events.on("thread.failed", ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     store.closures.turnAbandoned(thread.id);
     transitionTrackedThread(bb, store, thread.id, "failed");
   });
   bb.events.on("thread.deleted", ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     store.closures.turnAbandoned(thread.id);
     transitionTrackedThread(bb, store, thread.id, "completed");
   });
 
   bb.events.on("thread.archived", async ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     store.closures.turnAbandoned(thread.id);
     for (const link of store.tasks.listTaskThreadsByThreadId(thread.id)) {
       // An archive this plugin made for the card: only that link goes, with no fallback parent and no second line.
@@ -248,6 +255,7 @@ export async function registerLifecycle(
     }
   });
   bb.events.on("thread.unarchived", ({ thread }) => {
+    advanceLifecycleRevision(bb, thread.id);
     store.tasks.closures.clearArchived(thread.id);
   });
 

@@ -42,6 +42,27 @@ const audit = (f: F) => listAudit(f.db, f.tracker.id, 100).reverse();
 const holder = async (f: F, task: { id: string }) => (await f.call("getActiveCardLimit", { projectId: f.tracker.id })).holders.find((entry: { taskId: string }) => entry.taskId === task.id);
 const reservation = async (f: F, task: { id: string }) => { const entry = await holder(f, task); return entry?.reservation ? { state: entry.reservation as string, id: entry.reservationId as string } : null; };
 describe("what holds a slot", () => {
+  it("keeps an active card's slot through lead transfer and refuses a different card when full", async () => {
+    const f = fixture();
+    const active = withLead(f, "Active", "in_progress", "thr_active");
+    f.store.tasks.updateTaskThreadStatus(f.store.tasks.getTaskThreadByThreadId(active.task.id, active.threadId)!.id, "working");
+    f.store.tasks.upsertTaskThread({ taskId: active.task.id, threadId: "thr_new_lead", presetName: "Attached", title: "New", liveStatus: "idle", linkOrigin: "manual" });
+    const stale = f.card("Stale");
+    f.store.tasks.upsertTaskThread({ taskId: stale.id, threadId: "thr_stale", presetName: "Attached", title: "Stale", liveStatus: "working", linkOrigin: "manual" });
+    const other = f.card("Other");
+    f.store.tasks.upsertTaskThread({ taskId: other.id, threadId: "thr_other", presetName: "Attached", title: "Other", liveStatus: "idle", linkOrigin: "manual" });
+    f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => makeThreadResponse(id === "thr_active" ? { id, status: "active", runtime: { displayStatus: "active" } } : { id, status: "idle" })) as never);
+    f.harness.sdk.stub("threads.queuedMessages.list", async () => { throw new Error("offline"); });
+    const { activityService } = await import("../activity");
+    activityService(f.bb, f.store).queued(stale.id, "thr_stale", "q1");
+    await setLimit(f, 1);
+    await f.call("updateTaskThreadRole", { taskId: active.task.id, threadId: "thr_new_lead", role: "lead", expected: { role: null, historicalLead: false } });
+    expect(f.store.tasks.getTaskThreadByThreadId(active.task.id, "thr_new_lead")?.role).toBe("lead");
+    await expect(f.call("updateTaskThreadRole", { taskId: other.id, threadId: "thr_other", role: "lead", expected: { role: null, historicalLead: false } })).rejects.toThrow(/^project_active_card_limit:/);
+    const { readWorkFacts } = await import("./occupancy");
+    const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
+    expect(computeOccupancy(f.db, f.tracker.id, host.facts, host.verified).holders.map(holder => holder.key)).toEqual([active.task.key]);
+  });
   it("is off without a limit and counts an idle available lead", () => {
     const f = fixture();
     const { task } = withLead(f, "Planning", "todo");

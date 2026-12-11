@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
-import { activityService } from "../activity";
+import { activityService, type OccupancySample } from "../activity";
+import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { workerAttachmentSql } from "../activity/qualification";
 import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
@@ -9,6 +10,31 @@ import { closeIncompleteAttempts } from "./gate-store";
 import { getLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
+type LinkRow = { id: string; task_id: string; thread_id: string; role: string | null; historical_lead: number; link_origin: string | null; preset_name: string; live_status: string; updated_at: string };
+const currentLink = (db: Database, id: string) => db.prepare<[string], LinkRow>("SELECT id, task_id, thread_id, role, historical_lead, link_origin, preset_name, live_status, updated_at FROM task_threads WHERE id=?").get(id);
+
+// Negative evidence is process-local, bounded, and invalidated by a later event or any link change.
+// Expiry never proves a session stopped: it only causes the conservative local fallback to return.
+const NEGATIVE_TTL_MS = 60_000;
+const MAX_NEGATIVE_LINKS = 4096;
+type NegativeEvidence = { row: LinkRow; revision: number; host: BbPluginApi; at: number };
+const negatives = new WeakMap<object, Map<string, NegativeEvidence>>();
+const negativeMap = (db: Database) => {
+  let entries = negatives.get(db);
+  if (!entries) negatives.set(db, entries = new Map());
+  return entries;
+};
+function hasNegative(db: Database, id: string): boolean {
+  const entries = negatives.get(db);
+  const evidence = entries?.get(id);
+  if (!evidence) return false;
+  const age = Date.now() - evidence.at;
+  if (age < 0 || age >= NEGATIVE_TTL_MS || lifecycleRevision(evidence.host, evidence.row.thread_id) !== evidence.revision || JSON.stringify(currentLink(db, id)) !== JSON.stringify(evidence.row)) {
+    entries!.delete(id);
+    return false;
+  }
+  return true;
+}
 
 /**
  * Why a card holds one of the project's slots:
@@ -26,7 +52,7 @@ export type SlotReason = "lead" | "work" | "reservation" | "delivery" | "open_pr
 export interface SlotHolder { taskId: string; key: string; title: string; status: string; reasons: SlotReason[] }
 
 /** What the host says about the sessions of one card. Absent for a card means the host was not read: Work Board's own link state stands in, never an empty answer. */
-export interface CardWork { working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean }
+export interface CardWork { working: boolean; interaction: boolean; inactive: ReadonlySet<string>; complete: boolean; focusedElsewhere?: ReadonlySet<string>; valid?: () => boolean }
 export type WorkFacts = ReadonlyMap<string, CardWork>;
 
 export interface Occupancy {
@@ -48,9 +74,38 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
   const ids = db.prepare<[string], { id: string }>("SELECT DISTINCT t.id FROM tasks t JOIN task_threads x ON x.task_id=t.id WHERE t.project_id=? AND t.archived_at IS NULL").all(projectId).map((row) => row.id);
   if (!ids.length) return { facts: new Map(), verified: true };
   try {
-    const metadata = await activityService(bb, store).metadata(ids);
+    const links = store.tasks.listTaskThreadsForTasks(ids);
+    const initial = new Map(links.map(link => [link.id, currentLink(db, link.id)]));
+    const samples: OccupancySample[] = [];
+    const metadata = await activityService(bb, store).metadata(ids, true, links, samples);
+    const checked = new Map<string, { row: LinkRow; revision: number }[]>();
+    const raced = new Set<string>();
+    const updates: { id: string; evidence: NegativeEvidence | null }[] = [];
+    store.transaction(() => {
+      for (const sample of samples) {
+        const { link, thread, revision } = sample;
+        const previous = initial.get(link.id);
+        const row = currentLink(db, link.id);
+        if (!previous || !row || JSON.stringify(previous) !== JSON.stringify(row) || lifecycleRevision(bb, link.threadId) !== revision) { raced.add(link.taskId); continue; }
+        if (thread) {
+          const executing = thread.status === "active" && thread.runtime.displayStatus === "active" && thread.archivedAt == null && thread.deletedAt == null;
+          updates.push({ id: link.id, evidence: executing ? null : { row, revision, host: bb, at: Date.now() } });
+        }
+        const group = checked.get(link.taskId) ?? [];
+        group.push({ row, revision });
+        checked.set(link.taskId, group);
+      }
+    });
+    const entries = negativeMap(db);
+    for (const update of updates) {
+      entries.delete(update.id);
+      if (update.evidence) {
+        while (entries.size >= MAX_NEGATIVE_LINKS) entries.delete(entries.keys().next().value!);
+        entries.set(update.id, update.evidence);
+      }
+    }
     const facts = new Map<string, CardWork>();
-    let verified = true;
+    let verified = raced.size === 0;
     for (const [taskId, activity] of metadata) {
       const complete = activity.diagnostics?.complete === true;
       if (!complete) verified = false;
@@ -58,7 +113,9 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
         working: activity.sessions.some((session) => session.role === "worker" && session.state === "working"),
         interaction: activity.sessions.some((session) => session.role === "worker" && session.state === "waiting-owner"),
         inactive: new Set((activity.diagnostics?.inactiveSessions ?? []).map((session) => session.threadId)),
-        complete,
+        focusedElsewhere: new Set(activity.sessions.filter(session => session.role === "worker" && session.state === "attached" && session.diagnostics?.threadStatus === "active" && session.diagnostics?.runtimeStatus === "active" && session.diagnostics?.focusedTaskId != null && session.diagnostics.focusedTaskId !== taskId).map(session => session.threadId)),
+        complete: complete && !raced.has(taskId),
+        valid: () => (checked.get(taskId) ?? []).every(({ row, revision }) => lifecycleRevision(bb, row.thread_id) === revision && JSON.stringify(currentLink(db, row.id)) === JSON.stringify(row)) && (checked.get(taskId)?.length ?? 0) === (db.prepare<[string], { n: number }>("SELECT count(*) AS n FROM task_threads WHERE task_id=?").get(taskId)?.n ?? 0),
       });
     }
     return { facts, verified };
@@ -88,7 +145,12 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
      WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")} ORDER BY t.number`).all(projectId);
   const inProject = "task_id IN (SELECT id FROM tasks WHERE project_id=?)";
   const leads = new Map(db.prepare<[string], { task_id: string; thread_id: string }>(`SELECT task_id, thread_id FROM task_threads WHERE role='lead' AND historical_lead=0 AND ${inProject}`).all(projectId).map((row) => [row.task_id, row.thread_id]));
-  const localWork = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId), (row) => row.task_id);
+  const localWork = new Map<string, { id: string; thread_id: string }[]>();
+  for (const row of db.prepare<[string], { id: string; task_id: string; thread_id: string }>(`SELECT id, task_id, thread_id FROM task_threads WHERE live_status IN ('starting','working') AND ${workerAttachmentSql("task_threads")} AND ${inProject}`).all(projectId)) {
+    const threads = localWork.get(row.task_id) ?? [];
+    threads.push(row);
+    localWork.set(row.task_id, threads);
+  }
   const reserved = idSet(db.prepare<[string], { task_id: string }>("SELECT task_id FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId), (row) => row.task_id);
   // Spawn Gate's unresolved attempts hold the slot they were admitted under, in the tracker they were admitted in: by the snapshot, not by where the card is now.
   const gateHeld = new Map(db.prepare<[string], { task_id: string; task_key: string }>("SELECT task_id, task_key FROM active_card_gate_attempts WHERE project_id=? AND state IN ('reserved','unknown','attachment_pending') AND slot<>'exempt'").all(projectId).map((row) => [row.task_id, row.task_key] as const));
@@ -120,15 +182,17 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
     if (inFlight.has(card.id)) reasons.push("delivery");
     const seen = facts?.get(card.id);
     // Unknown never silently releases: without a complete host answer, the link's own working/starting state still counts.
-    if (seen?.working || ((!seen || !seen.complete) && localWork.has(card.id))) reasons.push("work");
+    const valid = seen?.valid?.() ?? true;
+    if (!valid) verified = false;
+    if ((valid && seen?.working) || ((!seen || !seen.complete || !valid) && (localWork.get(card.id) ?? []).some(link => !hasNegative(db, link.id) && (!valid || !seen?.focusedElsewhere?.has(link.thread_id))))) reasons.push("work");
     const lead = leads.get(card.id);
     const isPaused = (paused.has(card.id) || Boolean(options.paused?.has(card.id))) && !options.resumed?.has(card.id);
     if (options.working?.has(card.id) && !reasons.includes("work")) reasons.push("work");
     if (!isPaused && claimed.has(card.id)) reasons.push("turn");
     if (isPaused) { if (openPr.has(card.id)) reasons.push("open_pr"); }
-    else if (lead && !seen?.inactive.has(lead)) reasons.push("lead");
+    else if (lead && (!valid || !seen?.inactive.has(lead))) reasons.push("lead");
     // Owner input as the only thing outstanding releases an idle lead. The interaction signal counts only when the host read was complete.
-    const ownerWait = waitingOwner.has(card.id) || Boolean(seen?.complete && seen.interaction && !seen.working);
+    const ownerWait = waitingOwner.has(card.id) || Boolean(valid && seen?.complete && seen.interaction && !seen.working);
     // An open delivery is outstanding work beside the owner's input: it keeps the slot.
     if (ownerWait && !blocked.has(card.id) && !openPr.has(card.id) && !reasons.some((reason) => reason === "reservation" || reason === "delivery" || reason === "work" || reason === "turn")) {
       const index = reasons.indexOf("lead");
