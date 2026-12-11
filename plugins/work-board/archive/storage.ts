@@ -55,7 +55,7 @@ export function captureProject(
   bb: BbPluginApi,
   store: TasksApiStore,
   projectId: string,
-  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean; compactReviewComments?: boolean } = {},
 ) {
   return store.transaction(() => {
     const structured = createStructuredStore(bb, store);
@@ -143,8 +143,8 @@ export function captureProject(
       (omittedByTask.get(comment.taskId) ?? omittedByTask.set(comment.taskId, []).get(comment.taskId)!).push(comment);
       return false;
     });
-    const commentsByTask = group(options.compactAgentComments ? kept.map((comment) => {
-      if (comment.kind !== "agent" || comment.evidence) return comment;
+    const commentsByTask = group(options.compactAgentComments || options.compactReviewComments ? kept.map((comment) => {
+      if (comment.kind !== "agent" || !(options.compactAgentComments && !comment.evidence || options.compactReviewComments && comment.evidence?.kind === "review")) return comment;
       const bytes = Buffer.from(comment.body, "utf8");
       if (bytes.length <= 4096) return comment;
       let end = 1024;

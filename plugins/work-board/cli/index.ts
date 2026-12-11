@@ -1970,6 +1970,10 @@ export function registerTasksCli(
               type: "boolean",
               description: "Shorten long agent comments in the exported snapshot only",
             },
+            "compact-review-comments": {
+              type: "boolean",
+              description: "Shorten long agent review comments in the exported snapshot only",
+            },
             "staffing-v2": {
               type: "boolean",
               description: "Allow v39 when the archive includes staffing v2 history",
@@ -2009,6 +2013,7 @@ export function registerTasksCli(
                 {
                   compactAutoPauseComments: input.options["compact-auto-pause-comments"] === true,
                   compactAgentComments: input.options["compact-agent-comments"] === true,
+                  compactReviewComments: input.options["compact-review-comments"] === true,
                   pageLargeTaskRecords: input.options["page-large-task-records"] === true,
                   taskRecordHeadroom: input.options["task-record-headroom"] === true,
                   staffingV2: input.options["staffing-v2"] === true,

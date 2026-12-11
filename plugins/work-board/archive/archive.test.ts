@@ -3797,6 +3797,119 @@ describe("compact export of automatic pause comments", () => {
 });
 
 describe("agent comment export projection", () => {
+  it("compacts only long agent reviews, preserving evidence and rejecting conflicting imports", async () => {
+    const s = await seed();
+    const db = s.bb.storage.database();
+    const insert = db.prepare("INSERT INTO comments(id,task_id,kind,author_name,body,created_at,evidence) VALUES (?,?,?,?,?,?,?)");
+    const evidence = { kind: "review", verdict: "approve", head: "a".repeat(40), thread: "thr_example", pr: 42, lens: "security", recordedByThread: "thr_recorder" };
+    const bodies = ["a".repeat(4095), "b".repeat(4096), "c".repeat(4097), "x".repeat(1023) + "😀" + "я".repeat(2000)];
+    bodies.forEach((body, i) => insert.run(`01ARZ3NDEKTSV4RRFFQ69G5A0${i}`, s.task.id, "agent", "Agent", body, "2026-01-01T00:00:00.000Z", JSON.stringify(evidence)));
+    insert.run("01ARZ3NDEKTSV4RRFFQ69G5A04", s.task.id, "user", "Owner", bodies[3], "2026-01-01T00:00:00.000Z", JSON.stringify(evidence));
+    insert.run("01ARZ3NDEKTSV4RRFFQ69G5A05", s.task.id, "user", "Owner", "p".repeat(TASK_MAX_BYTES), "2026-01-01T00:00:00.000Z", null);
+    insert.run("01ARZ3NDEKTSV4RRFFQ69G5A06", s.task.id, "agent", "Agent", "n".repeat(5000), "2026-01-01T00:00:00.000Z", null);
+    const cyrillic = "x".repeat(1023) + "я" + "y".repeat(4000);
+    insert.run("01ARZ3NDEKTSV4RRFFQ69G5A07", s.task.id, "agent", "Agent", cyrillic, "2026-01-01T00:00:00.000Z", JSON.stringify(evidence));
+    const excluded = [
+      { kind: "qa", verdict: "pass", head: evidence.head, thread: "thr_example" },
+      { kind: "merge", pr: 1, head: evidence.head, merge: evidence.head },
+      { kind: "deploy", merge: evidence.head, run: "example", env: "development" },
+      { kind: "exemption", row: "example", reason: "example" },
+      { kind: "outcome" },
+    ];
+    excluded.forEach((value, i) => insert.run(`01ARZ3NDEKTSV4RRFFQ69G5B0${i}`, s.task.id, "agent", "Agent", "z".repeat(5000), "2026-01-01T00:00:00.000Z", JSON.stringify(value)));
+    const plans = createPlanStore(db, s.store.tasks);
+    const author = { kind: "agent" as const, threadId: "thr_example", name: "agent (thr_example)" };
+    plans.save({ taskId: s.task.id, summary: "Create", author, op: "replace", baseVersion: 0, body: "# First\n" });
+    plans.save({ taskId: s.task.id, summary: "Edit", author, op: "replace", baseVersion: 1, body: "# Second\n" });
+    await saveAttachmentFromBytes(s.store.tasks, Buffer.from("attachment"), { commentId: "01ARZ3NDEKTSV4RRFFQ69G5A03", fileName: "a.txt" });
+    const fullOut = join(await directory(), "full");
+    await exportProject(s.bb, s.store, s.project.id, fullOut);
+    const fullRecord = (await readProjectArchive(s.bb, undefined, fullOut)).records.find(r => r.task.id === s.task.id)!;
+    const fullPaged = join(await directory(), "full-paged");
+    await exportProject(s.bb, s.store, s.project.id, fullPaged, undefined, { pageLargeTaskRecords: true });
+    const fullPointer = JSON.parse(await readFile(join(fullPaged, "tasks", `${s.task.id}.json`), "utf8"));
+    expect(fullPointer.layout).toBe("paged-task.v1");
+    expect(fullPointer.partCount).toBeGreaterThan(1);
+    expect((await readProjectArchive(s.bb, undefined, fullPaged)).records.find(r => r.task.id === s.task.id)).toEqual(fullRecord);
+    const oldFlagsOut = join(await directory(), "old-flags");
+    await exportProject(s.bb, s.store, s.project.id, oldFlagsOut, undefined, { compactAgentComments: true, compactAutoPauseComments: true });
+    const oldFlagsRecord = (await readProjectArchive(s.bb, undefined, oldFlagsOut)).records.find(r => r.task.id === s.task.id)!;
+    expect(oldFlagsRecord.comments.find(c => c.id.endsWith("A03"))!.body).toBe(bodies[3]);
+    expect(oldFlagsRecord.comments.find(c => c.id.endsWith("A06"))!.body).not.toBe("n".repeat(5000));
+    const out = join(await directory(), "snapshot");
+    const cli = await s.harness.runCli(["export", "--out", out, "--project", s.project.prefix, "--compact-review-comments", "--task-record-headroom", "--json"]);
+    expect(cli.exitCode, cli.stderr).toBe(0);
+    expect(JSON.parse(cli.stdout).taskRecordHeadroom.projection).toBe("compacted");
+    const reviewOnly = (await readProjectArchive(s.bb, undefined, out)).records.find(r => r.task.id === s.task.id)!;
+    expect(reviewOnly.comments.find(c => c.id.endsWith("A06"))!.body).toBe("n".repeat(5000));
+    expect(reviewOnly.comments.find(c => c.id.endsWith("A03"))!.body).not.toBe(bodies[3]);
+    const report = await exportProject(s.bb, s.store, s.project.id, out, undefined, { compactReviewComments: true, compactAgentComments: true, compactAutoPauseComments: true, taskRecordHeadroom: true });
+    expect(report.taskRecordHeadroom!.projection).toBe("compacted");
+    const archive = await readProjectArchive(s.bb, undefined, out);
+    const comments = archive.records.find(r => r.task.id === s.task.id)!.comments;
+    const get = (i: number) => comments.find(c => c.id === `01ARZ3NDEKTSV4RRFFQ69G5A0${i}`)!;
+    expect(get(0).body).toBe(bodies[0]);
+    expect(get(1).body).toBe(bodies[1]);
+    for (const i of [2, 3]) {
+      const original = bodies[i]!;
+      expect(get(i).body).toBe(`${i === 2 ? "c".repeat(1024) : "x".repeat(1023)}\n\n[compacted agent comment: id=${get(i).id}; originalBytes=${Buffer.byteLength(original)}; sha256=${createHash("sha256").update(original).digest("hex")}]`);
+      expect(get(i).evidence).toEqual(evidence);
+    }
+    expect(get(7).body).toBe(`${"x".repeat(1023)}\n\n[compacted agent comment: id=${get(7).id}; originalBytes=${Buffer.byteLength(cyrillic)}; sha256=${createHash("sha256").update(cyrillic).digest("hex")}]`);
+    expect(get(4).body).toBe(bodies[3]);
+    for (const comment of comments) {
+      const original = fullRecord.comments.find(c => c.id === comment.id)!;
+      expect({ ...comment, body: original.body }).toEqual(original);
+      if (![get(2).id, get(3).id, get(6).id, get(7).id].includes(comment.id)) expect(comment.body).toBe(original.body);
+    }
+    const record = archive.records.find(r => r.task.id === s.task.id)!;
+    expect(record.plan).toEqual(fullRecord.plan);
+    expect(record.attachments).toEqual(fullRecord.attachments);
+    const fullBytes = (await readFile(join(fullOut, "tasks", `${s.task.id}.json`))).length;
+    const compactBytes = (await readFile(join(out, "tasks", `${s.task.id}.json`))).length;
+    expect(compactBytes).toBeLessThan(fullBytes);
+    expect(report.taskRecordHeadroom!.cards.find(c => c.key === s.task.key)).toMatchObject({ wholeBytes: compactBytes, pageCount: 0 });
+    console.log(`synthetic task record bytes: full=${fullBytes} compact=${compactBytes}`);
+    const paged = join(await directory(), "paged");
+    await exportProject(s.bb, s.store, s.project.id, paged, undefined, { compactReviewComments: true, compactAgentComments: true, compactAutoPauseComments: true, pageLargeTaskRecords: true });
+    const pointer = JSON.parse(await readFile(join(paged, "tasks", `${s.task.id}.json`), "utf8"));
+    expect(pointer.layout).toBe("paged-task.v1");
+    expect(pointer.partCount).toBeGreaterThan(1);
+    expect((await readProjectArchive(s.bb, undefined, paged)).records.find(r => r.task.id === s.task.id)).toEqual(record);
+    const target = setup();
+    await importProject(target.bb, target.store, out, false);
+    await importProject(target.bb, target.store, out, false);
+    const { evidenceIndex } = await import("../structured/evidence");
+    expect(evidenceIndex(target.store.tasks.listComments(s.task.id)).records.find(r => r.commentId === get(3).id))
+      .toMatchObject({ ...evidence, body: get(3).body });
+    const again = join(await directory(), "again");
+    await exportProject(target.bb, target.store, s.project.id, again);
+    expect((await readProjectArchive(target.bb, undefined, again)).records.find(r => r.task.id === s.task.id)!.comments).toEqual(comments);
+  });
+  it("rejects a changed review atomically, even with overwrite", async () => {
+    const s = await seed();
+    const evidence = { kind: "review", verdict: "approve", head: "a".repeat(40), thread: "thr_example", pr: 42, lens: "security" };
+    const id = "01ARZ3NDEKTSV4RRFFQ69G5C00";
+    s.bb.storage.database().prepare("INSERT INTO comments(id,task_id,kind,author_name,body,created_at,evidence) VALUES (?,?,?,?,?,?,?)")
+      .run(id, s.task.id, "agent", "Agent", "r".repeat(5000), "2026-01-01T00:00:00.000Z", JSON.stringify(evidence));
+    const full = join(await directory(), "full"), compact = join(await directory(), "compact");
+    await exportProject(s.bb, s.store, s.project.id, full);
+    await exportProject(s.bb, s.store, s.project.id, compact, undefined, { compactReviewComments: true });
+    const target = setup();
+    await importProject(target.bb, target.store, full, false);
+    const db = target.bb.storage.database();
+    const snapshot = () => db.prepare<[], { name: string }>("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name").all()
+      .map(({ name }) => [name, db.prepare(`SELECT * FROM "${name.replaceAll('"', '""')}"`).all()]);
+    const before = snapshot();
+    const original = target.store.tasks.listComments(s.task.id).find(c => c.id === id)!;
+    expect(original.body).toBe("r".repeat(5000));
+    expect(original.evidence).toEqual(evidence);
+    for (const overwrite of [false, true]) {
+      await expect(importProject(target.bb, target.store, compact, overwrite)).rejects.toThrow("Evidence comments are append-only; add a newer record instead");
+      expect(snapshot()).toEqual(before);
+      expect(target.store.tasks.listComments(s.task.id).find(c => c.id === id)).toEqual(original);
+    }
+  });
   it("preserves boundaries, evidence and source, and round trips through import", async () => {
     const s = await seed();
     const db = s.bb.storage.database();
