@@ -11,6 +11,7 @@ import { inspectAdmission } from "./admission";
 import { computeOccupancy, type CardWork } from "./occupancy";
 import { getLimit, listAudit } from "./store";
 import { sweepActiveLimits } from "./index";
+import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
 
 afterEach(async () => { vi.useRealTimers(); await Promise.all(fixtures.splice(0).map((f) => f.dispose())); });
 
@@ -42,6 +43,57 @@ const audit = (f: F) => listAudit(f.db, f.tracker.id, 100).reverse();
 const holder = async (f: F, task: { id: string }) => (await f.call("getActiveCardLimit", { projectId: f.tracker.id })).holders.find((entry: { taskId: string }) => entry.taskId === task.id);
 const reservation = async (f: F, task: { id: string }) => { const entry = await holder(f, task); return entry?.reservation ? { state: entry.reservation as string, id: entry.reservationId as string } : null; };
 describe("what holds a slot", () => {
+  it("keeps an idle lead for an optional unread Overview while preserving owner waits", () => {
+    const f = fixture();
+    const { task } = withLead(f, "Overview");
+    f.db.prepare("UPDATE projects SET overview='on', require_recap_approval='off' WHERE id=?").run(f.tracker.id);
+    f.db.prepare("INSERT INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision) VALUES (?, 1, 'Plan', 'approved', ?, 'agent', 'Agent', 1, 'Overview', 1)").run(task.id, new Date().toISOString());
+    const waiting = () => f.db.prepare(`SELECT t.id FROM tasks t WHERE t.id=? AND ${WAITING_ON_OWNER}`).get(task.id);
+    expect(waiting()).toBeTruthy();
+    expect(computeOccupancy(f.db, f.tracker.id, new Map([[task.id, idle()]])).holders.map(h => h.reasons)).toEqual([["lead"]]);
+    expect(computeOccupancy(f.db, f.tracker.id).holders.map(h => h.reasons)).toEqual([["lead"]]);
+    expect(computeOccupancy(f.db, f.tracker.id, new Map([[task.id, { ...idle(), complete: false }]])).holders.map(h => h.reasons)).toEqual([["lead"]]);
+    expect(computeOccupancy(f.db, f.tracker.id, new Map([[task.id, { ...idle(), valid: () => false }]])).holders.map(h => h.reasons)).toEqual([["lead"]]);
+    f.db.prepare("UPDATE projects SET require_recap_approval='on' WHERE id=?").run(f.tracker.id);
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+    f.db.prepare("UPDATE projects SET require_recap_approval='off' WHERE id=?").run(f.tracker.id);
+    f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q_recap', ?, ?)").run(task.id, JSON.stringify({ id: 'q_recap', kind: 'decision', status: 'open', createdAt: new Date().toISOString() }));
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+  });
+  it("keeps existing question and blocking Overview waits", () => {
+    const f = fixture();
+    const { task } = withLead(f, "Blocking");
+    f.db.prepare("UPDATE projects SET overview='on', require_recap_approval='on' WHERE id=?").run(f.tracker.id);
+    f.db.prepare("INSERT INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision) VALUES (?, 1, 'Plan', 'approved', ?, 'agent', 'Agent', 1, 'Overview', 1)").run(task.id, new Date().toISOString());
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+    f.db.prepare("UPDATE projects SET require_recap_approval='off' WHERE id=?").run(f.tracker.id);
+    f.db.prepare("INSERT INTO task_questions(id, task_id, payload) VALUES ('q_blocking', ?, ?)").run(task.id, JSON.stringify({ id: 'q_blocking', kind: 'decision', status: 'open', createdAt: new Date().toISOString() }));
+    expect(keys(f, new Map([[task.id, idle()]]))).toEqual([]);
+    expect(f.db.prepare(`SELECT t.id FROM tasks t WHERE t.id=? AND ${WAITING_ON_OWNER}`).get(task.id)).toBeTruthy();
+  });
+  it("keeps work with an optional Overview across verified and unavailable host facts", async () => {
+    const f = fixture();
+    const task = f.card("Worker");
+    f.db.prepare("UPDATE projects SET overview='on', require_recap_approval='off' WHERE id=?").run(f.tracker.id);
+    f.db.prepare("INSERT INTO task_plans(task_id, version, body, state, updated_at, author_kind, author_name, approved_version, recap_body, recap_revision) VALUES (?, 1, 'Plan', 'approved', ?, 'agent', 'Agent', 1, 'Overview', 1)").run(task.id, new Date().toISOString());
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: 'thr_worker', presetName: 'Attached', title: 'Worker', liveStatus: 'working', linkOrigin: 'manual' });
+    const reasons = (facts?: Map<string, CardWork>) => computeOccupancy(f.db, f.tracker.id, facts).holders.map(h => h.reasons);
+    expect(reasons()).toEqual([['work']]);
+    expect(reasons(new Map([[task.id, { ...idle(), complete: false }]]))).toEqual([['work']]);
+    expect(reasons(new Map([[task.id, { ...idle(), valid: () => false }]]))).toEqual([['work']]);
+    f.harness.sdk.stub('threads.list', async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => makeThreadResponse({ id, status: 'active', runtime: { displayStatus: 'active' } })) as never);
+    f.harness.sdk.stub('threads.events.list', async () => [] as never);
+    f.harness.sdk.stub('threads.interactions.list', async () => [] as never);
+    f.harness.sdk.stub('threads.queuedMessages.list', async () => [] as never);
+    const { activityService } = await import('../activity');
+    const activity = (await activityService(f.bb, f.store).metadata([task.id], true)).get(task.id);
+    expect(activity).toMatchObject({ sessions: [{ state: 'working', diagnostics: { focusedTaskId: null } }] });
+    const { readWorkFacts } = await import('./occupancy');
+    const host = await readWorkFacts(f.bb, f.store, f.tracker.id);
+    expect(host.verified).toBe(true);
+    expect(host.facts.get(task.id)).toMatchObject({ working: true, complete: true });
+    expect(reasons(host.facts as Map<string, CardWork>)).toEqual([['work']]);
+  });
   it("keeps an active card's slot through lead transfer and refuses a different card when full", async () => {
     const f = fixture();
     const active = withLead(f, "Active", "in_progress", "thr_active");

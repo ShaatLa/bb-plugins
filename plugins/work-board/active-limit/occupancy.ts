@@ -3,7 +3,7 @@ import type { TasksApiStore } from "../api";
 import { activityService, type OccupancySample } from "../activity";
 import { lifecycleRevision } from "../activity/lifecycle-revision";
 import { workerAttachmentSql } from "../activity/qualification";
-import { WAITING_ON_OWNER } from "../db/waiting-on-owner";
+import { RECAP_WAITING, UNANSWERED_QUESTION } from "../db/waiting-on-owner";
 import { isClosedIn, isDoneIn } from "../db/status-sql";
 import { errorMessage } from "../shared/errors";
 import { closeIncompleteAttempts } from "./gate-store";
@@ -164,7 +164,7 @@ export function computeOccupancy(db: Database, projectId: string, facts?: WorkFa
      UNION SELECT task_id FROM queue_starts WHERE project_id=? AND state IN ('sending','unknown')`).all(projectId, options.ignoreLaunchId ?? null, options.ignoreLaunchId ?? null, projectId), (row) => row.task_id);
   const paused = idSet(db.prepare<[string, string], { task_id: string }>(`SELECT DISTINCT task_id FROM task_pauses WHERE applied=1 AND (until IS NULL OR until>?) AND signal<>'held' AND ${inProject}`).all(now, projectId), (row) => row.task_id);
   const blocked = idSet(db.prepare<[string], { task_id: string }>(`SELECT DISTINCT d.task_id FROM task_dependencies d JOIN tasks t ON t.id=d.task_id JOIN tasks b ON b.id=d.blocking_task_id WHERE t.project_id=? AND NOT ${isDoneIn("b")}`).all(projectId), (row) => row.task_id);
-  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t WHERE t.project_id=? AND ${WAITING_ON_OWNER}`).all(projectId), (row) => row.id);
+  const waitingOwner = idSet(db.prepare<[string], { id: string }>(`SELECT t.id FROM tasks t JOIN projects p ON p.id=t.project_id WHERE t.project_id=? AND (EXISTS (SELECT 1 FROM task_questions q WHERE q.task_id=t.id AND ${UNANSWERED_QUESTION}) OR (p.require_recap_approval='on' AND ${RECAP_WAITING}))`).all(projectId), (row) => row.id);
   // A delivery is a link the card confirmed as `delivers` and did not exclude (the link schema's own fields). A merged or closed PR is resolved; a PR whose state is
   // unavailable (no snapshot, or a failed refresh) stays open, since unknown data never releases a counted card. Related, design, unconfirmed and excluded links are not deliveries.
   const openPr = idSet(db.prepare<[string], { task_id: string }>(
