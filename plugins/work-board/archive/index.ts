@@ -232,7 +232,7 @@ export async function exportProject(
   projectId: string,
   out: string,
   hostId?: string,
-  options: { compactAutoPauseComments?: boolean; pageLargeTaskRecords?: boolean; taskRecordHeadroom?: boolean; staffingV2?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean; pageLargeTaskRecords?: boolean; taskRecordHeadroom?: boolean; staffingV2?: boolean } = {},
 ) {
   const key = `${hostId ?? "server"}:${out}`;
   if (exportsInProgress.has(key))
@@ -370,7 +370,7 @@ export async function exportProject(
       attachments: records.reduce((n, r) => n + r.attachments.length, 0),
       ...(options.compactAutoPauseComments ? { compactAutoPauseComments: compactionReport(records, capture.omittedByTask) } : {}),
       ...(options.taskRecordHeadroom ? { taskRecordHeadroom: {
-        projection: options.compactAutoPauseComments ? "compacted" : "full",
+        projection: options.compactAutoPauseComments || options.compactAgentComments ? "compacted" : "full",
         cards: headroom.sort((a, b) => usedShare(b) - usedShare(a) || a.key.localeCompare(b.key)),
       } } : {}),
     };

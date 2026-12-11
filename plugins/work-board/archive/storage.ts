@@ -55,7 +55,7 @@ export function captureProject(
   bb: BbPluginApi,
   store: TasksApiStore,
   projectId: string,
-  options: { compactAutoPauseComments?: boolean } = {},
+  options: { compactAutoPauseComments?: boolean; compactAgentComments?: boolean } = {},
 ) {
   return store.transaction(() => {
     const structured = createStructuredStore(bb, store);
@@ -143,7 +143,15 @@ export function captureProject(
       (omittedByTask.get(comment.taskId) ?? omittedByTask.set(comment.taskId, []).get(comment.taskId)!).push(comment);
       return false;
     });
-    const commentsByTask = group(kept, (c) => c.taskId);
+    const commentsByTask = group(options.compactAgentComments ? kept.map((comment) => {
+      if (comment.kind !== "agent" || comment.evidence) return comment;
+      const bytes = Buffer.from(comment.body, "utf8");
+      if (bytes.length <= 4096) return comment;
+      let end = 1024;
+      while ((bytes[end]! & 0xc0) === 0x80) end--;
+      const body = `${bytes.subarray(0, end).toString("utf8")}\n\n[compacted agent comment: id=${comment.id}; originalBytes=${bytes.length}; sha256=${sha256(bytes)}]`;
+      return { ...comment, body };
+    }) : kept, (c) => c.taskId);
     const commentTask = new Map<string, string>();
     for (const [taskId, list] of commentsByTask)
       for (const comment of list) commentTask.set(comment.id, taskId);
