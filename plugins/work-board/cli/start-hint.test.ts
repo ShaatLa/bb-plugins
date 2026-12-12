@@ -158,3 +158,9 @@ it("keeps the status move on take in the skill, not in the standing instructions
   expect(TASK_LINK_INSTRUCTIONS).not.toContain("When you take a task from Backlog or Todo");
   expect(TASK_LINK_INSTRUCTIONS).toContain("Open the work-board skill");
 });
+
+it("keeps plan change guidance without requiring an Overview", () => {
+  expect(TASK_LINK_INSTRUCTIONS).toContain("declare each change to an approved plan with `--kind defect|scope`");
+  expect(TASK_LINK_INSTRUCTIONS).not.toContain("Overview");
+  expect(TASK_LINK_INSTRUCTIONS).not.toContain("plan recap");
+});
