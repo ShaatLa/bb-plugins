@@ -1,3 +1,6 @@
+import { freezesDod, transitionDod } from "../dod/lifecycle";
+import { dodEnabled } from "../dod/setting";
+import { createDod } from "../dod/store";
 import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
@@ -937,6 +940,10 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function updateProject(id: string, input: UpdateProjectInput): Project {
     return closureScope(() => db.transaction(() => {
       const current = requireProject(id);
+      if (input.dodEnabled !== undefined && Object.keys(input).every(key => key === "dodEnabled")) {
+        db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
+        return current;
+      }
       const requested = taskStatusesSchema.parse(
         input.statuses ?? current.statuses ?? DEFAULT_TASK_STATUSES,
       );
@@ -1017,6 +1024,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         planningChanged ? (current.planning ?? "off") : (current.planningPrevious ?? null),
         id,
       );
+      if (input.dodEnabled !== undefined) db.prepare("UPDATE projects SET dod_enabled=? WHERE id=?").run(archiveSettingSchema.parse(input.dodEnabled) === "on" ? 1 : 0, id);
       if (input.planExemptionPolicy !== undefined) db.prepare<[string, string]>("UPDATE projects SET plan_exemption_policy = ? WHERE id = ?").run(planExemptionPolicySchema.parse(input.planExemptionPolicy), id);
       if (input.sessionRoleInstructions !== undefined) {
         const instructions = sessionRoleInstructionsSchema.parse(input.sessionRoleInstructions);
@@ -1049,6 +1057,17 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           }
         }
         if (refused.length) throw new Error(`Cannot delete the status: ${refused.join("; ")}`);
+      }
+      // A retained status may become work when its workflow roles or order change, even without a status move.
+      // Do not unfreeze cards when settings move a role out of work: only a status move to not-started does that.
+      const updatedProject = requireProject(id);
+      const oldStatusIds = new Set((current.statuses ?? DEFAULT_TASK_STATUSES).map(status => status.id));
+      const editable = db.prepare<[string], { id: string; status: string }>(
+        "SELECT t.id, t.status FROM tasks t JOIN task_dod d ON d.task_id=t.id WHERE t.project_id=? AND t.archived_at IS NULL AND d.frozen=0",
+      ).all(id);
+      const freeze = db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?");
+      for (const task of editable) {
+        if (oldStatusIds.has(task.status) && !freezesDod(current, task.status) && freezesDod(updatedProject, task.status)) freeze.run(task.id);
       }
       syncProjectPlanDebt(db, id);
       if (movedIds.length) touchAttention(db, movedIds);
@@ -1245,6 +1264,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // A new card has no plan yet, so a project that requires one cannot have it created in In progress.
       if (project.planning === "required" && type !== "epic" && inWorkZone(project, status))
         throw new Error(noPlanCreateRefusal(project.prefix, statusLabel(status, project.statuses)));
+      const enabled = dodEnabled(db, project.id);
+      const dodItems = type !== "epic" && enabled ? input.dodItems ?? [] : null;
       const epicId = input.epicId ?? null;
       validateTaskEpic(project.id, type, epicId, parentTaskId);
       validateTaskParent(project.id, parentTaskId, id);
@@ -1315,6 +1336,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         createdAt,
       );
       const created = requireTask(id);
+      if (dodItems) createDod(db, { createComment }, id, dodItems, freezesDod(project, status), input.dodCreatorThreadId && /^thr_[A-Za-z0-9_-]+$/.test(input.dodCreatorThreadId) ? `@thread:${input.dodCreatorThreadId}` : input.dodCreatorPluginId ? `plugin:${input.dodCreatorPluginId}` : "Work Board");
       syncPlanDebt(db, id);
       advanceEpicFor(created, null);
       return created;
@@ -1755,6 +1777,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   let lastStatusComment: Comment | null = null;
   /** Every status change writes its history entry here, in the write's own transaction: no caller can skip it. */
   function writeStatusEntry(task: Task, status: string, log: StatusLog | undefined, fromLabel?: string): void {
+    const project = requireProject(task.projectId);
+    transitionDod(db, project, task.id, status);
     const { by, cause } = statusLogSchema.parse(log ?? { by: "Work Board" });
     const label = statusLabel(status, requireProject(task.projectId).statuses);
     // A deletion move names the old status by its own label, which the history keeps after the status is gone.
@@ -1780,6 +1804,10 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         // A card this write closes holds no slot, so the takeover is not held for want of one.
         endPauses(db, id, isClosedStatus(requireProject(current.projectId), status) ? "status_change" : "takeover", input.closerThreadId);
       const type = input.type ?? current.type;
+      if (current.type === "epic" && type === "task" && dodEnabled(db, current.projectId))
+        throw new Error("An epic cannot be converted to a task while Definition of done enrollment is enabled");
+      if (type === "epic" && current.type !== "epic" && db.prepare("SELECT 1 FROM task_dod WHERE task_id=?").get(id))
+        throw new Error("A card with a Definition of done cannot be converted to an epic");
       validateTaskStatus(current.projectId, status, current.key);
       // The gate reads the resulting type: converting an epic and moving it in one update is judged as the task it becomes.
       validateWorkflowTransition({ ...current, type }, status, relocation?.source);
@@ -1997,6 +2025,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
           updatedAt,
           task.id,
         );
+        // A retained status can mean work in the destination even when it did not in the source.
+        if (freezesDod(target, task.status)) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(task.id);
         // The exemption was granted for the source tracker's policy; it does not follow the card.
         const exemption = removeExemption(db, task.id);
         if (exemption) createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Plan exemption cleared: ${task.key} moved to ${target.prefix} (recorded by @thread:${exemption.byThreadId}: ${exemption.reason})` });

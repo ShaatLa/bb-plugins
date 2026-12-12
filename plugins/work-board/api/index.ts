@@ -1083,7 +1083,9 @@ export function registerHandlers(
   bb: BbPluginApi,
   store: TasksApiStore,
   structured = createStructuredStore(bb, store),
-): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "activateStaffingV2"> {
+): Omit<PluginRpcHandlers<typeof tasksRpcContract>, "activateStaffingV2" | "createTask"> & {
+  createTask: (input: Parameters<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>[0], trustedCliThread?: string | import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) => ReturnType<PluginRpcHandlers<typeof tasksRpcContract>["createTask"]>;
+} {
   const dependencies = createDependencyStore(bb.storage.database(), store.tasks);
   const recapNotes = createRecapNoteStore(bb.storage.database(), store.tasks);
   const plans = createPlanStore(bb.storage.database(), store.tasks, recapNotes);
@@ -1453,7 +1455,8 @@ export function registerHandlers(
       publishProjectsChanged(bb, project.id);
       return { project };
     },
-    updateProject(input) {
+    updateProject(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
+      if (input.dodEnabled !== undefined && context?.experimental_caller?.kind === "plugin") throw new Error("Only the owner app can change Definition of done settings here");
       const { projectId, baseStatuses, ...changes } = input;
       const canonical = (statuses: unknown) => JSON.stringify(taskStatusesSchema.parse(statuses));
       const moving = cardsInStatuses(bb, projectId, Object.keys(changes.statusMoves ?? {}));
@@ -1533,7 +1536,7 @@ export function registerHandlers(
     listProjects(input) {
       return { projects: store.tasks.listProjects(input.folderId) };
     },
-    createTask(input) {
+    createTask(input, trustedCliThread) {
       try {
         if (input.idempotencyKey !== undefined) assertNoSecrets(input.idempotencyKey, "idempotency key");
         const db = bb.storage.database();
@@ -1553,6 +1556,9 @@ export function registerHandlers(
           validateTaskLabels(store, input.projectId, input.labelIds);
           const created = store.tasks.createTask({
             agentThreadId: input.agentThreadId,
+            dodCreatorThreadId: typeof trustedCliThread === "string" ? trustedCliThread : undefined,
+            dodCreatorPluginId: typeof trustedCliThread === "object" && trustedCliThread?.experimental_caller?.kind === "plugin" ? trustedCliThread.experimental_caller.pluginId : undefined,
+            dodItems: input.dodItems,
             projectId: input.projectId,
             title: input.title,
             description: structured.applyTemplate(

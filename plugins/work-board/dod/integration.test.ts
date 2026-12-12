@@ -1,0 +1,360 @@
+import { describe, expect, it } from "vitest";
+import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
+import plugin from "../server";
+
+async function setup() {
+  const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+  harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, title: "Session" }));
+  await plugin(bb);
+  const db = bb.storage.database();
+  const cli = (...args: string[]) => harness.runCli(args);
+  const call = (method: string, input: unknown, caller?: unknown) => harness.callRpc(method, input, caller ? { experimental_caller: caller } as never : undefined) as Promise<any>;
+  const project = await cli("project", "create", "--name", "Example", "--prefix", "EXA", "--json");
+  expect(project.exitCode).toBe(0);
+  const projectId = (db.prepare("SELECT id FROM projects WHERE prefix='EXA'").get() as { id: string }).id;
+  db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(projectId, "thr_manager", new Date().toISOString());
+  const create = (...extra: string[]) => cli("create", "--project", "EXA", "--title", "Example card", "--json", ...extra);
+  const tool = async (input: unknown, threadId = "thr_manager") => {
+    const result = await harness.callAgentTool("work_board_authorize_dod", input, { threadId } as never);
+    const text = typeof result === "string" ? result : result.content.map(part => part.type === "text" ? part.text : "").join("");
+    return { result, text, ref: /wbsr_[\w-]+/.exec(text)?.[0] };
+  };
+  return { bb, harness, db, cli, call, projectId, create, tool };
+}
+
+describe("Definition of done integration", () => {
+  it("enrolls only new non-epics when enabled, atomically and with replay", async () => {
+    const f = await setup();
+    const legacy = JSON.parse((await f.create()).stdout).task;
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    expect((await f.create()).exitCode).not.toBe(0);
+    expect((await f.create(...Array(11).fill(["--dod-item", "x"]).flat())).stderr).toMatch(/split the card/);
+    expect((await f.call("dodShow", { key: legacy.key })).dod).toBeNull();
+    const created = JSON.parse((await f.create("--dod-item", "  first  ", "--dod-item", "second")).stdout).task;
+    expect((await f.call("dodShow", { key: created.key })).dod.items.map((x: any) => x.text)).toEqual(["first", "second"]);
+    const epic = await f.create("--type", "epic");
+    expect(epic.exitCode).toBe(0);
+    expect((await f.call("dodShow", { key: JSON.parse(epic.stdout).task.key })).dod).toBeNull();
+    const input = { projectId: f.projectId, title: "Replay", dodItems: ["one"], idempotencyKey: "retry" };
+    const first = await f.call("createTask", input);
+    const second = await f.call("createTask", { ...input, dodItems: [] });
+    expect(second.task.id).toBe(first.task.id);
+    expect((f.db.prepare("SELECT COUNT(*) AS n FROM task_dod WHERE task_id=?").get(first.task.id) as any).n).toBe(1);
+  });
+  it("restricts settings and changes, consumes a bound grant, and logs edits", async () => {
+    const f = await setup();
+    await expect(f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/owner app/);
+    const setting = await f.tool({ kind: "setting", projectId: f.projectId, enabled: true });
+    expect(setting.ref).toBeTruthy();
+    await f.call("dodSetEnabled", { projectId: f.projectId, enabled: true, authorization: setting.ref });
+    const task = JSON.parse((await f.create("--dod-item", "first")).stdout).task;
+    const change = { operation: "add", text: "second" };
+    expect((await f.tool({ kind: "change", key: task.key, change }, "thr_other")).ref).toBeUndefined();
+    const grant = await f.tool({ kind: "change", key: task.key, change });
+    await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/Plugin callers/);
+    await f.call("dodChange", { key: task.key, change, authorization: grant.ref });
+    await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref })).rejects.toThrow();
+    const comments = f.db.prepare("SELECT body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id) as { body: string }[];
+    expect(comments.at(-1)?.body).toMatch(/thr_manager.*first.*second/);
+    await f.call("updateTask", { taskId: task.id, status: "in_progress" });
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "third" } })).rejects.toThrow(/frozen/);
+    await f.call("updateTask", { taskId: task.id, status: "todo" });
+    await f.call("dodChange", { key: task.key, change: { operation: "add", text: "third" } });
+  });
+});
+
+describe("Definition of done editing", () => {
+  it("validates IDs and limits, records before and after, and refuses closed cards", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one", "--dod-item", "two")).stdout).task;
+    const [a, b] = (await f.call("dodShow", { key: task.key })).dod.items;
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "reorder", ids: [a.id, a.id] } })).rejects.toThrow(/permutation/);
+    await f.call("dodChange", { key: task.key, change: { operation: "reorder", ids: [b.id, a.id] } });
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: a.id, text: "changed" } });
+    await f.call("dodChange", { key: task.key, change: { operation: "remove", id: b.id } });
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "remove", id: a.id } })).rejects.toThrow(/final/);
+    const comments = f.db.prepare("SELECT body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id) as { body: string }[];
+    expect(comments.some(c => /one.*changed/.test(c.body))).toBe(true);
+    for (let i = 1; i < 10; i++) await f.call("dodChange", { key: task.key, change: { operation: "add", text: `item ${i}` } });
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "eleventh" } })).rejects.toThrow(/split the card/);
+    await f.call("updateTask", { taskId: task.id, status: "done" });
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "no" } })).rejects.toThrow(/closed/);
+  });
+  it("rechecks the lead and the exact field state when spending grants", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run("link1", task.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
+    const change = { operation: "add", text: "two" };
+    const grant = await f.tool({ kind: "change", key: task.key, change }, "thr_lead");
+    expect(grant.ref).toBeTruthy();
+    f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE id='link1'").run();
+    await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref, agentThreadId: "thr_lead" })).rejects.toThrow(/no longer/);
+    const manager = await f.tool({ kind: "change", key: task.key, change });
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: (await f.call("dodShow", { key: task.key })).dod.items[0].id, text: "changed" } });
+    await expect(f.call("dodChange", { key: task.key, change, authorization: manager.ref })).rejects.toThrow(/different change/);
+  });
+});
+
+describe("Definition of done lifecycle", () => {
+  it("freezes on approval and later drafts; returning to not-started unfreezes until re-entry", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createPlanStore } = await import("../plans/store");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { planning: "optional", dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Plan", dodItems: ["item"] });
+    const plans = createPlanStore(f.db, store.tasks);
+    const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+    plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\n## Steps\nWork.\n", summary: "Plan", author: owner });
+    plans.setState(task.id, "in_review", owner);
+    plans.setState(task.id, "approved", owner);
+    const shown = () => f.call("dodShow", { key: task.key });
+    expect((await shown()).dod.frozen).toBe(true);
+    plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan\n\n## Steps\nMore work.\n", summary: "Revise", author: owner });
+    expect((await shown()).dod.frozen).toBe(true);
+    store.tasks.updateTask(task.id, { status: "in_progress" });
+    store.tasks.updatePosition(task.id, { status: "todo" });
+    expect((await shown()).dod.frozen).toBe(false);
+    plans.setState(task.id, "in_review", owner);
+    plans.setState(task.id, "approved", owner);
+    expect((await shown()).dod.frozen).toBe(true);
+    store.tasks.updateTask(task.id, { status: "in_progress" });
+    store.tasks.updatePosition(task.id, { status: "todo" });
+    expect((await shown()).dod.frozen).toBe(false);
+    store.tasks.updateTask(task.id, { status: "in_review" });
+    expect((await shown()).dod.frozen).toBe(true);
+  });
+});
+
+describe("Definition of done creation paths", () => {
+  it("requires initial items for subtasks and the native create tool, preserving replay", async () => {
+    const f = await setup();
+    const parent = JSON.parse((await f.create()).stdout).task;
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    expect((await f.create("--parent", parent.key)).exitCode).not.toBe(0);
+    expect((await f.create("--parent", parent.key, "--dod-item", "child" )).exitCode).toBe(0);
+    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run("link1", parent.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
+    const invoke = (dodItems?: string[]) => f.harness.callAgentTool("work_board_create_card_from_source", { sourceKey: parent.key, title: "Split", requestId: "request-example", ...(dodItems ? { dodItems } : {}) }, { threadId: "thr_lead" } as never);
+    const missing = await invoke();
+    expect(typeof missing === "string" ? missing : missing.isError).toBe(true);
+    const created = await invoke(["split item"]);
+    expect(typeof created === "string" && created.includes("Created EXA-")).toBe(true);
+    const replay = await invoke(["split item"]);
+    expect(typeof replay === "string" && replay.includes("already created")).toBe(true);
+  });
+  it("lets the manager change the setting with a one-use CLI grant", async () => {
+    const f = await setup();
+    const grant = await f.tool({ kind: "setting", projectId: f.projectId, enabled: true });
+    expect((await f.call("config.get", { projectId: f.projectId, key: "dodEnabled" })).values.dodEnabled).toBe("off");
+    await expect(f.call("config.set", { projectId: f.projectId, key: "dodEnabled", value: "on", authorization: grant.ref }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/Plugin callers/);
+    const result = await f.cli("dod", "setting", "--project", "EXA", "--value", "on", "--authorization", grant.ref!);
+    expect(result.exitCode, result.stderr).toBe(0);
+    expect((await f.cli("dod", "setting", "--project", "EXA", "--value", "on", "--authorization", grant.ref!)).exitCode).not.toBe(0);
+    expect((await f.create()).exitCode).not.toBe(0);
+    expect((await f.call("config.get", { projectId: f.projectId, key: "dodEnabled" })).values.dodEnabled).toBe("on");
+    const off = await f.tool({ kind: "setting", projectId: f.projectId, enabled: false });
+    await f.call("config.set", { projectId: f.projectId, key: "dodEnabled", value: "off", authorization: off.ref });
+    expect((await f.create()).exitCode).toBe(0);
+  });
+});
+
+describe("custom Definition of done workflow", () => {
+  it("uses configured status roles for work entry, board movement and status remapping", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { workflowPolicySchema, getWorkflowPolicy } = await import("../shared/workflow-policy");
+    const store = createStore(f.bb);
+    const project = store.tasks.getProject(f.projectId)!;
+    store.tasks.updateProject(f.projectId, {
+      dodEnabled: "on",
+      statuses: [...project.statuses!.slice(0, 2), { id: "queued", name: "Queued" }, ...project.statuses!.slice(2), { id: "busy", name: "Busy" }],
+      workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(project), notStartedStatuses: ["backlog", "todo", "queued"], inProgressStatus: "busy" }),
+    });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Custom", dodItems: ["item"] });
+    const frozen = async () => (await f.call("dodShow", { key: task.key })).dod.frozen;
+    store.tasks.updateTask(task.id, { status: "busy" });
+    expect(await frozen()).toBe(true);
+    store.tasks.updatePosition(task.id, { status: "queued" });
+    expect(await frozen()).toBe(false);
+    store.tasks.updateTask(task.id, { status: "in_review" });
+    expect(await frozen()).toBe(true);
+  });
+});
+
+describe("Definition of done persistence", () => {
+  it("preserves enrollment and absence across project moves, independent of target settings", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const legacy = store.tasks.createTask({ projectId: f.projectId, title: "Legacy" });
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const enrolled = store.tasks.createTask({ projectId: f.projectId, title: "Enrolled", dodItems: ["item"] });
+    const target = store.tasks.createProject({ name: "Target", prefix: "TGT", color: "blue" });
+    store.tasks.moveTaskToProject(enrolled.id, target.id);
+    expect((await f.call("dodShow", { key: enrolled.id })).dod.items[0].text).toBe("item");
+    store.tasks.updateProject(target.id, { dodEnabled: "on" });
+    store.tasks.moveTaskToProject(legacy.id, target.id);
+    expect((await f.call("dodShow", { key: legacy.id })).dod).toBeNull();
+    await expect(f.call("dodChange", { key: legacy.id, change: { operation: "add", text: "item" } })).rejects.toThrow(/no Definition/);
+  });
+  it("rejects secret items atomically and refuses archived-card edits", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const count = () => (f.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE project_id=?").get(f.projectId) as { n: number }).n;
+    const before = count();
+    const secret = "ghp_" + "a".repeat(36);
+    const failed = await f.create("--dod-item", secret);
+    expect(failed.exitCode).not.toBe(0);
+    expect(failed.stderr).not.toContain(secret);
+    expect(count()).toBe(before);
+    const task = JSON.parse((await f.create("--dod-item", "safe")).stdout).task;
+    const logs = () => (f.db.prepare("SELECT COUNT(*) AS n FROM comments WHERE task_id=?").get(task.id) as { n: number }).n;
+    const old = logs();
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: secret } })).rejects.toThrow();
+    expect(logs()).toBe(old);
+    await f.call("updateTask", { taskId: task.id, status: "done" });
+    await f.call("archiveTask", { taskId: task.id, archived: true });
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "later" } })).rejects.toThrow(/archived/);
+  });
+});
+
+describe("Definition of done type changes", () => {
+  it("refuses converting an enrolled card to an epic without losing its field or history", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Task", dodItems: ["item"] });
+    const before = (await f.call("dodShow", { key: task.id })).dod;
+    const history = store.tasks.listComments(task.id);
+    expect(() => store.tasks.updateTask(task.id, { type: "epic" })).toThrow(/Definition of done/);
+    expect(store.tasks.getTask(task.id)?.type).toBe("task");
+    expect((await f.call("dodShow", { key: task.id })).dod).toEqual(before);
+    expect(store.tasks.listComments(task.id)).toEqual(history);
+  });
+});
+
+describe("Definition of done project moves", () => {
+  it("freezes an enrolled card entering work under the destination roles, even when the status ID is unchanged", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { workflowPolicySchema, getWorkflowPolicy } = await import("../shared/workflow-policy");
+    const store = createStore(f.bb);
+    const legacy = store.tasks.createTask({ projectId: f.projectId, title: "Legacy", status: "todo" });
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Task", status: "todo", dodItems: ["item"] });
+    const target = store.tasks.createProject({ name: "Target", prefix: "TGT", color: "blue" });
+    store.tasks.updateProject(target.id, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(target), inProgressStatus: "todo", notStartedStatuses: ["backlog"] }) });
+    const before = (await f.call("dodShow", { key: task.id })).dod;
+    expect(before.frozen).toBe(false);
+    store.tasks.moveTaskToProject(task.id, target.id);
+    const after = (await f.call("dodShow", { key: task.id })).dod;
+    expect(after).toEqual({ ...before, frozen: true });
+    store.tasks.moveTaskToProject(legacy.id, target.id);
+    expect((await f.call("dodShow", { key: legacy.id })).dod).toBeNull();
+  });
+});
+
+describe("Definition of done creation attribution", () => {
+  it("attributes plugin-created lists to the verified plugin and ignores the supplied thread", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const result = await f.call("createTask", { projectId: f.projectId, title: "Plugin card", agentThreadId: "thr_forged", dodItems: ["item"] }, { kind: "plugin", pluginId: "example-plugin" });
+    const row = f.db.prepare("SELECT author_name,body FROM comments WHERE task_id=? AND body LIKE 'Definition of done created%'").get(result.task.id) as { author_name: string; body: string };
+    expect(row.author_name).toContain("example-plugin");
+    expect(row.body).toContain("example-plugin");
+    expect(row.body).not.toContain("thr_forged");
+  });
+  it("logs the verified CLI and native creator, and ignores a caller-supplied RPC thread ID", async () => {
+    const f = await setup();
+    const source = JSON.parse((await f.create()).stdout).task;
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const cliResult = await f.harness.runCli(["create", "--project", "EXA", "--title", "CLI", "--dod-item", "item", "--json"], { threadId: "thr_cli" });
+    expect(cliResult.exitCode, cliResult.stderr).toBe(0);
+    const cliTask = JSON.parse(cliResult.stdout).task;
+    const history = (id: string) => (f.db.prepare("SELECT body FROM comments WHERE task_id=? AND body LIKE 'Definition of done created%' ORDER BY rowid").all(id) as { body: string }[]).map(row => row.body);
+    expect(history(cliTask.id)).toEqual([expect.stringContaining("@thread:thr_cli")]);
+    const rpc = await f.call("createTask", { projectId: f.projectId, title: "RPC", agentThreadId: "thr_forged", dodItems: ["item"] });
+    expect(rpc.ok).toBe(true);
+    expect(history(rpc.task.id)).toEqual([expect.stringContaining("Work Board")]);
+    expect(history(rpc.task.id)[0]).not.toContain("thr_forged");
+    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run("link-native", source.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
+    const native = await f.harness.callAgentTool("work_board_create_card_from_source", { sourceKey: source.key, title: "Native", requestId: "attribution-example", dodItems: ["item"] }, { threadId: "thr_lead" } as never);
+    expect(typeof native === "string" && native.includes("Created EXA-")).toBe(true);
+    const row = f.db.prepare("SELECT id FROM tasks WHERE title='Native'").get() as { id: string };
+    expect(history(row.id)).toEqual([expect.stringContaining("@thread:thr_lead")]);
+  });
+});
+
+describe("Definition of done direct owner convention", () => {
+  it("refuses identified CLI threads without grants and refuses plugin callers on item and setting writes", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    const cliAdd = await f.harness.runCli(["dod", "add", task.key, "--text", "two"], { threadId: "thr_lead" });
+    expect(cliAdd.exitCode).not.toBe(0);
+    const cliSetting = await f.harness.runCli(["config", "set", "dodEnabled", "off", "--project", "EXA"], { threadId: "thr_manager" });
+    expect(cliSetting.exitCode).not.toBe(0);
+    await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "two" } }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/Plugin callers/);
+    await expect(f.call("updateProject", { projectId: f.projectId, dodEnabled: "off" }, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/owner app/);
+    expect((await f.call("dodShow", { key: task.key })).dod.items).toHaveLength(1);
+    expect((await f.call("config.get", { projectId: f.projectId, key: "dodEnabled" })).values.dodEnabled).toBe("on");
+    // An input-supplied identity can only deny grantless access, never establish authority.
+    for (const agentThreadId of ["thr_manager", ""]) await expect(f.call("dodChange", { key: task.key, agentThreadId, change: { operation: "add", text: "two" } })).rejects.toThrow(/authorization/);
+  });
+});
+
+describe("Definition of done epic conversion", () => {
+  it("refuses an epic-to-task conversion when enrollment is on and permits it when off", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const epic = store.tasks.createTask({ projectId: f.projectId, title: "Epic", type: "epic" });
+    expect(() => store.tasks.updateTask(epic.id, { type: "task" })).toThrow(/Definition of done/);
+    expect(store.tasks.getTask(epic.id)?.type).toBe("epic");
+    expect((await f.call("dodShow", { key: epic.id })).dod).toBeNull();
+    store.tasks.updateProject(f.projectId, { dodEnabled: "off" });
+    expect(store.tasks.updateTask(epic.id, { type: "task" }).type).toBe("task");
+  });
+});
+
+describe("Definition of done workflow setting changes", () => {
+  it("freezes newly reclassified retained statuses without unfreezing other fields", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { workflowPolicySchema, getWorkflowPolicy } = await import("../shared/workflow-policy");
+    const store = createStore(f.bb);
+    const legacy = store.tasks.createTask({ projectId: f.projectId, title: "Legacy", status: "todo" });
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Editable", status: "todo", dodItems: ["item"] });
+    const frozen = store.tasks.createTask({ projectId: f.projectId, title: "Frozen", status: "in_progress", dodItems: ["item"] });
+    const backlog = store.tasks.createTask({ projectId: f.projectId, title: "Backlog", status: "backlog", dodItems: ["item"] });
+    const view = async (id: string) => (await f.call("dodShow", { key: id })).dod;
+    expect((await view(card.id)).frozen).toBe(false);
+    expect((await view(frozen.id)).frozen).toBe(true);
+    const before = store.tasks.getProject(f.projectId)!;
+    store.tasks.updateProject(f.projectId, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(before), inProgressStatus: "todo", notStartedStatuses: ["backlog"] }) });
+    expect(store.tasks.getTask(card.id)?.status).toBe("todo");
+    expect((await view(card.id)).frozen).toBe(true);
+    expect((await view(frozen.id)).frozen).toBe(true);
+    expect((await view(backlog.id)).frozen).toBe(false);
+    expect(await view(legacy.id)).toBeNull();
+    store.tasks.updateProject(f.projectId, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(before), notStartedStatuses: ["backlog", "todo"] }) });
+    expect((await view(card.id)).frozen).toBe(true);
+  });
+});
+
+describe("Definition of done fresh RPC creation", () => {
+  it("rejects a fresh create without items without allocating a task or writing history", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const count = (table: string) => (f.db.prepare(`SELECT COUNT(*) AS n FROM ${table}`).get() as { n: number }).n;
+    const before = [count("tasks"), count("comments"), count("task_dod")];
+    await expect(f.call("createTask", { projectId: f.projectId, title: "Missing", idempotencyKey: "fresh-request" })).rejects.toThrow(/at least one/);
+    expect([count("tasks"), count("comments"), count("task_dod")]).toEqual(before);
+    expect(f.db.prepare("SELECT 1 FROM task_idempotency WHERE project_id=? AND key=?").get(f.projectId, "fresh-request")).toBeUndefined();
+  });
+});

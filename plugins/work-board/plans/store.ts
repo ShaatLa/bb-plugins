@@ -564,6 +564,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     const text = { in_review: "submitted for review", approved: "approved", changes_requested: "changes requested" }[state];
     if (state === "in_review") startReview(taskId, row.version, null, by);
     else closePendingReview(db, taskId, state, by.name);
+    if (state === "approved") db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     if (state === "approved") db.prepare("UPDATE task_plans SET approved_version = ?, approved_at = ?, scope_changed_at = NULL, first_approved_version = COALESCE(first_approved_version, ?) WHERE task_id = ?").run(row.version, new Date().toISOString(), row.version, taskId);
     // `scopeChanged`: this approval closes a scope change, so its message also asks the lead to update the Recap.
     return { ...changeState(taskId, state, by, text), changed: true, scopeChanged: state === "approved" && row.scope_changed_at !== null };

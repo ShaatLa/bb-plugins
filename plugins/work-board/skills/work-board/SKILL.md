@@ -244,3 +244,7 @@ Open the reference when the task involves its topic; each file starts with what 
 - `references/attachments.md`: files and images on tasks, comments and answers.
 - `references/delegation.md`: start queue, executor queues, task dispatch and execution presets.
 - `references/staffing.md`: launch profiles per role (lead and planner proposals, agreement, automatic start), staffing reminders, a refused start and the emergency start.
+
+### Definition of done
+
+When `dodEnabled` is on, pass one to ten `--dod-item` flags to `create` (including subtasks); epics and older cards are exempt. Read `bb work-board dod show KEY --json`. The lead or manager prepares `work_board_authorize_dod` for the exact `add`, `edit`, `remove`, or `reorder` change and passes the returned reference as `--authorization` to the matching `bb work-board dod` command. Reorder supplies every item ID exactly once; the last item cannot be removed. The manager uses the same tool with `kind: "setting"` and `dod setting --project PREFIX --value on|off --authorization REF` to change enrollment. A plan approval or entry into work freezes the list; returning to a configured not-started status unfreezes it. Item checking and Done enforcement are not yet provided. The current creation dialog cannot create enrolled cards; use the CLI, RPC, or source-card tool with items. Older snapshot imports work; archive transport of this field is pending.

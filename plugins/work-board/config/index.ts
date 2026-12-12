@@ -1,3 +1,5 @@
+import { dodEnabled } from "../dod/setting";
+import { dodService } from "../dod/service";
 import { agentReceiptRefusal, checkReceiptSchema } from "../shared/check-receipt";
 import { registeredValidator } from "../checks/receipt-registry";
 import { logReceiptChange } from "../checks/receipt-log";
@@ -59,7 +61,7 @@ const ATTENTION_KEYS = ["attentionMode", "manager", "autoPause", "queueMode"];
 const START_ARGS_KEY = "scheduledStartArgs";
 // The project's limit on active cards (null is Off) and the revision the owner's write is checked against; the owner changes it in the settings or the top bar.
 const ACTIVE_LIMIT_KEY = "activeCardLimit";
-export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
+export const PROJECT_CONFIG_KEYS = [...Object.keys(PROJECT_KEYS), "dodEnabled", ...ATTENTION_KEYS, "sessionRoleInstructions", START_ARGS_KEY, ...REMINDER_KEYS, WNS_MODE_KEY, EXECUTOR_HOLDER_ROLES, ...Object.keys(PR_EVENT_KEYS), SESSION_ROLES_KEY, `${SESSION_ROLES_KEY}Revision`, ACTIVE_LIMIT_KEY, `${ACTIVE_LIMIT_KEY}Revision`, ...GIT_KEYS.map((key) => `git.${key}`), ...CHECKS_CONFIG_KEYS];
 
 /** JSON with object keys sorted, so two values compare equal regardless of key order; array order is kept. */
 const structural = (value: unknown) => JSON.stringify(value, (_key, entry: unknown) =>
@@ -80,6 +82,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
     const git = createGitSyncStore(bb.storage.database()).config(projectId);
     return {
       ...Object.fromEntries((Object.keys(PROJECT_KEYS) as ProjectKey[]).map((key) => [key, project[key]])),
+      dodEnabled: dodEnabled(bb.storage.database(), projectId) ? "on" : "off",
       ...Object.fromEntries(GIT_KEYS.map((key) => [`git.${key}`, git[key] ?? null])),
       "git.overlapEnabled": overlapEnabled(git),
       ...checksService(bb).configValues(projectId),
@@ -111,7 +114,7 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
       if (key === "sessionRoleInstructions") return { projectId, values: { sessionRoleInstructions: project.sessionRoleInstructions ?? null } };
       return { projectId, values: { [key]: all[key] ?? null, ...(key === "planning" ? planningHistory : {}) } };
     },
-    async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }) {
+    async "config.set"({ projectId, key, value, expected, authorization }: { projectId: string; key: string; value?: unknown; expected?: unknown; authorization?: string }, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
       if (key === `${SESSION_ROLES_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${SESSION_ROLES_KEY} was read at`);
       if (key === `${ACTIVE_LIMIT_KEY}Revision`) throw new Error(`${key} is read-only; it is the revision ${ACTIVE_LIMIT_KEY} was read at`);
       if (key === ACTIVE_LIMIT_KEY) throw new PluginCliError(ACTIVE_LIMIT_OWNER_ONLY, { code: "owner_only" });
@@ -123,7 +126,16 @@ export function projectConfigHandlers(bb: BbPluginApi, store: TasksApiStore) {
         publishProjectsChanged(bb, projectId);
         return { projectId, key, value: catalog.roles };
       }
-      if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} only, not ${key}`);
+      if (key === "dodEnabled") {
+        if (context?.experimental_caller?.kind === "plugin") throw new Error("Plugin callers cannot change Definition of done settings");
+        if (expected !== undefined) throw new Error("dodEnabled does not accept expected");
+        requireProject(projectId);
+        const enabled = archiveSettingSchema.parse(value) === "on";
+        dodService(bb, store).setting(projectId, enabled, authorization);
+        publishProjectsChanged(bb, projectId);
+        return { projectId, key, value: enabled ? "on" : "off" };
+      }
+      if (authorization !== undefined) throw new Error(`authorization applies to ${SESSION_ROLES_KEY} or dodEnabled only, not ${key}`);
       if (key === "prEventsManager") throw new Error("PR copies to the manager were removed");
       requireKey(key);
       if (expected !== undefined && !key.startsWith("git.") && key !== SESSION_ROLES_KEY) throw new Error(`expected applies to git.* keys only, not ${key}`);

@@ -1,3 +1,5 @@
+import { dodService } from "../dod/service";
+import { readDod } from "../dod/store";
 import { isActiveRole, sessionRoleCatalog } from "../session-roles/catalog";
 import { RECEIPT_PROJECT_UPDATE_REFUSAL, RECEIPT_LIMIT } from "../shared/check-receipt";
 import { isQuestionOpen } from "../shared/questions";
@@ -38,6 +40,8 @@ import {
   ownQuestionRefusal,
   childrenCards,
   publishProjectsChanged,
+  publishCommentsChanged,
+  publishTasksChanged,
   publishStatusMoves,
   cardsInStatuses,
   getTaskRoleGuidance,
@@ -1337,6 +1341,37 @@ export function registerTasksCli(
         ...templateReadCommands,
         ...lockCommands(domain),
         ...planCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION }),
+        dod: groupCommand("dod", "Manage Definition of done", [["show", "Show items"], ["add", "Add an item"], ["edit", "Edit an item"], ["remove", "Remove an item"], ["reorder", "Reorder items"], ["setting", "Change project enrollment"]]),
+        "dod show": cliCommand({ summary: "Show Definition of done", positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = readDod(bb.storage.database(), task.id);
+          return input.options.json ? JSON.stringify({ dod }) : dod ? `${dod.frozen ? "Frozen" : "Editable"}\n${dod.items.map(item => `${item.id} ${item.text}`).join("\n")}` : "No Definition of done field";
+        }); } }),
+        "dod add": cliCommand({ summary: "Add item", positionals: [KEY_POSITIONAL], options: { text: { type: "string", required: true, description: "Value" }, authorization: { type: "string", required: true, description: "Value" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).change(task.id, { operation: "add", text: input.options.text }, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod edit": cliCommand({ summary: "Edit item", positionals: [KEY_POSITIONAL], options: { id: { type: "string", required: true, description: "Value" }, text: { type: "string", required: true, description: "Value" }, authorization: { type: "string", required: true, description: "Value" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).change(task.id, { operation: "edit", id: input.options.id, text: input.options.text }, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod remove": cliCommand({ summary: "Remove item", positionals: [KEY_POSITIONAL], options: { id: { type: "string", required: true, description: "Value" }, authorization: { type: "string", required: true, description: "Value" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).change(task.id, { operation: "remove", id: input.options.id }, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod reorder": cliCommand({ summary: "Reorder all items", positionals: [KEY_POSITIONAL], options: { id: { type: "string", repeatable: true, description: "Item ID in order" }, authorization: { type: "string", required: true, description: "Value" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).change(task.id, { operation: "reorder", ids: input.options.id }, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod setting": cliCommand({ summary: "Set project Definition of done enrollment", options: { project: REQUIRED_PROJECT_OPTION, value: { type: "enum", values: ["on", "off"] as const, required: true, description: "Enrollment setting" }, authorization: { type: "string", required: true, description: "Value" } }, run(input, ctx) { return guard(async () => {
+          const project = await requiredProject(domain, ctx, input.options.project);
+          dodService(bb, store).setting(project.id, input.options.value === "on", input.options.authorization);
+          publishProjectsChanged(bb, project.id); return `Definition of done ${input.options.value}`;
+        }); } }),
         template: groupCommand(
           "template",
           "Manage project description templates",
@@ -2699,6 +2734,7 @@ export function registerTasksCli(
               description:
                 "Read the description from this UTF-8 file on the invoking machine",
             },
+            "dod-item": { type: "string", repeatable: true, description: "Definition of done item; repeat up to ten times" },
             status: { type: "string", placeholder: "status-id", description: "Project workflow status ID (default: the project's new-card status)" },
             priority: {
               type: "enum",
@@ -2808,6 +2844,7 @@ export function registerTasksCli(
               const created = tasksRpcContract.createTask.input.parse({
                 projectId: project.id,
                 agentThreadId: ctx.threadId ?? null,
+                dodItems: input.options["dod-item"],
                 title: input.options.title,
                 status: input.options.status,
                 template: input.options.template,
@@ -2830,7 +2867,7 @@ export function registerTasksCli(
               });
               const task = unwrapTask(
                 tasksRpcContract.createTask.output.parse(
-                  await domain.createTask(created),
+                  await domain.createTask(created, ctx.threadId),
                 ),
               );
               const attachments: Attachment[] = [];

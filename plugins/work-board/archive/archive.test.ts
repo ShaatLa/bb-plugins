@@ -71,6 +71,47 @@ it("preserves the project-wide limit and export when a legacy type preparation e
   await exportProject(source.bb, source.store, source.project.id, out);
   expect(await snapshot()).toEqual(before);
 });
+it("keeps archive bytes identical across the local Definition of done setting and imports the prior snapshot", async () => {
+  const source = await seed();
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const readTree = async (dir: string, prefix = ""): Promise<Array<[string, string]>> => {
+    const result: Array<[string, string]> = [];
+    for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const name = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) result.push(...await readTree(join(dir, entry.name), name));
+      else result.push([name, (await readFile(join(dir, entry.name))).toString("base64")]);
+    }
+    return result;
+  };
+  const before = await readTree(out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.getTask(source.task.id)).toBeTruthy();
+  expect(target.bb.storage.database().prepare("SELECT 1 FROM task_dod WHERE task_id=?").get(source.task.id)).toBeUndefined();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  expect(source.store.tasks.getProject(source.project.id)).not.toHaveProperty("dodEnabled");
+  expect(source.store.tasks.listProjects().find(project => project.id === source.project.id)).not.toHaveProperty("dodEnabled");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  expect(await readTree(out)).toEqual(before);
+});
+it.each([
+  { snapshot: "in_progress", local: "todo", frozen: true },
+  { snapshot: "todo", local: "in_progress", frozen: false },
+])("applies DoD lifecycle when overwrite restores $snapshot from $local", async ({ snapshot, local, frozen }) => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", status: snapshot, dodItems: ["item"] });
+  const out = join(await directory(), "snapshot");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  source.store.tasks.updateTask(task.id, { status: local });
+  const db = source.bb.storage.database();
+  const state = () => (db.prepare("SELECT frozen FROM task_dod WHERE task_id=?").get(task.id) as { frozen: number }).frozen === 1;
+  expect(state()).toBe(!frozen);
+  await importProject(source.bb, source.store, out, true);
+  expect(source.store.tasks.getTask(task.id)?.status).toBe(snapshot);
+  expect(state()).toBe(frozen);
+});
 afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((h) => h.dispose()));
   await Promise.all(
@@ -3661,7 +3702,7 @@ describe("compact export of automatic pause comments", () => {
     comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
     // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
     db.exec("DROP TABLE auto_pause_comment_proof");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 11);
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 12);
     initializeTasksSchema(db);
     return { ...source, db, proven };
   }

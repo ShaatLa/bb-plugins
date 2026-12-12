@@ -216,6 +216,7 @@ export interface UpdateProjectInput {
   archiveReviewerOnApproval?: ProjectContract["archiveReviewerOnApproval"];
   notifyManagerOnPlanScopeChange?: ProjectContract["notifyManagerOnPlanScopeChange"];
   steerReviewerVerdicts?: ProjectContract["steerReviewerVerdicts"];
+  dodEnabled?: "on" | "off";
   planExemptionPolicy?: ProjectContract["planExemptionPolicy"];
   requireRecapApproval?: ProjectContract["requireRecapApproval"];
   sessionRoleInstructions?: ProjectContract["sessionRoleInstructions"];
@@ -233,6 +234,11 @@ export interface UpdateProjectInput {
 }
 
 export interface CreateTaskInput {
+  /** Supplied only by host-backed CLI and native tool paths, never by RPC input. */
+  dodCreatorThreadId?: string;
+  /** Supplied only from the host RPC caller context. */
+  dodCreatorPluginId?: string;
+  dodItems?: string[];
   agentThreadId?: string | null;
   projectId: string;
   title: string;

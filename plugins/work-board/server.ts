@@ -1,3 +1,5 @@
+import { registerDodRpc } from "./dod/rpc";
+import { registerDodTool } from "./dod/service";
 import { registerPublicApi } from "./public-api";
 import { migrateSettings } from "./settings";
 import { registerGlobalSettings } from "./global-settings";
@@ -62,6 +64,8 @@ export default async function plugin(bb: BbPluginApi) {
     publishProjectsChanged(bb, null);
   });
   registerTasksApi(bb, store);
+  registerDodRpc(bb, store);
+  registerDodTool(bb, store);
   bb.background.schedule("plan-iteration-notices", "* * * * *", () => drainIterationNotices(bb));
   bb.background.schedule("plan-reduction-notices", "* * * * *", () => drainPlanReductionNotices(bb));
   registerAttention(bb);

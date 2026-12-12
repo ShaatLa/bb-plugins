@@ -38,7 +38,7 @@ export const requestOf = (db: Database, creator: string, sourceId: string, reque
   return row && { fingerprint: row.fingerprint, targetId: row.target_id, provenanceId: row.provenance_id };
 };
 
-export const requestFingerprint = (sourceId: string, title: string, description: string) => createHash("sha256").update(JSON.stringify([sourceId, title, description])).digest("hex");
+export const requestFingerprint = (sourceId: string, title: string, description: string, dodItems?: string[]) => createHash("sha256").update(JSON.stringify(dodItems === undefined ? [sourceId, title, description] : [sourceId, title, description, dodItems])).digest("hex");
 
 export interface Edge { provenance: Provenance; source: Task; target: Task }
 

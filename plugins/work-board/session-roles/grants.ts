@@ -15,6 +15,8 @@ export const grantRequestSchema = z.discriminatedUnion("kind", [
   z.object({ kind: z.literal("catalog"), projectId: z.string(), roles: z.array(sessionRoleSchema), expectedRevision: z.number().int().min(0) }).strict(),
   z.object({ kind: z.literal("attach"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema }).strict(),
   z.object({ kind: z.literal("correct"), taskId: z.string(), threadId: threadIdSchema, role: roleKeySchema.nullable(), expectedRole: roleKeySchema.nullable() }).strict(),
+  z.object({ kind: z.literal("dod_change"), taskId: z.string(), payload: z.string(), prior: z.string() }).strict(),
+  z.object({ kind: z.literal("dod_setting"), projectId: z.string(), enabled: z.boolean() }).strict(),
   // A plan exemption on one card: the grant holder (the `manager` column) is judged again at the write as the project's manager or the card's active lead; `hadRecord` is the card's state when it was prepared.
   z.object({ kind: z.literal("plan_exemption"), taskId: z.string(), enabled: z.boolean(), reason: z.string(), hadRecord: z.boolean() }).strict(),
 ]);

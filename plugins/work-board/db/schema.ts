@@ -2068,6 +2068,9 @@ export const MIGRATIONS = [
       db.prepare("INSERT OR IGNORE INTO plan_iteration_retirements(question_id,task_id,project_id) VALUES (?,?,?)").run(row.question_id,row.task_id,row.project_id);
     }
   },
+  `ALTER TABLE projects ADD COLUMN dod_enabled INTEGER NOT NULL DEFAULT 0;
+   CREATE TABLE task_dod (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, frozen INTEGER NOT NULL DEFAULT 0);
+   CREATE TABLE task_dod_items (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES task_dod(task_id) ON DELETE CASCADE, position INTEGER NOT NULL, text TEXT NOT NULL, checked INTEGER NOT NULL DEFAULT 0);`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

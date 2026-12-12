@@ -722,6 +722,7 @@ const updateProjectInputSchema = z
     /** Steer a reviewer's verdict into its lead's running turn instead of queueing it (absent means off). */
     steerReviewerVerdicts: archiveSettingSchema.optional(),
     /** Who may record a plan exemption on a card (absent means off); local to this machine, never in a snapshot. */
+    dodEnabled: archiveSettingSchema.optional(),
     planExemptionPolicy: planExemptionPolicySchema.optional(),
     /** Whether starts of executor, designer and QA sessions wait for the owner's Approve on the Recap (absent means off); local to this machine, never in a snapshot. */
     requireRecapApproval: archiveSettingSchema.optional(),
@@ -752,6 +753,7 @@ const updateProjectInputSchema = z
       input.archiveReviewerOnApproval !== undefined ||
       input.notifyManagerOnPlanScopeChange !== undefined ||
       input.steerReviewerVerdicts !== undefined ||
+      input.dodEnabled !== undefined ||
       input.planExemptionPolicy !== undefined ||
       input.requireRecapApproval !== undefined ||
       input.sessionRoleInstructions !== undefined ||
@@ -1498,6 +1500,7 @@ export const tasksRpcContract = {
       .object({
         projectId: idSchema,
         idempotencyKey: z.string().min(1).max(200).optional(),
+        dodItems: z.array(z.string()).optional(),
         agentThreadId: evidenceThreadSchema.nullable().optional(),
         title: nonBlankStringSchema,
         description: z.string().default(""),

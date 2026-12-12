@@ -24,6 +24,7 @@ const createParameters = z.strictObject({
   sourceKey: keyField.describe("Key of the open card you lead and split the new card off from"),
   title: z.string().trim().min(1).max(300).describe("Title of the new card"),
   description: z.string().max(20000).optional().describe("Description of the new card"),
+  dodItems: z.array(z.string()).optional().describe("Initial Definition of done items"),
   requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/).describe("Your own retry key, 8-64 characters of letters, digits and . _ : -; the same id with the same text returns the same card"),
 });
 const claimParameters = z.strictObject({ key: keyField.describe("Key of the card you created with work_board_create_card_from_source") });
@@ -58,7 +59,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
 
   bb.agents.registerTool({
     name: CREATE_FROM_SOURCE_TOOL,
-    description: "As the current lead of an open source card, create a new card in the same tracker and record that you created it from the source. This is the only way to create the record that lets you later take the new card's lead role (work_board_claim_created_card_lead) and attach your own children to it. It assigns no role. Inputs: sourceKey, title, optional description, requestId (your retry key). Without this tool, ask the owner to assign roles in the card's role picker.",
+    description: "As the current lead of an open source card, create a new card in the same tracker and record that you created it from the source. This is the only way to create the record that lets you later take the new card's lead role (work_board_claim_created_card_lead) and attach your own children to it. It assigns no role. Inputs: sourceKey, title, optional description and dodItems, requestId (your retry key). Without this tool, ask the owner to assign roles in the card's role picker.",
     parameters: createParameters,
     async execute(input, ctx) {
       const caller = callerOf(ctx);
@@ -69,7 +70,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
       const description = parsed.data.description ?? "";
       const source = resolve(sourceKey);
       if (!source) return refuse(`Card ${sourceKey} was not found; nothing was created`);
-      const print = requestFingerprint(source.id, title, description);
+      const print = requestFingerprint(source.id, title, description, parsed.data.dodItems);
       const replay = (): Task | null => {
         const request = requestOf(db, caller, source.id, requestId);
         if (!request) return null;
@@ -102,7 +103,7 @@ export function registerCreatedCardTools(bb: BbPluginApi, store: TasksApiStore):
           const now = authority();
           if (now.link.id !== before.link.id || now.lead.tenure !== before.lead.tenure || now.card.projectId !== before.card.projectId)
             throw new Error("The lead of the source card changed while checking availability; try again");
-          const task = tasks.createTask({ projectId: now.card.projectId, title, description, priority: "none", dueDate: null });
+          const task = tasks.createTask({ projectId: now.card.projectId, title, description, dodItems: parsed.data.dodItems, dodCreatorThreadId: caller, priority: "none", dueDate: null });
           const id = createUlid();
           const at = new Date().toISOString();
           db.prepare<[string, string, string, string, string, string, string]>("INSERT INTO card_provenance(id, source_id, target_id, project_id, creator_thread_id, source_tenure, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)")

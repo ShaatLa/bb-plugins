@@ -1,0 +1,36 @@
+import { z } from "zod";
+import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { publishCommentsChanged, publishProjectsChanged, publishTasksChanged, type TasksApiStore } from "../api";
+import { dodChangeSchema, dodService } from "./service";
+import { readDod } from "./store";
+
+const item = z.object({ id: z.string(), text: z.string(), checked: z.boolean() }).strict();
+const view = z.object({ frozen: z.boolean(), items: z.array(item) }).strict();
+export const dodContract = {
+  dodShow: { input: z.object({ key: z.string() }).strict(), output: z.object({ dod: view.nullable() }).strict() },
+  dodChange: { input: z.object({ key: z.string(), change: dodChangeSchema, authorization: z.string().optional(), agentThreadId: z.string().optional() }).strict(), output: z.object({ dod: view }).strict() },
+  dodSetEnabled: { input: z.object({ projectId: z.string(), enabled: z.boolean(), authorization: z.string() }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
+};
+
+export function registerDodRpc(bb: BbPluginApi, store: TasksApiStore): void {
+  const service = dodService(bb, store);
+  bb.rpc.register(dodContract, {
+    dodShow: ({ key }) => ({ dod: readDod(bb.storage.database(), service.taskOf(key).id) }),
+    async dodChange(input, context) {
+      if (context?.experimental_caller?.kind === "plugin") throw new Error("Plugin callers cannot edit Definition of done");
+      // Owner app convention: a client call with no thread identity and no plugin caller.
+      const owner = input.agentThreadId === undefined && !input.authorization;
+      const dod = await service.change(input.key, input.change, input.authorization, owner);
+      const task = service.taskOf(input.key);
+      publishCommentsChanged(bb, task.id);
+      publishTasksChanged(bb, task.id, task.projectId);
+      return { dod };
+    },
+    dodSetEnabled(input, context) {
+      if (context?.experimental_caller?.kind === "plugin") throw new Error("Plugin callers cannot change Definition of done settings");
+      service.setting(input.projectId, input.enabled, input.authorization);
+      publishProjectsChanged(bb, input.projectId);
+      return { ok: true as const };
+    },
+  });
+}

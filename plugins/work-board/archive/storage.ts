@@ -1,4 +1,5 @@
 import { markTrackerDirty } from "../attention/ledger";
+import { transitionDod } from "../dod/lifecycle";
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { createGitSyncStore } from "../git-sync/store";
@@ -855,9 +856,12 @@ export function restoreProject(
         ).run(task.id, labelId);
     }
     // After the archive's own comments are restored: one history entry for each card whose status the import changed.
-    const importedStatuses = store.tasks.getProject(projectId)?.statuses;
-    for (const { taskId, status } of statusChanges)
+    const importedProject = store.tasks.getProject(projectId)!;
+    const importedStatuses = importedProject.statuses;
+    for (const { taskId, status } of statusChanges) {
+      transitionDod(db, importedProject, taskId, status);
       store.tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body: `Status changed to ${statusLabel(status, importedStatuses)} by Work Board (archive import)` });
+    }
     // Tasks, policy and plans are all written: settle plan-debt episodes now, so a scan never sees a stale one, then record the new confirmations against them.
     syncProjectPlanDebt(db, projectId);
     for (const { taskId, identity } of newlyConfirmed) if (recordPlanDebtEvent(db, taskId, `pr:${identity}`)) confirmedLinks = true;
