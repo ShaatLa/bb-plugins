@@ -3,6 +3,7 @@ import type { Task, TasksStore } from "../db";
 import { admitRole } from "../active-limit/admission";
 import type { WorkFacts } from "../active-limit/occupancy";
 import { consumeGrant } from "./grants";
+import { revokeDodCheckGrants } from "../dod/grants";
 import { LEAD_ROLE, isActiveRole, normalizeCatalog, sessionRoleCatalog, writeCatalog, type SessionRoleCatalog } from "./catalog";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
@@ -31,6 +32,8 @@ export function invalidateRestore(db: Database, taskId: string, threadId: string
 
 function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: string | null, historical = 0): void {
   invalidateRestore(db, task.id, threadId);
+  const previous = rowOf(db, task.id, threadId);
+  if (previous && (previous.role !== role || previous.historical_lead !== historical)) revokeDodCheckGrants(db, task.id, { holder: threadId });
   db.prepare<[string | null, number, string, string]>("UPDATE task_threads SET role = ?, historical_lead = ? WHERE task_id = ? AND thread_id = ?").run(role, historical, task.id, threadId);
 }
 
@@ -43,7 +46,10 @@ function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: strin
   admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host });
   if (role !== LEAD_ROLE) { setRole(db, task, threadId, role); return null; }
   const incumbent = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId);
-  if (incumbent) db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
+  if (incumbent) {
+    revokeDodCheckGrants(db, task.id, { holder: incumbent.thread_id });
+    db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
+  }
   setRole(db, task, threadId, LEAD_ROLE);
   if (!incumbent) return null;
   context.store.createComment({

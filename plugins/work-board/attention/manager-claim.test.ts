@@ -181,3 +181,24 @@ it("rolls back the assignment if the claim audit cannot be saved", async () => {
   expect(f.audit()).toEqual([]);
   expect(f.notice).not.toHaveBeenCalled();
 });
+
+it("does not revive a manager DoD grant after a claim and owner revert", async () => {
+  const f = fixture();
+  const { registerDodRpc } = await import("../dod/rpc");
+  const { registerDodTool } = await import("../dod/service");
+  registerDodRpc(f.bb, f.store);
+  registerDodTool(f.bb, f.store);
+  f.store.tasks.updateProject(f.tracker.id, { dodEnabled: "on" });
+  const task = f.store.tasks.createTask({ projectId: f.tracker.id, title: "Example", dodItems: ["item"] });
+  const item = (f.db.prepare("SELECT id FROM task_dod_items WHERE task_id=?").get(task.id) as { id: string }).id;
+  const detail = "https://example.com/run";
+  const issued = await f.harness.callAgentTool("work_board_authorize_dod", { kind: "check", key: task.id, id: item, checked: true, detail }, { threadId: OLD } as never);
+  const text = typeof issued === "string" ? issued : issued.content.map(part => part.type === "text" ? part.text : "").join("");
+  const authorization = /wbsr_[\w-]+/.exec(text)?.[0];
+  expect(authorization).toBeTruthy();
+  f.read.mockImplementation(async ({ threadId }) => threadId === OLD ? f.thread(threadId, { archivedAt: 1 }) : f.thread(threadId));
+  expect(await f.claim()).toMatch(assigned);
+  const claimId = (f.audit()[0] as { id: string }).id;
+  await f.revert(claimId);
+  await expect(f.harness.callRpc("dodSetChecked", { key: task.id, id: item, checked: true, detail, authorization })).rejects.toThrow();
+});

@@ -1,6 +1,7 @@
 import { freezesDod, transitionDod } from "../dod/lifecycle";
 import { dodEnabled } from "../dod/setting";
 import { createDod } from "../dod/store";
+import { revokeDodCheckGrants } from "../dod/grants";
 import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
@@ -2008,6 +2009,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
 
       const updatedAt = nowIso();
       const moved = moving.map((task, index) => {
+        revokeDodCheckGrants(db, task.id);
         endPauses(db, task.id, agentThreadId && !getTaskThreadByThreadId(task.id, agentThreadId) ? "takeover" : "status_change", agentThreadId ?? "owner");
         leaveQueue(db, task.id, { cause: "moved", actor: agentThreadId ?? "owner" });
         const number = target.nextTaskNumber + index;
@@ -2784,15 +2786,16 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     return changed ? requireTaskThread(id) : undefined;
   }
 
-  function deleteTaskThread(id: string): boolean {
+  const deleteTaskThread = db.transaction((id: string): boolean => {
     const removed = db.prepare<[string], { task_id: string; thread_id: string }>("DELETE FROM task_threads WHERE id = ? RETURNING task_id, thread_id").get(id);
     if (removed) {
+      revokeDodCheckGrants(db, removed.task_id, { holder: removed.thread_id });
       // A detach, a release or a deletion is not an archive: no saved role may outlive it.
       db.prepare<[string, string]>("DELETE FROM task_role_restorations WHERE task_id = ? AND thread_id = ?").run(removed.task_id, removed.thread_id);
       notifyStartQueueAttachmentChanged(db, removed.task_id);
     }
     return !!removed;
-  }
+  });
 
   /**
    * Automatic cleanup of a link: a lead (current or former) leaves a retired record, so its history survives the removal; any other

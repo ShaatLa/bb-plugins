@@ -9,6 +9,7 @@ const view = z.object({ frozen: z.boolean(), items: z.array(item) }).strict();
 export const dodContract = {
   dodShow: { input: z.object({ key: z.string() }).strict(), output: z.object({ dod: view.nullable() }).strict() },
   dodChange: { input: z.object({ key: z.string(), change: dodChangeSchema, authorization: z.string().optional(), agentThreadId: z.string().optional() }).strict(), output: z.object({ dod: view }).strict() },
+  dodSetChecked: { input: z.object({ key: z.string(), id: z.string(), checked: z.boolean(), detail: z.string(), authorization: z.string().optional(), agentThreadId: z.string().optional() }).strict(), output: z.object({ dod: view }).strict() },
   dodSetEnabled: { input: z.object({ projectId: z.string(), enabled: z.boolean(), authorization: z.string() }).strict(), output: z.object({ ok: z.literal(true) }).strict() },
 };
 
@@ -24,6 +25,15 @@ export function registerDodRpc(bb: BbPluginApi, store: TasksApiStore): void {
       const task = service.taskOf(input.key);
       publishCommentsChanged(bb, task.id);
       publishTasksChanged(bb, task.id, task.projectId);
+      return { dod };
+    },
+    async dodSetChecked(input, context) {
+      const caller = context?.experimental_caller;
+      const pluginId = caller?.kind === "plugin" ? caller.pluginId : undefined;
+      const owner = !pluginId && input.agentThreadId === undefined && !input.authorization;
+      const dod = await service.setChecked(input.key, input.id, input.checked, input.detail, input.authorization, owner, pluginId);
+      const task = service.taskOf(input.key);
+      publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId);
       return { dod };
     },
     dodSetEnabled(input, context) {

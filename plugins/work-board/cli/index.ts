@@ -1341,7 +1341,7 @@ export function registerTasksCli(
         ...templateReadCommands,
         ...lockCommands(domain),
         ...planCommands({ bb, domain, review: createPlanReviewFlow(bb, store), guard, resolveTask, resolveClientHostId, readTextOption, taskAuthor, keyPositional: KEY_POSITIONAL, jsonOption: JSON_OPTION, machineOption: MACHINE_OPTION }),
-        dod: groupCommand("dod", "Manage Definition of done", [["show", "Show items"], ["add", "Add an item"], ["edit", "Edit an item"], ["remove", "Remove an item"], ["reorder", "Reorder items"], ["setting", "Change project enrollment"]]),
+        dod: groupCommand("dod", "Manage Definition of done", [["show", "Show items"], ["add", "Add an item"], ["edit", "Edit an item"], ["remove", "Remove an item"], ["reorder", "Reorder items"], ["check", "Check an item"], ["uncheck", "Uncheck an item"], ["setting", "Change project enrollment"]]),
         "dod show": cliCommand({ summary: "Show Definition of done", positionals: [KEY_POSITIONAL], options: { json: JSON_OPTION }, run(input) { return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
           const dod = readDod(bb.storage.database(), task.id);
@@ -1365,6 +1365,16 @@ export function registerTasksCli(
         "dod reorder": cliCommand({ summary: "Reorder all items", positionals: [KEY_POSITIONAL], options: { id: { type: "string", repeatable: true, description: "Item ID in order" }, authorization: { type: "string", required: true, description: "Value" } }, run(input) { return guard(async () => {
           const task = await resolveTask(domain, input.positionals["key-or-id"]);
           const dod = await dodService(bb, store).change(task.id, { operation: "reorder", ids: input.options.id }, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod check": cliCommand({ summary: "Check item", positionals: [KEY_POSITIONAL], options: { id: { type: "string", required: true, description: "Item ID" }, evidence: { type: "string", required: true, description: "Reference" }, authorization: { type: "string", required: true, description: "One-use authorization" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).setChecked(task.id, input.options.id, true, input.options.evidence, input.options.authorization, false);
+          publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
+        }); } }),
+        "dod uncheck": cliCommand({ summary: "Uncheck item", positionals: [KEY_POSITIONAL], options: { id: { type: "string", required: true, description: "Item ID" }, reason: { type: "string", required: true, description: "Reference" }, authorization: { type: "string", required: true, description: "One-use authorization" } }, run(input) { return guard(async () => {
+          const task = await resolveTask(domain, input.positionals["key-or-id"]);
+          const dod = await dodService(bb, store).setChecked(task.id, input.options.id, false, input.options.reason, input.options.authorization, false);
           publishCommentsChanged(bb, task.id); publishTasksChanged(bb, task.id, task.projectId); return JSON.stringify({ dod });
         }); } }),
         "dod setting": cliCommand({ summary: "Set project Definition of done enrollment", options: { project: REQUIRED_PROJECT_OPTION, value: { type: "enum", values: ["on", "off"] as const, required: true, description: "Enrollment setting" }, authorization: { type: "string", required: true, description: "Value" } }, run(input, ctx) { return guard(async () => {

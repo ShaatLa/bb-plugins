@@ -333,14 +333,15 @@ export function AttachmentTracks({
   );
 }
 
-function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
+export function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
+  const dod = comment.body.startsWith("Definition of done ");
   return (
     <div className="relative z-[1] my-2 flex items-center gap-2 text-xs text-muted-foreground">
       <span
         aria-hidden
         className="mx-[7px] size-2 shrink-0 rounded-full border-2 border-muted bg-card"
       />
-      <span className="min-w-0 truncate">
+      <span className={cn("min-w-0", dod ? "whitespace-pre-wrap break-all" : "truncate")}>
         {splitSystemBody(comment.body, comment.authorName).map(
           (segment, index) =>
             segment.bold ? (
@@ -353,7 +354,7 @@ function SystemEvent({ comment, nowMs }: { comment: Comment; nowMs: number }) {
         )}
         <span className="text-muted-foreground/70">
           {" · "}
-          {formatRelativeTime(comment.createdAt, nowMs)}
+          {dod ? <time dateTime={comment.createdAt}>{new Date(comment.createdAt).toLocaleString()}</time> : formatRelativeTime(comment.createdAt, nowMs)}
         </span>
       </span>
     </div>

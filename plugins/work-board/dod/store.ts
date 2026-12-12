@@ -1,4 +1,5 @@
 import { randomUUID } from "node:crypto";
+import { revokeDodCheckGrants } from "./grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -48,7 +49,16 @@ export function changeDod(db: Database, store: TasksStore, taskId: string, chang
     if (change.operation === "remove") {
       if (items.length === 1) throw new Error("Cannot remove the final Definition of done item");
       items.splice(index, 1);
-    } else items[index]!.text = normalizeDodText(change.text);
+    } else {
+      const text = normalizeDodText(change.text);
+      if (text !== items[index]!.text) {
+        const wasChecked = items[index]!.checked;
+        items[index]!.text = text;
+        items[index]!.checked = false;
+        revokeDodCheckGrants(db, taskId, { itemId: change.id });
+        if (wasChecked) store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done evidence invalidated by ${actor}: item ${change.id} text changed` });
+      }
+    }
   }
   if (JSON.stringify(items) === JSON.stringify(before.items)) return before;
   const remaining = new Set(items.map(item => item.id));
@@ -58,4 +68,26 @@ export function changeDod(db: Database, store: TasksStore, taskId: string, chang
   items.forEach((item, position) => write.run(item.id, taskId, position, item.text, item.checked ? 1 : 0));
   store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done ${change.operation} by ${actor}: ${JSON.stringify(before.items)} → ${JSON.stringify(items)}` });
   return { frozen: before.frozen, items };
+}
+
+export function setDodChecked(db: Database, store: TasksStore, taskId: string, id: string, checked: boolean, detail: string, actor: string, pluginId?: string): DodView {
+  const task = store.getTask(taskId);
+  if (!task) throw new Error("Task not found");
+  const project = store.getProject(task.projectId);
+  if (!project) throw new Error("Project not found");
+  if (task.archivedAt || isClosedStatus(project, task.status)) throw new Error("Cannot edit Definition of done on an archived or closed card");
+  const view = readDod(db, taskId);
+  if (!view) throw new Error("This card has no Definition of done field");
+  const item = view.items.find(item => item.id === id);
+  if (!item) throw new Error("Definition of done item not found");
+  if (checked && !/^https:\/\//i.test(detail) && !db.prepare("SELECT 1 FROM comments WHERE task_id=? AND id=?").get(taskId, detail)) throw new Error("Evidence must be an HTTPS URL or a comment ID on this card");
+  if (checked && /^https:\/\//i.test(detail)) {
+    if (!/^https:\/\/[^/?#\\\s]+(?:[/?#][^\\\s]*)?$/i.test(detail) || /%(?![0-9a-f]{2})/i.test(detail)) throw new Error("Evidence must be a well-formed HTTPS URL or a comment ID on this card");
+    try { const url = new URL(detail); if (url.protocol !== "https:" || !url.hostname || url.username || url.password) throw new Error(); } catch { throw new Error("Evidence must be an HTTPS URL or a comment ID on this card"); }
+  }
+  if (item.checked === checked) return view;
+  revokeDodCheckGrants(db, taskId, { itemId: id });
+  db.prepare("UPDATE task_dod_items SET checked=? WHERE task_id=? AND id=?").run(checked ? 1 : 0, taskId, id);
+  store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done ${checked ? "checked" : "unchecked"} by ${actor}${pluginId ? ` via plugin ${pluginId}` : ""}: item ${id} ${JSON.stringify(item.text)}; ${checked ? "evidence" : "reason"}: ${detail}` });
+  return readDod(db, taskId)!;
 }

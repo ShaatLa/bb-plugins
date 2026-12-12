@@ -15,6 +15,7 @@ import { createComment, createStore } from "../../api/index.js";
 import type { Attachment, DisplayComment } from "../../shared/contract.js";
 import { EvidenceSection } from "../detail/evidence.js";
 import {
+  SystemEvent,
   activityFeedEntries,
   AgentNotificationControl,
   AttachmentTracks,
@@ -570,5 +571,18 @@ describe("fetchActivityFeed", () => {
     await older;
     expect(state.cache?.token).toBe("c2|a1");
     expect(state.cache?.entries[0]!.comment.body).toBe("body 2");
+  });
+});
+
+
+describe("DoD system journal", () => {
+  it.each(["evidence", "reason"])("keeps a long %s and its timestamp readable", (kind) => {
+    const evidence = `https://example.com/${"run".repeat(100)}`;
+    const body = `Definition of done ${kind === "evidence" ? "checked" : "unchecked"} by @thread:thr_example: item id ${"text".repeat(100)}; ${kind}: ${evidence}`;
+    const createdAt = "2026-07-15T00:00:00.000Z";
+    const { container } = render(<SystemEvent comment={{ ...comment("system"), body, createdAt }} nowMs={Date.parse(createdAt) + 60000} />);
+    expect(container.textContent).toContain(evidence);
+    expect(container.querySelector(".truncate")).toBeNull();
+    expect(container.querySelector("time")?.getAttribute("datetime")).toBe(createdAt);
   });
 });

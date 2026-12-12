@@ -358,3 +358,186 @@ describe("Definition of done fresh RPC creation", () => {
     expect(f.db.prepare("SELECT 1 FROM task_idempotency WHERE project_id=? AND key=?").get(f.projectId, "fresh-request")).toBeUndefined();
   });
 });
+
+describe("Definition of done checks", () => {
+  it("authorizes holders, records evidence and invalidates grants on text changes", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one", "--dod-item", "two")).stdout).task;
+    const items = (await f.call("dodShow", { key: task.key })).dod.items;
+    const [item, other] = items;
+    for (const [thread, role] of [["thr_lead", "lead"], ["thr_executor", "executor"], ["thr_impl", "impl"], ["thr_qa", "qa"], ["thr_reader", "reader"]]) {
+      f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run(thread, task.id, thread, "", "Session", "idle", new Date().toISOString(), new Date().toISOString(), role);
+    }
+    const grant = (thread: string, checked: boolean, detail = "https://example.com/run") => f.tool({ kind: "check", key: task.key, id: item.id, checked, detail }, thread);
+    expect((await grant("thr_reader", true)).ref).toBeUndefined();
+    for (const thread of ["thr_lead", "thr_executor", "thr_impl", "thr_qa", "thr_manager"]) expect((await grant(thread, true)).ref).toBeTruthy();
+    const args = { key: task.key, id: item.id, checked: true, detail: "https://example.com/run" };
+    for (const agentThreadId of ["thr_manager", ""]) await expect(f.call("dodSetChecked", { ...args, agentThreadId })).rejects.toThrow(/authorization/);
+    await expect(f.call("dodSetChecked", args, { kind: "plugin", pluginId: "example-plugin" })).rejects.toThrow(/authorization/);
+    expect((await f.harness.runCli(["dod", "check", task.key, "--id", item.id, "--evidence", args.detail], { threadId: "thr_lead" })).exitCode).not.toBe(0);
+    const first = await grant("thr_executor", true);
+    await f.call("dodSetChecked", { ...args, authorization: first.ref, agentThreadId: "thr_forged" }, { kind: "plugin", pluginId: "example-plugin" });
+    const logs = () => f.db.prepare("SELECT author_name,body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id) as { author_name: string; body: string }[];
+    expect(logs().at(-1)).toMatchObject({ author_name: "@thread:thr_executor", body: expect.stringContaining("example-plugin") });
+    expect(logs().at(-1)!.body).not.toContain("thr_forged");
+    await expect(f.call("dodSetChecked", { ...args, authorization: first.ref })).rejects.toThrow();
+    const count = logs().length;
+    await f.call("dodSetChecked", args);
+    expect(logs()).toHaveLength(count);
+    await expect(f.call("dodSetChecked", { ...args, checked: false, detail: " " })).rejects.toThrow();
+    await expect(f.call("dodSetChecked", { ...args, detail: "http://example.com" })).rejects.toThrow();
+    const comment = logs()[0]!;
+    const commentId = (f.db.prepare("SELECT id FROM comments WHERE task_id=? ORDER BY rowid LIMIT 1").get(task.id) as {id: string}).id;
+    expect(comment).toBeTruthy();
+    await f.call("dodSetChecked", { ...args, checked: false, detail: "Retry" });
+    await f.call("dodSetChecked", { ...args, detail: commentId });
+    const stale = await grant("thr_manager", false, "retry");
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: item.id, text: "  one  " } });
+    await f.call("dodChange", { key: task.key, change: { operation: "reorder", ids: [other.id, item.id] } });
+    expect((await f.call("dodShow", { key: task.key })).dod.items.find((x: any) => x.id === item.id).checked).toBe(true);
+    await f.call("dodSetChecked", { ...args, checked: false, detail: "retry", authorization: stale.ref });
+    const staleAfterEdit = await grant("thr_manager", true);
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: item.id, text: "changed" } });
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: item.id, text: "one" } });
+    expect((await f.call("dodShow", { key: task.key })).dod.items.find((x: any) => x.id === item.id).checked).toBe(false);
+    await expect(f.call("dodSetChecked", { ...args, authorization: staleAfterEdit.ref })).rejects.toThrow();
+    const beforeInvalid = logs().length;
+    await expect(f.call("dodSetChecked", { ...args, detail: "not-a-comment" })).rejects.toThrow(/Evidence/);
+    expect(logs()).toHaveLength(beforeInvalid);
+    expect((await f.call("dodShow", { key: task.key })).dod.items.find((x: any) => x.id === item.id).checked).toBe(false);
+    const frozen = await grant("thr_qa", true);
+    await f.call("updateTask", { taskId: task.id, status: "in_progress" });
+    expect((await f.call("dodShow", { key: task.key })).dod.frozen).toBe(true);
+    const result = await f.harness.runCli(["dod", "check", task.key, "--id", item.id, "--evidence", args.detail, "--authorization", frozen.ref!], { threadId: "thr_qa" });
+    expect(result.exitCode, result.stderr).toBe(0);
+    await f.call("updateTask", { taskId: task.id, status: "backlog" });
+    expect((await f.call("dodShow", { key: task.key })).dod.frozen).toBe(false);
+    await f.call("dodChange", { key: task.key, change: { operation: "edit", id: item.id, text: "after work" } });
+    expect((await f.call("dodShow", { key: task.key })).dod.items.find((x: any) => x.id === item.id).checked).toBe(false);
+    expect(logs().at(-2)!.body).toContain("evidence invalidated");
+    await f.call("dodSetChecked", args);
+    await f.call("dodSetChecked", { ...args, checked: false, detail: "thawed" });
+    await f.call("dodSetChecked", args);
+    const revoke = await grant("thr_qa", false, "retry");
+    f.db.prepare("UPDATE task_threads SET role=NULL WHERE thread_id='thr_qa'").run();
+    await expect(f.call("dodSetChecked", { ...args, checked: false, detail: "retry", authorization: revoke.ref })).rejects.toThrow(/no longer/);
+    const managerGrant = await grant("thr_manager", false, "retry");
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const target = store.tasks.createProject({ name: "Target", prefix: "TGT", color: "blue" });
+    store.tasks.moveTaskToProject(task.id, target.id);
+    await expect(f.call("dodSetChecked", { ...args, key: task.id, checked: false, detail: "retry", authorization: managerGrant.ref })).rejects.toThrow(/authorization is unknown/);
+    const legacy = store.tasks.createTask({ projectId: target.id, title: "Legacy" });
+    await expect(f.call("dodSetChecked", { ...args, key: legacy.id })).rejects.toThrow(/no Definition/);
+  });
+});
+
+describe("DoD grant invalidation regressions", () => {
+  async function fixture() {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Item", dodItems: ["original"] });
+    const id = (await f.call("dodShow", { key: task.id })).dod.items[0].id;
+    store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", presetName: "Worker", title: "Worker", liveStatus: "idle" });
+    const { correctRole } = await import("../session-roles/service");
+    const setRole = (role: string | null) => store.transaction(() => correctRole(f.db, { task, threadId: "thr_worker", role, actor: { kind: "owner" }, store: store.tasks, path: "owner app" }));
+    setRole("executor");
+    const grant = (checked: boolean, detail: string, thread = "thr_manager") => f.tool({ kind: "check", key: task.id, id, checked, detail }, thread);
+    const write = (checked: boolean, detail: string, authorization?: string) => f.call("dodSetChecked", { key: task.id, id, checked, detail, ...(authorization ? { authorization } : {}) });
+    return { ...f, store, task, id, grant, write, setRole };
+  }
+  it("revokes old grants after clear and check with new evidence", async () => {
+    const f = await fixture();
+    await f.write(true, "https://example.com/first");
+    const stale = await f.grant(false, "old reason");
+    await f.write(false, "new reason");
+    await f.write(true, "https://example.com/second");
+    await expect(f.write(false, "old reason", stale.ref)).rejects.toThrow();
+  });
+  it("does not revive a grant after role loss and restoration", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence", "thr_worker");
+    f.setRole(null); f.setRole("executor");
+    await expect(f.write(true, "https://example.com/evidence", stale.ref)).rejects.toThrow();
+  });
+  it("revokes a former lead's grant when another lead takes the slot", async () => {
+    const f = await fixture();
+    f.setRole("lead");
+    const stale = await f.grant(true, "https://example.com/evidence", "thr_worker");
+    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_new", presetName: "Lead", title: "Lead", liveStatus: "idle" });
+    const { correctRole } = await import("../session-roles/service");
+    f.store.transaction(() => correctRole(f.db, { task: f.task, threadId: "thr_new", role: "lead", actor: { kind: "owner" }, store: f.store.tasks, path: "owner app" }));
+    f.store.transaction(() => correctRole(f.db, { task: f.task, threadId: "thr_worker", role: "lead", actor: { kind: "owner" }, store: f.store.tasks, path: "owner app", available: true }));
+    await expect(f.write(true, "https://example.com/evidence", stale.ref)).rejects.toThrow();
+  });
+  it("does not revive a grant after detach and reattach", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence", "thr_worker");
+    const link = f.store.tasks.getTaskThreadByThreadId(f.task.id, "thr_worker")!;
+    f.store.tasks.deleteTaskThread(link.id);
+    f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_worker", presetName: "Worker", title: "Worker", liveStatus: "idle" });
+    f.setRole("executor");
+    await expect(f.write(true, "https://example.com/evidence", stale.ref)).rejects.toThrow();
+  });
+  it("does not revive a grant after moving away and back", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence");
+    const target = f.store.tasks.createProject({ name: "Target", prefix: "TGT", color: "blue" });
+    f.store.tasks.moveTaskToProject(f.task.id, target.id);
+    f.store.tasks.moveTaskToProject(f.task.id, f.projectId);
+    await expect(f.write(true, "https://example.com/evidence", stale.ref)).rejects.toThrow();
+  });
+  it("preserves grants on no-op role and mark operations", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence", "thr_worker");
+    f.setRole("executor");
+    await f.write(false, "already unchecked");
+    await f.write(true, "https://example.com/evidence", stale.ref);
+  });
+  it("rolls grant revocation back with a failed mark history write", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence");
+    f.db.exec("CREATE TRIGGER reject_dod_history BEFORE INSERT ON comments BEGIN SELECT RAISE(ABORT, 'history rejected'); END");
+    await expect(f.write(true, "https://example.com/other")).rejects.toThrow(/history rejected/);
+    f.db.exec("DROP TRIGGER reject_dod_history");
+    await f.write(true, "https://example.com/evidence", stale.ref);
+  });
+  it("invalidates an unchecked item's grant through edit and revert", async () => {
+    const f = await fixture();
+    const stale = await f.grant(true, "https://example.com/evidence");
+    await f.call("dodChange", { key: f.task.id, change: { operation: "edit", id: f.id, text: "changed" } });
+    await f.call("dodChange", { key: f.task.id, change: { operation: "edit", id: f.id, text: "original" } });
+    await expect(f.write(true, "https://example.com/evidence", stale.ref)).rejects.toThrow();
+  });
+});
+
+
+describe("DoD review regressions", () => {
+  it("refuses a manager grant after reassignment away and back", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    const id = (await f.call("dodShow", { key: task.id })).dod.items[0].id;
+    const detail = "https://example.com/run";
+    const grant = await f.tool({ kind: "check", key: task.id, id, checked: true, detail });
+    await f.call("updateAttentionManager", { projectId: f.projectId, manager: "thr_other" });
+    await f.call("updateAttentionManager", { projectId: f.projectId, manager: "thr_manager" });
+    await expect(f.call("dodSetChecked", { key: task.id, id, checked: true, detail, authorization: grant.ref })).rejects.toThrow();
+  });
+  it("rejects malformed HTTPS references without changing state or history", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    const id = (await f.call("dodShow", { key: task.id })).dod.items[0].id;
+    const count = () => (f.db.prepare("SELECT count(*) n FROM comments WHERE task_id=?").get(task.id) as {n: number}).n;
+    const before = count();
+    for (const detail of ["https:///example.com", "https://example.com/a b", "https://example.com\\evil"]) {
+      await expect(f.call("dodSetChecked", { key: task.id, id, checked: true, detail })).rejects.toThrow();
+      expect((await f.call("dodShow", { key: task.id })).dod.items[0].checked).toBe(false);
+      expect(count()).toBe(before);
+    }
+  });
+});

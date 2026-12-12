@@ -1,10 +1,11 @@
+import { createHash } from "node:crypto";
 import { z } from "zod";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { activeLeadOf, sessionAvailable } from "../plan-exemption/service";
 import { managerOf } from "../queue/store";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
-import { changeDod, readDod, type DodChange } from "./store";
+import { changeDod, readDod, setDodChecked, type DodChange } from "./store";
 import { normalizeDodText } from "./text";
 
 export const dodChangeSchema = z.discriminatedUnion("operation", [
@@ -42,13 +43,47 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
       return changeDod(db, store.tasks, current.id, normalized, actor);
     });
   }
+  const roleAuthority = (projectId: string, taskId: string, caller: string, available: Set<string>) => {
+    if (managerOf(db, projectId) === caller) return true;
+    const link = db.prepare<[string, string], { role: string; historical_lead: number }>("SELECT role,historical_lead FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, caller);
+    return !!link && !link.historical_lead && ["lead", "executor", "impl", "qa"].includes(link.role) && available.has(caller);
+  };
+  // All manager assignment paths advance this revision, including claims and reverts.
+  const holderRole = (projectId: string, taskId: string, holder: string) => managerOf(db, projectId) === holder
+    ? `manager:${db.prepare<[string], { revision: number }>("SELECT revision FROM attention_manager WHERE tracker_id=?").get(projectId)?.revision ?? 0}`
+    : db.prepare<[string, string], { role: string }>("SELECT role FROM task_threads WHERE task_id=? AND thread_id=?").get(taskId, holder)?.role ?? "";
+  const request = (taskId: string, id: string, checked: boolean, detail: string, role: string) => {
+    const item = readDod(db, taskId)?.items.find(item => item.id === id);
+    if (!item) throw new Error("Definition of done item not found");
+    return { kind: "dod_check" as const, role, taskId, id, text: item.text, prior: item.checked, checked, detail };
+  };
+  async function setChecked(key: string, id: string, checked: boolean, value: string, authorization: string | undefined, owner: boolean, pluginId?: string) {
+    const detail = normalizeDodText(value);
+    const task = taskOf(key);
+    const links = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=?").all(task.id);
+    const available = new Set((await Promise.all(links.map(async ({ thread_id }) => await sessionAvailable(bb, thread_id) ? thread_id : null))).filter((x): x is string => !!x));
+    return store.transaction(() => {
+      const current = taskOf(task.id);
+      let actor = "You";
+      if (!owner) {
+        // The reference is opaque, but its holder is needed to reconstruct the bound role.
+        const digest = createHash("sha256").update(authorization ?? "").digest("hex");
+        const row = db.prepare<[string], { manager: string }>("SELECT manager FROM session_role_grants WHERE digest=?").get(digest);
+        const role = row ? holderRole(current.projectId, current.id, row.manager) : "";
+        const holder = consumeGrant(db, authorization, current.projectId, request(current.id, id, checked, detail, role), undefined,
+          who => roleAuthority(current.projectId, current.id, who, available) ? null : "Authorization holder is no longer an authorized available session");
+        actor = `@thread:${holder}`;
+      }
+      return setDodChecked(db, store.tasks, current.id, id, checked, detail, actor, pluginId);
+    });
+  }
   function setting(projectId: string, enabled: boolean, authorization: string | undefined) {
     return store.transaction(() => {
       consumeGrant(db, authorization, projectId, { kind: "dod_setting", projectId, enabled });
       return store.tasks.updateProject(projectId, { dodEnabled: enabled ? "on" : "off" });
     });
   }
-  return { taskOf, authority, change, setting };
+  return { taskOf, authority, change, setting, roleAuthority, holderRole, request, setChecked };
 }
 
 export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
@@ -56,11 +91,12 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
   const db = bb.storage.database();
   const params = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("change"), key: z.string(), change: dodChangeSchema }).strict(),
+    z.object({ kind: z.literal("check"), key: z.string(), id: z.string(), checked: z.boolean(), detail: z.string() }).strict(),
     z.object({ kind: z.literal("setting"), projectId: z.string(), enabled: z.boolean() }).strict(),
   ]);
   bb.agents.registerTool({
     name: "work_board_authorize_dod",
-    description: "Prepare a one-use authorization for a Definition of done edit by the card lead or project manager, or for a project setting change by the manager. Pass the reference to the matching command.",
+    description: "Prepare a one-use authorization for a Definition of done edit, check or uncheck, or a project setting change. For kind check provide key, id, checked and detail (evidence or reason). Pass the reference to the matching command.",
     parameters: params,
     async execute(input, ctx) {
       try {
@@ -74,6 +110,14 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
           return `Authorization ${grant.reference} expires ${grant.expiresAt}`;
         }
         const task = service.taskOf(parsed.key);
+        if (parsed.kind === "check") {
+          const available = new Set<string>();
+          if (await sessionAvailable(bb, caller)) available.add(caller);
+          if (!service.roleAuthority(task.projectId, task.id, caller, available)) throw new Error("Only an authorized current card session or manager may authorize this change");
+          const detail = normalizeDodText(parsed.detail);
+          const grant = issueGrant(db, caller, task.projectId, service.request(task.id, parsed.id, parsed.checked, detail, service.holderRole(task.projectId, task.id, caller)));
+          return `Authorization ${grant.reference} expires ${grant.expiresAt}`;
+        }
         const lead = activeLeadOf(db, task.id);
         const confirmed = lead === caller && await sessionAvailable(bb, caller) ? caller : null;
         if (!service.authority(task.projectId, task.id, caller, confirmed)) throw new Error("Only the project manager or available current lead may authorize this change");
