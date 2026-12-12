@@ -697,7 +697,7 @@ function PlanningBlock({ project, updater }: { project: Project; updater: Projec
             hint="Agents label edits to approved plans." />
           {project.planFreeze === "on" ? (
             <LimitInputRow key={`${project.id}:${project.maxPlanIterations}`} label="Max plan iterations"
-              hint="Saved versions after first approval count, including earlier edits." placeholder="No limit" max={100}
+              hint="Saved versions count from the first version." placeholder="No limit" max={100}
               value={project.maxPlanIterations ?? null} busy={busy} save={(maxPlanIterations) => update({ maxPlanIterations })} />
           ) : null}
           <SwitchRow label="Overview" checked={project.overview === "on"} disabled={busy}

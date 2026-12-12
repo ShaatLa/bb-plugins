@@ -33,7 +33,7 @@ function setup() {
   const task = store.tasks.createTask({ projectId: project.id, title: "Work" });
   const call = (method: string, input: unknown) => harness.callRpc(method, input) as Promise<any>;
   const write = (baseVersion: number, body: string, author = agent) =>
-    call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion, author, summary: "Plan", body, ...(baseVersion > 1 ? { editKind: "defect" } : {}) });
+    call("saveTaskPlan", { taskId: task.id, op: "replace", baseVersion, author, summary: "Plan", body, ...(baseVersion > 0 ? { editKind: "defect" } : {}) });
   const approve = () => call("setTaskPlanState", { taskId: task.id, state: "approved", author: owner });
   const holds = () => call("getPlanIterationHolds", { projectId: project.id });
   const questions = async () => ((await call("listQuestions", { taskId: task.id })) as { questions: TaskQuestion[] }).questions;
@@ -45,10 +45,10 @@ async function exhaust(f: ReturnType<typeof setup>) {
   expect(await f.write(0, "Draft one")).toMatchObject({ ok: true });
   expect(await f.write(1, "Draft two")).toMatchObject({ ok: true });
   expect(await f.approve()).toMatchObject({ plan: { firstApprovedVersion: 2 } });
-  for (const version of [2, 3, 4]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true, plan: { version: version + 1 } });
-  const result = await f.write(5, "Refused");
+  for (const version of [2]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true, plan: { version: version + 1 } });
+  const result = await f.write(3, "Refused");
   expect(result).toMatchObject({ ok: false, error: { code: "plan_iteration_limit" } });
-  expect(result.error.message).toMatch(/3\/3.*owner.*allow additional plan revisions.*split/i);
+  expect(result.error.message).toMatch(/3\/3.*owner.*proceed/i);
 }
 
 it("holds an agent save with one durable decision and grants three more versions on Allow", async () => {
@@ -56,7 +56,7 @@ it("holds an agent save with one durable decision and grants three more versions
   await f.call("updateAttentionManager", { projectId: f.project.id, manager: "thr_manager" });
   await exhaust(f);
   expect(await f.holds()).toEqual({ holds: [{ taskId: f.task.id, used: 3, limit: 3 }] });
-  await f.write(5, "Still refused");
+  await f.write(3, "Still refused");
   expect(await f.questions()).toHaveLength(1);
   const question = (await f.questions())[0]!;
   const input = { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] };
@@ -81,8 +81,8 @@ it("holds an agent save with one durable decision and grants three more versions
   const sends = f.harness.sdk.callsTo("threads.send") as Array<[{ threadId: string; input: Array<{ text: string }> }]>;
   expect(sends.filter(([request]) => request.input.some(block => block.text.includes("work-board-plan-iteration:"))))
     .toMatchObject([[{ threadId: "thr_manager" }]]);
-  for (const version of [5, 6, 7]) expect(await f.write(version, `Narrowed edit ${version}`)).toMatchObject({ ok: true });
-  expect(await f.write(8, "Beyond the grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  for (const version of [3, 4, 5]) expect(await f.write(version, `Narrowed edit ${version}`)).toMatchObject({ ok: true });
+  expect(await f.write(6, "Beyond the grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   expect(await f.questions()).toHaveLength(2);
   expect(captureProject(f.bb, f.store, f.project.id).records[0]!.questions).toEqual([]);
 });
@@ -94,7 +94,7 @@ it("commits just one of two different choices against the same revision", async 
   const results = await Promise.allSettled(question.options.map(option => f.call("answerQuestion", {
     questionId: question.id, revision: question.revision, selectedOptionIds: [option.id],
   })));
-  expect(results.map(({ status }) => status).sort()).toEqual(["fulfilled", "rejected"]);
+  expect(results.filter(({ status }) => status === "fulfilled")).toHaveLength(1);
   expect((await f.questions())[0]!.revision).toBe(question.revision + 1);
   expect(f.noticeRows()).toHaveLength(1);
 });
@@ -118,10 +118,10 @@ it("preserves the sweep-facing CLI fields and sends each change to the current m
   const instant = Date.parse(original.updatedAt);
   const clock = vi.spyOn(Date, "now").mockReturnValue(instant);
   const first = (await answer(cut, 1)).question as TaskQuestion;
-  expect(await f.write(5, "Use one granted version")).toMatchObject({ ok: true });
+  expect(await f.write(3, "Use one granted version")).toMatchObject({ ok: true });
   const second = (await answer(split, 2)).question as TaskQuestion;
   expect(await f.holds()).toEqual({ holds: [{ taskId: f.task.id, used: 4, limit: 3 }] });
-  expect(await f.write(6, "Refused while splitting")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  expect(await f.write(4, "Refused while splitting")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   await expect(answer(cut, 2)).rejects.toThrow(/changed; reload/);
   expect((await answer(split, 2)).commentId).toBeNull();
   clock.mockRestore();
@@ -156,8 +156,8 @@ it("preserves the sweep-facing CLI fields and sends each change to the current m
   expect(notices.map(([recipient]) => recipient)).toEqual(["thr_manager", "thr_manager", "thr_successor"]);
   expect(new Set(notices.map(([, marker]) => marker)).size).toBe(3);
   expect(f.store.tasks.listComments(f.task.id).filter(comment => comment.authorName === "Owner app")).toHaveLength(3);
-  for (const version of [6, 7, 8]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true });
-  expect(await f.write(9, "Beyond the renewed grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  for (const version of [4, 5, 6]) expect(await f.write(version, `Edit ${version}`)).toMatchObject({ ok: true });
+  expect(await f.write(7, "Beyond the renewed grant")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   expect(await f.questions()).toHaveLength(2);
   await expect(answer(split, third.revision)).rejects.toThrow(/changed; reload/);
 });
@@ -220,7 +220,7 @@ it("keeps a legacy direct grant and its withdrawn question in CLI history", asyn
     ...stripHydrated(old), revision: 2, withdrawnAt, withdrawnBy: "Owner app", withdrawReason: "Direct grant before upgrade.",
   }), old.id);
   expect(await f.call("getPlanIterationDecision", { taskId: f.task.id })).toMatchObject({ decision: { choice: "grant", allowance: 5 } });
-  expect(await f.write(5, "Use the old grant")).toMatchObject({ ok: true });
+  expect(await f.write(3, "Use the old grant")).toMatchObject({ ok: true });
   await expect(f.call("answerQuestion", { questionId: old.id, revision: 2, selectedOptionIds: [old.options[0]!.id] })).rejects.toThrow(/changed; reload/);
   const result = await f.harness.runCli(["question", "list", f.task.key, "--json"]);
   expect(JSON.parse(result.stdout).questions[0]).toMatchObject({ id: old.id, withdrawnAt, revision: 2, answeredBy: null, answerText: null, selectedOptionIds: [] });
@@ -233,8 +233,8 @@ it("opens a new decision when a raised limit is used after Split and does not ob
   const old = (await f.questions())[0]!;
   await f.call("answerQuestion", { questionId: old.id, revision: 1, selectedOptionIds: [old.options[1]!.id] });
   await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 4 });
-  expect(await f.write(5, "Use the higher limit")).toMatchObject({ ok: true });
-  expect(await f.write(6, "Held at the new limit")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  expect(await f.write(3, "Use the higher limit")).toMatchObject({ ok: true });
+  expect(await f.write(4, "Held at the new limit")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   expect(await f.questions()).toHaveLength(2);
   expect(f.noticeRows()).toHaveLength(2);
   await f.call("updateTask", { taskId: f.task.id, status: "canceled", agentThreadId: agent.threadId });
@@ -268,7 +268,7 @@ it("migrates the legacy delivery row with its receipt fields and lets the same q
   await f.call("answerQuestion", { questionId: question.id, revision: 1, selectedOptionIds: [question.options[0]!.id] });
   await vi.waitFor(() => expect(f.noticeRows()).toEqual([{ decision: "cut", state: "on_card" }]));
   const columns = "notice_id,project_id,task_id,task_key,setter,state,attempts,recipient,attempted_at,next_at,cursor,last_error,decision,created_at";
-  const oldMigration = MIGRATIONS[MIGRATIONS.length - 6] as string;
+  const oldMigration = MIGRATIONS[MIGRATIONS.length - 9] as string;
   f.db.exec(`
     ALTER TABLE plan_iteration_notices RENAME TO plan_iteration_notices_test;
     ${oldMigration.slice(oldMigration.indexOf("CREATE TABLE plan_iteration_notices ("))}
@@ -279,7 +279,7 @@ it("migrates the legacy delivery row with its receipt fields and lets the same q
     attempted_at='2026-01-01T10:00:00.000Z', next_at='9999-12-31T00:00:00.000Z', cursor='{}', last_error='unconfirmed'`).run();
   const saved = () => f.db.prepare(`SELECT ${columns} FROM plan_iteration_notices ORDER BY rowid`).all();
   const before = saved();
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 2);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 5);
   initializeTasksSchema(f.db);
   expect(saved()).toEqual(before);
   await f.call("answerQuestion", { questionId: question.id, revision: 2, selectedOptionIds: [question.options[1]!.id] });
@@ -291,7 +291,7 @@ it("migrates freeze-on projects without a cap and freeze-off projects with a sto
   const f = setup();
   const off = f.store.tasks.createProject({ prefix: "OFF", name: "Other", color: "blue" });
   f.db.exec("DROP TABLE plan_iteration_notices; DROP TABLE plan_iteration_holds; ALTER TABLE projects DROP COLUMN overview; ALTER TABLE projects DROP COLUMN max_plan_iterations;");
-  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(MIGRATIONS.length - 5, MIGRATIONS.length - 2);
+  f.db.prepare("DELETE FROM schema_version WHERE version IN (?,?)").run(MIGRATIONS.length - 8, MIGRATIONS.length - 5);
   initializeTasksSchema(f.db);
   expect(f.store.tasks.getProject(f.project.id)).toMatchObject({ planFreeze: "on", overview: "on", maxPlanIterations: null });
   expect(f.store.tasks.getProject(off.id)).toMatchObject({ planFreeze: "off", overview: "off", maxPlanIterations: 3 });
@@ -301,7 +301,7 @@ it.each(["en", "ru"] as const)("shows real used and limit counts, explains both 
   const f = setup();
   const projectId = f.project.id;
   await f.call("config.set", { projectId, key: "ownerLanguage", value: language });
-  await f.call("updateProject", { projectId, maxPlanIterations: 6 });
+  await f.call("updateProject", { projectId, maxPlanIterations: 7 });
   expect(await f.write(0, "Draft one")).toMatchObject({ ok: true });
   expect(await f.write(1, "Draft two")).toMatchObject({ ok: true });
   expect(await f.approve()).toMatchObject({ plan: { firstApprovedVersion: 2 } });
@@ -309,7 +309,7 @@ it.each(["en", "ru"] as const)("shows real used and limit counts, explains both 
   await f.call("updateProject", { projectId, maxPlanIterations: 3 });
   expect(await f.write(7, "Over the lowered limit")).toMatchObject({ error: { code: "plan_iteration_limit" } });
   const question = (await f.questions())[0]!;
-  expect(question.prompt).toContain(language === "ru" ? "использовано 5 из 3" : "5 of 3 revisions used");
+  expect(question.prompt).toContain(language === "ru" ? "использовано 7 из 3" : "7 of 3 revisions used");
   expect(question.options[0]?.label).toMatch(language === "ru" ? /^Разрешить ещё 3 правки плана: пауза снимется$/ : /^Allow 3 more plan revisions: lift the hold$/);
   expect(question.prompt).toContain(language === "ru" ? "Разрешить дополнительные правки плана или разбить карточку?" : "Allow additional plan revisions or split the card?");
   expect(question.prompt).not.toMatch(/крупно|too large|Сократить|Cut the scope/);
@@ -349,7 +349,7 @@ it("refreshes the same pending question on language, limit and plan changes and 
   await expect(f.call("answerQuestion", answer)).rejects.toThrow(/changed; reload/);
   await f.call("updateProject", { projectId, maxPlanIterations: 2 });
   expect((await f.questions())[0]!.prompt).toContain("3 из 2");
-  await f.write(5, "Owner edit", owner);
+  await f.write(3, "Owner edit", owner);
   const current = (await f.questions())[0]!;
   expect(current.prompt).toContain("4 из 2");
   await f.call("answerQuestion", { ...answer, revision: current.revision });
@@ -365,10 +365,11 @@ it("upgrades the pending question in a pre-language database once", async () => 
   await exhaust(f);
   const original = (await f.questions())[0]!;
   const legacy = { ...stripHydrated(original), prompt: "The plan iteration limit was reached. Cut the scope or split the card?",
-    options: original.options.map(({ id }, index) => ({ id, label: index === 0 ? "Cut scope" : "Split card" })) };
+    options: original.options.slice(0, 2).map(({ id }, index) => ({ id, label: index === 0 ? "Cut scope" : "Split card" })) };
   f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(legacy), legacy.id);
+  f.db.prepare("UPDATE plan_iteration_holds SET reduce_option_id=NULL,cancel_option_id=NULL WHERE question_id=?").run(legacy.id);
   f.db.exec("ALTER TABLE projects DROP COLUMN owner_language");
-  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 3);
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 6);
   const holds = f.db.prepare("SELECT * FROM plan_iteration_holds").all();
   initializeTasksSchema(f.db);
   const upgraded = (await f.questions())[0]!;
@@ -417,7 +418,190 @@ it.each(["ru", "en"] as const)("describes the grant, keeps the option ids and pa
     expect(copy.options[1]!.label).toMatch(language === "ru" ? /^Разбить карточку/ : /^Split the card/);
   }
   const comment = iterationDecisionCopy(language, "cut", 3, 6);
-  expect(comment).toBe(language === "ru" ? "Предел правок: разрешено внести ещё 3 правки (до 6 после первого одобрения)."
-    : "Plan iteration limit: allowed 3 more plan versions (up to 6 after first approval).");
+  expect(comment).toBe(language === "ru" ? "Предел правок: разрешено внести ещё 3 правки (до 6 с первой версии)."
+    : "Plan iteration limit: allowed 3 more plan versions (up to 6 since the first version).");
   expect(iterationDecisionCopy(language, "split", 3, null)).toBe(language === "ru" ? "Предел правок: разбить карточку." : "Plan iteration limit: split the card.");
+});
+
+it.each([false, true])("counts from v1 with approval=%s and leaves human writes unrestricted", async approved => {
+  const f = setup();
+  expect(await f.write(0, "One")).toMatchObject({ ok: true });
+  if (approved) await f.approve();
+  expect(await f.write(1, "Two")).toMatchObject({ ok: true });
+  expect(await f.write(2, "Three")).toMatchObject({ ok: true });
+  expect(await f.write(3, "Four")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const waiting = await f.call("listTasks", { projectId: f.project.id, waitingOnOwner: true });
+  expect(waiting.tasks.map((t: { id: string }) => t.id)).toContain(f.task.id);
+  expect(await f.write(3, "Human four", owner)).toMatchObject({ ok: true });
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: null });
+  expect(await f.write(4, "Five")).toMatchObject({ ok: true });
+});
+
+it("reduces once after a grant, tells the lead, and opens a fresh limit without reduction", async () => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, ownerLanguage: "ru" });
+  f.db.prepare("INSERT INTO task_threads (id, task_id, thread_id, preset_name, title, live_status, role, historical_lead, attached_at, updated_at) VALUES ('link_example', ?, ?, 'test', 'Lead', 'idle', 'lead', 0, ?, ?)").run(f.task.id, "thr_lead", new Date().toISOString(), new Date().toISOString());
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Refused");
+  const q = (await f.questions())[0]!;
+  expect(q.options.map(o => o.label)).toEqual(expect.arrayContaining(["Режем: оставить минимум", "Не делаем: закрыть карточку"]));
+  await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[0]!.id] });
+  await f.write(3, "Granted version");
+  const grant = (await f.questions())[0]!;
+  const reduce = grant.options[2]!.id;
+  const answer = { questionId: q.id, revision: grant.revision, selectedOptionIds: [reduce] };
+  await f.call("answerQuestion", answer);
+  expect((await f.call("answerQuestion", answer)).commentId).toBeNull();
+  await expect(f.call("answerQuestion", { ...answer, revision: grant.revision + 1, selectedOptionIds: [q.options[1]!.id] })).rejects.toThrow(/already been applied/);
+  await vi.waitFor(() => expect(f.harness.sdk.callsTo("threads.send").some(([arg]: any) => arg.threadId === "thr_lead" && JSON.stringify(arg.input).includes("reduced plan"))).toBe(true));
+  for (const version of [4, 5, 6]) expect(await f.write(version, `New ${version}`)).toMatchObject({ ok: true });
+  expect(await f.write(7, "Held again")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const next = (await f.questions())[1]!;
+  expect(next.options.map(o => o.label)).not.toContain("Режем: оставить минимум");
+});
+
+it("cancels using the project role and refuses an answer after that role is removed", async () => {
+  const f = setup();
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Refused");
+  const q = (await f.questions())[0]!;
+  const closed = vi.spyOn(f.store.closures, "onClosed");
+  const answer = { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[3]!.id] };
+  await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { canceledStatus: null } });
+  await expect(f.call("answerQuestion", answer)).rejects.toThrow(/canceled status is no longer configured/);
+  await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { canceledStatus: "canceled" } });
+  await f.call("answerQuestion", answer);
+  expect(f.store.tasks.getTask(f.task.id)?.status).toBe("canceled");
+  expect(closed).toHaveBeenCalled();
+  expect(f.store.tasks.listComments(f.task.id).some(c => c.body.includes("do not do the card"))).toBe(true);
+  expect((await f.call("answerQuestion", answer)).commentId).toBeNull();
+});
+
+
+it("keeps the card's status when planning is unavailable and omits cancel when no canceled role exists", async () => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null, canceledStatus: null } });
+  const before = f.store.tasks.getTask(f.task.id)!.status;
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
+  const q = (await f.questions())[0]!;
+  expect(q.options).toHaveLength(3);
+  await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
+  expect(f.store.tasks.getTask(f.task.id)!.status).toBe(before);
+  expect(await f.holds()).toEqual({ holds: [] });
+});
+
+
+it("opens a question on the next write when an existing draft is already over the cap", async () => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: null });
+  for (const version of [0, 1, 2, 3]) expect(await f.write(version, `Draft ${version}`)).toMatchObject({ ok: true });
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 3 });
+  expect(await f.questions()).toHaveLength(0);
+  expect(await f.write(4, "Held")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  expect(await f.questions()).toHaveLength(1);
+});
+
+it("opens a fresh decision after canceling and reopening a capped card", async () => {
+  const f = setup();
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
+  const first = (await f.questions())[0]!;
+  await f.call("answerQuestion", { questionId: first.id, revision: first.revision, selectedOptionIds: [first.options[3]!.id] });
+  await f.call("updateTask", { taskId: f.task.id, status: "backlog" });
+  expect(await f.write(3, "Retry")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const questions = await f.questions();
+  expect(questions).toHaveLength(2);
+  expect(questions[1]!.id).not.toBe(first.id);
+  expect((await f.holds()).holds).toHaveLength(1);
+});
+
+
+it.each([false, true])("clears the swept owner pause on Cut before another sweep (planning missing=%s)", async missing => {
+  const f = setup();
+  if (missing) await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null } });
+  await f.call("updateTask", { taskId: f.task.id, status: "in_progress" });
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
+  const { setPauseMode } = await import("../pause/store");
+  const { sweepPauseSignals } = await import("../pause/signals");
+  setPauseMode(f.db, f.project.id, "on");
+  await sweepPauseSignals(f.bb);
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
+  expect(f.db.prepare<[string], { applied: number }>("SELECT applied FROM task_pauses WHERE task_id=? AND signal='owner_question'").get(f.task.id)?.applied).toBe(1);
+  const q = (await f.questions())[0]!;
+  await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses.filter((p: {signal: string}) => p.signal === "owner_question")).toHaveLength(0);
+  if (missing) expect(f.store.tasks.getTask(f.task.id)!.status).toBe("in_progress");
+});
+
+
+it("retains the owner pause on Cut while another question is unanswered", async () => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null } });
+  await f.call("updateTask", { taskId: f.task.id, status: "in_progress" });
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
+  const q = (await f.questions())[0]!;
+  await f.call("createQuestion", { taskId: f.task.id, kind: "decision", prompt: "Choose a color?", mode: "single", options: [{ label: "Blue" }, { label: "Red" }] });
+  const { setPauseMode } = await import("../pause/store");
+  const { sweepPauseSignals } = await import("../pause/signals");
+  setPauseMode(f.db, f.project.id, "on"); await sweepPauseSignals(f.bb);
+  await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
+});
+
+it("keeps the Cut pause when resuming requires an occupied project slot", async () => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, workflowPolicy: { planningStatus: null } });
+  await f.call("updateTask", { taskId: f.task.id, status: "in_progress" });
+  f.store.tasks.upsertTaskThread({ taskId: f.task.id, threadId: "thr_paused", presetName: "Attached", title: "Lead", liveStatus: "idle", linkOrigin: "manual" });
+  f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(f.task.id);
+  await f.write(0, "One"); await f.write(1, "Two"); await f.write(2, "Three"); await f.write(3, "Held");
+  const { setPauseMode } = await import("../pause/store");
+  const { sweepPauseSignals } = await import("../pause/signals");
+  f.harness.sdk.stub("threads.list", async ({ threadIds }: { threadIds?: string[] }) => (threadIds ?? []).map(id => ({ ...makeThreadResponse({ id, status: "idle" }), activity: { activeBackgroundAgentCount: 0, activeBackgroundCommandCount: 0, activePlanModeCount: 0, activeWorkflowCount: 0 } })));
+  setPauseMode(f.db, f.project.id, "on"); await sweepPauseSignals(f.bb);
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
+  const holder = f.store.tasks.createTask({ projectId: f.project.id, title: "Holder", status: "in_progress" });
+  f.store.tasks.upsertTaskThread({ taskId: holder.id, threadId: "thr_holder", presetName: "Attached", title: "Lead", liveStatus: "idle", linkOrigin: "manual" });
+  f.db.prepare("UPDATE task_threads SET role='lead' WHERE task_id=?").run(holder.id);
+  f.db.prepare("INSERT INTO project_active_card_limits(project_id,card_limit,revision,updated_at) VALUES (?,1,1,?)").run(f.project.id, new Date().toISOString());
+  const { computeOccupancy } = await import("../active-limit/occupancy");
+  expect(computeOccupancy(f.db, f.project.id).holders.map(h => h.taskId)).toContain(holder.id);
+  const q = (await f.questions())[0]!;
+  await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[2]!.id] });
+  expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toEqual(expect.arrayContaining([expect.objectContaining({ signal: "owner_question" })]));
+});
+
+it.each(["pending", "inactive", "split", "grant"] as const)("retires legacy %s without creating a question during migration", async state => {
+  const f = setup();
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: null, ownerLanguage: "ru" });
+  await f.write(0, "One"); await f.write(1, "Two"); await f.approve();
+  for (const v of [2, 3, 4]) await f.write(v, `Edit ${v}`);
+  await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 3 });
+  await f.write(5, "Held");
+  const q = (await f.questions())[0]!;
+  if (state === "split" || state === "grant") await f.call("answerQuestion", { questionId: q.id, revision: q.revision, selectedOptionIds: [q.options[state === "split" ? 1 : 0]!.id] });
+  let stored = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload);
+  stored.options = stored.options.slice(0, 2);
+  f.db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(stored), q.id);
+  f.db.prepare("UPDATE plan_iteration_holds SET reduce_option_id=NULL,cancel_option_id=NULL,legacy_dormant=? WHERE question_id=?").run(state === "inactive" ? 1 : 0,q.id);
+  if (state === "inactive") { await f.call("updateProject", { projectId: f.project.id, maxPlanIterations: 4 }); stored = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload); }
+  if (state === "pending") { const { startSignalPause } = await import("../pause/store"); f.db.transaction(() => startSignalPause(f.db, f.task.id, "owner_question", "system", "waiting", true))(); }
+  f.db.exec("DROP TABLE plan_iteration_retirements; ALTER TABLE plan_iteration_holds DROP COLUMN retired");
+  f.db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length);
+  initializeTasksSchema(f.db);
+  const migrated = JSON.parse(f.db.prepare<[string], {payload: string}>("SELECT payload FROM task_questions WHERE id=?").get(q.id)!.payload);
+  expect(f.db.prepare("SELECT retired FROM plan_iteration_holds WHERE question_id=?").get(q.id)).toEqual({retired: 1});
+  if (state === "pending" || state === "inactive") {
+    expect(f.db.prepare("SELECT state FROM plan_iteration_notices WHERE hold_id=(SELECT id FROM plan_iteration_holds WHERE question_id=?)").get(q.id)).toEqual({ state: "canceled" });
+    expect(migrated).toMatchObject({ withdrawnBy: "Work Board", revision: stored.revision + 1, withdrawReason: "Правило подсчёта версий плана изменилось." });
+    expect(migrated.history).toHaveLength(stored.history.length + 1);
+  } else expect(migrated).toEqual(stored);
+  expect(f.db.prepare("SELECT count(*) AS n FROM task_questions WHERE task_id=?").get(f.task.id)).toEqual({ n: 1 });
+  expect((await f.holds()).holds).toEqual([]);
+  await expect(f.call("answerQuestion", { questionId: q.id, revision: migrated.revision, selectedOptionIds: [q.options[0]!.id] })).rejects.toThrow(/retired/);
+  const { createStructuredStore } = await import("../structured/store");
+  createStructuredStore(f.bb, f.store).reconcileRetirements();
+  if (state === "pending") expect((await f.call("listPauses", { taskId: f.task.id })).pauses).toHaveLength(0);
+  expect(f.db.prepare("SELECT count(*) AS n FROM plan_iteration_retirements").get()).toEqual({ n: 0 });
+  expect(await f.write(5, "Next held")).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  const questions = await f.questions();
+  expect(questions).toHaveLength(2);
+  expect(questions[1]!.options).toHaveLength(4);
 });

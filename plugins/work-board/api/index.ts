@@ -2191,5 +2191,7 @@ export function registerTasksApi(
 ): void {
   // Staffing registers this method with the verified RPC caller context.
   const { activateStaffingV2: _activation, ...domainContract } = tasksRpcContract;
-  bb.rpc.register(domainContract, registerHandlers(bb, store));
+  const structured = createStructuredStore(bb, store);
+  structured.reconcileRetirements();
+  bb.rpc.register(domainContract, registerHandlers(bb, store, structured));
 }

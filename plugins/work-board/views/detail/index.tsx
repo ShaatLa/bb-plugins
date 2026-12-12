@@ -803,6 +803,7 @@ function TaskDetail({
               checkReadiness={project?.checkReadiness === "on"}
               query={questions}
               iteration={iteration.data}
+              iterationError={iteration.error}
               onIterationChanged={iteration.refresh}
               adding={addingQuestion === task.id}
               onAddingChange={(adding) =>

@@ -5,7 +5,8 @@ import { createUlid } from "../db/store";
 import { createOnceNotices, type NoticeRow } from "../notices/once";
 import { questionSchema, type TaskQuestion } from "../shared/contract";
 import { questionSnapshot } from "../shared/questions";
-import { isClosedStatus } from "../shared/workflow-policy";
+import { resolveRoles } from "../shared/status-roles";
+import { isClosedStatus, planningStatusOf } from "../shared/workflow-policy";
 import { managerOf } from "../queue/store";
 import { taskPlanMarkdownLink } from "../shared/task-link";
 
@@ -15,6 +16,7 @@ type Plan = { version: number; first_approved_version: number | null };
 type Hold = {
   id: string; project_id: string; task_id: string; first_approved_version: number; blocked_version: number;
   plan_limit: number; question_id: string; cut_option_id: string; split_option_id: string;
+  retired: number; origin_version: number; reduce_option_id: string | null; cancel_option_id: string | null; terminal_outcome: string | null; reset_version: number | null;
   choice: "cut" | "split" | "grant" | "withdrawn" | null; allowance: number | null;
 };
 
@@ -24,22 +26,20 @@ export function iterationQuestion(db: Database, questionId: string): Hold | unde
   return db.prepare<[string], Hold>("SELECT * FROM plan_iteration_holds WHERE question_id=?").get(questionId);
 }
 
-function latestHold(db: Database, task: Task, plan: Plan) {
-  return db.prepare<[string, string, number | null, number], Hold>(
-    "SELECT * FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND first_approved_version=? AND blocked_version<=? ORDER BY rowid DESC LIMIT 1",
-  ).get(task.id, task.projectId, plan.first_approved_version, plan.version);
-}
-
 function budget(db: Database, tasks: TasksStore, task: Task, plan: Plan) {
   const project = tasks.getProject(task.projectId);
   const ceiling = project?.maxPlanIterations;
   if (!project || project.planning === "off" || project.planFreeze !== "on" || ceiling == null ||
-      plan.first_approved_version == null || task.archivedAt || isClosedStatus(project, task.status)) return null;
-  const hold = latestHold(db, task, plan);
+      task.archivedAt || isClosedStatus(project, task.status)) return null;
+  const reset = db.prepare<[string], { version: number | null }>("SELECT MAX(reset_version) AS version FROM plan_iteration_holds WHERE task_id=? AND terminal_outcome='reduce'").get(task.id)?.version;
+  const origin = reset ?? 0;
+  const hold = db.prepare<[string, string, number, number], Hold>(
+    "SELECT * FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=? ORDER BY rowid DESC LIMIT 1",
+  ).get(task.id, task.projectId, origin, plan.version);
   const allowance = db.prepare<[string, string, number, number], { value: number | null }>(
-    "SELECT MAX(allowance) AS value FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND first_approved_version=? AND blocked_version<=?",
-  ).get(task.id, task.projectId, plan.first_approved_version, plan.version)?.value ?? 0;
-  return { language: project.ownerLanguage ?? ("en" as const), ceiling, hold, used: plan.version - plan.first_approved_version, limit: Math.max(ceiling, allowance) };
+    "SELECT MAX(allowance) AS value FROM plan_iteration_holds WHERE task_id=? AND project_id=? AND retired=0 AND origin_version=? AND blocked_version<=?",
+  ).get(task.id, task.projectId, origin, plan.version)?.value ?? 0;
+  return { language: project.ownerLanguage ?? ("en" as const), ceiling, hold, used: plan.version - origin, limit: Math.max(ceiling, allowance), origin, reduced: reset != null, canCancel: resolveRoles(project).canceled !== null };
 }
 
 const readPlan = (db: Database, taskId: string) =>
@@ -54,7 +54,7 @@ function currentDecision(db: Database, tasks: TasksStore, taskId: string) {
 
 function active(db: Database, tasks: TasksStore, taskId: string) {
   const current = currentDecision(db, tasks, taskId);
-  return current && current.used >= current.limit ? current : null;
+  return current && !current.hold.terminal_outcome && current.used >= current.limit ? current : null;
 }
 
 export function planIterationDecision(db: Database, tasks: TasksStore, taskId: string) {
@@ -62,7 +62,7 @@ export function planIterationDecision(db: Database, tasks: TasksStore, taskId: s
     "SELECT question_id FROM plan_iteration_holds WHERE task_id=?",
   ).all(taskId).map(row => row.question_id);
   const current = questionIds.length ? currentDecision(db, tasks, taskId) : null;
-  if (!current || current.hold.choice === "withdrawn" || (current.hold.choice === null && current.used < current.limit)) {
+  if (!current || current.hold.terminal_outcome || current.hold.choice === "withdrawn" || (current.hold.choice === null && current.used < current.limit)) {
     return { questionIds, decision: null };
   }
   return { questionIds, decision: {
@@ -89,10 +89,11 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
   const earlier = current.hold;
   const newBudgetUsed = earlier && plan.version > earlier.blocked_version &&
     (earlier.allowance !== null || current.limit > earlier.plan_limit);
-  if (!earlier || newBudgetUsed) {
+  if (!earlier || earlier.terminal_outcome === "cancel" || newBudgetUsed) {
     const id = createUlid(), questionId = createUlid(), cut = createUlid(), split = createUlid();
+    const reduce = current.reduced ? null : createUlid(), cancel = current.canCancel ? createUlid() : null;
     const now = new Date().toISOString();
-    if (earlier?.choice === null) {
+    if (earlier?.choice === null && !earlier.terminal_outcome) {
       const previous = readQuestion(db, earlier.question_id);
       writeQuestion(db, questionSchema.parse({
         ...previous, withdrawnAt: now, withdrawnBy: "Work Board", withdrawReason: current.language === "ru" ? "Достигнут новый предел правок." : "A later plan iteration limit was reached.",
@@ -103,17 +104,17 @@ export function refusePlanIteration(db: Database, tasks: TasksStore, task: Task,
     }
     const question = questionSchema.parse({
       id: questionId, taskId: task.id, kind: "decision", mode: "single",
-      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split }),
+      ...iterationQuestionCopy({ ...current, key: task.key, cutId: cut, splitId: split, reduceId: reduce, cancelId: cancel }),
       selectedOptionIds: [], answeredBy: null, revision: 1, createdAt: now, updatedAt: now,
     });
     db.prepare("INSERT INTO task_questions (id,task_id,payload) VALUES (?,?,?)").run(questionId, task.id, JSON.stringify(question));
     db.prepare(`INSERT INTO plan_iteration_holds
-      (id,task_id,project_id,first_approved_version,blocked_version,plan_limit,question_id,cut_option_id,split_option_id,created_at)
-      VALUES (?,?,?,?,?,?,?,?,?,?)`).run(id, task.id, task.projectId, plan.first_approved_version, plan.version, current.limit, questionId, cut, split, now);
+      (id,task_id,project_id,first_approved_version,blocked_version,plan_limit,question_id,cut_option_id,split_option_id,created_at,origin_version,reduce_option_id,cancel_option_id)
+      VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)`).run(id, task.id, task.projectId, plan.first_approved_version ?? 0, plan.version, current.limit, questionId, cut, split, now, current.origin, reduce, cancel);
     db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,next_at,created_at)
       VALUES (?,?,?,?,?,?,?)`).run(id, id, task.projectId, task.id, task.key, "9999-12-31T00:00:00.000Z", now);
   }
-  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions after first approval). The owner decides whether to allow additional plan revisions or split the card. ${PLAN_MECHANICAL_HINT}`;
+  return `${task.key}: plan iteration limit reached (${current.used}/${current.limit} versions since ${current.origin === 0 ? "the first version" : `v${current.origin}`}). The owner decides how to proceed. ${PLAN_MECHANICAL_HINT}`;
 }
 
 export function projectIterationHolds(db: Database, tasks: TasksStore, projectId: string) {
@@ -128,8 +129,10 @@ export function projectIterationHolds(db: Database, tasks: TasksStore, projectId
 
 export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: Hold, revision: number, option: string) {
   const current = currentDecision(db, tasks, hold.task_id), question = readQuestion(db, hold.question_id);
-  if (option !== hold.cut_option_id && option !== hold.split_option_id) throw new Error("Choose Allow more revisions or Split card");
+  if (hold.retired) throw new Error("This plan iteration decision was retired; it cannot be answered");
+  if (![hold.cut_option_id, hold.split_option_id, hold.reduce_option_id, hold.cancel_option_id].includes(option)) throw new Error("Choose an available plan iteration decision");
   if (question.selectedOptionIds[0] === option && (question.revision === revision || question.revision === revision + 1)) return { question, commentId: null };
+  if (hold.terminal_outcome) throw new Error("This decision has already been applied and cannot be changed");
   if (!current || current.hold.id !== hold.id || current.hold.choice === "grant" || current.hold.choice === "withdrawn" ||
       question.withdrawnAt || question.supersededBy || question.revision !== revision ||
       (current.hold.choice === null && current.used < current.limit)) {
@@ -141,6 +144,29 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
     ...question, selectedOptionIds: [option], answeredBy: "Owner app", revision: revision + 1, updatedAt: now,
     history: [...question.history, questionSnapshot(question)],
   });
+  const terminal = option === hold.reduce_option_id ? "reduce" : option === hold.cancel_option_id ? "cancel" : null;
+  if (terminal) {
+    const task = tasks.getTask(hold.task_id)!;
+    const project = tasks.getProject(task.projectId)!;
+    const status = terminal === "reduce" ? planningStatusOf(project) : resolveRoles(project).canceled;
+    if (terminal === "cancel" && !status) throw new Error("The canceled status is no longer configured; reload the card");
+    const plan = readPlan(db, hold.task_id)!;
+    db.prepare("UPDATE plan_iteration_holds SET terminal_outcome=?, reset_version=? WHERE id=?").run(terminal, terminal === "reduce" ? plan.version : null, hold.id);
+    writeQuestion(db, next);
+    if (status && status !== task.status) tasks.updateTask(task.id, { status, authorName: "Owner app", statusLog: { by: "Owner app", cause: terminal === "reduce" ? "reduce the plan" : "do not do the card" } });
+    if (hold.choice === null) {
+      db.prepare("UPDATE plan_iteration_notices SET next_at=NULL, decision=?, question_revision=? WHERE notice_id=?").run(terminal, next.revision, hold.id);
+    } else {
+      db.prepare(`INSERT INTO plan_iteration_notices (notice_id,hold_id,project_id,task_id,task_key,decision,question_revision,changed_answer,created_at)
+        VALUES (?,?,?,?,?,?,?,1,?)`).run(`${question.id}:${next.revision}`, hold.id, hold.project_id, hold.task_id, task.key, terminal, next.revision, now);
+    }
+    if (terminal === "reduce") {
+      const lead = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=? AND role='lead' AND historical_lead=0 ORDER BY attached_at DESC, id DESC LIMIT 1").get(task.id);
+      db.prepare("INSERT INTO plan_reduction_notices (notice_id,project_id,task_id,task_key,recipient,created_at) VALUES (?,?,?,?,?,?)").run(hold.id, task.projectId, task.id, task.key, lead?.thread_id ?? null, now);
+    }
+    const comment = tasks.createComment({ taskId: task.id, kind: "system", authorName: "Owner app", body: terminal === "reduce" ? "Plan iteration limit: cut the plan to the minimum and revise it." : "Plan iteration limit: do not do the card; canceled." });
+    return { question: next, commentId: comment.id, terminal };
+  }
   const choice = option === hold.cut_option_id ? "cut" : "split";
   const allowance = choice === "cut" ? current.used + current.ceiling : null;
   db.prepare("UPDATE plan_iteration_holds SET choice=?, allowance=? WHERE id=?").run(choice, allowance, hold.id);
@@ -157,13 +183,13 @@ export function answerIterationQuestion(db: Database, tasks: TasksStore, hold: H
   writeQuestion(db, next);
   const comment = tasks.createComment({
     taskId: hold.task_id, kind: "system", authorName: "Owner app",
-    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance),
+    body: iterationDecisionCopy(current.language, choice, current.ceiling, allowance, current.origin),
   });
   return { question: next, commentId: comment.id };
 }
 
 type IterationNotice = NoticeRow & {
-  notice_id: string; hold_id: string; decision: "cut" | "split" | "grant";
+  notice_id: string; hold_id: string; decision: "cut" | "split" | "grant" | "reduce" | "cancel";
   question_revision: number | null; changed_answer: number; additional_versions: number | null;
 };
 
@@ -183,8 +209,16 @@ export const drainIterationNotices = createOnceNotices<IterationNotice>({
     const grant = row.additional_versions === null ? "more plan versions" :
       `${row.additional_versions} more plan ${row.additional_versions === 1 ? "version" : "versions"}`;
     const split = "Split the card and close the original after linking the smaller cards.";
-    const decision = row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
+    const decision = row.decision === "reduce" ? "The owner asked the lead to reduce the plan to the minimum." : row.decision === "cancel" ? "The owner canceled the card without execution." : row.decision === "split" ? (row.changed_answer ? `${split} The grant from the previous answer was withdrawn.` : split) :
       `The owner allowed ${grant}.`;
     return `${row.task_key} · plan iteration decision${row.changed_answer ? " changed" : ""}\n\n${decision}\n\nPlan: ${taskPlanMarkdownLink(row.task_key)}`;
   },
+});
+
+/** The reduced-plan handoff is independent of the manager decision notice. */
+export const drainPlanReductionNotices = createOnceNotices<NoticeRow & { notice_id: string }>({
+  table: "plan_reduction_notices", key: "notice_id", order: "created_at", label: "Plan reduction", direct: true,
+  marker: row => `<!-- work-board-plan-reduction:${row.notice_id} -->`,
+  stale: (db, row) => !db.prepare<[string]>("SELECT 1 FROM tasks WHERE id=? AND archived_at IS NULL").get(row.task_id),
+  text: (_db, row) => `${row.task_key}: the owner requested a reduced plan. Revise it to the minimum and submit it for review.\n\nPlan: ${taskPlanMarkdownLink(row.task_key)}`,
 });

@@ -532,6 +532,7 @@ export function QuestionsSection({
   taskId,
   checkReadiness,
   iteration,
+  iterationError,
   onIterationChanged,
   query,
   adding,
@@ -541,6 +542,7 @@ export function QuestionsSection({
   taskId: string;
   checkReadiness?: boolean;
   iteration?: PlanIterationDecision;
+  iterationError?: string | null;
   onIterationChanged?: () => void;
   query: ReturnType<typeof useTasksQuery<ListedQuestion[]>>;
   adding: boolean;
@@ -607,6 +609,7 @@ export function QuestionsSection({
   );
   /** `compact` shows a check as a read-only card; `form` is the usual answer form it opens on "Change answer". */
   const renderQuestion = (question: ListedQuestion, compact?: (form: ReactNode) => ReactNode) => {
+    if (!iteration && !iterationError && question.kind === "decision") return <div key={question.id} className="text-sm text-muted-foreground"><LinkedText text={question.prompt} /></div>;
     if (iteration?.questionIds.includes(question.id) && !question.withdrawnAt && !question.supersededBy) {
       const current = iteration.decision;
       return <div key={question.id} id={questionAnchor(question.id)}>

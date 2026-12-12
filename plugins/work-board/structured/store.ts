@@ -1,5 +1,5 @@
 import { checkOwnerRequest } from "./owner-answer";
-import { answerIterationQuestion, drainIterationNotices, iterationQuestion } from "../plans/iteration-limit";
+import { answerIterationQuestion, drainIterationNotices, drainPlanReductionNotices, iterationQuestion } from "../plans/iteration-limit";
 import { configuredManager } from "../attention/modes";
 import { delegatedAnswerThread } from "../shared/thread-ref";
 import { receiptGate } from "./check-receipt";
@@ -341,19 +341,47 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       ? `${matches[0].body}${description.trim() ? `\n\n${description}` : ""}`
       : description;
   };
+  // The migration only writes durable data. Complete store-level withdrawal side effects once after startup.
+  const reconcileRetirements = () => {
+  const retiredTasks = store.transaction(() => {
+    const rows = db.prepare<[], {question_id: string; task_id: string; project_id: string}>("SELECT question_id,task_id,project_id FROM plan_iteration_retirements").all();
+    for (const row of rows) {
+      if (store.tasks.getTask(row.task_id)) {
+        const question = getQuestion(row.question_id);
+        syncDecisionLabel(row.task_id);
+        store.tasks.createComment({ taskId: row.task_id, kind: "system", authorName: "Work Board", body: `Question withdrawn by ${question.withdrawnBy}: ${question.prompt} — Reason: ${question.withdrawReason}` });
+      }
+      db.prepare("DELETE FROM plan_iteration_retirements WHERE question_id=?").run(row.question_id);
+    }
+    return rows;
+  });
+  for (const row of retiredTasks) {
+    bb.realtime.publish("tasks:changed", { taskId: row.task_id, projectId: row.project_id });
+    bb.realtime.publish("comments:changed", { taskId: row.task_id });
+  }
+  };
+
   async function answerQuestion(input: AnswerInput, delegation?: { threadId: string; request: string }, peer = false): Promise<Awaited<ReturnType<AnswerHandler>>> {
     const iteration = iterationQuestion(db, input.questionId);
     if (iteration) {
       if (delegation || input.agentAnswer || peer) throw new Error("Only the owner app answers a plan iteration decision");
       const [option] = input.selectedOptionIds;
       if (!option || input.selectedOptionIds.length !== 1 || input.answerText?.trim() || input.attachmentIds?.length) throw new Error("Choose Allow more revisions or Split card");
-      const result = store.transaction(() => answerIterationQuestion(db, store.tasks, iteration, input.revision, option));
+      const closureBefore = store.tasks.closures.currentId(iteration.task_id);
+      const result = store.transaction(() => {
+        const answer = answerIterationQuestion(db, store.tasks, iteration, input.revision, option);
+        if (answer.commentId) syncDecisionLabel(iteration.task_id);
+        return answer;
+      });
       if (result.commentId) {
         changed(result.question.taskId);
         bb.realtime.publish("comments:changed", { taskId: result.question.taskId });
         void drainIterationNotices(bb);
+        if (result.terminal === "reduce") void drainPlanReductionNotices(bb);
+        const closureAfter = store.tasks.closures.currentId(iteration.task_id);
+        if (closureAfter && closureAfter !== closureBefore) await store.closures.onClosed(closureAfter);
       }
-      return { ...result, attachmentIds: [] };
+      return { question: result.question, commentId: result.commentId, attachmentIds: [] };
     }
     if (!delegation && delegatedAnswerThread(input.authorName)) throw new Error("Use the manager's session CLI to answer for the owner");
     const authorName = delegation ? `agent (${delegation.threadId}) for the owner` : input.authorName;
@@ -871,5 +899,5 @@ export function createStructuredStore(bb: BbPluginApi, store: TasksApiStore) {
       return { deleted };
     },
   };
-  return { handlers, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate };
+  return { handlers, answerQuestionFromSession, listQuestions, listQuestionsForProject, listTemplates, applyTemplate, reconcileRetirements };
 }

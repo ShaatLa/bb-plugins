@@ -590,7 +590,8 @@ describe("approved plan freeze", () => {
   });
 
   it("saves a defect fix, returns it to the reviewer as the diff from the approved version and moves approvedVersion on re-approval", async () => {
-    const { ok, run, approved, plan, sentTo, comments } = await setup();
+    const { ok, run, approved, plan, sentTo, comments, harness, projectId } = await setup();
+    await harness.callRpc("updateProject", { projectId, maxPlanIterations: null });
     await approved();
     const saved = await ok(["plan", "edit", "EXA-1", "--section", "Risks", "--body", "## Risks\nA typo fixed.\n", "--base-version", "1", "--summary", "Fix typo", "--kind", "defect"], AUTHOR);
     expect(saved).toContain("EXA-1 plan saved as v2");

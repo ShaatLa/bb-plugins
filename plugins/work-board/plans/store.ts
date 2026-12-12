@@ -385,7 +385,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
     assertNoSecrets(target ?? undefined, "plan target");
     if (current && body === current.body) throw new PlanError("plan_no_change", "No change: the plan already has exactly this content");
 
-    if (frozen && current) {
+    if (by.kind === "agent" && current) {
       const iterationError = refusePlanIteration(db, tasks, task, current);
       if (iterationError) return { iterationError, taskId: task.id };
     }
@@ -420,7 +420,7 @@ export function createPlanStore(db: Database, tasks: TasksStore, recapNotes?: Re
       db.prepare("UPDATE task_plans SET recap_refresh_required = 1 WHERE task_id = ?").run(input.taskId);
     }
     syncPlanDebt(db, input.taskId);
-    if (current?.first_approved_version != null) refreshIterationQuestionCopy(db, { taskId: input.taskId });
+    if (current) refreshIterationQuestionCopy(db, { taskId: input.taskId });
 
     closePendingReview(db, input.taskId, "superseded", by.name);
     const kind = {

@@ -1,6 +1,8 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import { DEFAULT_TASK_STATUSES, taskStatusesSchema } from "../shared/statuses.js";
 import { ensurePlanningStatus, withPlanningStatus, workflowPolicySchema } from "../shared/workflow-policy.js";
+import { questionSchema } from "../shared/contract";
+import { isQuestionOpen, questionSnapshot } from "../shared/questions";
 import type { PlanState } from "../shared/plan";
 import { hasPlanDebt } from "../shared/plan-debt";
 import { refreshIterationQuestionCopy } from "../plans/iteration-question-copy";
@@ -2022,6 +2024,50 @@ export const MIGRATIONS = [
      claimed_at TEXT NOT NULL,
      settled_at TEXT NOT NULL
    );`,
+  (db: PluginDatabase) => {
+    db.exec(`ALTER TABLE plan_iteration_holds ADD COLUMN origin_version INTEGER NOT NULL DEFAULT 0;
+   ALTER TABLE plan_iteration_holds ADD COLUMN reduce_option_id TEXT;
+   ALTER TABLE plan_iteration_holds ADD COLUMN cancel_option_id TEXT;
+   ALTER TABLE plan_iteration_holds ADD COLUMN terminal_outcome TEXT;
+   ALTER TABLE plan_iteration_holds ADD COLUMN reset_version INTEGER;
+   UPDATE plan_iteration_holds SET allowance=first_approved_version+allowance WHERE allowance IS NOT NULL;
+   CREATE TABLE plan_reduction_notices (
+     notice_id TEXT PRIMARY KEY, project_id TEXT NOT NULL, task_id TEXT NOT NULL, task_key TEXT NOT NULL,
+     setter TEXT NOT NULL DEFAULT 'owner', state TEXT NOT NULL DEFAULT 'pending', attempts INTEGER NOT NULL DEFAULT 0,
+     recipient TEXT, attempted_at TEXT, next_at TEXT, cursor TEXT, last_error TEXT, created_at TEXT NOT NULL
+   );`);
+    refreshIterationQuestionCopy(db);
+  },
+  `ALTER TABLE plan_iteration_holds ADD COLUMN legacy_dormant INTEGER NOT NULL DEFAULT 0;
+   UPDATE plan_iteration_holds SET legacy_dormant=1
+   WHERE choice IS NULL AND terminal_outcome IS NULL AND reduce_option_id IS NULL AND cancel_option_id IS NULL
+     AND EXISTS (SELECT 1 FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_plans plan ON plan.task_id=t.id
+       WHERE t.id=plan_iteration_holds.task_id AND t.project_id=plan_iteration_holds.project_id
+         AND p.max_plan_iterations IS NOT NULL AND plan.version >= plan_iteration_holds.blocked_version
+         AND plan.version < MAX(plan_iteration_holds.first_approved_version + p.max_plan_iterations,
+           COALESCE((SELECT MAX(a.allowance) FROM plan_iteration_holds a WHERE a.task_id=t.id AND a.project_id=t.project_id
+             AND a.first_approved_version=plan_iteration_holds.first_approved_version AND a.blocked_version<=plan.version),0)));`,
+  (db: PluginDatabase) => {
+    db.exec(`ALTER TABLE plan_iteration_holds ADD COLUMN retired INTEGER NOT NULL DEFAULT 0;
+      CREATE TABLE plan_iteration_retirements (question_id TEXT PRIMARY KEY, task_id TEXT NOT NULL, project_id TEXT NOT NULL);`);
+    const rows = db.prepare<[], { id: string; task_id: string; project_id: string; question_id: string; payload: string; language: string }>(
+      `SELECT h.id,h.task_id,h.project_id,h.question_id,q.payload,p.owner_language AS language
+       FROM plan_iteration_holds h JOIN task_questions q ON q.id=h.question_id JOIN projects p ON p.id=h.project_id
+       WHERE h.reduce_option_id IS NULL AND h.cancel_option_id IS NULL AND h.reset_version IS NULL AND h.origin_version=0`).all();
+    const mark = db.prepare("UPDATE plan_iteration_holds SET retired=1 WHERE id=?");
+    for (const row of rows) {
+      mark.run(row.id);
+      db.prepare("UPDATE plan_iteration_notices SET state='canceled',next_at=NULL WHERE hold_id=? AND state IN ('pending','failed_on_card','unknown','sending')").run(row.id);
+      const current = questionSchema.parse(JSON.parse(row.payload));
+      if (!isQuestionOpen(current)) continue;
+      const now = new Date(Math.max(Date.now(), Date.parse(current.updatedAt) + 1)).toISOString();
+      const next = questionSchema.parse({ ...current, withdrawnAt: now, withdrawnBy: "Work Board",
+        withdrawReason: row.language === "ru" ? "Правило подсчёта версий плана изменилось." : "The plan version counting rule changed.",
+        revision: current.revision + 1, updatedAt: now, history: [...current.history, questionSnapshot(current)] });
+      db.prepare("UPDATE task_questions SET payload=? WHERE id=?").run(JSON.stringify(next), row.question_id);
+      db.prepare("INSERT OR IGNORE INTO plan_iteration_retirements(question_id,task_id,project_id) VALUES (?,?,?)").run(row.question_id,row.task_id,row.project_id);
+    }
+  },
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

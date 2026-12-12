@@ -77,8 +77,7 @@ it("moves an answered iteration decision into Earlier and opens it from the Plan
   });
   await write(0);
   await rpc.setTaskPlanState!({ taskId: task.id, state: "approved", author: { kind: "person", name: "You", threadId: null } });
-  await write(1);
-  expect(await write(2)).toMatchObject({ error: { code: "plan_iteration_limit" } });
+  expect(await write(1)).toMatchObject({ error: { code: "plan_iteration_limit" } });
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   const link = await slot.findByRole("link", { name: "Waiting for your decision" });
   const questions = await slot.findByRole("region", { name: "Questions" });
@@ -639,8 +638,7 @@ it("orders open questions oldest first and moves an answered check to Earlier wi
   const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
   const newestGroup = await slot.findByRole("group", { name: newest.prompt });
   const section = newestGroup.closest('section[aria-label="Questions"]')!;
-  const groups = [...section.querySelectorAll("fieldset")];
-  expect(groups.map(group => group.getAttribute("aria-label"))).toEqual(["Older open", "Newest check", "Old answer"]);
+  await waitFor(() => expect([...section.querySelectorAll("fieldset")].map(group => group.getAttribute("aria-label"))).toEqual(["Older open", "Newest check", "Old answer"]));
   expect(slot.getByText("Earlier (1)").closest("details")?.open).toBe(false);
   expect(within(newestGroup).getByText("Check")).toBeTruthy();
   expect(within(newestGroup).getByRole("textbox", { name: "Comment (optional)" })).toBeTruthy();
@@ -1131,4 +1129,45 @@ it("names the card at the other end of a check replaced across cards, on both ca
   expect(within(group).getByRole("button", { name: "Save answer" })).toBeTruthy();
   expect(follow.getByText(/Replaces a rejected check on/).textContent).toContain(task.key);
   expect(follow.getByRole("link", { name: task.key }).getAttribute("href")).toBe(`/plugins/work-board/work-board/task/${task.key}`);
+});
+
+it.each([["Cut", 2, null], ["Cancel", 3, null], ["Cut after grant", 2, 0], ["Cancel after split", 3, 1]] as const)(
+  "shows %s as read-only Earlier history", async (_label, terminalIndex, earlierIndex) => {
+    const { task, project, rpc, store } = setup();
+    store.tasks.updateProject(project.id, { planning: "optional", planFreeze: "on", maxPlanIterations: 1 });
+    const author = { kind: "agent", name: "Planner", threadId: "thr_example" };
+    await rpc.saveTaskPlan!({ taskId: task.id, op: "replace", baseVersion: 0, author, summary: "Plan", body: "Plan one" });
+    await rpc.saveTaskPlan!({ taskId: task.id, op: "replace", baseVersion: 1, author, summary: "Plan", body: "Plan two" });
+    let { questions: [question] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] };
+    if (earlierIndex !== null) {
+      await rpc.answerQuestion!({ questionId: question!.id, revision: question!.revision, selectedOptionIds: [question!.options[earlierIndex]!.id] });
+      ({ questions: [question] } = await rpc.listQuestions!({ taskId: task.id }) as { questions: TaskQuestion[] });
+    }
+    await rpc.answerQuestion!({ questionId: question!.id, revision: question!.revision, selectedOptionIds: [question!.options[terminalIndex]!.id] });
+    const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc });
+    const earlier = await slot.findByText("Earlier (1)");
+    fireEvent.click(earlier);
+    const region = within(earlier.closest("details")!);
+    await waitFor(() => {
+      expect(region.queryByRole("button", { name: "Save answer" })).toBeNull();
+      expect(region.queryByRole("button", { name: "Change answer" })).toBeNull();
+      expect(region.getAllByText(question!.options[terminalIndex]!.label).length).toBeGreaterThan(0);
+    });
+  },
+);
+
+it("keeps ordinary decision forms and history usable when iteration lookup fails", async () => {
+  const { task, rpc } = setup();
+  const asked = await rpc.createQuestion!({ taskId: task.id, kind: "decision", prompt: "First choice?", mode: "single", options: [{ label: "Alpha" }, { label: "Beta" }] }) as {question: TaskQuestion};
+  await rpc.answerQuestion!({ questionId: asked.question.id, revision: 1, selectedOptionIds: [asked.question.options[0]!.id], authorName: "You" });
+  await rpc.createQuestion!({ taskId: task.id, kind: "decision", prompt: "Second choice?", mode: "single", options: [{ label: "One" }, { label: "Two" }] });
+  const failing = vi.fn(async () => { throw new Error("iteration unavailable"); });
+  const slot = renderSlot(app.navPanels[0]!, { subPath: `task/${task.key}` }, { rpc: { ...rpc, getPlanIterationDecision: failing } });
+  await waitFor(() => expect(failing).toHaveBeenCalled());
+  const choice = await slot.findByRole("radio", { name: "One" });
+  fireEvent.click(choice);
+  expect(within(choice.closest("fieldset")!.parentElement!).getByRole("button", { name: "Save answer" })).toBeTruthy();
+  const earlier = await slot.findByText("Earlier (1)");
+  fireEvent.click(earlier);
+  expect(within(earlier.closest("details")!).getByText("First choice?")).toBeTruthy();
 });
