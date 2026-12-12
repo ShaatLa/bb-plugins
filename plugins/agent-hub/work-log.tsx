@@ -1,5 +1,5 @@
 import { FullTranscriptContext } from './full-transcript';
-import { useContext, useEffect, useState, type ReactNode } from 'react';
+import { useContext, useEffect, useRef, useState, type ReactNode } from 'react';
 import { ActivityLabelContext } from './robot-loader';
 import { experimental_Icon as Icon, UrlLink, useSdk } from '@get-bb/plugin-sdk/app';
 import { AgentMarkdown } from './inline-vis';
@@ -135,15 +135,14 @@ export function ThreadPlan({ threadId }: { threadId: string }) {
   return todos?.items.length ? <ul aria-label="Agent plan" className="px-6 py-2 text-xs text-muted-foreground">{todos.items.map(item => <li key={item.id} className="flex items-center gap-2 py-0.5"><Icon name={item.status === 'completed' ? 'Check' : item.status === 'in_progress' ? 'CircleDot' : 'Circle'} aria-hidden className="size-3 shrink-0" /><span className={item.status === 'completed' ? 'line-through' : ''}>{item.text}</span><span className="sr-only">{item.status}</span></li>)}</ul> : null;
 }
 
-type Props = { threadId: string; turnId?: string | null; sourceSeqStart?: number | null; sourceSeqEnd?: number | null; startedAt?: number; completedAt?: number | null; answerSeq?: number | null; answer?: string | null; live?: boolean; children?: ReactNode };
-// shortcut: an autonomous turn is timed from mount until expanded; use a shared turn clock when the SDK exposes one without fetching.
+type Props = { threadId: string; turnId?: string | null; activityStartedAt?: number; activityTurnId?: string; activityReady?: boolean; sourceSeqStart?: number | null; sourceSeqEnd?: number | null; startedAt?: number; completedAt?: number | null; answerSeq?: number | null; answer?: string | null; live?: boolean; children?: ReactNode };
 export function WorkLog(props: Props) {
   const [open, setOpen] = useState(false), [mountedAt] = useState(Date.now);
-  const log = useTurnLog(props, open);
+  const log = useTurnLog(props, open), fallback = useLiveStart(props);
   return <div className="flow-root text-sm leading-relaxed">
     {props.children && <div className="float-left mr-2 flex">{props.children}</div>}
     {/* The figure fills the lower part of the robot's 32 px box (head at 9 px, feet at its bottom), so the line centres on the figure, not the box. */}
-    <ElapsedToggle props={props} startedAt={log.startedAt} mountedAt={mountedAt} open={open} onToggle={() => setOpen(!open)} />
+    <ElapsedToggle props={props} startedAt={props.live ? props.activityStartedAt ?? fallback : log.startedAt} mountedAt={mountedAt} open={open} onToggle={() => setOpen(!open)} />
     {open && <LogDetails {...log} threadId={props.threadId} answerSeq={props.answerSeq} answer={props.answer} />}
   </div>;
 }
@@ -151,9 +150,35 @@ function ElapsedToggle({ props, startedAt, mountedAt, open, onToggle }: { props:
   // The words come from the same events as the robot's scene (useAgentActivity), so they change together and cost no request.
   const doing = useContext(ActivityLabelContext), [now, setNow] = useState(Date.now);
   useEffect(() => { if (!props.live) return; const timer = setInterval(() => setNow(Date.now()), 1000); return () => clearInterval(timer); }, [props.live]);
-  const took = duration((props.live ? now : props.completedAt ?? props.startedAt ?? mountedAt) - (props.startedAt ?? startedAt ?? mountedAt));
-  const label = !props.live ? `Worked for ${took}` : doing ? `${doing} · ${took}` : `Working for ${took}`;
+  const start = props.startedAt ?? startedAt;
+  const took = duration((props.live ? now : props.completedAt ?? props.startedAt ?? mountedAt) - (start ?? mountedAt));
+  const label = !props.live ? `Worked for ${took}` : start == null ? doing || "Working…" : doing ? `${doing} · ${took}` : `Working for ${took}`;
   return <button type="button" title={label} className={`flex min-w-0 max-w-full items-center gap-1 overflow-hidden text-left text-xs text-muted-foreground ${props.children ? 'h-8 pt-[9px]' : 'py-1'}`} aria-expanded={open} onClick={onToggle}><span className="min-w-0 truncate">{label}</span><Icon name={open ? 'ChevronDown' : 'ChevronRight'} aria-hidden className="size-3 shrink-0" /></button>
+}
+// The timer has its own one-shot fallback; expanded details keep their independent cache.
+function useLiveStart({ threadId, live, startedAt, activityStartedAt, activityTurnId, activityReady }: Props) {
+  const sdk = useSdk(), [fallback, setFallback] = useState<{ key: string; start?: number }>(), requests = useRef(new Map<string, Promise<number | undefined>>());
+  const key = activityTurnId ?? '';
+  useEffect(() => {
+    if (!live || startedAt != null || activityStartedAt != null || !activityReady) return;
+    let active = true;
+    let request = requests.current.get(key);
+    if (!request) {
+      request = Promise.resolve().then(() => sdk.threads.timeline({ threadId, segmentLimit: '3' })).then(timeline => {
+        const current = timeline.rows.filter(r => 'turnId' in r && r.turnId).at(-1)?.turnId;
+        if (!current || (activityTurnId && current !== activityTurnId)) return undefined;
+        const turn = timeline.rows.find((r): r is Turn => r.kind === 'turn' && r.turnId === current);
+        if (turn && turn.completedAt != null && turn.sourceSeqEnd !== Number.MAX_SAFE_INTEGER) return undefined;
+        const steps = timeline.rows.filter(r => 'turnId' in r && r.turnId === current && r.kind !== 'turn');
+        const start = turn?.startedAt ?? (steps.length ? Math.min(...steps.map(r => r.startedAt ?? Infinity)) : undefined);
+        return start != null && Number.isFinite(start) ? start : undefined;
+      }).catch(() => undefined);
+      requests.current.set(key, request);
+    }
+    void request.then(start => { if (active) setFallback({ key, start }); });
+    return () => { active = false; };
+  }, [sdk, threadId, live, startedAt, activityStartedAt, activityReady, activityTurnId, key]);
+  return fallback?.key === key ? fallback.start : undefined;
 }
 function useTurnLog({ threadId, turnId, sourceSeqStart, sourceSeqEnd, live }: Props, enabled: boolean) {
   const sdk = useSdk(), key = `${threadId}:${turnId ?? 'active'}`;

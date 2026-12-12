@@ -4,6 +4,8 @@ import { act, cleanup, fireEvent, waitFor } from '@testing-library/react';
 import { renderSlot } from '@get-bb/plugin-sdk/testing/app';
 import { WorkLog, ThreadPlan, groupRows, summarize, type Row } from './work-log';
 import { ActivityLabelContext } from './robot-loader';
+import { useAgentActivity } from './activity';
+import { useState } from 'react';
 
 const work = (id: string, workKind = 'command', extra = {}): Row => ({ id, kind: 'work', workKind, threadId: 'thread', turnId: 'turn', sourceSeqStart: 1, sourceSeqEnd: 2, startedAt: 0, createdAt: 0, completedAt: 1000, status: 'completed', command: 'pwd', activityIntents: [], ...extra } as unknown as Row);
 const conversation = (id: string, messageSeq: number): Row => ({ id, kind: 'conversation', role: 'assistant', messageSeq, text: id } as Row);
@@ -53,6 +55,84 @@ it('ticks the live line while collapsed without fetching, in the words of the ro
   const said = renderSlot({ component: () => <ActivityLabelContext.Provider value="Running npm test"><WorkLog threadId="said" startedAt={0} live /></ActivityLabelContext.Provider> }, {}, { sdk: {} } as any);
   expect(said.getByRole('button', { name: /^Running npm test · 1m 13s$/ })).toBeTruthy();
 });
+it('uses top-level start events across turns and ignores nested events without requests on the tick', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(7200000);
+  let events: any[] = [{ type: 'turn/started', scope: { turnId: 'a' }, createdAt: 0, data: {} }];
+  const list = vi.fn(async () => events), timeline = vi.fn(async () => ({ rows: [] }));
+  const Component = () => { const agent = useAgentActivity('event-clock', true, true); return <WorkLog threadId="event-clock" live activityStartedAt={agent.turnStartedAt} activityTurnId={agent.turnId} activityReady={agent.activityReady} />; };
+  const slot = renderSlot({ component: Component }, {}, { sdk: { threads: { events: { list }, timeline } } } as any);
+  expect(slot.getByRole('button', { name: 'Working…' })).toBeTruthy();
+  await act(async () => {});
+  expect(slot.getByRole('button', { name: 'Working for 2h 0m 0s' })).toBeTruthy();
+  await act(async () => { vi.advanceTimersByTime(1000); });
+  expect(list).toHaveBeenCalledOnce(); expect(timeline).not.toHaveBeenCalled();
+  events = [
+    { type: 'turn/completed', scope: { turnId: 'a' }, createdAt: 7200500, data: {} },
+    { type: 'turn/completed', scope: { turnId: 'nested' }, createdAt: 7200400, data: { parentToolCallId: 'tool' } },
+    { type: 'turn/completed', scope: { turnId: 'nested' }, createdAt: 7200300, data: { item: { parentToolCallId: 'tool' } } },
+    { type: 'turn/started', scope: { turnId: 'nested' }, createdAt: 7200000, data: { parentToolCallId: 'tool' } },
+    { type: 'turn/started', scope: { turnId: 'nested' }, createdAt: 7200000, data: { item: { parentToolCallId: 'tool' } } },
+    { type: 'turn/started', scope: { turnId: 'a' }, createdAt: 0, data: {} },
+  ];
+  await act(async () => { vi.advanceTimersByTime(1500); });
+  expect(slot.getByRole('button', { name: /Working for 2h 0m 2s/ })).toBeTruthy();
+  events = [{ type: 'turn/started', scope: { turnId: 'b' }, createdAt: 7202000, data: {} }, ...events];
+  await act(async () => { vi.advanceTimersByTime(2500); });
+  expect(slot.getByRole('button', { name: 'Working for 3s' })).toBeTruthy();
+  expect(timeline).not.toHaveBeenCalled();
+});
+it('uses one timeline fallback when no start event is in the window', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(7200000);
+  const list = vi.fn(async () => []), timeline = vi.fn(async () => ({ rows: [work('live', 'command', { startedAt: 0 })] }));
+  const Component = () => { const agent = useAgentActivity('fallback-clock', true, true); return <WorkLog threadId="fallback-clock" live activityStartedAt={agent.turnStartedAt} activityTurnId={agent.turnId} activityReady={agent.activityReady} />; };
+  const slot = renderSlot({ component: Component }, {}, { sdk: { threads: { events: { list }, timeline } } } as any);
+  await act(async () => {});
+  expect(slot.getByRole('button', { name: 'Working for 2h 0m 0s' })).toBeTruthy();
+  await act(async () => { vi.advanceTimersByTime(5000); });
+  expect(timeline).toHaveBeenCalledOnce();
+});
+it.each(['completed', 'error'])('leaves the timer untimed when fallback is %s', async mode => {
+  const timeline = mode === 'error' ? vi.fn().mockRejectedValue(new Error('Offline')) : vi.fn().mockResolvedValue({ rows: [{ kind: 'turn', turnId: 'old', sourceSeqStart: 1, sourceSeqEnd: 3, startedAt: 0, completedAt: 10 }] });
+  const slot = renderSlot({ component: () => <WorkLog threadId={`fallback-${mode}`} live activityReady /> }, {}, { sdk: { threads: { timeline } } } as any);
+  await act(async () => {});
+  expect(slot.getByRole('button', { name: 'Working…' })).toBeTruthy();
+  expect(timeline).toHaveBeenCalledOnce();
+});
+it('still loads expanded details after the timer fallback fails', async () => {
+  const timeline = vi.fn().mockRejectedValueOnce(new Error('Offline')).mockResolvedValueOnce({ rows: [work('live')] });
+  const details = vi.fn().mockResolvedValue({ rows: [work('live')], olderCursor: null });
+  const slot = renderSlot({ component: () => <WorkLog threadId="fallback-expand" live activityReady /> }, {}, { sdk: { threads: { timeline, timelineTurnSummaryDetails: details }, subscribe: () => () => {} } } as any);
+  await act(async () => {});
+  fireEvent.click(slot.getByRole('button', { name: 'Working…' }));
+  await slot.findByText('Ran 1 command');
+  expect(timeline).toHaveBeenCalledTimes(2);
+});
+it('drops a hidden turn when the new event window contains no start and reads once per new turn', async () => {
+  vi.useFakeTimers(); vi.setSystemTime(7200000);
+  let visible!: (v: boolean) => void, resolve!: (value: any) => void;
+  let events: any[] = [{ type: 'turn/started', scope: { turnId: 'a' }, createdAt: 0, data: {} }];
+  const list = vi.fn(async () => events), timeline = vi.fn(() => new Promise<any>(done => { resolve = done; }));
+  const Component = () => { const [shown, setShown] = useState(true); visible = setShown; const agent = useAgentActivity('hidden-clock', true, shown); return <WorkLog threadId="hidden-clock" live activityStartedAt={agent.turnStartedAt} activityTurnId={agent.turnId} activityReady={agent.activityReady} />; };
+  const slot = renderSlot({ component: Component }, {}, { sdk: { threads: { events: { list }, timeline } } } as any);
+  await act(async () => {}); expect(slot.getByRole('button', { name: 'Working for 2h 0m 0s' })).toBeTruthy();
+  await act(async () => { visible(false); });
+  events = Array.from({ length: 41 }, (_, i) => ({ type: 'item/completed', scope: { turnId: 'b' }, createdAt: 7200000 + i, data: {} })).slice(0, 40);
+  await act(async () => { visible(true); });
+  expect(slot.getByRole('button', { name: 'Working…' })).toBeTruthy();
+  expect(timeline).toHaveBeenCalledOnce();
+  await act(async () => resolve({ rows: [work('new', 'command', { turnId: 'b', startedAt: 7200000 })] }));
+  expect(slot.getByRole('button', { name: 'Working for 0s' })).toBeTruthy();
+  await act(async () => { vi.advanceTimersByTime(7500); });
+  expect(timeline).toHaveBeenCalledOnce();
+  events = [{ type: 'item/completed', scope: { turnId: 'c' }, data: {} }];
+  await act(async () => { vi.advanceTimersByTime(2500); });
+  expect(slot.getByRole('button', { name: 'Working…' })).toBeTruthy();
+  expect(timeline).toHaveBeenCalledTimes(2);
+  await act(async () => resolve({ rows: [work('old', 'command', { turnId: 'b', startedAt: 0 })] }));
+  expect(slot.getByRole('button', { name: 'Working…' })).toBeTruthy();
+  await act(async () => { vi.advanceTimersByTime(5000); });
+  expect(timeline).toHaveBeenCalledTimes(2);
+});
 it('throttles live events, keeps previous rows, and unsubscribes on collapse', async () => {
   vi.useFakeTimers(); vi.setSystemTime(10000);
   const details = vi.fn(async () => ({ rows: [work('a')], olderCursor: null }));
@@ -78,7 +158,7 @@ it('discovers a live turn and uses its range for earlier pages', async () => {
   const details = vi.fn().mockResolvedValueOnce({ rows: [work('new')], olderCursor: 'cursor' }).mockResolvedValueOnce({ rows: [work('old')], olderCursor: null });
   const timeline = vi.fn(async () => ({ rows: [{ kind: 'turn', turnId: 'discovered', sourceSeqStart: 7, sourceSeqEnd: 42, startedAt: 0 }] }));
   const slot = renderSlot({ component: () => <WorkLog threadId="discovery" live /> }, {}, { sdk: { threads: { timeline, timelineTurnSummaryDetails: details }, subscribe: () => () => {} } } as any);
-  expect(timeline).not.toHaveBeenCalled(); fireEvent.click(slot.getByRole('button', { name: /Working for/ }));
+  expect(timeline).not.toHaveBeenCalled(); fireEvent.click(slot.getByRole('button', { name: /Working/ }));
   fireEvent.click(await slot.findByRole('button', { name: 'Earlier' })); await slot.findByText('Ran 2 commands');
   expect(details.mock.calls[1]![0]).toEqual({ threadId: 'discovery', turnId: 'discovered', sourceSeqStart: '7', sourceSeqEnd: '42', beforeCursor: 'cursor', deferContent: 'true' });
 });
@@ -86,7 +166,7 @@ it('reads a running turn from its own steps: it has no turn row yet', async () =
   const details = vi.fn().mockResolvedValue({ rows: [work('live')], olderCursor: null });
   const timeline = vi.fn(async () => ({ rows: [{ kind: 'turn', turnId: 'done-before', sourceSeqStart: 1, sourceSeqEnd: 5, startedAt: 0 }, { kind: 'conversation', turnId: 'running', sourceSeqStart: 9, sourceSeqEnd: 9, startedAt: 100 }, { kind: 'work', turnId: 'running', sourceSeqStart: 10, sourceSeqEnd: 11, startedAt: 200 }] }));
   const slot = renderSlot({ component: () => <WorkLog threadId="running-turn" live /> }, {}, { sdk: { threads: { timeline, timelineTurnSummaryDetails: details }, subscribe: () => () => {} } } as any);
-  fireEvent.click(slot.getByRole('button', { name: /Working for/ }));
+  fireEvent.click(slot.getByRole('button', { name: /Working/ }));
   await waitFor(() => expect(details).toHaveBeenCalled());
   expect((timeline.mock.calls as unknown as [Record<string, unknown>][])[0]![0]).not.toHaveProperty('summaryOnly');
   expect(details.mock.calls[0]![0]).toEqual({ threadId: 'running-turn', turnId: 'running', sourceSeqStart: '9', sourceSeqEnd: String(Number.MAX_SAFE_INTEGER), deferContent: 'true' });

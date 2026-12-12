@@ -1,11 +1,11 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import { useSdk } from '@get-bb/plugin-sdk/app';
 import type { Activity } from './robot-loader';
 
 type Item = { type?: string; command?: string; description?: string; tool?: string; server?: string; path?: string | null; url?: string; queries?: string[]; changes?: { path: string }[]; presentation?: { label: { pending: string }; title?: string } };
-type Row = { type: string; data?: { item?: Item; parentToolCallId?: string | null; status?: string } | null };
+type Row = { type: string; createdAt?: number; scope?: { turnId?: string };  data?: { item?: Item & { parentToolCallId?: string | null };  parentToolCallId?: string | null; status?: string } | null };
 // ended: the turn failed or was stopped, so the agent waits on nothing even while its sub-sessions run.
-export type AgentState = { activity: Activity; label: string; ended?: boolean };
+export type AgentState = { activity: Activity; label: string; ended?: boolean; turnStartedAt?: number; turnId?: string; activityReady?: boolean };
 const name = (path?: string | null) => path?.split('/').pop() ?? '';
 
 const SEARCH = /\b(?:rg|grep|ag|find|fd|locate)\b|search|query|lookup/i, READ = /\b(?:cat|head|tail|less|more|sed -n|bat|jq|ls|tree|wc)\b|read|fetch|get|list|view|show/i;
@@ -96,13 +96,15 @@ const THINKING: AgentState = { activity: 'think', label: 'Thinking' };
 
 /** Polls the open chat's newest events every 2.5 s while its agent works and the page is visible. */
 export function useAgentActivity(threadId: string | undefined, working: boolean, visible: boolean): AgentState {
-  const sdk = useSdk(), [state, setState] = useState<AgentState>(THINKING);
+  const sdk = useSdk(), [state, setState] = useState<AgentState>(THINKING), stateThread = useRef(threadId);
   useEffect(() => {
-    if (!threadId || !working || !visible) return;
+    if (stateThread.current !== threadId) { stateThread.current = threadId; setState(THINKING); }
+    if (!working) { setState(THINKING); return; }
+    if (!threadId || !visible) return;
     let live = true;
-    const read = () => void Promise.resolve().then(() => sdk.threads.events.list({ threadId, order: 'desc', limit: '40' })).then(rows => { if (live) { const next = stateOf(rows as Row[]); setState(old => old.activity === next.activity && old.label === next.label ? old : next); } }).catch(() => {});
+    const read = () => void Promise.resolve().then(() => sdk.threads.events.list({ threadId, order: 'desc', limit: '40' })).then(rows => { if (live) { const events = (rows as Row[]).filter(row => !row.data?.parentToolCallId && !row.data?.item?.parentToolCallId), next = stateOf(rows as Row[]), turnId = events.find(row => row.scope?.turnId)?.scope?.turnId, start = turnId ? events.find(row => row.type === 'turn/started' && row.scope?.turnId === turnId && typeof row.createdAt === 'number') : undefined; setState(old => { const id = turnId ?? old.turnId, result = { ...next, activityReady: true, turnId: id, turnStartedAt: start?.createdAt ?? (id === old.turnId ? old.turnStartedAt : undefined) }; return old.activity === result.activity && old.label === result.label && old.ended === result.ended && old.turnId === result.turnId && old.turnStartedAt === result.turnStartedAt && old.activityReady === result.activityReady ? old : result; }); } }).catch(() => { if (live) setState(old => old.activityReady ? old : { ...old, activityReady: true }); });
     read(); const timer = setInterval(read, 2500);
     return () => { live = false; clearInterval(timer); };
   }, [sdk, threadId, working, visible]);
-  return working ? state : THINKING;
+  return working && stateThread.current === threadId ? state : THINKING;
 }
