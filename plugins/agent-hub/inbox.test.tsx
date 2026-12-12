@@ -21,7 +21,7 @@ function setup(options: { recipients?: typeof one[]; list?: (input: any) => any;
   // Like the server: a queue row is linked while an item of the thread, as the list reads now, still points at it.
   const links = async (input: { threadId: string; ids: string[] }) => { const { items } = await read({ view:'all', threadId:input.threadId, order:'activity', limit:50 }); return { linked: input.ids.filter(id => items.some((item: Item) => item.ownerAnswerQueueId === id)), replying:false }; };
   const slot = renderSlot({ component: Inbox }, options.props ?? {}, { rpc: { recipients: () => ({ recipients: options.recipients ?? [one] }), list, queueRowLinks: links, markRead: () => ({ ok:true }), markThreadRead: () => ({ ok:true }), sendChat: send, ...options.rpc }, sdk: { providers: options.providers, threads: { send, spawn: options.spawn, promptHistory: options.promptHistory, defaultExecutionOptions: options.defaultExecutionOptions, events: options.events, editMessage: options.editMessage, queuedMessages: options.queuedMessages, interactions: options.interactions, context: options.context }, ...(options.plugins ? { plugins: options.plugins } : {}) }, sidebarThreads: options.sidebarThreads } as any);
-  const recipients = within(slot.getByRole('listbox', { name:'Recipients' }));
+  const recipients = within(within(slot.container).getByRole('listbox', { name:'Recipients' }));
   return { slot, recipients, send, list };
 }
 it('shows a renamed thread at once from bb\'s live sidebar title', async () => {
@@ -76,20 +76,20 @@ it('keeps a failed draft and edits made during a pending send', async () => {
   await waitFor(() => expect(send).toHaveBeenCalledOnce());
   await act(async () => { reject(new Error('Offline')); });
   expect(editor.textContent).toBe('First');
-  await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose')).toContain('First'));
+  await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one')).toContain('First'));
   expect(slot.getByRole('alert').textContent).toContain('Delivery uncertain');
 });
-it('saves a draft the moment it gets its first text, so the contact pencil does not wait for a typing pause', async () => {
+it('saves each draft edit immediately so other inboxes see the latest text', async () => {
   const { slot, recipients } = setup(); fireEvent.click(await recipients.findByRole('option'));
   const editor = await slot.findByRole('textbox', { name:'Send message' });
   vi.useFakeTimers();
   try {
     change(editor, { target:{ value:'H' } });
-    expect(localStorage.getItem('bb-plugin-answers:page:compose') ?? '').toContain('"H"');
+    expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one') ?? '').toContain('"H"');
     change(editor, { target:{ value:'He' } });
-    expect(localStorage.getItem('bb-plugin-answers:page:compose') ?? '').not.toContain('"He"');
+    expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one') ?? '').toContain('"He"');
     await act(async () => { await vi.advanceTimersByTimeAsync(300); });
-    expect(localStorage.getItem('bb-plugin-answers:page:compose') ?? '').toContain('"He"');
+    expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one') ?? '').toContain('"He"');
   } finally { vi.useRealTimers(); }
 });
 it('jumps directly to a search result without fetching intermediate pages', async () => {
@@ -109,7 +109,7 @@ it('retains a newer edit after the sent snapshot resolves', async () => {
   const { slot, recipients } = setup({ send: () => new Promise(done => { resolve = done; }) }); fireEvent.click(await recipients.findByRole('option'));
   const editor = await slot.findByRole('textbox', { name:'Send message' }); change(editor, { target:{ value:'First' } }); fireEvent.click(slot.getByRole('button', { name:'Send message' }));
   change(editor, { target:{ value:'Second' } }); await act(async () => { resolve({}); });
-  expect(editor.textContent).toBe('Second'); await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose')).toContain('Second'));
+  expect(editor.textContent).toBe('Second'); await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one')).toContain('Second'));
 });
 it('keeps a send tied to its original thread after switching', async () => {
   let resolve!: (value: object) => void; const two = { ...one, threadId:'thr_two', threadTitle:'Two', preview:'Second preview' };
@@ -802,7 +802,7 @@ it('wraps a contact in bb’s thread menu when bb lists the thread', async () =>
   const menus = await slot.findAllByTestId('bb-thread-actions-context-menu');
   expect(menus.map(menu => menu.getAttribute('data-thread-id'))).toEqual(['thr_one']);
   expect(within(menus[0]!).getByRole('option').textContent).toContain('One');
-  expect(within(slot.getByRole('listbox', { name:'Recipients' })).getAllByRole('option')).toHaveLength(2);
+  expect(within(within(slot.container).getByRole('listbox', { name:'Recipients' })).getAllByRole('option')).toHaveLength(2);
   expect(within(menus[0]!).getByRole('option').querySelector('[data-thread-status-glyph]')).toBeNull();
 });
 it('groups contacts under project headers when the setting is on', async () => {
@@ -1758,7 +1758,7 @@ it('offers Stop only while the chat’s own turn runs, not for its background wo
   first.slot.unmount();
   const second = setup({ sidebarThreads:{ threads:[{ ...idle, status:'active', runtimeStatus:'active', indicator:'runtime' }], projects:[] } });
   fireEvent.click(await second.recipients.findByRole('option'));
-  expect(await second.slot.findByRole('button', { name:'Stop' })).toBeTruthy();
+  expect(await within(second.slot.container).findByRole('button', { name:'Stop' })).toBeTruthy();
 });
 
 it('keeps settled older pages without refetching them on item invalidation', async () => {
@@ -1789,7 +1789,7 @@ it('does not re-render the history cards while typing in the composer or when th
   await act(async () => { await new Promise(done => setTimeout(done, 50)); });
   const settled = cards.renders; expect(settled).toBeGreaterThanOrEqual(3);
   for (const value of ['H', 'He', 'Hel', 'Hell', 'Hello']) change(editor, { target:{ value } });
-  await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose') ?? '').toContain('Hello'));
+  await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_one') ?? '').toContain('Hello'));
   expect(cards.renders).toBe(settled);
 });
 it('polls the queue every 5 s while a row is scheduled, else every 30 s', async () => {
@@ -1848,13 +1848,13 @@ it('marks an open thread read without re-fetching what the server invalidation a
   await act(async () => { await new Promise(resolve => setTimeout(resolve, 20)); });
   expect(list).toHaveBeenCalledTimes(beforeList); expect(recipientsRpc).toHaveBeenCalledTimes(beforeRecipients);
 });
-it('keeps only the 50 most recently edited non-empty drafts', async () => {
+it('does not remove drafts belonging to other threads when an inbox opens', async () => {
   const drafts = Object.fromEntries(Array.from({ length: 55 }, (_, i) => [`thr_${i}`, { text: `Draft ${i}`, files: [] }]));
   localStorage.setItem('bb-plugin-answers:page:compose', JSON.stringify({ ...drafts, thr_empty: { text: '', files: [] } }));
   setup();
-  const saved = JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose') ?? '{}');
-  expect(Object.keys(saved)).toHaveLength(50);
-  expect(saved).toHaveProperty('thr_54'); expect(saved).not.toHaveProperty('thr_4'); expect(saved).not.toHaveProperty('thr_empty');
+  expect(localStorage.getItem('bb-plugin-answers:page:compose')).toBeNull();
+  expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_54')).toContain('Draft 54');
+  expect(localStorage.getItem('bb-plugin-answers:page:compose:thr_4')).toBeNull();
 });
 
 it('groups a waiting question with the steers its turn took into one card', () => {
@@ -2083,7 +2083,7 @@ it.each(['send', 'steer', 'draft', 'schedule'])('keeps model choices per thread 
   }
   await waitFor(() => expect(send).toHaveBeenCalledWith(expect.objectContaining({ permissionMode:'full', model: 'model-chosen', reasoningLevel: 'high', serviceTier: 'priority' })));
   expect(slot.getByRole('button', { name: 'model-chosen' })).toBeTruthy();
-  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose')!).thr_one.execution.model).toBe('model-chosen'));
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose:thr_one')!).draft.execution.model).toBe('model-chosen'));
 });
 it('uses the provider default for a thread without a previous execution', async () => {
   const { slot, recipients, send } = setup({ sidebarThreads: { threads: [{ activity: { workflows: 0, backgroundAgents: 0, backgroundCommands: 0, planMode: false }, id: 'thr_one', title: 'One', providerId: 'provider_example', projectId: 'pr_one', status: 'idle', host: { id: 'host_example' } }], projects: [] }, events: { list: () => Promise.resolve([]) }, providers: { models: () => Promise.resolve({ models: [{ model: 'model-default', isDefault: true, defaultReasoningEffort: 'medium' }] }) } });
@@ -2197,7 +2197,7 @@ it('appends a Markdown quote to the existing thread draft and focuses it', async
   const { slot, body } = await selectPassage(); const editor = slot.getByRole('textbox', { name: 'Send message' });
   change(editor, { target: { value: 'Existing' } }); fireEvent.mouseUp(body);
   fireEvent.click(slot.getByRole('button', { name: 'Add to chat' }));
-  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose')!).thr_one.text).toBe('Existing\n\n> Answer one\n\n'));
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose:thr_one')!).draft.text).toBe('Existing\n\n> Answer one\n\n'));
   expect(document.activeElement).toBe(editor);
 });
 it.each(['collapse', 'Escape'])('dismisses the bar on %s', async mode => {
@@ -3458,7 +3458,7 @@ it('replies to a whole message, replaces and removes the quote, and sends a quot
   fireEvent.click(replies[0]!);
   expect(await slot.findByRole('button', { name:'Remove quote' })).toBeTruthy();
   fireEvent.click(replies[1]!);
-  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose') ?? '{}').thr_one.replyTarget.quote).toBe('Answer one'));
+  await waitFor(() => expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose:thr_one') ?? '{}').draft.replyTarget.quote).toBe('Answer one'));
   fireEvent.click(slot.getByRole('button', { name:'Remove quote' }));
   expect(slot.queryByRole('button', { name:'Remove quote' })).toBeNull();
   fireEvent.click(replies[1]!);
@@ -3719,4 +3719,219 @@ it('cancels deferred restore.current when the reader scrolls during initial mult
     await slot.findByText('Page 2 A');
     expect(tops.get(view)).toBe(965);
   } finally { selectContact(undefined); spies.forEach(spy => spy.mockRestore()); localStorage.removeItem('bb-plugin-answers:page:scroll'); }
+});
+
+it.each([[true, 'Not a question'], [false, 'Won’t reply']])('preserves a draft across two inboxes when closing a question (%s)', async (chatAsked, label) => {
+  const question = { ...base, id:'ans_open', kind:'for_me' as const, status:'open' as const, question:'Choose?', answer:null, answerSeq:null, options:['Yes'], chatAsked };
+  let open = true;
+  localStorage.setItem('bb-plugin-answers:page:compose', JSON.stringify({ thr_one: { text:'', files:[{ type:'localFile', path:'/example.txt', name:'example.txt' }] } }));
+  const options = { recipients:[one, { ...one, threadId:'thr_two', threadTitle:'Two' }], list: (input: any) => ({ items: input.view === 'for_me' ? (open ? [question] : []) : [base], nextCursor:null }), rpc:{ setDismissed: () => { open = false; return { ok:true }; } } };
+  const first = setup(options), second = setup(options);
+  fireEvent.click(await first.recipients.findByRole('option', { name:/One/ }));
+  const editor = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Keep this draft' } });
+  fireEvent.click(await within(second.slot.container).findByRole('button', { name:label }));
+  await second.slot.experimental_invalidateRpc(['answers:items', 'answers:recipients']);
+  await first.slot.experimental_invalidateRpc(['answers:items', 'answers:recipients']);
+  fireEvent.click(first.recipients.getByRole('option', { name:/Two/ }));
+  fireEvent.click(first.recipients.getByRole('option', { name:/One/ }));
+  expect((await within(first.slot.container).findByRole('textbox', { name:'Send message' })).textContent).toBe('Keep this draft');
+  first.slot.unmount();
+  second.slot.unmount();
+  const again = setup(options);
+  fireEvent.click(await again.recipients.findByRole('option', { name:/One/ }));
+  expect((await again.slot.findByRole('textbox', { name:'Send message' })).textContent).toBe('Keep this draft');
+  expect(JSON.parse(localStorage.getItem('bb-plugin-answers:page:compose:thr_one')!).draft.files).toEqual([{ type:'localFile', path:'/example.txt', name:'example.txt' }]);
+});
+
+it('keeps the newest draft when two inboxes edit the same thread', async () => {
+  const first = setup(), second = setup();
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const editor1 = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  const editor2 = await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  change(editor1, { target:{ value:'First edit' } });
+  await waitFor(() => expect(editor2.textContent).toBe('First edit'));
+  change(editor2, { target:{ value:'Newer edit' } });
+  await waitFor(() => expect(editor1.textContent).toBe('Newer edit'));
+  first.slot.unmount(); second.slot.unmount();
+  const again = setup();
+  fireEvent.click(await again.recipients.findByRole('option'));
+  expect((await again.slot.findByRole('textbox', { name:'Send message' })).textContent).toBe('Newer edit');
+});
+
+it('restores a failed send after an unrelated draft event', async () => {
+  let reject!: (e: Error) => void;
+  const first = setup({ send: () => new Promise((_, no) => { reject = no; }) });
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const editor = await first.slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Unsent message' } });
+  fireEvent.click(first.slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(first.send).toHaveBeenCalled());
+  localStorage.setItem('bb-plugin-answers:page:compose', JSON.stringify({ thr_other:{ text:'Other', files:[] } }));
+  window.dispatchEvent(new Event('answers:drafts'));
+  await act(async () => reject(new Error('Offline')));
+  expect(editor.textContent).toBe('Unsent message');
+});
+
+it('does not clear a newer draft when a pending pool add finishes after unmount', async () => {
+  let resolve!: (value: {id:string}) => void;
+  const first = setup({ rpc:{ poolAdd: () => new Promise(done => { resolve = done; }) } }), second = setup();
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const editor1 = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  const editor2 = await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  change(editor1, { target:{ value:'Pool message' } });
+  fireEvent.click(within(first.slot.container).getByRole('button', { name:'More send options' }));
+  fireEvent.click(within(first.slot.container).getByRole('menuitem', { name:'Add to reply pool' }));
+  await waitFor(() => expect(resolve).toBeDefined());
+  first.slot.unmount();
+  change(editor2, { target:{ value:'Newer message' } });
+  await act(async () => resolve({ id:'pool_example' }));
+  expect(editor2.textContent).toBe('Newer message');
+  second.slot.unmount();
+  const again = setup(); fireEvent.click(await again.recipients.findByRole('option'));
+  expect((await again.slot.findByRole('textbox', { name:'Send message' })).textContent).toBe('Newer message');
+});
+
+it('does not replace a newer draft when prompt history resolves late', async () => {
+  let resolve!: (rows: any[]) => void;
+  const first = setup({ promptHistory: () => new Promise(done => { resolve = done; }) }), second = setup();
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const editor1 = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  const editor2 = await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  editor1.focus(); fireEvent.keyDown(editor1, { key:'ArrowUp' });
+  await waitFor(() => expect(resolve).toBeDefined());
+  change(editor2, { target:{ value:'Newer draft' } });
+  await act(async () => resolve([{ id:'prompt_example', createdAt:1, input:[{ type:'text', text:'Old history', mentions:[] }] }]));
+  expect(editor1.textContent).toBe('Newer draft');
+});
+
+it('does not restore sent text when an attachment is removed before a storage event', async () => {
+  localStorage.setItem('bb-plugin-answers:page:compose', JSON.stringify({ thr_one:{ text:'Already sent', files:[{ type:'localFile', path:'/example.txt', name:'example.txt' }] } }));
+  const { slot, recipients } = setup(); fireEvent.click(await recipients.findByRole('option'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  expect(editor.textContent).toBe('Already sent');
+  const key = 'bb-plugin-answers:page:compose:thr_one';
+  const before = localStorage.getItem(key);
+  const cleared = JSON.stringify({ draft:{ text:'', files:[] }, rev:'sent', updatedAt:Date.now() });
+  localStorage.setItem(key, cleared);
+  fireEvent.click(slot.getByRole('button', { name:'Remove example.txt' }));
+  act(() => window.dispatchEvent(new StorageEvent('storage', { key, oldValue:before, newValue:cleared })));
+  expect(editor.textContent).toBe('');
+  expect(JSON.parse(localStorage.getItem(key)!).draft.text).toBe('');
+});
+
+it('keeps the user’s edit in a composer before a delayed storage event', async () => {
+  const { slot, recipients } = setup(); fireEvent.click(await recipients.findByRole('option'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Sent text' } });
+  const key = 'bb-plugin-answers:page:compose:thr_one';
+  localStorage.setItem(key, JSON.stringify({ draft:{ text:'', files:[] }, rev:'sent', updatedAt:Date.now() }));
+  change(editor, { target:{ value:'Sent text again' } });
+  await waitFor(() => expect(editor.textContent).toBe('Sent text again'));
+  expect(JSON.parse(localStorage.getItem(key)!).draft.text).toBe('Sent text again');
+});
+
+it('restores a failed send after the inbox unmounts and keeps a newer draft', async () => {
+  let reject!: (e: Error) => void;
+  const first = setup({ send: () => new Promise((_, no) => { reject = no; }) }), second = setup();
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const a = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  const b = await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  change(a, { target:{ value:'Failed message' } });
+  fireEvent.click(within(first.slot.container).getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(first.send).toHaveBeenCalled());
+  first.slot.unmount(); change(b, { target:{ value:'New draft' } });
+  await act(async () => reject(new Error('Offline')));
+  expect(b.textContent).toBe('New draft\n\nFailed message');
+});
+it('clears a pooled draft after the inbox unmounts', async () => {
+  let resolve!: (value: {id:string}) => void;
+  const first = setup({ rpc:{ poolAdd: () => new Promise(done => { resolve = done; }) } }), second = setup();
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const a = await within(first.slot.container).findByRole('textbox', { name:'Send message' });
+  const b = await within(second.slot.container).findByRole('textbox', { name:'Send message' });
+  change(a, { target:{ value:'Pool message' } });
+  fireEvent.click(within(first.slot.container).getByRole('button', { name:'More send options' }));
+  fireEvent.click(within(first.slot.container).getByRole('menuitem', { name:'Add to reply pool' }));
+  await waitFor(() => expect(resolve).toBeDefined()); first.slot.unmount();
+  await act(async () => resolve({ id:'pool_example' }));
+  expect(b.textContent).toBe('');
+});
+it('restores a failed send after a permission-only change', async () => {
+  let reject!: (e: Error) => void;
+  const first = setup({ send: () => new Promise((_, no) => { reject = no; }) });
+  fireEvent.click(await first.recipients.findByRole('option'));
+  const editor = await first.slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Failed message' } });
+  fireEvent.click(first.slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(first.send).toHaveBeenCalled());
+  const key = 'bb-plugin-answers:page:compose:thr_one', value = JSON.parse(localStorage.getItem(key)!);
+  value.draft.permissionMode = 'full'; value.rev++;
+  localStorage.setItem(key, JSON.stringify(value));
+  act(() => window.dispatchEvent(new StorageEvent('storage', { key, newValue:JSON.stringify(value) })));
+  await act(async () => reject(new Error('Offline')));
+  expect(editor.textContent).toBe('Failed message');
+  expect(JSON.parse(localStorage.getItem(key)!).draft.permissionMode).toBe('full');
+});
+it('honours a deletion in a stale composer', async () => {
+  const { slot, recipients } = setup(); fireEvent.click(await recipients.findByRole('option'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Old draft' } });
+  const key = 'bb-plugin-answers:page:compose:thr_one';
+  localStorage.setItem(key, JSON.stringify({ draft:{ text:'Other draft', files:[] }, rev:2, updatedAt:Date.now() }));
+  change(editor, { target:{ value:'' } });
+  expect(editor.textContent).toBe('');
+  expect(JSON.parse(localStorage.getItem(key)!).draft.text).toBe('');
+});
+it('recalls history after a settings-only draft change', async () => {
+  let resolve!: (rows:any[]) => void;
+  const { slot, recipients } = setup({ promptHistory: () => new Promise(done => { resolve = done; }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  editor.focus(); fireEvent.keyDown(editor, { key:'ArrowUp' }); await waitFor(() => expect(resolve).toBeDefined());
+  const key = 'bb-plugin-answers:page:compose:thr_one';
+  localStorage.setItem(key, JSON.stringify({ draft:{ text:'', files:[], permissionMode:'full' }, rev:1, updatedAt:Date.now() }));
+  await act(async () => resolve([{ id:'prompt_example', createdAt:1, input:[{ type:'text', text:'History', mentions:[] }] }]));
+  expect(editor.textContent).toBe('History');
+  expect(JSON.parse(localStorage.getItem(key)!).draft.permissionMode).toBe('full');
+});
+it('does not clear a draft that changes between the send read and write', async () => {
+  let resolve!: (value: {ok:true; delivery:'sent'}) => void;
+  const { slot, recipients, send } = setup({ send: () => new Promise(done => { resolve = done; }) });
+  fireEvent.click(await recipients.findByRole('option'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Original' } });
+  const key = 'bb-plugin-answers:page:compose:thr_one', originalGet = Storage.prototype.getItem, originalSet = Storage.prototype.setItem;
+  let changed = false;
+  const spy = vi.spyOn(Storage.prototype, 'getItem').mockImplementation(function(this: Storage, name) {
+    const result = originalGet.call(this, name);
+    if (name === key && !changed) {
+      changed = true;
+      originalSet.call(this, key, JSON.stringify({ draft:{ text:'Newer', files:[] }, rev:99, updatedAt:Date.now() }));
+    }
+    return result;
+  });
+  try { fireEvent.click(slot.getByRole('button', { name:'Send message' })); } finally { spy.mockRestore(); }
+  await waitFor(() => expect(send).toHaveBeenCalled());
+  expect(JSON.parse(localStorage.getItem(key)!).draft.text).toBe('Newer');
+  await act(async () => resolve({ ok:true, delivery:'sent' }));
+  expect(JSON.parse(localStorage.getItem(key)!).draft.text).toBe('Newer');
+});
+
+it('returns the source chat to normal sending after a successful handoff', async () => {
+  const spawn = vi.fn(async () => ({ id:'thr_new_example' }));
+  const { slot, recipients, send } = setup({ spawn, sidebarThreads:{ threads:[{ id:'thr_one', title:'One', displayTitle:'One', projectId:'pr_one', providerId:'provider_example', status:'idle', activity:{ workflows:0, backgroundAgents:0, backgroundCommands:0, planMode:false }, environment:{ id:'env_example' } }], projects:[] }, events:{ list:async () => [{ data:{ execution:{ model:'handoff-current', reasoningLevel:'medium' } } }] } });
+  fireEvent.click(await recipients.findByRole('option'));
+  fireEvent.click(await slot.findByRole('button', { name:'handoff-current' }));
+  change(slot.getByRole('textbox', { name:'Send message' }), { target:{ value:'Continue' } });
+  fireEvent.click(slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(spawn).toHaveBeenCalledTimes(1));
+  await waitFor(() => expect(localStorage.getItem('bb-plugin-answers:page:selected')).toContain('thr_new_example'));
+  act(() => selectContact('thr_one'));
+  const editor = await slot.findByRole('textbox', { name:'Send message' });
+  change(editor, { target:{ value:'Follow up' } });
+  fireEvent.click(slot.getByRole('button', { name:'Send message' }));
+  await waitFor(() => expect(send).toHaveBeenCalled());
+  expect(spawn).toHaveBeenCalledTimes(1);
 });
