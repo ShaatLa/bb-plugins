@@ -663,6 +663,7 @@ case "$1 $2" in
         case "$FAKE_BAD_UPLOAD_PART" in
           failed) echo "upload failed" >&2; exit 1 ;;
           http) echo "HTTP 413 \${FAKE_HTTP_TEXT:-/private/path token=synthetic}" >&2; exit 1 ;;
+          raw) echo "$FAKE_HTTP_TEXT" >&2; exit 1 ;;
           missing) rm -f "$last" ;;
         esac ;;
     esac ;;
@@ -1520,6 +1521,22 @@ it("records only the HTTP code when a non-Git part fails", async () => {
   expect(log).toContain("--setup-step upload --setup-error http-413");
   expect(log).not.toContain("token=synthetic");
   expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-"))).toEqual([]);
+});
+
+it.each([
+  ["HTTP 413 /example/could not unpack the worktree", "http-413"],
+  ["Error: HTTP 404: Host not found", "http-404"],
+  ["Error: unable to open /example/HTTP 413/could not unpack the worktree", "unpack-failed"],
+  ["slots-run: dependency install failed in /example/HTTP 404 dir", "dependency-install"],
+  ["HTTP 4130 could not unpack the worktree", "unpack-failed"],
+  ["unrecognized error", ""],
+])("classifies upload response %s safely", async (line, code) => {
+  const w = await world();
+  const result = await runSh(w.args("true"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64", FAKE_BAD_UPLOAD_PART: "raw", FAKE_HTTP_TEXT: line }), encoding: "utf8" });
+  expect(result.status).toBe(0);
+  const done = doneLines(await w.log())[0];
+  expect(done).toBe(`slots done use-1 --outcome setup-failed --setup-step upload${code ? ` --setup-error ${code}` : ""}`);
+  expect(done).not.toContain(line);
 });
 
 it.each(["/home/example/private", "/remote/path", "relative/path", "token=synthetic", "Bearer synthetic", "/tmp/HTTP 503 fixture"])("keeps %s out of the audit when an HTTP upload fails", async detail => {
@@ -3036,10 +3053,24 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
     expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step archive --setup-error archive-failed"]);
   });
 });
+describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s archive failure with unavailable diagnostics", (_mode, mode) => {
+  it.each(["gzip", "split", "base64"])("records a %s failure without uploading", async tool => {
+    const w = await world();
+    const tmp = join(w.dir, "tmp"); await mkdir(tmp);
+    const real = execFileSync("which", [tool], { encoding: "utf8" }).trim();
+    await writeFile(join(w.bin, tool), `#!/bin/sh\nd=$(find "$TMPDIR" -name 'slots-run.*' -type d | head -1)\ncase "$*" in *upload.tar*|*upload.gz*) fail=1 ;; "") [ -n "$d" ] && ls "$d"/upload.part.* >/dev/null 2>&1 && fail=1 ;; esac\nif [ "$fail" = 1 ]; then echo partial; ${tool === "gzip" ? "sleep 0.2;" : ""} rm -f "$d/err"; mkdir "$d/err"; exit 1; fi\nexec "${real}" "$@"\n`, { mode: 0o755 });
+    await writeFile(join(w.bin, "touch"), '#!/bin/sh\ncase "$*" in *compress-failed*) exit 1 ;; esac\nexec /usr/bin/touch "$@"\n', { mode: 0o755 });
+    const r = await runSh(w.args("echo local", mode), { cwd: w.repo, encoding: "utf8", env: w.env({ TMPDIR: tmp }) });
+    expect(r.status, r.stderr).toBe(0); expect(r.stdout).toContain("local");
+    expect(r.stderr).toContain(tool === "gzip" ? "could not compress the archive" : tool === "split" ? "could not split the compressed archive" : "could not encode the archive");
+    noRemoteWork(await w.log());
+    expect(doneLines(await w.log())[0]).toContain("--setup-step archive --setup-error archive-failed");
+  });
+});
 it.each(["gzip", "split"])("removes archive scratch after a failing %s before the local retry", async tool => {
   const w = await world(); const tmp = join(w.dir, "tmp"); await mkdir(tmp);
   await writeFile(join(w.bin, tool), tool === "split" ? '#!/bin/sh\nprintf partial > "$4aa"\nexit 3\n' : "#!/bin/sh\necho partial\nexit 3\n", { mode: 0o755 });
-  const command = 'for f in "$TMPDIR"/slots-run.*/upload.tar "$TMPDIR"/slots-run.*/upload.part.* "$TMPDIR"/slots-run.*/encoded; do if [ -e "$f" ]; then echo scratch-left; exit 5; fi; done; echo scratch-gone; exit 5';
+  const command = 'for f in "$TMPDIR"/slots-run.*/upload.tar "$TMPDIR"/slots-run.*/upload.gz "$TMPDIR"/slots-run.*/upload.part.* "$TMPDIR"/slots-run.*/encoded; do if [ -e "$f" ]; then echo scratch-left; exit 5; fi; done; echo scratch-gone; exit 5';
   const result = await runSh(w.args(command), { cwd: w.repo, env: w.env({ TMPDIR: tmp }), encoding: "utf8" });
   expect(result.status, result.stderr).toBe(5); expect(result.stdout).toBe("scratch-gone\n");
   expect(result.stderr).toContain("retrying locally");

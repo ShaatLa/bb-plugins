@@ -103,11 +103,10 @@ error_known() {
 }
 error_code() {
   ec_line=$1
+  ec_http=$(printf '%s\n' "$ec_line" | sed -nE 's/^(Error: )?HTTP ([45][0-9][0-9])([^0-9]|$).*/http-\2/p')
+  if [ -n "$ec_http" ]; then printf %s "$ec_http"; return; fi
   ec_known=$(error_known "$ec_line")
   if [ -n "$ec_known" ]; then printf %s "$ec_known"; return; fi
-  case $ec_line in
-    *"HTTP "*) ec_rest=${ec_line#*HTTP }; printf '%s\n' "$ec_rest" | sed -nE 's/^([45][0-9][0-9])([^0-9]|$).*/http-\1/p' ;;
-  esac
 }
 # Closed codes of the phase that failed before the command started; the RUNNER marker and `done --setup-step` use the same list.
 SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd input-stage'
@@ -1675,21 +1674,28 @@ upload_write() {
   [ "$(now)" -lt "$up_deadline" ] || { echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; return 1; }
 }
 # Base64 expands each 15 MB part to about 20 MB, below the file API limit.
-upload_scratch_remove() { rm -f "$dir/upload.tar" "$dir"/upload.part.* "$dir/encoded" "$dir/compress-failed"; }
+upload_scratch_remove() { rm -f "$dir/upload.tar" "$dir/upload.gz" "$dir"/upload.part.* "$dir/encoded"; }
 upload_archive() {
-  if ! { gzip -c "$1" 2>>"$dir/err" || touch "$dir/compress-failed"; } |
-    LC_ALL=C split -b "${SLOTS_RUN_TEST_UPLOAD_PART_BYTES:-15000000}" - "$dir/upload.part." 2>>"$dir/err" ||
-    [ -f "$dir/compress-failed" ]; then
-    echo "could not split the compressed archive" >>"$dir/err"
+  upload_error= upload_diag=
+  if ! gzip -c "$1" >"$dir/upload.gz" 2>>"$dir/err"; then
+    upload_error=archive-failed; upload_diag='could not compress the archive'
+    echo "$upload_diag" >>"$dir/err"
     setup_step=archive
     upload_scratch_remove
     return 1
   fi
-  rm -f "$dir/upload.tar"
+  if ! LC_ALL=C split -b "${SLOTS_RUN_TEST_UPLOAD_PART_BYTES:-15000000}" "$dir/upload.gz" "$dir/upload.part." 2>>"$dir/err"; then
+    upload_error=archive-failed; upload_diag='could not split the compressed archive'
+    echo "$upload_diag" >>"$dir/err"
+    setup_step=archive
+    upload_scratch_remove
+    return 1
+  fi
+  rm -f "$dir/upload.tar" "$dir/upload.gz"
   for piece in "$dir"/upload.part.*; do
     upload_parts=$((upload_parts + 1))
     if [ -n "$interrupted" ]; then upload_scratch_remove; remove_git_upload; return 1; fi
-    if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then setup_step=archive; upload_scratch_remove; remove_git_upload; return 1; fi
+    if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then upload_error=archive-failed; upload_diag='could not encode the archive'; echo "$upload_diag" >>"$dir/err"; setup_step=archive; upload_scratch_remove; remove_git_upload; return 1; fi
     if [ -n "$interrupted" ]; then upload_scratch_remove; remove_git_upload; return 1; fi
     if ! upload_write "$upload.part.$upload_parts" <"$dir/encoded"; then setup_step=upload; upload_scratch_remove; remove_git_upload; return 1; fi
     rm -f "$piece"
@@ -2165,10 +2171,10 @@ remote_exec() {
   if [ "$upload_rc" -eq 0 ]; then printf ready | upload_write "$updir/ready"; upload_rc=$?; fi
   if [ "$upload_rc" -eq 0 ] && [ "$(now)" -ge "$up_deadline" ]; then echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; upload_rc=1; fi
   if [ "$upload_rc" -ne 0 ]; then
-    setup_error=$(error_code "$(tail -n 1 "$dir/err")")
+    setup_error=${upload_error:-$(error_code "$(tail -n 1 "$dir/err")")}
     remove_git_upload
     if [ -n "$interrupted" ]; then return 130; fi
-    echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
+    echo "slots-run: could not copy the worktree to $host: ${upload_diag:-$(tail -n 1 "$dir/err")}" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
   fi
   if ! nonce=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 24); then remove_git_upload; setup_step=${setup_step:-upload}; retry=1; return 69; fi
   name=$(bb machine show --json "$host" 2>/dev/null | node -e 'let s="";process.stdin.on("data",x=>s+=x).on("end",()=>{try{process.stdout.write(JSON.parse(s).name||"")}catch{}})' 2>/dev/null)
