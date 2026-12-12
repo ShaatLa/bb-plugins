@@ -1,6 +1,6 @@
 // @vitest-environment jsdom
 import { afterEach, expect, it, vi } from 'vitest';
-import { cleanup, fireEvent, render, waitFor } from '@testing-library/react';
+import { act, cleanup, fireEvent, render, waitFor } from '@testing-library/react';
 import { money, ThreadCostLabel, useThreadCost } from './cost';
 afterEach(cleanup);
 
@@ -72,6 +72,49 @@ it('reads the cost of a chat that is busy when opened, once', async () => {
   const slot = renderSlot({ component: Probe }, { threadId: 'cost_busy' }, { rpc: { threadCost: read } });
   await waitFor(() => expect(slot.getByText('5')).toBeTruthy());
   slot.rerender(<Probe />); expect(read).toHaveBeenCalledTimes(1);
+});
+
+it('refreshes a busy chat each minute and on reopening, keeping the cached value and ten-second minimum', async () => {
+  const { renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+  vi.useFakeTimers();
+  try {
+    let usd = 5;
+    const read = vi.fn(() => ({ available: true, own: cost(usd), total: cost(usd), descendantCount: 0 }));
+    function Probe({ threadId }: { threadId: string }) { const value = useThreadCost(threadId, true); return <span>{value?.own.usd ?? 'none'}</span>; }
+    const slot = renderSlot({ component: Probe }, { threadId: 'example_busy' }, { rpc: { threadCost: read } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    expect(slot.getByText('5')).toBeTruthy();
+    usd = 6;
+    await act(async () => { await vi.advanceTimersByTimeAsync(60000); });
+    expect(slot.getByText('6')).toBeTruthy();
+    slot.rerender(<Probe threadId="example_other" />);
+    slot.rerender(<Probe threadId="example_busy" />);
+    expect(slot.getByText('6')).toBeTruthy();
+    usd = 7;
+    await act(async () => { await vi.advanceTimersByTimeAsync(9999); });
+    expect(slot.getByText('6')).toBeTruthy();
+    await act(async () => { await vi.advanceTimersByTimeAsync(1); });
+    expect(slot.getByText('7')).toBeTruthy();
+    slot.unmount();
+  } finally { vi.useRealTimers(); }
+});
+
+it('refreshes the chip and its dialog when details open', async () => {
+  const { renderSlot } = await import('@get-bb/plugin-sdk/testing/app');
+  vi.useFakeTimers();
+  try {
+    let usd = 1;
+    const read = vi.fn(() => ({ available: true, own: cost(usd), total: cost(usd), descendantCount: 0 }));
+    function Probe() { const value = useThreadCost('example_details', true); return <ThreadCostLabel cost={value} />; }
+    const slot = renderSlot({ component: Probe }, { threadId: 'example_details' }, { rpc: { threadCost: read, threadCostDetails: () => details } });
+    await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+    usd = 46;
+    fireEvent.click(slot.getByRole('button'));
+    await act(async () => { await vi.advanceTimersByTimeAsync(10000); });
+    expect(slot.getByRole('button').textContent).toBe('$46');
+    expect(slot.getByRole('dialog').textContent).toContain('Total$46');
+    slot.unmount();
+  } finally { vi.useRealTimers(); }
 });
 
 it('rolls only the changed characters of the cost: the new one in from above, the old one out below', async () => {

@@ -16,20 +16,23 @@ export function money(c: Cost) {
   return `${c.estimated || c.partial ? '~' : ''}$${c.usd < 10 ? c.usd.toFixed(2) : Math.round(c.usd).toLocaleString('en-US')}`;
 }
 
-/** Tokenomos' cost of the open chat's session and its sub-sessions: read on open and when a turn ends, at most once per 10 s. */
+/** Read on open, when a turn ends, and every minute while working, at most once per 10 s. */
 export function useThreadCost(threadId: string | null | undefined, working: boolean) {
   const rpc = useRpc<AgentHubRpcContract>(), [cost, setCost] = useState(() => ({ threadId, value: threadId ? known.get(threadId) ?? null : null }));
   useEffect(() => {
     if (!threadId) return;
     setCost({ threadId, value: known.get(threadId) ?? null });
-    // A busy chat skips repeat reads until its turn ends, but still gets its first one: a chat that is always busy would never show a cost.
-    if (working && known.get(threadId)) return;
-    let live = true;
-    const read = () => { readAt.set(threadId, Date.now()); void rpc.call('threadCost', { threadId }).then(r => {
+    let live = true, generation = 0;
+    let timer: ReturnType<typeof setTimeout>;
+    const read = () => { const current = ++generation; readAt.set(threadId, Date.now()); void rpc.call('threadCost', { threadId }).then(r => {
     // No tokens yet usually means Tokenomos has not matched this thread (e.g. still backfilling), so show nothing rather than $0.00.
-    const next = r.available && r.own && r.total && tokens(r.total) > 0 ? { threadId, own: r.own, total: r.total, descendantCount: r.descendantCount } : null; known.set(threadId, next); if (live) setCost({ threadId, value: next }); }).catch(() => {}); };
-    const timer = setTimeout(read, Math.max(0, 10000 - (Date.now() - (readAt.get(threadId) ?? 0))));
-    return () => { live = false; clearTimeout(timer); };
+    const next = r.available && r.own && r.total && tokens(r.total) > 0 ? { threadId, own: r.own, total: r.total, descendantCount: r.descendantCount } : null; if (live && current === generation) { known.set(threadId, next); setCost({ threadId, value: next }); } }).catch(() => {}); };
+    const schedule = () => { clearTimeout(timer); const delay = Math.max(0, 10000 - (Date.now() - (readAt.get(threadId) ?? 0))); if (delay) timer = setTimeout(read, delay); else read(); };
+    const refresh = (event: Event) => { if ((event as CustomEvent<string>).detail === threadId) schedule(); };
+    schedule();
+    const interval = working ? setInterval(schedule, 60000) : undefined;
+    window.addEventListener('agent-hub-cost-refresh', refresh);
+    return () => { live = false; clearTimeout(timer); clearInterval(interval); window.removeEventListener('agent-hub-cost-refresh', refresh); };
   }, [rpc, threadId, working]);
   return threadId ? cost.threadId === threadId ? cost.value : known.get(threadId) ?? null : null;
 }
@@ -95,7 +98,7 @@ export function ThreadCostLabel({ cost, className = '' }: { cost: ThreadCost | n
   // The chip shows the whole tree's cost, so the title leads with it and breaks out this session after.
   const title = `${subs ? `Total with ${subs} sub-session${subs === 1 ? '' : 's'}: ${total} (${compact(tokens(cost.total))} tokens)\n` : ''}This session: ${own} (${compact(tokens(cost.own))} tokens)\nAPI-equivalent cost, by Tokenomos. Click for details`;
   // A click toggles the details; shift- or cmd-click is left alone.
-  return <><button ref={setAnchor} type="button" title={title} aria-label={title.replaceAll('\n', '. ')} aria-haspopup="dialog" aria-expanded={open} onClick={event => { if (event.metaKey || event.ctrlKey || event.shiftKey) return; setOpen(o => !o); }} className={`flex h-6 min-w-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 text-xs tabular-nums text-muted-foreground hover:bg-state-hover hover:text-foreground ${className}`}>
+  return <><button ref={setAnchor} type="button" title={title} aria-label={title.replaceAll('\n', '. ')} aria-haspopup="dialog" aria-expanded={open} onClick={event => { if (event.metaKey || event.ctrlKey || event.shiftKey) return; if (!open) window.dispatchEvent(new CustomEvent('agent-hub-cost-refresh', { detail: cost.threadId })); setOpen(o => !o); }} className={`flex h-6 min-w-0 cursor-pointer items-center gap-1 truncate rounded-md px-1.5 text-xs tabular-nums text-muted-foreground hover:bg-state-hover hover:text-foreground ${className}`}>
     {brand && <PluginIcon pluginId={brand.id} icon={brand.icon} className="size-3.5 shrink-0" />}<RollingText text={total} />
   </button>{open && anchor && <CostDetails anchor={anchor} cost={cost} onClose={() => setOpen(false)} />}</>;
 }
