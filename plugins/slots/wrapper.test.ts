@@ -129,6 +129,13 @@ async function runSh(args: string[], { input = "", timeout = 60000, cwd, env }: 
     return { ...done, stdout, stderr };
   } catch (error) { await reap([child]); throw error; }
 }
+/** Wait independently of the simulated product clock; timeout must never release the fixture. */
+const boundedWait = (path: string, { predicate, maxMs = 30000, step = 10000 }: { predicate: "-e" | "-s"; maxMs?: number; step?: number }) => {
+  if (maxMs <= 0 || maxMs > 60000) throw new Error("invalid fixture deadline");
+  return `perl -MTime::HiRes=clock_gettime,usleep,CLOCK_MONOTONIC -e 'my ($path,$pred,$ms,$step)=@ARGV; my $end=clock_gettime(CLOCK_MONOTONIC)+$ms/1000; while (1) { exit 0 if $pred eq "-e" ? -e $path : -s $path; if (clock_gettime(CLOCK_MONOTONIC) >= $end) { print STDERR "bounded-wait-timeout $path\\n"; exit 97; } usleep($step); }' -- "${path}" "${predicate}" ${maxMs} ${step} || exit $?`;
+};
+const receiptWait = (maxMs = 30000, predicate: "-e" | "-s" = "-e") => `: > "$READY"; ${boundedWait("$STOP", { predicate, maxMs })}; `;
+
 /** A command that waits until the log holds `count` heartbeats (at most 10 s), then runs `then`: a heartbeat cycle is slower on some hosts. */
 const waitLog = (count: number, then = ":") => `i=0; until [ "$(grep -c "slots heartbeat" "$LOG")" -ge ${count} ] || [ $i -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; ${then}`;
 async function run(body: string, command: string, input = "", args: string[] = [], extraEnv: NodeJS.ProcessEnv = {}) {
@@ -661,7 +668,7 @@ case "$1 $2" in
     esac ;;
   "file read")
     if [ -n "$RETURN_READY" ]; then
-      case $last in */ret.meta) : > "$RETURN_READY"; i=0; while [ ! -e "$RETURN_RESUME" ] && [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done ;; esac
+      case $last in */ret.meta) : > "$RETURN_READY"; ${boundedWait("$RETURN_RESUME", { predicate: "-e" })} ;; esac
     fi
     [ -z "$READ_FAIL" ] || case $last in */ret.[0-9]*) exit 1 ;; esac
     cat "$last"; rc=$?; case $last in $CLOCK_READ_GLOB) [ -z "$CLOCK_READ_GLOB" ] || echo "$CLOCK_AFTER_READ" > "$SLOTS_RUN_TEST_CLOCK" ;; esac; exit $rc ;;
@@ -853,7 +860,7 @@ it("targets the local host with an explicit clock flag without opening a remote 
 it("reports its targeted grant before copying and returns the job result under that use", async () => {
   const w = await world();
   const trace = join(w.dir, "remote.stderr");
-  const result = await runSh(["-c", 'exec sh "$@" 2>"$GRANT_TRACE"', "sh", ...targetArgs(w, 'i=0; until [ -e "$GRANT_TRACE.heartbeat" ] || [ "$i" -ge 1000 ]; do i=$((i + 1)); sleep 0.01; done; mkdir -p out; echo remote-result; echo result > out/remote.txt', "host_example", ["--git"])], {
+  const result = await runSh(["-c", 'exec sh "$@" 2>"$GRANT_TRACE"', "sh", ...targetArgs(w, `${boundedWait("$GRANT_TRACE.heartbeat", { predicate: "-e" })}; mkdir -p out; echo remote-result; echo result > out/remote.txt`, "host_example", ["--git"])], {
     cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), GRANT_TRACE: trace }), encoding: "utf8",
   });
   expect(result.status, await readFile(trace, "utf8")).toBe(0);
@@ -878,7 +885,7 @@ it.each(["neither", "local", "remote"])("tracks two targeted receipts and isolat
     child.stderr!.on("data", data => { stderr += String(data); });
     return { child, stdout: () => stdout, stderr: () => stderr };
   };
-  const wait = ': > "$READY"; i=0; while [ ! -e "$STOP" ] && [ $i -lt 1500 ]; do i=$((i + 1)); sleep 0.02; done; ';
+  const wait = receiptWait();
   const local = start(
     "trap 'exit 130' TERM; " + wait + "echo local-result > out/local.txt; echo local-result",
     "host_local", targetGrant("host_local", "use-21", "lease-22", "local"), localReady, localStop,
@@ -2182,9 +2189,9 @@ it.each(["hangs", "exits early"])("leaves no fixture process behind when a fixtu
   const pids = join(dir, "pids");
   const script = [
     // The stdout holder: an exec'd helper records its own pid (`$$` of a bare subshell would be its parent's), ignores TERM, keeps stdout open.
-    `(trap '' TERM; exec sh -c 'echo "holder $$" >> "$PIDS"; exec sleep 600') &`,
+    `(trap '' TERM; exec sh -c 'echo "holder $$" >> "$PIDS"; exec sleep 120') &`,
     // A descendant that moves to its own process group, registering itself before its useful command.
-    `(trap '' TERM; perl -e 'setpgrp(0, 0); open(my $f, ">>", $ENV{SLOTS_TEST_REG}) or die; print $f "$$ ", getpgrp(), "\\n"; close $f; open($f, ">>", $ENV{PIDS}) or die; print $f "detached $$\\n"; close $f; exec "sleep", "600"') &`,
+    `(trap '' TERM; perl -e 'setpgrp(0, 0); open(my $f, ">>", $ENV{SLOTS_TEST_REG}) or die; print $f "$$ ", getpgrp(), "\\n"; close $f; open($f, ">>", $ENV{PIDS}) or die; print $f "detached $$\\n"; close $f; exec "sleep", "120"') &`,
     mode === "hangs" ? "wait" : "sleep 0.3",
   ].join("\n");
   const started = Date.now();
@@ -2209,9 +2216,9 @@ it.each(["ps", "no ps", "hung ps"])("reaps a daemon left in the runner's command
   const holder = join(w.dir, "holder"), fake = join(w.dir, "fake-ps");
   const saved = { psBin, psTimeoutMs };
   if (mode === "no ps") psBin = join(w.dir, "missing-ps");
-  if (mode === "hung ps") { await writeFile(fake, "#!/bin/sh\nexec sleep 600\n"); await chmod(fake, 0o755); psBin = fake; psTimeoutMs = 300; }
+  if (mode === "hung ps") { await writeFile(fake, "#!/bin/sh\nexec sleep 120\n"); await chmod(fake, 0o755); psBin = fake; psTimeoutMs = 300; }
   try {
-    const r = await w.sh(`(trap '' TERM; exec sh -c 'echo "$$" > "${holder}"; exec sleep 600' >/dev/null 2>&1 &); while [ ! -s "${holder}" ]; do sleep 0.01; done`);
+    const r = await w.sh(`(trap '' TERM; exec sh -c 'echo "$$" > "${holder}"; exec sleep 120' >/dev/null 2>&1 &); ${boundedWait(holder, { predicate: "-s" })}`);
     expect(r.status, r.stderr).toBe(0);
     const [child, reg] = [...fixtures].at(-1)!, pid = Number((await readFile(holder, "utf8")).trim());
     expect(groupAlive(child.pid!)).toBe(false); // the root group is gone ...
@@ -2979,7 +2986,7 @@ describe("a plain run signaled after the archive is compressed", () => {
     const w = await world();
     const ready = join(w.dir, "gzip-ready"), resume = join(w.dir, "gzip-resume");
     const real = execFileSync("which", ["gzip"], { encoding: "utf8" }).trim();
-    await writeFile(join(w.bin, "gzip"), `#!/bin/sh\n"${real}" "$@"; rc=$?\ntouch "$GZIP_READY"; while [ ! -e "$GZIP_RESUME" ]; do sleep 0.01; done\nexit $rc\n`, { mode: 0o755 });
+    await writeFile(join(w.bin, "gzip"), `#!/bin/sh\n"${real}" "$@"; rc=$?\ntouch "$GZIP_READY"; ${boundedWait("$GZIP_RESUME", { predicate: "-e" })}\nexit $rc\n`, { mode: 0o755 });
     const child = launch(w.args("echo must-not-run", []), { cwd: w.repo, env: w.env({ GZIP_READY: ready, GZIP_RESUME: resume }), detached: true });
     let stdout = ""; child.stdout!.on("data", data => { stdout += String(data); });
     await waitFor(ready); child.kill("SIGTERM"); await writeFile(resume, "");
@@ -3222,7 +3229,7 @@ it("holds the mirror lock until the removal ends even when the reaper is killed 
   const h = await plHelper(); await h.mirror(OLD, 9);
   const shim = join(h.root, "shim"); await mkdir(shim);
   const started = join(h.root, "rm-started"), go = join(h.root, "rm-go");
-  await writeFile(join(shim, "rm"), `#!/bin/sh\n: > "${started}"\ni=0; while [ ! -e "${go}" ] && [ $i -lt 600 ]; do i=$((i + 1)); sleep 0.05; done\nexec /bin/rm "$@"\n`); await chmod(join(shim, "rm"), 0o755);
+  await writeFile(join(shim, "rm"), `#!/bin/sh\n: > "${started}"\n${boundedWait(go, { predicate: "-e" })}\nexec /bin/rm "$@"\n`); await chmod(join(shim, "rm"), 0o755);
   const probe = () => spawnSync("perl", ["-e", 'use Fcntl ":flock"; open(F, ">>", $ARGV[0]) or exit 2; exit(flock(F, LOCK_EX | LOCK_NB) ? 0 : 1)', join(h.base, `${OLD}.flock`)]).status;
   const reaper = spawn("perl", ["-e", await SUPERVISOR(), "reap", h.base, OWN, "1"], { env: { ...process.env, PATH: `${shim}:${process.env.PATH}` }, stdio: "ignore" });
   try {
@@ -3668,4 +3675,30 @@ it("recognizes runner errors before HTTP text in their path", async () => {
   const fn = script.slice(script.indexOf("error_known() {"), script.indexOf("# Closed codes"));
   const result = spawnSync("sh", ["-c", `${fn}\nerror_code "$1"`, "sh", "slots-run: dependency install failed in pkg/HTTP 503 fixture"], { encoding: "utf8" });
   expect(result.stdout).toBe("dependency-install");
+});
+
+describe("bounded fixture waits", () => {
+  it.each(["-e", "-s"] as const)("times out and releases only when %s is satisfied", async predicate => {
+    const dir = await mkdtemp(join(tmpdir(), "slots-bounded-")); dirs.push(dir);
+    for (const release of [false, true]) {
+      const stop = join(dir, `stop-${release}`), ready = join(dir, `ready-${release}`);
+      const child = launch(["-c", receiptWait(1000, predicate) + 'echo local-result'], {
+        env: { ...process.env, STOP: stop, READY: ready }, stdio: ["ignore", "pipe", "pipe"],
+      });
+      let stdout = "", stderr = "";
+      child.stdout!.on("data", d => { stdout += String(d); });
+      child.stderr!.on("data", d => { stderr += String(d); });
+      const exit = new Promise<number | null>(resolve => child.once("exit", resolve));
+      try {
+        if (release) { await sleep(300); await writeFile(stop, "ready"); }
+        const status = await within(exit, 3000);
+        expect(status).toBe(release ? 0 : 97);
+        expect(stdout).toBe(release ? "local-result\n" : "");
+        expect(stderr.includes("bounded-wait-timeout")).toBe(!release);
+        expect(groupAlive(child.pid!)).toBe(false);
+        expect(await esrch(child.pid!)).toBe("ESRCH");
+        expect((await ownedBy([child])).mine.size).toBe(0);
+      } finally { await reap([child]); }
+    }
+  });
 });
