@@ -3,7 +3,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath, truncate } from "node:fs/promises";
 import { openSync, closeSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
-import { createHash } from "node:crypto";
+import { createHash, randomBytes } from "node:crypto";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { execFileSync, spawn, spawnSync, type ChildProcess, type SpawnOptions } from "node:child_process";
@@ -616,6 +616,7 @@ case "$1 $2" in
       *) echo "use use-1 lease lease-2 renew 30 host host_example" ;;
     esac ;;
   "slots done")
+    case " $* " in *" --setup-error "*) [ -z "$DONE_ERROR_FAIL" ] || exit 2 ;; esac
     case " $* " in *" --setup-step "*)
       [ -z "$DONE_STEP_FAIL" ] || exit 2
       [ -z "$DONE_STEP_HANG" ] || exec sleep 20 ;;
@@ -644,6 +645,7 @@ case "$1 $2" in
     if [ -n "$GRANT_TRACE" ]; then grep -q '^slots-run: grant use use-11 lease lease-12 host host_example$' "$GRANT_TRACE" || exit 99; fi
     case "$last" in */ready) [ -z "$NO_READY" ] || { cat >/dev/null; exit 0; } ;; esac
     mkdir -p "$(dirname "$last")"; cat > "$last" || exit
+    if [ -n "$WRITE_CAP" ] && [ "$(wc -c < "$last")" -gt "$WRITE_CAP" ]; then echo "HTTP 413" >&2; exit 1; fi
     if [ -n "$TERM_AFTER_WRITE" ]; then kill -TERM $PPID; fi
     [ -z "$STALE_UPLOAD" ] || touch -t 202001010000 "$last"
     case "$last" in */input.b64) [ -z "$STALE_INPUT" ] || touch -t 202001010000 "$last" ;; esac
@@ -653,6 +655,7 @@ case "$1 $2" in
       *.part.2)
         case "$FAKE_BAD_UPLOAD_PART" in
           failed) echo "upload failed" >&2; exit 1 ;;
+          http) echo "HTTP 413 \${FAKE_HTTP_TEXT:-/private/path token=synthetic}" >&2; exit 1 ;;
           missing) rm -f "$last" ;;
         esac ;;
     esac ;;
@@ -709,6 +712,12 @@ case "$1 $2" in
       export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0=status.showUntrackedFiles GIT_CONFIG_VALUE_0=no
     fi
     if [ -n "$TAR_PROBE" ]; then if ls "$TMPDIR"/slots-run.*/upload.tar >/dev/null 2>&1; then echo left; else echo gone; fi > "$LOG.tar"; fi
+    if [ -n "$LEGACY_UPLOAD" ]; then
+      legacy_upload=${UPLOAD_ARG}; cp "$legacy_upload.part.1" "$legacy_upload" || exit 1
+      legacy_index=$((16 + $5 + $6)); legacy_n=$#; legacy_i=0
+      for a; do legacy_i=$((legacy_i + 1)); [ "$legacy_i" -ne "$legacy_index" ] || a=0; set -- "$@" "$a"; done
+      shift "$legacy_n"
+    fi
     if [ -n "$PRE_MARK_DIR" ]; then mkdir -p "$FAKE_HOME/.bb-slots/work/${KEY_ARG}.unreturned.${NONCE_ARG}"; fi
     ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; [ -z "$AFTER_RUN_CLOCK" ] || { : > "$LOG.ran"; [ -z "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; }; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
@@ -962,7 +971,8 @@ it.each([
   expect(log.match(/slots done use-11/g)).toHaveLength(1);
   // Only a phase this wrapper or its runner names is recorded; a path, docker or old-format failure stays unknown.
   const step = { snapshot: "git-snapshot", include: "include-stage", manifest: "include-stage", archive: "archive", compression: "archive", encoding: "archive", upload: "upload", "setup marker": "git-verify" }[failure as string];
-  expect(log).toContain(step ? `slots done use-11 --outcome setup-failed --setup-step ${step}\n` : "slots done use-11 --outcome ");
+  const error = failure === "compression" || failure === "archive" ? " --setup-error archive-failed" : "";
+  expect(log).toContain(step ? `slots done use-11 --outcome setup-failed --setup-step ${step}${error}\n` : "slots done use-11 --outcome ");
   if (!step) expect(log).not.toContain("--setup-step");
 });
 
@@ -1451,7 +1461,93 @@ it.each(["failed", "missing"])("cleans up a %s Git upload part and runs the comm
   const log = await w.log();
   expect(log).toMatch(/file write [^\n]*\.part\.2\n/);
   if (badPart === "missing") expect(result.stdout).toContain("an upload part is missing");
-  else expect(log).not.toContain("terminal run");
+  else { expect(log).not.toContain("terminal run"); expect(doneLines(log).join("\n")).not.toContain("--setup-error"); }
+});
+
+it("splits a non-Git upload and removes it after the remote command", async () => {
+  const w = await world({ "sample.txt": "sample bytes" });
+  const result = await runSh(w.args("cat sample.txt"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64" }), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("sample bytes\n");
+  expect(await w.log()).toMatch(/file write [^\n]*\.part\.2\n/);
+  expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-"))).toEqual([]);
+});
+
+it.each([1, 2, 4])("decodes non-Git parts of %i bytes independently", async size => {
+  const w = await world({ "sample.txt": "some bytes to preserve" });
+  const result = await runSh(w.args("cat sample.txt"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: String(size) }), encoding: "utf8", timeout: 180000 });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("some bytes to preserve\n");
+  expect(result.stderr).toContain("running on host_example");
+  expect(result.stderr).not.toContain("retrying locally");
+  expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-"))).toEqual([]);
+}, 180000);
+
+it("keeps default upload parts below the file limit", async () => {
+  const w = await world();
+  const data = randomBytes(20_000_000);
+  await writeFile(join(w.repo, "random.bin"), data);
+  const tar = execFileSync("tar", ["cf", "-", "random.bin"], { cwd: w.repo, maxBuffer: 25_000_000 });
+  expect(Buffer.byteLength(gzipSync(tar).toString("base64"))).toBeGreaterThan(25_000_000);
+  const result = await runSh(w.args("test -f random.bin"), { cwd: w.repo, env: w.env({ WRITE_CAP: "25000000" }), encoding: "utf8", timeout: 180000 });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stderr).toContain("running on host_example");
+  expect(result.stderr).not.toContain("retrying locally");
+  expect(await w.log()).toMatch(/file write [^\n]*\.part\.2\n/);
+}, 180000);
+
+it("accepts a legacy single-file non-Git upload", async () => {
+  const w = await world({ "sample.txt": "legacy bytes" });
+  const result = await runSh(w.args("cat sample.txt"), { cwd: w.repo, env: w.env({ LEGACY_UPLOAD: "1" }), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe("legacy bytes\n");
+  expect(result.stderr).toContain("running on host_example");
+  expect(result.stderr).not.toContain("retrying locally");
+});
+
+it("records only the HTTP code when a non-Git part fails", async () => {
+  const w = await world();
+  const result = await runSh(w.args("true"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64", FAKE_BAD_UPLOAD_PART: "http" }), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(0);
+  const log = await w.log();
+  expect(log).toContain("--setup-step upload --setup-error http-413");
+  expect(log).not.toContain("token=synthetic");
+  expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-"))).toEqual([]);
+});
+
+it.each(["/home/example/private", "/remote/path", "relative/path", "token=synthetic", "Bearer synthetic", "/tmp/HTTP 503 fixture"])("keeps %s out of the audit when an HTTP upload fails", async detail => {
+  const w = await world();
+  const result = await runSh(w.args("true"), { cwd: w.repo, env: w.env({ SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64", FAKE_BAD_UPLOAD_PART: "http", FAKE_HTTP_TEXT: detail }), encoding: "utf8" });
+  expect(result.status).toBe(0);
+  const done = doneLines(await w.log()).find(line => line.includes("setup-failed"));
+  expect(done).toContain("--setup-error http-413");
+  expect(done).not.toContain(detail);
+});
+
+it("retries done without setup flags when an older Slots rejects them", async () => {
+  const w = await world();
+  const result = await runSh(targetArgs(w, "true"), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64", FAKE_BAD_UPLOAD_PART: "http", DONE_STEP_FAIL: "1" }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step upload --setup-error http-413", "slots done use-11 --outcome setup-failed --setup-step upload", "slots done use-11 --outcome setup-failed"]);
+});
+
+it("keeps the setup step when an older Slots rejects only the error flag", async () => {
+  const w = await world();
+  const result = await runSh(targetArgs(w, "true"), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64", FAKE_BAD_UPLOAD_PART: "http", DONE_ERROR_FAIL: "1" }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step upload --setup-error http-413", "slots done use-11 --outcome setup-failed --setup-step upload"]);
+});
+
+it("does not write a part interrupted during base64 encoding", async () => {
+  const w = await world();
+  const actual = execFileSync("which", ["base64"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "base64"), `#!/bin/sh\nif grep -q 'file write .*\\.part\\.1$' "$LOG" 2>/dev/null; then kill -INT "$PPID"; fi\nexec "${actual}" "$@"\n`, { mode: 0o755 });
+  const result = await runSh(targetArgs(w, "true"), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), SLOTS_RUN_TEST_UPLOAD_PART_BYTES: "64" }), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(130);
+  const log = await w.log();
+  expect(log).toMatch(/file write [^\n]*\.part\.1\n/);
+  expect(log).not.toMatch(/file write [^\n]*\.part\.2\n/);
+  expect((await readdir(w.dir)).filter(f => f.startsWith("bb-slots-u-"))).toEqual([]);
 });
 
 it("retries locally before running the command when the mirror status differs", async () => {
@@ -2024,7 +2120,8 @@ it.each([
   expect(result.status, result.stderr + result.stdout).toBe(7);
   expect(result.stderr).toContain("retrying locally");
   const log = await w.log();
-  expect(doneLines(log)).toEqual([`slots done use-1 --outcome setup-failed --setup-step ${step}`, "slots done use-1 --outcome exit:7"]);
+  const error = ({ "a lock that never frees": "mirror-locked", "unpacking": "unpack-failed", "installing dependencies": "dependency-install" } as Record<string, string>)[_label];
+  expect(doneLines(log)).toEqual([`slots done use-1 --outcome setup-failed --setup-step ${step}${error ? ` --setup-error ${error}` : ""}`, "slots done use-1 --outcome exit:7"]);
   expect(log).toContain("--place local --why setup-failed --retry-of use-1");
 }, 90000); // a lock that never frees makes the runner try its takeover on each of its 600 waits before it gives up
 
@@ -2055,7 +2152,7 @@ it.each([
       expect(lines).toHaveLength(targeted ? 1 : 2);
     }
   }
-});
+}, 120000);
 
 it("repeats a done once without the step flag when the flagged done fails", async () => {
   const w = await world();
@@ -2880,10 +2977,13 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
 describe("a plain run signaled after the archive is compressed", () => {
   it("exits 130 before the upload when the signal comes during a successful compression", async () => {
     const w = await world();
+    const ready = join(w.dir, "gzip-ready"), resume = join(w.dir, "gzip-resume");
     const real = execFileSync("which", ["gzip"], { encoding: "utf8" }).trim();
-    await writeFile(join(w.bin, "gzip"), `#!/bin/sh\n"${real}" "$@"; rc=$?\ncase "$*" in *upload.tar) kill -TERM $PPID ;; esac\nexit $rc\n`, { mode: 0o755 });
-    const r = await runSh(w.args("echo must-not-run", []), { cwd: w.repo, encoding: "utf8", env: w.env() });
-    expect(r.status, r.stderr).toBe(130); expect(r.stdout).toBe("");
+    await writeFile(join(w.bin, "gzip"), `#!/bin/sh\n"${real}" "$@"; rc=$?\ntouch "$GZIP_READY"; while [ ! -e "$GZIP_RESUME" ]; do sleep 0.01; done\nexit $rc\n`, { mode: 0o755 });
+    const child = launch(w.args("echo must-not-run", []), { cwd: w.repo, env: w.env({ GZIP_READY: ready, GZIP_RESUME: resume }), detached: true });
+    let stdout = ""; child.stdout!.on("data", data => { stdout += String(data); });
+    await waitFor(ready); child.kill("SIGTERM"); await writeFile(resume, "");
+    expect(await exited(child)).toBe(130); expect(stdout).toBe("");
     noRemoteWork(await w.log());
   });
   it("exits 130 before the command starts when the signal comes during the upload, and takes the copy away", async () => {
@@ -2919,15 +3019,24 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
     const r = await runSh(w.args('echo "$HOME" | grep -q "$FAKE_HOME" && echo remote || echo local; exit 5', mode), { cwd: w.repo, encoding: "utf8", env: w.env() });
     expect(r.status, r.stderr).toBe(5); expect(r.stdout).toBe("local\n"); expect(r.stderr).toContain("retrying locally");
     noRemoteWork(await w.log());
-    expect(doneLines(await w.log())[0]).toBe("slots done use-1 --outcome setup-failed --setup-step archive");
+    expect(doneLines(await w.log())[0]).toBe("slots done use-1 --outcome setup-failed --setup-step archive --setup-error archive-failed");
   });
   it("stops a targeted run with exit 69", async () => {
     const w = await world(); await failingGzip(w);
     const r = await runSh(targetArgs(w, "echo ran", "host_example", [...mode]), { cwd: w.repo, encoding: "utf8", env: w.env({ TARGET_GRANT: targetGrant() }) });
     expect(r.status, r.stderr).toBe(69); expect(r.stdout).toBe("");
     noRemoteWork(await w.log());
-    expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step archive"]);
+    expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step archive --setup-error archive-failed"]);
   });
+});
+it.each(["gzip", "split"])("removes archive scratch after a failing %s before the local retry", async tool => {
+  const w = await world(); const tmp = join(w.dir, "tmp"); await mkdir(tmp);
+  await writeFile(join(w.bin, tool), tool === "split" ? '#!/bin/sh\nprintf partial > "$4aa"\nexit 3\n' : "#!/bin/sh\necho partial\nexit 3\n", { mode: 0o755 });
+  const command = 'for f in "$TMPDIR"/slots-run.*/upload.tar "$TMPDIR"/slots-run.*/upload.part.* "$TMPDIR"/slots-run.*/encoded; do if [ -e "$f" ]; then echo scratch-left; exit 5; fi; done; echo scratch-gone; exit 5';
+  const result = await runSh(w.args(command), { cwd: w.repo, env: w.env({ TMPDIR: tmp }), encoding: "utf8" });
+  expect(result.status, result.stderr).toBe(5); expect(result.stdout).toBe("scratch-gone\n");
+  expect(result.stderr).toContain("retrying locally");
+  expect(doneLines(await w.log())[0]).toContain("--setup-step archive --setup-error archive-failed");
 });
 it("a plain run whose hash of the archive fails is a setup failure before any upload", async () => {
   const w = await world();
@@ -2949,7 +3058,7 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
     const r = await runSh(w.args('echo "$HOME" | grep -q "$FAKE_HOME" && echo remote || echo local; exit 5', [...mode, "--check-docker-clock"]), { cwd: w.repo, encoding: "utf8", env: w.env({ CLOCK_CONFIG: clockConfig(), CLOCK_RESULT: clockResult("clock-range -1000 1000") }) });
     expect(r.status, r.stderr).toBe(5); expect(r.stdout).toBe("local\n"); expect(r.stderr).toContain("retrying locally");
     noRemoteWork(await w.log());
-    expect(doneLines(await w.log())[0]).toBe("slots done use-1 --outcome setup-failed --setup-step archive");
+    expect(doneLines(await w.log())[0]).toBe("slots done use-1 --outcome setup-failed --setup-step archive --setup-error archive-failed");
   });
   it("removes the partial archive before the local retry starts", async () => {
     const w = await world(); await failingTar(w);
@@ -2962,7 +3071,7 @@ describe.each<[string, string[]]>([["plain", []], ["Git", ["--git"]]])("a %s run
     const r = await runSh(targetArgs(w, "echo ran", "host_example", [...mode]), { cwd: w.repo, encoding: "utf8", env: w.env({ TARGET_GRANT: targetGrant() }) });
     expect(r.status, r.stderr).toBe(69); expect(r.stdout).toBe("");
     noRemoteWork(await w.log());
-    expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step archive"]);
+    expect(doneLines(await w.log())).toEqual(["slots done use-11 --outcome setup-failed --setup-step archive --setup-error archive-failed"]);
   });
 });
 
@@ -3552,3 +3661,11 @@ it.skipIf(process.platform !== "darwin")("the previous unbounded generator hangs
   expect(groupAlive(r.pgid)).toBe(false);
   expect((await ownedBy([r.child])).mine.size).toBe(0);
 }, 30_000); // inner wait 4 s, the reap at most 3 s, setup and checks: well inside
+
+
+it("recognizes runner errors before HTTP text in their path", async () => {
+  const script = await readFile(new URL("./slots-run.sh", import.meta.url), "utf8");
+  const fn = script.slice(script.indexOf("error_known() {"), script.indexOf("# Closed codes"));
+  const result = spawnSync("sh", ["-c", `${fn}\nerror_code "$1"`, "sh", "slots-run: dependency install failed in pkg/HTTP 503 fixture"], { encoding: "utf8" });
+  expect(result.stdout).toBe("dependency-install");
+});

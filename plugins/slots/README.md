@@ -300,6 +300,11 @@ stderr text:
 | `remote-cwd` | creating or entering the command's directory |
 | `input-stage` | `--input` preparation, upload or unpacking on the other machine |
 
+| Field | Optional failure detail |
+| --- | --- |
+| `setupStep` | Preparation phase from the table above. |
+| `setupError` | `http-400` through `http-599`, or `transfer-timeout`, `upload-incomplete`, `upload-part-missing`, `upload-stale`, `budget-ended`, `unpack-failed`, `dependency-install`, `mirror-locked`, `mirror-unreturned`, `archive-failed`, or `write-failed`. Unknown errors have no code. |
+
 The field is absent when the phase is unknown: events recorded before it
 existed, a marker in the old form, a cancelled wrapper, an unexplained loss of
 the terminal, and any outcome other than `setup-failed`. The local retry has its

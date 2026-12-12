@@ -8,7 +8,7 @@ import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
 import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
-import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, WRAPPER_REASONS } from "./contract.js";
+import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
 import { plural } from "./lib/plural.js";
 import { parseSince } from "./runtime.js";
 function dockerHealthLine(health: import("./docker-health.js").DockerHealth) {
@@ -418,11 +418,14 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     } }),
     done: cliCommand({ summary: "Finish a wrapper use", options: { json, thread,
       outcome: { type: "string", description: "Internal: observed wrapper outcome" },
+      "setup-error": { type: "string", description: "Internal: setup failure code" },
       "setup-step": { type: "enum", values: SETUP_STEPS, description: "Internal: preparation phase that failed; only with --outcome setup-failed" },
     }, positionals: id("use"), async run(i,c) {
+      const error = i.options["setup-error"];
+      if (error !== undefined && (!isSetupError(error) || i.options.outcome !== "setup-failed")) return { exitCode: 1, stdout: "Invalid --setup-error or outcome" };
       const step = i.options["setup-step"];
       if (step !== undefined && i.options.outcome !== "setup-failed") return { exitCode: 1, stdout: "--setup-step goes only with --outcome setup-failed" };
-      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome, ...(step !== undefined ? { setupStep: step } : {}) });
+      const result = await call("done", { threadId: i.options.thread, useId: i.positionals.use }, c, true, { outcome: i.options.outcome, ...(error !== undefined ? { setupError: error } : {}), ...(step !== undefined ? { setupStep: step } : {}) });
       if (!result.ok && result.error.code === "not-found") return { exitCode: 0, stdout: i.options.json ? JSON.stringify(result) : "Done." };
       return renderResult("done", result, !!i.options.json);
     } }),

@@ -975,7 +975,8 @@ export function apply(original: State, input: Input, ctx: Context): Transition {
       const outcome = done?.outcome;
       const event = audit("place-end", { ...fields(old), threadId: use?.threadId ?? old.holderThreadId,
         ...(use ? { useId: use.id } : {}), ...(outcome ? { outcome } : {}),
-        ...(outcome === "setup-failed" && done?.setupStep ? { setupStep: done.setupStep } : {}) });
+        ...(outcome === "setup-failed" && done?.setupStep ? { setupStep: done.setupStep } : {}),
+        ...(outcome === "setup-failed" && done?.setupError ? { setupError: done.setupError } : {}) });
       (state.placeOutbox ??= []).push(structuredClone(event));
     };
     if (!current && !old.autoRelease) end();

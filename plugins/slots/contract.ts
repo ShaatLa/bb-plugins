@@ -83,6 +83,8 @@ export const LOCAL_OVERRIDE_REASONS: readonly string[] = ["canvas-replay", "same
 /** Closed codes of the preparation phase that failed before the wrapper's command started (`place-end` with outcome `setup-failed`). */
 export const SETUP_STEPS = ["git-snapshot", "include-stage", "archive", "upload", "mirror-init", "mirror-unpack", "dependencies", "mirror-index", "git-verify", "remote-cwd", "input-stage"] as const;
 export type SetupStep = (typeof SETUP_STEPS)[number];
+export const SETUP_ERRORS = ["transfer-timeout", "upload-incomplete", "upload-part-missing", "upload-stale", "budget-ended", "unpack-failed", "dependency-install", "mirror-locked", "mirror-unreturned", "archive-failed", "write-failed"] as const;
+export const isSetupError = (value: unknown): value is string => typeof value === "string" && ((SETUP_ERRORS as readonly string[]).includes(value) || (value.length === 8 && /^http-[45][0-9]{2}$/.test(value)));
 /** Why a declared `slots-run --input` is not carried to the other machine: the run then stays local with its arguments unchanged. */
 export const INPUT_REFUSALS = ["credential", "symlink", "not-export", "limit", "shell-string", "output", "unsafe-source"] as const;
 export type InputRefusal = (typeof INPUT_REFUSALS)[number];
@@ -195,6 +197,7 @@ export interface AuditEvent extends PlacementEvidence {
   files?: number; bytes?: number;
   /** Only on a `place-end` with outcome `setup-failed`; absent when the phase is unknown and on events recorded before it existed. */
   setupStep?: SetupStep;
+  setupError?: string;
   placementShadow?: "needs-git" | "needs-input" | "needs-transport" | "preferred-unavailable" | "preferred-candidate";
   clock?: ClockRecord;
   /** `observer-delivery`: the copy sent to an observer recipient; never in the state ring. */
@@ -463,7 +466,7 @@ export type Input =
   | { type: "request"; hostId: string; pool: PoolName; threadId: string; job: string; estMs: number; priority?: Priority; device?: string; projectId?: string }
   | { type: "devices"; hostId: string; devices: { name: string; capacity: number }[] }
   | ({ type: "acquire"; commandName?: string } & PlacementEvidence & Omit<RequestParams, "wait" | "timeoutMs">)
-  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string; setupStep?: SetupStep }
+  | { type: "done" | "detach" | "heartbeatUse"; threadId: string; useId: string; outcome?: string; setupStep?: SetupStep; setupError?: string }
   | ({ type: "release" } & ReleaseParams)
   | ({ type: "heartbeat" } & HeartbeatParams)
   | ({ type: "gate" } & GateParams)

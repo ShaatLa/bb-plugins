@@ -1104,23 +1104,33 @@ it("records the failed setup step on place-end through the CLI and RPC and rejec
   for (const [outcome, setupStep] of [["setup-failed", "nope"], ["exit:0", "archive"], [undefined, "archive"], ["setup-failed", ""]] as const) {
     expect(await h.invoke("done", { threadId: "a", useId: first }, false, { ...(outcome ? { outcome } : {}), setupStep })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
   }
+  for (const setupError of ["free text", "/home/user", "token=secret", "\u0001", "http-200", "http-4130", "http-413\n", ""]) {
+    expect(await h.invoke("done", { threadId: "a", useId: first }, false, { outcome: "setup-failed", setupError })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
+    expect((await done(first, "--outcome", "setup-failed", "--setup-error", setupError)).exitCode).not.toBe(0);
+  }
+  expect(await h.invoke("done", { threadId: "a", useId: first }, false, { outcome: "exit:0", setupError: "http-413" })).toMatchObject({ ok: false });
   // The RPC itself takes only the use; a direct call cannot carry the field.
   expect(await h.invoke("done", { threadId: "a", useId: first, setupStep: "archive" })).toMatchObject({ ok: false, error: { code: "invalid-input" } });
   expect(await live()).toEqual(expect.arrayContaining([first, second, third])); expect(await ends()).toEqual([]);
-  expect((await done(first, "--outcome", "setup-failed", "--setup-step", "upload")).exitCode).toBe(0);
+  expect((await done(first, "--outcome", "setup-failed", "--setup-step", "upload", "--setup-error", "http-413")).exitCode).toBe(0);
   expect(await h.invoke("done", { threadId: "a", useId: second }, false, { outcome: "setup-failed", setupStep: "mirror-init" })).toMatchObject({ ok: true });
   expect((await done(third, "--outcome", "setup-failed")).exitCode).toBe(0);
   const byUse = Object.fromEntries((await ends()).map(e => [e.useId as string, e]));
-  expect(byUse[first]).toMatchObject({ outcome: "setup-failed", setupStep: "upload" });
+  expect(byUse[first]).toMatchObject({ outcome: "setup-failed", setupStep: "upload", setupError: "http-413" });
   expect(byUse[second]).toMatchObject({ outcome: "setup-failed", setupStep: "mirror-init" });
   expect(byUse[third]).toMatchObject({ outcome: "setup-failed" }); expect(byUse[third]).not.toHaveProperty("setupStep");
   // A repeat after the use finished changes nothing and writes no second record.
   expect((await done(first, "--outcome", "setup-failed")).exitCode).toBe(0);
   expect((await done(first, "--outcome", "setup-failed", "--setup-step", "archive")).exitCode).toBe(0);
   expect((await ends()).filter(e => e.useId === first)).toHaveLength(1);
-  expect((await ends()).find(e => e.useId === first)).toMatchObject({ setupStep: "upload" });
+  expect((await ends()).find(e => e.useId === first)).toMatchObject({ setupStep: "upload", setupError: "http-413" });
+  for (const code of ["transfer-timeout", "upload-incomplete", "upload-part-missing", "upload-stale", "budget-ended", "unpack-failed", "dependency-install", "mirror-locked", "mirror-unreturned", "archive-failed", "write-failed", "http-400", "http-599"]) {
+    const id = await use("code");
+    expect(await h.invoke("done", { threadId: "a", useId: id }, false, { outcome: "setup-failed", setupError: code })).toMatchObject({ ok: true });
+    expect((await ends()).find(e => e.useId === id)).toMatchObject({ setupError: code });
+  }
   // Only closed codes reach the audit.
-  expect(JSON.stringify(await ends())).not.toMatch(/\/home|nope/);
+  expect(JSON.stringify(await ends())).not.toMatch(/\/home|nope|token=secret/);
 });
 
 it("requires a reason to override heavy placement and audits refusals separately from placement", async () => {

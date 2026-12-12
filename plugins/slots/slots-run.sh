@@ -27,12 +27,13 @@ cleanup() {
   rm -rf "$dir"
 }
 # finish_use <outcome> <setup step or empty> [max waits of $interval]: one `done` for the use. If the call that names a setup step
-# fails, the same done is repeated once without it (an older Slots does not know the flag); a done that timed out is not repeated.
+# fails, retry without the error and then without the step for older Slots; a timed-out done is not repeated.
 finish_use() {
   outcome_arg=$1 step_arg=$2 limit=$3 attempt=1 ticks=0
   while :; do
     set -- slots done "$use" --outcome "$outcome_arg"
-    [ "$attempt" != 1 ] || [ -z "$step_arg" ] || set -- "$@" --setup-step "$step_arg"
+    [ "$attempt" = 3 ] || [ -z "$step_arg" ] || set -- "$@" --setup-step "$step_arg"
+    [ "$attempt" != 1 ] || [ "$outcome_arg" != setup-failed ] || [ -z "$setup_error" ] || set -- "$@" --setup-error "$setup_error"
     if [ -n "$limit" ]; then
       bb "$@" >/dev/null 2>&1 & dp=$!
       while kill -0 "$dp" 2>/dev/null && [ "$ticks" -lt "$limit" ]; do sleep "$interval"; ticks=$((ticks + 1)); done
@@ -41,8 +42,13 @@ finish_use() {
     else
       bb "$@" >/dev/null 2>&1
     fi && return 0
-    [ "$attempt" = 1 ] && [ -n "$step_arg" ] || return 1
-    attempt=2
+    if [ "$attempt" = 1 ] && [ "$outcome_arg" = setup-failed ] && [ -n "$setup_error" ]; then
+      attempt=2
+    elif [ "$attempt" != 3 ] && [ -n "$step_arg" ]; then
+      attempt=3
+    else
+      return 1
+    fi
   done
 }
 # Wall-clock seconds, so a wrapper that slept or was stopped sees the real elapsed time. SLOTS_RUN_TEST_CLOCK names a file holding the time.
@@ -80,6 +86,29 @@ bounded() {
 }
 # bounded_for <seconds> <command...>: bounded, for work that has no deadline of its own, counted from now.
 bounded_for() { bf_secs=$1; shift; bounded $(($(now) + bf_secs)) "$@"; }
+error_known() {
+  case $1 in
+    *"the transfer took longer than "*" minutes") printf transfer-timeout ;;
+    *"the upload to this machine is not complete") printf upload-incomplete ;;
+    *"an upload part is missing on this machine"|*"the upload is missing on this machine") printf upload-part-missing ;;
+    *"the upload on this machine is older than "*" minutes") printf upload-stale ;;
+    *"the transfer budget of this attempt ended before it started here"|*"the transfer budget of this attempt ended while waiting for the mirror"|*"the transfer budget of this attempt ended before the command could start") printf budget-ended ;;
+    *"could not unpack the worktree"|*"could not unpack the Git snapshot"|*"could not read the Git snapshot") printf unpack-failed ;;
+    "slots-run: dependency install failed in "*) printf dependency-install ;;
+    *" is locked; remove "*" if no run is active") printf mirror-locked ;;
+    *"an earlier run from this worktree on this machine left files that exist only in the mirror "*) printf mirror-unreturned ;;
+    *"could not archive the worktree"|*"could not archive the Git snapshot"|*"could not compress the archive"|*"could not split the compressed archive") printf archive-failed ;;
+    *"could not record the unreturned marker "*) printf write-failed ;;
+  esac
+}
+error_code() {
+  ec_line=$1
+  ec_known=$(error_known "$ec_line")
+  if [ -n "$ec_known" ]; then printf %s "$ec_known"; return; fi
+  case $ec_line in
+    *"HTTP "*) ec_rest=${ec_line#*HTTP }; printf '%s\n' "$ec_rest" | sed -nE 's/^([45][0-9][0-9])([^0-9]|$).*/http-\1/p' ;;
+  esac
+}
 # Closed codes of the phase that failed before the command started; the RUNNER marker and `done --setup-step` use the same list.
 SETUP_STEPS='git-snapshot include-stage archive upload mirror-init mirror-unpack dependencies mirror-index git-verify remote-cwd input-stage'
 # setup_marker <line>: true for this run's setup-failed marker. Sets setup_step to its code, or empty for an old or unrecognized form.
@@ -489,7 +518,7 @@ cleanup_mirror() {
 trap cleanup_mirror EXIT
 remove_upload() {
   [ -n "$upload_ok" ] || return 0
-  if [ -n "$gitmode" ]; then rm -f "$upload".part.*; else rm -f "$upload"; fi
+  rm -f "$upload" "$upload".part.*
 }
 # The whole transfer folder of this attempt (managed name only).
 drop_updir() {
@@ -535,7 +564,7 @@ expired() { [ "$(rnow)" -ge "$updead" ]; }
 # The upload must be complete (the control file is written last) and no part older than the wrapper allows.
 setup_step=upload
 [ -f "$updir/ready" ] || fail "the upload to this machine is not complete"
-if [ -n "$gitmode" ]; then
+if [ "$upload_parts" -gt 0 ]; then
   part=1
   while [ "$part" -le "$upload_parts" ]; do [ -f "$upload.part.$part" ] || fail "an upload part is missing on this machine"; part=$((part + 1)); done
 else
@@ -620,7 +649,7 @@ if [ -n "$gitmode" ] || [ "$(cat "$m.hash" 2>/dev/null)" != "$hash" ] || [ ! -f 
     rm -f "$m.new.raw"
     tar xzf "$m.tgz" -C "$m" || fail "could not unpack the Git snapshot"
   else
-    base64 -d <"$upload" >"$m.tgz" && tar tzf "$m.tgz" | sort >"$m.new" && tar xzf "$m.tgz" -C "$m" || fail "could not unpack the worktree"
+    { if [ "$upload_parts" -gt 0 ]; then decode_upload; else base64 -d <"$upload"; fi; } >"$m.tgz" && tar tzf "$m.tgz" | sort >"$m.new" && tar xzf "$m.tgz" -C "$m" || fail "could not unpack the worktree"
   fi
   if [ -f "$m.manifest" ]; then comm -23 "$m.manifest" "$m.new" | while IFS= read -r f; do rm -f "$m/$f"; done; fi
   mv "$m.new" "$m.manifest"; rm -f "$m.tgz"
@@ -1646,24 +1675,27 @@ upload_write() {
   [ "$(now)" -lt "$up_deadline" ] || { echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; return 1; }
 }
 # Base64 expands each 15 MB part to about 20 MB, below the file API limit.
-upload_git_archive() {
-  if ! { gzip -c "$dir/upload.tar" || touch "$dir/compress-failed"; } |
-    LC_ALL=C split -b "${SLOTS_RUN_TEST_UPLOAD_PART_BYTES:-15000000}" - "$dir/upload.part." 2>"$dir/err" ||
+upload_scratch_remove() { rm -f "$dir/upload.tar" "$dir"/upload.part.* "$dir/encoded" "$dir/compress-failed"; }
+upload_archive() {
+  if ! { gzip -c "$1" 2>>"$dir/err" || touch "$dir/compress-failed"; } |
+    LC_ALL=C split -b "${SLOTS_RUN_TEST_UPLOAD_PART_BYTES:-15000000}" - "$dir/upload.part." 2>>"$dir/err" ||
     [ -f "$dir/compress-failed" ]; then
-    echo "could not split the compressed Git snapshot" >>"$dir/err"
+    echo "could not split the compressed archive" >>"$dir/err"
     setup_step=archive
+    upload_scratch_remove
     return 1
   fi
   rm -f "$dir/upload.tar"
   for piece in "$dir"/upload.part.*; do
     upload_parts=$((upload_parts + 1))
-    if [ -n "$interrupted" ]; then remove_git_upload; return 1; fi
-    if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then setup_step=archive; remove_git_upload; return 1; fi
-    if ! upload_write "$upload.part.$upload_parts" <"$dir/encoded"; then setup_step=upload; remove_git_upload; return 1; fi
+    if [ -n "$interrupted" ]; then upload_scratch_remove; remove_git_upload; return 1; fi
+    if ! base64 <"$piece" >"$dir/encoded" 2>"$dir/err"; then setup_step=archive; upload_scratch_remove; remove_git_upload; return 1; fi
+    if [ -n "$interrupted" ]; then upload_scratch_remove; remove_git_upload; return 1; fi
+    if ! upload_write "$upload.part.$upload_parts" <"$dir/encoded"; then setup_step=upload; upload_scratch_remove; remove_git_upload; return 1; fi
     rm -f "$piece"
   done
   rm -f "$dir/encoded"
-  if [ -n "$interrupted" ]; then remove_git_upload; return 1; fi
+  if [ -n "$interrupted" ]; then upload_scratch_remove; remove_git_upload; return 1; fi
 }
 
 remove_input_upload() {
@@ -2089,14 +2121,14 @@ remote_prepare() {
       }; } &&
       COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
       rm -f "$dir/upload.tar"
-      echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; retry=1; return 69
+      echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; setup_error=archive-failed; retry=1; return 69
     fi
   else
     # One archive file feeds both the hash and the upload, so what was checked is what is sent.
     # A tar that fails can leave a partial archive that still parses: its exit status decides, not the file.
     if ! tar cf "$dir/upload.tar" -C "$root" -T "$dir/files"; then
       rm -f "$dir/upload.tar"
-      echo "slots-run: could not archive the worktree" >&2; setup_step=archive; retry=1; return 69
+      echo "slots-run: could not archive the worktree" >&2; setup_step=archive; setup_error=archive-failed; retry=1; return 69
     fi
     if ! hash=$(shasum <"$dir/upload.tar") || [ -z "$hash" ]; then
       rm -f "$dir/upload.tar"
@@ -2122,28 +2154,18 @@ remote_exec() {
       fi
       if [ -n "$interrupted" ]; then return 130; fi
       if ! upload_write "$input_file" <"$dir/input.b64"; then
+        setup_error=$(error_code "$(tail -n 1 "$dir/err")")
         remove_input_upload
         echo "slots-run: could not copy the input to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=input-stage; retry=1; return 69
       fi
     fi
-    upload_git_archive
-  else
-    # Each stage finishes and is checked before anything is sent: a pipe would hide a failed compressor behind the writer's status and start the
-    # runner on an empty archive. The scratch files are released as soon as the next stage has what it needs.
-    if ! gzip -c "$dir/upload.tar" >"$dir/upload.tgz" 2>"$dir/err" || ! base64 <"$dir/upload.tgz" >"$dir/upload.b64" 2>>"$dir/err"; then
-      rm -f "$dir/upload.tar" "$dir/upload.tgz" "$dir/upload.b64"
-      echo "slots-run: could not compress the worktree: $(tail -n 1 "$dir/err")" >&2; setup_step=archive; retry=1; return 69
-    fi
-    rm -f "$dir/upload.tar" "$dir/upload.tgz"
-    # A signal that arrived while the archive was compressed stops the run here, before anything is sent.
-    if [ -n "$interrupted" ]; then rm -f "$dir/upload.b64"; return 130; fi
-    upload_write "$upload" <"$dir/upload.b64"
-    sent=$?; rm -f "$dir/upload.b64"; [ "$sent" -eq 0 ]
   fi
+  upload_archive "$dir/upload.tar"
   upload_rc=$?
   if [ "$upload_rc" -eq 0 ]; then printf ready | upload_write "$updir/ready"; upload_rc=$?; fi
   if [ "$upload_rc" -eq 0 ] && [ "$(now)" -ge "$up_deadline" ]; then echo "the transfer took longer than $((up_limit / 60)) minutes" >"$dir/err"; upload_rc=1; fi
   if [ "$upload_rc" -ne 0 ]; then
+    setup_error=$(error_code "$(tail -n 1 "$dir/err")")
     remove_git_upload
     if [ -n "$interrupted" ]; then return 130; fi
     echo "slots-run: could not copy the worktree to $host: $(tail -n 1 "$dir/err")" >&2; setup_step=${setup_step:-upload}; retry=1; return 69
@@ -2161,6 +2183,7 @@ remote_exec() {
   # The attempt may not start after its transfer budget; the runner checks the age of the parts again on its own machine.
   if [ "$(now)" -ge "$up_deadline" ]; then
     remove_git_upload
+    setup_error=transfer-timeout
     echo "slots-run: could not start on $host: the transfer took longer than $((up_limit / 60)) minutes" >&2; setup_step=upload; retry=1; return 69
   fi
   bb terminal run --machine "$host" --id "$term" --timeout 12h --max-output-bytes 1048576 -- sh -c "$LOADER" sh "$runner_count" "$pl_count" "$runner_sum" "$pl_sum" $runner_chunks $pl_chunks "$key" "$rel" "$hash" "$upload" "$nonce" "${SLOTS_RUN_RETURN_MAX:-1073741824}" "$gitmode" "$upload_parts" "$reg" "$iuse" "$ilease" "$input_token" "$input_file" "$term" "$nosweep" "$up_min" "$up_deadline" "$@" >"$dir/out" 2>&1
@@ -2180,7 +2203,7 @@ remote_exec() {
     case $last in
       *"Terminal $term exited with code $code.")
         known=1
-        if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 2 "$dir/out" | head -n 1)"; then retry=1; fi
+        if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 2 "$dir/out" | head -n 1)"; then retry=1; setup_error=$(error_code "$(tail -n 3 "$dir/out" | head -n 1)"); fi
         sed "\$s/Terminal $term exited with code $code\.\$//; \${/^$/d;}" "$dir/out"
         return "$code" ;;
       *"Terminal $term is still running"*)
@@ -2196,7 +2219,7 @@ remote_exec() {
         code=${state#exit }; known=1
         if bb terminal output "$term" >"$dir/out" 2>/dev/null; then
           sed -E "\$s/Terminal $term (exited with code [0-9]*[.]|is still running.*)\$//; \${/^$/d;}" "$dir/out" >"$dir/scroll"
-          if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 1 "$dir/scroll")"; then retry=1; fi
+          if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 1 "$dir/scroll")"; then retry=1; setup_error=$(error_code "$(tail -n 2 "$dir/scroll" | head -n 1)"); fi
           cat "$dir/scroll"
         else
           echo "slots-run: output of the run on ${name:-$host} is no longer available" >&2
@@ -2236,7 +2259,7 @@ interrupt() {
 }
 trap interrupt INT TERM HUP
 nosweep=
-pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= setup_step= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
+pool=heavy job= est= priority= timeout= place=project needs= host= interrupted= retry= setup_step= setup_error= gitmode= check_clock= clock_fallback= why= retry_of= explicit_local= local_reason= target_host= placement_flag=
 while [ "$#" -gt 0 ]; do
   case $1 in
     --) shift; break ;;
@@ -2698,7 +2721,7 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   retry_of=$use; if [ -n "$clock_fallback" ]; then why=docker-clock; else why=setup-failed; fi
   done_step=
   [ "$why" != setup-failed ] || done_step=$setup_step
-  finish_use "$why" "$done_step"; use=; host=; setup_step=; rm -f "$dir/stop"
+  finish_use "$why" "$done_step"; use=; host=; setup_step=; setup_error=; rm -f "$dir/stop"
   place=local; explicit_local=; retry=
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   acquire || exit $?
