@@ -43,6 +43,19 @@ describe("costUsd — Haiku 5.5 long-context", () => {
   });
 });
 
+describe("costUsd — OpenAI gpt-6.3-astra", () => {
+  const c = { freshIn: 1_000_000, cacheRead: 1_000_000, cacheWriteShort: 1_000_000, cacheWriteLong: 1_000_000, output: 1_000_000 };
+
+  test("prices standard, long context, fast and batch; unsupported tiers are unpriced", () => {
+    expect(costUsd(c, "gpt-6.3-astra", "standard", 1)).toBeCloseTo(78.4, 6);
+    expect(costUsd(c, "gpt-6.3-astra", "standard", 2)).toBeCloseTo(136.8, 6);
+    expect(costUsd(c, "gpt-6.3-astra", "fast", 2)).toBeCloseTo(273.6, 6);
+    expect(costUsd(c, "gpt-6.3-astra", "batch", 1)).toBeCloseTo(39.2, 6);
+    expect(costUsd(c, "gpt-6.3-astra", "flex", 0)).toBeNull();
+    expect(costUsd(c, "gpt-6.3-astra", "ultrafast", 0)).toBeNull();
+  });
+});
+
 describe("costUsd — OpenAI gpt-6.2", () => {
   const c = { freshIn: 1_000_000, cacheRead: 1_000_000, cacheWriteShort: 0, cacheWriteLong: 0, output: 1_000_000 };
 

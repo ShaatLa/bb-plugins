@@ -130,6 +130,16 @@ export const PRICES: Record<string, Entry> = {
 
   // ────────────────────────────────────────────── OpenAI ──────────────────────────────────────────
 
+  "gpt-6.3-astra": {
+    rates: { input: 8, cacheRead: 0.40, cacheWriteShort: 10, cacheWriteLong: 20, output: 40 },
+    long: {
+      aboveTokens: 272_000,
+      rates: { input: 16, cacheRead: 0.80, cacheWriteShort: 20, cacheWriteLong: 40, output: 60 },
+    },
+    tiers: { standard: 1, fast: 2, batch: 0.5 },
+    verified: true,
+    source: "developers.openai.com/api/docs/pricing 2026-12-12",
+  },
   // gpt-6.2: not in the Flex table. shortcut: ultrafast is the 3x promo rate through 2027-02-28 (6x from
   // 2027-03-01) and costs are computed at read time, so raise it to 6 then; past ultrafast rows will reprice.
   "gpt-6.2-astra": {
