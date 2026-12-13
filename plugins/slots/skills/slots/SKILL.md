@@ -45,6 +45,8 @@ For any `--git` command that runs locally, stderr includes
 
 During remote startup, do not write non-ignored files in the worktree; keep temporary results in an ignored folder or outside it. The wrapper retries a changing snapshot twice, then stops before upload. The mirror honors committed `.gitignore`, `.git/info/exclude`, and global excludes. Git verification names the failed check and prints differing status paths to stderr.
 
+A remote command has no interactive terminal. `GIT_PAGER=cat` and `PAGER=cat` are defaults when unset. A command that requests a terminal anyway (a prompt, editor or its own pager) can still stop, and the runner does not end it automatically. On the remote machine, find the stopped process group with `ps` (state `T`) and send SIGKILL to the group, for example `kill -KILL -- -<pgid>`. The run then returns its files, releases the mirror and closes the lease with a signal-derived exit status.
+
 A remote run copies the worktree and returns output and exit code, and the files
 the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.

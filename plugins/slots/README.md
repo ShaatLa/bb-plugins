@@ -356,6 +356,8 @@ per-run `avoidable-local` event is off by default and can be added to
 
 Add `--git` when a remote command reads Git HEAD, status or diffs against HEAD.
 
+A remote command has no interactive terminal. `GIT_PAGER=cat` and `PAGER=cat` are defaults when those variables are unset. A command that requests a terminal anyway, such as a prompt, editor or its own pager, can still stop; the runner does not end it automatically. On the remote machine, find the stopped process group with `ps` (state `T`) and send SIGKILL to the group, for example `kill -KILL -- -<pgid>`. The run then returns its files, releases the mirror and closes the lease with a signal-derived exit status.
+
 While a remote run starts, do not write non-ignored files in the worktree. Keep temporary results in an ignored folder or outside the worktree. If the worktree changes during copying, the wrapper retries twice, then stops before upload. The mirror honors committed `.gitignore`, `.git/info/exclude`, and global excludes. Git verification names the failed check and prints differing status paths to stderr.
 The mirror receives a detached checkout with all history reachable from `HEAD`
 and the exact source `refs/remotes/origin/main`, when present. Other refs and

@@ -274,6 +274,56 @@ it.each([
   }
 }, 40_000);
 const SUPERVISOR = async () => (await readFile(join(import.meta.dirname, "slots-run.sh"), "utf8")).match(/^PL='\n([\s\S]*?)\n'$/m)![1]!;
+
+it.each(["exec", "execreg"])("remote %s defaults pagers only when absent", async mode => {
+  const pl = await SUPERVISOR();
+  const home = await mkdtemp(join(tmpdir(), "slots-pager-")); dirs.push(home);
+  const prefix = mode === "execreg" ? [REG_ID] : [];
+  for (const value of [undefined, "", "user-pager"]) {
+    const env: NodeJS.ProcessEnv = { ...process.env, HOME: home };
+    delete env.GIT_PAGER; delete env.PAGER;
+    if (value !== undefined) { env.GIT_PAGER = value; env.PAGER = value; }
+    const r = spawnSync("perl", ["-e", pl, mode, ...prefix, "sh", "-c", 'printf "<%s><%s>" "$GIT_PAGER" "$PAGER"'], { env, encoding: "utf8" });
+    expect(r.status, r.stderr).toBe(0);
+    expect(r.stdout).toBe(`<${value ?? "cat"}><${value ?? "cat"}>`);
+  }
+  const r = spawnSync("perl", ["-e", pl, mode, ...prefix, "sh", "-c", 'GIT_PAGER=inside PAGER=inside sh -c \'printf "%s %s" "$GIT_PAGER" "$PAGER"\''], { env: { ...process.env, HOME: home }, encoding: "utf8" });
+  expect(r.stdout).toBe("inside inside");
+});
+
+const REMOTE_PTY = `import os,pty,sys,select,time,signal
+pid,fd=pty.fork()
+if pid == 0:
+ os.execvp(sys.argv[1],sys.argv[1:])
+end=time.monotonic()+4
+out=b''
+status=None
+while time.monotonic()<end:
+ r,_,_=select.select([fd],[],[],0.1)
+ if r:
+  try: out+=os.read(fd,65536)
+  except OSError: break
+ done,status_now=os.waitpid(pid,os.WNOHANG)
+ if done:
+  status=status_now
+  break
+else:
+ try:
+  with open(os.environ['SLOTS_TEST_REG']) as f:
+   for line in f:
+    group=int(line.split()[1])
+    if group > 1 and group != os.getpgrp():
+     try: os.killpg(group,signal.SIGKILL)
+     except ProcessLookupError: pass
+ except (OSError,ValueError,IndexError): pass
+ try: os.kill(pid,signal.SIGKILL)
+ except ProcessLookupError: pass
+ os.waitpid(pid,0)
+ sys.stderr.write('remote pty timed out\\n')
+ sys.exit(124)
+if status is None: _,status=os.waitpid(pid,0)
+sys.stdout.buffer.write(out.replace(b'\\r\\n',b'\\n'))
+sys.exit(os.waitstatus_to_exitcode(status))`;
 it("the supervisor starts nothing for a wrapper that is already gone, and relays status and signals when the wrapper lives", async () => {
   const pl = await SUPERVISOR(), home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
   const mark = join(home, "ran"), env = { ...process.env, HOME: home };
@@ -297,21 +347,43 @@ async function remoteWorld(register: string, acquireOut = "use use-1 lease lease
   spawnSync("mkdir", ["-p", join(repo, "pkg"), join(dir, "bin"), home]);
   spawnSync("git", ["init", "-q", repo]); await writeFile(join(repo, "pkg", "a.txt"), "tracked");
   spawnSync("git", ["-C", repo, "add", "."]); spawnSync("git", ["-C", repo, "-c", "user.email=t@example.com", "-c", "user.name=t", "commit", "-qm", "init"]);
+  await writeFile(join(dir, "terminal-helper.py"), REMOTE_PTY);
   await writeFile(bb, `#!/bin/sh
 printf '%s\n' "$*" >> "$LOG"
 case "$1 $2" in
   "slots acquire") echo "${acquireOut}" ;;
   "slots run") ${register} ;;
   "file write") for a; do p=$a; done; mkdir -p "$(dirname "$p")"; cat > "$p" ;;
+  "file read") for a; do p=$a; done; cat "$p" ;;
+  "file remove") for a; do p=$a; done; rm -rf "$p" ;;
   "terminal run") case "$*" in *slots-home*) printf '%s\\n' "\${FAKE_HOME:-/home/example}"; exit 0 ;; esac; shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift
-    ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
+    ${TRACK_COMMAND}if [ -n "$USE_PTY" ]; then HOME="$FAKE_HOME" python3 "$PTY_HELPER" "$@"; else HOME="$FAKE_HOME" "$@"; fi; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
 `); await chmod(bb, 0o755);
-  const run = (command: string) => runSh([join(import.meta.dirname, "slots-run.sh"), "--spill", "--est", "1m", "--job", "t", "--", "sh", "-c", command], {
+  const run = (command: string, extra: NodeJS.ProcessEnv = {}, options: string[] = []) => runSh([join(import.meta.dirname, "slots-run.sh"), "--spill", ...options, "--est", "1m", "--job", "t", "--", "sh", "-c", command], {
     cwd: join(repo, "pkg"), encoding: "utf8", timeout: 20000,
-    env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, SLOTS_RUN_UPLOAD_DIR: dir, SLOTS_RUN_TEST_STEP: "0.01" } });
-  return { run, home, log: () => readFile(log, "utf8") };
+    env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, PTY_HELPER: join(dir, "terminal-helper.py"), SLOTS_RUN_UPLOAD_DIR: dir, SLOTS_RUN_TEST_STEP: "0.01", ...extra, HOME: home } });
+  return { run, home, repo, dir, log: () => readFile(log, "utf8") };
 }
+it("remote runner git diff uses pager defaults on a controlling pty", async () => {
+  expect(spawnSync("python3", ["--version"]).status, "python3 is required for the pty test").toBe(0);
+  const w = await remoteWorld('echo "none off"');
+  await writeFile(join(w.repo, "pkg", "a.txt"), "changed\n");
+  const pager = join(w.dir, "pager");
+  await writeFile(pager, `#!/bin/sh\necho invoked > '${join(w.dir, "pager-invoked")}'\nstty tostop </dev/tty\nkill -STOP $$\ncat\n`); await chmod(pager, 0o755);
+  const env: NodeJS.ProcessEnv = { TERM: "xterm", GIT_CONFIG_NOSYSTEM: "1", GIT_CONFIG_GLOBAL: "/dev/null", GIT_PAGER: undefined, PAGER: undefined };
+  const command = `git -c color.ui=never -c core.pager='${pager}' diff`;
+  const baseline = await w.run(command, env, ["--git"]);
+  const result = await w.run(command, { ...env, USE_PTY: "1" }, ["--git"]);
+  expect(baseline.status, baseline.stderr).toBe(0);
+  expect(result.status, result.stderr + result.stdout).toBe(baseline.status);
+  expect(result.stdout.replace(/\r\n/g, "\n")).toBe(baseline.stdout);
+  expect(result.stdout).toContain("+changed");
+  const regression = await w.run(command, { ...env, USE_PTY: "1", GIT_PAGER: pager, PAGER: pager }, ["--git"]);
+  expect(await readFile(join(w.dir, "pager-invoked"), "utf8")).toBe("invoked\n");
+  expect(regression.status).not.toBe(0);
+  expect(regression.stderr + regression.stdout).toContain("remote pty timed out");
+});
 it("registers a remote run for its lease's machine and starts the command as the leader of its own group with a proof on that machine", async () => {
   const w = await remoteWorld(`echo "${REG_ID} host_example"`);
   const result = await w.run('echo $$; ps -o pgid= -p $$; exit 7');
@@ -342,6 +414,12 @@ it("a remote command's exit status is the same with and without a registration",
     expect((await registered.run(command)).status, command).toBe(expected);
     expect((await plain.run(command)).status, command).toBe(expected);
   }
+});
+it.each([`echo "${REG_ID} host_example"`, 'echo "none off"'])("remote runner passes pager defaults for registration %s", async register => {
+  const w = await remoteWorld(register);
+  const result = await w.run('printf "%s %s\\n" "$GIT_PAGER" "$PAGER"');
+  expect(result.status, result.stderr).toBe(0);
+  expect(result.stdout).toBe(`${process.env.GIT_PAGER ?? "cat"} ${process.env.PAGER ?? "cat"}\n`);
 });
 it("never registers a run kept on this machine as remote, and registers a local retry for its own use", async () => {
   const w = await remoteWorld(`echo "${REG_ID} host_example"`);
@@ -3556,6 +3634,58 @@ it.each([
   const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
   expect(done).toBeTruthy(); expect(done).not.toContain("~/.bb-slots"); expect(done).not.toContain("status=");
   expect(await readFile(marker, "utf8")).toBe(markerText); expect(await readFile(join(w.mirror, "only"), "utf8")).toBe("preserve");
+}, 90000);
+it("uses the resolved Perl for result validation", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), attempt = "term_abcdefghij";
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "preserve");
+  await writeFile(join(work, `${w.key}.unreturned.test`), `attempt=${attempt}\n`);
+  const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true });
+  await writeFile(join(result, "ret.meta"), "status=skipped\n");
+  await writeFile(join(w.bin, "perl"), "#!/bin/sh\necho broken-perl >&2\nexit 1\n", { mode: 0o755 });
+  const before = await unreturnedSnapshot(w), r = await w.sh("echo local", { TRACE_RUNNER: "1" });
+  await expectRefusalAdjacent(w, "result over the limit");
+  expect(r.stdout + r.stderr).not.toContain("broken-perl"); expect(await unreturnedSnapshot(w)).toEqual(before);
+}, 90000);
+it.each([
+  ["nul", "attempt=term_abcde\0fghij\n", "term_abcdefghij"],
+  ["empty duplicate", "attempt=term_abcdefghij\nattempt=\n", "term_abcdefghij"],
+  ["duplicate", "attempt=term_abcdefghij\nattempt=term_abcdefghij\n", "term_abcdefghij\nterm_abcdefghij"],
+  ["non-ascii", "attempt=term_abcdefghié\n", "term_abcdefghié"],
+])("protects the mirror for malformed marker: %s", async (_kind, markerText, attempt) => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work");
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "preserve");
+  await writeFile(join(work, `${w.key}.unreturned.test`), markerText);
+  const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true });
+  await writeFile(join(result, "ret.meta"), "status=packed\nparts=1\n"); await writeFile(join(result, "ret.1"), "packed");
+  const before = await unreturnedSnapshot(w), r = await w.sh("echo local", { TRACE_RUNNER: "1", LC_ALL: "en_US.UTF-8" });
+  await expectRefusalAdjacent(w, "no result summary"); expect(r.stdout).toContain("result: no result folder recorded");
+  expect(await unreturnedSnapshot(w)).toEqual(before);
+  const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
+  expect(done).toBeTruthy(); expect(done).not.toContain(attempt); expect(done).not.toContain(w.home); expect(done).not.toContain("attempt=");
+}, 90000);
+it("protects the mirror when the marker cannot be read", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), attempt = "term_abcdefghij";
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "preserve");
+  const marker = join(work, `${w.key}.unreturned.test`); await writeFile(marker, `attempt=${attempt}\n`);
+  const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true });
+  await writeFile(join(result, "ret.meta"), "status=packed\nparts=1\n"); await writeFile(join(result, "ret.1"), "packed");
+  const before = await unreturnedSnapshot(w); await chmod(marker, 0o000);
+  try {
+    const r = await w.sh("echo local", { TRACE_RUNNER: "1" });
+    await expectRefusalAdjacent(w, "no result summary"); expect(r.stdout).toContain("result: no result folder recorded");
+  } finally { await chmod(marker, 0o600); }
+  expect(await unreturnedSnapshot(w)).toEqual(before);
+}, 90000);
+it.each(["none", "packed"])("uses the canonical result path for a valid %s marker", async status => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), attempt = "term_abcdefghij";
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "old");
+  await writeFile(join(work, `${w.key}.unreturned.test`), `attempt=${attempt}\nreturns=conflicting-path\u0000\n`);
+  const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true });
+  await writeFile(join(result, "ret.meta"), `status=${status}\nparts=1\n`); await writeFile(join(result, "ret.1"), "packed");
+  const r = await w.sh("echo remote", { TRACE_RUNNER: "1" });
+  const output = await readFile(join(w.dir, "log.runner"), "utf8");
+  expect(output).toContain(result); expect(output).not.toContain("conflicting-path");
+  expect(r.stderr).not.toContain("retrying locally"); expect(await exists(join(w.mirror, "only"))).toBe(false);
 }, 90000);
 it("stops a targeted run when the mirror has an unreturned result", async () => {
   const w = await world(), work = join(w.home, ".bb-slots", "work"); await mkdir(w.mirror, { recursive: true });

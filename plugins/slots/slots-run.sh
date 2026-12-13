@@ -378,6 +378,8 @@ if ($mode eq "exec" || $mode eq "execreg") {
     rename "$runs/$reg.json.tmp", "$runs/$reg.json" or die "proof\n";
   }; }
   $SIG{INT} = "DEFAULT"; $SIG{QUIT} = "DEFAULT";
+  $ENV{GIT_PAGER} = "cat" unless exists $ENV{GIT_PAGER};
+  $ENV{PAGER} = "cat" unless exists $ENV{PAGER};
   { no warnings; exec { $ARGV[0] } @ARGV; }
   print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
 }
@@ -415,6 +417,20 @@ if ($mode eq "clean") {
   open(my $i, "<", $a2) or die "$a2: $!\n"; my %keep; while (<$i>) { chomp; $keep{$_} = 1 } close $i;
   my %active = map { $_ => 1 } split /\n/, ($a3 // "");
   walk($m, sub { my ($r, $t) = @_; if ($t eq "d") { rmdir "$m/$r" } elsif (!$keep{$r}) { unlink "$m/$r" } }, 1, \%active);
+  exit 0;
+}
+if ($mode eq "marker") {
+  open(my $fh, "<", $m) or exit 1; binmode $fh or exit 1;
+  my $bytes = "";
+  while (1) {
+    my $n = sysread($fh, my $chunk, 8192);
+    exit 1 unless defined $n;
+    last if $n == 0;
+    $bytes .= $chunk;
+  }
+  close($fh) or exit 1;
+  my @attempts = grep { /^attempt=/ } split /\n/, $bytes, -1;
+  if (@attempts == 1 && $attempts[0] =~ /\Aattempt=(term_[a-z0-9]{10})\z/) { print $1 }
   exit 0;
 }
 if ($mode eq "statusdiff") {
@@ -625,7 +641,7 @@ done
 for u in "$m".unreturned.*; do
   [ -f "$u" ] || continue
   if [ -n "$(find "$u" -maxdepth 0 -mtime +7 2>/dev/null)" ]; then rm -f "$u"; continue; fi
-  ua=$(sed -n "s/^attempt=//p" "$u")
+  ua=$("$perl" -e "$pl" marker "$u" 2>/dev/null) || ua=
   ustate=missing
   case $ua in
     term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
@@ -656,15 +672,13 @@ for u in "$m".unreturned.*; do
       case $ua in
         term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
           expected=$ustate; case $ustate in unreadable|incomplete) expected=packed ;; missing) expected=__no_status_expected__ ;; esac
-          if [ -f "$ur.meta" ] && ! perl -e "use strict; use warnings; my (\$file,\$expected)=@ARGV; open my \$f, \"<\", \$file or exit 1; binmode \$f; my @s = grep { /^status=/ } <\$f>; exit(@s == 0 && \$expected eq \"__no_status_expected__\" ? 0 : @s == 1 && \$s[0] eq \"status=\$expected\\n\" ? 0 : 1);" "$ur.meta" "$expected"; then cause="unknown result state"; fi ;;
+          if [ -f "$ur.meta" ] && ! "$perl" -e "use strict; use warnings; my (\$file,\$expected)=@ARGV; open my \$f, \"<\", \$file or exit 1; binmode \$f; my @s = grep { /^status=/ } <\$f>; exit(@s == 0 && \$expected eq \"__no_status_expected__\" ? 0 : @s == 1 && \$s[0] eq \"status=\$expected\\n\" ? 0 : 1);" "$ur.meta" "$expected" 2>/dev/null; then cause="unknown result state"; fi ;;
       esac
       result="no result folder recorded"
-      if (LC_ALL=C; export LC_ALL; case $ua in
-        term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]) exit 0 ;;
-        *) exit 1 ;; esac); then result="~/.bb-slots/returns/$ua"; fi
+      [ -z "$ua" ] || result="~/.bb-slots/returns/$ua"
       fail "an earlier run from this worktree on this machine left files that exist only in the mirror ~/.bb-slots/work/${m##*/}; result: $result; cause: $cause" ;;
   esac
-  echo "slots-run: an earlier run from this worktree on this machine did not confirm that its files came back; they may be in $(sed -n "s/^returns=//p" "$u") or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
+  echo "slots-run: an earlier run from this worktree on this machine did not confirm that its files came back; they may be in $HOME/.bb-slots/returns/$ua or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
 done
 mkdir -p "$m" || fail "cannot create $m"
 trap "fail \"stopped while preparing the mirror\"" HUP INT TERM
