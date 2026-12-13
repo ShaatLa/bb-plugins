@@ -13,7 +13,7 @@ import { recordThreadLink } from "../lifecycle/thread-links";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
 import { effectiveInProgressStatus, getWorkflowPolicy, startsFromStatus } from "../shared/workflow-policy";
 import type { BbPluginApi, ExperimentalPluginRpcHandlerContext } from "@get-bb/plugin-sdk";
-import { applyRoleOnAttach, checkRoleOnAttach, correctRole, type LeadTransfer, type RolePath } from "../session-roles/service";
+import { applyRoleOnAttach, checkRoleOnAttach, correctRoleWrite, type LeadTransfer, type RolePath } from "../session-roles/service";
 import { noticeFormerLead } from "../session-roles/notice";
 import { threadUnavailable } from "../lifecycle/thread-links";
 import { z } from "zod";
@@ -30,6 +30,7 @@ import type {
 } from "../db";
 import {
   publishCommentsChanged,
+  publishProjectsChanged,
   publishTasksChanged,
   type TasksApiStore,
 } from "../api";
@@ -715,16 +716,19 @@ export function handlers(
   bb: BbPluginApi,
   store: TasksApiStore,
 ) {
-  const publishRoleChange = (task: Task, transfer: LeadTransfer | null) => {
+  const publishRoleChange = (task: Task, transfer: LeadTransfer | null, exception: boolean) => {
     publishThreadsChanged(bb, task.id);
     publishTasksChanged(bb, task.id, task.projectId);
-    if (transfer) publishCommentsChanged(bb, task.id);
+    // An over-limit exception writes its own history comment, with or without a lead handover.
+    if (transfer || exception) publishCommentsChanged(bb, task.id);
+    if (exception) publishProjectsChanged(bb, task.projectId);
   };
   /** The host still has the session and it is not archived, deleted or stopping; read before the write, never inside it. */
   const sessionAvailable = async (threadId: string) => {
     try { return !threadUnavailable(await bb.sdk.threads.get({ threadId })); } catch { return false; }
   };
-  const correct = async (input: { taskId: string; threadId: string; role: string | null; expected?: { role: string | null; historicalLead: boolean } }, actor: Parameters<typeof correctRole>[1]["actor"], path: RolePath) => {
+  /** `overLimitProjectId` is the tracker whose full limit the owner confirmed an exception for; it is checked against the card's tracker inside the write. */
+  const correct = async (input: { taskId: string; threadId: string; role: string | null; expected?: { role: string | null; historicalLead: boolean } }, actor: Parameters<typeof correctRoleWrite>[1]["actor"], path: RolePath, overLimitProjectId?: string) => {
     const task = requireTask(store.tasks, input.taskId);
     if (task.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
     const before = store.tasks.getTaskThreadByThreadId(task.id, input.threadId);
@@ -732,14 +736,20 @@ export function handlers(
     const available = before?.role === "lead" && before.historicalLead && input.role === "lead" ? await sessionAvailable(input.threadId) : undefined;
     // The host facts behind the slot check are read here, outside the write; the write checks again with them.
     const host = input.role ? await readFactsIfLimited(bb, store, task.projectId) : undefined;
-    const transfer = store.transaction(() => {
+    const written = store.transaction(() => {
+      // The card is read again with the write: a move, an archive or a tracker change since the host was read changes what was checked.
+      const fresh = store.tasks.getTask(task.id);
+      if (!fresh || fresh.archivedAt) throw new Error("Restore the task before dispatching or changing worker links");
+      if (overLimitProjectId !== undefined && fresh.projectId !== overLimitProjectId) throw new Error(`${task.key} is not in the tracker whose full limit was confirmed; nothing was changed. Choose the role again`);
+      if (fresh.projectId !== task.projectId) throw new Error(`${task.key} moved to another tracker while the role was being set; nothing was changed. Choose the role again`);
       // The state the caller saw is compared inside the write, so a role or a lead change made since then is never overwritten blindly.
       const current = input.expected ? store.tasks.getTaskThreadByThreadId(task.id, input.threadId) : undefined;
       if (input.expected && current && (current.role !== input.expected.role || current.historicalLead !== input.expected.historicalLead))
         throw new Error(`The role of this session changed since the card was loaded (now ${current.role === "lead" ? (current.historicalLead ? "Former lead" : "Active lead") : current.role ?? "no role"}); reload and try again`);
-      return correctRole(bb.storage.database(), { task, threadId: input.threadId, role: input.role, actor, store: store.tasks, path, available, host });
+      return correctRoleWrite(bb.storage.database(), { task: fresh, threadId: input.threadId, role: input.role, actor, store: store.tasks, path, available, host, overLimit: overLimitProjectId !== undefined });
     });
-    publishRoleChange(task, transfer);
+    const { transfer } = written;
+    publishRoleChange(task, transfer, written.exception);
     if (transfer) await noticeFormerLead(bb, store.tasks, transfer);
     return { taskThread: store.tasks.getTaskThreadByThreadId(task.id, input.threadId)! };
   };
@@ -778,8 +788,10 @@ export function handlers(
       return correct(input, { kind: "manager", authorization: input.authorization }, context?.path ?? "manager RPC");
     },
 
-    updateTaskThreadRole(input: z.infer<typeof delegationRpcContract.updateTaskThreadRole.input>) {
-      return correct(input, { kind: "owner" }, "owner app");
+    updateTaskThreadRole(input: z.infer<typeof delegationRpcContract.updateTaskThreadRole.input>, context?: Context) {
+      // The route cannot prove who calls it; a plugin at least is named by the host, and a plugin never gets the over-limit exception.
+      if (input.overLimitConfirmation && context?.experimental_caller.kind === "plugin") throw new Error("An over-limit role assignment is the owner app's own confirmation and is refused for a plugin; nothing was changed");
+      return correct(input, { kind: "owner" }, "owner app", input.overLimitConfirmation?.projectId);
     },
 
     async taskThreadsDetach(input: z.infer<typeof delegationRpcContract.taskThreadsDetach.input>) {

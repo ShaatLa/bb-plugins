@@ -1,5 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
+import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -51,6 +52,25 @@ export function recordAudit(db: Database, entry: AuditEntry): boolean {
   db.prepare<(string | number | null)[]>("INSERT INTO active_card_audit(project_id, task_id, task_key, at, path, actor, outcome, occupancy, card_limit, cause, dedupe) VALUES (?,?,?,?,?,?,?,?,?,?,?)")
     .run(entry.projectId, entry.taskId ?? null, entry.taskKey ?? null, new Date().toISOString(), entry.path, entry.actor, entry.outcome, entry.occupancy, entry.limit, entry.cause, entry.dedupe ?? null);
   return true;
+}
+
+/**
+ * The audit paths of a role assigned above the limit. Each names the route and says its caller is unverified, because the origin line shows the path as it is. The card took a slot with the
+ * write, holds none, or the host read could not tell: only the first may be read as where a slot came from.
+ */
+const OVER_LIMIT_PATH = `${OVER_LIMIT_ACTOR}: role assigned above the limit`;
+export const OVER_LIMIT_PATH_HOLDER = `${OVER_LIMIT_PATH}, slot taken`;
+export const OVER_LIMIT_PATH_NO_SLOT = `${OVER_LIMIT_PATH}, no slot taken`;
+export const OVER_LIMIT_PATH_UNVERIFIED = `${OVER_LIMIT_PATH}, slot not verified`;
+/** The cause of an overage episode that this kind of assignment opened. */
+export const OVER_LIMIT_OVERAGE_CAUSE = "owner_app_role_exception";
+
+/** The latest over-limit assignment of each card in this tracker, read by id from the audit (not from its newest rows). */
+export function lastOverLimitAssignments(db: Database, projectId: string, taskIds: readonly string[]): Map<string, string> {
+  if (!taskIds.length) return new Map();
+  return new Map(db.prepare<[string, string, string], { task_id: string; at: string }>(
+    "SELECT task_id, MAX(at) AS at FROM active_card_audit WHERE project_id=? AND actor=? AND outcome='admitted' AND task_id IN (SELECT value FROM json_each(?)) GROUP BY task_id")
+    .all(projectId, OVER_LIMIT_ACTOR, JSON.stringify(taskIds)).map((row) => [row.task_id, row.at] as const));
 }
 
 export interface AuditRow { id: number; at: string; path: string; actor: string; outcome: AuditOutcome; taskKey: string | null; occupancy: number | null; limit: number | null; cause: string }

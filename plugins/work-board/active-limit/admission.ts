@@ -3,13 +3,14 @@ import { clampWaitReason, WAIT_REASON_MAX_LENGTH } from "../shared/wait-reason";
 import type { TasksApiStore } from "../api";
 import { executorHolderRoles } from "../config/executor-holder-roles";
 import { workerAttachmentSql } from "../activity/qualification";
-import { computeOccupancy, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
+import { computeOccupancy, factsCover, readWorkFacts, type Occupancy, type OccupancyOptions, type WorkFacts } from "./occupancy";
 import { openGateAttemptOf } from "./gate-store";
-import { getLimit, insertReservation, openReservationOf, recordAudit, settleAttempt, type Reservation } from "./store";
+import { ACTIVE_CARD_LIMIT_CODE, OVER_LIMIT_ACTOR } from "../shared/active-limit";
+import { getLimit, insertReservation, openReservationOf, OVER_LIMIT_OVERAGE_CAUSE, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, recordAudit, setOverage, settleAttempt, type Reservation } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-export const LIMIT_CODE = "project_active_card_limit";
+export const LIMIT_CODE = ACTIVE_CARD_LIMIT_CODE;
 
 /** Where a start came from, as the audit names it. */
 export type AdmissionPath = "manual start" | "scheduled start" | "queue start" | "delegate" | "existing thread" | "attach" | "role change";
@@ -49,13 +50,13 @@ export type Admission =
  * Whether `taskId` may take a slot now, read from Work Board's records and the host facts read before. It never writes, so display and sweeps can ask.
  * A card that already holds a slot (a lead, work, a start in flight) keeps it and continues; a closed or archived card and an epic are not admitted work.
  */
-export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: OccupancyOptions = {}): Admission {
+export function inspectAdmission(db: Database, taskId: string, facts?: WorkFacts, verified = true, options: OccupancyOptions = {}, nowMs = Date.now()): Admission {
   const card = cardOf(db, taskId);
   if (!card) return { kind: "off" };
   const { limit } = getLimit(db, card.project_id);
   if (limit === null) return { kind: "off" };
   if (card.type === "epic") return { kind: "exempt" };
-  const occupancy = computeOccupancy(db, card.project_id, facts, verified, Date.now(), options);
+  const occupancy = computeOccupancy(db, card.project_id, facts, verified, nowMs, options);
   if (occupancy.holders.some((holder) => holder.taskId === taskId)) return { kind: "holds", occupancy };
   if (occupancy.count >= limit) return { kind: "full", occupancy, limit };
   return { kind: "admitted", occupancy, reservation: null };
@@ -158,15 +159,68 @@ export function automatedHold(db: Database, input: { taskId: string; path: Admis
 /** The roles that start work on a card: the lead, the roles whose start the Overview gate holds, and the roles the project names as executor holders. */
 const SLOT_ROLES = new Set(["lead", "executor", "designer", "qa"]);
 
+/** An owner-app role write that the limit would refuse, admitted above it by the owner's confirmed exception: what was observed before the write, and the host read the comparison after it must reuse. */
+export interface RoleException { projectId: string; taskId: string; taskKey: string; observed: number; limit: number; nowMs: number; facts: WorkFacts | undefined; hostVerified: boolean }
+
+/**
+ * The facts of the card the write touched are valid only for the link rows they were read for, and the write itself changes one of them: they are judged again for that card alone, after the
+ * qualification of every touched link is shown unchanged. Nothing else can have changed them, since the write and this check run in one synchronous transaction.
+ */
+const afterOwnWrite = (facts: WorkFacts | undefined, taskId: string): WorkFacts | undefined => {
+  const seen = facts?.get(taskId);
+  if (!facts || !seen) return facts;
+  const { valid: _own, ...rest } = seen;
+  return new Map(facts).set(taskId, rest);
+};
+
 /**
  * A role that starts work needs the card's slot, read where the role is written (inside the caller's transaction, from Work Board's own records). A session that already exists
  * (Spawn Gate's attach) is admitted and the overage is recorded by the sweep; a roleless attach is a reference and takes nothing.
+ * With `overLimit` (only the owner app's confirmed request) a refusal for a full limit is not thrown: the exception is returned for the caller to record once the role is written.
+ * Capacity that is free, a card that already holds a slot, a roleless change and a role that needs no slot are admitted as ever and return null.
  */
-export function admitRole(db: Database, input: { taskId: string; role: string | null; path: string; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined }): void {
-  if (!input.role) return;
+export function admitRole(db: Database, input: { taskId: string; role: string | null; path: string; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean }): RoleException | null {
+  if (!input.role) return null;
   const card = cardOf(db, input.taskId);
-  if (!card || !(SLOT_ROLES.has(input.role) || executorHolderRoles(db, card.project_id).includes(input.role))) return;
+  if (!card || !(SLOT_ROLES.has(input.role) || executorHolderRoles(db, card.project_id).includes(input.role))) return null;
+  if (input.overLimit) {
+    const nowMs = Date.now();
+    const result = inspectAdmission(db, input.taskId, input.host?.facts, input.host?.verified, {}, nowMs);
+    if (result.kind === "full") return { projectId: card.project_id, taskId: input.taskId, taskKey: card.key, observed: result.occupancy.count, limit: result.limit, nowMs, facts: input.host?.facts, hostVerified: input.host?.facts !== undefined && input.host.verified === true && result.occupancy.verified && factsCover(db, card.project_id, input.host.facts) };
+  }
   admit(db, { taskId: input.taskId, path: "role change", actor: `${input.actor} (${input.path})`, tolerate: input.path === "Spawn Gate RPC", facts: input.host?.facts, verified: input.host?.verified });
+  return null;
+}
+
+/** Whether a link counts as card work in the host's prequalified facts (the same rule the occupancy count and the pause-ending loop use). */
+export function linkQualifies(db: Database, linkId: string): boolean {
+  return Boolean(db.prepare<[string], { q: number }>(`SELECT ${workerAttachmentSql("x")} AS q FROM task_threads x WHERE x.id=?`).get(linkId)?.q);
+}
+
+/**
+ * Records, in the caller's transaction and after the role is written, an exception `admitRole` returned: one audit entry, and the overage episode when this assignment is what took the
+ * project from at the limit to above it. The facts behind the count are a prequalified summary, so the count after the write is only claimed when the host read was complete and the write left
+ * the qualification of every link it touched (the target and a demoted incumbent) as it was (`qualificationUnchanged`), judged at the same time and with the same facts; otherwise only the
+ * count observed before the write is recorded and nothing is said about the card's slot or the overage.
+ */
+export function recordRoleException(db: Database, exception: RoleException, input: { role: string; threadId: string; qualificationUnchanged: boolean }): { postCount: number | null; holds: boolean | null; text: string } {
+  const { projectId, taskId, taskKey, observed, limit, nowMs } = exception;
+  const after = exception.hostVerified && input.qualificationUnchanged ? computeOccupancy(db, projectId, afterOwnWrite(exception.facts, taskId), true, nowMs) : null;
+  const verified = after !== null && after.verified;
+  const holds = verified ? after.holders.some((holder) => holder.taskId === taskId) : null;
+  const before = `${holdText(observed, limit)} before this write`;
+  // With no verified count after the write, nothing is said about the card's slot: the copy states only what was observed before it.
+  const text = !verified ? `${before}; whether the card holds a slot is not verified`
+    : holds ? `${before}; ${after.count} of ${limit} after it, and the card holds a slot`
+      : `${before}; ${after.count} of ${limit} after it, and the card holds no slot`;
+  const cause = `role ${input.role} on @thread:${input.threadId} was assigned over the limit by the owner-app route (caller unverified): ${text}${holds ? "; new starts wait while no slot is free" : ""}`;
+  recordAudit(db, { projectId, taskId, taskKey, path: holds === null ? OVER_LIMIT_PATH_UNVERIFIED : holds ? OVER_LIMIT_PATH_HOLDER : OVER_LIMIT_PATH_NO_SLOT, actor: OVER_LIMIT_ACTOR, outcome: "admitted", occupancy: verified ? after.count : null, limit, cause });
+  // A verified crossing this assignment caused (it added a holder at the limit) opens the episode; an episode already open, or any crossing that is not verified, is left to the sweep and keeps its own cause.
+  if (verified && holds && observed === limit && after.count > limit && getLimit(db, projectId).overageSince === null) {
+    setOverage(db, projectId, { since: new Date(nowMs).toISOString(), cause: OVER_LIMIT_OVERAGE_CAUSE });
+    recordAudit(db, { projectId, taskId, taskKey, path: "role change", actor: OVER_LIMIT_ACTOR, outcome: "overage", occupancy: after.count, limit, cause: `${OVER_LIMIT_OVERAGE_CAUSE}: ${holdText(after.count, limit)}; later starts are held, nothing is stopped` });
+  }
+  return { postCount: verified ? after.count : null, holds, text };
 }
 
 /**

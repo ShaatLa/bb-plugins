@@ -9,12 +9,13 @@ import { holdText } from "./admission";
 import { readGateCapability } from "./gate";
 import { listUnresolvedGateAttempts } from "./gate-store";
 import { gateReconcileOutput, GATE_PLUGIN } from "../shared/active-gate";
+import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import { computeOccupancy, readWorkFacts, type WorkFacts } from "./occupancy";
 import { TURN_EVENTS } from "./admission";
 import { isClosedIn } from "../db/status-sql";
 import { observeHolds } from "./origin";
 import { searchAttentionMarker } from "../steer";
-import { bindReservation, expireReservation, getLimit, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
+import { bindReservation, expireReservation, getLimit, lastOverLimitAssignments, listAudit, recordAudit, resolveUnknown, setOverage, slotMarker, writeLimit } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -49,10 +50,12 @@ export function activeLimitHandlers(bb: BbPluginApi, store: TasksApiStore) {
       const occupancy = computeOccupancy(db, projectId, facts, verified);
       const reservations = new Map(db.prepare<[string], { id: string; task_id: string; state: "reserved" | "unknown" }>("SELECT id, task_id, state FROM active_card_reservations WHERE project_id=? AND state IN ('reserved','unknown')").all(projectId).map((row) => [row.task_id, row] as const));
       const origins = observeHolds(db, projectId, occupancy.holders, verified);
+      // History only: when a role was last assigned to the card above the limit in this tracker. It never gives a card a slot.
+      const assigned = lastOverLimitAssignments(db, projectId, occupancy.holders.map((holder) => holder.taskId));
       const turnClaims = new Map(db.prepare<[string], { task_id: string; dispatch_key: string; claimed_at: string }>("SELECT task_id, dispatch_key, claimed_at FROM active_card_turn_claims WHERE project_id=?").all(projectId).map((row) => [row.task_id, { dispatchKey: row.dispatch_key, claimedAt: row.claimed_at }] as const));
       return {
         limit: occupancy.limit, revision: occupancy.revision, count: occupancy.count, pending: occupancy.pending, overLimit: occupancy.overLimit, verified: occupancy.verified, readAt: occupancy.readAt,
-        holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
+        holders: occupancy.holders.map((holder) => ({ ...holder, origin: origins.get(holder.taskId) ?? null, ...(assigned.has(holder.taskId) ? { overLimitAssignedAt: assigned.get(holder.taskId)! } : {}), ...(turnClaims.has(holder.taskId) ? { turnClaim: turnClaims.get(holder.taskId)! } : {}), ...(reservations.has(holder.taskId) ? { reservation: reservations.get(holder.taskId)!.state, reservationId: reservations.get(holder.taskId)!.id } : {}) })),
         enablement: await enablement(bb, store, projectId),
         gateAttempts: listUnresolvedGateAttempts(db, projectId).map((attempt) => ({ attemptId: attempt.attemptId, reservationId: attempt.reservationId, taskId: attempt.taskId, key: attempt.taskKey, state: attempt.state as "reserved" | "unknown" | "attachment_pending", slot: attempt.slot, threadId: attempt.threadId, pendingReason: attempt.pendingReason, createdAt: attempt.createdAt })),
         audit: listAudit(db, projectId, 20),
@@ -188,7 +191,8 @@ function trackOverage(db: Database, projectId: string, count: number): void {
   const state = getLimit(db, projectId);
   const over = state.limit !== null && count > state.limit;
   if (over && !state.overageSince) {
-    const last = db.prepare<[string], { outcome: string; cause: string }>("SELECT outcome, cause FROM active_card_audit WHERE project_id=? AND outcome IN ('limit_changed','admitted','overage_cleared') ORDER BY id DESC LIMIT 1").get(projectId);
+    // An owner-app role exception is history of its own: its verified crossings record their cause in the same transaction, and any other one says nothing about why the count is over.
+    const last = db.prepare<[string, string], { outcome: string; cause: string }>("SELECT outcome, cause FROM active_card_audit WHERE project_id=? AND actor<>? AND outcome IN ('limit_changed','admitted','overage_cleared') ORDER BY id DESC LIMIT 1").get(projectId, OVER_LIMIT_ACTOR);
     const unknownLaunch = Boolean(db.prepare<[string, string, string, string], { one: number }>(
       `SELECT 1 AS one FROM active_card_reservations WHERE project_id=? AND state='unknown'
        UNION SELECT 1 FROM scheduled_starts WHERE project_id=? AND state='unknown' UNION SELECT 1 FROM queue_starts WHERE project_id=? AND state='unknown'

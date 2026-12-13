@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { act, cleanup, fireEvent, waitFor, within } from "@testing-library/react";
+import { act, cleanup, fireEvent, screen, waitFor, within } from "@testing-library/react";
 import { useState, type ComponentProps } from "react";
 import { afterEach, expect, it } from "vitest";
 import { installTestPluginRuntime, renderSlot } from "@get-bb/plugin-sdk/testing/app";
@@ -64,6 +64,102 @@ it("shows a refusal of a role change on the card", async () => {
   });
   fireEvent.change(await slot.findByLabelText("Role of New session"), { target: { value: "lead" } });
   expect((await slot.findByRole("alert")).textContent).toContain("not one of");
+});
+
+const FULL = "project_active_card_limit: EXA-1 cannot take a new active-card slot: 2 of 2 are in use in this project";
+const limitState = (count: number, limit: number | null) => ({ count, limit });
+/** A picker whose first role write the full limit refuses and whose repeat the owner's confirmation lets through. */
+function fullLimit(over: { first?: () => unknown; limit?: () => unknown } = {}) {
+  return {
+    getSessionRoles: () => catalog,
+    getActiveCardLimit: over.limit ?? (() => limitState(2, 2)),
+    updateTaskThreadRole: (input: unknown) => {
+      if ((input as { overLimitConfirmation?: unknown }).overLimitConfirmation) return { taskThread: link("thr_ccc", "New session", rpcInput(input).role as string | null) };
+      return (over.first ?? (() => { throw new Error(FULL); }))();
+    },
+  };
+}
+const roleWrites = (slot: { rpcCalls: { method: string; input: unknown }[] }) => slot.rpcCalls.filter((call) => call.method === "updateTaskThreadRole");
+
+it("asks before assigning a role above a full limit: the first request carries no confirmation, cancel changes nothing", async () => {
+  const slot = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, { rpc: fullLimit() });
+  const picker = await slot.findByLabelText("Role of New session") as HTMLSelectElement;
+  fireEvent.change(picker, { target: { value: "lead" } });
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("The active-card limit is full");
+  expect(dialog.textContent).toContain("2 of 2 active cards");
+  expect(dialog.textContent).toContain("Assign Lead to New session above the limit?");
+  expect(dialog.textContent).toContain("exception");
+  expect(dialog.textContent).toContain("new starts wait while no slot is free");
+  expect(roleWrites(slot)).toEqual([{ method: "updateTaskThreadRole", input: { taskId: task.id, threadId: "thr_ccc", role: "lead", expected: { role: null, historicalLead: false } } }]);
+  expect(slot.rpcCalls.filter((call) => call.method === "getActiveCardLimit")).toEqual([{ method: "getActiveCardLimit", input: { projectId: task.projectId } }]);
+  expect(picker.disabled).toBe(true);
+  fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(roleWrites(slot)).toHaveLength(1);
+  expect(picker.value).toBe("");
+  expect(picker.disabled).toBe(false);
+  expect(slot.queryByRole("alert")).toBeNull();
+});
+
+it("repeats the same request once with the confirmation for the tracker whose count was shown", async () => {
+  const slot = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, { rpc: fullLimit() });
+  fireEvent.change(await slot.findByLabelText("Role of New session"), { target: { value: "executor" } });
+  const dialog = await screen.findByRole("dialog");
+  expect(dialog.textContent).toContain("Assign Executor to New session above the limit?");
+  fireEvent.click(within(dialog).getByRole("button", { name: "Assign above the limit" }));
+  await waitFor(() => expect(roleWrites(slot)).toHaveLength(2));
+  const base = { taskId: task.id, threadId: "thr_ccc", role: "executor", expected: { role: null, historicalLead: false } };
+  expect(roleWrites(slot).map((call) => call.input)).toEqual([base, { ...base, overLimitConfirmation: { allowOverLimit: true, projectId: task.projectId } }]);
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(slot.queryByRole("alert")).toBeNull();
+});
+
+it("shows a refused confirmation and never repeats it", async () => {
+  const slot = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, {
+    rpc: { ...fullLimit(), updateTaskThreadRole: (input: unknown) => { throw new Error((input as { overLimitConfirmation?: unknown }).overLimitConfirmation ? "not in the tracker whose full limit was confirmed" : FULL); } },
+  });
+  fireEvent.change(await slot.findByLabelText("Role of New session"), { target: { value: "lead" } });
+  fireEvent.click(within(await screen.findByRole("dialog")).getByRole("button", { name: "Assign above the limit" }));
+  expect((await slot.findByRole("alert")).textContent).toContain("not in the tracker");
+  await settle();
+  expect(roleWrites(slot)).toHaveLength(2);
+  expect(screen.queryByRole("dialog")).toBeNull();
+});
+
+it("does not open the confirmation for another error, for a limit with room again or for a count it cannot read", async () => {
+  const other = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, { rpc: fullLimit({ first: () => { throw new Error("The role of this session changed since the card was loaded"); } }) });
+  fireEvent.change(await other.findByLabelText("Role of New session"), { target: { value: "lead" } });
+  expect((await other.findByRole("alert")).textContent).toContain("changed since the card was loaded");
+  expect(other.rpcCalls.some((call) => call.method === "getActiveCardLimit")).toBe(false);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  cleanup();
+
+  const room = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, { rpc: fullLimit({ limit: () => limitState(1, 2) }) });
+  fireEvent.change(await room.findByLabelText("Role of New session"), { target: { value: "lead" } });
+  expect((await room.findByRole("alert")).textContent).toContain("has room again");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(roleWrites(room)).toHaveLength(1);
+  cleanup();
+
+  const unreadable = renderSlot({ component: Sessions }, { threads: [link("thr_ccc", "New session", null)] }, { rpc: fullLimit({ limit: () => { throw new Error("offline"); } }) });
+  fireEvent.change(await unreadable.findByLabelText("Role of New session"), { target: { value: "lead" } });
+  expect((await unreadable.findByRole("alert")).textContent).toMatch(/count could not be read \(offline\)/);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(roleWrites(unreadable)).toHaveLength(1);
+});
+
+it("drops a pending confirmation when the card moves to another tracker", async () => {
+  function Moving() {
+    const [moved, setMoved] = useState(false);
+    return <><button type="button" onClick={() => setMoved(true)}>Move card</button><Sessions task={moved ? { ...task, projectId: "01HZZZZZZZZZZZZZZZZZZZZZP2" } : task} threads={[link("thr_ccc", "New session", null)]} /></>;
+  }
+  const slot = renderSlot({ component: Moving }, {}, { rpc: fullLimit() });
+  fireEvent.change(await slot.findByLabelText("Role of New session"), { target: { value: "lead" } });
+  await screen.findByRole("dialog");
+  fireEvent.click(screen.getByText("Move card"));
+  await waitFor(() => expect(screen.queryByRole("dialog")).toBeNull());
+  expect(roleWrites(slot)).toHaveLength(1);
 });
 
 const writes = (slot: { rpcCalls: { method: string; input: unknown }[] }) => slot.rpcCalls.filter((call) => call.method === "updateSessionRoles");

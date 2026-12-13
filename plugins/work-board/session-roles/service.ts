@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { Task, TasksStore } from "../db";
-import { admitRole } from "../active-limit/admission";
+import { admitRole, linkQualifies, recordRoleException } from "../active-limit/admission";
+import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
 import type { WorkFacts } from "../active-limit/occupancy";
 import { consumeGrant } from "./grants";
 import { revokeDodCheckGrants } from "../dod/grants";
@@ -19,7 +20,9 @@ export type RolePath = "owner app" | "manager CLI" | "manager RPC" | "Spawn Gate
 /** A lead handed over inside one write: the incumbent stays on the card as a former lead. */
 export type LeadTransfer = { taskId: string; taskKey: string; previousThreadId: string; successorThreadId: string };
 /** `host` is what the host said about the project's cards, read before the transaction; the slot check in the write uses it. */
-export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined };
+export type RoleWriteContext = { store: TasksStore; path: RolePath; actor: string; host?: { facts?: WorkFacts | undefined; verified?: boolean | undefined } | undefined; overLimit?: boolean };
+/** What one role write did: the lead it handed over, and whether it was admitted above the limit by the owner's confirmed exception. */
+export type RoleWrite = { transfer: LeadTransfer | null; exception: boolean };
 
 type Row = { role: string | null; historical_lead: number };
 const rowOf = (db: Database, taskId: string, threadId: string) =>
@@ -40,28 +43,47 @@ function setRole(db: Database, task: Pick<Task, "id">, threadId: string, role: s
 /**
  * Write a role. A lead takes the card's one current-lead slot: the incumbent, whatever its session is doing, is marked a former lead
  * (it keeps the role) and the transfer is logged on the card, all in the caller's transaction. The partial unique index backs the invariant.
+ * An owner-app write the limit would refuse is let through only with `context.overLimit`; it is then recorded on the card and in the active-card audit, under the route's own label.
  */
-function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext, previous?: string | null): LeadTransfer | null {
+function writeRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string | null, context: RoleWriteContext, previous?: string | null): RoleWrite {
   // Taking a role that starts work needs the card's project slot; a card that already holds one keeps it.
-  admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host });
-  if (role !== LEAD_ROLE) { setRole(db, task, threadId, role); return null; }
-  const incumbent = db.prepare<[string, string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId);
-  if (incumbent) {
-    revokeDodCheckGrants(db, task.id, { holder: incumbent.thread_id });
-    db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
+  const exception = admitRole(db, { taskId: task.id, role, path: context.path, actor: context.actor, host: context.host, overLimit: context.overLimit });
+  const actor = exception ? OVER_LIMIT_ACTOR : context.actor;
+  const incumbent = role === LEAD_ROLE
+    ? db.prepare<[string, string], { id: string; thread_id: string }>("SELECT id, thread_id FROM task_threads WHERE task_id = ? AND role = 'lead' AND historical_lead = 0 AND thread_id <> ?").get(task.id, threadId)
+    : undefined;
+  // The links this write can move in or out of the host's qualification of card work: the target, and the lead it replaces.
+  const touched = exception ? [db.prepare<[string, string], { id: string }>("SELECT id FROM task_threads WHERE task_id = ? AND thread_id = ?").get(task.id, threadId)?.id, incumbent?.id].filter((id): id is string => id !== undefined) : [];
+  const qualifiedBefore = touched.map((id) => linkQualifies(db, id));
+  let transfer: LeadTransfer | null = null;
+  if (role !== LEAD_ROLE) setRole(db, task, threadId, role);
+  else {
+    if (incumbent) {
+      revokeDodCheckGrants(db, task.id, { holder: incumbent.thread_id });
+      db.prepare<[string, string]>("UPDATE task_threads SET historical_lead = 1 WHERE task_id = ? AND thread_id = ?").run(task.id, incumbent.thread_id);
+    }
+    setRole(db, task, threadId, LEAD_ROLE);
+    if (incumbent) {
+      context.store.createComment({
+        taskId: task.id, threadId, kind: "system", authorName: "Work Board",
+        body: `Lead replaced on ${task.key}: @thread:${incumbent.thread_id} is now a former lead, @thread:${threadId} is the active lead${previous === undefined ? "" : ` (was ${previous ?? "unassigned"})`} (by ${actor}, ${context.path})`,
+      });
+      transfer = { taskId: task.id, taskKey: task.key, previousThreadId: incumbent.thread_id, successorThreadId: threadId };
+    }
   }
-  setRole(db, task, threadId, LEAD_ROLE);
-  if (!incumbent) return null;
-  context.store.createComment({
-    taskId: task.id, threadId, kind: "system", authorName: "Work Board",
-    body: `Lead replaced on ${task.key}: @thread:${incumbent.thread_id} is now a former lead, @thread:${threadId} is the active lead${previous === undefined ? "" : ` (was ${previous ?? "unassigned"})`} (by ${context.actor}, ${context.path})`,
-  });
-  return { taskId: task.id, taskKey: task.key, previousThreadId: incumbent.thread_id, successorThreadId: threadId };
+  if (exception) {
+    const recorded = recordRoleException(db, exception, { role: role!, threadId, qualificationUnchanged: touched.every((id, index) => linkQualifies(db, id) === qualifiedBefore[index]) });
+    context.store.createComment({
+      taskId: task.id, threadId, kind: "system", authorName: "Work Board",
+      body: `Active-card limit exception on ${task.key}: role ${role} assigned to @thread:${threadId} above the limit (${recorded.text}) by ${actor}, ${context.path}. New starts wait while no slot is free`,
+    });
+  }
+  return { transfer, exception: exception !== null };
 }
 
 /** Apply a validated native-tool write and record it in the same transaction. */
 export function writeAgentRole(db: Database, task: Pick<Task, "id" | "key">, threadId: string, previous: string | null, role: string | null, context: RoleWriteContext): LeadTransfer | null {
-  const transfer = writeRole(db, task, threadId, role, context, previous);
+  const { transfer } = writeRole(db, task, threadId, role, context, previous);
   if (!transfer) context.store.createComment({
     taskId: task.id, threadId, kind: "system", authorName: "Work Board",
     body: `Session role on ${task.key}: @thread:${threadId} changed from ${previous ?? "none"} to ${role ?? "none"} (by ${context.actor}, ${context.path})`,
@@ -108,24 +130,29 @@ export function checkRoleOnAttach(db: Database, input: { task: Pick<Task, "id" |
 }
 
 export function applyRoleOnAttach(db: Database, task: Pick<Task, "id" | "key">, threadId: string, role: string, context: RoleWriteContext): LeadTransfer | null {
-  return writeRole(db, task, threadId, role, context);
+  return writeRole(db, task, threadId, role, context).transfer;
 }
 
 /**
  * Change, clear or reactivate the role of an attached session: the owner's card picker, or the manager with the grant prepared for exactly this change.
  * Setting `lead` on a former lead brings it back and demotes the incumbent; `available` says the host still has that session.
  */
-export function correctRole(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string | null; actor: { kind: "owner" } | { kind: "manager"; authorization: string }; store: TasksStore; path: RolePath; available?: boolean; host?: RoleWriteContext["host"] }): LeadTransfer | null {
+export function correctRole(db: Database, input: Parameters<typeof correctRoleWrite>[1]): LeadTransfer | null {
+  return correctRoleWrite(db, input).transfer;
+}
+
+/** `overLimit` is the owner app's confirmed exception and is never honored for a manager's grant. */
+export function correctRoleWrite(db: Database, input: { task: Pick<Task, "id" | "key" | "projectId">; threadId: string; role: string | null; actor: { kind: "owner" } | { kind: "manager"; authorization: string }; store: TasksStore; path: RolePath; available?: boolean; host?: RoleWriteContext["host"]; overLimit?: boolean }): RoleWrite {
   const { task, threadId, role } = input;
   const current = rowOf(db, task.id, threadId);
   if (!current) throw new Error(`Thread ${threadId} is not attached to ${task.key}`);
   if (role !== null && !isActiveRole(sessionRoleCatalog(db, task.projectId), role))
     throw new Error(`Role ${role} is not one of the project's session roles; choose an active one or clear the role`);
   const actor = input.actor.kind === "manager" ? consumeGrant(db, input.actor.authorization, task.projectId, { kind: "correct", taskId: task.id, threadId, role, expectedRole: current.role }) : "owner";
-  if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) { if (role === null) invalidateRestore(db, task.id, threadId); return null; }
+  if (current.role === role && !(role === LEAD_ROLE && current.historical_lead === 1)) { if (role === null) invalidateRestore(db, task.id, threadId); return { transfer: null, exception: false }; }
   if (current.role === LEAD_ROLE && current.historical_lead === 1 && role === LEAD_ROLE && input.available !== true)
     throw new Error(`${threadId} is a former lead of ${task.key} and its session is no longer available, so it cannot take the lead role back`);
-  return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor, host: input.host });
+  return writeRole(db, task, threadId, role, { store: input.store, path: input.path, actor, host: input.host, overLimit: input.actor.kind === "owner" && input.overLimit === true });
 }
 
 /** Replace a project's catalog: the owner's settings, or the manager with a grant for exactly this catalog and revision. */

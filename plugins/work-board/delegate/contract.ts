@@ -38,8 +38,10 @@ export const delegationRpcContract = defineRpcContract({
     output: z.object({ taskThread: taskThreadSchema }).strict(),
   },
   // The owner's card role picker (the app route; never called from the CLI). `expected` is the role and former-lead state the card showed: a write over a changed state is refused.
+  // `overLimitConfirmation` is sent only to repeat a request the full active-card limit refused, after the picker told the owner the limit is full: `projectId` is the tracker whose count it showed,
+  // and a card now in another tracker is refused. It admits a role that needs a slot above the limit, for that one write; the route cannot prove who sent it, so every record of it says so.
   updateTaskThreadRole: {
-    input: z.object({ taskId: idSchema, threadId: threadIdSchema, role: roleKeySchema.nullable(), expected: z.object({ role: roleKeySchema.nullable(), historicalLead: z.boolean() }).strict() }).strict(),
+    input: z.object({ taskId: idSchema, threadId: threadIdSchema, role: roleKeySchema.nullable(), expected: z.object({ role: roleKeySchema.nullable(), historicalLead: z.boolean() }).strict(), overLimitConfirmation: z.object({ allowOverLimit: z.literal(true), projectId: idSchema }).strict().optional() }).strict(),
     output: z.object({ taskThread: taskThreadSchema }).strict(),
   },
   taskThreadsDetach: {

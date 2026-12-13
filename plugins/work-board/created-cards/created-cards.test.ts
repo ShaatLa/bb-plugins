@@ -358,6 +358,28 @@ describe("claiming the lead of a card the session split off", () => {
     } finally { await dispose(f); }
   });
 
+  it("stays refused at the active-card limit after the owner assigned a role above it, with nothing written", async () => {
+    const f = await setup();
+    try {
+      const key = await split(f);
+      await f.lead("EXA-2", "thr_busy");
+      const { revision } = getLimit(f.db, f.projectId);
+      expect(writeLimit(f.db, f.projectId, 2, revision).status).toBe("saved");
+      // The owner-app route admits one more role above the full limit on an unrelated card ...
+      const extra = JSON.parse(await f.ok("create", "--project", "EXA", "--title", "Third card", "--json")).task.key as string;
+      await f.ok("attach", extra, "--thread", "thr_extra");
+      await f.call("updateTaskThreadRole", { taskId: f.taskId(extra), threadId: "thr_extra", role: "lead", expected: { role: null, historicalLead: false }, overLimitConfirmation: { allowOverLimit: true, projectId: f.projectId } });
+      expect(f.count("SELECT COUNT(*) AS n FROM active_card_audit WHERE actor=?", "owner-app route (caller unverified)")).toBe(1);
+      // ... and the native claim of the created card is refused all the same.
+      const result = await f.claim(LEAD, key);
+      expect(result).toSatisfy(refused);
+      expect(text(result)).toMatch(/project_active_card_limit/);
+      expect(f.roleOf(key, LEAD)).toBeUndefined();
+      expect(f.store.tasks.listTaskThreads(f.taskId(key))).toHaveLength(0);
+      expect(f.count("SELECT COUNT(*) AS n FROM active_card_audit WHERE actor=?", "owner-app route (caller unverified)")).toBe(1);
+    } finally { await dispose(f); }
+  });
+
   it("is refused at the project's active-card limit with nothing written", async () => {
     const f = await setup();
     try {

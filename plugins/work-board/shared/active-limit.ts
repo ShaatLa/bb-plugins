@@ -3,6 +3,10 @@ import { unresolvedAttemptSchema } from "./active-gate";
 
 const ulid = z.string().regex(/^[0-7][0-9A-HJKMNP-TV-Z]{25}$/);
 
+/** The code of the refusal a start, attach or role that needs a slot gets at a full limit. */
+export const ACTIVE_CARD_LIMIT_CODE = "project_active_card_limit";
+/** How the records of a role the owner's card picker assigned above the limit name their actor: the route, not a proven person. */
+export const OVER_LIMIT_ACTOR = "owner-app route (caller unverified)";
 /** The largest limit the owner can set; a bound, not a recommendation. */
 export const ACTIVE_CARD_LIMIT_MAX = 100;
 export const ACTIVE_LIMIT_OWNER_ONLY = "The active-card limit is changed by the owner in the project settings or the top bar of the board";
@@ -16,6 +20,8 @@ const holderSchema = z.object({
   origin: z.object({ path: z.string(), at: z.string(), cause: z.string() }).strict().nullable(),
   /** The identity of the turn claim holding the slot, for the owner's release. */
   turnClaim: z.object({ dispatchKey: z.string(), claimedAt: z.string() }).strict().optional(),
+  /** When a role was last assigned to this card above the limit through the owner-app route, in this tracker: history, not a reason the card holds its slot. */
+  overLimitAssignedAt: z.string().optional(),
 }).strict();
 
 export const activeLimitMethods = {

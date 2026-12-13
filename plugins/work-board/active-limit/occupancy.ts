@@ -126,6 +126,16 @@ export async function readWorkFacts(bb: BbPluginApi, store: TasksApiStore, proje
 }
 
 /**
+ * Whether the host facts cover every card of the project that has a link and could hold a slot now. The facts are read before the transaction, so a card that joined the tracker meanwhile has
+ * no entry, and the count then stands on Work Board's own records for it: such a count is not one a comparison may call verified.
+ */
+export function factsCover(db: Database, projectId: string, facts: WorkFacts): boolean {
+  return db.prepare<[string], { id: string }>(
+    `SELECT DISTINCT t.id FROM tasks t JOIN projects p ON p.id=t.project_id JOIN task_threads x ON x.task_id=t.id
+     WHERE t.project_id=? AND t.archived_at IS NULL AND t.type<>'epic' AND NOT ${isClosedIn("t")}`).all(projectId).every((row) => facts.has(row.id));
+}
+
+/**
  * What-if inputs: `paused` counts a card as paused, `resumed` counts it as not paused (its pauses are about to end), `working` counts it as doing card work
  * (a turn is about to start on a session of it). `ignorePauses` are pause rows about to end, counted as already gone. `ignoreLaunchId` is the start row a Spawn Gate attempt is being admitted for.
  */

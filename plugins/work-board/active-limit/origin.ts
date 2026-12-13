@@ -1,6 +1,7 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { SlotHolder } from "./occupancy";
-import { getLimit } from "./store";
+import { OVER_LIMIT_ACTOR } from "../shared/active-limit";
+import { getLimit, OVER_LIMIT_PATH_HOLDER, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -12,8 +13,15 @@ const ACQUIRING = "('admitted','resumed')";
 /** What the records show for one card inside the window between two reads. */
 interface Window { acquiring: SlotOrigin[]; answers: SlotOrigin[]; changed: boolean; leadBefore: boolean }
 
-function windowOf(db: Database, taskId: string, from: string, to: string): Window {
-  const acquiring = db.prepare<[string, string, string], { at: string; path: string; cause: string }>(`SELECT at, path, cause FROM active_card_audit WHERE task_id=? AND outcome IN ${ACQUIRING} AND at>=? AND at<=? ORDER BY id`).all(taskId, from, to)
+function windowOf(db: Database, projectId: string, taskId: string, from: string, to: string, reasons: readonly string[]): Window {
+  const count = (sql: string, ...args: string[]) => (db.prepare<string[], { n: number }>(sql).get(...args)?.n ?? 0) > 0;
+  /**
+   * An owner-app exception gave the card its lead slot at its time. It explains the hold now only while that hold has run on uninterrupted: the lead still holds it, and no pause started or ended on the card since.
+   * A pause can release the slot and work or a resume take one again between two reads, and then the exception is history (the menu still dates it), not where this hold came from.
+   */
+  const pausedSince = (at: string) => count("SELECT COUNT(*) AS n FROM pause_log WHERE task_id=? AND event IN ('start','end') AND at>=?", taskId, at) || count("SELECT COUNT(*) AS n FROM task_pauses WHERE task_id=? AND started_at>=?", taskId, at);
+  const acquiring = db.prepare<[string, string, string, string, string, string, string], { at: string; path: string; cause: string; actor: string }>(`SELECT at, path, cause, actor FROM active_card_audit WHERE task_id=? AND project_id=? AND outcome IN ${ACQUIRING} AND NOT (actor=? AND path IN (?,?)) AND at>=? AND at<=? ORDER BY id`).all(taskId, projectId, OVER_LIMIT_ACTOR, OVER_LIMIT_PATH_NO_SLOT, OVER_LIMIT_PATH_UNVERIFIED, from, to)
+    .filter((entry) => entry.actor !== OVER_LIMIT_ACTOR || (entry.path === OVER_LIMIT_PATH_HOLDER && reasons.includes("lead") && !pausedSince(entry.at)))
     .map((entry) => ({ path: entry.path, at: entry.at, cause: entry.cause }));
   const answered = "(COALESCE(json_array_length(q.payload,'$.selectedOptionIds'),0)>0 OR COALESCE(json_extract(q.payload,'$.answerText'),'')<>'')";
   const live = "json_extract(q.payload,'$.supersededBy') IS NULL AND json_extract(q.payload,'$.withdrawnAt') IS NULL";
@@ -22,7 +30,6 @@ function windowOf(db: Database, taskId: string, from: string, to: string): Windo
     `SELECT json_extract(q.payload,'$.updatedAt') AS at FROM task_questions q WHERE q.task_id=? AND ${live} AND ${answered} AND json_extract(q.payload,'$.updatedAt')>=? AND json_extract(q.payload,'$.updatedAt')<=? AND json_extract(q.payload,'$.createdAt')<?`)
     .all(taskId, from, to, from).map((answer) => ({ path: "owner answer", at: answer.at, cause: "the owner answered the question the card was waiting on, so it counts again; no admission is involved" }));
   // Anything else that can release or hand over a slot between two reads: a pause start or end, a question opened, a new lead. (An answer to an older question is read as `answers`.)
-  const count = (sql: string, ...args: string[]) => (db.prepare<string[], { n: number }>(sql).get(...args)?.n ?? 0) > 0;
   const changed = count("SELECT COUNT(*) AS n FROM pause_log WHERE task_id=? AND event IN ('start','end') AND at>=? AND at<=?", taskId, from, to)
     || count("SELECT COUNT(*) AS n FROM task_questions q WHERE q.task_id=? AND json_extract(q.payload,'$.createdAt')>=? AND json_extract(q.payload,'$.createdAt')<=?", taskId, from, to)
     || count("SELECT COUNT(*) AS n FROM lead_tenure WHERE task_id=? AND started_at>=? AND started_at<=?", taskId, from, to);
@@ -51,7 +58,7 @@ export function observeHolds(db: Database, projectId: string, holders: readonly 
     const now = new Set(holders.map((holder) => holder.taskId));
     for (const taskId of rows.keys()) if (!now.has(taskId)) db.prepare<[string, string]>("DELETE FROM active_card_holds WHERE project_id=? AND task_id=?").run(projectId, taskId);
     for (const holder of holders) {
-      const window = previous ? windowOf(db, holder.taskId, previous, nowIso) : null;
+      const window = previous ? windowOf(db, projectId, holder.taskId, previous, nowIso, holder.reasons) : null;
       if (rows.has(holder.taskId)) {
         let origin = of(rows.get(holder.taskId));
         if (window && window.acquiring.length) origin = window.acquiring.length === 1 ? window.acquiring[0]! : null;

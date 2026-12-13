@@ -4,7 +4,7 @@ import { Icon } from "@/components/ui/icon";
 import { Input } from "@/components/ui/input";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
-import { ACTIVE_CARD_LIMIT_MAX } from "../shared/active-limit.js";
+import { ACTIVE_CARD_LIMIT_MAX, OVER_LIMIT_ACTOR } from "../shared/active-limit.js";
 import { errorMessage } from "../shared/errors.js";
 import { useTasksQuery, useTasksRpc } from "../shell/data.js";
 import { useTasksNavigation } from "../shell/routes.js";
@@ -46,14 +46,16 @@ function LimitEditor({ data, busy, save, label = "Active card limit" }: { data: 
 
 function Holders({ data, onOpenCard }: { data: Data; onOpenCard?: (key: string) => void }) {
   if (!data.holders.length) return <p className="text-xs text-muted-foreground">No card holds a slot.</p>;
-  const row = "flex items-center justify-between gap-2 px-2 py-1";
+  const row = "flex flex-wrap items-center justify-between gap-x-2 px-2 py-1";
   return (
     <ul aria-label="Cards holding a slot" className="divide-y divide-border rounded-md border border-border text-xs">
       {data.holders.map((holder) => {
         const content = <>
-          <span className="min-w-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
+          <span className="min-w-0 flex-1 basis-0"><span className="block truncate"><span className="font-medium">{holder.key}</span> <span className="text-muted-foreground">{holder.title}</span></span>
             <span className="block text-muted-foreground" title={holder.origin?.cause}>{holder.origin ? `Slot taken: ${holder.origin.path}, ${new Date(holder.origin.at).toLocaleString()}` : "Path unknown"}</span></span>
           <span className="shrink-0 text-muted-foreground">{holder.reasons.map((reason) => REASON_TEXT[reason]).join(", ")}</span>
+          {/* History, on a row of its own: a long line beside the reasons would push the card's key and title out of the popover and the drawer. */}
+          {holder.overLimitAssignedAt ? <span data-testid="over-limit-assignment" className="basis-full break-words pb-0.5 text-muted-foreground" title="A role was assigned to this card above the limit. This is history; it does not keep the slot.">Latest over-limit assignment by {OVER_LIMIT_ACTOR}: {new Date(holder.overLimitAssignedAt).toLocaleString()}</span> : null}
         </>;
         return <li key={holder.taskId}>
           {onOpenCard ? <button type="button" className={cn(row, "w-full cursor-pointer text-left hover:bg-state-hover focus-visible:outline focus-visible:-outline-offset-1 focus-visible:outline-ring")} onClick={() => onOpenCard(holder.key)}>{content}</button>

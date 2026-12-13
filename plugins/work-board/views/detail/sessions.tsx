@@ -1,3 +1,4 @@
+import type { z } from "zod";
 import { useEffect, useId, useRef, useState, type FocusEvent, type ReactNode } from "react";
 import { IconButton } from "./icon-button.js";
 import { cn } from "@/lib/utils";
@@ -13,7 +14,10 @@ import { useOpenThread } from "../../components/open-thread";
 import { useRpc } from "@get-bb/plugin-sdk/app";
 import type { DelegationRpcContract } from "../../delegate/contract.js";
 import { errorMessage } from "../../shared/errors.js";
-import { useTasksQuery } from "../../shell/data.js";
+import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
+import { ACTIVE_CARD_LIMIT_CODE } from "../../shared/active-limit.js";
+import { Button } from "@/components/ui/button";
+import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 
 import { rolelessLabel, rolelessSummary, type RoleAvailability } from "../../session-roles/guidance";
 
@@ -23,22 +27,58 @@ const roleLabel = (thread: TaskThread, label: string) => (thread.role === "lead"
 const ROLE_BOX = "min-w-0 max-w-[65%] shrink";
 const noRoleLabel = (availability?: RoleAvailability) => availability ? rolelessLabel(availability) : "No role";
 
+type RoleRequest = z.infer<DelegationRpcContract["updateTaskThreadRole"]["input"]>;
+/** The refusal of a role that needs a slot at a full limit: its code when the client keeps it, otherwise its exact message prefix. */
+const isLimitRefusal = (error: unknown) => (typeof error === "object" && error !== null && "code" in error && error.code === ACTIVE_CARD_LIMIT_CODE) || errorMessage(error).startsWith(`${ACTIVE_CARD_LIMIT_CODE}:`);
+/** The exception the owner is asked to confirm: the request the full limit refused, and the count the question showed for the tracker it was read in. */
+interface OverLimitAsk { request: RoleRequest; projectId: string; count: number; limit: number; roleName: string }
+
 /** The role of one attached session, set from the project's roles; a role removed from them stays visible, marked, until corrected. */
 function RolePicker({ task, thread, roles, onError }: { task: Task; thread: TaskThread & { roleAvailability?: RoleAvailability }; roles: { key: string; label: string }[]; onError: (message: string | null) => void }) {
   const rpc = useRpc<DelegationRpcContract>();
+  const tasksRpc = useTasksRpc();
   const [busy, setBusy] = useState(false);
+  const [ask, setAsk] = useState<OverLimitAsk | null>(null);
   const retired = thread.role !== null && !roles.some((role) => role.key === thread.role);
   const readOnly = Boolean(task.archivedAt);
   const selected = thread.role === null ? noRoleLabel(thread.roleAvailability) : retired ? `${roleLabel(thread, thread.role)} (removed)` : roleLabel(thread, roles.find((role) => role.key === thread.role)!.label);
+  // A confirmation belongs to the card, tracker, session and role state it was asked for: when any of them changes it is dropped, never carried to another.
+  useEffect(() => {
+    if (ask && (ask.request.taskId !== task.id || ask.projectId !== task.projectId || ask.request.threadId !== thread.threadId || ask.request.expected.role !== thread.role || ask.request.expected.historicalLead !== thread.historicalLead)) setAsk(null);
+  }, [ask, task.id, task.projectId, thread.threadId, thread.role, thread.historicalLead]);
   const change = async (value: string) => {
+    const role = value === "" ? null : value === REACTIVATE ? "lead" : value;
+    const request = { taskId: task.id, threadId: thread.threadId, role, expected: { role: thread.role, historicalLead: thread.historicalLead } };
+    const projectId = task.projectId;
     setBusy(true);
     onError(null);
-    try { await rpc.call("updateTaskThreadRole", { taskId: task.id, threadId: thread.threadId, role: value === "" ? null : value === REACTIVATE ? "lead" : value, expected: { role: thread.role, historicalLead: thread.historicalLead } }); }
+    try { await rpc.call("updateTaskThreadRole", request); }
+    catch (error) {
+      if (!isLimitRefusal(error)) onError(errorMessage(error));
+      else {
+        // The full limit refused the role: the owner is told the count and asked once. Without a readable count there is nothing to confirm, and the choice starts again.
+        try {
+          const limit = await tasksRpc.call("getActiveCardLimit", { projectId });
+          if (limit.limit === null || limit.count < limit.limit) onError("The active-card limit has room again. Choose the role again");
+          else setAsk({ request, projectId, count: limit.count, limit: limit.limit, roleName: value === REACTIVATE ? "Active lead" : roles.find((entry) => entry.key === role)?.label ?? String(role) });
+        } catch (readError) { onError(`The active-card limit is full, but its count could not be read (${errorMessage(readError)}). Choose the role again`); }
+      }
+    }
+    finally { setBusy(false); }
+  };
+  /** The same request, repeated once with the owner's confirmation for the tracker whose count was shown. */
+  const confirm = async () => {
+    if (!ask) return;
+    const { request, projectId } = ask;
+    setAsk(null);
+    setBusy(true);
+    onError(null);
+    try { await rpc.call("updateTaskThreadRole", { ...request, overLimitConfirmation: { allowOverLimit: true, projectId } }); }
     catch (error) { onError(errorMessage(error)); }
     finally { setBusy(false); }
   };
   const picker = (
-    <select aria-label={`Role of ${thread.title || thread.threadId}`} value={thread.role ?? ""} disabled={busy || readOnly} onChange={(event) => void change(event.target.value)}
+    <select aria-label={`Role of ${thread.title || thread.threadId}`} value={thread.role ?? ""} disabled={busy || readOnly || ask !== null} onChange={(event) => void change(event.target.value)}
       className={cn("block h-6 truncate rounded bg-transparent pr-1 text-xs text-muted-foreground enabled:cursor-pointer enabled:hover:bg-muted focus-visible:outline focus-visible:outline-2 focus-visible:outline-ring", readOnly ? "pointer-events-none w-full" : cn(ROLE_BOX, "w-auto"))}>
       <option value="">{noRoleLabel(thread.roleAvailability)}</option>
       {retired ? <option value={thread.role!}>{roleLabel(thread, thread.role!)} (removed)</option> : null}
@@ -47,8 +87,23 @@ function RolePicker({ task, thread, roles, onError }: { task: Task; thread: Task
       {thread.role === "lead" && thread.historicalLead ? <option value={REACTIVATE}>Make active lead</option> : null}
     </select>
   );
+  const dialog = ask ? (
+    <Dialog open onOpenChange={(open) => { if (!open) setAsk(null); }}>
+      <DialogContent>
+        <DialogHeader>
+          <DialogTitle>The active-card limit is full</DialogTitle>
+          <DialogDescription>{ask.count} of {ask.limit} active cards. Assign {ask.roleName} to {thread.title || thread.threadId} above the limit?</DialogDescription>
+        </DialogHeader>
+        <p className="text-sm text-muted-foreground">This is an exception to the limit, recorded on the card and in the active-card log. Nothing is stopped; new starts wait while no slot is free.</p>
+        <DialogFooter>
+          <Button type="button" variant="outline" onClick={() => setAsk(null)}>Cancel</Button>
+          <Button type="button" onClick={() => void confirm()}>Assign above the limit</Button>
+        </DialogFooter>
+      </DialogContent>
+    </Dialog>
+  ) : null;
   // An open list shows the full name when opened; a list that cannot change has no such way, so its name is in a tooltip.
-  return readOnly ? <FullRoleName text={selected}>{picker}</FullRoleName> : picker;
+  return <>{readOnly ? <FullRoleName text={selected}>{picker}</FullRoleName> : picker}{dialog}</>;
 }
 
 /** The role of a session that cannot be changed: its text is clipped to the row, so the whole name shows on hover and on keyboard focus. */
