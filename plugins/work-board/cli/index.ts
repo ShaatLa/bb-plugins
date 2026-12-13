@@ -3490,6 +3490,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
               description:
                 "Project workflow status id (project show --json lists them); the project's review status when implementation needs review, done when the criteria are met",
             },
+            "dod-override-reason": { type: "string", description: "Reason for overriding unchecked Definition of done items" },
+            "dod-authorization": { type: "string", description: "One-use manager authorization for the override" },
             priority: {
               type: "enum",
               values: TASK_PRIORITIES,
@@ -3632,6 +3634,7 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                   code: "no_changes",
                 });
               }
+              if (input.options["dod-override-reason"] && !input.options["dod-authorization"]) throw new CliError("DoD overrides require a manager authorization");
               const result = tasksRpcContract.updateTask.output.parse(
                 await domain.updateTask(
                   tasksRpcContract.updateTask.input.parse({
@@ -3645,6 +3648,8 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                         ? (await resolveTask(domain, input.options.epic)).id
                         : undefined,
                     status: input.options.status,
+                    dodOverrideReason: input.options["dod-override-reason"],
+                    dodAuthorization: input.options["dod-authorization"],
                     priority: input.options.priority,
                     title: input.options.title,
                     description,

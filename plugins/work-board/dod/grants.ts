@@ -1,5 +1,9 @@
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 
+export function revokeDodOverrideGrants(db: ReturnType<BbPluginApi["storage"]["database"]>, taskId: string): void {
+  db.prepare("DELETE FROM session_role_grants WHERE json_extract(request, '$.kind')='dod_override' AND json_extract(request, '$.taskId')=?").run(taskId);
+}
+
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 /** Revoke only check grants for the affected item, card, or holder inside the mutation transaction. */

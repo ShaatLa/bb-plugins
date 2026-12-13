@@ -7,6 +7,8 @@ import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { planDebtService } from "../plan-debt/service";
 import { recordPlanDebtEvent, syncProjectPlanDebt } from "../plan-debt/store";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
+import { completionClass, dodCompletionRefusal } from "../dod/completion";
+import { revokeDodOverrideGrants } from "../dod/grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { readAttachmentContent } from "../attachments";
@@ -594,6 +596,18 @@ export function restoreProject(
       store.tasks.listTasks({ projectId }).map((task) => [task.id, task]),
     );
     for (const record of records) merged.set(record.task.id, record.task);
+    if (currentProject) {
+      const targetProject = { ...project, workflowPolicy: resultingPolicy };
+      const statusIds = new Set([...(currentProject.statuses ?? DEFAULT_TASK_STATUSES).map(status => status.id), ...project.statuses.map(status => status.id)]);
+      const completionRolesChanged = [...statusIds].some(status => completionClass(currentProject, status) !== completionClass(targetProject, status));
+      for (const task of merged.values()) {
+        const current = store.tasks.getTask(task.id);
+        if (!current) continue;
+        const refusal = dodCompletionRefusal(db, current, currentProject, targetProject, task.status);
+        if (refusal) throw new Error(refusal);
+        if (current.status !== task.status || completionRolesChanged) revokeDodOverrideGrants(db, task.id);
+      }
+    }
     const numbers = new Set<number>();
     for (const task of merged.values()) {
       if (!project.statuses.some((status) => status.id === task.status))

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { consumeGrant, issueGrant, GRANT_TTL_MS, MAX_OUTSTANDING_GRANTS } from "../session-roles/grants";
+import { getWorkflowPolicy } from "../shared/workflow-policy";
 
 async function setup() {
   const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
@@ -22,7 +24,217 @@ async function setup() {
   return { bb, harness, db, cli, call, projectId, create, tool };
 }
 
+describe("DoD grant pool isolation", () => {
+  it("evicts the earliest inserted DoD grant when a full pool has one expiry", async () => {
+    const f = await setup();
+    const request = { kind: "dod_check" as const, role: "manager", taskId: "task", id: "item", text: "item", prior: false, checked: true, detail: "https://example.com" };
+    const now = Date.now();
+    const refs = Array.from({ length: MAX_OUTSTANDING_GRANTS }, () => issueGrant(f.db, "thr_manager", f.projectId, request, now).reference);
+    issueGrant(f.db, "thr_manager", f.projectId, request, now);
+    expect(() => consumeGrant(f.db, refs[0], f.projectId, request, now, () => null)).toThrow(/unknown/);
+    for (const ref of refs.slice(1)) expect(consumeGrant(f.db, ref, f.projectId, request, now, () => null)).toBe("thr_manager");
+  });
+  it("evicts the oldest same-project DoD grant and expires grants at their TTL", async () => {
+    const f = await setup();
+    const request = { kind: "dod_check" as const, role: "manager", taskId: "task", id: "item", text: "item", prior: false, checked: true, detail: "https://example.com" };
+    const now = Date.now();
+    const first = issueGrant(f.db, "thr_manager", f.projectId, request, now);
+    for (let i = 1; i < MAX_OUTSTANDING_GRANTS; i++) issueGrant(f.db, "thr_manager", f.projectId, request, now + i);
+    issueGrant(f.db, "thr_manager", f.projectId, { kind: "dod_override", taskId: "task", target: "done", reason: "accepted", source: "todo", prior: "[]", revision: 1 }, now + MAX_OUTSTANDING_GRANTS);
+    expect(() => consumeGrant(f.db, first.reference, f.projectId, request, now + 100, () => null)).toThrow(/unknown/);
+    expect((f.db.prepare("SELECT count(*) n FROM session_role_grants WHERE project_id=? AND json_extract(request, '$.kind') IN ('dod_check', 'dod_override')").get(f.projectId) as { n: number }).n).toBe(MAX_OUTSTANDING_GRANTS);
+    const last = issueGrant(f.db, "thr_manager", "other_project", request, now);
+    expect(() => consumeGrant(f.db, last.reference, "other_project", request, now + GRANT_TTL_MS, () => null)).toThrow(/expired/);
+    issueGrant(f.db, "thr_manager", f.projectId, request, now + GRANT_TTL_MS + MAX_OUTSTANDING_GRANTS);
+    expect((f.db.prepare("SELECT count(*) n FROM session_role_grants").get() as { n: number }).n).toBe(1);
+  });
+  it("keeps ordinary and other project grants when either pool fills", async () => {
+    const f = await setup();
+    const check = { kind: "dod_check" as const, role: "manager", taskId: "task", id: "item", text: "item", prior: false, checked: true, detail: "https://example.com" };
+    const ordinary = { kind: "dod_setting" as const, projectId: f.projectId, enabled: true };
+    const ordinaryRef = issueGrant(f.db, "thr_manager", f.projectId, ordinary).reference;
+    const otherRef = issueGrant(f.db, "thr_manager", "other_project", check).reference;
+    for (let i = 0; i < MAX_OUTSTANDING_GRANTS; i++) issueGrant(f.db, "thr_manager", f.projectId, check, Date.now() + i);
+    expect(consumeGrant(f.db, ordinaryRef, f.projectId, ordinary)).toBe("thr_manager");
+    expect(consumeGrant(f.db, otherRef, "other_project", check, undefined, () => null)).toBe("thr_manager");
+    const checkRef = issueGrant(f.db, "thr_manager", f.projectId, check, Date.now() + 100).reference;
+    for (let i = 0; i < MAX_OUTSTANDING_GRANTS; i++) issueGrant(f.db, "thr_manager", f.projectId, ordinary, Date.now() + i);
+    expect(consumeGrant(f.db, checkRef, f.projectId, check, undefined, () => null)).toBe("thr_manager");
+  });
+});
+
 describe("Definition of done integration", () => {
+  it("rejects an explicitly empty override authorization without side effects", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    const before = JSON.stringify(f.db.prepare("SELECT * FROM comments WHERE task_id=? ORDER BY rowid").all(task.id));
+    const closures = JSON.stringify(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(task.id));
+    await expect(f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: "" })).rejects.toThrow(/authorization/);
+    expect((f.db.prepare("SELECT status FROM tasks WHERE id=?").get(task.id) as { status: string }).status).toBe(task.status);
+    expect(JSON.stringify(f.db.prepare("SELECT * FROM comments WHERE task_id=? ORDER BY rowid").all(task.id))).toBe(before);
+    expect(JSON.stringify(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(task.id))).toBe(closures);
+  });
+  it("invalidates an override after check and uncheck restores its original binding", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    const item = (await f.call("dodShow", { key: task.key })).dod.items[0];
+    const grant = await f.tool({ kind: "override", key: task.key, target: "done", reason: "accepted" });
+    await f.call("dodSetChecked", { key: task.key, id: item.id, checked: true, detail: "https://example.com/evidence" });
+    await f.call("dodSetChecked", { key: task.key, id: item.id, checked: false, detail: "retry" });
+    await expect(f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref })).rejects.toThrow(/unknown/);
+  });
+  it("invalidates an override after completion and reopening", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    const grant = await f.tool({ kind: "override", key: task.key, target: "done", reason: "old" });
+    await f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "new" });
+    await f.call("updateTask", { taskId: task.id, status: "todo" });
+    await expect(f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "old", dodAuthorization: grant.ref })).rejects.toThrow(/unknown/);
+  });
+  it("requires a grant on the CLI override and records the holder", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    expect((await f.cli("update", task.key, "--status", "done", "--dod-override-reason", "accepted")).exitCode).not.toBe(0);
+    const grant = await f.tool({ kind: "override", key: task.key, target: "done", reason: "accepted" });
+    const result = await f.cli("update", task.key, "--status", "done", "--dod-override-reason", "accepted", "--dod-authorization", grant.ref!);
+    expect(result.exitCode, result.stderr).toBe(0);
+    const comments = f.db.prepare("SELECT author_name,body FROM comments WHERE task_id=?").all(task.id) as { author_name: string; body: string }[];
+    expect(comments.some(c => c.author_name === "@thread:thr_manager" && c.body.includes("accepted"))).toBe(true);
+  });
+  it("requires a manager grant for sessions and records the verified holder", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    const input = { taskId: task.id, status: "done", dodOverrideReason: "  accepted risk  " };
+    await expect(f.call("updateTask", { ...input, agentThreadId: "thr_other" })).rejects.toThrow(/authorization/);
+    await expect(f.call("updateTask", input, { kind: "plugin", pluginId: "example" })).rejects.toThrow(/authorization/);
+    const grant = await f.tool({ kind: "override", key: task.key, target: "done", reason: "accepted risk" });
+    expect(grant.ref).toBeTruthy();
+    await f.call("updateTask", { ...input, dodAuthorization: grant.ref, agentThreadId: "thr_forged" });
+    const comments = f.db.prepare("SELECT author_name,body FROM comments WHERE task_id=? ORDER BY rowid").all(task.id) as { author_name: string; body: string }[];
+    expect(comments.some(c => c.author_name === "@thread:thr_manager" && c.body.includes("accepted risk"))).toBe(true);
+    await f.call("updateTask", { taskId: task.id, status: "todo" });
+    await expect(f.call("updateTask", { ...input, dodAuthorization: grant.ref })).rejects.toThrow();
+    await f.call("updateTask", input);
+  });
+  it("does not attach or close a forged caller on a granted override, while ordinary attachment still works", async () => {
+    const f = await setup();
+    f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, title: "Worker", parentThreadId: "thr_parent", status: "active" }));
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const ordinary = store.tasks.createTask({ projectId: f.projectId, title: "Ordinary" });
+    await f.call("updateTask", { taskId: ordinary.id, progressNote: "Working", agentThreadId: "thr_worker", attachCaller: true });
+    expect(store.tasks.getTaskThreadByThreadId(ordinary.id, "thr_worker")).toBeTruthy();
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Override", dodItems: ["finish"] });
+    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
+    await f.call("updateTask", { taskId: card.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_forged", attachCaller: true, progressNote: "Finished", priority: "high", authorName: "forged" });
+    expect(store.tasks.getTaskThreadByThreadId(card.id, "thr_forged")).toBeUndefined();
+    expect(f.db.prepare("SELECT ct.* FROM closure_threads ct JOIN task_closures c ON c.id=ct.closure_id WHERE c.task_id=? AND ct.thread_id=?").all(card.id, "thr_forged")).toEqual([]);
+    expect(f.db.prepare("SELECT progress_updated_by FROM tasks WHERE id=?").get(card.id)).toEqual({ progress_updated_by: "@thread:thr_manager" });
+    expect(store.tasks.listComments(card.id)).toEqual(expect.arrayContaining([expect.objectContaining({ authorName: "@thread:thr_manager", body: expect.stringContaining("Priority changed") })]));
+  });
+  it("refuses completion through update, board positioning, and initial creation", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Incomplete", dodItems: ["Finish work"] });
+    expect(() => store.tasks.updateTask(task.id, { status: "done" })).toThrow(/Finish work/);
+    expect(() => store.tasks.updatePosition(task.id, { status: "done" })).toThrow(/Finish work/);
+    expect(() => store.tasks.createTask({ projectId: f.projectId, title: "New", status: "done", dodItems: ["Unfinished"] })).toThrow(/Unfinished/);
+    expect(store.tasks.getTask(task.id)?.status).toBe(task.status);
+  });
+  it("refuses unchecked completion through public CLI, update RPC, and board RPC", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "unfinished")).stdout).task;
+    const comments = JSON.stringify(f.db.prepare("SELECT * FROM comments WHERE task_id=? ORDER BY rowid").all(task.id));
+    const cli = await f.cli("update", task.key, "--status", "done");
+    expect(cli.exitCode).not.toBe(0);
+    expect(cli.stderr).toContain("unfinished");
+    await expect(f.call("updateTask", { taskId: task.id, status: "done" })).rejects.toThrow(/unfinished/);
+    await expect(f.call("boardMove", { taskId: task.id, status: "done" })).rejects.toThrow(/unfinished/);
+    expect((f.db.prepare("SELECT status FROM tasks WHERE id=?").get(task.id) as { status: string }).status).toBe(task.status);
+    expect(JSON.stringify(f.db.prepare("SELECT * FROM comments WHERE task_id=? ORDER BY rowid").all(task.id))).toBe(comments);
+    expect(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(task.id)).toHaveLength(0);
+  });
+  it("rolls back a workflow reclassification and family move into completion", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Incomplete", status: "todo", dodItems: ["finish"] });
+    const project = store.tasks.getProject(f.projectId)!;
+    expect(() => store.tasks.updateProject(f.projectId, { workflowPolicy: { ...getWorkflowPolicy(project), closedStatuses: ["todo", "done", "canceled"] } })).toThrow(/finish/);
+    expect(store.tasks.getTask(task.id)?.status).toBe("todo");
+    expect(store.tasks.getProject(f.projectId)?.workflowPolicy).toEqual(project.workflowPolicy);
+    const destination = store.tasks.createProject({ name: "Destination", prefix: "DST", color: "blue" });
+    store.tasks.updateProject(destination.id, { workflowPolicy: { ...getWorkflowPolicy(destination), closedStatuses: ["todo", "done", "canceled"] } });
+    expect(() => store.tasks.moveTaskToProject(task.id, destination.id)).toThrow(/finish/);
+    expect(store.tasks.getTask(task.id)?.projectId).toBe(f.projectId);
+  });
+  it("refuses an already completed card moved to the same status in another tracker", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const root = store.tasks.createTask({ projectId: f.projectId, title: "Parent", status: "todo" });
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const child = store.tasks.createTask({ projectId: f.projectId, title: "Child", parentTaskId: root.id, status: "todo", dodItems: ["unfinished"] });
+    await f.call("updateTask", { taskId: child.id, status: "done", dodOverrideReason: "accepted" });
+    await f.call("updateTask", { taskId: root.id, status: "done" });
+    const destination = store.tasks.createProject({ name: "Destination", prefix: "DST", color: "blue" });
+    const aliases = JSON.stringify(f.db.prepare("SELECT * FROM task_key_aliases ORDER BY prefix,number").all());
+    const next = store.tasks.getProject(destination.id)!.nextTaskNumber;
+    const rootBefore = store.tasks.getTask(root.id);
+    const childBefore = store.tasks.getTask(child.id);
+    expect(() => store.tasks.moveTaskToProject(root.id, destination.id)).toThrow(/unfinished/);
+    expect(store.tasks.getTask(root.id)).toEqual(rootBefore);
+    expect(store.tasks.getTask(child.id)).toEqual(childBefore);
+    expect(JSON.stringify(f.db.prepare("SELECT * FROM task_key_aliases ORDER BY prefix,number").all())).toBe(aliases);
+    expect(store.tasks.getProject(destination.id)!.nextTaskNumber).toBe(next);
+  });
+  it("rolls back a status deletion that would remap an unchecked card to completion", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const first = store.tasks.createTask({ projectId: f.projectId, title: "First", status: "todo" });
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Local", status: "todo", dodItems: ["finish"] });
+    const project = store.tasks.getProject(f.projectId)!;
+    const before = JSON.stringify(store.tasks.listComments(card.id));
+    const firstComments = JSON.stringify(store.tasks.listComments(first.id));
+    const closures = JSON.stringify(f.db.prepare("SELECT * FROM task_closures ORDER BY id").all());
+    expect(() => store.tasks.updateProject(project.id, { statuses: project.statuses!.filter(status => status.id !== "todo"), statusMoves: { todo: "done" } })).toThrow(/finish/);
+    expect(store.tasks.getTask(card.id)?.status).toBe("todo");
+    expect(store.tasks.getProject(project.id)?.statuses).toEqual(project.statuses);
+    expect(JSON.stringify(store.tasks.listComments(card.id))).toBe(before);
+    expect(store.tasks.getTask(first.id)?.status).toBe("todo");
+    expect(JSON.stringify(store.tasks.listComments(first.id))).toBe(firstComments);
+    expect(JSON.stringify(f.db.prepare("SELECT * FROM task_closures ORDER BY id").all())).toBe(closures);
+  });
+  it("honors custom completion and cancellation, and allows checked and legacy cards", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const legacy = store.tasks.createTask({ projectId: f.projectId, title: "Legacy", status: "todo" });
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Local", status: "todo", dodItems: ["finish"] });
+    const project = store.tasks.getProject(f.projectId)!;
+    store.tasks.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), doneStatus: null, closedStatuses: ["in_review", "canceled"] } });
+    expect(() => store.tasks.updateTask(card.id, { status: "in_review" })).toThrow(/finish/);
+    expect(store.tasks.updateTask(card.id, { status: "canceled" }).status).toBe("canceled");
+    store.tasks.updateTask(card.id, { status: "todo" });
+    const item = (await f.call("dodShow", { key: card.id })).dod.items[0];
+    await f.call("dodSetChecked", { key: card.id, id: item.id, checked: true, detail: "https://example.com/evidence" });
+    expect(store.tasks.updateTask(card.id, { status: "in_review" }).status).toBe("in_review");
+    expect(store.tasks.updateTask(card.id, { title: "Updated" }).status).toBe("in_review");
+    expect(store.tasks.updateTask(legacy.id, { status: "in_review" }).status).toBe("in_review");
+  });
   it("enrolls only new non-epics when enabled, atomically and with replay", async () => {
     const f = await setup();
     const legacy = JSON.parse((await f.create()).stdout).task;
@@ -78,7 +290,7 @@ describe("Definition of done editing", () => {
     expect(comments.some(c => /one.*changed/.test(c.body))).toBe(true);
     for (let i = 1; i < 10; i++) await f.call("dodChange", { key: task.key, change: { operation: "add", text: `item ${i}` } });
     await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "eleventh" } })).rejects.toThrow(/split the card/);
-    await f.call("updateTask", { taskId: task.id, status: "done" });
+    await f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "Closing fixture" });
     await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "no" } })).rejects.toThrow(/closed/);
   });
   it("rechecks the lead and the exact field state when spending grants", async () => {
@@ -214,7 +426,7 @@ describe("Definition of done persistence", () => {
     const old = logs();
     await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: secret } })).rejects.toThrow();
     expect(logs()).toBe(old);
-    await f.call("updateTask", { taskId: task.id, status: "done" });
+    await f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "Closing fixture" });
     await f.call("archiveTask", { taskId: task.id, archived: true });
     await expect(f.call("dodChange", { key: task.key, change: { operation: "add", text: "later" } })).rejects.toThrow(/archived/);
   });
@@ -516,6 +728,109 @@ describe("DoD grant invalidation regressions", () => {
 
 
 describe("DoD review regressions", () => {
+  it("revokes an override when its open source becomes canceled while an owner question is open", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createStructuredStore } = await import("../structured/store");
+    const store = createStore(f.bb);
+    const policy = { ...getWorkflowPolicy(store.tasks.getProject(f.projectId)!), closedStatuses: ["done"], canceledStatus: "canceled" };
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on", workflowPolicy: policy });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Work", status: "todo", dodItems: ["finish"] });
+    const structured = createStructuredStore(f.bb, store);
+    await structured.handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: card.id, prompt: "Proceed?", options: ["Yes", "No"], mode: "single" });
+    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
+    const input = { taskId: card.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref };
+    await expect(f.call("updateTask", input)).rejects.toThrow(/owner question/);
+    store.tasks.updateProject(f.projectId, { workflowPolicy: { ...policy, canceledStatus: "todo" } });
+    await expect(f.call("updateTask", input)).rejects.toThrow(/unknown/);
+    expect(store.tasks.getTask(card.id)?.status).toBe("todo");
+    expect(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(card.id)).toHaveLength(0);
+  });
+  it("revokes an override when its completion target becomes canceled, but not on an unchanged policy", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createHash } = await import("node:crypto");
+    const store = createStore(f.bb);
+    const policy = { ...getWorkflowPolicy(store.tasks.getProject(f.projectId)!), closedStatuses: ["done"], canceledStatus: "canceled" };
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on", workflowPolicy: policy });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Work", status: "todo", dodItems: ["finish"] });
+    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
+    const exists = () => f.db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(createHash("sha256").update(grant.ref!).digest("hex"));
+    store.tasks.updateProject(f.projectId, { workflowPolicy: policy });
+    expect(exists()).toBeTruthy();
+    store.tasks.updateProject(f.projectId, { workflowPolicy: { ...policy, doneStatus: null, canceledStatus: "done" } });
+    expect(exists()).toBeUndefined();
+  });
+  it("keeps a manager override reusable after the owner-question gate refuses", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const { createStructuredStore } = await import("../structured/store");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Work", status: "in_progress", dodItems: ["finish"] });
+    const structured = createStructuredStore(f.bb, store);
+    const question = (await structured.handlers.createQuestion({ kind: "decision", askedByThread: null, taskId: card.id, prompt: "Proceed?", options: ["Yes", "No"], mode: "single" })).question;
+    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
+    const input = { taskId: card.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_forged" };
+    const comments = JSON.stringify(store.tasks.listComments(card.id));
+    const closures = () => f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(card.id);
+    await expect(f.call("updateTask", input)).rejects.toThrow(/owner question/);
+    expect(store.tasks.getTask(card.id)?.status).toBe("in_progress");
+    expect(JSON.stringify(store.tasks.listComments(card.id))).toBe(comments);
+    expect(closures()).toHaveLength(0);
+    await structured.handlers.deleteQuestion({ questionId: question.id, revision: question.revision });
+    await f.call("updateTask", input);
+    expect(store.tasks.getTask(card.id)?.status).toBe("done");
+  });
+  it("keeps a manager override reusable after the review gate refuses", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on", doneRequiresReview: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Work", status: "in_progress", dodItems: ["finish"] });
+    const grant = await f.tool({ kind: "override", key: card.id, target: "done", reason: "accepted" });
+    const input = { taskId: card.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_forged" };
+    const comments = JSON.stringify(store.tasks.listComments(card.id));
+    await expect(f.call("updateTask", input)).rejects.toThrow(/no approving review/);
+    expect(f.db.prepare("SELECT mover, result FROM review_gate_decisions WHERE task_id=? ORDER BY id DESC LIMIT 1").get(card.id)).toEqual({ mover: "thr_manager", result: "refused" });
+    expect(store.tasks.getTask(card.id)?.status).toBe("in_progress");
+    expect(JSON.stringify(store.tasks.listComments(card.id))).toBe(comments);
+    expect(f.db.prepare("SELECT * FROM task_closures WHERE task_id=?").all(card.id)).toHaveLength(0);
+    store.tasks.createComment({ taskId: card.id, authorName: "Reviewer", kind: "agent", body: "Reviewed", evidence: { kind: "review", verdict: "approve", head: "a".repeat(40), thread: "thr_reviewer", recordedByThread: "thr_reviewer" } });
+    await f.call("updateTask", input);
+    expect(store.tasks.getTask(card.id)?.status).toBe("done");
+  });
+  it("does not revive an override after manager reassignment or workflow reclassification", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    const issue = () => f.tool({ kind: "override", key: task.id, target: "done", reason: "accepted" });
+    const write = (ref?: string) => f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: ref });
+    const first = await issue();
+    await f.call("updateAttentionManager", { projectId: f.projectId, manager: "thr_other" });
+    await f.call("updateAttentionManager", { projectId: f.projectId, manager: "thr_manager" });
+    await expect(write(first.ref)).rejects.toThrow();
+    const second = await issue();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const project = store.tasks.getProject(f.projectId)!;
+    const policy = getWorkflowPolicy(project);
+    store.tasks.updateProject(f.projectId, { workflowPolicy: { ...policy, closedStatuses: ["in_review", "done", "canceled"] } });
+    store.tasks.updateProject(f.projectId, { workflowPolicy: policy });
+    await expect(write(second.ref)).rejects.toThrow(/unknown/);
+  });
+  it("does not revive an override after moving away and back", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
+    const grant = await f.tool({ kind: "override", key: task.id, target: "done", reason: "accepted" });
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    const destination = store.tasks.createProject({ name: "Destination", prefix: "DST", color: "blue" });
+    store.tasks.moveTaskToProject(task.id, destination.id);
+    store.tasks.moveTaskToProject(task.id, f.projectId);
+    await expect(f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref })).rejects.toThrow(/unknown/);
+  });
   it("refuses a manager grant after reassignment away and back", async () => {
     const f = await setup();
     await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });

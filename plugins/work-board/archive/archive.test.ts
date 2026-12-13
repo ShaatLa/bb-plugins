@@ -1,4 +1,7 @@
 import { createUlid } from "../db/store";
+import { createDod } from "../dod/store";
+import { dodService } from "../dod/service";
+import { consumeGrant, issueGrant } from "../session-roles/grants";
 import { getWorkflowPolicy, planningStatusOf, workflowPolicySchema } from "../shared/workflow-policy";
 import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
@@ -2724,6 +2727,133 @@ it("refuses an overwrite whose status list would strand a local card, before any
   await expect(importProject(f.bb, f.store, out, true)).rejects.toThrow("Imported workflow removes a status used by retained tasks");
   expect(f.store.tasks.getProject(project.id)!.statuses?.map((status) => status.id)).toContain("todo");
   expect(f.store.tasks.getTask(local.id)?.status).toBe("todo");
+});
+
+it("rolls back a snapshot workflow that would complete an omitted local DoD card", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const original = getWorkflowPolicy(project);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: { ...original, closedStatuses: ["todo", "done", "canceled"] } });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: original, dodEnabled: "on" });
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "todo", dodItems: ["finish"] });
+  const before = JSON.stringify(f.store.tasks.getProject(project.id));
+  const comments = JSON.stringify(f.store.tasks.listComments(card.id));
+  const closures = JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all());
+  await expect(importProject(f.bb, f.store, out, true)).rejects.toThrow(/finish/);
+  expect(JSON.stringify(f.store.tasks.getProject(project.id))).toBe(before);
+  expect(JSON.stringify(f.store.tasks.listComments(card.id))).toBe(comments);
+  expect(JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all())).toBe(closures);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("todo");
+});
+
+it("rolls back snapshot status changes that would complete a local DoD card", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "done" });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateTask(card.id, { status: "todo" });
+  createDod(f.bb.storage.database(), f.store.tasks, card.id, ["finish"], false, "Work Board");
+  const db = f.bb.storage.database();
+  db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(project.id, "thr_manager", new Date().toISOString());
+  const request = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  const grant = issueGrant(db, "thr_manager", project.id, request);
+  const before = JSON.stringify(f.store.tasks.listComments(card.id));
+  const projectBefore = JSON.stringify(f.store.tasks.getProject(project.id));
+  const closures = JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all());
+  await expect(importProject(f.bb, f.store, out, true)).rejects.toThrow(/finish/);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("todo");
+  expect(JSON.stringify(f.store.tasks.listComments(card.id))).toBe(before);
+  expect(JSON.stringify(f.store.tasks.getProject(project.id))).toBe(projectBefore);
+  expect(JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all())).toBe(closures);
+  expect(consumeGrant(db, grant.reference, project.id, request)).toBe("thr_manager");
+});
+
+it("revokes an override when a retained snapshot card's unchanged status is reclassified and restored", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "todo" });
+  const original = getWorkflowPolicy(project);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: { ...original, closedStatuses: ["todo", "done", "canceled"] } });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: original });
+  const db = f.bb.storage.database();
+  createDod(db, f.store.tasks, card.id, ["finish"], false, "Work Board");
+  db.prepare("UPDATE task_dod_items SET checked=1 WHERE task_id=?").run(card.id);
+  db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(project.id, "thr_manager", new Date().toISOString());
+  const request = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  const grant = issueGrant(db, "thr_manager", project.id, request);
+  await importProject(f.bb, f.store, out, true);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("todo");
+  expect(db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(createHash("sha256").update(grant.reference).digest("hex"))).toBeUndefined();
+  f.store.tasks.updateProject(project.id, { workflowPolicy: original });
+  const restored = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  expect(restored).toEqual(request);
+  expect(() => consumeGrant(db, grant.reference, project.id, restored)).toThrow(/unknown/);
+});
+
+it("revokes an override when snapshot reclassifies its unchanged source from open to canceled", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const original = { ...getWorkflowPolicy(project), closedStatuses: ["done"], canceledStatus: "canceled" };
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "todo" });
+  f.store.tasks.updateProject(project.id, { workflowPolicy: { ...original, canceledStatus: "todo" } });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: original });
+  const db = f.bb.storage.database();
+  createDod(db, f.store.tasks, card.id, ["finish"], false, "Work Board");
+  db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(project.id, "thr_manager", new Date().toISOString());
+  const request = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  const grant = issueGrant(db, "thr_manager", project.id, request);
+  await importProject(f.bb, f.store, out, true);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("todo");
+  expect(db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(createHash("sha256").update(grant.reference).digest("hex"))).toBeUndefined();
+  expect(() => consumeGrant(db, grant.reference, project.id, request)).toThrow(/unknown/);
+});
+
+it("does not revive an override after a snapshot status move and return", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "in_progress" });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateTask(card.id, { status: "todo" });
+  const db = f.bb.storage.database();
+  createDod(db, f.store.tasks, card.id, ["finish"], false, "Work Board");
+  db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(project.id, "thr_manager", new Date().toISOString());
+  const request = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  const grant = issueGrant(db, "thr_manager", project.id, request);
+  await importProject(f.bb, f.store, out, true);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("in_progress");
+  expect(db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(createHash("sha256").update(grant.reference).digest("hex"))).toBeUndefined();
+  f.store.tasks.updateTask(card.id, { status: "todo" });
+  const restored = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
+  expect(restored).toEqual(request);
+  expect(() => consumeGrant(db, grant.reference, project.id, restored)).toThrow(/unknown/);
+});
+
+it("refuses a retained unchecked snapshot card when its unchanged status becomes completion", async () => {
+  const f = setup();
+  const project = f.store.tasks.createProject({ name: "Snapshot", prefix: "SNP", color: "blue" });
+  const card = f.store.tasks.createTask({ projectId: project.id, title: "Local", status: "todo" });
+  const original = getWorkflowPolicy(project);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: { ...original, closedStatuses: ["todo", "done", "canceled"] } });
+  const out = join(await directory(), "snapshot");
+  await exportProject(f.bb, f.store, project.id, out);
+  f.store.tasks.updateProject(project.id, { workflowPolicy: original });
+  createDod(f.bb.storage.database(), f.store.tasks, card.id, ["finish"], false, "Work Board");
+  const projectBefore = JSON.stringify(f.store.tasks.getProject(project.id));
+  const commentsBefore = JSON.stringify(f.store.tasks.listComments(card.id));
+  const closuresBefore = JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all());
+  await expect(importProject(f.bb, f.store, out, true)).rejects.toThrow(/finish/);
+  expect(f.store.tasks.getTask(card.id)?.status).toBe("todo");
+  expect(JSON.stringify(f.store.tasks.getProject(project.id))).toBe(projectBefore);
+  expect(JSON.stringify(f.store.tasks.listComments(card.id))).toBe(commentsBefore);
+  expect(JSON.stringify(f.bb.storage.database().prepare("SELECT * FROM task_closures ORDER BY id").all())).toBe(closuresBefore);
 });
 
 it("saves the statuses Done may come from in v27: restores them for a new project, keeps the local list on overwrite, refuses them below v27", async () => {

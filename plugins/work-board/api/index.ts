@@ -78,6 +78,9 @@ import { displayName } from "../shared/display-name";
 import { evaluateThreadHealth } from "../shared/thread-health";
 import { environmentPullRequests } from "../git-sync/environment-prs";
 import { ReviewGateRefused } from "../review-gate/gate";
+import { dodService } from "../dod/service";
+import { normalizeDodText } from "../dod/text";
+import { consumeGrant } from "../session-roles/grants";
 import { navigationBadgeCounts } from "./badge";
 import { BADGE_CRITERIA, DEFAULT_BADGE_CRITERIA } from "../shared/badge";
 import { errorMessage } from "../shared/errors";
@@ -1622,7 +1625,7 @@ export function registerHandlers(
       }
       return { tasks };
     },
-    async updateTask(input) {
+    async updateTask(input, context?: import("@get-bb/plugin-sdk").ExperimentalPluginRpcHandlerContext) {
       try {
         const current = store.tasks.getTask(input.taskId);
         if (!current) throw new Error(`Task not found: ${input.taskId}`);
@@ -1661,23 +1664,42 @@ export function registerHandlers(
           // The card as it is now, after the SDK reads: its archive state and the old values the history lines compare.
           const before = store.tasks.getTask(current.id);
           if (!before) throw new Error(`Task not found: ${input.taskId}`);
+          let mover = input.agentThreadId;
+          let dodOverride: { actor: string; reason: string } | undefined;
+          if (input.dodOverrideReason !== undefined || input.dodAuthorization !== undefined) {
+            if (!input.status || input.dodOverrideReason === undefined) throw new Error("A status and override reason are required");
+            const reason = normalizeDodText(input.dodOverrideReason);
+            if (!store.tasks.dodGate(before, input.status)) throw new Error("No Definition of done override is required for this move");
+            if (input.dodAuthorization !== undefined) {
+              const request = dodService(bb, store).overrideRequest(before, input.status, reason);
+              const holder = consumeGrant(bb.storage.database(), input.dodAuthorization, before.projectId, request);
+              mover = holder;
+              dodOverride = { actor: `@thread:${holder}`, reason };
+            } else {
+              if (context?.experimental_caller?.kind === "plugin" || input.agentThreadId != null) throw new Error("A manager authorization is required for this override");
+              mover = null;
+              dodOverride = { actor: "You", reason };
+            }
+          }
           if (input.expectedDueDate !== undefined && before.dueDate !== input.expectedDueDate) {
             throw new TasksDomainFailure({ code: "due_date_conflict", message: "The due date has changed", currentDueDate: before.dueDate });
           }
           // The caller's own session is attached first, so the closure snapshot below includes it.
-          assertNoOpenOwnerQuestions(bb, store, before, input.status, input.agentThreadId);
-          const doneClause = assertReviewBeforeDone(store, before, input.status, input.agentThreadId);
-          const attached = attachment && !before.archivedAt
+          assertNoOpenOwnerQuestions(bb, store, before, input.status, mover);
+          const doneClause = assertReviewBeforeDone(store, before, input.status, mover);
+          const attached = attachment && !before.archivedAt && (!dodOverride || attachment.threadId === mover)
             ? attachManualLink(store.tasks, current.id, attachment) : undefined;
+          const actor = dodOverride?.actor ?? input.authorName;
           const updated = store.tasks.updateTask(current.id, {
-            closerThreadId: input.agentThreadId ?? null,
+            closerThreadId: mover ?? null,
+            dodOverride,
             title: input.title,
             description: input.description,
-            notifyStatus: Boolean(input.agentThreadId),
+            notifyStatus: Boolean(mover),
             progressNote: input.progressNote,
-            authorName: input.authorName,
+            authorName: actor,
             status: input.status,
-            statusLog: { by: input.authorName, ...(doneClause ? { cause: doneClause } : {}) },
+            statusLog: { by: actor, ...(doneClause ? { cause: doneClause } : {}) },
             priority: input.priority,
             dueDate: input.dueDate,
             parentTaskId: input.parentTaskId,
@@ -1691,7 +1713,7 @@ export function registerHandlers(
           const bodies: string[] = [];
           if (updated.type !== before.type) {
             bodies.push(
-              `Type changed to ${displayName(updated.type)} by ${input.authorName}`,
+              `Type changed to ${displayName(updated.type)} by ${actor}`,
             );
           }
           if (updated.epicId !== before.epicId) {
@@ -1700,26 +1722,26 @@ export function registerHandlers(
               : null;
             bodies.push(
               epic
-                ? `Added to epic ${epic.key} by ${input.authorName}`
-                : `Removed from epic by ${input.authorName}`,
+                ? `Added to epic ${epic.key} by ${actor}`
+                : `Removed from epic by ${actor}`,
             );
           }
           if (updated.priority !== before.priority) {
             bodies.push(
-              `Priority changed to ${displayName(updated.priority)} by ${input.authorName}`,
+              `Priority changed to ${displayName(updated.priority)} by ${actor}`,
             );
           }
           if (updated.dueDate !== before.dueDate) {
             bodies.push(
               updated.dueDate === null
-                ? `Due date removed by ${input.authorName}`
-                : `Due date changed to ${updated.dueDate} by ${input.authorName}`,
+                ? `Due date removed by ${actor}`
+                : `Due date changed to ${updated.dueDate} by ${actor}`,
             );
           }
           if (input.labelIds && labelsChanged(beforeLabelIds, input.labelIds)) {
-            bodies.push(labelChangeBody(store, current.id, input.authorName));
+            bodies.push(labelChangeBody(store, current.id, actor));
           }
-          writeSystemComments(store, current.id, input.authorName, bodies);
+          writeSystemComments(store, current.id, actor, bodies);
           return {
             task: apiTask(store, updated),
             systemCommentsWritten: bodies.length + (updated.status !== before.status ? 1 : 0),

@@ -56,11 +56,14 @@ export function moveCardsToReview(
     // A bugfix card moves only when a new head was pushed after a reviewable one; a first sighting just sets the marker.
     const move = early || (bugfix && !!row && row.reviewed_head?.toLowerCase() !== head);
     if (move && store.tasks.planGate(task, policy.reviewStatus!)) continue;
-    store.transaction(() => {
+    const committed = store.transaction(() => {
+      const current = store.tasks.getTask(task.id);
+      if (move && current && store.tasks.dodGate(current, policy.reviewStatus!)) return false;
       if (move) store.tasks.updateTask(task.id, { status: policy.reviewStatus!, statusLog: { by: "Work Board", cause: `${snapshot.repository}#${snapshot.number} ready for review at ${head.slice(0, 7)}` } });
       mark.run(task.id, identity, head);
+      return true;
     });
-    if (move) moved.push(task.id);
+    if (move && committed) moved.push(task.id);
   }
   return moved;
 }

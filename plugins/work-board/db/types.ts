@@ -258,6 +258,8 @@ export interface StatusLog {
 }
 
 export interface UpdateTaskInput {
+  /** Internal: admission already authorized in the surrounding transaction. */
+  dodOverride?: { actor: string; reason: string };
   notifyStatus?: boolean;
   /** The history entry for a status change; without it the entry names Work Board and no cause. */
   statusLog?: StatusLog;

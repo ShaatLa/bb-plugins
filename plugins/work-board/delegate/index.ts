@@ -134,7 +134,12 @@ function reportBackContract(key: string, project: Project): string {
  * The status move was skipped because the plan is not approved, but the prompt that was sent was built while it still
  * was: the executor gets one advisory notice. A failed delivery is only logged.
  */
-export async function noticeSkippedMove(bb: BbPluginApi, store: TasksStore, task: Task, threadId: string): Promise<void> {
+export async function noticeSkippedMove(bb: BbPluginApi, store: TasksStore, task: Task, threadId: string, dodReason?: string | null): Promise<void> {
+  if (dodReason) {
+    try { await notifyThread(bb, threadId, `Automatic status move skipped: ${dodReason}`); }
+    catch (error) { bb.log.warn(`failed to send status advisory of ${task.key}: ${errorMessage(error)}`); }
+    return;
+  }
   const advisory = createPlanStore(bb.storage.database(), store).advisoryFor(task);
   if (!advisory) return;
   try {
@@ -492,6 +497,7 @@ export async function dispatchToTarget(
     .catch((error: unknown) => { settle(bb.storage.database(), reservation, error instanceof DelegationError ? "released" : "unknown"); throw error; });
 
   let skippedMove = false;
+  let skippedDod: string | null = null;
   let lateClosure: string | null = null;
   const taskThread = store.transaction(() => {
     settle(bb.storage.database(), reservation, "attached", thread.id);
@@ -510,7 +516,13 @@ export async function dispatchToTarget(
     // The card may have changed projects meanwhile; its own project decides the target status.
     const freshProject = store.tasks.getProject(current.projectId) ?? project;
     const inProgress = effectiveInProgressStatus(freshProject);
-    if (startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
+    const dodRefusal = inProgress && startsFromStatus(freshProject, current.status) ? store.tasks.dodGate(current, inProgress) : null;
+    if (dodRefusal) {
+      skippedDod = dodRefusal;
+      skippedMove = true;
+      store.tasks.createComment({ taskId: task.id, kind: "system", authorName: "Work Board", body: `Automatic status move skipped: ${dodRefusal}` });
+    }
+    else if (startsFromStatus(freshProject, current.status) && inProgress && store.tasks.planGate(current, inProgress)) skippedMove = true;
     else if (startsFromStatus(freshProject, current.status) && inProgress) {
       store.tasks.updateTask(task.id, { status: inProgress, statusLog: { by: "Work Board", cause: input.statusCause ?? `dispatched to ${target.name}` } });
     }
@@ -526,7 +538,7 @@ export async function dispatchToTarget(
   });
   await store.closures.lateLink(lateClosure, thread.id);
 
-  if (skippedMove && !planWarning) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id);
+  if (skippedMove && (!planWarning || skippedDod)) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id, skippedDod);
   try {
     const currentThread = await bb.sdk.threads.get({ threadId: thread.id });
     const currentLiveStatus = taskThreadLiveStatus(currentThread);
@@ -557,6 +569,11 @@ export function moveToInProgress(tasks: TasksStore, taskId: string, cause: strin
   const project = current && tasks.getProject(current.projectId);
   const target = project && effectiveInProgressStatus(project);
   if (!current || !project || !target || !startsFromStatus(project, current.status)) return "left";
+  const dodRefusal = tasks.dodGate(current, target);
+  if (dodRefusal) {
+    tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body: `Automatic status move skipped: ${dodRefusal}` });
+    return "gated";
+  }
   if (tasks.planGate(current, target)) return "gated";
   tasks.updateTask(taskId, { status: target, statusLog: { by: "Work Board", cause } });
   return "moved";
@@ -642,6 +659,7 @@ export async function recordExistingDispatch(
   options: { delivery?: { delivery?: string; queuedMessage?: { id: string } } | undefined; reservation?: Reservation | null; noticeSkippedMove: boolean; inTransaction?: () => void; mayMove?: () => boolean; onStale?: () => void },
 ): Promise<void> {
   let skippedMove = false;
+  let skippedDod: string | null = null;
   let stale = false;
   let lateClosure: string | null = null;
   store.transaction(() => {
@@ -661,6 +679,10 @@ export async function recordExistingDispatch(
     });
     // The send took time: the card and the project are read again here, so a card canceled meanwhile stays canceled.
     // A card whose plan is not approved stays where it is; the seed prompt carries the plan warning.
+    const fresh = store.tasks.getTask(task.id);
+    const freshProject = fresh && store.tasks.getProject(fresh.projectId);
+    const target = freshProject && effectiveInProgressStatus(freshProject);
+    if (fresh && freshProject && target && startsFromStatus(freshProject, fresh.status)) skippedDod = store.tasks.dodGate(fresh, target);
     skippedMove = moveToInProgress(store.tasks, task.id, "dispatched to an existing thread") === "gated";
     options.inTransaction?.();
     createSystemComment(store.tasks, {
@@ -677,7 +699,7 @@ export async function recordExistingDispatch(
     return;
   }
   await store.closures.lateLink(lateClosure, thread.id);
-  if (skippedMove && options.noticeSkippedMove) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id);
+  if (skippedMove && (options.noticeSkippedMove || skippedDod)) await noticeSkippedMove(bb, store.tasks, store.tasks.getTask(task.id) ?? task, thread.id, skippedDod);
   if (options.delivery?.delivery === "queued" && options.delivery.queuedMessage)
     activityService(bb, store).queued(task.id, thread.id, options.delivery.queuedMessage.id);
   publishThreadsChanged(bb, task.id);

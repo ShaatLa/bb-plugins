@@ -9,6 +9,7 @@ import { createStore } from "../api";
 import type { Comment, Project, Task } from "../db";
 import { delegationRpcContract } from "./contract";
 import { buildSeedPrompt, registerDelegation } from ".";
+import { writeLimit } from "../active-limit/store";
 
 function createTestPreset(
   store: ReturnType<typeof createStore>,
@@ -34,6 +35,32 @@ function createTestPreset(
 }
 
 describe("task delegation", () => {
+  it("keeps a successful spawn when the workflow makes its move a blocked completion", async () => {
+    let changeWorkflow = () => {};
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board", sdk: { threads: {
+      spawn: async () => { changeWorkflow(); return { id: "thr_delegated" }; },
+      get: async () => makeThreadResponse({ id: "thr_delegated", status: "starting" }),
+    } } });
+    try {
+      const store = createStore(bb);
+      const project = store.tasks.createProject({ name: "Project", prefix: "EXA", color: "blue", linkedBbProjectId: "proj_bb" });
+      store.tasks.updateProject(project.id, { dodEnabled: "on" });
+      writeLimit(bb.storage.database(), project.id, 3, 0);
+      harness.sdk.stub("threads.list", async () => []);
+      const task = store.tasks.createTask({ projectId: project.id, title: "Task", status: "todo", dodItems: ["finish"] });
+      changeWorkflow = () => { store.tasks.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), closedStatuses: ["in_progress", "done", "canceled"] } }); };
+      registerDelegation(bb, store);
+      const preset = createTestPreset(store);
+      await harness.callRpc("delegate", { taskId: task.id, presetId: preset.id });
+      expect(store.tasks.getTask(task.id)?.status).toBe("todo");
+      expect(store.tasks.listTaskThreads(task.id)).toHaveLength(1);
+      expect(store.tasks.listComments(task.id).some(comment => comment.body.includes("Automatic status move skipped") && comment.body.includes("finish"))).toBe(true);
+      expect(bb.storage.database().prepare("SELECT state,thread_id FROM active_card_reservations WHERE task_id=?").all(task.id)).toEqual([{ state: "attached", thread_id: "thr_delegated" }]);
+      expect(bb.storage.database().prepare("SELECT * FROM task_closures WHERE task_id=?").all(task.id)).toHaveLength(0);
+      expect(harness.realtimeSignals.map(signal => signal.channel)).toEqual(expect.arrayContaining(["threads:changed", "tasks:changed", "comments:changed"]));
+      expect(JSON.stringify(harness.sdk.callsTo("threads.send"))).toContain("Automatic status move skipped");
+    } finally { await harness.dispose(); }
+  });
   it("spawns from a preset, attaches the thread, advances status, comments, and invalidates", async () => {
     const { bb, harness } = createFakePluginHost({
       pluginId: "work-board",

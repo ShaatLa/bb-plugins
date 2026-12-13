@@ -1,7 +1,8 @@
 import { freezesDod, transitionDod } from "../dod/lifecycle";
 import { dodEnabled } from "../dod/setting";
 import { createDod } from "../dod/store";
-import { revokeDodCheckGrants } from "../dod/grants";
+import { completionClass, dodCompletionRefusal } from "../dod/completion";
+import { revokeDodCheckGrants, revokeDodOverrideGrants } from "../dod/grants";
 import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
 import { OPEN_QUESTION_SQL } from "../shared/questions";
@@ -1063,6 +1064,14 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       // Do not unfreeze cards when settings move a role out of work: only a status move to not-started does that.
       const updatedProject = requireProject(id);
       const oldStatusIds = new Set((current.statuses ?? DEFAULT_TASK_STATUSES).map(status => status.id));
+      const completionRolesChanged = [...new Set([...oldStatusIds, ...(updatedProject.statuses ?? DEFAULT_TASK_STATUSES).map(status => status.id)])].some(status => completionClass(current, status) !== completionClass(updatedProject, status));
+      for (const row of db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=?").all(id)) {
+        const task = requireTask(row.id);
+        if (movedIds.includes(task.id)) continue;
+        const refusal = dodCompletionRefusal(db, task, current, updatedProject, task.status);
+        if (refusal) throw new Error(refusal);
+        if (completionRolesChanged) revokeDodOverrideGrants(db, task.id);
+      }
       const editable = db.prepare<[string], { id: string; status: string }>(
         "SELECT t.id, t.status FROM tasks t JOIN task_dod d ON d.task_id=t.id WHERE t.project_id=? AND t.archived_at IS NULL AND d.frozen=0",
       ).all(id);
@@ -1338,6 +1347,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       );
       const created = requireTask(id);
       if (dodItems) createDod(db, { createComment }, id, dodItems, freezesDod(project, status), input.dodCreatorThreadId && /^thr_[A-Za-z0-9_-]+$/.test(input.dodCreatorThreadId) ? `@thread:${input.dodCreatorThreadId}` : input.dodCreatorPluginId ? `plugin:${input.dodCreatorPluginId}` : "Work Board");
+      const refusal = dodCompletionRefusal(db, { ...created, status: "" }, project, project, status);
+      if (refusal) throw new Error(refusal);
       syncPlanDebt(db, id);
       advanceEpicFor(created, null);
       return created;
@@ -1762,9 +1773,16 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     const project = requireProject(task.projectId);
     return gateRefusal(task, status, project, project);
   }
+  function dodGate(task: Task, status: string): string | null {
+    const project = requireProject(task.projectId);
+    return dodCompletionRefusal(db, task, project, project, status);
+  }
 
   /** `source` is the project as it was before a status deletion that moves the card: the gate lets a card already in a zone stay. */
-  function validateWorkflowTransition(task: Task, status: string, source?: Project) {
+  function validateWorkflowTransition(task: Task, status: string, source?: Project, overrideDod = false) {
+    const destination = requireProject(task.projectId);
+    const dodRefusal = dodCompletionRefusal(db, task, source ?? destination, destination, status);
+    if (dodRefusal && !overrideDod) throw new Error(dodRefusal);
     const gate = source ? gateRefusal(task, status, source, requireProject(task.projectId)) : planGate(task, status);
     if (gate) throw new Error(gate);
     // The source status is judged by the project it was in, the target by the project as it is now (they differ in a deletion move).
@@ -1778,6 +1796,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   let lastStatusComment: Comment | null = null;
   /** Every status change writes its history entry here, in the write's own transaction: no caller can skip it. */
   function writeStatusEntry(task: Task, status: string, log: StatusLog | undefined, fromLabel?: string): void {
+    revokeDodOverrideGrants(db, task.id);
     const project = requireProject(task.projectId);
     transitionDod(db, project, task.id, status);
     const { by, cause } = statusLogSchema.parse(log ?? { by: "Work Board" });
@@ -1811,7 +1830,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
         throw new Error("A card with a Definition of done cannot be converted to an epic");
       validateTaskStatus(current.projectId, status, current.key);
       // The gate reads the resulting type: converting an epic and moving it in one update is judged as the task it becomes.
-      validateWorkflowTransition({ ...current, type }, status, relocation?.source);
+      validateWorkflowTransition({ ...current, type }, status, relocation?.source, !!input.dodOverride);
       const parentTaskId =
         input.parentTaskId === undefined
           ? current.parentTaskId
@@ -1887,6 +1906,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       }
       const updated = requireTask(id);
       if (status !== current.status) writeStatusEntry(current, status, input.statusLog, relocation?.fromLabel);
+      if (input.dodOverride) createComment({ taskId: id, kind: "system", authorName: input.dodOverride.actor, body: `Definition of done override by ${input.dodOverride.actor}: ${input.dodOverride.reason}` });
       syncPlanDebt(db, id);
       advanceEpicFor(updated, current, relocation?.source);
       return updated;
@@ -1933,6 +1953,8 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       for (const task of moving) validateTaskStatus(target.id, task.status, task.key);
       // The whole family stays in the source when any non-epic card would enter the destination's gated work zone.
       for (const task of moving) {
+        const dodRefusal = dodCompletionRefusal(db, task, source, target, task.status);
+        if (dodRefusal) throw new Error(`${dodRefusal}; the whole family stays in ${source.prefix}`);
         if (agentThreadId && target.checkReceipt) {
           const checks = db.prepare<[string], { payload: string }>(`SELECT payload FROM task_questions q WHERE task_id=? AND json_extract(payload, '$.kind')='check' AND ${OPEN_QUESTION_SQL}`).all(task.id);
           for (const row of checks) {
@@ -2010,6 +2032,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       const updatedAt = nowIso();
       const moved = moving.map((task, index) => {
         revokeDodCheckGrants(db, task.id);
+        revokeDodOverrideGrants(db, task.id);
         endPauses(db, task.id, agentThreadId && !getTaskThreadByThreadId(task.id, agentThreadId) ? "takeover" : "status_change", agentThreadId ?? "owner");
         leaveQueue(db, task.id, { cause: "moved", actor: agentThreadId ?? "owner" });
         const number = target.nextTaskNumber + index;
@@ -3112,6 +3135,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
     reviewGateRefusal,
     reviewGate,
     reviewGateApplies,
+    dodGate,
     recordReviewGateDecision: (decision: GateDecision) => recordReviewGateDecision(db, decision),
     archiveFamily,
     moveTaskToProject: moveTaskToProjectHooked,

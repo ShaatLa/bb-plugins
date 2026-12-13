@@ -1,5 +1,5 @@
 import { randomUUID } from "node:crypto";
-import { revokeDodCheckGrants } from "./grants";
+import { revokeDodCheckGrants, revokeDodOverrideGrants } from "./grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksStore } from "../db";
 import { isClosedStatus } from "../shared/workflow-policy";
@@ -61,6 +61,7 @@ export function changeDod(db: Database, store: TasksStore, taskId: string, chang
     }
   }
   if (JSON.stringify(items) === JSON.stringify(before.items)) return before;
+  revokeDodOverrideGrants(db, taskId);
   const remaining = new Set(items.map(item => item.id));
   const remove = db.prepare("DELETE FROM task_dod_items WHERE task_id=? AND id=?");
   before.items.filter(item => !remaining.has(item.id)).forEach(item => remove.run(taskId, item.id));
@@ -86,6 +87,7 @@ export function setDodChecked(db: Database, store: TasksStore, taskId: string, i
     try { const url = new URL(detail); if (url.protocol !== "https:" || !url.hostname || url.username || url.password) throw new Error(); } catch { throw new Error("Evidence must be an HTTPS URL or a comment ID on this card"); }
   }
   if (item.checked === checked) return view;
+  revokeDodOverrideGrants(db, taskId);
   revokeDodCheckGrants(db, taskId, { itemId: id });
   db.prepare("UPDATE task_dod_items SET checked=? WHERE task_id=? AND id=?").run(checked ? 1 : 0, taskId, id);
   store.createComment({ taskId, kind: "system", authorName: actor, body: `Definition of done ${checked ? "checked" : "unchecked"} by ${actor}${pluginId ? ` via plugin ${pluginId}` : ""}: item ${id} ${JSON.stringify(item.text)}; ${checked ? "evidence" : "reason"}: ${detail}` });

@@ -660,6 +660,8 @@ const updateTaskInputSchema = z
     description: z.string().optional(),
     progressNote: z.string().nullable().optional(),
     status: taskStatusSchema.optional(),
+    dodOverrideReason: z.string().optional(),
+    dodAuthorization: z.string().optional(),
     priority: taskPrioritySchema.optional(),
     dueDate: dueDateSchema.nullable().optional(),
     expectedDueDate: dueDateSchema.nullable().optional(),

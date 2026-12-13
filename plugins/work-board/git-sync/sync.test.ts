@@ -14,6 +14,8 @@ import {
 import { createGitSyncStore } from "./store";
 import { recordedPrAuthors } from "../review-gate/authors";
 import { createDependencyStore } from "../dependencies/store";
+import { createDod } from "../dod/store";
+import { getWorkflowPolicy } from "../shared/workflow-policy";
 
 const hosts: ReturnType<typeof createFakePluginHost>[] = [];
 afterEach(async () => {
@@ -1792,6 +1794,32 @@ describe("automatic In Review follows a reviewable PR", () => {
     const set = (to: string) => f.store.tasks.updateTask(f.task.id, { status: to, statusLog: { by: "test" } });
     return { ...f, poll, marker, set };
   }
+
+  it.each(["poll", "refresh"])("keeps the PR observation and moves eligible siblings when DoD blocks %s", async method => {
+    const f = await reviewFixture();
+    const blocked = f.tasks[1]!;
+    f.store.tasks.updateTask(blocked.id, { status: "todo", statusLog: { by: "test" } });
+    createDod(f.bb.storage.database(), f.store.tasks, blocked.id, ["unfinished"], false, "Work Board");
+    await f.service.handlers.linkPr({ taskId: blocked.id, url, role: "delivers", part: null });
+    const project = f.store.tasks.getProject(f.project.id)!;
+    f.store.tasks.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), closedStatuses: ["in_review", "done", "canceled"] } });
+    const data = createGitSyncStore(f.bb.storage.database());
+    data.setConfig(project.id, { ...data.config(project.id), enabled: true });
+    const linked = data.linksForProject(project.id).filter(link => link.url === url);
+    expect(linked.findIndex(link => link.taskId === f.task.id)).toBeLessThan(linked.findIndex(link => link.taskId === blocked.id));
+    const signalStart = f.harness.realtimeSignals.length;
+    f.client.snapshot.mockResolvedValue({ ...snapshot(), state: "open", headSha: head(3) });
+    if (method === "poll") await f.service.syncProject(f.project.id, true);
+    else expect(await f.service.handlers.refreshCardPrs({ taskId: f.task.id })).toMatchObject({ links: [{ status: "refreshed" }] });
+    expect(f.store.tasks.getTask(f.task.id)?.status).toBe("in_review");
+    expect(f.store.tasks.getTask(blocked.id)?.status).toBe("todo");
+    expect(f.marker()).toEqual({ reviewed_head: head(3), state: "open" });
+    expect(f.bb.storage.database().prepare("SELECT * FROM pr_review_moves WHERE task_id=?").get(blocked.id)).toBeUndefined();
+    expect(data.snapshot(f.project.id, data.links(f.task.id)[0]!)).toMatchObject({ error: null, snapshot: { headSha: head(3) } });
+    expect(f.bb.storage.database().prepare("SELECT * FROM task_closures WHERE task_id=?").all(blocked.id)).toHaveLength(0);
+    expect(f.bb.storage.database().prepare("SELECT * FROM task_closures WHERE task_id=?").all(f.task.id)).toHaveLength(1);
+    expect(f.harness.realtimeSignals.slice(signalStart)).toContainEqual({ channel: "tasks:changed", payload: { taskId: f.task.id, projectId: project.id } });
+  });
 
   it("moves a card when its PR is first seen open, and a draft moves nothing", async () => {
     const f = await reviewFixture();

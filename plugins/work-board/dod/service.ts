@@ -57,6 +57,11 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
     if (!item) throw new Error("Definition of done item not found");
     return { kind: "dod_check" as const, role, taskId, id, text: item.text, prior: item.checked, checked, detail };
   };
+  const overrideRequest = (task: ReturnType<typeof taskOf>, target: string, reason: string) => ({
+    kind: "dod_override" as const, taskId: task.id, target, reason: normalizeDodText(reason), source: task.status,
+    prior: JSON.stringify(readDod(db, task.id)),
+    revision: db.prepare<[string], { revision: number }>("SELECT revision FROM attention_manager WHERE tracker_id=?").get(task.projectId)?.revision ?? 0,
+  });
   async function setChecked(key: string, id: string, checked: boolean, value: string, authorization: string | undefined, owner: boolean, pluginId?: string) {
     const detail = normalizeDodText(value);
     const task = taskOf(key);
@@ -83,7 +88,7 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
       return store.tasks.updateProject(projectId, { dodEnabled: enabled ? "on" : "off" });
     });
   }
-  return { taskOf, authority, change, setting, roleAuthority, holderRole, request, setChecked };
+  return { taskOf, authority, change, setting, roleAuthority, holderRole, request, overrideRequest, setChecked };
 }
 
 export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
@@ -92,11 +97,12 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
   const params = z.discriminatedUnion("kind", [
     z.object({ kind: z.literal("change"), key: z.string(), change: dodChangeSchema }).strict(),
     z.object({ kind: z.literal("check"), key: z.string(), id: z.string(), checked: z.boolean(), detail: z.string() }).strict(),
+    z.object({ kind: z.literal("override"), key: z.string(), target: z.string(), reason: z.string() }).strict(),
     z.object({ kind: z.literal("setting"), projectId: z.string(), enabled: z.boolean() }).strict(),
   ]);
   bb.agents.registerTool({
     name: "work_board_authorize_dod",
-    description: "Prepare a one-use authorization for a Definition of done edit, check or uncheck, or a project setting change. For kind check provide key, id, checked and detail (evidence or reason). Pass the reference to the matching command.",
+    description: "Prepare a one-use authorization for a Definition of done edit, check, override, or project setting change. For override provide key, target and reason. Pass the reference to the matching command.",
     parameters: params,
     async execute(input, ctx) {
       try {
@@ -110,6 +116,11 @@ export function registerDodTool(bb: BbPluginApi, store: TasksApiStore): void {
           return `Authorization ${grant.reference} expires ${grant.expiresAt}`;
         }
         const task = service.taskOf(parsed.key);
+        if (parsed.kind === "override") {
+          if (managerOf(db, task.projectId) !== caller) throw new Error("Only the project manager may authorize a Definition of done override");
+          const grant = issueGrant(db, caller, task.projectId, service.overrideRequest(task, parsed.target, parsed.reason));
+          return `Authorization ${grant.reference} expires ${grant.expiresAt}`;
+        }
         if (parsed.kind === "check") {
           const available = new Set<string>();
           if (await sessionAvailable(bb, caller)) available.add(caller);
