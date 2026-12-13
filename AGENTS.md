@@ -1,23 +1,31 @@
 # bb-plugins
 
-## Public repository: neutral examples only
+## Public repository
 
-This repository is public. Commit messages, READMEs, docs, skills, tests and fixtures use neutral examples only:
+- Use neutral examples in commit messages, READMEs, docs, skills, tests and fixtures.
+- Exclude private project, customer and repository names, real task keys, bb thread, project and run IDs, and other captured identifiers.
+- Omit quotes from the owner or project messages, and captured real events or logs.
+- Use `proj_example`, `thr_example`, `EXA-1`, `example/ready-check` and `owner/repo` as placeholders.
+- Describe incident behavior only. Keep existing history untouched.
 
-- no names of private projects, customers or repositories the plugins are used with;
-- no project task keys, real bb thread ids, project ids, run ids or other captured identifiers;
-- no quotes of the owner or of project messages, and no captured real events or logs.
+## Plugin settings
 
-Use placeholders such as `proj_example`, `thr_example`, `EXA-1`, `example/ready-check` and `owner/repo`. When a change was prompted by a real incident, describe the behavior, not the incident. Existing history is not rewritten.
+- Keep full agent access to plugin settings. Read and change one field per operation, never whole objects.
+- Define global settings as native fields with `bb.settings.define`. Use `bb plugin config <id>` to list them and `bb plugin config <id> set <key> <value>` or `unset <key>` to change one.
+- Provide per-project CLI `bb <plugin> config get [<key>] --project <id>` and `bb <plugin> config set <key> <value> --project <id>`.
+- Also provide RPC `config.get {projectId, key?}` and `config.set {projectId, key, value}`. Validate and return only that key.
+- Keep existing whole-object calls working.
 
-## Plugin settings: one field at a time
+## Settings UI
 
-Agents keep full access to plugin settings, but read and change them one field at a time instead of writing whole objects. A global setting is a native field (`bb.settings.define`), so `bb plugin config <id>` lists it and `bb plugin config <id> set <key> <value>` / `unset <key>` change it. A per-project setting gets `bb <plugin> config get [<key>] --project <id>` and `bb <plugin> config set <key> <value> --project <id>`, plus RPC `config.get {projectId, key?}` and `config.set {projectId, key, value}`, which validate and return only that key. Existing whole-object calls keep working.
-
-## Settings UI: autosave, no Save buttons
-
-A settings page saves each field on its own right after the user's action: a switch or select on change, a text or number field on blur or Enter once the value is valid. Do not add Save buttons to settings. Each row puts its title and hint on the left and its control on the right, like the other rows of the page. An invalid value shows an inline error and is not saved. A dialog that creates or edits a separate object, such as a preset or a question, keeps its Create or Save button.
+- Save each setting independently and immediately after the user's action. Save switches and selects on change. Save text and number fields on blur or Enter once valid.
+- Do not add settings Save buttons.
+- Put each row's title and hint on the left and its control on the right.
+- Show inline errors for invalid values and do not save them.
+- Keep Create or Save buttons in dialogs for creating or editing separate objects.
 
 ## Releasing a plugin
 
-Bump `version` in the plugin's `package.json` and push to `main`; CI tags `<entry>/vX.Y.Z`. To install that release on this machine, run `scripts/install-release.sh <entry> [version]` instead of copying the plugin by hand. Never `bb plugin remove` an installed plugin to change its source: it deletes the plugin's settings, secrets and schedules.
+- Bump `version` in the plugin's `package.json`, push to `main` and let CI tag `<entry>/vX.Y.Z`.
+- Install locally via `scripts/install-release.sh <entry> [version]`. Never copy by hand.
+- Never run `bb plugin remove` to change an installed plugin's source. It deletes the plugin's settings, secrets and schedules.
