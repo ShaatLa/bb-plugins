@@ -42,6 +42,9 @@ shallow source keeps its shallow boundary and prints a warning. If the snapshot 
 be copied or validated, the wrapper retries locally before starting the command.
 For any `--git` command that runs locally, stderr includes
 `slots-run: placement=local`.
+
+During remote startup, do not write non-ignored files in the worktree; keep temporary results in an ignored folder or outside it. The wrapper retries a changing snapshot twice, then stops before upload. The mirror honors committed `.gitignore`, `.git/info/exclude`, and global excludes. Git verification names the failed check and prints differing status paths to stderr.
+
 A remote run copies the worktree and returns output and exit code, and the files
 the command created or changed come back into your worktree (ignored directories
 included), so reports, screenshots, coverage and build output need no `--local`.

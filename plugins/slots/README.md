@@ -296,7 +296,7 @@ stderr text:
 | `mirror-unpack` | resetting Git metadata, decoding, listing and unpacking the archive |
 | `dependencies` | `npm ci` or `bun install` in the mirror |
 | `mirror-index` | cleaning and indexing the mirror |
-| `git-verify` | HEAD, parents, status, `origin/main`, shallow boundary or history check |
+| `git-verify` | HEAD and parents, `origin/main`, status, shallow boundary or history check; status differences show up to five paths on stderr |
 | `remote-cwd` | creating or entering the command's directory |
 | `input-stage` | `--input` preparation, upload or unpacking on the other machine |
 
@@ -355,6 +355,8 @@ per-run `avoidable-local` event is off by default and can be added to
 `observerEvents`.
 
 Add `--git` when a remote command reads Git HEAD, status or diffs against HEAD.
+
+While a remote run starts, do not write non-ignored files in the worktree. Keep temporary results in an ignored folder or outside the worktree. If the worktree changes during copying, the wrapper retries twice, then stops before upload. The mirror honors committed `.gitignore`, `.git/info/exclude`, and global excludes. Git verification names the failed check and prints differing status paths to stderr.
 The mirror receives a detached checkout with all history reachable from `HEAD`
 and the exact source `refs/remotes/origin/main`, when present. Other refs and
 remote configuration stay out of the snapshot. A shallow checkout keeps its

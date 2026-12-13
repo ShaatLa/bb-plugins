@@ -382,12 +382,12 @@ if ($mode eq "exec" || $mode eq "execreg") {
   print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
 }
 sub walk {
-  my ($root, $cb) = @_;
+  my ($root, $cb, $clean, $active) = @_;
   my $rec; $rec = sub {
     my ($rel) = @_;
     my $dir = length $rel ? "$root/$rel" : $root;
     opendir(my $h, $dir) or return;
-    my @n = sort grep { $_ ne "." && $_ ne ".." && $_ ne ".git" && $_ ne "node_modules" } readdir $h;
+    my @n = sort grep { $_ ne "." && $_ ne ".." && $_ ne ".git" && ($_ ne "node_modules" || ($clean && -l "$dir/$_" && !$active->{length $rel ? "$rel/$_" : $_})) } readdir $h;
     closedir $h;
     for my $n (@n) {
       my $r = length $rel ? "$rel/$n" : $n;
@@ -413,7 +413,20 @@ if ($mode eq "snap") {
 }
 if ($mode eq "clean") {
   open(my $i, "<", $a2) or die "$a2: $!\n"; my %keep; while (<$i>) { chomp; $keep{$_} = 1 } close $i;
-  walk($m, sub { my ($r, $t) = @_; if ($t eq "d") { rmdir "$m/$r" } elsif (!$keep{$r}) { unlink "$m/$r" } });
+  my %active = map { $_ => 1 } split /\n/, ($a3 // "");
+  walk($m, sub { my ($r, $t) = @_; if ($t eq "d") { rmdir "$m/$r" } elsif (!$keep{$r}) { unlink "$m/$r" } }, 1, \%active);
+  exit 0;
+}
+if ($mode eq "statusdiff") {
+  my @records;
+  for my $file ($m, $a2) {
+    open(my $fh, "<", $file) or die "$file: $!\n"; binmode $fh;
+    local $/ = "\0"; my %r;
+    while (defined(my $v = <$fh>)) { chomp $v; my $key = $v; if (substr($v, 0, 2) =~ /[RC]/) { my $orig = <$fh>; if (defined $orig) { chomp $orig; $key .= " <- $orig" } } $r{$key} = 1 }
+    push @records, \%r;
+  }
+  my @different = sort grep { !$records[0]{$_} || !$records[1]{$_} } keys %{ { %{$records[0]}, %{$records[1]} } };
+  for my $v (@different[0 .. ($#different < 4 ? $#different : 4)]) { $v =~ s/[^[:print:]]/?/g; $v = substr($v, 0, 200); print STDERR "slots-run: differs: $v\n" }
   exit 0;
 }
 if ($mode eq "diff") {
@@ -681,11 +694,22 @@ touch "$m"
 others=1; [ -z "$nosweep" ] || others=
 "$perl" -e "$pl" reap "$base" "$key" "$others" >/dev/null 2>&1
 [ -n "$nosweep" ] || "$perl" -e "$pl" sweep "${updir%/*}" "$HOME/.bb-slots/returns" "$attempt" >/dev/null 2>&1
-"$perl" -e "$pl" clean "$m" "$m.manifest" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
+# Preserve dependency paths at the run directory and its parents.
+active_deps=
+d=$rel
+while :; do
+  for f in package-lock.json bun.lock bun.lockb; do
+    if [ -f "$m/$d/$f" ]; then dep=$d/node_modules; dep=${dep#./}; active_deps="$active_deps
+$dep"; break; fi
+  done
+  [ "$d" = . ] && break
+  d=$(dirname "$d")
+done
+"$perl" -e "$pl" clean "$m" "$m.manifest" "$active_deps" && "$perl" -e "$pl" snap "$m" "$m.snap" || fail "could not index the mirror"
 setup_step=git-verify
 if [ -n "$gitmode" ]; then
   actual=$(git -C "$m" rev-list --parents -n 1 HEAD) &&
-    [ "$actual" = "$(cat "$m/.git/slots-head")" ] || fail "Git HEAD, parents or status differ from the local snapshot"
+    [ "$actual" = "$(cat "$m/.git/slots-head")" ] || fail "Git HEAD or parents differ from the local snapshot"
   expected_main=$(cat "$m/.git/slots-main")
   actual_main=$(git -C "$m" rev-parse --verify --quiet refs/remotes/origin/main) || actual_main=
   [ "$actual_main" = "$expected_main" ] || fail "Git origin/main differs from the local snapshot"
@@ -699,8 +723,11 @@ if [ -n "$gitmode" ]; then
   else
     git -C "$m" rev-list --quiet --objects --missing=error HEAD || fail "Git snapshot history is incomplete"
   fi
-  git -C "$m" --no-optional-locks status --porcelain -z >"$m/.git/slots-actual" &&
-    cmp -s "$m/.git/slots-actual" "$m/.git/slots-status" || fail "Git HEAD, parents or status differ from the local snapshot"
+  git -C "$m" --no-optional-locks status --porcelain -z >"$m/.git/slots-actual" || fail "Git status differs from the local snapshot"
+  if ! cmp -s "$m/.git/slots-actual" "$m/.git/slots-status"; then
+    "$perl" -e "$pl" statusdiff "$m/.git/slots-status" "$m/.git/slots-actual"
+    fail "Git status differs from the local snapshot"
+  fi
   rm -f "$m/.git/slots-head" "$m/.git/slots-main" "$m/.git/slots-shallow" "$m/.git/slots-actual" "$m/.git/slots-status"
 fi
 # The input copy lives outside the mirror, under its own use. Its flock (fd 8) is held by this shell and by the command, which inherits it,
@@ -2068,9 +2095,15 @@ remote_prepare() {
   if ! term=$(random_token 23456789abcdefghijkmnpqrstuvwxyz 10); then retry=1; return 69; fi
   term=term_$term
   # Deleted tracked files are left out; the mirror drops them through its manifest.
+  [ -z "$gitmode" ] || key=$key-git
+  capture_scratch() {
+    rm -rf "$dir/files" "$dir/files0" "$dir/worktree-files" "$dir/raw1" "$dir/raw2" "$dir/status0" "$dir/status2" "$dir/paths" "$dir/ignored" "$dir/revisions" "$dir/reachable" "$dir/tree-objects" "$dir/index-objects" "$dir/base.json" "$dir/include-stage" "$dir/include-files" "$dir/include-files0" "$dir/upload.tar" "$dir/upload.gz" "$dir"/upload.part.* "$dir/.git"
+  }
+  capture_attempt=0
+  while :; do
+  capture_attempt=$((capture_attempt + 1))
   if [ -n "$gitmode" ]; then
-    key=$key-git
-    if ! git_worktree_list || ! git_snapshot; then
+    if ! (cd "$root" && GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-optional-locks status --porcelain -z) >"$dir/status0" || ! git_worktree_list || ! cp "$dir/paths" "$dir/raw1" || ! git_snapshot; then
       echo "slots-run: could not capture a standalone Git snapshot" >&2; setup_step=git-snapshot; retry=1; return 69
     fi
   else
@@ -2084,8 +2117,8 @@ remote_prepare() {
     fi
   fi
   # Carried inputs: copy and check them here before anything is written on the other machine.
-  input_carry=
-  if [ -n "$input_plan" ]; then
+  if [ "$capture_attempt" -eq 1 ]; then input_carry=; fi
+  if [ -n "$input_plan" ] && [ "$capture_attempt" -eq 1 ]; then
     if ! SLOTS_INPUT_TOKEN=$input_token node -e "$INPUT_JS" "$dir" stage ||
        ! { COPYFILE_DISABLE=1 tar -cf "$dir/input.tar" -C "$dir/input-stage" in && node -e "$INPUT_JS" "$dir" verify; }; then
       # A late refusal (the source changed, or the copy failed its check) is named in the audit and ends in the usual setup-failed local retry.
@@ -2119,13 +2152,25 @@ remote_prepare() {
     hash=git
     worktree_files=$dir/files
     if [ -s "$dir/include-files" ]; then worktree_files=$dir/worktree-files; fi
-    if ! { tr '\n' '\0' <"$worktree_files" >"$dir/files0" &&
+    archive_ok=1
+    { tr '\n' '\0' <"$worktree_files" >"$dir/files0" &&
       COPYFILE_DISABLE=1 tar -cf "$dir/upload.tar" -C "$root" --null -T "$dir/files0" &&
       { [ ! -s "$dir/include-files" ] || {
         tr '\n' '\0' <"$dir/include-files" >"$dir/include-files0" &&
         COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" --no-recursion -C "$dir/include-stage" --null -T "$dir/include-files0";
       }; } &&
-      COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; }; then
+      COPYFILE_DISABLE=1 tar -rf "$dir/upload.tar" -C "$dir" .git; } || archive_ok=
+    (cd "$root" && GIT_NO_REPLACE_OBJECTS=1 GIT_NO_LAZY_FETCH=1 git --no-optional-locks status --porcelain -z) >"$dir/status2" || { setup_step=git-snapshot; retry=1; return 69; }
+    (cd "$root" && git ls-files -z -co --deduplicate --exclude-standard) >"$dir/raw2" || { setup_step=git-snapshot; retry=1; return 69; }
+    if ! cmp -s "$dir/status0" "$dir/.git/slots-status" || ! cmp -s "$dir/status0" "$dir/status2" || ! cmp -s "$dir/raw1" "$dir/raw2"; then
+      if [ "$capture_attempt" -ge 3 ]; then
+        echo "slots-run: the worktree changed while it was copied: stop whatever writes to it and run again" >&2; setup_step=git-snapshot; retry=1; return 69
+      fi
+      echo "slots-run: the worktree changed while it was copied; copying it again" >&2
+      capture_scratch
+      continue
+    fi
+    if [ -z "$archive_ok" ]; then
       rm -f "$dir/upload.tar"
       echo "slots-run: could not archive the Git snapshot" >&2; setup_step=archive; setup_error=archive-failed; retry=1; return 69
     fi
@@ -2142,6 +2187,8 @@ remote_prepare() {
     fi
     hash=${hash%% *}
   fi
+  break
+  done
   if ! node -e "$ARCHIVE_JS" "$dir/upload.tar"; then rm -f "$dir/upload.tar"; input_carry=; setup_step=archive; retry=1; return 69; fi
 }
 remote_exec() {
@@ -2210,7 +2257,8 @@ remote_exec() {
       *"Terminal $term exited with code $code.")
         known=1
         if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 2 "$dir/out" | head -n 1)"; then retry=1; setup_error=$(error_code "$(tail -n 3 "$dir/out" | head -n 1)"); fi
-        sed "\$s/Terminal $term exited with code $code\.\$//; \${/^$/d;}" "$dir/out"
+        if [ -n "$retry" ]; then grep '^slots-run: differs: ' "$dir/out" >&2 || :; fi
+        sed "\$s/Terminal $term exited with code $code\.\$//; \${/^$/d;}" "$dir/out" | { if [ -n "$retry" ]; then grep -v '^slots-run: differs: ' || :; else cat; fi; }
         return "$code" ;;
       *"Terminal $term is still running"*)
         if [ "$code" -eq 124 ]; then
@@ -2226,7 +2274,7 @@ remote_exec() {
         if bb terminal output "$term" >"$dir/out" 2>/dev/null; then
           sed -E "\$s/Terminal $term (exited with code [0-9]*[.]|is still running.*)\$//; \${/^$/d;}" "$dir/out" >"$dir/scroll"
           if [ "$code" -ne 124 ] && [ "$code" -ne 130 ] && setup_marker "$(tail -n 1 "$dir/scroll")"; then retry=1; setup_error=$(error_code "$(tail -n 2 "$dir/scroll" | head -n 1)"); fi
-          cat "$dir/scroll"
+          if [ -n "$retry" ]; then grep '^slots-run: differs: ' "$dir/scroll" >&2 || :; grep -v '^slots-run: differs: ' "$dir/scroll" || :; else cat "$dir/scroll"; fi
         else
           echo "slots-run: output of the run on ${name:-$host} is no longer available" >&2
         fi

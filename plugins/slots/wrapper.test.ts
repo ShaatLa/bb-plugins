@@ -674,8 +674,8 @@ case "$1 $2" in
     [ -z "$READ_FAIL" ] || case $last in */ret.[0-9]*) exit 1 ;; esac
     cat "$last"; rc=$?; case $last in $CLOCK_READ_GLOB) [ -z "$CLOCK_READ_GLOB" ] || echo "$CLOCK_AFTER_READ" > "$SLOTS_RUN_TEST_CLOCK" ;; esac; exit $rc ;;
   "file remove") if [ -n "$REMOVE_FAIL" ]; then case $last in *.unreturned.*) exit 1 ;; esac; fi; rm -rf "$last" ;;
-  "terminal show") if [ -n "$TARGET_SCROLL" ]; then printf '{"exitCode":69}'; fi ;;
-  "terminal output") if [ -n "$TARGET_SCROLL" ]; then cat "$LOG.target-scroll"; fi ;;
+  "terminal show") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then printf '{"exitCode":69}'; fi ;;
+  "terminal output") if [ -n "$TARGET_SCROLL$FAKE_RECOVER" ]; then cat "$LOG.target-scroll"; fi ;;
   "terminal run") case "$*" in *slots-home*) [ ! -e "$LOG.ran" ] || [ -n "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; shift 2; while [ "$1" != -- ]; do shift; done; shift; HOME="\${FAKE_HOME:-/home/example}" "$@" ; exit 0 ;; esac; shift 2; while [ "$1" != -- ]; do
       if [ "$1" = --json ]; then
         case "$*" in
@@ -727,6 +727,10 @@ case "$1 $2" in
       shift "$legacy_n"
     fi
     if [ -n "$PRE_MARK_DIR" ]; then mkdir -p "$FAKE_HOME/.bb-slots/work/${KEY_ARG}.unreturned.${NONCE_ARG}"; fi
+    if [ -n "$FAKE_RECOVER" ]; then
+      HOME="$FAKE_HOME" "$@" >"$LOG.target-scroll" 2>&1
+      exit 69
+    fi
     ${TRACK_COMMAND}HOME="$FAKE_HOME" "$@"; rc=$?; [ -z "$AFTER_RUN_CLOCK" ] || { : > "$LOG.ran"; [ -z "$JUMP_AT_END" ] || echo "$AFTER_RUN_CLOCK" > "$SLOTS_RUN_TEST_CLOCK"; }; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
 `;
@@ -1582,7 +1586,9 @@ it("retries locally before running the command when the mirror status differs", 
     cwd: w.repo, env: w.env({ FAKE_HIDE_UNTRACKED: "1" }), encoding: "utf8",
   });
   expect(result.status, result.stderr + result.stdout).toBe(0);
-  expect(result.stdout).toContain("Git HEAD, parents or status differ from the local snapshot");
+  expect(result.stdout).toContain("Git status differs from the local snapshot");
+  expect(result.stderr).toContain("slots-run: differs: ?? untracked.txt");
+  expect(result.stdout).not.toContain("slots-run: differs:");
   expect(result.stdout.endsWith(w.repo)).toBe(true);
   expect(result.stderr).toContain("retrying locally");
 });
@@ -3733,3 +3739,167 @@ describe("bounded fixture waits", () => {
     }
   });
 });
+
+
+it.each([false, true])("retries a changing Git snapshot (continuous: %s)", async continuous => {
+  const w = await world();
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "tar"), `#!/bin/sh
+case "$*" in *upload.tar*--null*)
+  if [ "${continuous ? "yes" : "no"}" = yes ] || [ ! -f "$MARK" ]; then
+    n=$(cat "$MARK" 2>/dev/null || echo 0); n=$((n + 1)); echo "$n" > "$MARK"; echo new > "$REPO/change-$n"
+  fi ;; esac
+exec "${tar}" "$@"
+`, { mode: 0o755 });
+  const result = await runSh(targetArgs(w, "echo command-ran", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), MARK: join(w.dir, "mark"), REPO: w.repo }), encoding: "utf8" });
+  if (continuous) {
+    expect(result.status).toBe(69);
+    expect(result.stderr).toContain("stop whatever writes to it and run again");
+    expect(await w.log()).not.toContain("file write");
+    expect(doneLines(await w.log())[0]).toContain("--outcome setup-failed --setup-step git-snapshot");
+    expect(result.stdout).not.toContain("command-ran");
+  } else {
+    expect(result.status, result.stderr + result.stdout).toBe(0);
+    expect(result.stderr.match(/copying it again/g)).toHaveLength(1);
+    expect(result.stdout).toContain("command-ran");
+    expect(await readFile(join(w.mirror + "-git", "change-1"), "utf8")).toBe("new\n");
+  }
+}, 30000);
+
+it("removes stale unmanifested node_modules links from a Git mirror", async () => {
+  const w = await world();
+  const run = () => runSh(w.args("true", ["--git"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  const first = await run();
+  expect(first.status, first.stderr + first.stdout).toBe(0);
+  const stale = join(w.mirror + "-git", "stale", "sub");
+  await mkdir(stale, { recursive: true });
+  await symlink("/missing", join(stale, "node_modules"));
+  const second = await run();
+  expect(second.status, second.stderr + second.stdout).toBe(0);
+  expect(second.stderr).not.toContain("retrying locally");
+  expect(await exists(join(w.mirror + "-git", "stale"))).toBe(false);
+}, 30000);
+
+it("retains an ignored include across a snapshot retry", async () => {
+  const w = await world();
+  await writeFile(join(w.repo, ".gitignore"), "ignored/\n");
+  await mkdir(join(w.repo, "ignored"));
+  await writeFile(join(w.repo, "ignored", "input.txt"), "included");
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "tar"), `#!/bin/sh\ncase "$*" in *upload.tar*--null*)\n  if [ ! -f "$MARK" ]; then touch "$MARK"; echo new > "$REPO/new-file"; fi ;; esac\nexec "${tar}" "$@"\n`, { mode: 0o755 });
+  const result = await runSh(targetArgs(w, "cat ignored/input.txt; echo remote > new-file", "host_example", ["--git", "--include", "ignored/input.txt"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), MARK: join(w.dir, "mark") }), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stderr.match(/copying it again/g)).toHaveLength(1);
+  expect(result.stdout).toContain("included");
+  expect(await readFile(join(w.repo, "new-file"), "utf8")).toBe("remote\n");
+}, 30000);
+
+it.each(["after-list", "deleted", "untracked-child"] as const)("retries a snapshot when %s changes during capture", async scenario => {
+  const w = await world();
+  await writeFile(join(w.repo, "victim"), "file");
+  await mkdir(join(w.repo, "untracked"));
+  await writeFile(join(w.repo, "untracked", "first"), "file");
+  const git = execFileSync("which", ["git"], { encoding: "utf8" }).trim();
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  if (scenario === "after-list") await writeFile(join(w.bin, "git"), `#!/bin/sh\ncase "$*" in *'ls-files -z -co --deduplicate --exclude-standard'*)\n  "${git}" "$@"; rc=$?; if [ ! -f "$MARK" ]; then touch "$MARK"; echo new > "$REPO/after-list"; fi; exit "$rc" ;; esac\nexec "${git}" "$@"\n`, { mode: 0o755 });
+  else await writeFile(join(w.bin, "tar"), `#!/bin/sh\ncase "$*" in *upload.tar*--null*)\n  if [ ! -f "$MARK" ]; then touch "$MARK"; ${scenario === "deleted" ? 'rm "$REPO/victim"' : 'echo new > "$REPO/untracked/second"'}; fi ;; esac\nexec "${tar}" "$@"\n`, { mode: 0o755 });
+  const command = scenario === "after-list" ? "cat after-list" : scenario === "deleted" ? "test ! -e victim && echo deleted" : "cat untracked/second";
+  const result = await runSh(targetArgs(w, command, "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), MARK: join(w.dir, "mark") }), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stderr.match(/copying it again/g)).toHaveLength(1);
+  expect(result.stdout).toContain(scenario === "deleted" ? "deleted" : "new");
+}, 30000);
+
+it("keeps the archive failure for a stable Git worktree", async () => {
+  const w = await world();
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "tar"), `#!/bin/sh\ncase "$*" in *upload.tar*--null*) exit 1 ;; esac\nexec "${tar}" "$@"\n`, { mode: 0o755 });
+  const result = await runSh(targetArgs(w, "echo never", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(result.stderr).toContain("could not archive the Git snapshot");
+  expect(result.stderr).not.toContain("copying it again");
+  expect(doneLines(await w.log())[0]).toContain("--setup-step archive --setup-error archive-failed");
+}, 30000);
+
+it("retains an input across a snapshot retry", async () => {
+  const w = await inputWorld();
+  const file = await w.put("data/input.txt", "carried");
+  const tar = execFileSync("which", ["tar"], { encoding: "utf8" }).trim();
+  await writeFile(join(w.bin, "tar"), `#!/bin/sh\ncase "$*" in *upload.tar*--null*) if [ ! -f "$MARK" ]; then touch "$MARK"; echo new > "$REPO/new-file"; fi ;; esac\nexec "${tar}" "$@"\n`, { mode: 0o755 });
+  const result = await w.run([file], ["cat", file], { MARK: join(w.dir, "mark") });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stderr.match(/copying it again/g)).toHaveLength(1);
+  expect(result.stdout.trim()).toBe("carried");
+  expect(await w.log()).toContain("--event staged");
+}, 30000);
+
+it("does not retry a stable ignored include", async () => {
+  const w = await world();
+  await writeFile(join(w.repo, ".gitignore"), "ignored/\n");
+  await mkdir(join(w.repo, "ignored"));
+  await writeFile(join(w.repo, "ignored", "input.txt"), "included");
+  const result = await runSh(w.args("cat ignored/input.txt", ["--git", "--include", "ignored/input.txt"]), { cwd: w.repo, env: w.env(), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stderr).not.toContain("copying it again");
+  expect(result.stdout.trim()).toBe("included");
+}, 30000);
+
+it("keeps active symlinked dependencies and ignores real dependency directories in return diffs", async () => {
+  const w = await world();
+  const lock = '{}';
+  await writeFile(join(w.repo, ".gitignore"), "out/\nnode_modules\n");
+  await writeFile(join(w.repo, "package-lock.json"), lock);
+  const mirror = w.mirror + "-git", dependencies = join(w.dir, "deps");
+  await mkdir(mirror, { recursive: true });
+  await mkdir(dependencies);
+  await writeFile(join(dependencies, ".bb-slots-lock"), createHash("sha1").update(lock).digest("hex"));
+  await symlink(dependencies, join(mirror, "node_modules"));
+  await mkdir(join(mirror, "other", "node_modules"), { recursive: true });
+  await writeFile(join(mirror, "other", "node_modules", "keep"), "kept");
+  const result = await runSh(targetArgs(w, 'test -L node_modules && echo changed > node_modules/result && echo changed > other/node_modules/keep && echo ok', "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stdout).toContain("ok");
+  expect(result.stdout).not.toContain("installing dependencies");
+  expect(result.stderr).not.toContain("installing dependencies");
+  expect(await readFile(join(mirror, "other", "node_modules", "keep"), "utf8")).toBe("changed\n");
+  expect((await readFile(`${mirror}.snap`)).includes(Buffer.from("node_modules"))).toBe(false);
+  expect(result.stderr).not.toContain("brought back");
+  expect(await exists(join(w.repo, "node_modules", "result"))).toBe(false);
+  expect(await exists(join(w.repo, "other", "node_modules", "keep"))).toBe(false);
+}, 30000);
+
+it("keeps a node_modules symlink present in the new manifest", async () => {
+  const w = await world();
+  await mkdir(join(w.repo, "linked"));
+  await symlink("../pkg", join(w.repo, "linked", "node_modules"));
+  const result = await runSh(targetArgs(w, 'test -L linked/node_modules && echo kept', "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
+  expect(result.status, result.stderr + result.stdout).toBe(0);
+  expect(result.stdout).toContain("kept");
+}, 30000);
+
+it.each([false, true])("prints status differences on stderr (recovered: %s)", async recovered => {
+  const w = await world();
+  const records = ["R  renamed", "original", "?? control\u0001path", "?? " + "x".repeat(220), "?? alpha", "?? beta", "ZZ later"];
+  const status = join(w.dir, "status");
+  await writeFile(status, records.join("\0") + "\0");
+  await shim(w, "git", 'case " $* " in *" status --porcelain -z "*) cat "$STATUS_FIXTURE"; exit 0 ;; esac');
+  const result = await runSh(targetArgs(w, "echo never", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), STATUS_FIXTURE: status, ...(recovered ? { FAKE_RECOVER: "1" } : {}) }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  const lines = result.stderr.split("\n").filter(line => line.startsWith("slots-run: differs: "));
+  expect(lines).toHaveLength(5);
+  expect(lines.some(line => line.includes("R  renamed <- original"))).toBe(true);
+  expect(lines.some(line => line.includes("control?path"))).toBe(true);
+  expect(lines.every(line => line.length <= "slots-run: differs: ".length + 200)).toBe(true);
+  expect(lines.some(line => line.length === "slots-run: differs: ".length + 200)).toBe(true);
+  expect(result.stdout).not.toContain("slots-run: differs:");
+  expect(result.stdout).toMatch(/Git status differs from the local snapshot\nslots-run setup-failed [^\n]+ git-verify/);
+  expect(doneLines(await w.log())[0]).toBe("slots done use-11 --outcome setup-failed --setup-step git-verify");
+}, 30000);
+
+it("distinguishes a HEAD mismatch", async () => {
+  const w = await world();
+  await shim(w, "git", 'case " $* " in *" rev-list --parents -n 1 HEAD "*) echo mismatch; exit 0 ;; esac');
+  const result = await runSh(targetArgs(w, "echo never", "host_example", ["--git"]), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant() }), encoding: "utf8" });
+  expect(result.status).toBe(69);
+  expect(result.stdout).toContain("Git HEAD or parents differ from the local snapshot");
+}, 30000);
