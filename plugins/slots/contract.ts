@@ -423,6 +423,7 @@ export interface RpcMethods {
   /** slots-run only: a one-time registration id for the granted use; the launcher proves it on its host. `regId` is null when no cleanup right is given. */
   runRegister: { input: { threadId: string; useId: string; hostId?: string }; output: Result<{ regId: string | null; hostId?: string; reason?: string }> };
   orphans: { input: Record<string, never>; output: Result<OrphanReport> };
+  orphansRefresh: { input: { hostId?: string }; output: Result<OrphanReport> };
   localModelReadiness: { input: { hostId: string; device: string }; output: Result<LocalModelReadiness> };
   settingsRead: { input: Record<string, never>; output: Result<SettingsFormView> };
   config: { input: { operation?: "show" | "get" | "set" | "unset"; key?: SettingKey; value?: number | string; callerThreadId?: string }; output: Result<SettingsFormView | SettingView> };

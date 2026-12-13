@@ -48,9 +48,13 @@ export function orphanLines(report: OrphanReport): string[] {
   const hosts = Object.entries(report.hosts);
   if (!hosts.length) return [`Orphan sweep · mode ${report.mode} · no registered runs`];
   return hosts.flatMap(([hostId, h]) => [
-    `${hostId} · orphan sweep ${report.mode} · registered ${h.registered} · checked ${h.counters.checked} · clean ${h.counters.clean} · live ${h.counters.live} · waiting for launcher ${h.counters.waitLauncher} · would stop ${h.counters.wouldStop} · unknown ${h.counters.unknown} · expired ${h.counters.expired}${h.overflow ? ` · registry full ${h.overflow}` : ""} · probe ${h.probeMs} ms${h.clock ? ` · clock ${h.clock.skewMs >= 0 ? "+" : ""}${h.clock.skewMs} ms (at most ${h.clock.worstMs} ms off${h.clock.trusted ? "" : ", not trusted: checks on this machine stay unknown"})` : ""}`,
-    ...h.candidates.map(r => `  ${r.verdict} · ${r.threadId} · ${r.useId} · ${r.members} process${r.members === 1 ? "" : "es"} in ${r.groups} group${r.groups === 1 ? "" : "s"} · ${r.reason} · ${r.confidence}${r.nextCheckAt ? ` · next ${new Date(r.nextCheckAt).toISOString()}` : ""}`),
+    `${hostId} · orphan sweep ${report.mode} · ${h.at ? `report ${new Date(h.at).toISOString().slice(11, 19)}Z · age ${Math.floor((h.ageMs ?? 0) / 60000)} min` : "never probed"} · registered ${h.registered} · checked ${h.counters.checked} · clean ${h.counters.clean} · live ${h.counters.live} · waiting for launcher ${h.counters.waitLauncher} · would stop ${h.counters.wouldStop} · unknown ${h.counters.unknown} · expired ${h.counters.expired}${h.overflow ? ` · registry full ${h.overflow}` : ""} · probe ${h.probeMs} ms${h.clock ? ` · clock ${h.clock.skewMs >= 0 ? "+" : ""}${h.clock.skewMs} ms (at most ${h.clock.worstMs} ms off${h.clock.trusted ? "" : ", not trusted: checks on this machine stay unknown"})` : ""}`,
+    ...(h.lastRefresh && h.lastRefresh.status !== "complete" ? [`  last refresh ${h.lastRefresh.status === "partial" ? `partial: ${h.lastRefresh.unchecked.length} unchecked` : `failed: ${h.lastRefresh.reason}`} at ${new Date(h.lastRefresh.at).toISOString().slice(11, 19)}Z`] : []),
+    ...(h.lastRefresh?.uncheckedRows ?? []).map(r => `  unchecked · ${r.regId} · ${r.useId} · ${r.leaseId} · ${r.thread} · ${r.reason}`),
+    ...h.candidates.map(r => `  ${r.verdict} · ${r.threadId} · ${r.useId} · ${r.leaseId ?? ""} · ${r.members} process${r.members === 1 ? "" : "es"} in ${r.groups} group${r.groups === 1 ? "" : "s"} · ${r.reason}${r.unconfirmed ? ` · unconfirmed ${r.unconfirmed}` : ""} · ${r.confidence}${r.source === "fresh" ? ` · (fresh ${r.state ?? "unknown"})` : r.source === "stored" ? ` · (stored ${(r.lastAt ?? r.issuedAt) ? new Date((r.lastAt ?? r.issuedAt)!).toISOString().slice(11, 19) + "Z" : "never"})` : ""}${r.nextCheckAt ? ` · next ${new Date(r.nextCheckAt).toISOString()}` : ""}`),
     ...(h.skipped ? [`  ${h.skipped} more not shown`] : []),
+    ...(h.pending ?? []).slice(0, 100).map(p => `  pending · ${p.regId} · ${p.useId} · ${p.leaseId} · ${p.thread} · ${p.reason}`),
+    ...((h.pending?.length ?? 0) > 100 ? [`  +${h.pending!.length - 100} more pending rows (see --json)`] : []),
   ]);
 }
 /** One minute as a line: the window, then either the measured bounds or the flags that make it unknown. */
@@ -105,7 +109,7 @@ function humanOutput(method: string, data: unknown): string {
         ...(p.pool === "heavy" ? dockerLines(view, p.hostId) : []),
         ...p.leases.map(l => `  ${leaseLine(l)} · ${line(view.titles[l.holderThreadId] ?? l.holderThreadId)}`),
         ...p.queue.map(r => `  queued ${r.id}${p.pool === "local-model" && r.device === undefined ? " (any device)" : ""} · ${r.priority} · ${line(view.titles[r.threadId] ?? r.threadId)} · ${line(r.job)}`),
-      ]), ...(view.orphans && Object.values(view.orphans.hosts).some(h => h.registered) ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
+      ]), ...(view.orphans ? orphanLines(view.orphans) : []), ...(view.placementDay ? [placementLine(view.placementDay, host => host === view.localHostId ? "This Mac" : view.leaseHosts?.[host]?.name ?? host)] : []), ...inputStagingLines(view)].join("\n");
     }
     case "log": {
       const { events } = data as { events: AuditEvent[] };
@@ -129,7 +133,7 @@ function humanOutput(method: string, data: unknown): string {
       const r = data as { regId: string | null; hostId?: string; reason?: string };
       return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
     }
-    case "orphans": return orphanLines(data as OrphanReport).join("\n");
+    case "orphans": case "orphansRefresh": return orphanLines(data as OrphanReport).join("\n");
     case "cpu": {
       const view = data as CpuView;
       return [`CPU series ${new Date(view.since).toISOString()}..${new Date(view.until).toISOString()} · sampling ${view.sampling}`, ...view.hosts.flatMap(h => [
@@ -173,6 +177,7 @@ function humanOutput(method: string, data: unknown): string {
   }
 }
 export function renderResult(method: string, result: Result<unknown>, json: boolean): PluginCliResult {
+  if (method === "orphansRefresh" && !result.ok && String(result.error.code) === "unknown_method") result = { ok: false, error: { ...result.error, message: "this Slots has no refresh; update Slots" } };
   const gate = result.ok && method === "gate" ? result.data as { passed: boolean } : null;
   return { exitCode: !result.ok || gate?.passed === false ? 1 : 0,
     stdout: json ? JSON.stringify(result) : result.ok ? humanOutput(method, result.data) : result.error.message };
@@ -205,7 +210,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     if (needsThread && !params.threadId) params.threadId = ctx.threadId;
     // The server picks the host from the caller thread (heavy runs on the thread's machine); only capacity names one.
     if (method === "setCapacity" && !params.hostId) params.hostId = (await bb.sdk.system.config()).primaryHostId;
-    return invoke(method, params, ["request", "acquire", "gate", "port"].includes(method), client);
+    return invoke(method, params, ["request", "acquire", "gate", "port"].includes(method), client, ...(method === "orphansRefresh" ? [ctx.signal] : []));
   }
   const simple = (method: keyof RpcMethods, summary: string, needsThread = true) => cliCommand({ summary,
     options: { json, thread }, async run(input, ctx) {
@@ -502,7 +507,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         if (i.positionals.operation !== "register" || !i.options.use) return renderResult("runRegister", { ok: false, error: { code: "invalid-input", message: "usage: run register --use <id>" } }, !!i.options.json);
         return renderResult("runRegister", await call("runRegister", { threadId: i.options.thread, useId: i.options.use, ...(i.options.host ? { hostId: i.options.host } : {}) }, c), !!i.options.json);
       } }),
-    orphans: cliCommand({ summary: "Orphan sweep report: processes of finished slots-run uses found per host (report only unless stop mode is on)", options: { json }, async run(i, c) { return renderResult("orphans", await call("orphans", {}, c, false), !!i.options.json); } }),
+    orphans: cliCommand({ summary: "Orphan sweep report (read only)", options: { json, refresh: { type: "boolean", description: "Probe now" }, host: { type: "string", description: "Machine to probe" } }, async run(i, c) { const method = i.options.refresh ? "orphansRefresh" : "orphans"; return renderResult(method, await call(method, i.options.refresh && i.options.host ? { hostId: i.options.host } : {}, c, false), !!i.options.json); } }),
     placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
       async run(i, c) {
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;

@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { createFakePluginHost } from "@get-bb/plugin-sdk/testing";
-import { registerCli } from "./cli.js";
+import { orphanLines, renderResult, registerCli } from "./cli.js";
 import type { Invoke } from "./server.js";
 
 // Virtual clock: sleeping advances Date.now() instead of waiting.
@@ -176,4 +176,31 @@ it("passes a setup step to done only with the setup-failed outcome", async () =>
   expect((await done("--outcome", "setup-failed", "--setup-step", "../etc")).exitCode).not.toBe(0);
   expect(invoke).not.toHaveBeenCalled();
   await host.harness.lifecycle.dispose();
+});
+
+it("limits pending text while retaining every pending row", () => {
+  const pending = Array.from({ length: 101 }, (_, n) => ({ regId: `reg-${n}`, useId: `use-${n}`, leaseId: `lease-${n}`, thread: "thr_example", phase: "issued" as const, issuedAt: n, reason: "registered" }));
+  const report = { mode: "report" as const, hosts: { host_example: { at: 0, ageMs: null, probeMs: 0, registered: 101, overflow: 0, counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 101 }, candidates: [], skipped: 0, pending } } };
+  expect(orphanLines(report).join("\n")).toContain("+1 more pending rows (see --json)");
+  const json = renderResult("orphans", { ok: true, data: report }, true);
+  expect(JSON.parse(json.stdout!).data.hosts.host_example.pending).toHaveLength(101);
+  expect(renderResult("orphansRefresh", { ok: false, error: { code: "unknown_method", message: "unknown" } } as never, false).stdout).toBe("this Slots has no refresh; update Slots");
+});
+
+it("renders partial refresh and unchecked identity in both report views", () => {
+  const report = { mode: "report" as const, hosts: { host_example: { at: 1000, ageMs: 120000, probeMs: 2, registered: 0, overflow: 0, counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0, lastRefresh: { at: 2000, status: "partial" as const, unchecked: ["reg-example"], uncheckedRows: [{ regId: "reg-example", useId: "use-example", leaseId: "lease-example", thread: "thr_example", reason: "probe-timeout" }] } } } };
+  const result = { ok: true as const, data: report };
+  for (const method of ["orphans", "orphansRefresh"]) {
+    const text = renderResult(method, result, false).stdout!;
+    expect(text).toContain("partial: 1 unchecked"); expect(text).toContain("use-example · lease-example · thr_example · probe-timeout");
+    expect(JSON.parse(renderResult(method, result, true).stdout!).data.hosts.host_example.lastRefresh.status).toBe("partial");
+  }
+  const status = renderResult("status", { ok: true, data: { pools: [], titles: {}, orphans: report } }, false).stdout!;
+  expect(status).toContain("partial: 1 unchecked");
+});
+
+it("renders the fresh source and observation state", () => {
+  const row = { regId: "reg-example", threadId: "thr_example", useId: "use-example", phase: "issued" as const, verdict: "active", reason: "use-active", groups: 0, members: 0, confidence: "candidate" as const, nextCheckAt: null, source: "fresh" as const, state: "gone" as const };
+  const report = { mode: "report" as const, hosts: { host_example: { at: 1000, ageMs: 0, probeMs: 0, registered: 1, overflow: 0, counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 1 }, candidates: [row], skipped: 0 } } };
+  expect(orphanLines(report).join("\n")).toContain("(fresh gone)");
 });

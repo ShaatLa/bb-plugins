@@ -1,10 +1,10 @@
-import { afterEach, describe, expect, it } from "vitest";
+import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { AuditEvent, State } from "./contract.js";
 import { createOrphanManager, type HostApi, type ManagerDeps } from "./orphan-manager.js";
-import { BACKOFF_MS, GRACE_MS, RUN_MAX, RUN_TTL_MS, nextDelay, type OrphanMode, type ProcRow, type Proof } from "./orphans.js";
+import { BACKOFF_MS, GRACE_MS, PROOF_MISSING_MAX, RUN_MAX, RUN_TTL_MS, nextDelay, type OrphanMode, type ProcRow, type Proof } from "./orphans.js";
 
 const T0 = Date.parse("2026-12-08T10:00:00Z");
 const MIN = 60_000;
@@ -34,7 +34,7 @@ function fakeHost() {
 type Status = "live" | "archived" | "deleted" | "missing" | "error";
 async function harness(options: { mode?: OrphanMode; hosts?: string[] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
-  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined };
+  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, mono: undefined as number | undefined };
   const status = new Map<string, Status>([["thr_a", "live"], ["thr_b", "live"]]);
   const hosts = new Map<string, ReturnType<typeof fakeHost>>();
   for (const id of options.hosts ?? ["host_a"]) { const h = fakeHost(); h.now = () => t.now; hosts.set(id, h); }
@@ -42,7 +42,7 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[] } = {}) {
   const events: AuditEvent[] = [], notices: { threadId: string; text: string }[] = [];
   const lookupCalls: string[] = [];
   const deps = (): ManagerDeps => ({
-    dir, now: () => t.now, sleep: async ms => { t.now += ms; }, mode: () => t.mode, state: () => state as unknown as State,
+    dir, now: () => t.now, monotonic: () => t.mono ?? performance.now(), sleep: async ms => { t.now += ms; }, mode: () => t.mode, state: () => state as unknown as State,
     lookup: async id => { lookupCalls.push(id); if (t.lookupHold) await t.lookupHold; const s = status.get(id) ?? "missing"; if (s === "error") throw new Error("lookup failed"); return s === "missing" ? null : s === "archived" ? { archivedAt: 1 } : s === "deleted" ? { deletedAt: 1 } : {}; },
     host: { snapshot: (id, input, s) => hosts.get(id)!.api.snapshot(id, input, s) },
     audit: async e => { events.push(e); }, notify: async (threadId, text) => { notices.push({ threadId, text }); }, publish: () => {}, warn: () => {},
@@ -215,10 +215,10 @@ describe("decision shown in the report", () => {
     run.host.rows = run.host.rows.filter(r => r.pid !== 50); await h.end(run); await h.advance(MIN);
     expect(run.entry()).toMatchObject({ lastVerdict: "status-unknown", confirmedSince: undefined }); expect(h.notices).toEqual([]);
   });
-  it("a use or lease still accounted keeps the run active, never a candidate", async () => {
+  it("a use or lease still accounted appears as pending", async () => {
     const { h, run } = await ready(); run.host.rows = run.host.rows.filter(r => r.pid !== 50);
     await h.manager.sync(); h.t.now += 20 * MIN; await h.manager.sync(); await h.manager.runDue(); await h.advance(MIN);
-    expect(h.manager.report(["host_a"]).hosts.host_a.candidates).toEqual([]);
+    expect(h.manager.report(["host_a"]).hosts.host_a.candidates).toMatchObject([{ verdict: "pending", useId: run.useId, leaseId: run.lease.id }]);
   });
   it("a use that ended while its lease is still held is checked as active, and the lease's own end resumes the checks", async () => {
     const { h, run } = await ready(); run.host.rows = run.host.rows.filter(r => r.pid !== 50);
@@ -437,7 +437,7 @@ describe("second review", () => {
     const { h, run } = await ended(); run.host.clockOffset = 10 * MIN;
     await h.end(run); await h.advance(MIN);
     expect(run.entry()).toMatchObject({ lastVerdict: "unknown", reason: "clock-uncertain" });
-    expect(h.manager.report(["host_a"]).hosts.host_a.clock).toEqual({ skewMs: 10 * MIN, worstMs: 10 * MIN, trusted: false });
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: 0 });
     run.host.clockOffset = 800; await h.advance(2 * MIN);
     expect(run.entry()).toMatchObject({ lastVerdict: "wait-launcher" });
     expect(h.manager.report(["host_a"]).hosts.host_a.clock).toEqual({ skewMs: 800, worstMs: 800, trusted: true });
@@ -448,7 +448,7 @@ describe("second review", () => {
     const pass = h.manager.runDue(); await settle(() => run.host.requests.length === 1);
     h.t.now += 4000; hold.open(); await pass;
     expect(run.entry()).toMatchObject({ lastVerdict: "unknown", reason: "clock-uncertain" });
-    expect(h.manager.report(["host_a"]).hosts.host_a.clock).toMatchObject({ trusted: false, worstMs: 4000 });
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: 0 });
   });
   it("the first check waits a full minute after the later of the use's end and its lease's end", async () => {
     const { h, run } = await ended();
@@ -493,4 +493,412 @@ describe("second review", () => {
     expect(bs[3]!.entry().nextCheckAt).toBeGreaterThan(h.t.now); expect(bs[3]!.entry().nextCheckAt).toBeLessThanOrEqual(h.t.now + MIN);
     expect(bs[0]!.entry().reason).toBe("probe-failed");
   });
+});
+
+describe("on-demand orphan observations", () => {
+  it("stamps an idle host and reports its age", async () => {
+    const h = await harness(); const result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.good).toBe(true);
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: T0, ageMs: 0, lastRefresh: { status: "complete", unchecked: [] } });
+    h.t.now += MIN; expect(h.manager.report(["host_a"]).hosts.host_a.ageMs).toBe(MIN);
+  });
+  it("leaves registrations untouched and does not occupy a scheduled sweep", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    const before = structuredClone(run.entry()); const refresh = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(refresh.observations.get(run.regId)).toMatchObject({ state: "present", verdict: "live-thread", members: 2 });
+    expect(run.entry()).toEqual(before);
+    expect(h.manager.report(["host_a"], refresh.observations).hosts.host_a.candidates[0]).toMatchObject({ source: "fresh", state: "present", leaseId: run.lease.id, reason: "observed-now", storedReason: "ended" });
+    expect(h.manager.report(["host_a"]).hosts.host_a.candidates[0]).toMatchObject({ source: "stored" });
+    await h.advance(MIN); expect(run.entry().checks).toBe(1);
+  });
+  it("does not stamp an unsuccessful probe on an idle host", async () => {
+    const h = await harness(); h.hosts.get("host_a")!.down = true;
+    const result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.good).toBe(false);
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: 0, ageMs: null, lastRefresh: { status: "failed" } });
+  });
+  it("keeps the previous stamp on an incomplete empty-host refresh", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!;
+    await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const before = h.manager.report(["host_a"]).hosts.host_a;
+    const original = host.api.snapshot;
+    host.api.snapshot = async (id, input, signal) => ({ ...await original(id, input, signal), complete: false });
+    h.t.now += MIN;
+    const failed = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(failed).toMatchObject({ good: false, reason: "incomplete-snapshot" });
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: before.at, probeMs: before.probeMs, clock: before.clock, lastRefresh: { status: "failed", reason: "incomplete-snapshot" } });
+    host.api.snapshot = original;
+    await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
+  });
+  it("preserves a prior stamp and clock on old-host and untrusted probes, including scheduled checks", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const stamp = h.manager.report(["host_a"]).hosts.host_a;
+    h.t.now += MIN; run.host.clockOffset = 10 * MIN;
+    expect(await h.manager.refresh("host_a", performance.now(), async callback => callback())).toMatchObject({ good: false, reason: "clock-uncertain" });
+    await h.manager.runDue();
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: stamp.at, clock: stamp.clock });
+    run.host.api.snapshot = async () => { throw Object.assign(new Error("old"), { code: "unknown_method" }); };
+    expect(await h.manager.refresh("host_a", performance.now(), async callback => callback())).toMatchObject({ good: false, reason: "old-host" });
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: stamp.at, clock: stamp.clock });
+    run.host.api.snapshot = async () => ({ at: h.t.now, uid: 501, complete: true, selfChain: [], rows: [], proofs: [] });
+    h.t.now = run.entry().nextCheckAt!; await h.manager.runDue();
+    expect(run.entry().checks).toBeGreaterThan(0);
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: stamp.at, clock: stamp.clock });
+  });
+  it("keeps scheduled verdicts on legacy snapshots while recording failed refresh", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const before = h.manager.report(["host_a"]).hosts.host_a;
+    const original = run.host.api.snapshot;
+    run.host.api.snapshot = async (id, input, signal) => { const { proofStates: _states, ...legacy } = await original(id, input, signal); return legacy; };
+    h.t.now += MIN; await h.manager.runDue();
+    expect(run.entry()).toMatchObject({ checks: 1, lastVerdict: "live-thread", nextCheckAt: expect.any(Number) });
+    const failed = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(failed).toMatchObject({ good: false, reason: "old-host" });
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: before.at, probeMs: before.probeMs, clock: before.clock, lastRefresh: { status: "failed", reason: "old-host" } });
+  });
+  it("probes expired evidence but skips evidence-free rows", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    run.entry().phase = "expired";
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "present", members: 2 });
+    run.host.rows = [];
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)?.state).toBe("gone");
+    run.entry().proof = undefined; run.entry().groups = [];
+    const count = run.host.snapshots;
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.has(run.regId)).toBe(false);
+    expect(run.host.snapshots - count).toBe(1);
+  });
+  it("sorts verdicts before the cap and uses registration time for pending rows", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    const live = (await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations;
+    const original = run.entry();
+    for (let n = 0; n < 120; n++) h.manager.entries.push({ ...structuredClone(original), regId: `reg-unknown-${n}`, phase: "unbound", lastVerdict: "unknown", issuedAt: h.t.now + n, lastAt: h.t.now + n });
+    for (let n = 0; n < 100; n++) { const regId = `reg-active-${n}`; const entry = { ...structuredClone(original), regId, phase: "issued" as const, lastVerdict: "active" as const, issuedAt: h.t.now + n + 100 }; h.manager.entries.push(entry); live.set(regId, { regId, useId: original.useId, leaseId: original.leaseId, threadId: original.threadId, entry, at: h.t.now + n + 100, state: "present", groups: 1, members: 1, verdict: "active", verdictReason: "use-active", launcherGone: false }); }
+    const view = h.manager.report(["host_a"], live).hosts.host_a;
+    expect(view.candidates[0]).toMatchObject({ regId: run.regId, verdict: "live-thread" });
+    expect(view.candidates).toHaveLength(100); expect(view.skipped).toBe(121);
+    h.manager.entries.splice(121);
+    live.clear();
+    live.set(run.regId, { regId: run.regId, useId: original.useId, leaseId: original.leaseId, threadId: original.threadId, entry: original, at: h.t.now - 100, state: "present", groups: 1, members: 1, verdict: "unknown", verdictReason: "unconfirmed-member", launcherGone: true });
+    for (const e of h.manager.entries.filter(e => e.regId.startsWith("reg-unknown-"))) live.set(e.regId, { regId: e.regId, useId: e.useId, leaseId: e.leaseId, threadId: e.threadId, entry: e, at: h.t.now + 1000, state: "unknown", groups: 0, members: 0, verdict: "unknown", verdictReason: "no-proof", launcherGone: false });
+    expect(h.manager.report(["host_a"], live).hosts.host_a.candidates).toEqual(expect.arrayContaining([expect.objectContaining({ regId: run.regId, verdict: "unknown", members: 1 })]));
+    live.clear(); h.manager.entries.splice(1);
+    h.manager.entries.push({ ...structuredClone(original), regId: "pending-old", phase: "issued", lastVerdict: "active", issuedAt: h.t.now - 100, lastAt: h.t.now - 50 }, { ...structuredClone(original), regId: "pending-new", phase: "issued", lastVerdict: undefined, issuedAt: h.t.now + 1, lastAt: undefined });
+    expect(h.manager.report(["host_a"]).hosts.host_a.candidates.filter(r => r.regId.startsWith("pending-")).map(r => r.regId)).toEqual(["pending-new", "pending-old"]);
+  });
+  it("shares concurrent refreshes and leaves lastRefresh out of persisted registry", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
+    const first = h.manager.refresh("host_a", performance.now(), async callback => callback()), second = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await settle(() => host.snapshots === 1); hold.open();
+    expect(await first).toEqual(await second); expect(host.snapshots).toBe(1);
+    expect((await h.reload()).report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+  });
+  it("cancels the only caller without publishing a late probe", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, held = gate(), caller = new AbortController(); host.hold = held.wait;
+    const result = h.manager.refresh("host_a", performance.now(), async fn => fn(), caller.signal).catch(error => String(error));
+    await settle(() => host.snapshots === 1); caller.abort();
+    expect(await result).toContain("canceled"); held.open(); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: 0 });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+  });
+  it("allows a new refresh after the last caller cancels an older probe", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, held = gate(), caller = new AbortController(); host.hold = held.wait;
+    const old = h.manager.refresh("host_a", performance.now(), async fn => fn(), caller.signal).catch(error => String(error));
+    await settle(() => host.snapshots === 1); caller.abort(); expect(await old).toContain("canceled");
+    host.hold = undefined;
+    const fresh = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(fresh.lastRefresh.status).toBe("complete"); expect(host.snapshots).toBe(2);
+    const at = h.manager.report(["host_a"]).hosts.host_a.at;
+    held.open(); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(at);
+  });
+  it("discards queued publication when the last caller cancels", async () => {
+    const h = await harness(); const held = gate(), caller = new AbortController(); let queued = false;
+    const result = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); }, caller.signal).catch(error => String(error));
+    await settle(() => queued); caller.abort(); expect(await result).toContain("canceled");
+    held.open(); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: 0 });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+  });
+  it("keeps a shared refresh alive when one joined caller cancels", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, held = gate(), canceled = new AbortController(), remaining = new AbortController(); host.hold = held.wait;
+    const first = h.manager.refresh("host_a", performance.now(), async fn => fn(), canceled.signal).catch(error => String(error));
+    await settle(() => host.snapshots === 1);
+    const second = h.manager.refresh("host_a", performance.now(), async fn => fn(), remaining.signal);
+    canceled.abort(); expect(await first).toContain("canceled"); held.open();
+    expect((await second).lastRefresh.status).toBe("complete");
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.status).toBe("complete");
+    expect(host.snapshots).toBe(1);
+  });
+  it("reports unreadable proof without retained evidence", async () => {
+    const h = await harness(); const run = await h.start(); run.host.unreadable.add(run.regId);
+    const refresh = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(refresh.observations.get(run.regId)).toMatchObject({ state: "unknown", reason: "proof-unreadable" });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toMatchObject({ status: "complete", unchecked: [] });
+  });
+  it("reports untrusted row clocks and retains cached proofs", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    expect(run.entry().proof).toBeDefined();
+    const original = run.host.api.snapshot;
+    run.host.api.snapshot = async (id, input, signal) => { const snap = await original(id, input, signal); return input.regIds.length ? { ...snap, at: snap.at + 10 * MIN } : snap; };
+    expect(await h.manager.refresh("host_a", performance.now(), async callback => callback())).toMatchObject({ unchecked: [run.regId], uncheckedReasons: { [run.regId]: "clock-uncertain" } });
+    run.host.api.snapshot = async (id, input, signal) => { const snap = await original(id, input, signal); return { ...snap, proofStates: input.regIds.map(regId => ({ regId, state: "invalid" as const })) }; };
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "present", reason: "cached-proof" });
+    run.host.api.snapshot = async (id, input, signal) => ({ ...await original(id, input, signal), proofStates: [] });
+    expect(await h.manager.refresh("host_a", performance.now(), async callback => callback())).toMatchObject({ unchecked: [run.regId], uncheckedReasons: { [run.regId]: "proof-state-missing" } });
+  });
+  it("reports fresh live and would-stop verdicts and confirms missing proof", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "present", verdict: "live-thread", members: 2 });
+    h.status.set("thr_a", "archived"); run.host.rows = run.host.rows.filter(r => r.pid !== 50);
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "present", verdict: "would-stop", members: 2 });
+    run.host.proofs = []; run.host.rows = [];
+    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "unknown", verdict: "unknown", reason: "no-proof" });
+  });
+  it("reads current cached proof after the stamp finishes", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    const held = gate(), original = run.host.api.snapshot; let entered = false;
+    run.host.api.snapshot = async (id, input, signal) => { if (!input.regIds.length) { entered = true; await held.wait; } return original(id, input, signal); };
+    const refreshing = h.manager.refresh("host_a", performance.now(), async fn => fn()); await settle(() => entered);
+    run.entry().proof = structuredClone(run.host.proofs[0]!); run.host.proofs = [];
+    held.open(); const first = await refreshing;
+    expect(first.observations.get(run.regId)).toMatchObject({ state: "present", reason: "cached-proof", members: 2 });
+    const second = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(second.observations.get(run.regId)).toMatchObject({ state: "present", reason: "cached-proof", members: 2 });
+  });
+  it("does not dispatch rows when the stamp resumes beyond the monotonic probe deadline", async () => {
+    const h = await harness(); const run = await h.start(); const held = gate(); const original = run.host.api.snapshot; let entered = false;
+    h.t.mono = 0;
+    run.host.api.snapshot = async (id, input, signal) => { if (!input.regIds.length) { entered = true; await held.wait; } return original(id, input, signal); };
+    const refreshing = h.manager.refresh("host_a", 0, async fn => fn()); await settle(() => entered);
+    h.t.mono = 26_000; held.open(); const result = await refreshing;
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+    expect(result.at).toBe(0);
+    expect(run.host.requests.filter(request => request.regIds.length)).toHaveLength(0);
+  });
+  it("marks a row unchecked when its probe completes after the monotonic deadline", async () => {
+    const h = await harness(); const run = await h.start(); const held = gate(), original = run.host.api.snapshot; let entered = false;
+    h.t.mono = 0;
+    run.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length) { entered = true; await held.wait; } return original(id, input, signal); };
+    const refreshing = h.manager.refresh("host_a", 0, async fn => fn()); await settle(() => entered);
+    h.t.mono = 26_000; held.open(); const result = await refreshing;
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+    expect(result.observations.has(run.regId)).toBe(false);
+  });
+  it("marks a row unchecked when its thread lookup completes after the monotonic deadline", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); const held = gate(); h.t.lookupHold = held.wait; h.t.mono = 0;
+    const refreshing = h.manager.refresh("host_a", 0, async fn => fn()); await settle(() => h.lookupCalls.length > 0);
+    h.t.mono = 26_000; held.open(); const result = await refreshing;
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+    expect(result.observations.has(run.regId)).toBe(false);
+  });
+  it("includes registrations created while the stamp probe is in flight", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => host.snapshots === 1);
+    const run = await h.start(); hold.open();
+    expect((await refreshing).observations.get(run.regId)).toMatchObject({ state: "present", verdict: "active" });
+  });
+  it("marks an initial registration pruned during the stamp unchecked", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    const hold = gate(); run.host.hold = hold.wait;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => run.host.snapshots === 1);
+    run.entry().expiresAt = h.t.now - RUN_TTL_MS - 1; await h.manager.runDue();
+    expect(h.manager.find(run.regId)).toBeUndefined(); hold.open();
+    const result = await refreshing;
+    expect(result.observations.has(run.regId)).toBe(false);
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+  });
+  it("marks a registration added and pruned during the stamp unchecked", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => host.snapshots === 1);
+    const run = await h.start(); await h.end(run); run.entry().expiresAt = h.t.now - RUN_TTL_MS - 1;
+    await h.manager.runDue(); expect(h.manager.find(run.regId)).toBeUndefined(); hold.open();
+    expect((await refreshing).lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+  });
+  it("marks a registration added after the last pass unchecked", async () => {
+    const h = await harness(); const first = await h.start(); await h.end(first); const host = first.host, original = host.api.snapshot;
+    let rows = 0, last = "";
+    host.api.snapshot = async (id, input, signal) => {
+      if (input.regIds.length && rows++ < 3) last = (await h.start({ pgid: 300 + rows * 10, launcher: 200 + rows })).regId;
+      return original(id, input, signal);
+    };
+    const refresh = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(refresh.unchecked).toContain(last);
+    expect(refresh.observations.get(first.regId)).toMatchObject({ state: "present", verdict: "live-thread" });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.status).toBe("partial");
+  });
+  it("ends the whole refresh at 30 seconds with remaining rows unchecked", async () => {
+    const h = await harness(); const first = await h.start();
+    for (let n = 0; n < 11; n++) await h.start({ pgid: 200 + n * 10, launcher: 500 + n });
+    const hold = gate(), original = first.host.api.snapshot;
+    first.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length) await hold.wait; return original(id, input, signal); };
+    vi.useFakeTimers();
+    try {
+      const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback());
+      await vi.advanceTimersByTimeAsync(30_001);
+      const result = await refreshing;
+      expect(result.good).toBe(true); expect(result.unchecked).toHaveLength(12);
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.status).toBe("partial");
+      hold.open(); await vi.advanceTimersByTimeAsync(1);
+    } finally { vi.useRealTimers(); }
+  });
+  it("keeps scheduled missing-proof retries independent of repeated refreshes", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); run.host.proofs = []; run.host.rows = [];
+    for (let n = 0; n < PROOF_MISSING_MAX; n++) {
+      const before = structuredClone(run.entry());
+      await h.manager.refresh("host_a", performance.now(), async callback => callback()); await h.manager.refresh("host_a", performance.now(), async callback => callback());
+      expect(run.entry()).toEqual(before);
+      h.t.now = run.entry().nextCheckAt!; await h.manager.runDue();
+      expect(run.entry().checks).toBe(n + 1);
+    }
+    expect(run.entry().phase).toBe("unbound");
+  });
+  it("starts a due scheduled sweep while a manual refresh is waiting", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const hold = gate(); run.host.hold = hold.wait;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => run.host.snapshots === 1);
+    const scheduled = h.manager.runDue(); await settle(() => run.host.snapshots === 2);
+    hold.open(); await Promise.all([refreshing, scheduled]);
+    expect(run.entry().checks).toBe(1);
+  });
+  it("reports the latest good stamp if a scheduled sweep stamps the host meanwhile", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const hold = gate(), original = run.host.api.snapshot; let rows = 0;
+    run.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length && ++rows === 1) await hold.wait; return original(id, input, signal); };
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => rows === 1);
+    h.t.now += 1000; await h.manager.runDue(); expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
+    hold.open(); const result = await refreshing;
+    expect(h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a.at).toBe(h.t.now);
+  });
+  it("discards a stamp reply after its deadline", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
+    vi.useFakeTimers();
+    try {
+      const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback());
+      await Promise.resolve(); await Promise.resolve();
+      await vi.advanceTimersByTimeAsync(8001);
+      expect(await refreshing).toMatchObject({ good: false });
+      hold.open(); await Promise.resolve(); await Promise.resolve();
+      expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+  it("returns every pending registration beyond the candidate cap", async () => {
+    const h = await harness(); const run = await h.start();
+    const original = run.entry();
+    for (let n = 0; n < 1100; n++) h.manager.entries.push({ ...structuredClone(original), regId: `reg-example-${n}`, useId: `use-example-${n}`, leaseId: `lease-example-${n}`, reason: `reason-${n}` });
+    for (let n = 0; n < 100; n++) h.manager.entries.push({ ...structuredClone(original), regId: `live-example-${n}`, lastVerdict: "live-thread" });
+    const report = h.manager.report(["host_a"]).hosts.host_a;
+    expect(report.candidates).toHaveLength(100);
+    expect(report.candidates.every(row => row.verdict === "live-thread")).toBe(true);
+    expect(report.pending).toHaveLength(1101);
+    expect(report.pending?.[1001]).toMatchObject({ regId: "reg-example-1000", useId: "use-example-1000", leaseId: "lease-example-1000", reason: "reason-1000" });
+  });
+  it("keeps finalized coverage when the report is rendered after another registration", async () => {
+    const h = await harness();
+    const result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const run = await h.start();
+    const consumed = h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a;
+    expect(consumed).toMatchObject({ registered: 0, lastRefresh: { status: "complete", unchecked: [] }, candidates: [] });
+    expect(h.manager.report(["host_a"]).hosts.host_a.candidates).toEqual(expect.arrayContaining([expect.objectContaining({ regId: run.regId, source: "stored" })]));
+  });
+  it("includes registrations arriving while publication waits in the finalized coverage", async () => {
+    const h = await harness(); const held = gate(); let queued = false;
+    const publish = async (fn: () => void) => { queued = true; await held.wait; fn(); };
+    const first = h.manager.refresh("host_a", performance.now(), publish);
+    await settle(() => queued);
+    const run = await h.start();
+    const joined = h.manager.refresh("host_a", performance.now(), publish);
+    held.open(); const result = await first;
+    expect(await joined).toBe(result);
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId], uncheckedRows: [{ regId: run.regId, useId: run.useId, leaseId: run.lease.id }] });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toEqual(result.lastRefresh);
+    expect(h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a).toMatchObject({ lastRefresh: { status: "partial", unchecked: [run.regId] }, candidates: [{ regId: run.regId, source: "stored" }] });
+  });
+  it("retains unchecked identity when a registration arrives and is pruned before publication", async () => {
+    const h = await harness(); const held = gate(); let queued = false;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); });
+    await settle(() => queued); const run = await h.start();
+    h.manager.entries.splice(h.manager.entries.findIndex(e => e.regId === run.regId), 1);
+    held.open(); const result = await refreshing;
+    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId], uncheckedRows: [{ regId: run.regId, useId: run.useId, leaseId: run.lease.id }] });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toEqual(result.lastRefresh);
+  });
+  it("uses the scheduled stamp visible at delayed publication", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); let queued = false;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); });
+    await settle(() => queued); h.t.now += 1000; await h.manager.runDue();
+    held.open(); const result = await refreshing;
+    const returned = h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a;
+    expect(returned.at).toBe(h.t.now);
+    expect(returned.at).toBe(h.manager.report(["host_a"]).hosts.host_a.at);
+  });
+  it("does not publish if finalization itself crosses the monotonic deadline", async () => {
+    const h = await harness(); const run = await h.start(); const held = gate(); let queued = false; h.t.mono = 0;
+    const refreshing = h.manager.refresh("host_a", 0, async fn => { queued = true; await held.wait; fn(); });
+    await settle(() => queued);
+    Object.defineProperty(run.entry(), "reason", { configurable: true, enumerable: true, get: () => { h.t.mono = 31_000; return "registered"; } });
+    held.open(); const result = await refreshing;
+    expect(result).toMatchObject({ good: false, reason: "publish-timeout", at: 0 });
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+  });
+  it("cancels a delayed publication and shares the same bounded result", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run);
+    await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const prior = h.manager.report(["host_a"]).hosts.host_a.at;
+    const hold = gate(); let callback: (() => void) | undefined;
+    vi.useFakeTimers();
+    try {
+      const publish = async (fn: () => void) => { callback = fn; await hold.wait; fn(); };
+      const first = h.manager.refresh("host_a", performance.now(), publish);
+      const second = h.manager.refresh("host_a", performance.now(), publish);
+      await vi.advanceTimersByTimeAsync(30_001);
+      const result = await first;
+      expect(await second).toBe(result); expect(Object.isFrozen(result)).toBe(true);
+      expect(result).toMatchObject({ good: false, reason: "publish-timeout", at: prior });
+      expect(result.observations.get(run.regId)).toMatchObject({ state: "present" });
+      expect(callback).toBeDefined(); hold.open(); await vi.advanceTimersByTimeAsync(1);
+      expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: prior, lastRefresh: { status: "complete" } });
+      expect((await h.manager.refresh("host_a", performance.now(), async fn => fn())).good).toBe(true);
+    } finally { vi.useRealTimers(); }
+  });
+  it("keeps a mixed groups-only process group conflicted for archived runs", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    h.status.set("thr_a", "archived"); run.entry().phase = "expired"; run.entry().proof = undefined; run.host.proofs = [];
+    const group = run.entry().groups[0]!; group.leaderStart = null;
+    const member = run.host.rows.find(r => r.pid === 100)!;
+    group.members = [{ pid: member.pid, start: member.start }];
+    const observation = (await h.manager.refresh("host_a", performance.now(), async fn => fn())).observations.get(run.regId);
+    expect(observation).toMatchObject({ state: "present", verdict: "unknown", verdictReason: "unconfirmed-member", groups: 0, members: 1, unconfirmed: 1, groupViews: [{ pgid: 100, conflict: "unconfirmed-member", members: expect.any(Array) }] });
+    expect(observation?.groupViews).toHaveLength(1);
+  });
+  it("keeps peer proofs when evaluating cached proof evidence", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    h.status.set("thr_a", "archived"); run.entry().phase = "expired";
+    const peer = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    peer.host.proofs = peer.host.proofs.filter(p => p.regId !== run.regId);
+    const leader = peer.host.rows.find(r => r.pid === 200)!; leader.pgid = 100;
+    const observation = (await h.manager.refresh("host_a", performance.now(), async fn => fn())).observations.get(run.regId);
+    expect(observation).toMatchObject({ state: "present", reason: "cached-proof", verdict: "unknown", verdictReason: "shared-group", groupViews: [{ conflict: "shared-group" }] });
+  });
+  it("reports cached proof and groups-only observations without changing entries", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    run.entry().phase = "expired"; run.host.proofs = [];
+    const cached = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(cached.observations.get(run.regId)).toMatchObject({ state: "present", reason: "cached-proof", members: 2 });
+    run.entry().proof = undefined;
+    run.entry().groups[0]!.members = run.host.rows.filter(r => r.pgid === 100).map(r => ({ pid: r.pid, start: r.start }));
+    let result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "present", members: 2 });
+    run.entry().groups[0]!.leaderStart = null; run.entry().groups[0]!.members = [];
+    h.status.set("thr_a", "archived");
+    result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "present", verdict: "unknown", verdictReason: "unconfirmed-member", members: 0, unconfirmed: 2, groupViews: [{ conflict: "unconfirmed-member" }] });
+    run.host.rows = [];
+    result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "gone" });
+  });
+
 });

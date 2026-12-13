@@ -184,15 +184,20 @@ export function useActive(entry: Pick<RunEntry, "useId" | "leaseId">, state: { l
 }
 
 export interface ReportRow {
-  regId: string; threadId: string; useId: string; phase: RunPhase; verdict: string; reason: string;
-  groups: number; members: number; confidence: "confirmed" | "candidate"; since?: number; nextCheckAt: number | null; lastAt?: number;
+  regId: string; threadId: string; useId: string; leaseId?: string; phase: RunPhase; verdict: string; reason: string;
+  issuedAt?: number; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; confidence: "confirmed" | "candidate"; since?: number; nextCheckAt: number | null; lastAt?: number;
+  source?: "fresh" | "stored"; storedReason?: string; state?: "present" | "gone" | "unknown"; verdictReason?: string; launcherGone?: boolean;
 }
+export interface FreshObservation { regId: string; threadId: string; useId: string; leaseId: string; entry: RunEntry; at: number; state: "present" | "gone" | "unknown"; reason?: string; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; verdict: Verdict; verdictReason: string; launcherGone: boolean }
+export interface LastRefresh { at: number; status: "complete" | "partial" | "failed"; unchecked: string[]; uncheckedRows?: Array<{ regId: string; useId: string; leaseId: string; thread: string; reason: string }>; reason?: string }
 export interface HostReport {
-  at: number; probeMs: number; registered: number; overflow: number;
+  at: number; ageMs?: number | null; probeMs: number; registered: number; overflow: number;
   /** Exclusive: clean, unknown, live, waitLauncher, wouldStop, expired and pending add up to `registered`; `checked` counts runs checked at least once. */
   counters: { checked: number; clean: number; unknown: number; live: number; waitLauncher: number; wouldStop: number; expired: number; pending: number };
   /** The host clock against this one at the last probe: the estimate, the worst case it could be, and whether checks are trusted (beyond CLOCK_BOUND_MS they fail closed). */
   clock?: { skewMs: number; worstMs: number; trusted: boolean };
+  lastRefresh?: LastRefresh;
+  pending?: Array<{ regId: string; useId: string; leaseId: string; thread: string; phase: RunPhase; issuedAt: number; reason: string }>;
   candidates: ReportRow[]; skipped: number;
 }
 export interface OrphanReport { mode: OrphanMode; hosts: Record<string, HostReport> }

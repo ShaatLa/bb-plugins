@@ -820,6 +820,12 @@ Remote runs return the command’s exit code; exit 69 indicates bb cannot determ
 
 ## Orphan sweep: processes of finished `slots-run` uses (report only)
 
+Run `bb slots orphans --refresh [--host <id>] [--json]` to read current evidence without changing the registered runs or stopping processes. Without `--refresh`, the report may be old. `at` is the time of the last complete, trusted host stamp, not a guarantee of full coverage; `ageMs` is its age or null when never probed. `lastRefresh` reports partial or failed attempts and unchecked registrations. Candidate `source` is `fresh` for observations from this refresh and `stored` otherwise; pending rows include the use and lease IDs.
+
+A decision for an exclusive measurement window is a planned follow-up. Read `bb slots cpu` as a second signal.
+
+The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.
+
 `slots-run` asks Slots for a one-time registration id for its use (`bb slots run register --use <id>`). A run on another
 machine names that machine (`--host`), and Slots accepts it only if it is the machine of the use's lease and a host Slots
 leases on. The command then starts through a launcher (the runner's own `perl` on the remote machine, the wrapper's on this

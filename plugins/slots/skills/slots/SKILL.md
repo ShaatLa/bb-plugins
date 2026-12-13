@@ -191,6 +191,12 @@ A queued model blocks new heavy grants on candidate machines while their device 
 
 ### Orphan sweep
 
+`bb slots orphans --refresh [--host <id>] [--json]` probes now without changing registrations. The normal report can be old: `at` is the last complete trusted stamp, `ageMs` is its age, and `lastRefresh` reports incomplete coverage. Rows mark `source` as fresh or stored and include pending use and lease IDs.
+
+A decision for an exclusive measurement window is a planned follow-up. Read `bb slots cpu` as a second signal.
+
+The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.
+
 `slots-run` registers each use, local or on another machine, and launches the command in its own process group;
 `bb slots orphans` shows, per host, what remains after finished runs. It only reports: nothing is stopped or removed. It
 sees the run's own group and groups recorded while their parent was alive; an unrecorded escapee and any unregistered process

@@ -57,7 +57,7 @@ export interface Runtime {
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
 }
-export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient) => Promise<Result<unknown>>;
+export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal) => Promise<Result<unknown>>;
 
 export default function plugin(bb: BbPluginApi) { return register(bb); }
 export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}) {
@@ -258,6 +258,8 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   let state: State = initialState();
   let dataDir = "";
   let initialized = false;
+  let markReady!: () => void;
+  const readiness = new Promise<void>(resolve => { markReady = resolve; });
   const DAY = 86_400_000;
   /** `place` events of the last 24 h for status, and every retained retryOf target; rebuilt from disk at start. */
   let placeEvents: AuditEvent[] = [];
@@ -412,7 +414,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     snapshot: (hostId, input, signal) => hostClient().call("procSnapshot", input, { hostId, timeoutMs: 8000, signal }),
   };
   const orphans = createOrphanManager({
-    dir: store.dir, now: runtime.now, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
+    dir: store.dir, now: runtime.now, monotonic: runtime.monotonic, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
     mode: () => (native.orphanMode ?? "report") as OrphanMode,
     state: () => state, lookup, host: orphanHost,
     audit: event => store.audit(event), publish: () => bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }),
@@ -470,6 +472,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     await transition({ type: "restored" }); // also writes any place event a crash left in the outbox
     for (const [threadId, reason] of ended) await transition({ type: "threadEnded", threadId, reason });
     initialized = true;
+    markReady();
   }
   async function sample(manual = false, away?: Record<string, number>) {
     let readings;
@@ -562,8 +565,39 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     for (const host of knownHosts) hostInfo.set(host.id, { connected: host.connected, name: host.name });
   }
   const lastWrapperRefusal = new Map<string, number>();
-  const invoke: Invoke = async (method, raw, defaultHost = false, client) => {
+  const invoke: Invoke = async (method, raw, defaultHost = false, client, signal) => {
     if (method === "cpu") return cpuView(raw);
+    if (method === "orphansRefresh") {
+      const entered = runtime.monotonic();
+      const parsed = inputs.orphansRefresh.safeParse(raw);
+      if (!parsed.success) return invalid(parsed.error.message);
+      if (signal?.aborted) return invalid("canceled");
+      if (!initialized) {
+        let timer: ReturnType<typeof setTimeout> | undefined, abort = () => {};
+        const canceled = new Promise<boolean>(resolve => { abort = () => resolve(false); signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort(); });
+        const ready = await Promise.race([readiness.then(() => true), canceled, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, 30_000 - (runtime.monotonic() - entered))); })]);
+        clearTimeout(timer); signal?.removeEventListener("abort", abort);
+        if (signal?.aborted) return invalid("canceled");
+        if (!ready || runtime.monotonic() >= entered + 30_000) {
+          const ids = parsed.data.hostId ? [parsed.data.hostId] : [...new Set([localHostId || "unknown", ...Object.keys(settings.hosts)])];
+          const hosts = Object.fromEntries(ids.map(id => [id, { at: 0, ageMs: null, probeMs: 0, registered: 0, overflow: 0,
+            counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0,
+            lastRefresh: { at: runtime.now(), status: "failed" as const, unchecked: [], reason: "not-ready" } }]));
+          return { ok: true, data: { mode: (native.orphanMode ?? "report") as OrphanMode, hosts } };
+        }
+      }
+      const hosts = [localHostId, ...Object.keys(settings.hosts)];
+      const ids = parsed.data.hostId ? [parsed.data.hostId] : hosts;
+      if (ids.some(id => !hosts.includes(id))) return invalid("unknown-host");
+      if ((native.orphanMode ?? "report") === "off") return invalid("capability-missing");
+      let results: Awaited<ReturnType<typeof orphans.refresh>>[];
+      try { results = await Promise.all(ids.map(host => orphans.refresh(host, entered, callback => serial(async () => callback()), signal))); }
+      catch (error) { return invalid(signal?.aborted ? "canceled" : String(error)); }
+      const overlay = new Map(results.flatMap(result => [...result.observations]));
+      const report = orphans.report(ids, overlay, new Map(ids.map((id, i) => [id, results[i]!])));
+      report.hosts = Object.fromEntries(ids.map(id => [id, report.hosts[id]!]));
+      return { ok: true, data: report };
+    }
     const result = await serial<Result<unknown>>(async () => {
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
@@ -869,7 +903,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
         const p = params as Record<string, unknown>;
         const threadId = ctx.threadId;
         const needsThread = "threadId" in inputs[method].shape;
-        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["status", "log"].includes(method));
+        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["status", "log"].includes(method), undefined);
         return JSON.stringify(result);
       },
     });

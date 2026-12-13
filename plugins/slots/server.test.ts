@@ -2142,9 +2142,107 @@ describe("orphan sweep", () => {
     const cli = await h.harness.behavior.runCli(["run", "register", "--use", useId], { threadId: "a" });
     expect(cli.stdout).toMatch(/^reg-[a-z0-9]{24} local$/);
     const status = await h.view();
-    expect(status.orphans).toMatchObject({ mode: "report", hosts: { local: { registered: 1, candidates: [] } } });
-    expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("local · orphan sweep report · registered 1");
+    expect(status.orphans).toMatchObject({ mode: "report", hosts: { local: { registered: 1, candidates: [expect.objectContaining({ verdict: "pending" })] } } });
+    expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("local · orphan sweep report · never probed · registered 1");
     expect((await h.harness.behavior.runCli(["run", "register"], { threadId: "a" })).exitCode).toBe(1);
+  });
+  it("waits for normal readiness without writing a cold registry on timeout", async () => {
+    const path = await mkdtemp(join(tmpdir(), "slots-cold-")); cleanups.push(() => rm(path, { recursive: true, force: true }));
+    const now = Date.parse("2026-11-07T12:00:00Z");
+    const registry = JSON.stringify({ version: 1, overflow: {}, entries: [{ regId: "reg-example", hostId: "local", threadId: "thr_example", useId: "use-example", leaseId: "lease-example", issuedAt: now - 60_000, expiresAt: now + 86_400_000, phase: "issued", groups: [], nextCheckAt: null, reason: "registered", checks: 0 }] });
+    await writeFile(join(path, "runs.json"), registry);
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async (_id: string, input: { regIds: string[] }) => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: input.regIds.map(regId => ({ regId, state: "missing" as const })) })) };
+    h = await setup(path, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    vi.useFakeTimers();
+    try {
+      const pending = h.invoke("orphansRefresh", { hostId: "local" });
+      await Promise.resolve();
+      expect(await readFile(join(path, "runs.json"), "utf8")).toBe(registry);
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(await pending).toMatchObject({ ok: true, data: { hosts: { local: { at: 0, lastRefresh: { status: "failed", reason: "not-ready" } } } } });
+      expect(await readFile(join(path, "runs.json"), "utf8")).toBe(registry);
+      expect(h.orphans.report(["local"]).hosts.local.lastRefresh).toBeUndefined();
+    } finally { vi.useRealTimers(); }
+    const waiting = h.invoke("orphansRefresh", { hostId: "local" });
+    const service = h.harness.behavior.runService("cpu");
+    try {
+      const refreshed = await waiting;
+      expect(refreshed).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "complete" } } } } });
+      expect(host.snapshot).toHaveBeenCalled();
+    } finally { service.controller.abort(); await service.done; }
+  });
+  it("refreshes an idle host and shows its age in both reports", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] })) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view();
+    const result = await h.invoke("orphansRefresh", { hostId: "local" });
+    expect(result).toMatchObject({ ok: true, data: { hosts: { local: { registered: 0, ageMs: 0, lastRefresh: { status: "complete" } } } } });
+    h.advance(60_000);
+    expect((await h.view()).orphans?.hosts.local.ageMs).toBe(60_000);
+    expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("age 1 min");
+    expect((await h.harness.behavior.runCli(["status"], { threadId: "a" })).stdout).toContain("age 1 min");
+    const json = await h.harness.behavior.runCli(["orphans", "--json"], { threadId: "a" });
+    expect(JSON.parse(json.stdout).data.hosts.local).toMatchObject({ at: expect.any(Number), ageMs: 60_000 });
+  });
+  it("shows a legacy refresh failure alongside the last good stamp", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, legacy = false;
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], ...(!legacy ? { proofStates: [] } : {}) }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view();
+    const first = await h.invoke("orphansRefresh", { hostId: "local" });
+    expect(first).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "complete" } } } } });
+    const stamp = h.orphans.report(["local"]).hosts.local.at;
+    h.advance(60_000); legacy = true;
+    expect(await h.invoke("orphansRefresh", { hostId: "local" })).toMatchObject({ ok: true, data: { hosts: { local: { at: stamp, lastRefresh: { status: "failed", reason: "old-host" } } } } });
+    for (const command of ["orphans", "status"]) {
+      const output = await h.harness.behavior.runCli([command], { threadId: "a" });
+      expect(output.stdout).toContain("age 1 min"); expect(output.stdout).toContain("failed: old-host");
+    }
+    expect((await h.view()).orphans?.hosts.local).toMatchObject({ at: stamp, lastRefresh: { status: "failed", reason: "old-host" } });
+  });
+  it("cancels the only CLI refresh without publishing the late host reply", async () => {
+    let release!: () => void, entered!: () => void; const held = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
+    let h: Awaited<ReturnType<typeof setup>>, hostSignal: AbortSignal | undefined;
+    const host = { snapshot: async (_id: string, _input: unknown, signal: AbortSignal) => { hostSignal = signal; entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; } };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view();
+    const caller = new AbortController();
+    const result = h.harness.behavior.runCli(["orphans", "--refresh", "--host", "local"], { threadId: "a", signal: caller.signal });
+    await started; caller.abort(); expect((await result).exitCode).not.toBe(0); expect(hostSignal?.aborted).toBe(true); release(); await new Promise(resolve => setTimeout(resolve, 0));
+    expect(h.orphans.report(["local"]).hosts.local).toMatchObject({ at: 0 });
+    expect(h.orphans.report(["local"]).hosts.local.lastRefresh).toBeUndefined();
+  });
+  it("continues a CLI refresh for a joined caller after another cancels", async () => {
+    let release!: () => void, entered!: () => void; const held = new Promise<void>(resolve => { release = resolve; }), started = new Promise<void>(resolve => { entered = resolve; });
+    let h: Awaited<ReturnType<typeof setup>>, calls = 0;
+    const host = { snapshot: async () => { calls++; entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; } };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view();
+    const first = new AbortController(), second = new AbortController();
+    const one = h.harness.behavior.runCli(["orphans", "--refresh", "--host", "local"], { threadId: "a", signal: first.signal });
+    await started;
+    const two = h.harness.behavior.runCli(["orphans", "--refresh", "--host", "local"], { threadId: "a", signal: second.signal });
+    await new Promise(resolve => setTimeout(resolve, 0)); first.abort(); expect((await one).exitCode).not.toBe(0); release();
+    expect((await two).exitCode).toBe(0); expect(calls).toBe(1);
+    expect(h.orphans.report(["local"]).hosts.local.lastRefresh?.status).toBe("complete");
+  });
+  it("serves heartbeat and release while a refresh probe is stalled", async () => {
+    let unblock!: () => void; const held = new Promise<void>(resolve => { unblock = resolve; });
+    let entered!: () => void; const started = new Promise<void>(resolve => { entered = resolve; });
+    const host = { snapshot: async () => { entered(); await held; return { at: 0, uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; } };
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    const useId = await use(h);
+    vi.useFakeTimers();
+    try {
+      const refreshing = h.invoke("orphansRefresh", { hostId: "local" }); await started;
+      expect(await h.invoke("heartbeat", { threadId: "a" })).toMatchObject({ ok: true });
+      expect(await h.invoke("done", { threadId: "a", useId })).toMatchObject({ ok: true });
+      expect(await h.invoke("release", { threadId: "a", all: true })).toMatchObject({ ok: true });
+      await vi.advanceTimersByTimeAsync(30_001);
+      expect(await refreshing).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "failed" } } } } });
+    } finally { unblock(); vi.useRealTimers(); }
   });
   it("keeps the registration through an archive while the lease returns and the port is freed", async () => {
     const h = await orphanSetup(); const useId = await use(h);

@@ -85,6 +85,7 @@ export const inputs = {
   acquire: z.object({ ...thread, ...host, targetHostId: id.optional(), pool, job: z.string().trim().min(1).max(2000), estMs: time.positive(), priority: priority.optional(), device: device.optional(), spill: z.boolean().optional(), place: z.enum(["auto", "local", "project"]).optional(), needs: needs.optional(), why: z.enum(WRAPPER_REASONS).optional(), localReason: z.string().optional(), retryOf: id.optional(), clockCheck: z.boolean().optional() }).strict(),
   runRegister: z.object({ ...thread, useId: id, hostId: id.optional() }).strict(),
   orphans: z.object({}).strict(),
+  orphansRefresh: z.object({ hostId: id.optional() }).strict(),
   cpu: z.object({ hostId: id.optional(), since: time.optional(), until: time.optional(), limit: z.number().int().min(1).max(CPU_PAGE_MAX).optional(), cursor: z.string().regex(CPU_CURSOR).optional() }).strict()
     .refine(p => p.cursor === undefined || p.hostId !== undefined, "cursor goes with hostId: each machine has its own cursor")
     .refine(p => p.since === undefined || p.until === undefined || p.since <= p.until, "since is after until"),
@@ -122,7 +123,7 @@ export const rpcContract = defineRpcContract({
   observer: method("observer"), request: method("request"), acquire: method("acquire"), done: method("done"), detach: method("detach"), heartbeatUse: method("heartbeatUse"), release: method("release"), heartbeat: method("heartbeat"),
   gate: method("gate"), status: method("status"), localModelReadiness: method("localModelReadiness"), transfer: method("transfer"), port: method("port"),
   prioritize: method("prioritize"), revoke: method("revoke"), grant: method("grant"), setCapacity: method("setCapacity"), log: method("log"), devices: method("devices"), placement: method("placement"), cpu: method("cpu"),
-  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), orphans: method("orphans"),
+  clockBegin: method("clockBegin"), clockStep: method("clockStep"), clockEnd: method("clockEnd"), clockConfirm: method("clockConfirm"), clockRelease: method("clockRelease"), input: method("input"), runRegister: method("runRegister"), orphans: method("orphans"), orphansRefresh: method("orphansRefresh"),
 });
 const placementMetadata = { projectId: id.optional(), trigger: z.enum(PATH_TRIGGERS).optional(), pathClass: z.enum(PATH_CLASSES).optional(), gitRootLookup: z.literal("failed").optional(), localReasonStatus: z.enum(LOCAL_REASON_STATUSES).optional(), localReason: z.string().optional(), commandName: z.string().optional() };
 const use = z.object({ id, ...placementMetadata, job: z.string().optional(), threadId: id, startedAt: time, expiresAt: time, why: z.enum([...WRAPPER_REASONS, "project", "direct"]).optional(), retryOf: id.optional(), placeReason: placeReason.optional(), clock: z.enum(["pending", "done"]).optional() });
