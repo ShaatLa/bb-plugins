@@ -128,7 +128,12 @@ export function createOrphanManager(deps: ManagerDeps) {
   const refreshFallbacks = new Map<string, () => void>();
   const lastRefresh = new Map<string, LastRefresh>();
   const stampRevisions = new Map<string, number>();
-  const setStamp = (host: string, stamp: NonNullable<ReturnType<typeof meta.get>>) => { meta.set(host, stamp); stampRevisions.set(host, (stampRevisions.get(host) ?? 0) + 1); };
+  const sampleOrders = new Map<string, number>(), committedOrders = new Map<string, number>();
+  const nextSample = (host: string) => { const order = (sampleOrders.get(host) ?? 0) + 1; sampleOrders.set(host, order); return order; };
+  const commitStamp = (host: string, stamp: NonNullable<ReturnType<typeof meta.get>>, order: number) => {
+    if (order <= (committedOrders.get(host) ?? 0)) return false;
+    meta.set(host, stamp); committedOrders.set(host, order); stampRevisions.set(host, (stampRevisions.get(host) ?? 0) + 1); return true;
+  };
   const generations = new Map<string, number>();
   type RefreshResult = { preparedReport?: HostReport; entries: RunEntry[]; at: number; good: boolean; reason?: string; unchecked: string[]; uncheckedReasons: Record<string, string>; observations: Map<string, FreshObservation>; stamp?: { at: number; probeMs: number; clock?: { skewMs: number; worstMs: number; trusted: boolean } }; lastRefresh: LastRefresh };
   /** Counts archive/delete events per thread, so a check that awaited a thread lookup can tell it missed one. */
@@ -266,10 +271,11 @@ export function createOrphanManager(deps: ManagerDeps) {
       const preserved: Partial<RunEntry> = {};
       for (const key of scheduling) if (!Object.is(liveEntry[key], original[key])) Object.assign(preserved, { [key]: liveEntry[key] });
       Object.assign(liveEntry, entry, preserved);
-      if (stamp) setStamp(liveEntry.hostId, stamp);
+      if (stamp) commitStamp(liveEntry.hostId, stamp, order);
       return true;
     };
     const t1 = deps.now(), probeMs = t1 - t0;
+    const order = nextSample(entry.hostId);
     // The host stamped its snapshot somewhere between t0 and t1 on its own clock: the worst case it is off by is the farther end.
     const clock = snap ? { skewMs: Math.round(snap.at - (t0 + t1) / 2), worstMs: Math.max(Math.abs(snap.at - t0), Math.abs(snap.at - t1)), trusted: false } : undefined;
     if (clock) clock.trusted = clock.worstMs <= CLOCK_BOUND_MS;
@@ -393,7 +399,6 @@ export function createOrphanManager(deps: ManagerDeps) {
     const generation = (generations.get(hostId) ?? 0) + 1; generations.set(hostId, generation);
     const known = new Map<string, RunEntry>();
     const collect = () => { for (const entry of registry.entries) if (relevant(entry, hostId)) known.set(entry.regId, structuredClone(entry)); };
-    collect(); refreshEntries.set(hostId, known);
     const run = (async (): Promise<RefreshResult> => {
       const release = await probeLock.acquire(hostId, Math.max(0, Math.min(20_000, entered + 30_000 - monotonic())), controller.signal);
       if (!release) {
@@ -406,10 +411,12 @@ export function createOrphanManager(deps: ManagerDeps) {
       }
       try {
       const acquired = monotonic();
+      collect(); refreshEntries.set(hostId, known);
       const probeDeadline = Math.min(acquired + 25_000, entered + 55_000), publishDeadline = Math.min(acquired + 28_000, entered + 58_000);
       const observations = new Map<string, FreshObservation>();
       const previousStamp = meta.get(hostId) ? structuredClone(meta.get(hostId)!) : undefined;
       let savedStamp = previousStamp;
+      let refreshOrder = 0;
       const unchecked = new Set<string>(), uncheckedReasons: Record<string, string> = {};
       let good = false, reason: string | undefined, open = true;
       const remaining = () => [...known.values()].filter(e => !observations.has(e.regId));
@@ -421,12 +428,13 @@ export function createOrphanManager(deps: ManagerDeps) {
         const snap = await within(signal => deps.host.snapshot(hostId, input, signal), Math.min(PROBE_DEADLINE_MS, probeDeadline - monotonic()), controller.signal);
         checkBudget();
         const t1 = deps.now();
+        const order = stamp ? nextSample(hostId) : 0;
         const clock = { skewMs: Math.round(snap.at - (t0 + t1) / 2), worstMs: Math.max(Math.abs(snap.at - t0), Math.abs(snap.at - t1)), trusted: false };
         clock.trusted = clock.worstMs <= CLOCK_BOUND_MS;
         if (!snap.complete) throw new Error("incomplete-snapshot");
         if (!Array.isArray(snap.proofStates)) throw new Error("old-host");
         if (!clock.trusted) throw new Error("clock-uncertain");
-        return { snap, clock, t1, probeMs: t1 - t0 };
+        return { snap, clock, t1, order, probeMs: t1 - t0 };
       };
       const work = async () => {
         try {
@@ -434,6 +442,7 @@ export function createOrphanManager(deps: ManagerDeps) {
           checkBudget();
           const goodStamp = { at: stamp.t1, probeMs: stamp.probeMs, clock: stamp.clock };
           savedStamp = goodStamp;
+          refreshOrder = stamp.order;
           good = true; updateFallback();
         } catch (error) {
           const code = (error as { code?: string }).code;
@@ -462,7 +471,8 @@ export function createOrphanManager(deps: ManagerDeps) {
                 const currentInvalid = evaluation?.kind === "unknown" && ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason);
                 const useCached = (!current || currentInvalid) && !!entry.proof;
                 if (!evaluation || currentInvalid) evaluation = evaluate(entry, { ...snap, proofs: snap.proofs.filter(proof => proof.regId !== entry.regId) }, peers).evaluation;
-                let evidenceReason = useCached ? "cached-proof" : undefined;
+                const cachedProofUsed = useCached && evaluation.kind !== "unknown";
+                const evidenceReason = cachedProofUsed ? "cached-proof" : undefined;
                 let confirmedGroupsOnly: number | undefined, unconfirmedGroupsOnly: number | undefined;
                 if (entry.groups.length && evaluation.kind === "unknown" && (!entry.proof || ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason))) {
                   confirmedGroupsOnly = 0; unconfirmedGroupsOnly = 0;
@@ -530,12 +540,14 @@ export function createOrphanManager(deps: ManagerDeps) {
       const publication = controller.signal.aborted ? Promise.resolve(false) : publish(() => {
         if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
         reconcile();
-        const stamp = good && savedStamp ? savedStamp : meta.get(hostId);
-        const nextRevision = (stampRevisions.get(hostId) ?? 0) + (good && savedStamp ? 1 : 0);
-        const status = Object.freeze({ ...makeStatus(), stampAt: stamp?.at ?? 0, stampRev: nextRevision, current: true });
+        const eligible = good && !!savedStamp;
+        const superseded = eligible && (committedOrders.get(hostId) ?? 0) > refreshOrder;
+        const stamp = eligible ? savedStamp : meta.get(hostId);
+        const nextRevision = (stampRevisions.get(hostId) ?? 0) + (eligible && !superseded ? 1 : 0);
+        const status = Object.freeze({ ...makeStatus(), stampAt: stamp?.at ?? 0, ...(!superseded ? { stampRev: nextRevision } : {}), current: !superseded });
         const result = buildResult(status, structuredClone(registry.entries.filter(e => e.hostId === hostId)), stamp, true);
         if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
-        if (good && savedStamp) setStamp(hostId, savedStamp);
+        if (eligible && !superseded && savedStamp) commitStamp(hostId, savedStamp, refreshOrder);
         lastRefresh.set(hostId, freezeValues(status));
         publishedResult = result; outcome = "published";
       }).then(() => outcome === "published");

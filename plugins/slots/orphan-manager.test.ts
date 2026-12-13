@@ -73,6 +73,88 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock
 const stages = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter(e => e.type === "orphan").map(e => `${e.orphan!.stage}:${e.orphan!.result}`);
 
 describe("probe lock integration", () => {
+  it("keeps the later check stamp while still updating the older check row", async () => {
+    const h = await harness(); const a = await h.start(); const b = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    await h.end(a); await h.end(b); h.t.now += MIN;
+    const held = gate(); h.t.lookupHold = held.wait;
+    const first = h.manager.check(a.entry()); await settle(() => h.lookupCalls.includes("thr_a"));
+    h.t.lookupHold = undefined; h.t.now += 1000; await h.manager.check(b.entry());
+    const later = h.t.now; held.open(); await first;
+    expect(a.entry().checks).toBe(1); expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(later);
+    const result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.lastRefresh.stampRev).toBe(2);
+  });
+  it("covers registrations made while a refresh waits for the lock", async () => {
+    const h = await harness(); const a = await h.start(); await h.end(a); h.t.now += MIN;
+    const held = gate(); a.host.hold = held.wait;
+    const sweep = h.manager.runDue(); await settle(() => a.host.snapshots > 0);
+    const pending = h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const b = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    a.host.hold = undefined; held.open(); await sweep;
+    const result = await pending;
+    expect(result.observations.has(b.regId)).toBe(true); expect(result.lastRefresh.status).toBe("complete");
+  });
+  it("keeps the later committed sample when publication is delayed", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    run.host.clockOffset = 100;
+    const held = gate(); let queued = false;
+    const pending = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); });
+    await settle(() => queued); const earlier = h.t.now; h.t.now += 1000; run.host.clockOffset = 200;
+    await h.manager.check(run.entry());
+    const later = h.manager.report(["host_a"]).hosts.host_a.at;
+    held.open(); const result = await pending;
+    expect(later).toBe(h.t.now);
+    const coverage = { stampAt: earlier, current: false, status: "complete", unchecked: [] };
+    const clockA = { skewMs: 100, worstMs: 100, trusted: true };
+    expect(result).toMatchObject({ at: earlier, stamp: { at: earlier, clock: clockA }, lastRefresh: coverage });
+    expect(result.lastRefresh.stampRev).toBeUndefined();
+    expect(result.preparedReport).toMatchObject({ at: earlier, ageMs: 1000, clock: clockA, lastRefresh: coverage });
+    expect(result.preparedReport!.lastRefresh!.stampRev).toBeUndefined();
+    const plain = h.manager.report(["host_a"]).hosts.host_a;
+    expect(plain).toMatchObject({ at: later, ageMs: 0, clock: { skewMs: 200, worstMs: 200, trusted: true }, lastRefresh: coverage });
+    expect(plain.lastRefresh!.stampRev).toBeUndefined();
+    const next = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(next.lastRefresh).toMatchObject({ stampRev: 2, current: true });
+  });
+  it("increments revisions once for serial samples and preserves them on a failed stamp probe", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const first = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(first.lastRefresh).toMatchObject({ stampRev: 1, current: true });
+    for (const revision of [2, 3]) {
+      h.t.now += 1000; await h.manager.check(run.entry());
+      const stamp = h.manager.report(["host_a"]).hosts.host_a.at;
+      run.host.down = true;
+      const failed = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+      expect(failed.lastRefresh).toMatchObject({ status: "failed", stampAt: stamp, stampRev: revision, current: true });
+      expect(failed.at).toBe(stamp);
+      run.host.down = false;
+    }
+    h.t.now += 1000;
+    const next = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(next.lastRefresh).toMatchObject({ stampRev: 4, current: true, stampAt: h.t.now });
+  });
+  it("takes refresh coverage after the preceding sweep releases the lock", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); run.host.hold = held.wait;
+    const sweep = h.manager.runDue(); await settle(() => run.host.snapshots > 0);
+    const pending = h.manager.refresh("host_a", performance.now(), async fn => fn());
+    run.host.hold = undefined; run.host.rows = []; held.open(); await sweep;
+    expect(run.entry().phase).toBe("clean");
+    expect((await pending).lastRefresh).toMatchObject({ status: "complete", unchecked: [] });
+  });
+  it("does not label a rejected cached proof when recorded groups confirm the row", async () => {
+    const h = await harness(); const run = await h.start();
+    run.entry().proof = { ...run.host.proofs[0]!, uid: 123 };
+    run.entry().groups = [{ pgid: 100, origin: "launcher", leaderStart: run.host.proofs[0]!.leaderStart, startedAt: h.t.now + 1000, members: [] }];
+    run.host.proofs = [];
+    const result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const observation = result.observations.get(run.regId)!;
+    expect(observation).toMatchObject({ state: "present", members: 1 });
+    expect(observation.reason).not.toBe("cached-proof"); expect(observation.evidence).toBeUndefined();
+    expect(result.preparedReport!.candidates[0].members).toBe(1);
+    expect(result.preparedReport!.candidates[0].evidence).toBeUndefined();
+    expect(h.manager.report(["host_a"]).hosts.host_a.candidates[0].evidence).toBeUndefined();
+  });
   it("commits no stamp or verdict when a row is reclaimed during cwd classification", async () => {
     const h = await harness(); await h.manager.refresh("host_a", performance.now(), async callback => callback());
     const previous = h.manager.report(["host_a"]).hosts.host_a;
