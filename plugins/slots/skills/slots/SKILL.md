@@ -195,6 +195,9 @@ A queued model blocks new heavy grants on candidate machines while their device 
 
 `bb slots orphans --refresh [--host <id>] [--json]` probes now without changing registrations. The normal report can be old: `at` is the last complete trusted stamp, `ageMs` is its age, and `lastRefresh` reports incomplete coverage. Rows mark `source` as fresh or stored and include pending use and lease IDs.
 
+Manual refresh waits up to 20 seconds for the machine's probe lock and reports `sweep busy` if it cannot start. A scheduled sweep waits up to 45 seconds and skips the machine for that tick if it cannot acquire the lock. A round starts no new batch after five seconds; remaining work waits for a later tick. The duration of a round itself is not bounded: a slow host, audit, notification or save can extend it. The refresh RPC answers within 60 seconds. Registration never waits for the probe lock. If the machine's registry is full, the wrapper stops the run before execution with exit code 69. `lastRefresh.current` is false when a newer report stamp has superseded that refresh's coverage.
+
+
 A decision for an exclusive measurement window is a planned follow-up. Read `bb slots cpu` as a second signal.
 
 The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.

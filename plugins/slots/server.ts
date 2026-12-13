@@ -16,8 +16,8 @@ import { decidePresence, presenceHostContract, type Presence, type RawPresence }
 import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
-import { createOrphanManager, type HostApi } from "./orphan-manager.js";
-import type { OrphanMode } from "./orphans.js";
+import { createOrphanManager, type HostApi, type ProbeLock } from "./orphan-manager.js";
+import type { OrphanMode, OrphanReport } from "./orphans.js";
 import { realpath } from "node:fs/promises";
 import { registerCli } from "./cli.js";
 import { readCpuSample, type CpuReading } from "./cpu-sample.js";
@@ -46,6 +46,7 @@ export interface Runtime {
   presence?: (hostId: string) => Promise<RawPresence>;
   /** Process probe, signal and cleanup of one machine; default is this plugin's host entry on it. */
   orphanHost?: HostApi;
+  orphanProbeLock?: ProbeLock;
   orphanSleep?: (ms: number) => Promise<void>;
   /** One machine's Docker health probe; defaults to this plugin's host entry on that machine. */
   dockerProbe?: (hostId: string, input: { profile: string; prefix: string }, signal: AbortSignal) => Promise<DockerProbe>;
@@ -414,7 +415,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     snapshot: (hostId, input, signal) => hostClient().call("procSnapshot", input, { hostId, timeoutMs: 8000, signal }),
   };
   const orphans = createOrphanManager({
-    dir: store.dir, now: runtime.now, monotonic: runtime.monotonic, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
+    dir: store.dir, probeLock: runtime.orphanProbeLock, now: runtime.now, monotonic: runtime.monotonic, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
     mode: () => (native.orphanMode ?? "report") as OrphanMode,
     state: () => state, lookup, host: orphanHost,
     audit: event => store.audit(event), publish: () => bb.realtime.publish(SLOTS_CHANGED, { at: runtime.now() }),
@@ -575,10 +576,10 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       if (!initialized) {
         let timer: ReturnType<typeof setTimeout> | undefined, abort = () => {};
         const canceled = new Promise<boolean>(resolve => { abort = () => resolve(false); signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort(); });
-        const ready = await Promise.race([readiness.then(() => true), canceled, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, 30_000 - (runtime.monotonic() - entered))); })]);
+        const ready = await Promise.race([readiness.then(() => true), canceled, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, 10_000 - (runtime.monotonic() - entered))); })]);
         clearTimeout(timer); signal?.removeEventListener("abort", abort);
         if (signal?.aborted) return invalid("canceled");
-        if (!ready || runtime.monotonic() >= entered + 30_000) {
+        if (!ready || runtime.monotonic() >= entered + 10_000) {
           const ids = parsed.data.hostId ? [parsed.data.hostId] : [...new Set([localHostId || "unknown", ...Object.keys(settings.hosts)])];
           const hosts = Object.fromEntries(ids.map(id => [id, { at: 0, ageMs: null, probeMs: 0, registered: 0, overflow: 0,
             counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0,
@@ -593,9 +594,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       let results: Awaited<ReturnType<typeof orphans.refresh>>[];
       try { results = await Promise.all(ids.map(host => orphans.refresh(host, entered, callback => serial(async () => callback()), signal))); }
       catch (error) { return invalid(signal?.aborted ? "canceled" : String(error)); }
-      const overlay = new Map(results.flatMap(result => [...result.observations]));
-      const report = orphans.report(ids, overlay, new Map(ids.map((id, i) => [id, results[i]!])));
-      report.hosts = Object.fromEntries(ids.map(id => [id, report.hosts[id]!]));
+      const report: OrphanReport = { mode: (native.orphanMode ?? "report") as OrphanMode, hosts: Object.fromEntries(ids.map((id, i) => [id, results[i]!.preparedReport!])) };
       return { ok: true, data: report };
     }
     const result = await serial<Result<unknown>>(async () => {

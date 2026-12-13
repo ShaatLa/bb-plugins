@@ -2,8 +2,9 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { mkdtemp, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { orphanLines } from "./cli.js";
 import type { AuditEvent, State } from "./contract.js";
-import { createOrphanManager, type HostApi, type ManagerDeps } from "./orphan-manager.js";
+import { createOrphanManager, ProbeLock, type HostApi, type ManagerDeps } from "./orphan-manager.js";
 import { BACKOFF_MS, GRACE_MS, PROOF_MISSING_MAX, RUN_MAX, RUN_TTL_MS, nextDelay, type OrphanMode, type ProcRow, type Proof } from "./orphans.js";
 
 const T0 = Date.parse("2026-12-08T10:00:00Z");
@@ -32,9 +33,9 @@ function fakeHost() {
   return Object.assign(h, { api });
 }
 type Status = "live" | "archived" | "deleted" | "missing" | "error";
-async function harness(options: { mode?: OrphanMode; hosts?: string[] } = {}) {
+async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock?: ProbeLock } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
-  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, mono: undefined as number | undefined };
+  const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, auditHold: undefined as Promise<void> | undefined, auditHook: undefined as ((event: AuditEvent) => Promise<void>) | undefined, cwdHook: undefined as (() => Promise<{ storage?: string; env?: string }>) | undefined, warnHook: undefined as (() => void) | undefined, mono: undefined as number | undefined };
   const status = new Map<string, Status>([["thr_a", "live"], ["thr_b", "live"]]);
   const hosts = new Map<string, ReturnType<typeof fakeHost>>();
   for (const id of options.hosts ?? ["host_a"]) { const h = fakeHost(); h.now = () => t.now; hosts.set(id, h); }
@@ -42,10 +43,11 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[] } = {}) {
   const events: AuditEvent[] = [], notices: { threadId: string; text: string }[] = [];
   const lookupCalls: string[] = [];
   const deps = (): ManagerDeps => ({
-    dir, now: () => t.now, monotonic: () => t.mono ?? performance.now(), sleep: async ms => { t.now += ms; }, mode: () => t.mode, state: () => state as unknown as State,
+    dir, probeLock: options.probeLock, now: () => t.now, monotonic: () => t.mono ?? performance.now(), sleep: async ms => { t.now += ms; }, mode: () => t.mode, state: () => state as unknown as State,
     lookup: async id => { lookupCalls.push(id); if (t.lookupHold) await t.lookupHold; const s = status.get(id) ?? "missing"; if (s === "error") throw new Error("lookup failed"); return s === "missing" ? null : s === "archived" ? { archivedAt: 1 } : s === "deleted" ? { deletedAt: 1 } : {}; },
     host: { snapshot: (id, input, s) => hosts.get(id)!.api.snapshot(id, input, s) },
-    audit: async e => { events.push(e); }, notify: async (threadId, text) => { notices.push({ threadId, text }); }, publish: () => {}, warn: () => {},
+    cwdRoots: async () => t.cwdHook ? t.cwdHook() : {},
+    audit: async e => { events.push(e); if (t.auditHook) await t.auditHook(e); if (t.auditHold) await t.auditHold; }, notify: async (threadId, text) => { notices.push({ threadId, text }); }, publish: () => {}, warn: () => { t.warnHook?.(); },
   });
   const manager = createOrphanManager(deps());
   await manager.load();
@@ -69,6 +71,430 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[] } = {}) {
   return { t, status, hosts, state, events, notices, manager, start, end, advance, lookupCalls, dir, reload: async () => { const next = createOrphanManager(deps()); await next.load(); return next; } };
 }
 const stages = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter(e => e.type === "orphan").map(e => `${e.orphan!.stage}:${e.orphan!.result}`);
+
+describe("probe lock integration", () => {
+  it("commits no stamp or verdict when a row is reclaimed during cwd classification", async () => {
+    const h = await harness(); await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const previous = h.manager.report(["host_a"]).hosts.host_a;
+    const run = await h.start(); await h.end(run); h.t.now += MIN;
+    for (const row of run.host.rows) row.cwd = "/example/work";
+    const original = run.entry(), held = gate(); let entered = false;
+    h.t.cwdHook = async () => { entered = true; await held.wait; return { storage: "/example" }; };
+    const sweep = h.manager.runDue(); await settle(() => entered);
+    expect(original.proof).toBeUndefined();
+    original.expiresAt = h.t.now - RUN_TTL_MS; await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    held.open(); await sweep;
+    const after = h.manager.report(["host_a"]).hosts.host_a;
+    expect(after.at).toBe(previous.at); expect(after.lastRefresh?.current).toBe(true);
+    expect(original.lastVerdict).toBeUndefined(); expect(original.proof).toBeUndefined();
+    expect(h.events.filter(e => e.useId === run.useId && e.orphan?.stage === "check")).toHaveLength(0);
+  });
+  it("sets timeout status time and stamp age at finalization", async () => {
+    const h = await harness(); await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const stampAt = h.manager.report(["host_a"]).hosts.host_a.at;
+    h.t.now += 5_000; h.t.mono = 0; const held = gate(); let queued!: () => void;
+    const ready = new Promise<void>(resolve => { queued = resolve; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refresh = h.manager.refresh("host_a", 0, async callback => { queued(); await held.wait; callback(); });
+      await ready; h.t.now += 28_000; h.t.mono = 28_000; await vi.advanceTimersByTimeAsync(28_000);
+      const result = await refresh;
+      expect(result.lastRefresh.at).toBe(h.t.now);
+      expect(result.preparedReport?.lastRefresh?.at).toBe(h.t.now);
+      expect(result.preparedReport?.ageMs).toBe(h.t.now - stampAt);
+    } finally { held.open(); vi.useRealTimers(); }
+  });
+  it("commits no stamp or evidence when a row is reclaimed during thread lookup", async () => {
+    const h = await harness(); await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const previous = h.manager.report(["host_a"]).hosts.host_a;
+    const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const original = run.entry(), held = gate(); h.t.lookupHold = held.wait;
+    const sweep = h.manager.runDue(); await settle(() => h.lookupCalls.length > 0);
+    expect(original.proof).toBeUndefined();
+    original.expiresAt = h.t.now - RUN_TTL_MS; await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    expect(h.manager.find(run.regId)).toBeUndefined(); held.open(); await sweep;
+    const after = h.manager.report(["host_a"]).hosts.host_a;
+    expect(after.at).toBe(previous.at); expect(after.lastRefresh?.current).toBe(true);
+    expect(original.lastVerdict).toBeUndefined(); expect(original.proof).toBeUndefined();
+    expect(h.events.filter(e => e.useId === run.useId && e.orphan?.stage === "check")).toHaveLength(0);
+  });
+  it("keeps unstarted tail rows due when a batch times out after the round limit", async () => {
+    const h = await harness(); const runs = [];
+    for (let n = 0; n < 4; n++) runs.push(await h.start({ threadId: `thread-${n}`, pgid: 100 + n * 10, launcher: 50 + n }));
+    for (const run of runs) await h.end(run);
+    h.t.now += MIN; h.t.mono = 0; const due = runs[3]!.entry().nextCheckAt;
+    const held = gate(); runs[0]!.host.hold = held.wait;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const sweep = h.manager.runDue();
+      for (let n = 0; n < 200 && runs[0]!.host.snapshots < 3; n++) await new Promise(resolve => setImmediate(resolve));
+      expect(runs[0]!.host.snapshots).toBe(3);
+      h.t.mono = 8_000; await vi.advanceTimersByTimeAsync(8_000); await sweep;
+      expect(runs[3]!.entry().checks).toBe(0); expect(runs[3]!.entry().nextCheckAt).toBe(due);
+    } finally { held.open(); vi.useRealTimers(); }
+  });
+  it("keeps nested joined results and published refresh status read-only", async () => {
+    const h = await harness(); const first = await h.start(); const second = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    const original = first.host.api.snapshot;
+    first.host.api.snapshot = async (id, input, signal) => { if (input.regIds.includes(second.regId)) throw new Error("unavailable"); return original(id, input, signal); };
+    const held = gate(); let queued = false;
+    const publish = async (callback: () => void) => { queued = true; await held.wait; callback(); };
+    const one = h.manager.refresh("host_a", performance.now(), publish); await settle(() => queued);
+    const two = h.manager.refresh("host_a", performance.now(), publish); held.open();
+    const result = await one; expect(await two).toBe(result);
+    expect(result.lastRefresh.uncheckedRows?.[0]?.regId).toBe(second.regId);
+    expect(() => result.observations.set("injected", result.observations.get(first.regId)!)).toThrow();
+    expect(() => result.observations.forEach((_value, _key, map) => map.clear())).toThrow();
+    expect(() => (result.observations.valueOf() as Map<string, unknown>).clear()).toThrow();
+    expect(Reflect.set(result.observations.get(first.regId)!.entry, "reason", "changed")).toBe(false);
+    expect(Reflect.set(result.entries[0]!, "reason", "changed")).toBe(false);
+    expect(Reflect.set(result.preparedReport!, "registered", 0)).toBe(false);
+    expect(Reflect.set(result.lastRefresh.uncheckedRows![0]!, "reason", "changed")).toBe(false);
+    expect((await two).observations.has("injected")).toBe(false);
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.uncheckedRows?.[0]?.reason).not.toBe("changed");
+  });
+  it("does not prepare a timeout after late delivery of a stalled probe timer", async () => {
+    const h = await harness(); await h.start(); h.t.mono = 0;
+    const host = h.hosts.get("host_a")!, held = gate(); host.hold = held.wait;
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refresh = h.manager.refresh("host_a", 0, async () => new Promise<void>(() => {}));
+      await vi.advanceTimersByTimeAsync(0); expect(host.snapshots).toBe(1);
+      let clones = 0, sorts = 0; const originalClone = globalThis.structuredClone, originalSort = Array.prototype.sort;
+      const clone = vi.spyOn(globalThis, "structuredClone").mockImplementation(((...args: Parameters<typeof structuredClone>) => { clones++; return originalClone(...args); }) as typeof structuredClone);
+      const sort = vi.spyOn(Array.prototype, "sort").mockImplementation(function (this: unknown[], compare?: (a: unknown, b: unknown) => number) { if (new Error().stack?.includes("orphan-manager.ts")) sorts++; return originalSort.call(this, compare); });
+      h.t.mono = 30_000; await vi.advanceTimersByTimeAsync(30_000);
+      const result = await refresh;
+      expect(result.preparedReport?.registered).toBe(1); expect(clones).toBe(0); expect(sorts).toBe(0);
+      clone.mockRestore(); sort.mockRestore(); held.open();
+    } finally { held.open(); vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+  it("rejects an expired manual waiter at handoff before its timeout callback", async () => {
+    let clock = 0; const performanceClock = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const lock = new ProbeLock(), h = await harness({ probeLock: lock }); h.t.mono = 0;
+    const release = lock.tryAcquire("host_a")!;
+    try {
+      const refresh = h.manager.refresh("host_a", 0, async callback => callback());
+      clock = 20_001; h.t.mono = clock; release();
+      const result = await refresh;
+      expect(result.reason).toBe("sweep-busy"); expect(h.hosts.get("host_a")!.snapshots).toBe(0);
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+    } finally { release(); performanceClock.mockRestore(); }
+  });
+  it("skips an expired sweep waiter at handoff before its timeout callback", async () => {
+    let clock = 0; const performanceClock = vi.spyOn(performance, "now").mockImplementation(() => clock);
+    const lock = new ProbeLock(), h = await harness({ probeLock: lock });
+    const run = await h.start(); await h.end(run); h.t.now += MIN; h.t.mono = 0;
+    const before = structuredClone(run.entry()), release = lock.tryAcquire("host_a")!;
+    try {
+      const sweep = h.manager.runDue(); clock = 45_001; h.t.mono = clock; release(); await sweep;
+      expect(run.entry()).toEqual(before); expect(run.host.snapshots).toBe(0);
+    } finally { release(); performanceClock.mockRestore(); }
+  });
+  it("rejects an empty stamp when the budget expires between probe return and its caller", async () => {
+    const h = await harness(); h.t.mono = 0; const host = h.hosts.get("host_a")!, original = host.api.snapshot;
+    host.api.snapshot = async (id, input, signal) => {
+      const snap = await original(id, input, signal); const states = snap.proofStates;
+      Object.defineProperty(snap, "proofStates", { get() { h.t.mono = 25_000; return states; } });
+      return snap;
+    };
+    const result = await h.manager.refresh("host_a", 0, async callback => callback());
+    expect(result).toMatchObject({ good: false, at: 0, reason: "probe-timeout", lastRefresh: { status: "failed" } });
+  });
+  it("keeps a registration in the prepared timeout when cutoff timers arrive late", async () => {
+    const h = await harness(); await h.start(); h.t.mono = 0;
+    const held = gate(); let queued!: () => void; const ready = new Promise<void>(resolve => { queued = resolve; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refreshing = h.manager.refresh("host_a", 0, async callback => { queued(); await held.wait; callback(); });
+      await ready; h.t.mono = 10_000; const added = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+      let clones = 0, sorts = 0;
+      const originalClone = globalThis.structuredClone, originalSort = Array.prototype.sort;
+      const clone = vi.spyOn(globalThis, "structuredClone").mockImplementation(((...args: Parameters<typeof structuredClone>) => { clones++; return originalClone(...args); }) as typeof structuredClone);
+      const sort = vi.spyOn(Array.prototype, "sort").mockImplementation(function (this: unknown[], compare?: (a: unknown, b: unknown) => number) { if (new Error().stack?.includes("orphan-manager.ts")) sorts++; return originalSort.call(this, compare); });
+      h.t.mono = 30_000; await vi.advanceTimersByTimeAsync(30_000);
+      const result = await refreshing;
+      expect(result.preparedReport?.registered).toBe(2);
+      expect(result.lastRefresh.unchecked).toContain(added.regId);
+      expect(clones).toBe(0); expect(sorts).toBe(0);
+      clone.mockRestore(); sort.mockRestore(); held.open(); await Promise.resolve();
+    } finally { held.open(); vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+  it("does not notify a row reclaimed while its check audit is held", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); let inAudit = false;
+    h.t.auditHook = async event => { if (event.orphan?.stage === "check") { inAudit = true; await held.wait; } };
+    const sweep = h.manager.runDue(); await settle(() => inAudit);
+    run.entry().expiresAt = h.t.now - RUN_TTL_MS; await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    expect(h.manager.find(run.regId)).toBeUndefined(); held.open(); await sweep;
+    expect(h.notices).toHaveLength(0);
+  });
+  it("skips a queued sweep when reporting is disabled during a manual refresh", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); run.host.hold = held.wait;
+    const refresh = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await settle(() => run.host.snapshots === 1);
+    const before = structuredClone(run.entry()), events = h.events.length;
+    const sweep = h.manager.runDue(); h.t.mode = "off"; held.open(); await refresh; await sweep;
+    expect(run.entry()).toEqual(before); expect(h.events).toHaveLength(events); expect(h.notices).toHaveLength(0);
+  });
+  it("serves a queued sweep before the next manual refresh", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const probeHeld = gate(), auditHeld = gate(); run.host.hold = probeHeld.wait; h.t.auditHold = auditHeld.wait;
+    const first = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await settle(() => run.host.snapshots === 1);
+    const sweep = h.manager.runDue(); run.host.hold = undefined; probeHeld.open(); await first;
+    await settle(() => h.events.some(e => e.orphan?.stage === "check"));
+    const count = run.host.snapshots;
+    const second = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await Promise.resolve(); await Promise.resolve(); expect(run.host.snapshots).toBe(count);
+    h.t.auditHold = undefined; auditHeld.open(); await sweep;
+    expect((await second).good).toBe(true); expect(run.host.snapshots).toBeGreaterThan(count);
+  });
+  it("keeps the previous stamp and refresh status together until publication", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!;
+    await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const previous = h.manager.report(["host_a"]).hosts.host_a;
+    h.t.now += 1000; const held = gate(); host.hold = held.wait;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await settle(() => host.snapshots === 2);
+    const during = h.manager.report(["host_a"]).hosts.host_a;
+    expect(during.at).toBe(previous.at); expect(during.lastRefresh).toEqual(previous.lastRefresh);
+    held.open(); await refreshing;
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
+  });
+  it("drops an observed row reclaimed before publication and marks registration-changed", async () => {
+    const h = await harness(); const run = await h.start(); const held = gate(); let queued = false;
+    const refresh = h.manager.refresh("host_a", performance.now(), async callback => { queued = true; await held.wait; callback(); });
+    await settle(() => queued);
+    run.entry().expiresAt = h.t.now - RUN_TTL_MS;
+    await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 }); held.open();
+    const result = await refresh;
+    expect(result.observations.has(run.regId)).toBe(false);
+    expect(result.uncheckedReasons[run.regId]).toBe("registration-changed");
+    expect(result.lastRefresh.status).toBe("partial");
+  });
+  it("keeps a refresh behind every batch in one sweep round", async () => {
+    const h = await harness(); const runs = [];
+    for (let n = 0; n < 4; n++) runs.push(await h.start({ threadId: `thread-${n}`, pgid: 100 + n * 10, launcher: 50 + n }));
+    for (const run of runs) await h.end(run);
+    h.t.now += MIN; h.t.mono = 0;
+    const held = gate(); h.t.auditHold = held.wait;
+    const sweep = h.manager.runDue(); await settle(() => h.events.filter(e => e.orphan?.stage === "check").length === 3);
+    const refresh = h.manager.refresh("host_a", 0, async callback => callback());
+    await Promise.resolve(); expect(runs[0]!.host.requests).toHaveLength(3);
+    h.t.auditHold = undefined; held.open(); await sweep; await refresh;
+    const requests = runs[0]!.host.requests;
+    expect(requests.slice(0, 4).map(request => request.regIds.length)).toEqual([1, 1, 1, 1]);
+    expect(requests[4]!.regIds).toEqual([]);
+  });
+  it("accepts registration and scheduling writes while a sweep waits for a manual refresh", async () => {
+    const h = await harness(); const first = await h.start();
+    const held = gate(); first.host.hold = held.wait;
+    const refresh = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await settle(() => first.host.snapshots === 1);
+    const second = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    await h.end(first); await h.manager.threadEnded(first.entry().threadId);
+    expect(first.entry().endedAt).toBeDefined(); expect(h.manager.find(second.regId)).toBeDefined();
+    h.t.now += MIN; const scheduled = h.manager.runDue();
+    await Promise.resolve(); await Promise.resolve();
+    expect(first.entry().checks).toBe(0); expect(first.host.snapshots).toBe(1);
+    expect(stages(h)).not.toContain("check:live-thread");
+    held.open(); await refresh; await scheduled;
+    expect(first.entry().checks).toBe(1);
+  });
+  it("freezes failed refresh age from the preceding round even if a later round stamps again", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); h.t.auditHold = held.wait;
+    const round = h.manager.runDue(); await settle(() => h.events.some(e => e.orphan?.stage === "check"));
+    const stampedAt = h.t.now;
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    h.t.now += 1000; run.host.down = true; h.t.auditHold = undefined; held.open(); await round;
+    const result = await refreshing;
+    expect(result).toMatchObject({ good: false, stamp: { at: stampedAt } });
+    expect(result.preparedReport).toMatchObject({ at: stampedAt, ageMs: 1000 });
+    h.t.now += 1000; run.host.down = false; run.entry().nextCheckAt = h.t.now; await h.manager.runDue();
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
+    expect(result.preparedReport).toMatchObject({ at: stampedAt, ageMs: 1000 });
+  });
+  it("runs cleanup for a machine with no due checks", async () => {
+    const h = await harness(); const run = await h.start();
+    run.entry().expiresAt = h.t.now - 1; run.entry().nextCheckAt = null;
+    await h.manager.runDue();
+    expect(run.entry().phase).toBe("expired");
+    expect(stages(h)).toContain("expired:evidence-expired");
+    expect(run.host.snapshots).toBe(0);
+  });
+  it("does not write a sweep verdict or stamp for a row reclaimed during its probe", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const held = gate(); run.host.hold = held.wait;
+    const sweep = h.manager.runDue(); await settle(() => run.host.snapshots === 1);
+    run.entry().expiresAt = h.t.now - RUN_TTL_MS;
+    await h.start({ threadId: "thr_b" });
+    expect(h.manager.find(run.regId)).toBeUndefined();
+    held.open(); await sweep;
+    expect(h.events.filter(e => e.useId === run.useId && e.orphan?.stage === "check")).toHaveLength(0);
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(0);
+  });
+  it("keeps acquisition-relative probe and commit cutoffs after cold readiness and contention", async () => {
+    const lock = new ProbeLock(), h = await harness({ probeLock: lock }); const run = await h.start();
+    const lockRelease = lock.tryAcquire("host_a")!, hostHeld = gate(), publishHeld = gate();
+    const original = run.host.api.snapshot; let publishStarted!: () => void;
+    const queued = new Promise<void>(resolve => { publishStarted = resolve; });
+    run.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length) await hostHeld.wait; return original(id, input, signal); };
+    h.t.mono = 9_000; vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refresh = h.manager.refresh("host_a", 0, async callback => { publishStarted(); await publishHeld.wait; callback(); });
+      h.t.mono = 28_000; await vi.advanceTimersByTimeAsync(19_000); lockRelease();
+      await vi.advanceTimersByTimeAsync(0);
+      h.t.mono = 36_000; await vi.advanceTimersByTimeAsync(8_000); await queued;
+      h.t.mono = 53_000; await vi.advanceTimersByTimeAsync(17_000);
+      h.t.mono = 55_999; await vi.advanceTimersByTimeAsync(2_999);
+      h.t.mono = 56_000; await vi.advanceTimersByTimeAsync(1);
+      const result = await refresh;
+      expect(result).toMatchObject({ good: false, reason: "publish-timeout" });
+      expect(result.preparedReport?.registered).toBe(1);
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+      publishHeld.open(); hostHeld.open(); await Promise.resolve();
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+    } finally { lockRelease(); hostHeld.open(); publishHeld.open(); vi.useRealTimers(); }
+  });
+  it("returns a prepared timeout without collection or sorting after the probe cutoff", async () => {
+    const h = await harness(); await h.start(); h.t.mono = 0;
+    const held = gate(); let queued!: () => void;
+    const queuedPromise = new Promise<void>(resolve => { queued = resolve; });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const refresh = h.manager.refresh("host_a", 0, async callback => { queued(); await held.wait; callback(); });
+      await queuedPromise;
+      h.t.mono = 25_000; await vi.advanceTimersByTimeAsync(25_000);
+      let clones = 0, sorts = 0;
+      const originalClone = globalThis.structuredClone, originalSort = Array.prototype.sort;
+      const clone = vi.spyOn(globalThis, "structuredClone").mockImplementation(((...args: Parameters<typeof structuredClone>) => { clones++; return originalClone(...args); }) as typeof structuredClone);
+      const sort = vi.spyOn(Array.prototype, "sort").mockImplementation(function (this: unknown[], compare?: (a: unknown, b: unknown) => number) {
+        if (new Error().stack?.includes("orphan-manager.ts")) sorts++;
+        return originalSort.call(this, compare);
+      });
+      h.t.mono = 28_000; await vi.advanceTimersByTimeAsync(3000);
+      const result = await refresh;
+      expect(result).toMatchObject({ good: false, reason: "publish-timeout" });
+      expect(result.preparedReport?.registered).toBe(1);
+      expect(clones).toBe(0); expect(sorts).toBe(0);
+      clone.mockRestore(); sort.mockRestore(); held.open(); await Promise.resolve();
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
+    } finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+  it("skips a contended sweep after 45 seconds before any mutation", async () => {
+    const lock = new ProbeLock(), h = await harness({ probeLock: lock });
+    const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const stale = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 }); stale.entry().expiresAt = h.t.now - 1;
+    const release = lock.tryAcquire("host_a")!;
+    const before = structuredClone(run.entry()), staleBefore = structuredClone(stale.entry()), events = h.events.length;
+    const previous = h.manager.report(["host_a"]).hosts.host_a;
+    vi.useFakeTimers();
+    try {
+      const sweep = h.manager.runDue(); await vi.advanceTimersByTimeAsync(44_999);
+      expect(run.entry()).toEqual(before);
+      await vi.advanceTimersByTimeAsync(1); await sweep;
+      expect(run.entry()).toEqual(before); expect(stale.entry()).toEqual(staleBefore); expect(h.events).toHaveLength(events);
+      expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(previous.at);
+      expect(run.host.snapshots).toBe(0);
+    } finally { release(); vi.useRealTimers(); }
+    await h.manager.runDue(); expect(run.entry().checks).toBe(1); expect(stale.entry().phase).toBe("expired");
+  });
+  it("holds the round lock until a live sibling settles after another task rejects", async () => {
+    const h = await harness(); const first = await h.start(); const second = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
+    await h.end(first); await h.end(second); h.t.now += MIN;
+    const held = gate(); let siblingWaiting = false;
+    h.t.auditHook = async event => {
+      if (event.useId === first.useId) throw new Error("audit failed");
+      if (event.useId === second.useId) { siblingWaiting = true; await held.wait; }
+    };
+    h.t.warnHook = () => { throw new Error("warning failed"); };
+    const round = h.manager.runDue(); await settle(() => siblingWaiting);
+    const before = first.host.snapshots;
+    const refresh = h.manager.refresh("host_a", performance.now(), async callback => callback());
+    await Promise.resolve(); await Promise.resolve();
+    expect(first.host.snapshots).toBe(before);
+    h.t.auditHook = undefined; h.t.warnHook = undefined; held.open(); await round;
+    expect((await refresh).good).toBe(true); expect(first.host.snapshots).toBeGreaterThan(before);
+  });
+  it("starts no new sweep batch after five seconds while completing the held batch", async () => {
+    const h = await harness(); const runs = [];
+    for (let n = 0; n < 4; n++) runs.push(await h.start({ threadId: `thread-${n}`, pgid: 100 + n * 10, launcher: 50 + n }));
+    for (const run of runs) await h.end(run);
+    h.t.now += MIN; h.t.mono = 0;
+    const held = gate(); h.t.auditHold = held.wait;
+    const scheduled = h.manager.runDue(); await settle(() => h.events.filter(e => e.orphan?.stage === "check").length === 3);
+    h.t.mono = 6000; h.t.auditHold = undefined; held.open(); await scheduled;
+    expect(runs.slice(0, 3).map(run => run.entry().checks)).toEqual([1, 1, 1]);
+    expect(runs[3]!.entry().checks).toBe(0);
+    expect(runs[3]!.entry().nextCheckAt).toBe(h.t.now);
+  });
+  it("releases the probe lock after a publication error", async () => {
+    const h = await harness();
+    await expect(h.manager.refresh("host_a", performance.now(), async () => { throw new Error("dispatcher failed"); })).rejects.toThrow("dispatcher failed");
+    const next = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(next.good).toBe(true);
+  });
+  it("rejects an empty host stamp that returns after the probe cutoff", async () => {
+    const h = await harness(); const host = h.hosts.get("host_a")!, held = gate(); host.hold = held.wait; h.t.mono = 0;
+    const refresh = h.manager.refresh("host_a", 0, async callback => callback());
+    await settle(() => host.snapshots === 1); h.t.mono = 26_000; held.open();
+    const result = await refresh;
+    expect(result).toMatchObject({ good: false, at: 0, reason: "probe-timeout", lastRefresh: { status: "failed", unchecked: [] } });
+  });
+  it.each([0, -1000])("marks a prior refresh stale when the next stamp changes by %d ms", async offset => {
+    const h = await harness(); const run = await h.start(); const original = run.host.api.snapshot;
+    run.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length) throw new Error("row unavailable"); return original(id, input, signal); };
+    const result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.lastRefresh.status).toBe("partial");
+    const priorStamp = result.at;
+    run.host.api.snapshot = original; h.t.now += offset; run.entry().nextCheckAt = h.t.now;
+    await h.manager.runDue();
+    const report = h.manager.report(["host_a"]);
+    expect(report.hosts.host_a.at).toBe(priorStamp + offset);
+    expect(report.hosts.host_a.lastRefresh?.current).toBe(false);
+    expect(orphanLines(report).join("\n")).toContain("last refresh older than the report");
+  });
+  it("shows cached proof provenance on a pending fresh observation", async () => {
+    const h = await harness(); const run = await h.start();
+    run.entry().proof = run.host.proofs[0]; run.host.proofs = [];
+    const result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    const report = h.manager.report(["host_a"], result.observations, new Map([["host_a", result]]));
+    expect(report.hosts.host_a.candidates[0]).toMatchObject({ reason: "observed-now", storedReason: "registered", evidence: "cached-proof" });
+    expect(orphanLines(report).join("\n")).toContain("(cached proof)");
+  });
+  it("registers at full capacity while a refresh holds the lock by reclaiming retained-ended evidence", async () => {
+    const h = await harness(); const first = await h.start();
+    const held = gate(); first.host.hold = held.wait;
+    const abort = new AbortController();
+    const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback(), abort.signal);
+    await settle(() => first.host.snapshots === 1);
+    const entry = first.entry(); entry.phase = "bound"; entry.proof = first.host.proofs[0]; entry.expiresAt = h.t.now - RUN_TTL_MS;
+    for (let n = 1; n < RUN_MAX; n++) h.manager.entries.push({ ...structuredClone(entry), regId: `live-${n}`, useId: `use-live-${n}`, phase: "issued", proof: undefined, expiresAt: h.t.now + RUN_TTL_MS });
+    const next = await h.start({ threadId: "thr_b" });
+    expect(h.manager.find(first.regId)).toBeUndefined();
+    expect(h.manager.find(next.regId)?.phase).toBe("issued");
+    expect(stages(h)).toContain("expired:evidence-expired");
+    abort.abort(); await expect(refreshing).rejects.toThrow("canceled"); held.open();
+  });
+  it("returns sweep-busy after a manual wait without writing, then releases the round", async () => {
+    const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
+    const hold = gate(); h.t.auditHold = hold.wait;
+    const round = h.manager.runDue(); await settle(() => h.events.some(e => e.orphan?.stage === "check"));
+    const before = h.manager.report(["host_a"]).hosts.host_a;
+    vi.useFakeTimers();
+    try {
+      const refresh = h.manager.refresh("host_a", performance.now(), async callback => callback());
+      await vi.advanceTimersByTimeAsync(20_001);
+      const result = await refresh;
+      expect(result).toMatchObject({ good: false, reason: "sweep-busy" });
+      expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toEqual(before.lastRefresh);
+      expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(before.at);
+    } finally { vi.useRealTimers(); h.t.auditHold = undefined; hold.open(); await round; }
+  });
+});
 
 describe("schedule", () => {
   it("backs off 1, 2, 4, 8, 16, 32 then 60 minutes", () => {
@@ -154,6 +580,10 @@ describe("report only", () => {
   it("caps the registry per host, counts the overflow and keeps later registrations out of cleanup", async () => {
     const h = await harness();
     for (let i = 0; i < RUN_MAX; i++) h.manager.entries.push({ regId: `reg-${String(i).padStart(24, "0")}`, hostId: "host_a", threadId: "thr_a", useId: `u${i}`, leaseId: "l", issuedAt: T0, expiresAt: T0 + RUN_TTL_MS, phase: "issued", groups: [], nextCheckAt: null, reason: "registered", checks: 0 });
+    for (const [index, phase] of [[0, "expired"], [1, "unbound"]] as const) {
+      const entry = h.manager.entries[index]!; entry.phase = phase;
+      entry.groups = [{ pgid: index + 10, origin: "launcher", leaderStart: null, startedAt: T0, members: [] }];
+    }
     h.state.leases.push({ id: "lease-1", hostId: "host_a", grantedAt: T0, estMs: MIN, uses: [{ id: "use-1", threadId: "thr_a", expiresAt: T0 + MIN }] });
     expect(await h.manager.register("thr_a", "use-1")).toEqual({ regId: null, reason: "registry-full" });
     expect(h.manager.report(["host_a"]).hosts.host_a.overflow).toBe(1);
@@ -343,7 +773,7 @@ describe("review fixes", () => {
   });
   it("audits the entries that expired when a new registration prunes them", async () => {
     const h = await harness(); const old = await h.start(); await h.end(old);
-    h.t.now += RUN_TTL_MS + MIN;
+    h.t.now += 2 * RUN_TTL_MS + MIN;
     await h.start({ threadId: "thr_b" });
     expect(stages(h).filter(s => s.startsWith("expired"))).toEqual(["expired:evidence-expired"]);
     expect(h.events.find(e => e.orphan?.stage === "expired")?.useId).toBe(old.useId);
@@ -572,7 +1002,7 @@ describe("on-demand orphan observations", () => {
   });
   it("sorts verdicts before the cap and uses registration time for pending rows", async () => {
     const h = await harness(); const run = await h.start(); await h.end(run);
-    const live = (await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations;
+    const live = new Map((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations);
     const original = run.entry();
     for (let n = 0; n < 120; n++) h.manager.entries.push({ ...structuredClone(original), regId: `reg-unknown-${n}`, phase: "unbound", lastVerdict: "unknown", issuedAt: h.t.now + n, lastAt: h.t.now + n });
     for (let n = 0; n < 100; n++) { const regId = `reg-active-${n}`; const entry = { ...structuredClone(original), regId, phase: "issued" as const, lastVerdict: "active" as const, issuedAt: h.t.now + n + 100 }; h.manager.entries.push(entry); live.set(regId, { regId, useId: original.useId, leaseId: original.leaseId, threadId: original.threadId, entry, at: h.t.now + n + 100, state: "present", groups: 1, members: 1, verdict: "active", verdictReason: "use-active", launcherGone: false }); }
@@ -674,7 +1104,7 @@ describe("on-demand orphan observations", () => {
     run.host.api.snapshot = async (id, input, signal) => { if (!input.regIds.length) { entered = true; await held.wait; } return original(id, input, signal); };
     const refreshing = h.manager.refresh("host_a", 0, async fn => fn()); await settle(() => entered);
     h.t.mono = 26_000; held.open(); const result = await refreshing;
-    expect(result.lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
+    expect(result.lastRefresh).toMatchObject({ status: "failed", reason: "probe-timeout" });
     expect(result.at).toBe(0);
     expect(run.host.requests.filter(request => request.regIds.length)).toHaveLength(0);
   });
@@ -704,7 +1134,7 @@ describe("on-demand orphan observations", () => {
     const h = await harness(); const run = await h.start(); await h.end(run);
     const hold = gate(); run.host.hold = hold.wait;
     const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => run.host.snapshots === 1);
-    run.entry().expiresAt = h.t.now - RUN_TTL_MS - 1; await h.manager.runDue();
+    run.entry().expiresAt = h.t.now - RUN_TTL_MS - 1; await h.start({ threadId: "thr_b" });
     expect(h.manager.find(run.regId)).toBeUndefined(); hold.open();
     const result = await refreshing;
     expect(result.observations.has(run.regId)).toBe(false);
@@ -714,7 +1144,7 @@ describe("on-demand orphan observations", () => {
     const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
     const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => host.snapshots === 1);
     const run = await h.start(); await h.end(run); run.entry().expiresAt = h.t.now - RUN_TTL_MS - 1;
-    await h.manager.runDue(); expect(h.manager.find(run.regId)).toBeUndefined(); hold.open();
+    await h.start({ threadId: "thr_b" }); expect(h.manager.find(run.regId)).toBeUndefined(); hold.open();
     expect((await refreshing).lastRefresh).toMatchObject({ status: "partial", unchecked: [run.regId] });
   });
   it("marks a registration added after the last pass unchecked", async () => {
@@ -759,7 +1189,7 @@ describe("on-demand orphan observations", () => {
     const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
     const hold = gate(); run.host.hold = hold.wait;
     const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => run.host.snapshots === 1);
-    const scheduled = h.manager.runDue(); await settle(() => run.host.snapshots === 2);
+    const scheduled = h.manager.runDue();
     hold.open(); await Promise.all([refreshing, scheduled]);
     expect(run.entry().checks).toBe(1);
   });
@@ -768,9 +1198,10 @@ describe("on-demand orphan observations", () => {
     const hold = gate(), original = run.host.api.snapshot; let rows = 0;
     run.host.api.snapshot = async (id, input, signal) => { if (input.regIds.length && ++rows === 1) await hold.wait; return original(id, input, signal); };
     const refreshing = h.manager.refresh("host_a", performance.now(), async callback => callback()); await settle(() => rows === 1);
-    h.t.now += 1000; await h.manager.runDue(); expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
-    hold.open(); const result = await refreshing;
-    expect(h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a.at).toBe(h.t.now);
+    h.t.now += 1000; const scheduled = h.manager.runDue();
+    hold.open(); const result = await refreshing; await scheduled;
+    expect(h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a.at).toBe(h.t.now - 1000);
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.current).toBe(false);
   });
   it("discards a stamp reply after its deadline", async () => {
     const h = await harness(); const host = h.hosts.get("host_a")!, hold = gate(); host.hold = hold.wait;
@@ -829,11 +1260,12 @@ describe("on-demand orphan observations", () => {
     const h = await harness(); const run = await h.start(); await h.end(run); h.t.now += MIN;
     const held = gate(); let queued = false;
     const refreshing = h.manager.refresh("host_a", performance.now(), async fn => { queued = true; await held.wait; fn(); });
-    await settle(() => queued); h.t.now += 1000; await h.manager.runDue();
-    held.open(); const result = await refreshing;
+    await settle(() => queued); h.t.now += 1000; const scheduled = h.manager.runDue();
+    held.open(); const result = await refreshing; await scheduled;
     const returned = h.manager.report(["host_a"], result.observations, new Map([["host_a", result]])).hosts.host_a;
-    expect(returned.at).toBe(h.t.now);
-    expect(returned.at).toBe(h.manager.report(["host_a"]).hosts.host_a.at);
+    expect(returned.at).toBe(h.t.now - 1000);
+    expect(h.manager.report(["host_a"]).hosts.host_a.at).toBe(h.t.now);
+    expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh?.current).toBe(false);
   });
   it("does not publish if finalization itself crosses the monotonic deadline", async () => {
     const h = await harness(); const run = await h.start(); const held = gate(); let queued = false; h.t.mono = 0;

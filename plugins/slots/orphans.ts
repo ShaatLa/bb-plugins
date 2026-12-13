@@ -186,10 +186,10 @@ export function useActive(entry: Pick<RunEntry, "useId" | "leaseId">, state: { l
 export interface ReportRow {
   regId: string; threadId: string; useId: string; leaseId?: string; phase: RunPhase; verdict: string; reason: string;
   issuedAt?: number; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; confidence: "confirmed" | "candidate"; since?: number; nextCheckAt: number | null; lastAt?: number;
-  source?: "fresh" | "stored"; storedReason?: string; state?: "present" | "gone" | "unknown"; verdictReason?: string; launcherGone?: boolean;
+  source?: "fresh" | "stored"; evidence?: "cached-proof"; storedReason?: string; state?: "present" | "gone" | "unknown"; verdictReason?: string; launcherGone?: boolean;
 }
-export interface FreshObservation { regId: string; threadId: string; useId: string; leaseId: string; entry: RunEntry; at: number; state: "present" | "gone" | "unknown"; reason?: string; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; verdict: Verdict; verdictReason: string; launcherGone: boolean }
-export interface LastRefresh { at: number; status: "complete" | "partial" | "failed"; unchecked: string[]; uncheckedRows?: Array<{ regId: string; useId: string; leaseId: string; thread: string; reason: string }>; reason?: string }
+export interface FreshObservation { evidence?: "cached-proof"; regId: string; threadId: string; useId: string; leaseId: string; entry: RunEntry; at: number; state: "present" | "gone" | "unknown"; reason?: string; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; verdict: Verdict; verdictReason: string; launcherGone: boolean }
+export interface LastRefresh { stampAt?: number; stampRev?: number; current?: boolean; at: number; status: "complete" | "partial" | "failed"; unchecked: string[]; uncheckedRows?: Array<{ regId: string; useId: string; leaseId: string; thread: string; reason: string }>; reason?: string }
 export interface HostReport {
   at: number; ageMs?: number | null; probeMs: number; registered: number; overflow: number;
   /** Exclusive: clean, unknown, live, waitLauncher, wouldStop, expired and pending add up to `registered`; `checked` counts runs checked at least once. */
@@ -201,6 +201,26 @@ export interface HostReport {
   candidates: ReportRow[]; skipped: number;
 }
 export interface OrphanReport { mode: OrphanMode; hosts: Record<string, HostReport> }
+
+/** Reclaim space for a registration without changing the phase of any retained row. */
+export function reclaim(registry: Registry, hostId: string, now: number): { expired: RunEntry[] } {
+  const expired: RunEntry[] = [];
+  registry.entries = registry.entries.filter(e => {
+    if (e.hostId !== hostId) return true;
+    const oldClean = e.phase === "clean" && now - (e.lastAt ?? e.issuedAt) > DAY;
+    if (!oldClean && now < e.expiresAt + RUN_TTL_MS) return true;
+    if (e.phase !== "clean" && e.phase !== "expired") expired.push(e);
+    return false;
+  });
+  const hostEntries = registry.entries.filter(e => e.hostId === hostId);
+  if (hostEntries.length >= RUN_MAX) {
+    const removable = hostEntries.filter(e => e.phase === "clean" || (e.phase !== "issued" && e.phase !== "bound" && !e.proof && !e.groups.length))
+      .sort((a, b) => a.issuedAt - b.issuedAt);
+    const removed = new Set(removable.slice(0, hostEntries.length - RUN_MAX + 1));
+    registry.entries = registry.entries.filter(e => !removed.has(e));
+  }
+  return { expired };
+}
 
 /** Registry upkeep: expired evidence leaves a one-time report; clean entries go after a day. */
 export function prune(registry: Registry, now: number): { expired: RunEntry[] } {

@@ -15,6 +15,7 @@ import { failureRecord } from "./cpu-series.js";
 import type { RawPresence } from "./presence.js";
 import { registerCli, renderResult } from "./cli.js";
 import type { Invoke } from "./server.js";
+import { ProbeLock } from "./orphan-manager.js";
 
 const cleanups: (() => Promise<unknown>)[] = [];
 afterEach(async () => { for (const cleanup of cleanups.splice(0).reverse()) await cleanup(); });
@@ -2146,6 +2147,53 @@ describe("orphan sweep", () => {
     expect((await h.harness.behavior.runCli(["orphans"], { threadId: "a" })).stdout).toContain("local · orphan sweep report · never probed · registered 1");
     expect((await h.harness.behavior.runCli(["run", "register"], { threadId: "a" })).exitCode).toBe(1);
   });
+  it("returns populated multi-host timeout reports without collecting or sorting after cutoff", async () => {
+    const path = await mkdtemp(join(tmpdir(), "slots-multi-")); cleanups.push(() => rm(path, { recursive: true, force: true }));
+    const now = Date.parse("2026-11-07T12:00:00Z");
+    const entries = ["local", "host_example"].map((hostId, n) => ({ regId: `reg-${n}`, hostId, threadId: "thread_example", useId: `use-${n}`, leaseId: `lease-${n}`, issuedAt: now, expiresAt: now + 86_400_000, phase: "issued", groups: [], nextCheckAt: null, reason: "registered", checks: 0 }));
+    await writeFile(join(path, "runs.json"), JSON.stringify({ version: 1, overflow: {}, entries }));
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async (_id: string, input: { regIds: string[] }) => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: input.regIds.map(regId => ({ regId, state: "missing" as const })) })) };
+    h = await setup(path, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.configure({ remoteHosts: "host_example=1" });
+    const original = h.orphans.refresh; let queued = 0;
+    vi.spyOn(h.orphans, "refresh").mockImplementation((id, entered, _publish, signal) => original(id, entered, async () => { queued++; await new Promise<void>(() => {}); }, signal));
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = h.invoke("orphansRefresh", {});
+      for (let n = 0; n < 100 && queued < 2; n++) await Promise.resolve();
+      expect(queued).toBe(2);
+      h.advanceMono(25_000); await vi.advanceTimersByTimeAsync(25_000);
+      let clones = 0, sorts = 0;
+      const originalClone = globalThis.structuredClone, originalSort = Array.prototype.sort;
+      const clone = vi.spyOn(globalThis, "structuredClone").mockImplementation(((...args: Parameters<typeof structuredClone>) => { clones++; return originalClone(...args); }) as typeof structuredClone);
+      const sort = vi.spyOn(Array.prototype, "sort").mockImplementation(function (this: unknown[], compare?: (a: unknown, b: unknown) => number) { if (new Error().stack?.includes("orphan-manager.ts")) sorts++; return originalSort.call(this, compare); });
+      h.advanceMono(3_000); await vi.advanceTimersByTimeAsync(3_000);
+      const result = await pending;
+      expect(result).toMatchObject({ ok: true, data: { hosts: { local: { registered: 1, lastRefresh: { reason: "publish-timeout" } }, host_example: { registered: 1, lastRefresh: { reason: "publish-timeout" } } } } });
+      expect(clones).toBe(0); expect(sorts).toBe(0); expect(h.runtime.monotonic()).toBe(28_000);
+      clone.mockRestore(); sort.mockRestore();
+    } finally { vi.restoreAllMocks(); vi.useRealTimers(); }
+  });
+  it("bounds a cold start followed by a contended manual lock from RPC entry", async () => {
+    const lock = new ProbeLock(), release = lock.tryAcquire("local")!;
+    const host = { snapshot: vi.fn(async () => ({ at: 0, uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] })) };
+    const h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanProbeLock: lock, orphanSleep: async () => {} } });
+    vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+    try {
+      const pending = h.invoke("orphansRefresh", { hostId: "local" });
+      await Promise.resolve(); h.advanceMono(9_000); await vi.advanceTimersByTimeAsync(9_000);
+      await h.view();
+      const before = h.orphans.report(["local"]).hosts.local;
+      h.advanceMono(19_999); await vi.advanceTimersByTimeAsync(19_999);
+      expect(host.snapshot).not.toHaveBeenCalled();
+      h.advanceMono(1); await vi.advanceTimersByTimeAsync(1);
+      expect(await pending).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "failed", reason: "sweep-busy" } } } } });
+      expect(h.orphans.report(["local"]).hosts.local).toEqual(before);
+      expect(host.snapshot).not.toHaveBeenCalled();
+      expect(h.runtime.monotonic()).toBe(29_000);
+    } finally { release(); vi.useRealTimers(); }
+  });
   it("waits for normal readiness without writing a cold registry on timeout", async () => {
     const path = await mkdtemp(join(tmpdir(), "slots-cold-")); cleanups.push(() => rm(path, { recursive: true, force: true }));
     const now = Date.parse("2026-11-07T12:00:00Z");
@@ -2159,7 +2207,9 @@ describe("orphan sweep", () => {
       const pending = h.invoke("orphansRefresh", { hostId: "local" });
       await Promise.resolve();
       expect(await readFile(join(path, "runs.json"), "utf8")).toBe(registry);
-      await vi.advanceTimersByTimeAsync(30_001);
+      h.advanceMono(9_999); await vi.advanceTimersByTimeAsync(9_999);
+      expect(host.snapshot).not.toHaveBeenCalled();
+      h.advanceMono(1); await vi.advanceTimersByTimeAsync(1);
       expect(await pending).toMatchObject({ ok: true, data: { hosts: { local: { at: 0, lastRefresh: { status: "failed", reason: "not-ready" } } } } });
       expect(await readFile(join(path, "runs.json"), "utf8")).toBe(registry);
       expect(h.orphans.report(["local"]).hosts.local.lastRefresh).toBeUndefined();

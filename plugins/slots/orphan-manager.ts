@@ -5,14 +5,64 @@ import { join } from "node:path";
 import { randomInt } from "node:crypto";
 import type { AuditEvent, State } from "./contract.js";
 import {
-  CLOCK_BOUND_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, useActive, useLive,
+  CLOCK_BOUND_MS, GRACE_MS, PROOF_MISSING_MAX, REPORT_ROWS, RUN_MAX, RUN_TTL_MS, decide, emptyRegistry, evaluate, nextDelay, prune, reclaim, useActive, useLive,
   type FreshObservation, type LastRefresh, type GroupView, type HostReport, type OrphanMode, type OrphanReport, type ProcSnapshot, type Registry, type ReportRow, type RunEntry, type ThreadStatus, type Verdict,
 } from "./orphans.js";
+
+/** A FIFO, in-memory mutex per host. Timed-out and canceled waiters leave the queue. */
+export class ProbeLock {
+  private queues = new Map<string, Array<() => boolean>>();
+  constructor(private readonly now: () => number = () => performance.now()) {}
+  tryAcquire(host: string): (() => void) | null {
+    if (this.queues.has(host)) return null;
+    this.queues.set(host, []);
+    return this.releaseFor(host);
+  }
+  private releaseFor(host: string): () => void {
+    let released = false;
+    return () => {
+      if (released) return;
+      released = true;
+      const queue = this.queues.get(host)!;
+      let next: (() => boolean) | undefined;
+      while ((next = queue.shift())) if (next()) return;
+      this.queues.delete(host);
+    };
+  }
+  acquire(host: string, waitMs: number, signal?: AbortSignal): Promise<(() => void) | null> {
+    if (signal?.aborted || waitMs <= 0) return Promise.resolve(null);
+    const deadline = this.now() + waitMs;
+    const immediate = this.tryAcquire(host);
+    if (immediate) {
+      if (signal?.aborted || this.now() >= deadline) { immediate(); return Promise.resolve(null); }
+      return Promise.resolve(immediate);
+    }
+    return new Promise(resolve => {
+      const queue = this.queues.get(host)!;
+      let timer: ReturnType<typeof setTimeout>;
+      let settled = false;
+      const finish = (acquired: boolean) => {
+        if (settled) return;
+        settled = true; clearTimeout(timer);
+        signal?.removeEventListener("abort", cancel);
+        if (!acquired) { const i = queue.indexOf(grant); if (i >= 0) queue.splice(i, 1); }
+        resolve(acquired ? this.releaseFor(host) : null);
+      };
+      const grant = () => { const valid = !signal?.aborted && this.now() < deadline; finish(valid); return valid; };
+      const cancel = () => finish(false);
+      queue.push(grant);
+      signal?.addEventListener("abort", cancel, { once: true });
+      timer = setTimeout(cancel, Math.max(0, deadline - this.now()));
+      if (signal?.aborted) cancel();
+    });
+  }
+}
 
 export interface HostApi {
   snapshot(hostId: string, input: { regIds: string[]; peerRegIds: string[]; pgids: number[]; launcherPids: number[] }, signal: AbortSignal): Promise<ProcSnapshot>;
 }
 export interface ManagerDeps {
+  probeLock?: ProbeLock;
   dir: string; now: () => number; monotonic?: () => number; sleep: (ms: number) => Promise<void>;
   mode: () => OrphanMode;
   state: () => State;
@@ -40,9 +90,32 @@ function within<T>(run: (signal: AbortSignal) => Promise<T>, ms: number, parent?
   });
   return Promise.race([run(controller.signal), interrupted]).finally(() => { clearTimeout(timer); parent?.removeEventListener("abort", abort); });
 }
+/** Freeze a result's cloned object graph, including rows shared with its published status. */
+function freezeValues<T>(value: T): T {
+  if (value && typeof value === "object") {
+    for (const child of Object.values(value)) freezeValues(child);
+    Object.freeze(value);
+  }
+  return value;
+}
+function readOnlyObservations(source: Map<string, FreshObservation>): Map<string, FreshObservation> {
+  const map = new Map([...source].map(([id, value]) => [id, freezeValues(structuredClone(value))]));
+  Object.freeze(map);
+  let proxy: Map<string, FreshObservation>;
+  proxy = new Proxy(map, { get(target, property) {
+    if (property === "set" || property === "delete" || property === "clear") return () => { throw new TypeError("read-only observations"); };
+    if (property === "valueOf") return () => proxy;
+    if (property === "forEach") return (callback: (value: FreshObservation, key: string, map: Map<string, FreshObservation>) => void, thisArg?: unknown) => target.forEach((value, key) => callback.call(thisArg, value, key, proxy));
+    const value = Reflect.get(target, property, target);
+    return typeof value === "function" ? value.bind(target) : value;
+  } });
+  return proxy;
+}
 const inside = (path: string | undefined, root: string | undefined) => !!path && !!root && (path === root || path.startsWith(root.endsWith("/") ? root : `${root}/`));
 
 export function createOrphanManager(deps: ManagerDeps) {
+  const monotonic = deps.monotonic ?? (() => performance.now());
+  const probeLock = deps.probeLock ?? new ProbeLock(monotonic);
   let registry: Registry = emptyRegistry();
   let saved = "";
   let writing: Promise<unknown> = Promise.resolve();
@@ -52,9 +125,12 @@ export function createOrphanManager(deps: ManagerDeps) {
   const rounds = new Map<string, Promise<void>>();
   const refreshes = new Map<string, { promise: Promise<RefreshResult>; controller: AbortController; callers: number }>();
   const refreshEntries = new Map<string, Map<string, RunEntry>>();
+  const refreshFallbacks = new Map<string, () => void>();
   const lastRefresh = new Map<string, LastRefresh>();
+  const stampRevisions = new Map<string, number>();
+  const setStamp = (host: string, stamp: NonNullable<ReturnType<typeof meta.get>>) => { meta.set(host, stamp); stampRevisions.set(host, (stampRevisions.get(host) ?? 0) + 1); };
   const generations = new Map<string, number>();
-  type RefreshResult = { entries: RunEntry[]; at: number; good: boolean; reason?: string; unchecked: string[]; uncheckedReasons: Record<string, string>; observations: Map<string, FreshObservation>; stamp?: { at: number; probeMs: number; clock?: { skewMs: number; worstMs: number; trusted: boolean } }; lastRefresh: LastRefresh };
+  type RefreshResult = { preparedReport?: HostReport; entries: RunEntry[]; at: number; good: boolean; reason?: string; unchecked: string[]; uncheckedReasons: Record<string, string>; observations: Map<string, FreshObservation>; stamp?: { at: number; probeMs: number; clock?: { skewMs: number; worstMs: number; trusted: boolean } }; lastRefresh: LastRefresh };
   /** Counts archive/delete events per thread, so a check that awaited a thread lookup can tell it missed one. */
   const endedEvents = new Map<string, number>();
   const file = join(deps.dir, "runs.json");
@@ -99,7 +175,8 @@ export function createOrphanManager(deps: ManagerDeps) {
     // One registration per use: asking again, bound or not, returns the same one.
     const existing = registry.entries.find(e => e.useId === useId && e.threadId === threadId && e.phase !== "clean" && e.phase !== "expired");
     if (existing) return { regId: existing.regId, hostId: existing.hostId };
-    const { expired } = prune(registry, deps.now());
+    const { expired } = reclaim(registry, lease.hostId, deps.now());
+    refreshFallbacks.get(lease.hostId)?.();
     for (const e of expired) await audit(e, "expired", "evidence-expired");
     if (registry.entries.filter(e => e.hostId === lease.hostId).length >= RUN_MAX) {
       registry.overflow[lease.hostId] = (registry.overflow[lease.hostId] ?? 0) + 1;
@@ -111,6 +188,7 @@ export function createOrphanManager(deps: ManagerDeps) {
       groups: [], etaAt: lease.grantedAt + lease.estMs, useExpiresAt: use.expiresAt, nextCheckAt: null, reason: "registered", checks: 0 };
     registry.entries.push(entry);
     refreshEntries.get(entry.hostId)?.set(entry.regId, structuredClone(entry));
+    refreshFallbacks.get(entry.hostId)?.();
     await save();
     return { regId: entry.regId, hostId: entry.hostId };
   }
@@ -139,6 +217,7 @@ export function createOrphanManager(deps: ManagerDeps) {
     if (!enabled()) return;
     const now = deps.now(), state = deps.state();
     for (const e of registry.entries) advance(e, now, state);
+    for (const update of refreshFallbacks.values()) update();
     await save();
   }
   const quiet = (e: RunEntry) => e.quietUntil ?? (e.endedAt ?? 0) + 60_000;
@@ -147,6 +226,7 @@ export function createOrphanManager(deps: ManagerDeps) {
     const now = deps.now();
     endedEvents.set(threadId, (endedEvents.get(threadId) ?? 0) + 1);
     for (const e of registry.entries) if (e.threadId === threadId && e.endedAt !== undefined && e.nextCheckAt !== null && (e.phase === "issued" || e.phase === "bound")) e.nextCheckAt = Math.min(e.nextCheckAt, Math.max(quiet(e), now));
+    for (const update of refreshFallbacks.values()) update();
     await save();
   }
 
@@ -176,18 +256,31 @@ export function createOrphanManager(deps: ManagerDeps) {
       const code = String((error as { code?: unknown }).code ?? "");
       probeReason = code === "unknown_method" ? "host-entry-old" : code === "timeout" ? "probe-timeout" : "probe-failed";
     }
+    if (!registry.entries.includes(entry)) return "";
+    const liveEntry = entry, original = structuredClone(entry);
+    entry = structuredClone(entry);
+    const commit = () => {
+      if (!registry.entries.includes(liveEntry)) return false;
+      // Scheduling writers may have advanced the live row while lookups were in flight.
+      const scheduling = ["endedAt", "endReason", "leaseHeld", "quietUntil", "nextCheckAt", "reason", "useExpiresAt", "etaChecked"] as const;
+      const preserved: Partial<RunEntry> = {};
+      for (const key of scheduling) if (!Object.is(liveEntry[key], original[key])) Object.assign(preserved, { [key]: liveEntry[key] });
+      Object.assign(liveEntry, entry, preserved);
+      if (stamp) setStamp(liveEntry.hostId, stamp);
+      return true;
+    };
     const t1 = deps.now(), probeMs = t1 - t0;
     // The host stamped its snapshot somewhere between t0 and t1 on its own clock: the worst case it is off by is the farther end.
     const clock = snap ? { skewMs: Math.round(snap.at - (t0 + t1) / 2), worstMs: Math.max(Math.abs(snap.at - t0), Math.abs(snap.at - t1)), trusted: false } : undefined;
     if (clock) clock.trusted = clock.worstMs <= CLOCK_BOUND_MS;
-    if (snap?.complete && snap.proofStates?.some(p => p.regId === entry.regId) && clock?.trusted) meta.set(entry.hostId, { at: t1, probeMs, clock });
+    const stamp = snap?.complete && snap.proofStates?.some(p => p.regId === entry.regId) && clock?.trusted ? { at: t1, probeMs, clock } : undefined;
     if (clock && !clock.trusted) { snap = undefined; probeReason = "clock-uncertain"; }
     const now = deps.now(), state = deps.state();
     advance(entry, now, state);
     // The use or its lease ended while the probe ran, or this check came before its minute: the snapshot may predate the end, so the check waits.
     if ((!wasEnded && entry.endedAt !== undefined) || (entry.endedAt !== undefined && t0 < quiet(entry))) {
       if (entry.endedAt !== undefined) entry.nextCheckAt = Math.max(entry.nextCheckAt ?? 0, quiet(entry));
-      await save(); return probeReason;
+      if (commit()) await save(); return probeReason;
     }
     const active = useActive(entry, state);
     entry.lastAt = now;
@@ -204,6 +297,7 @@ export function createOrphanManager(deps: ManagerDeps) {
     const unbound = noProof && (entry.proofMissing ?? 0) >= PROOF_MISSING_MAX;
     const evaluated = judged.evaluation.kind !== "unknown";
     const status = evaluated && !active ? await threadStatus(entry.threadId) : "unknown";
+    if (!registry.entries.includes(liveEntry)) return probeReason;
     const plan = decide(entry, judged.evaluation, { threadStatus: status, useActive: active, now });
     entry.checks++;
     entry.reason = plan.reason; entry.lastVerdict = plan.verdict; entry.confirmedSince = plan.confirmedSince;
@@ -214,12 +308,17 @@ export function createOrphanManager(deps: ManagerDeps) {
     entry.groupsLeft = counted.length;
     entry.membersLeft = counted.reduce((n, g) => n + g.members.length, 0);
     if (judged.evaluation.kind === "present") await classifyCwd(entry, judged.evaluation.groups);
+    if (!registry.entries.includes(liveEntry)) return probeReason;
     if (unbound) { entry.phase = "unbound"; entry.nextCheckAt = null; }
+    if (!commit()) return probeReason;
+    entry = liveEntry;
     await audit(entry, "check", plan.verdict === "unknown" || plan.verdict === "active" ? `${plan.verdict}:${plan.reason}` : plan.verdict, { members: entry.membersLeft });
+    if (!registry.entries.includes(entry)) return probeReason;
     if (plan.verdict === "live-thread" && !entry.notifiedAt) {
       entry.notifiedAt = now;
       await deps.notify(entry.threadId, `Processes of a finished slots-run use remain on \`${entry.hostId}\` (${entry.membersLeft} in ${entry.groupsLeft} group${entry.groupsLeft === 1 ? "" : "s"}). Slots only reports this; stop them yourself if they are yours.`);
     }
+    if (!registry.entries.includes(entry)) return probeReason;
     if (plan.verdict === "clean") entry.phase = "clean";
     await save();
     return probeReason;
@@ -229,32 +328,46 @@ export function createOrphanManager(deps: ManagerDeps) {
   async function runDue() {
     if (!enabled()) return;
     const now = deps.now();
-    const { expired } = prune(registry, now);
-    for (const e of expired) await audit(e, "expired", "evidence-expired");
-    if (expired.length) await save();
-    const due = registry.entries.filter(e => (e.phase === "issued" || e.phase === "bound") && e.nextCheckAt !== null && e.nextCheckAt <= now && !running.has(e.regId));
-    const byHost = new Map<string, RunEntry[]>();
-    for (const e of due) byHost.set(e.hostId, [...(byHost.get(e.hostId) ?? []), e]);
+    const hosts = new Set(registry.entries.filter(e =>
+      ((e.phase === "issued" || e.phase === "bound") && e.nextCheckAt !== null && e.nextCheckAt <= now) ||
+      (e.phase !== "clean" && e.phase !== "expired" && now >= e.expiresAt) ||
+      (e.phase === "clean" && now - (e.lastAt ?? e.issuedAt) > 86_400_000) || now >= e.expiresAt + RUN_TTL_MS
+    ).map(e => e.hostId));
     const started: Promise<void>[] = [];
-    for (const [hostId, list] of byHost) {
-      if (rounds.has(hostId)) continue; // that host's earlier round is still waiting on it
-      const round = runHost(list).finally(() => rounds.delete(hostId));
+    for (const hostId of hosts) {
+      if (rounds.has(hostId)) continue;
+      const round = runHost(hostId).finally(() => rounds.delete(hostId));
       rounds.set(hostId, round); started.push(round);
     }
     await Promise.all(started);
   }
-  async function runHost(list: RunEntry[]) {
-    for (let i = 0; i < list.length; i += CONCURRENCY) {
-      let down = false;
-      await Promise.all(list.slice(i, i + CONCURRENCY).map(async e => {
-        running.add(e.regId);
-        try { const reason = await check(e); if (reason === "probe-timeout" || reason === "probe-failed") down = true; }
-        catch (error) { deps.warn(`Slots orphan check failed: ${String(error)}`); e.nextCheckAt = deps.now() + nextDelay(e.checks); await save(); }
-        finally { running.delete(e.regId); }
-      }));
-      // A host that did not answer would not answer the rest of this round either: they wait a minute, without a check counted.
-      if (down) { for (const e of list.slice(i + CONCURRENCY)) e.nextCheckAt = deps.now() + 60_000; await save(); return; }
-    }
+  async function runHost(hostId: string) {
+    const release = await probeLock.acquire(hostId, 45_000);
+    if (!release) return;
+    const started = monotonic();
+    try {
+      if (!enabled()) return;
+      const now = deps.now();
+      const scoped: Registry = { version: 1, entries: registry.entries.filter(e => e.hostId === hostId), overflow: registry.overflow };
+      const { expired } = prune(scoped, now);
+      const retained = new Set(scoped.entries);
+      registry.entries = registry.entries.filter(e => e.hostId !== hostId || retained.has(e));
+      for (const e of expired) await audit(e, "expired", "evidence-expired");
+      await save();
+      const list = registry.entries.filter(e => e.hostId === hostId && (e.phase === "issued" || e.phase === "bound") && e.nextCheckAt !== null && e.nextCheckAt <= now && !running.has(e.regId));
+      for (let i = 0; i < list.length; i += CONCURRENCY) {
+        if (monotonic() - started >= 5_000) break;
+        let down = false;
+        await Promise.allSettled(list.slice(i, i + CONCURRENCY).map(async e => {
+          running.add(e.regId);
+          try { const reason = await check(e); if (reason === "probe-timeout" || reason === "probe-failed") down = true; }
+          catch (error) { deps.warn(`Slots orphan check failed: ${String(error)}`); if (registry.entries.includes(e)) { e.nextCheckAt = deps.now() + nextDelay(e.checks); await save(); } }
+          finally { running.delete(e.regId); }
+        }));
+        if (down && monotonic() - started >= 5_000) return;
+        if (down) { for (const e of list.slice(i + CONCURRENCY)) if (registry.entries.includes(e)) e.nextCheckAt = deps.now() + 60_000; await save(); return; }
+      }
+    } finally { release(); }
   }
 
   const relevant = (e: RunEntry, hostId: string) => e.hostId === hostId && e.phase !== "clean" && !((e.phase === "unbound" || e.phase === "expired") && !e.proof && !e.groups.length);
@@ -276,17 +389,29 @@ export function createOrphanManager(deps: ManagerDeps) {
     if (existing) return join(existing);
     const controller = new AbortController();
     const monotonic = deps.monotonic ?? (() => performance.now());
-    const probeDeadline = entered + 25_000, publishDeadline = entered + 30_000;
+
     const generation = (generations.get(hostId) ?? 0) + 1; generations.set(hostId, generation);
     const known = new Map<string, RunEntry>();
     const collect = () => { for (const entry of registry.entries) if (relevant(entry, hostId)) known.set(entry.regId, structuredClone(entry)); };
     collect(); refreshEntries.set(hostId, known);
     const run = (async (): Promise<RefreshResult> => {
+      const release = await probeLock.acquire(hostId, Math.max(0, Math.min(20_000, entered + 30_000 - monotonic())), controller.signal);
+      if (!release) {
+        const stamp = meta.get(hostId);
+        const status: LastRefresh = { at: deps.now(), status: "failed", unchecked: [], reason: "sweep-busy" };
+        const busy: RefreshResult = { entries: structuredClone(registry.entries.filter(e => e.hostId === hostId)), at: stamp?.at ?? 0, good: false, reason: "sweep-busy", unchecked: [], uncheckedReasons: {}, observations: readOnlyObservations(new Map()), ...(stamp ? { stamp: structuredClone(stamp) } : {}), lastRefresh: status };
+        busy.preparedReport = report([hostId], busy.observations, new Map([[hostId, busy]])).hosts[hostId];
+        freezeValues(busy.entries); freezeValues(busy.unchecked); freezeValues(busy.uncheckedReasons); freezeValues(busy.lastRefresh); freezeValues(busy.preparedReport); if (busy.stamp) freezeValues(busy.stamp);
+        return Object.freeze(busy);
+      }
+      try {
+      const acquired = monotonic();
+      const probeDeadline = Math.min(acquired + 25_000, entered + 55_000), publishDeadline = Math.min(acquired + 28_000, entered + 58_000);
       const observations = new Map<string, FreshObservation>();
       const previousStamp = meta.get(hostId) ? structuredClone(meta.get(hostId)!) : undefined;
       let savedStamp = previousStamp;
       const unchecked = new Set<string>(), uncheckedReasons: Record<string, string> = {};
-      let good = false, probeCutoff = false, reason: string | undefined, open = true;
+      let good = false, reason: string | undefined, open = true;
       const remaining = () => [...known.values()].filter(e => !observations.has(e.regId));
       const deadlineError = () => Object.assign(new Error("deadline"), { code: "timeout" });
       const checkBudget = () => { if (!open || controller.signal.aborted || monotonic() >= probeDeadline) throw deadlineError(); };
@@ -294,7 +419,7 @@ export function createOrphanManager(deps: ManagerDeps) {
         checkBudget();
         const t0 = deps.now();
         const snap = await within(signal => deps.host.snapshot(hostId, input, signal), Math.min(PROBE_DEADLINE_MS, probeDeadline - monotonic()), controller.signal);
-        if (!stamp) checkBudget();
+        checkBudget();
         const t1 = deps.now();
         const clock = { skewMs: Math.round(snap.at - (t0 + t1) / 2), worstMs: Math.max(Math.abs(snap.at - t0), Math.abs(snap.at - t1)), trusted: false };
         clock.trusted = clock.worstMs <= CLOCK_BOUND_MS;
@@ -306,11 +431,10 @@ export function createOrphanManager(deps: ManagerDeps) {
       const work = async () => {
         try {
           const stamp = await probe({ regIds: [], peerRegIds: [], pgids: [], launcherPids: [] }, true);
-          if (!open || controller.signal.aborted) return;
-          good = true;
-          if (monotonic() >= probeDeadline) { probeCutoff = true; return; }
+          checkBudget();
           const goodStamp = { at: stamp.t1, probeMs: stamp.probeMs, clock: stamp.clock };
           savedStamp = goodStamp;
+          good = true; updateFallback();
         } catch (error) {
           const code = (error as { code?: string }).code;
           reason = code === "unknown_method" ? "old-host" : code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed";
@@ -358,44 +482,79 @@ export function createOrphanManager(deps: ManagerDeps) {
                 checkBudget();
                 const plan = decide(entry, evaluation, { threadStatus: status, useActive: active, now: deps.now() });
                 checkBudget();
-                observations.set(entry.regId, { regId: entry.regId, threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
-              } catch (error) { if (open) { unchecked.add(entry.regId); uncheckedReasons[entry.regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed"; } }
+                observations.set(entry.regId, { regId: entry.regId, threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
+                updateFallback();
+              } catch (error) { if (open) { unchecked.add(entry.regId); uncheckedReasons[entry.regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed"; updateFallback(); } }
             }));
           }
         }
       };
       let timer: ReturnType<typeof setTimeout> | undefined;
       const aborted = new Promise<void>(resolve => { if (controller.signal.aborted) resolve(); else controller.signal.addEventListener("abort", () => resolve(), { once: true }); });
-      await Promise.race([work(), aborted, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, probeDeadline - monotonic())); })]);
-      clearTimeout(timer); open = false;
       const makeStatus = (failure?: string): LastRefresh => {
         collect();
-        if (good) for (const entry of remaining()) { unchecked.add(entry.regId); uncheckedReasons[entry.regId] ??= "deadline-or-new-registration"; }
-        const status: LastRefresh = { at: deps.now(), status: failure || !good ? "failed" : unchecked.size || probeCutoff ? "partial" : "complete", unchecked: [...unchecked], uncheckedRows: [...unchecked].flatMap(id => { const entry = known.get(id); return entry ? [{ regId: id, useId: entry.useId, leaseId: entry.leaseId, thread: entry.threadId, reason: uncheckedReasons[id] ?? "unchecked" }] : []; }), ...((failure || !good) ? { reason: failure ?? reason ?? "probe-timeout" } : {}) };
+        const covered = new Set(unchecked);
+        if (good) for (const entry of remaining()) covered.add(entry.regId);
+        const status: LastRefresh = { at: deps.now(), status: failure || !good ? "failed" : covered.size ? "partial" : "complete", unchecked: [...covered], uncheckedRows: [...covered].flatMap(id => { const entry = known.get(id); return entry ? [{ regId: id, useId: entry.useId, leaseId: entry.leaseId, thread: entry.threadId, reason: uncheckedReasons[id] ?? "deadline-or-new-registration" }] : []; }), ...((failure || !good) ? { reason: failure ?? reason ?? "probe-timeout" } : {}) };
         Object.freeze(status.unchecked);
         if (status.uncheckedRows) Object.freeze(status.uncheckedRows);
         return Object.freeze(status);
       };
-      let cancelled = false;
-      let publishedStatus: LastRefresh | undefined;
-      let publishedStamp: typeof savedStamp;
-      let publishedEntries: RunEntry[] | undefined;
+      const buildResult = (status: LastRefresh, entries: RunEntry[], stamp: typeof savedStamp, success: boolean, failure?: string): RefreshResult => {
+        const snapshotStatus = structuredClone(status);
+        const result: RefreshResult = { entries, at: stamp?.at ?? 0, good: success && good, ...(failure ? { reason: failure } : reason ? { reason } : {}), unchecked: snapshotStatus.unchecked, uncheckedReasons: Object.fromEntries(status.unchecked.map(id => [id, uncheckedReasons[id] ?? "deadline-or-new-registration"])), observations: readOnlyObservations(observations), ...(stamp ? { stamp: structuredClone(stamp) } : {}), lastRefresh: snapshotStatus };
+        result.preparedReport = report([hostId], result.observations, new Map([[hostId, result]])).hosts[hostId];
+        freezeValues(result.entries); freezeValues(result.uncheckedReasons); freezeValues(result.lastRefresh); freezeValues(result.preparedReport); if (result.stamp) freezeValues(result.stamp);
+        return Object.freeze(result);
+      };
+      const reconcile = () => {
+        const currentIds = new Set(registry.entries.filter(entry => relevant(entry, hostId)).map(entry => entry.regId));
+        for (const [id] of known) {
+          if (!currentIds.has(id)) {
+            observations.delete(id); unchecked.add(id); uncheckedReasons[id] = "registration-changed";
+          }
+        }
+      };
+      const prepareTimeout = () => { reconcile(); return buildResult(makeStatus("publish-timeout"), structuredClone(registry.entries.filter(e => e.hostId === hostId)), meta.get(hostId), false, "publish-timeout"); };
+      let timeoutResult = prepareTimeout();
+      let outcome: "pending" | "published" | "timed-out" = "pending";
+      let publishedResult: RefreshResult | undefined;
       let timerPublish: ReturnType<typeof setTimeout> | undefined;
+      // Keep the prepared answer current as serial writers change the registry before the probe cutoff.
+      const updateFallback = () => { if (outcome === "pending" && !controller.signal.aborted && monotonic() < probeDeadline) timeoutResult = prepareTimeout(); };
+      refreshFallbacks.set(hostId, updateFallback);
+      const timerPrepare = setTimeout(updateFallback, Math.max(0, probeDeadline - monotonic()));
+      await Promise.race([work(), aborted, new Promise<void>(resolve => { timer = setTimeout(resolve, Math.max(0, probeDeadline - monotonic())); })]);
+      clearTimeout(timer); open = false;
+      updateFallback();
       const publication = controller.signal.aborted ? Promise.resolve(false) : publish(() => {
-        if (cancelled || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) { cancelled = true; return; }
-        publishedStatus = makeStatus();
-        publishedEntries = structuredClone(registry.entries.filter(entry => entry.hostId === hostId));
-        if (controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) { cancelled = true; return; }
-        if (good && savedStamp && (!meta.has(hostId) || meta.get(hostId)!.at <= savedStamp.at)) meta.set(hostId, savedStamp);
-        publishedStamp = meta.get(hostId) ? structuredClone(meta.get(hostId)!) : undefined;
-        lastRefresh.set(hostId, publishedStatus);
-      }).then(() => !cancelled);
-      const published = await Promise.race([publication, aborted.then(() => false), new Promise<boolean>(resolve => { timerPublish = setTimeout(() => resolve(false), Math.max(0, publishDeadline - monotonic())); })]);
-      clearTimeout(timerPublish); cancelled = true;
-      const status = published ? publishedStatus! : makeStatus("publish-timeout");
-      const stamp = published ? publishedStamp : previousStamp;
-      const entries = published ? publishedEntries! : structuredClone(registry.entries.filter(entry => entry.hostId === hostId));
-      return Object.freeze({ entries, at: stamp?.at ?? 0, good: published && good, ...(!published ? { reason: "publish-timeout" } : reason ? { reason } : {}), unchecked: status.unchecked, uncheckedReasons, observations, ...(stamp ? { stamp: structuredClone(stamp) } : {}), lastRefresh: status });
+        if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
+        reconcile();
+        const stamp = good && savedStamp ? savedStamp : meta.get(hostId);
+        const nextRevision = (stampRevisions.get(hostId) ?? 0) + (good && savedStamp ? 1 : 0);
+        const status = Object.freeze({ ...makeStatus(), stampAt: stamp?.at ?? 0, stampRev: nextRevision, current: true });
+        const result = buildResult(status, structuredClone(registry.entries.filter(e => e.hostId === hostId)), stamp, true);
+        if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
+        if (good && savedStamp) setStamp(hostId, savedStamp);
+        lastRefresh.set(hostId, freezeValues(status));
+        publishedResult = result; outcome = "published";
+      }).then(() => outcome === "published");
+      try {
+        const published = await Promise.race([publication, aborted.then(() => false), new Promise<boolean>(resolve => { timerPublish = setTimeout(() => resolve(false), Math.max(0, publishDeadline - monotonic())); })]);
+        if (!published && outcome === "pending") outcome = "timed-out";
+        if (published) return publishedResult!;
+        const at = deps.now();
+        const status = Object.freeze({ ...timeoutResult.lastRefresh, at });
+        const preparedReport = timeoutResult.preparedReport ? Object.freeze({ ...timeoutResult.preparedReport,
+          ageMs: timeoutResult.stamp?.at ? Math.max(0, at - timeoutResult.stamp.at) : null,
+          lastRefresh: status }) : undefined;
+        return Object.freeze({ ...timeoutResult, lastRefresh: status, ...(preparedReport ? { preparedReport } : {}) });
+      } finally {
+        if (outcome === "pending") outcome = "timed-out";
+        clearTimeout(timerPrepare); clearTimeout(timerPublish);
+        if (refreshFallbacks.get(hostId) === updateFallback) refreshFallbacks.delete(hostId);
+      }
+      } finally { release(); }
     })().finally(() => { if (refreshes.get(hostId)?.controller === controller) refreshes.delete(hostId); if (refreshEntries.get(hostId) === known) refreshEntries.delete(hostId); });
     const shared = { promise: run, controller, callers: 0 };
     refreshes.set(hostId, shared); return join(shared);
@@ -404,20 +563,21 @@ export function createOrphanManager(deps: ManagerDeps) {
   const SHOWN: Verdict[] = ["live-thread", "status-unknown", "wait-launcher", "would-stop", "unknown"];
   function report(hosts: string[], overlay = new Map<string, FreshObservation>(), consumed = new Map<string, RefreshResult>()): OrphanReport {
     const out: Record<string, HostReport> = {};
-    for (const hostId of new Set([...hosts, ...registry.entries.map(e => e.hostId)])) {
+    for (const hostId of new Set(consumed.size ? hosts : [...hosts, ...registry.entries.map(e => e.hostId)])) {
       const result = consumed.get(hostId);
       const entries = result?.entries ?? registry.entries.filter(e => e.hostId === hostId);
-      const reportEntries = [...entries, ...[...overlay.values()].filter(o => o.entry.hostId === hostId && !entries.some(e => e.regId === o.regId)).map(o => o.entry)];
+      const entryIds = new Set(entries.map(e => e.regId));
+      const reportEntries = [...entries, ...[...overlay.values()].filter(o => o.entry.hostId === hostId && !entryIds.has(o.regId)).map(o => o.entry)];
       const issuedAt = new Map(reportEntries.map(e => [e.regId, e.issuedAt]));
       const m = result ? result.stamp : meta.get(hostId), refreshStatus = result ? result.lastRefresh : lastRefresh.get(hostId);
       const rows: ReportRow[] = reportEntries.filter(e => overlay.has(e.regId) || e.phase === "expired" || (e.phase !== "clean" && ((e.phase === "issued" || e.phase === "bound") && (!e.lastVerdict || e.lastVerdict === "active") || !!e.lastVerdict && (SHOWN as string[]).includes(e.lastVerdict))))
         .map(e => ({ regId: e.regId, threadId: e.threadId, useId: e.useId, leaseId: e.leaseId, issuedAt: e.issuedAt, phase: e.phase, verdict: e.phase === "expired" ? "expired-evidence" : !e.lastVerdict || e.lastVerdict === "active" ? "pending" : e.lastVerdict, reason: e.reason, groups: e.groupsLeft ?? 0, members: e.membersLeft ?? 0,
           confidence: e.cwdClass === "thread-storage" ? "confirmed" as const : "candidate" as const, ...(e.confirmedSince !== undefined ? { since: e.confirmedSince } : {}), nextCheckAt: e.nextCheckAt, ...(e.lastAt !== undefined ? { lastAt: e.lastAt } : {}), source: "stored" as const }))
-        .map(row => { const fresh = overlay.get(row.regId); return fresh ? { ...row, source: "fresh" as const, state: fresh.state, verdict: fresh.verdict, verdictReason: fresh.verdictReason, groups: fresh.groups, members: fresh.members, unconfirmed: fresh.unconfirmed, groupViews: fresh.groupViews, launcherGone: fresh.launcherGone, storedReason: row.reason, reason: fresh.state === "present" && row.verdict === "pending" ? "observed-now" : fresh.reason ?? fresh.verdictReason, lastAt: fresh.at } : row; })
+        .map(row => { const fresh = overlay.get(row.regId); return fresh ? { ...row, source: "fresh" as const, state: fresh.state, verdict: fresh.verdict, verdictReason: fresh.verdictReason, groups: fresh.groups, members: fresh.members, unconfirmed: fresh.unconfirmed, groupViews: fresh.groupViews, launcherGone: fresh.launcherGone, storedReason: row.reason, ...(fresh.evidence ? { evidence: fresh.evidence } : {}), reason: fresh.state === "present" && row.verdict === "pending" ? "observed-now" : fresh.reason ?? fresh.verdictReason, lastAt: fresh.at } : row; })
         .sort((a, b) => { const rank = (r: ReportRow) => ({ "live-thread": 0, "would-stop": 1, "wait-launcher": 2, "status-unknown": 3, pending: 4, active: 4 } as Record<string, number>)[r.verdict] ?? (r.state === "present" && (r.members > 0 || (r.unconfirmed ?? 0) > 0) ? 5 : 6); return rank(a) - rank(b) || (b.lastAt ?? issuedAt.get(b.regId) ?? 0) - (a.lastAt ?? issuedAt.get(a.regId) ?? 0); });
       const kind = (e: RunEntry) => e.phase === "expired" ? "expired" : e.phase === "clean" ? "clean" : ({ unknown: "unknown", "status-unknown": "unknown", "live-thread": "live", "wait-launcher": "waitLauncher", "would-stop": "wouldStop" } as Record<string, string>)[e.lastVerdict ?? ""] ?? "pending";
       const count = (k: string) => entries.filter(e => kind(e) === k).length;
-      out[hostId] = { at: m?.at ?? 0, ageMs: m?.at ? Math.max(0, deps.now() - m.at) : null, probeMs: m?.probeMs ?? 0, ...(m?.clock ? { clock: m.clock } : {}), ...(refreshStatus ? { lastRefresh: refreshStatus } : {}), registered: entries.length, overflow: registry.overflow[hostId] ?? 0,
+      out[hostId] = { at: m?.at ?? 0, ageMs: m?.at ? Math.max(0, deps.now() - m.at) : null, probeMs: m?.probeMs ?? 0, ...(m?.clock ? { clock: m.clock } : {}), ...(refreshStatus ? { lastRefresh: { ...refreshStatus, ...(refreshStatus.stampRev !== undefined ? { current: result ? refreshStatus.current : refreshStatus.stampRev === (stampRevisions.get(hostId) ?? 0) } : {}) } } : {}), registered: entries.length, overflow: registry.overflow[hostId] ?? 0,
         counters: { checked: entries.filter(e => e.checks > 0).length, clean: count("clean"), unknown: count("unknown"), live: count("live"), waitLauncher: count("waitLauncher"), wouldStop: count("wouldStop"), expired: count("expired"), pending: count("pending") },
         pending: entries.filter(e => (e.phase === "issued" || e.phase === "bound") && (!e.lastVerdict || e.lastVerdict === "active")).map(e => ({ regId: e.regId, useId: e.useId, leaseId: e.leaseId, thread: e.threadId, phase: e.phase, issuedAt: e.issuedAt, reason: e.reason })),
         candidates: rows.slice(0, REPORT_ROWS), skipped: Math.max(0, rows.length - REPORT_ROWS) };

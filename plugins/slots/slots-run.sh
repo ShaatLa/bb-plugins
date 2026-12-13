@@ -2118,7 +2118,8 @@ while [ "$idx" -lt "$n" ]; do
 done'
 remote_go() {
   [ -z "$input_carry" ] || eval "$rewrite_args"
-  register_run "$host"; remote_run "$@"
+  register_run "$host" || return $?
+  remote_run "$@"
 }
 # Build and check the archive on this machine before anything is sent or started on the other host.
 remote_prepare() {
@@ -2731,9 +2732,13 @@ register_run() {
   # A local run on a terminal keeps the plain run (see run_grouped) and writes no proof, so it is not registered either.
   [ -n "$1" ] || [ ! -t 0 ] || return 0
   out=$(bb slots run register --use "$use" ${1:+--host "$1"} 2>/dev/null) || return 0
-  read -r first _ <<EOF_REG
+  read -r first second _ <<EOF_REG
 $out
 EOF_REG
+  if [ "$first" = none ] && [ "$second" = registry-full ]; then
+    echo "slots-run: the orphan registry on ${1:-${grant_host:-${target_host:-local}}} is full; the run was not started" >&2
+    return 69
+  fi
   case $first in reg-????????????????????????) case ${first#reg-} in *[!a-z0-9]*) ;; *) reg=$first ;; esac ;; esac
   return 0
 }
@@ -2796,7 +2801,7 @@ fi
 if [ -n "$clock_fallback" ]; then rm -f "$dir/upload.tar"; input_carry=; status=69
 elif [ -n "$host" ]; then
   if [ "$prepared" -ne 0 ]; then status=$prepared; else remote_go "$@"; status=$?; fi
-else register_run; run_local "$@"; status=$?
+else if register_run; then run_local "$@"; status=$?; else status=$?; fi
 fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
@@ -2818,7 +2823,6 @@ if [ -n "$retry" ] && [ -z "$interrupted" ]; then
   acquire || exit $?
   if [ -n "$clock_fallback" ] && [ -n "$interrupted" ]; then exit 130; fi
   start_heartbeat
-  register_run
-  run_local "$@"; status=$?
+  if register_run; then run_local "$@"; status=$?; else status=$?; fi
 fi
 exit "$status"

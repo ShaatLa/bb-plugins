@@ -4114,3 +4114,46 @@ it("distinguishes a HEAD mismatch", async () => {
   expect(result.status).toBe(69);
   expect(result.stdout).toContain("Git HEAD or parents differ from the local snapshot");
 }, 30000);
+
+it("refuses an initially local run when the orphan registry is full", async () => {
+  const home = await mkdtemp(join(tmpdir(), "slots-home-")); dirs.push(home);
+  const { result, log } = await run(registering("none registry-full"), "echo should-not-run", "", [], { HOME: home });
+  expect(result.status).toBe(69);
+  expect(result.stdout).not.toContain("should-not-run");
+  expect(result.stderr).toContain("the orphan registry on host_local is full; the run was not started");
+  expect(log.match(/slots acquire/g)).toHaveLength(1);
+});
+it("refuses a remote run when the orphan registry is full", async () => {
+  const w = await remoteWorld('echo "none registry-full"');
+  const result = await w.run("echo should-not-run");
+  expect(result.status).toBe(69);
+  expect(result.stdout).not.toContain("should-not-run");
+  expect(result.stderr).toContain("the orphan registry on host_example is full; the run was not started");
+  expect((await w.log()).match(/slots acquire/g)).toHaveLength(1);
+});
+it("refuses the local retry when the orphan registry is full", async () => {
+  const w = await remoteWorld('echo "none off"');
+  await writeFile(join(w.home, "..", "bin", "bb"), `#!/bin/sh
+printf '%s\\n' "$*" >> "$LOG"
+case "$1 $2" in
+  "slots acquire") case "$*" in *"--place local"*) echo "use use-3 lease lease-4 renew 30 local-host host_local" ;; *) echo "use use-1 lease lease-2 renew 30 host host_example" ;; esac ;;
+  "slots run") case "$*" in *"--host"*) echo "none off" ;; *) echo "none registry-full" ;; esac ;;
+  "file write") cat >/dev/null ;;
+  "terminal run") case "$*" in *slots-home*) printf '%s\\n' "\${FAKE_HOME:-/home/example}"; exit 0 ;; esac; shift 2; while [ "$1" != -- ]; do [ "$1" = --id ] && id=$2; shift; done; shift; echo "slots-run setup-failed ${NONCE_ARG}"; echo "Terminal $id exited with code 69."; exit 69 ;;
+esac
+`);
+  const result = await w.run("echo should-not-run");
+  expect(result.status).toBe(69);
+  expect(result.stdout).not.toContain("should-not-run");
+  expect(result.stderr).toContain("the orphan registry on host_local is full; the run was not started");
+  expect((await w.log()).match(/slots acquire/g)).toHaveLength(2);
+});
+it("refuses a targeted remote run when the orphan registry is full", async () => {
+  const w = await world();
+  await writeFile(join(w.bin, "bb"), FAKE_BB.replace('case "$1 $2" in', 'case "$1 $2" in\n  "slots run") echo "none registry-full" ;;'));
+  const result = await runSh(targetArgs(w, "echo should-not-run"), { cwd: w.repo, env: w.env({ TARGET_GRANT: targetGrant(), HOME: w.home }) });
+  expect(result.status).toBe(69);
+  expect(result.stdout).not.toContain("should-not-run");
+  expect(result.stderr).toContain("the orphan registry on host_example is full; the run was not started");
+  expect((await w.log()).match(/slots acquire/g)).toHaveLength(1);
+});
