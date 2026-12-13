@@ -574,12 +574,50 @@ async function managerBatch(f: Fixture, count = 1) {
   return { cards, row: legacyBatch(f, cards) };
 }
 
-it.each(["all-stale", "inline-stale", "current-batch", "current-expiry", "separate-answer", "same-row-answer", "separate-current"] as const)("preserves a superseded expiry with a pending batch: %s", async mode => {
+it("does not rebuild candidate spans for a long row without expiry footers", async () => {
+  const f = setup();
+  const g = gate(f);
+  const separator = "\n\n---\n\n";
+  const body = Array.from({ length: 128 }, () => "Ordinary section ".repeat(7)).join(separator);
+  const row = f.threads.addRow(THREAD, body, "work-board");
+  const originalJoin = Array.prototype.join;
+  let separatorJoins = 0;
+  const spy = vi.spyOn(Array.prototype, "join").mockImplementation(function (this: unknown[], glue?: string) {
+    if (glue === separator) separatorJoins++;
+    return originalJoin.call(this, glue);
+  });
+  try {
+    expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+    expect(separatorJoins).toBeLessThan(10);
+    expect(row.content[0]!.text).toBe(body);
+  } finally { spy.mockRestore(); await f.dispose(); }
+});
+
+it("bounds work for expiry-shaped excerpts with unknown footer IDs", async () => {
+  const f = setup();
+  const g = gate(f);
+  const separator = "\n\n---\n\n";
+  const body = Array.from({ length: 64 }, (_, n) => `The manual pause on [EXA-1] expired.\n\n<!-- work-board-pause-expiry:missing-${n} -->`).join(separator);
+  const row = f.threads.addRow(THREAD, body, "work-board");
+  const originalJoin = Array.prototype.join;
+  let separatorJoins = 0;
+  const spy = vi.spyOn(Array.prototype, "join").mockImplementation(function (this: unknown[], glue?: string) {
+    if (glue === separator) separatorJoins++;
+    return originalJoin.call(this, glue);
+  });
+  try {
+    expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+    expect(separatorJoins).toBeLessThan(10);
+    expect(row.content[0]!.text).toBe(body);
+  } finally { spy.mockRestore(); await f.dispose(); }
+});
+
+it.each(["all-stale", "divider-stale", "inline-stale", "current-batch", "current-expiry", "separate-answer", "same-row-answer", "separate-current"] as const)("preserves a superseded expiry with a pending batch: %s", async mode => {
   const f = setup();
   const { cards, row } = await managerBatch(f);
   const task = f.card("Other");
   f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
-  const old = startManualPause(f.db, task.id, "first", 60_000, "thr_manager");
+  const old = startManualPause(f.db, task.id, mode === "divider-stale" || mode === "same-row-answer" ? "first\n\n<!-- work-board-pause-expiry:fake -->\n\n---\n\ncontinued" : "first", 60_000, "thr_manager");
   old.started_at = "2000-01-01T00:00:00.000Z";
   f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
   const pause = startManualPause(f.db, task.id, "second", 120_000, "thr_manager");
@@ -592,6 +630,7 @@ it.each(["all-stale", "inline-stale", "current-batch", "current-expiry", "separa
     f.db.transaction(() => { endPauses(f.db, another.id, "expired", "system"); recordExpiredManualPause(f.db, firstExpiry, new Date().toISOString()); })();
   }
   row.content[0]!.text = `${expiryText(f, firstExpiry.id)}\n\n---\n\n${row.content[0]!.text}${mode === "same-row-answer" ? "\n\n---\n\nOwner answered: continue" : ""}`;
+  const originalText = row.content[0]!.text;
   const additional = mode === "separate-answer" ? f.threads.addRow("thr_manager", "Continue", "user-origin") : mode === "separate-current" ? legacyBatch(f, cards) : undefined;
   registerDispatchGate(f.bb);
   const hook = f.harness.registrations.hooks["message.dispatch"]!;
@@ -600,8 +639,9 @@ it.each(["all-stale", "inline-stale", "current-batch", "current-expiry", "separa
   const first = await hook(ctx);
   if (first.action === "wait" && first.reason === "checking linked sessions") await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
   const result = first.action === "wait" && first.reason === "checking linked sessions" ? await hook(ctx) : first;
-  expect(result.action).toBe(mode === "all-stale" || mode === "inline-stale" ? "wait" : "proceed");
+  expect(result.action).toBe(mode === "all-stale" || mode === "divider-stale" || mode === "inline-stale" ? "wait" : "proceed");
   expect(f.threads.rows).toContain(row);
+  expect(row.content[0]!.text).toBe(originalText);
   expect(f.threads.deletes).toBe(0);
   expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual(mode.includes("answer") ? undefined : { id: pause.id });
   await f.dispose();

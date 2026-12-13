@@ -8,6 +8,7 @@ import { endPauses } from "../pause/store";
 import { isExpiryBody, supersededExpiry } from "../pause/expiry";
 import { standaloneEnvelope } from "../notices/envelope";
 import { EXECUTOR_MARKER_PREFIX, isExecutorReminderText, QUEUED_NOTICE_SEPARATOR, serialPerThread, withPluginHeader } from "../steer";
+import { taskMarkdownLink } from "../shared/task-link";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { boundWaitDecision } from "../shared/wait-reason";
 import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
@@ -113,13 +114,72 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   }
 
   const isReminder = (text: string, origin: string | null) => origin === bb.pluginId && isExecutorReminderText(text);
-  const expiryOf = (text: string, origin: string | null, parts = 1) => {
+  const expiryOf = (text: string, origin: string | null, parts = 1, known?: Parameters<typeof isExpiryBody>[0]) => {
     if (origin !== bb.pluginId || !standaloneEnvelope(text, bb.pluginId, "expiry", parts)) return undefined;
     const id = expiryFooter.exec(text)?.[1];
-    const expiry = db.prepare<[string], Parameters<typeof isExpiryBody>[0]>("SELECT * FROM pause_expiry_notices WHERE pause_id=?").get(id!);
+    const expiry = known?.pause_id === id ? known : db.prepare<[string], Parameters<typeof isExpiryBody>[0]>("SELECT * FROM pause_expiry_notices WHERE pause_id=?").get(id!);
     const header = withPluginHeader(bb.pluginId, "");
     const content = (text.startsWith(header) ? text.slice(header.length) : text).replace(/\n\n<!-- work-board-pause-expiry:\S+ -->\s*$/, "");
     return expiry && isExpiryBody(expiry, content) ? expiry : undefined;
+  };
+
+  // Only a complete, verified expiry can span separators in its saved reason.
+  const parseNoticeSegments = (text: string, origin: string | null): string[] => {
+    if (origin !== bb.pluginId) return [text];
+    const pieces = text.split(QUEUED_NOTICE_SEPARATOR);
+    const segments: string[] = [];
+    const header = withPluginHeader(bb.pluginId, "");
+    const starts = new Map<number, number>();
+    const offsets: number[] = [];
+    let offset = 0;
+    for (const [index, piece] of pieces.entries()) {
+      offsets.push(offset);
+      const bodyOffset = offset + (piece.startsWith(header) ? header.length : 0);
+      if (text.startsWith("The manual pause on [", bodyOffset)) starts.set(bodyOffset, index);
+      offset += piece.length + QUEUED_NOTICE_SEPARATOR.length;
+    }
+    const records = new Map<string, Parameters<typeof isExpiryBody>[0] | undefined>();
+    const ends = new Map<number, number>();
+    const matchingStarts = new Map<string, { expected: string; offsets: number[] }>();
+    for (const [index, piece] of pieces.entries()) {
+      const footer = expiryFooter.exec(piece);
+      if (!footer) continue;
+      const id = footer[1]!;
+      if (!records.has(id)) records.set(id, db.prepare<[string], Parameters<typeof isExpiryBody>[0]>("SELECT * FROM pause_expiry_notices WHERE pause_id=?").get(id));
+      const expiry = records.get(id);
+      if (!expiry) continue;
+      const footerOffset = offsets[index]! + footer.index;
+      let match = matchingStarts.get(id);
+      if (!match) {
+        const expected = `The manual pause on ${taskMarkdownLink(expiry.task_key)} expired at ${expiry.until}. It waited for: ${expiry.reason}. Set by ${expiry.setter} at ${expiry.started_at}.`;
+        const found: number[] = [];
+        let at = text.indexOf(expected);
+        while (at !== -1) {
+          if (starts.has(at)) found.push(at);
+          at = text.indexOf(expected, at + 1);
+        }
+        match = { expected, offsets: found };
+        matchingStarts.set(id, match);
+      }
+      const { expected, offsets: matches } = match;
+      let low = 0, high = matches.length;
+      while (low < high) {
+        const middle = (low + high) >>> 1;
+        if (matches[middle]! + expected.length <= footerOffset) low = middle + 1;
+        else high = middle;
+      }
+      const bodyOffset = matches[low - 1];
+      const start = bodyOffset === undefined ? undefined : starts.get(bodyOffset);
+      if (start === undefined || ends.has(start)) continue;
+      const span = text.slice(offsets[start]!, offsets[index]! + piece.length);
+      if (expiryOf(span, origin, 1, expiry)) ends.set(start, index);
+    }
+    for (let start = 0; start < pieces.length;) {
+      const end = ends.get(start) ?? start;
+      segments.push(end === start ? pieces[start]! : text.slice(offsets[start]!, offsets[end]! + pieces[end]!.length));
+      start = end + 1;
+    }
+    return segments;
   };
 
   async function purge(threadId: string, rows: { id: string; key: string; state: string; expiryId?: string }[]): Promise<void> {
@@ -146,9 +206,16 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
   }
 
   async function decide(ctx: MessageDispatchHookContext): Promise<MessageDispatchHookDecision> {
+    const segmentCache = new Map<string, string[]>();
+    const noticeSegments = (text: string, origin: string | null) => {
+      const key = JSON.stringify([origin, text]);
+      let segments = segmentCache.get(key);
+      if (!segments) { segments = parseNoticeSegments(text, origin); segmentCache.set(key, segments); }
+      return segments;
+    };
     const batchSegments = (text: string, origin: string | null, parts: number, id: string) => {
       if (origin !== bb.pluginId || parts !== 1) return [];
-      const segments = text.split(QUEUED_NOTICE_SEPARATOR);
+      const segments = noticeSegments(text, origin);
       if (segments.length > 1 && !segments.every(segment => !!expiryOf(segment, origin) || (standaloneEnvelope(segment, bb.pluginId, "batch") && !!attemptFor(batchId(segment, origin)!)))) return [];
       return segments.flatMap(segment => standaloneEnvelope(segment, bb.pluginId, "batch")
         ? [{ id, batch: batchId(segment, origin), standalone: segments.length === 1 }] : []);
@@ -201,8 +268,8 @@ export function registerDispatchGate(bb: BbPluginApi, hostStore?: TasksApiStore)
       state: "real" | "stale" | "unknown" | "valid" | "deferred"; key: string; current?: () => boolean; digestId?: string; workingNotStartedId?: string; expiryId?: string;
     }> => {
       if (originPluginId === bb.pluginId && text.includes(QUEUED_NOTICE_SEPARATOR)) {
-        const segments = text.split(QUEUED_NOTICE_SEPARATOR);
-        if (segments.every(segment => !!expiryOf(segment, originPluginId) || (standaloneEnvelope(segment, bb.pluginId, "batch") && !!attemptFor(batchId(segment, originPluginId)!)))) {
+        const segments = noticeSegments(text, originPluginId);
+        if (segments.length > 1 && segments.every(segment => !!expiryOf(segment, originPluginId) || (standaloneEnvelope(segment, bb.pluginId, "batch") && !!attemptFor(batchId(segment, originPluginId)!)))) {
           const current = () => segments.some(segment => {
             const expiry = expiryOf(segment, originPluginId);
             if (expiry) return !supersededExpiry(db, expiry);
