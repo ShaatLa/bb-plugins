@@ -447,7 +447,9 @@ into this worktree, git submodules, paths with newlines, ports and dev servers
 are not supported, and the job runs as your user on that machine. A lease is
 never transferred to a child on another machine; that child leases its own.
 
-**Cleanup on the other machine.** A remote run removes only what nobody can still be using,
+**Cleanup on the other machine.** Do not interrupt a remote run while its result returns: an interruption can leave an unreturned marker and files only in the mirror. Ask the Slots operator to recover them by hand on the remote machine, first confirming every writer on the remote machine has stopped (an interrupted run may still write), then copying needed files, and only then removing the marker. An explicit recovery command is planned.
+
+A remote run removes only what nobody can still be using,
 and never touches anything a live run or an unfinished transfer holds:
 
 - *Mirrors* (`~/.bb-slots/work/<key>`, one per worktree key, plus `<key>-git`). A mirror is removed
@@ -464,7 +466,7 @@ and never touches anything a live run or an unfinished transfer holds:
   cannot finish, the marker is put back. A run creates its mirror only after it holds the locks.
   Metadata left by a cut-short removal is removed under the same locks, by age.
 - *Unreturned marker.* Before the command starts the runner writes `<key>.unreturned.<nonce>` beside
-  the mirror and stamps it again when the run ends. The wrapper removes its own marker only when
+  the mirror and stamps it again when the run ends. It means the result has not been confirmed returned. Do not interrupt a remote run while its result returns. The wrapper removes its own marker only when
   every returned upload and deletion was applied, or nothing changed: a kept local version, a
   skipped file, an over-limit result, a failed read, an interruption or a lost connection leaves it.
   A mirror with a marker under 8 days since its last stamp is not removed. The next run of the same
@@ -472,8 +474,7 @@ and never touches anything a live run or an unfinished transfer holds:
   packed result, with every part), it prints a warning with the result folder and the marker and
   refreshes the mirror. When the files exist only in the mirror (a result over the limit, a failed
   pack, a run that never wrote its summary), it does not refresh the mirror: the run is refused
-  before anything is changed, with a setup failure that makes the wrapper run the command locally,
-  until you have copied the files out and removed the marker. A marker that cannot be written fails the setup before the command starts, with the
+  before anything is changed. Automatic placement runs the command locally; an explicit target stops with exit 69. The Slots operator recovers the files by hand on the remote machine, first confirming every writer on the remote machine has stopped (an interrupted run may still write), then copying the needed files, and only then removing the marker. An explicit recovery command is planned. A marker that cannot be written fails the setup before the command starts, with the
   usual local retry. The mirror is a cache, not storage: recover what you need from the result
   folder, or from the mirror (see "Results"). A run that ends before it began changing the mirror
   (for example when its transfer budget ends while it waits for the lock) leaves the mirror and its

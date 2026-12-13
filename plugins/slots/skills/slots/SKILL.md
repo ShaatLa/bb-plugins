@@ -82,6 +82,8 @@ Files that did not come back stay in `~/.bb-slots/returns/<attempt>` there for 8
 run prints the path (the README, "Cleanup on the other machine", describes the packed parts, the
 deletion record and recovery from the mirror before the next run refreshes it). `--no-sweep` skips the cleanup of other sessions' leftovers for one run
 (see the README, "Cleanup on the other machine"); it does not replace an exclusive window.
+An unreturned marker means the result was not confirmed returned; files may exist only in the mirror. Do not interrupt a remote run while its result returns. If the run reports `an earlier run from this worktree on this machine left files that exist only in the mirror`, ask the Slots operator to recover the files by hand on the remote machine, first confirming every writer on the remote machine has stopped (an interrupted run may still write), then copying the needed files, and only then removing the marker. An explicit recovery command is planned. Automatic placement runs the command locally; an explicit `--target-host` stops with exit 69.
+
 For ignored input files, pass repeatable `--git --include <path>` with paths
 relative to the worktree root. A directory sends its regular files recursively,
 including hidden files. Select only the files needed by the command. Includes

@@ -642,7 +642,27 @@ for u in "$m".unreturned.*; do
   esac
   case $ustate in
     none|packed) ;;
-    *) fail "an earlier run from this worktree on this machine left files that exist only in the mirror $m (its result: $ustate); this run does not refresh the mirror over them. Copy out what you need, remove $u, and run again" ;;
+    *)
+      case $ustate in
+        missing) cause="no result summary"
+          case $ua in
+            term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
+              [ -z "$(sed -n "/^status=/p" "$ur.meta" 2>/dev/null)" ] || cause="unknown result state" ;;
+          esac ;; unreadable) cause="unreadable result summary" ;;
+        incomplete) cause="result parts missing" ;; skipped) cause="result over the limit" ;;
+        failed) cause="result could not be prepared" ;; *) cause="unknown result state" ;;
+      esac
+      # Check the status bytes separately for display: shell substitution can discard NULs.
+      case $ua in
+        term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9])
+          expected=$ustate; case $ustate in unreadable|incomplete) expected=packed ;; missing) expected=__no_status_expected__ ;; esac
+          if [ -f "$ur.meta" ] && ! perl -e "use strict; use warnings; my (\$file,\$expected)=@ARGV; open my \$f, \"<\", \$file or exit 1; binmode \$f; my @s = grep { /^status=/ } <\$f>; exit(@s == 0 && \$expected eq \"__no_status_expected__\" ? 0 : @s == 1 && \$s[0] eq \"status=\$expected\\n\" ? 0 : 1);" "$ur.meta" "$expected"; then cause="unknown result state"; fi ;;
+      esac
+      result="no result folder recorded"
+      if (LC_ALL=C; export LC_ALL; case $ua in
+        term_[a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9][a-z0-9]) exit 0 ;;
+        *) exit 1 ;; esac); then result="~/.bb-slots/returns/$ua"; fi
+      fail "an earlier run from this worktree on this machine left files that exist only in the mirror ~/.bb-slots/work/${m##*/}; result: $result; cause: $cause" ;;
   esac
   echo "slots-run: an earlier run from this worktree on this machine did not confirm that its files came back; they may be in $(sed -n "s/^returns=//p" "$u") or in the mirror $m, which this run refreshes; remove $u after recovering them" >&2
 done
@@ -2766,6 +2786,9 @@ else register_run; run_local "$@"; status=$?
 fi
 if [ -n "$target_host" ] && [ -n "$host" ] && [ -n "$interrupted" ]; then exit 130; fi
 if [ -n "$retry" ] && [ -z "$interrupted" ]; then
+  if [ "$setup_error" = mirror-unreturned ]; then
+    echo "slots-run: on $host: an earlier run left files only in the mirror on that machine; do not interrupt a remote run while its result returns; ask the Slots operator to recover them and remove the marker (the marker also expires 8 days after its last stamp); this run does not refresh that mirror" >&2
+  fi
   if [ -n "$target_host" ]; then
     echo "slots-run: remote setup failed; stopping on target $target_host" >&2
     exit 69

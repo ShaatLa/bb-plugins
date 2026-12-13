@@ -1,6 +1,6 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
-import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath, truncate } from "node:fs/promises";
+import { mkdtemp, writeFile, chmod, readFile, readdir, rm, mkdir, stat, utimes, symlink, realpath, truncate, readlink } from "node:fs/promises";
 import { openSync, closeSync } from "node:fs";
 import { gzipSync, gunzipSync } from "node:zlib";
 import { createHash, randomBytes } from "node:crypto";
@@ -727,6 +727,10 @@ case "$1 $2" in
       shift "$legacy_n"
     fi
     if [ -n "$PRE_MARK_DIR" ]; then mkdir -p "$FAKE_HOME/.bb-slots/work/${KEY_ARG}.unreturned.${NONCE_ARG}"; fi
+    if [ -n "$TRACE_RUNNER" ]; then
+      HOME="$FAKE_HOME" "$@" >"$LOG.runner" 2>&1; rc=$?
+      cat "$LOG.runner"; echo "Terminal $id exited with code $rc."; exit "$rc"
+    fi
     if [ -n "$FAKE_RECOVER" ]; then
       HOME="$FAKE_HOME" "$@" >"$LOG.target-scroll" 2>&1
       exit 69
@@ -3471,6 +3475,32 @@ it("takes over a lock directory only when the marker is all that is in it, and k
   await rm(join(dir, "sub"), { recursive: true }); expect(h.perl("reap", h.base, OWN, "1").status).toBe(0);
   expect(await h.has(OLD)).toBe(false); expect(await h.has(`${OLD}.lock`)).toBe(false); // with only the marker, the lock is taken over and the mirror goes
 });
+// Snapshot all mirror entries and every unreturned marker, including their bytes.
+async function unreturnedSnapshot(w: Awaited<ReturnType<typeof world>>) {
+  const tree: string[] = [];
+  async function walk(dir: string, prefix = "") {
+    for (const entry of (await readdir(dir, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const name = prefix + entry.name, path = join(dir, entry.name);
+      if (entry.isDirectory()) { tree.push(`dir:${name}`); await walk(path, `${name}/`); }
+      else if (entry.isSymbolicLink()) tree.push(`link:${name}:${await readlink(path)}`);
+      else tree.push(`file:${name}:${createHash("sha256").update(await readFile(path)).digest("hex")}`);
+    }
+  }
+  await walk(w.mirror);
+  const work = join(w.home, ".bb-slots", "work");
+  const markers = await Promise.all((await readdir(work)).filter(f => f.includes(".unreturned.")).sort().map(async f => [f, (await readFile(join(work, f))).toString("base64"), (await stat(join(work, f), { bigint: true })).mtimeNs.toString()]));
+  return { tree, markers };
+}
+async function expectRefusalAdjacent(w: Awaited<ReturnType<typeof world>>, cause: string) {
+  const raw = await readFile(join(w.dir, "log.runner"), "utf8");
+  const lines = raw.split("\n");
+  expect(lines).toHaveLength(3); expect(lines[2]).toBe("");
+  const marker = lines.findIndex(line => line.startsWith("slots-run setup-failed "));
+  expect(marker).toBe(1);
+  const line = lines[marker - 1]!;
+  expect(line).toMatch(/^slots-run: an earlier run from this worktree on this machine left files that exist only in the mirror /);
+  expect(line).toContain(`cause: ${cause}`); expect(line).toMatch(/^[\x20-\x7e]+$/);
+}
 // --- Third review: files that exist only in the mirror, trailing slashes, exact counts, ownership of the mirror preparation ---
 it("does not refresh a mirror that holds the only copy of an earlier run's files, until the owner has removed the marker", async () => {
   const w = await world(), work = join(w.home, ".bb-slots", "work");
@@ -3478,15 +3508,66 @@ it("does not refresh a mirror that holds the only copy of an earlier run's files
   expect(first.status, first.stderr).toBe(0); expect(first.stderr).toContain("SLOTS_RUN_RETURN_MAX");
   expect(await readFile(join(w.mirror, "newfile.txt"), "utf8")).toBe("remote-content-over-ten\n");
   const marks = (await readdir(work)).filter(f => f.includes(".unreturned.")); expect(marks).toHaveLength(1);
-  const second = await w.sh("echo ran-here");
+  const before = await unreturnedSnapshot(w);
+  const second = await w.sh("echo ran-here", { TRACE_RUNNER: "1" });
+  await expectRefusalAdjacent(w, "result over the limit");
+  expect(await unreturnedSnapshot(w)).toEqual(before);
   expect(second.status, second.stderr).toBe(0); expect(second.stdout).toContain("exist only in the mirror"); expect(second.stdout).toContain("ran-here");
+  const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
+  expect(done).toBeTruthy(); expect(done).not.toContain("~/.bb-slots"); expect(done).not.toContain("status=");
   expect(second.stderr).toContain("retrying locally");
+  expect(second.stderr).toContain("on host_example:"); expect(second.stderr).toContain("ask the Slots operator");
+  expect(second.stdout).toContain(`~/.bb-slots/work/${w.key}`);
+  expect(second.stdout).toMatch(/~\/\.bb-slots\/returns\/term_[a-z0-9]{10}; cause: result over the limit/);
   expect(await readFile(join(w.mirror, "newfile.txt"), "utf8")).toBe("remote-content-over-ten\n"); // the only copy is still there
   expect((await readdir(work)).filter(f => f.includes(".unreturned."))).toEqual(marks);
   await rm(join(work, marks[0]!)); // recovered: the next run refreshes the mirror as usual
   const third = await w.sh("echo again");
   expect(third.status, third.stderr).toBe(0); expect(third.stdout).not.toContain("exist only in the mirror"); expect(third.stderr).not.toContain("retrying locally");
   expect(await exists(join(w.mirror, "newfile.txt"))).toBe(false);
+}, 90000);
+it.each([
+  ["missing", "", "no result summary"],
+  ["literal missing", "status=missing\n", "unknown result state"],
+  ["non-ascii attempt", "", "no result summary"],
+  ["unreadable", "status=packed\nparts=bad\n", "unreadable result summary"],
+  ["incomplete", "status=packed\nparts=1\n", "result parts missing"],
+  ["skipped", "status=skipped\n", "result over the limit"],
+  ["failed", "status=failed\n", "result could not be prepared"],
+  ["empty", "status=\n", "unknown result state"],
+  ["nul", "status=failed\u0000\n", "unknown result state"],
+  ["malformed", "status=bad\nstatus=evil\u0001\n", "unknown result state"],
+  ["bad attempt", "", "no result summary"],
+])("reports an unreturned result safely: %s", async (kind, meta, cause) => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"), attempt = kind === "bad attempt" ? "unsafe-value" : kind === "non-ascii attempt" ? "term_abcdefghié" : "term_abcdefghij";
+  await mkdir(w.mirror, { recursive: true }); await writeFile(join(w.mirror, "only"), "preserve");
+  const marker = join(work, `${w.key}.unreturned.test`), markerText = `attempt=${attempt}\n`;
+  await writeFile(marker, markerText);
+  if (meta) { const result = join(w.home, ".bb-slots", "returns", attempt); await mkdir(result, { recursive: true }); await writeFile(join(result, "ret.meta"), meta); }
+  const before = await unreturnedSnapshot(w);
+  const r = await w.sh("echo local", { TRACE_RUNNER: "1", ...(kind === "non-ascii attempt" ? { LC_ALL: "en_US.UTF-8" } : {}) });
+  await expectRefusalAdjacent(w, cause);
+  expect(await unreturnedSnapshot(w)).toEqual(before);
+  const line = r.stdout.split("\n").find(x => x.includes("an earlier run from this worktree on this machine left files"))!;
+  expect(line).toContain(`~/.bb-slots/work/${w.key}`); expect(line).toContain(`cause: ${cause}`);
+  expect(line).toContain(kind === "bad attempt" || kind === "non-ascii attempt" ? "no result folder recorded" : `~/.bb-slots/returns/${attempt}`);
+  expect(line).toMatch(/^[\x20-\x7e]+$/); expect(line).not.toContain("unsafe-value"); expect(line).not.toContain("é");
+  expect(r.stderr).toContain("do not interrupt a remote run"); expect(r.stderr).toContain("retrying locally");
+  const done = (await w.log()).split("\n").find(x => x.includes("--setup-error mirror-unreturned"));
+  expect(done).toBeTruthy(); expect(done).not.toContain("~/.bb-slots"); expect(done).not.toContain("status=");
+  expect(await readFile(marker, "utf8")).toBe(markerText); expect(await readFile(join(w.mirror, "only"), "utf8")).toBe("preserve");
+}, 90000);
+it("stops a targeted run when the mirror has an unreturned result", async () => {
+  const w = await world(), work = join(w.home, ".bb-slots", "work"); await mkdir(w.mirror, { recursive: true });
+  const marker = join(work, `${w.key}.unreturned.test`); await writeFile(marker, "attempt=term_abcdefghij\n"); await writeFile(join(w.mirror, "only"), "preserve");
+  const before = await unreturnedSnapshot(w);
+  const r = await runSh(targetArgs(w, "touch sentinel"), { cwd: w.repo, encoding: "utf8", timeout: 60000, env: w.env({ TARGET_GRANT: targetGrant() }) });
+  expect(await unreturnedSnapshot(w)).toEqual(before);
+  expect(r.status).toBe(69); expect(r.stdout).toContain(`~/.bb-slots/work/${w.key}`);
+  expect(r.stdout).toContain("~/.bb-slots/returns/term_abcdefghij; cause: no result summary");
+  expect(r.stderr).toContain("ask the Slots operator"); expect(r.stderr).toContain("stopping on target host_example");
+  expect(r.stderr).not.toContain("retrying locally"); expect(r.stdout).not.toContain("retrying locally"); expect(await exists(join(w.repo, "sentinel"))).toBe(false);
+  expect(await readFile(marker, "utf8")).toBe("attempt=term_abcdefghij\n"); expect(await readFile(join(w.mirror, "only"), "utf8")).toBe("preserve");
 }, 90000);
 it("checks a managed folder on its normalized path: a trailing slash, a doubled one or a dot never turns a link into its target", async () => {
   const h = await plHelper(), outside = join(h.root, "outside"); await mkdir(outside);
