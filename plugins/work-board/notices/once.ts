@@ -48,6 +48,8 @@ export interface OnceNotices<Row extends NoticeRow> {
   managerFallback?(row: Row): boolean;
   /** Asked right before a `pending` or failed row is claimed, with no wait in between: true cancels the row, which is then never sent. */
   stale?(db: Database, row: Row): boolean;
+  /** Delete superseded notices only while no transport has been attempted. */
+  superseded?(db: Database, row: Row): boolean;
   /** Resolve additional send evidence. Null needs no guard; undefined asks for a later retry. */
   ready?(bb: BbPluginApi, row: Row, recipient?: string): Promise<(() => boolean) | null | undefined>;
   /**
@@ -97,12 +99,15 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
   }
 
   async function send(bb: BbPluginApi, db: Database, row: Row) {
+    const discard = (states: string) => db.prepare<(string | number | null)[]>(`DELETE FROM ${table} WHERE ${key}=? AND state IN (${states})`).run(row[key] as string);
+    if (config.superseded?.(db, row)) { discard("'pending','failed_on_card'"); return; }
     let recipient: Awaited<ReturnType<typeof resolveRecipient>>;
     try { recipient = await resolveRecipient(bb, db, row); } catch (error) {
       // A transient read failure proves nothing was sent: wait a minute and look again.
       update(db, row, { last_error: errorMessage(error), next_at: new Date(Date.now() + BACKOFF_START_MS).toISOString() });
       return;
     }
+    if (config.superseded?.(db, row)) { discard("'pending','failed_on_card'"); return; }
     if (config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
     const ready = config.ready ? await config.ready(bb, row, recipient?.threadId) : null;
     if (ready !== null && config.stale?.(db, row)) { update(db, row, { state: "canceled", next_at: null, last_error: null }); config.settled?.(bb, db, row, "canceled"); return; }
@@ -122,8 +127,8 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
     // Claimed before the write: from here a row that may have been written is never sent again.
     update(db, row, { state: "sending", attempts: row.attempts + 1, recipient: recipient.threadId, attempted_at: at, next_at: null, last_error: null, cursor: null });
     let withheld = false;
-    const guard = ready ? () => {
-      withheld = Boolean(config.stale?.(db, row)) || !ready();
+    const guard = ready || config.superseded ? () => {
+      withheld = Boolean(config.stale?.(db, row)) || Boolean(config.superseded?.(db, row)) || (ready != null && !ready());
       return !withheld;
     } : undefined;
     let receipt: Receipt;
@@ -131,6 +136,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       receipt = { outcome: "unknown", error: errorMessage(error) };
     }
     if (withheld) {
+      if (config.superseded?.(db, row)) { discard("'sending'"); return; }
       const stale = config.stale?.(db, row);
       update(db, row, { ...previousAttempt, state: stale ? "canceled" : before, next_at: stale ? null : retryAt() });
       if (stale) config.settled?.(bb, db, row, "canceled");
@@ -191,7 +197,7 @@ export function createOnceNotices<Row extends NoticeRow>(config: OnceNotices<Row
       for (const row of rows) {
         try {
           // Nothing runs concurrently, so a `sending` row is one a restart interrupted.
-          if (row.state === "pending" || row.state === "failed_on_card") { if (!row.next_at || row.next_at <= new Date().toISOString()) await send(bb, db, row); }
+          if (row.state === "pending" || row.state === "failed_on_card") { if (config.superseded?.(db, row) || !row.next_at || row.next_at <= new Date().toISOString()) await send(bb, db, row); }
           else await reconcile(bb, db, row);
         } catch (error) {
           bb.log.warn(`${label} ${String(row[key])} failed: ${errorMessage(error)}`);

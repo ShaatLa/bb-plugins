@@ -81,6 +81,7 @@ async function appendToQueuedNotice(
         part.type !== "text" ||
         isExecutorReminderText(part.text) ||
         part.text.includes(WORKING_NOT_STARTED_MARKER_PREFIX) ||
+        part.text.includes("<!-- work-board-pause-expiry:") ||
         last.originPluginId !== bb.pluginId ||
         // bb marks a row held for a busy thread `waiting`; both states are still unsent.
         (last.state !== "queued" && last.state !== "waiting") ||
@@ -105,7 +106,7 @@ async function appendToQueuedNotice(
 
 // Concurrent deliveries to one thread would both see the same last row, so each thread's append-or-send runs in turn.
 const threadChains = new Map<string, Promise<unknown>>();
-function serialPerThread<T>(threadId: string, job: () => Promise<T>): Promise<T> {
+export function serialPerThread<T>(threadId: string, job: () => Promise<T>): Promise<T> {
   const run = (threadChains.get(threadId) ?? Promise.resolve()).then(job);
   const tail = run.then(() => undefined, () => undefined);
   threadChains.set(threadId, tail);
@@ -542,7 +543,7 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
       return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}` } };
     }
     const part = last?.content.length === 1 ? last.content[0] : undefined;
-    if (!last || !part || part.type !== "text" || isExecutorReminderText(part.text) || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
+    if (!last || !part || part.type !== "text" || isExecutorReminderText(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
     try {
       await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
       return { kind: "done", receipt: { outcome: "appended", queuedMessageId: last.id } };

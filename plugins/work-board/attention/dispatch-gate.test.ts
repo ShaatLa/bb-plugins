@@ -4,11 +4,13 @@ import { boundWaitDecision } from "../shared/wait-reason";
 import { hostAccepts } from "./host-wait-contract";
 import { makeMessageDispatchHookContext, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { registerLifecycle } from "../lifecycle";
-import { setPauseMode, startManualPause } from "../pause/store";
-import { notifyThread } from "../steer";
+import { endPauses, recordExpiredManualPause, setPauseMode, startManualPause } from "../pause/store";
+import { drainPauseExpiryNotices, noticeText } from "../pause/expiry";
+import { deliverWithReceipt, notifyThread } from "../steer";
 import { goLive, setup } from "./fixtures";
 import { registerDispatchGate } from "./dispatch-gate";
 import { syncCapacityWaits } from "./capacity-wait";
+import { createStructuredStore } from "../structured/store";
 
 // Every decision of the real hook must leave through the one boundary; the spy runs the real function.
 vi.mock("../shared/wait-reason", async (importOriginal) => {
@@ -50,6 +52,187 @@ const lastEnd = async (f: Fixture) => {
 };
 const wait = (reason = "removing a stale Work Board reminder") => ({ action: "wait", reason, sendAt: expect.any(Number) });
 const delay = (decision: unknown) => (decision as { sendAt: number }).sendAt - Date.now();
+const expiryText = (f: Fixture, id: string) => `${noticeText(f.db, f.db.prepare("SELECT * FROM pause_expiry_notices WHERE pause_id=?").get(id) as Parameters<typeof noticeText>[1], "")}\n\n<!-- work-board-pause-expiry:${id} -->`;
+
+it("keeps a replacement pause when the old expiry is drained and dispatched after its deadline", async () => {
+  const f = setup();
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    const task = f.card("Example");
+    f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+    const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+    vi.advanceTimersByTime(70_000);
+    const fresh = startManualPause(f.db, task.id, "second", 2 * 60 * 60_000, THREAD);
+    const g = gate(f);
+    const body = expiryText(f, old.id);
+    expect(await g.inline(body, "work-board")).toMatchObject({ action: "reject" });
+    await drainPauseExpiryNotices(f.bb);
+    await drainPauseExpiryNotices(f.bb);
+    expect(f.threads.sends).toBe(0);
+    expect(f.db.prepare("SELECT id, until FROM task_pauses WHERE task_id=? AND signal='manual'").get(task.id)).toEqual({ id: fresh.id, until: fresh.until });
+    expect(f.db.prepare("SELECT count(*) AS n FROM pause_expiry_notices").get()).toEqual({ n: 0 });
+  } finally { vi.useRealTimers(); await f.dispose(); }
+});
+
+it("withdraws a superseded expiry and preserves real queued input", async () => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const fresh = startManualPause(f.db, task.id, "second", 120_000, THREAD);
+  const g = gate(f);
+  const notice = f.threads.addRow(THREAD, expiryText(f, old.id), "work-board");
+  const user = g.user();
+  expect(await g.queued([g.rowOf(notice), g.rowOf(user)])).toMatchObject(wait());
+  await vi.waitFor(() => expect(f.threads.rows.map(row => row.id)).not.toContain(notice.id));
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ id: fresh.id });
+  expect(await g.queued([g.rowOf(user)])).toEqual({ action: "proceed" });
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
+
+it.each(["replacement", "different-expiry", "other-origin"] as const)("does not purge an expiry row changed to %s on reread", async change => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const second = startManualPause(f.db, task.id, "second", 60_000, THREAD);
+  second.started_at = "2001-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, second, new Date().toISOString()); })();
+  startManualPause(f.db, task.id, "third", 120_000, THREAD);
+  const row = f.threads.addRow(THREAD, expiryText(f, old.id), "work-board");
+  let observed!: () => void;
+  const reread = new Promise<void>(resolve => { observed = resolve; });
+  const list = f.threads.sdk.threads.queuedMessages.list;
+  f.harness.sdk.stub("threads.queuedMessages.list", async (args: Parameters<typeof list>[0]) => {
+    if (change === "replacement") row.content[0]!.text = "Owner answered: continue";
+    if (change === "different-expiry") row.content[0]!.text = expiryText(f, second.id);
+    if (change === "other-origin") row.originPluginId = "other-plugin";
+    const result = await list(args);
+    observed();
+    return result;
+  });
+  const g = gate(f);
+  expect(await g.queued([g.rowOf(row)])).toMatchObject(wait());
+  await reread;
+  for (let i = 0; i < 10; i++) await Promise.resolve();
+  expect(f.threads.rows).toContain(row);
+  expect(f.threads.deletes).toBe(0);
+  await f.dispose();
+});
+
+it("lets a current expiry through without clearing another pause", async () => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const other = f.card("Other");
+  f.store.tasks.upsertTaskThread({ taskId: other.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const fresh = startManualPause(f.db, other.id, "waiting", 120_000, THREAD);
+  const g = gate(f);
+  expect(await g.inline(expiryText(f, old.id), "work-board")).toEqual({ action: "proceed" });
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(other.id)).toEqual({ id: fresh.id });
+  await f.dispose();
+});
+
+it("rechecks an expiry after the asynchronous recovery queue read", async () => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const row = f.threads.addRow(THREAD, expiryText(f, old.id), "work-board");
+  const g = gate(f);
+  let release!: () => void;
+  f.threads.listGateOnce = new Promise<void>(resolve => { release = resolve; });
+  const ctx = makeMessageDispatchHookContext({ thread: { id: THREAD, status: "error" }, queuedMessages: [g.rowOf(row)] });
+  const decision = g.hook(ctx);
+  await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+  const fresh = startManualPause(f.db, task.id, "second", 120_000, THREAD);
+  release();
+  expect(await decision).toMatchObject({ action: "wait" });
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ id: fresh.id });
+  expect(await g.queued([g.rowOf(row)])).toMatchObject(wait());
+  await vi.waitFor(() => expect(f.threads.rows.map(item => item.id)).not.toContain(row.id));
+  await f.dispose();
+});
+
+it("keeps appended input in a legacy expiry row and clears the pause", async () => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  startManualPause(f.db, task.id, "second", 120_000, THREAD);
+  const g = gate(f);
+  const row = f.threads.addRow(THREAD, `Expired\n\n<!-- work-board-pause-expiry:${old.id} -->\n\n---\n\nOwner answered: continue`, "work-board");
+  expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+  expect(f.threads.rows.map(item => item.id)).toContain(row.id);
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
+
+it.each(["prepended", "other-origin"] as const)("treats a %s expiry lookalike as real input", async kind => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  startManualPause(f.db, task.id, "second", 120_000, THREAD);
+  const body = expiryText(f, old.id);
+  const g = gate(f);
+  const row = f.threads.addRow(THREAD, kind === "prepended" ? `Owner answered: continue\n${body}` : body, kind === "prepended" ? "work-board" : "another-plugin");
+  expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+  expect(f.threads.rows).toContain(row);
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
+
+it("keeps expiry rows isolated from both notice append transports", async () => {
+  const f = setup();
+  const row = f.threads.addRow(THREAD, "Expiry\n\n<!-- work-board-pause-expiry:pause_example -->", "work-board");
+  await notifyThread(f.bb, THREAD, "An owner answer");
+  expect(f.threads.rows).toHaveLength(2);
+  expect(row.content[0]!.text).not.toContain("owner answer");
+  f.threads.rows.pop();
+  await deliverWithReceipt(f.bb, THREAD, "Another answer", "<!-- example-marker -->");
+  expect(f.threads.rows).toHaveLength(2);
+  expect(row.content[0]!.text).not.toContain("Another answer");
+  await f.dispose();
+});
+
+it("delivers a real owner decision in a legacy expiry append envelope", async () => {
+  const f = setup();
+  const task = f.card("Example");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: THREAD, title: "Worker", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const questions = createStructuredStore(f.bb, f.store).handlers;
+  const question = (await questions.createQuestion({ taskId: task.id, kind: "decision", askedByThread: THREAD, prompt: "Continue?", steps: [], options: ["Continue", "Stop"], mode: "single" })).question;
+  const old = startManualPause(f.db, task.id, "first", 60_000, THREAD);
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  startManualPause(f.db, task.id, "second", 120_000, THREAD);
+  // Produce the answer through the actual append transport, then substitute the legacy first notice.
+  const row = f.threads.addRow(THREAD, "Legacy placeholder", "work-board");
+  await questions.answerQuestion({ questionId: question.id, revision: question.revision, selectedOptionIds: [question.options[0]!.id], authorName: "Owner" });
+  expect(f.threads.rows).toHaveLength(1);
+  expect(row.content[0]!.text).toContain("Continue");
+  expect(row.content[0]!.text).toContain("\n\n---\n\n");
+  row.content[0]!.text = row.content[0]!.text.replace("Legacy placeholder", expiryText(f, old.id));
+  const g = gate(f);
+  expect(await g.queued([g.rowOf(row)])).toEqual({ action: "proceed" });
+  expect(f.threads.rows).toContain(row);
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
 
 it("withdraws a legacy reminder addressed to a reader while preserving their real input", async () => {
   const f = setup();
@@ -390,6 +573,233 @@ async function managerBatch(f: Fixture, count = 1) {
   const cards = Array.from({ length: count }, (_, n) => f.card(`Card ${n}`));
   return { cards, row: legacyBatch(f, cards) };
 }
+
+it.each(["all-stale", "inline-stale", "current-batch", "current-expiry", "separate-answer", "same-row-answer", "separate-current"] as const)("preserves a superseded expiry with a pending batch: %s", async mode => {
+  const f = setup();
+  const { cards, row } = await managerBatch(f);
+  const task = f.card("Other");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, "thr_manager");
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const pause = startManualPause(f.db, task.id, "second", 120_000, "thr_manager");
+  const attempt = f.db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE queued_message_id=?").get(row.id)!;
+  if (mode !== "current-batch") for (const item of f.db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=?").all(attempt.attempt_id)) f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'pending',?,'stale batch')").run(attempt.attempt_id, item.occurrence_id, new Date().toISOString());
+  let firstExpiry = old;
+  if (mode === "current-expiry") {
+    const another = f.card("Current expiry");
+    firstExpiry = startManualPause(f.db, another.id, "waiting", 60_000, "thr_manager");
+    f.db.transaction(() => { endPauses(f.db, another.id, "expired", "system"); recordExpiredManualPause(f.db, firstExpiry, new Date().toISOString()); })();
+  }
+  row.content[0]!.text = `${expiryText(f, firstExpiry.id)}\n\n---\n\n${row.content[0]!.text}${mode === "same-row-answer" ? "\n\n---\n\nOwner answered: continue" : ""}`;
+  const additional = mode === "separate-answer" ? f.threads.addRow("thr_manager", "Continue", "user-origin") : mode === "separate-current" ? legacyBatch(f, cards) : undefined;
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const rows = [row, ...(additional ? [additional] : [])].map(item => ({ id: item.id, content: text(item.content[0]!.text), originPluginId: item.originPluginId, senderThreadId: null }));
+  const ctx = mode === "inline-stale" ? makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, input: { text: row.content[0]!.text }, originPluginId: "work-board" }) : makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: rows });
+  const first = await hook(ctx);
+  if (first.action === "wait" && first.reason === "checking linked sessions") await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+  const result = first.action === "wait" && first.reason === "checking linked sessions" ? await hook(ctx) : first;
+  expect(result.action).toBe(mode === "all-stale" || mode === "inline-stale" ? "wait" : "proceed");
+  expect(f.threads.rows).toContain(row);
+  expect(f.threads.deletes).toBe(0);
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual(mode.includes("answer") ? undefined : { id: pause.id });
+  await f.dispose();
+});
+
+it("rechecks the remaining current advisory after recovery for a mixed row", async () => {
+  const f = setup();
+  const { row } = await managerBatch(f);
+  const task = f.card("Other");
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, "thr_manager");
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  const pause = startManualPause(f.db, task.id, "second", 120_000, "thr_manager");
+  row.content[0]!.text = `${expiryText(f, old.id)}\n\n---\n\n${row.content[0]!.text}`;
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager", status: "error" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+  expect(await hook(ctx)).toMatchObject({ action: "wait" });
+  await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+  let release!: () => void;
+  f.threads.listGateOnce = new Promise<void>(resolve => { release = resolve; });
+  const decision = hook(ctx);
+  await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+  const attempt = f.db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE queued_message_id=?").get(row.id)!;
+  for (const item of f.db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=?").all(attempt.attempt_id)) f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'pending',?,'stale batch')").run(attempt.attempt_id, item.occurrence_id, new Date().toISOString());
+  release();
+  expect(await decision).toMatchObject({ action: "wait" });
+  expect(f.threads.rows).toContain(row);
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(task.id)).toEqual({ id: pause.id });
+  await f.dispose();
+});
+
+it.each(["dispatch", "recovery"] as const)("serializes %s batch withdrawal with both answer transports", async path => {
+  for (const transport of ["ordinary", "marked"] as const) {
+    const f = setup();
+    const { cards, row } = await managerBatch(f);
+    const attempt = f.db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE queued_message_id=?").get(row.id)!;
+    const items = f.db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=?").all(attempt.attempt_id);
+    let release!: () => void, entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const remove = f.threads.sdk.threads.queuedMessages.delete;
+    f.harness.sdk.stub("threads.queuedMessages.delete", async (args: { threadId: string; queuedMessageId: string }) => { entered(); await gate; return remove(args); });
+    let recovery: Promise<unknown> | undefined;
+    if (path === "recovery") {
+      for (const item of items) f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'pending',?,'stale batch')").run(attempt.attempt_id, item.occurrence_id, new Date().toISOString());
+      recovery = f.service.recover(f.tracker.id);
+    } else {
+      startManualPause(f.db, cards[0]!.id, "waiting", 60_000, "thr_example");
+      registerDispatchGate(f.bb);
+      const hook = f.harness.registrations.hooks["message.dispatch"]!;
+      const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+      expect(await hook(ctx)).toMatchObject({ action: "wait" });
+      await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+      expect(await hook(ctx)).toMatchObject({ action: "wait" });
+    }
+    await started;
+    const answer = transport === "ordinary" ? notifyThread(f.bb, "thr_manager", "Owner answered: continue") : deliverWithReceipt(f.bb, "thr_manager", "Owner answered: continue", "<!-- answer-example -->");
+    for (let i = 0; i < 10; i++) await Promise.resolve();
+    const updatesBeforeRelease = f.threads.updates;
+    release();
+    await Promise.all([answer, recovery]);
+    expect(updatesBeforeRelease).toBe(0);
+    expect(f.threads.rows.some(item => item.content[0]!.text.includes("Owner answered: continue"))).toBe(true);
+    expect(f.threads.rows.some(item => item.id === row.id)).toBe(false);
+    await f.dispose();
+  }
+});
+
+it.each(["dispatch", "recovery"] as const)("preserves an answer already appending before %s withdrawal", async path => {
+  for (const transport of ["ordinary", "marked"] as const) {
+    const f = setup();
+    const { cards, row } = await managerBatch(f);
+    const attempt = f.db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE queued_message_id=?").get(row.id)!;
+    const items = f.db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=?").all(attempt.attempt_id);
+    let release!: () => void, entered!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const gate = new Promise<void>(resolve => { release = resolve; });
+    const update = f.threads.sdk.threads.queuedMessages.update;
+    f.harness.sdk.stub("threads.queuedMessages.update", async (args: Parameters<typeof update>[0]) => { entered(); await gate; return update(args); });
+    const answer = transport === "ordinary" ? notifyThread(f.bb, "thr_manager", "Owner answered: continue") : deliverWithReceipt(f.bb, "thr_manager", "Owner answered: continue", "<!-- answer-example -->");
+    await started;
+    let recovery: Promise<unknown> | undefined;
+    if (path === "recovery") {
+      for (const item of items) f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'pending',?,'stale batch')").run(attempt.attempt_id, item.occurrence_id, new Date().toISOString());
+      const before = f.threads.queueCalls;
+      recovery = f.service.recover(f.tracker.id);
+      await vi.waitFor(() => expect(f.threads.queueCalls).toBeGreaterThan(before));
+    } else {
+      startManualPause(f.db, cards[0]!.id, "waiting", 60_000, "thr_example");
+      registerDispatchGate(f.bb);
+      const hook = f.harness.registrations.hooks["message.dispatch"]!;
+      const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+      expect(await hook(ctx)).toMatchObject({ action: "wait" });
+      await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+      expect(await hook(ctx)).toMatchObject({ action: "wait" });
+    }
+    expect(f.threads.deletes).toBe(0);
+    release();
+    await Promise.all([answer, recovery]);
+    await vi.waitFor(() => expect(f.db.prepare("SELECT count(*) AS n FROM attention_withdrawals WHERE attempt_id=? AND state='pending'").get(attempt.attempt_id)).toEqual({ n: 0 }));
+    expect(f.threads.rows).toContain(row);
+    expect(row.content[0]!.text).toContain("Owner answered: continue");
+    expect(f.threads.deletes).toBe(0);
+    await f.dispose();
+  }
+});
+
+it("keeps a legacy expiry, attention batch and answer through withdrawal recovery", async () => {
+  const f = setup();
+  const { cards, row } = await managerBatch(f);
+  const attempt = f.db.prepare<[string], { attempt_id: string }>("SELECT attempt_id FROM attention_attempts WHERE queued_message_id=?").get(row.id)!;
+  const items = f.db.prepare<[string], { occurrence_id: string }>("SELECT occurrence_id FROM attention_attempt_items WHERE attempt_id=?").all(attempt.attempt_id);
+  for (const item of items) f.db.prepare("INSERT INTO attention_withdrawals VALUES (?,?,'pending',?,'stale batch')").run(attempt.attempt_id, item.occurrence_id, new Date().toISOString());
+  const task = cards[0]!;
+  f.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const old = startManualPause(f.db, task.id, "first", 60_000, "thr_manager");
+  old.started_at = "2000-01-01T00:00:00.000Z";
+  f.db.transaction(() => { endPauses(f.db, task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  startManualPause(f.db, task.id, "second", 120_000, "thr_manager");
+  row.content[0]!.text = `${expiryText(f, old.id)}\n\n---\n\n${row.content[0]!.text}\n\n---\n\nOwner answered: continue`;
+  await f.service.recover(f.tracker.id);
+  expect(f.threads.rows).toContain(row);
+  expect(f.db.prepare("SELECT count(*) AS n FROM attention_withdrawals WHERE attempt_id=? AND state='pending'").get(attempt.attempt_id)).toEqual({ n: 0 });
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+  expect(await hook(ctx)).toEqual({ action: "proceed" });
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
+
+it("keeps an unrelated pause for a batch alone and ends it when real input joins", async () => {
+  const f = setup();
+  const { row } = await managerBatch(f);
+  const other = f.card("Other");
+  f.store.tasks.upsertTaskThread({ taskId: other.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  const pause = startManualPause(f.db, other.id, "waiting", 120_000, "thr_manager");
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const one = { id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null };
+  const context = (rows: typeof one[]) => makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: rows });
+  let checks = f.harness.recheckCount;
+  expect(await hook(context([one]))).toMatchObject({ action: "wait" });
+  await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(checks));
+  expect(await hook(context([one]))).toEqual({ action: "proceed" });
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(other.id)).toEqual({ id: pause.id });
+  const real = f.threads.addRow("thr_manager", "Continue", "user-origin");
+  checks = f.harness.recheckCount;
+  const two = { id: real.id, content: text(real.content[0]!.text), originPluginId: real.originPluginId, senderThreadId: null };
+  expect(await hook(context([one, two]))).toMatchObject({ action: "wait" });
+  await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(checks));
+  expect(await hook(context([one, two]))).toEqual({ action: "proceed" });
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(other.id)).toBeUndefined();
+  await f.dispose();
+});
+
+it("keeps prepended input when an attention batch is stale", async () => {
+  const f = setup();
+  const { cards, row } = await managerBatch(f);
+  f.store.tasks.upsertTaskThread({ taskId: cards[0]!.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  startManualPause(f.db, cards[0]!.id, "waiting", 120_000, "thr_manager");
+  row.content[0]!.text = `Owner answered: continue\n${row.content[0]!.text}`;
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+  expect(await hook(ctx)).toEqual({ action: "proceed" });
+  expect(f.threads.rows).toContain(row);
+  expect(await pauses(f)).toBe(0);
+  await f.dispose();
+});
+
+it.each(["expiry-and-batch", "two-batches"] as const)("keeps pauses for merged advisory-only %s", async kind => {
+  const f = setup();
+  const { cards, row } = await managerBatch(f);
+  const paused = f.card("Other");
+  f.store.tasks.upsertTaskThread({ taskId: paused.id, threadId: "thr_manager", title: "Manager", presetName: "Agent", liveStatus: "idle", linkOrigin: "manual" });
+  if (kind === "expiry-and-batch") {
+    const old = startManualPause(f.db, paused.id, "first", 60_000, "thr_manager");
+    old.started_at = "2000-01-01T00:00:00.000Z";
+    f.db.transaction(() => { endPauses(f.db, paused.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+    row.content[0]!.text = `${expiryText(f, old.id)}\n\n---\n\n${row.content[0]!.text}`;
+  } else {
+    const second = legacyBatch(f, cards);
+    row.content[0]!.text += `\n\n---\n\n${second.content[0]!.text}`;
+    f.threads.rows.splice(f.threads.rows.indexOf(second), 1);
+  }
+  const pause = startManualPause(f.db, paused.id, "waiting", 120_000, "thr_manager");
+  registerDispatchGate(f.bb);
+  const hook = f.harness.registrations.hooks["message.dispatch"]!;
+  const ctx = makeMessageDispatchHookContext({ thread: { id: "thr_manager" }, queuedMessages: [{ id: row.id, content: text(row.content[0]!.text), originPluginId: "work-board", senderThreadId: null }] });
+  expect(await hook(ctx)).toMatchObject({ action: "wait" });
+  await vi.waitFor(() => expect(f.harness.recheckCount).toBeGreaterThan(0));
+  expect(await hook(ctx)).toEqual({ action: "proceed" });
+  expect(f.db.prepare("SELECT id FROM task_pauses WHERE task_id=?").get(paused.id)).toEqual({ id: pause.id });
+  await f.dispose();
+});
 
 it("rechecks every dispatch and withdraws a mixed batch when a card clears", async () => {
   const f = setup();

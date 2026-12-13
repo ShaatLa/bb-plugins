@@ -2,8 +2,9 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { MANAGER, setup } from "../attention/fixtures";
 import { historyLimits, receiptPolling } from "../steer";
 import { drainPauseExpiryNotices } from "./expiry";
-import { endPauses, recordExpiredManualPause, startManualPause, startSignalPause } from "./store";
+import { endPauses, expireDuePauses, recordExpiredManualPause, startManualPause, startSignalPause } from "./store";
 import { sweepPauseSignals } from "./signals";
+import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
 const fixtures: { dispose: () => unknown }[] = [];
@@ -206,7 +207,8 @@ it("names the other applied pauses on the card in the notice", async () => {
   startManualPause(f.db, f.task.id, "newer", HOUR, "thr_setter");
   f.db.prepare("UPDATE pause_expiry_notices SET state='pending'").run();
   await drainPauseExpiryNotices(f.bb);
-  expect(f.to("thr_setter")[0]).toContain("still active: manual.");
+  expect(f.to("thr_setter")).toHaveLength(0);
+  expect(f.notices()).toBe(0);
 });
 
 it("sends no notice for a pause ended by resume or an extension, nor for an expired background pause", async () => {
@@ -219,4 +221,72 @@ it("sends no notice for a pause ended by resume or an extension, nor for an expi
   await f.sweep();
   expect(f.notices()).toBe(0);
   expect(f.threads.sends).toBe(0);
+});
+
+it("settles an owed expiry when a newer manual pause replaces it", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    const f = fixture();
+    const old = startManualPause(f.db, f.task.id, "first", MINUTE, "thr_setter");
+    vi.advanceTimersByTime(2 * MINUTE);
+    const fresh = startManualPause(f.db, f.task.id, "second", 2 * HOUR, "thr_setter");
+    await drainPauseExpiryNotices(f.bb);
+    await drainPauseExpiryNotices(f.bb);
+    expect(f.notices()).toBe(0);
+    expect(f.threads.sends).toBe(0);
+    expect(f.db.prepare("SELECT id, until FROM task_pauses WHERE task_id=? AND signal='manual'").get(f.task.id)).toEqual({ id: fresh.id, until: fresh.until });
+    expect(fresh.id).not.toBe(old.id);
+  } finally { vi.useRealTimers(); }
+});
+
+it("withholds a claimed expiry when replacement happens during the host check", async () => {
+  const f = fixture();
+  const old = startManualPause(f.db, f.task.id, "first", MINUTE, "thr_expiry_guard");
+  f.db.transaction(() => { endPauses(f.db, f.task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+  let release!: () => void, entered!: () => void;
+  const enteredCheck = new Promise<void>(resolve => { entered = resolve; });
+  const heldCheck = new Promise<void>(resolve => { release = resolve; });
+  f.harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => makeThreadResponse({ id: threadId, status: "idle", environmentId: "env_example" }));
+  f.harness.sdk.stub("environments.get", async () => { entered(); await heldCheck; return { id: "env_example", status: "ready" }; });
+  const drain = drainPauseExpiryNotices(f.bb);
+  await enteredCheck;
+  const replacement = startManualPause(f.db, f.task.id, "second", HOUR, "thr_expiry_guard");
+  release();
+  await drain;
+  await drainPauseExpiryNotices(f.bb);
+  expect(f.notices()).toBe(0);
+  expect(f.threads.sends).toBe(0);
+  expect(f.db.prepare("SELECT id, until FROM task_pauses WHERE task_id=? AND signal='manual'").get(f.task.id)).toEqual({ id: replacement.id, until: replacement.until });
+});
+
+it("recognizes a newer ended pause started in the same millisecond", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    const f = fixture();
+    const old = startManualPause(f.db, f.task.id, "first", MINUTE, "thr_setter");
+    f.db.transaction(() => { endPauses(f.db, f.task.id, "expired", "system"); recordExpiredManualPause(f.db, old, new Date().toISOString()); })();
+    startManualPause(f.db, f.task.id, "second", HOUR, "thr_setter");
+    f.db.transaction(() => endPauses(f.db, f.task.id, "resume", "owner"))();
+    await drainPauseExpiryNotices(f.bb);
+    expect(f.notices()).toBe(0);
+    expect(f.threads.sends).toBe(0);
+  } finally { vi.useRealTimers(); }
+});
+
+it("delivers the latest expiry after identical pauses start in the same millisecond", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.setSystemTime(new Date("2026-01-01T10:00:00Z"));
+    const f = fixture();
+    startManualPause(f.db, f.task.id, "same", MINUTE, "thr_setter");
+    const latest = startManualPause(f.db, f.task.id, "same", MINUTE, "thr_setter");
+    vi.advanceTimersByTime(MINUTE + 1);
+    f.db.transaction(() => expireDuePauses(f.db, new Date().toISOString()))();
+    await drainPauseExpiryNotices(f.bb);
+    expect(f.notice()).toMatchObject({ state: "sent", attempts: 1 });
+    expect(f.to("thr_setter")).toHaveLength(1);
+    expect(f.threads.lastBody).toContain(`work-board-pause-expiry:${latest.id}`);
+  } finally { vi.useRealTimers(); }
 });

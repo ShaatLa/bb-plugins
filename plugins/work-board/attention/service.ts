@@ -1,6 +1,6 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { deliverWithReceipt, executorMarker, searchAttentionMarker, type HistoryCursor, type Receipt } from "../steer";
+import { deliverWithReceipt, executorMarker, searchAttentionMarker, serialPerThread, type HistoryCursor, type Receipt } from "../steer";
 import { resolveCardExecutor } from "../notices/card-executor";
 import { errorMessage } from "../shared/errors";
 import { managerProblemText, type ManagerLookup } from "../shared/attention";
@@ -13,6 +13,7 @@ import { capacityCandidates, checkCapacityCandidates } from "./capacity-wait";
 import { createTasksStore } from "../db/store";
 import { reminderCard } from "./dispatch-gate";
 import { treatment } from "../pause/executor";
+import { standaloneEnvelope } from "../notices/envelope";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
@@ -261,8 +262,18 @@ function createService(bb: BbPluginApi) {
         try {
           const found = await search(attempt);
           if (found.receipt?.outcome === "queued" || found.receipt?.outcome === "appended") {
-            await bb.sdk.threads.queuedMessages.delete({ threadId: attempt.recipient_thread_id, queuedMessageId: found.receipt.queuedMessageId });
-            db.prepare("UPDATE attention_withdrawals SET state='done' WHERE attempt_id=? AND state='pending'").run(attempt.attempt_id);
+            const queuedId = found.receipt.queuedMessageId;
+            await serialPerThread(attempt.recipient_thread_id, async () => {
+              const queued = (await bb.sdk.threads.queuedMessages.list({ threadId: attempt.recipient_thread_id })).find(row => row.id === queuedId);
+              if (!queued) return;
+              const part = queued.content.length === 1 ? queued.content[0] : undefined;
+              if (queued.originPluginId !== bb.pluginId || !part || part.type !== "text" || !standaloneEnvelope(part.text, bb.pluginId, "batch", queued.content.length) || !part.text.trimEnd().endsWith(attentionMarker(attempt.batch_id))) {
+                db.prepare("DELETE FROM attention_withdrawals WHERE attempt_id=? AND state='pending'").run(attempt.attempt_id);
+                return;
+              }
+              await bb.sdk.threads.queuedMessages.delete({ threadId: attempt.recipient_thread_id, queuedMessageId: queuedId });
+              db.prepare("UPDATE attention_withdrawals SET state='done' WHERE attempt_id=? AND state='pending'").run(attempt.attempt_id);
+            });
           } else if (found.receipt) {
             db.prepare("DELETE FROM attention_withdrawals WHERE attempt_id=? AND state='pending'").run(attempt.attempt_id);
           } else if (found.complete && !found.stale && !found.error) {
