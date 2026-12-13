@@ -1,4 +1,5 @@
 import { workerAttachmentSql } from "../activity/qualification";
+import { assertCardOrdinaryBudget } from "../archive/card-size";
 import { activeLimitHandlers } from "../active-limit";
 import { ProjectLimitRefusal, holdText, resumeHold } from "../active-limit/admission";
 import { recordAudit } from "../active-limit/store";
@@ -145,7 +146,7 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
   // An epic the store moved automatically is published after the commit, whichever path wrote the child.
   tasks.onEpicMoved(({ epicId, projectId }) => { publishTasksChanged(bb, epicId, projectId); publishCommentsChanged(bb, epicId); });
 
-  return {
+  const apiStore: TasksApiStore = {
     tasks,
     closures,
     transaction<T>(operation: () => T): T {
@@ -237,6 +238,8 @@ export function createStore(bb: BbPluginApi): TasksApiStore {
         }));
     },
   };
+  tasks.setDodMeter(taskId => assertCardOrdinaryBudget(bb, apiStore, taskId));
+  return apiStore;
 }
 
 class TasksDomainFailure extends Error {

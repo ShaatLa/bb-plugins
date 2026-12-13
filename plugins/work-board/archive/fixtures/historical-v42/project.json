@@ -1,0 +1,88 @@
+{
+  "format": "bb-work-board",
+  "version": 42,
+  "project": {
+    "id": "01KDVDNA000000000000000000",
+    "name": "Example",
+    "prefix": "EXA",
+    "nextTaskNumber": 3,
+    "workflowPolicy": {
+      "bugfixStatus": "bugfix",
+      "doneStatus": "done",
+      "inProgressStatus": "in_progress",
+      "reviewStatus": "in_review",
+      "testingStatus": "in_testing",
+      "planningStatus": "planning",
+      "earlyStatuses": [
+        "todo",
+        "in_progress"
+      ],
+      "ownerDecisionLabel": "owner decision"
+    },
+    "statuses": [
+      {
+        "id": "backlog",
+        "name": "Backlog"
+      },
+      {
+        "id": "todo",
+        "name": "Todo"
+      },
+      {
+        "id": "planning",
+        "name": "Planning"
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress"
+      },
+      {
+        "id": "in_review",
+        "name": "In Review"
+      },
+      {
+        "id": "done",
+        "name": "Done"
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled"
+      }
+    ],
+    "autoArchiveAfterDays": "off",
+    "staleIdleMinutes": "45",
+    "statusNotifications": "off",
+    "archiveThreadsOnClose": "on",
+    "checkReadiness": "off",
+    "doneRequiresReview": "off",
+    "doneFromStatuses": [],
+    "strictPlanning": "off",
+    "archiveReviewerOnApproval": "on",
+    "planning": "optional",
+    "planFlagsInitialized": false,
+    "planningChangedAt": "2026-01-01T00:00:00.000Z",
+    "planningPrevious": "off",
+    "color": "blue",
+    "folderId": null,
+    "linkedBbProjectId": null,
+    "createdAt": "2026-01-01T00:00:00.000Z"
+  },
+  "gitSync": {
+    "enabled": false,
+    "repositories": [],
+    "pollMinutes": 5,
+    "lookbackDays": 30,
+    "titleDiscovery": true,
+    "requiredChecks": [],
+    "prWaitIgnoredChecks": [],
+    "postMergeWorkflows": [],
+    "postMergeDays": 7
+  },
+  "folders": [],
+  "labels": [],
+  "taskIds": [
+    "01KDVDNA000000000000000001",
+    "01KDVDNA000000000000000002"
+  ],
+  "templates": []
+}

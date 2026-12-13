@@ -1,0 +1,182 @@
+{
+  "task": {
+    "id": "01KDVDNA000000000000000001",
+    "projectId": "01KDVDNA000000000000000000",
+    "number": 1,
+    "key": "__SYNTHETIC_KEY_1__",
+    "title": "First",
+    "description": "Details",
+    "progressNote": null,
+    "progressUpdatedAt": null,
+    "progressUpdatedBy": null,
+    "status": "planning",
+    "archivedAt": null,
+    "priority": "none",
+    "dueDate": null,
+    "parentTaskId": null,
+    "type": "task",
+    "epicId": null,
+    "position": 1024,
+    "createdAt": "2026-01-01T00:00:00.000Z",
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "labelIds": []
+  },
+  "activityHistory": false,
+  "dependencies": [],
+  "related": [],
+  "pullRequests": [],
+  "comments": [
+    {
+      "id": "01KDVDNA000000000000000003",
+      "taskId": "01KDVDNA000000000000000001",
+      "kind": "user",
+      "authorName": "Owner",
+      "presetName": null,
+      "threadId": null,
+      "body": "A note",
+      "notifiedCount": 0,
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "01KDVDNA000000000000000004",
+      "taskId": "01KDVDNA000000000000000001",
+      "kind": "system",
+      "authorName": "Owner",
+      "presetName": null,
+      "threadId": null,
+      "body": "Plan v1 by Owner: draft · new plan · +3 −0 lines",
+      "notifiedCount": 0,
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "01KDVDNA000000000000000005",
+      "taskId": "01KDVDNA000000000000000001",
+      "kind": "system",
+      "authorName": "Work Board",
+      "presetName": null,
+      "threadId": null,
+      "body": "Status changed to Planning by Work Board (plan v1 written)",
+      "notifiedCount": 0,
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    },
+    {
+      "id": "01KDVDNA000000000000000006",
+      "taskId": "01KDVDNA000000000000000001",
+      "kind": "system",
+      "authorName": "Agent",
+      "presetName": null,
+      "threadId": null,
+      "body": "Done-when v1 by Agent: First · +1 −0 items",
+      "notifiedCount": 0,
+      "createdAt": "2026-01-01T00:00:00.000Z"
+    }
+  ],
+  "questions": [],
+  "plan": {
+    "format": "markdown",
+    "version": 1,
+    "body": "# Plan\n\nSteps",
+    "state": "draft",
+    "updatedAt": "2026-01-01T00:00:00.000Z",
+    "updatedBy": {
+      "kind": "person",
+      "threadId": null,
+      "name": "Owner"
+    },
+    "reviewer": {
+      "kind": "owner",
+      "threadId": null
+    },
+    "reviewVersion": null,
+    "approvedVersion": null,
+    "approvedAt": null,
+    "firstApprovedVersion": null,
+    "scopeChangedAt": null,
+    "recapBody": null,
+    "recapRevision": 0,
+    "recapUpdatedAt": null,
+    "recapUpdatedBy": null,
+    "recapAckRevision": null,
+    "recapAckAt": null,
+    "recapAckBy": null,
+    "recapFirstAckAt": null,
+    "recapBaselineBody": null,
+    "versions": [
+      {
+        "version": 1,
+        "baseVersion": 0,
+        "op": "create",
+        "target": null,
+        "summary": "draft",
+        "author": {
+          "kind": "person",
+          "threadId": null,
+          "name": "Owner"
+        },
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "added": 3,
+        "removed": 0,
+        "body": "# Plan\n\nSteps"
+      }
+    ]
+  },
+  "planNotes": [],
+  "dod": {
+    "head": {
+      "version": 1,
+      "nextItemNumber": 2,
+      "formedVersion": null,
+      "formedAt": null,
+      "firstFormedAt": null,
+      "startedAt": "2026-01-01T00:00:00.000Z",
+      "updatedAt": "2026-01-01T00:00:00.000Z"
+    },
+    "versions": [
+      {
+        "version": 1,
+        "baseVersion": 0,
+        "op": "set",
+        "summary": "First",
+        "added": 1,
+        "removed": 0,
+        "author": {
+          "kind": "agent",
+          "threadId": "thr_example",
+          "name": "Agent"
+        },
+        "createdAt": "2026-01-01T00:00:00.000Z",
+        "items": [
+          {
+            "id": "C1",
+            "text": "Synthetic item",
+            "category": "new",
+            "recommendation": "Build it",
+            "facts": {
+              "fact": "The page exists",
+              "result": "Confirmed"
+            },
+            "environment": null,
+            "method": null,
+            "subchecks": [
+              {
+                "label": "Development with the option",
+                "result": "works"
+              }
+            ]
+          }
+        ],
+        "submittedAt": null,
+        "submittedBy": null,
+        "outcome": null,
+        "closedAt": null
+      }
+    ],
+    "batches": [],
+    "notes": [],
+    "replyHistory": []
+  },
+  "planReviews": [],
+  "attachments": [],
+  "threads": [],
+  "aliases": []
+}

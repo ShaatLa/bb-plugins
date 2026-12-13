@@ -626,6 +626,7 @@ export function escapeLike(value: string): string {
 }
 
 export function createTasksStore(db: PluginDatabase, log: (message: string) => void = () => {}) {
+  let dodMeter: ((taskId: string) => void) | undefined;
   initializeTasksSchema(db, log);
   const closures = createClosureStore(db);
   // Closures written by the current writes. They are handed to the listener only after the outermost commit; a rollback
@@ -1351,6 +1352,10 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (refusal) throw new Error(refusal);
       syncPlanDebt(db, id);
       advanceEpicFor(created, null);
+      if (dodItems) {
+        if (!dodMeter) throw new Error("Definition of done size measurement is unavailable");
+        dodMeter(id);
+      }
       return created;
     },
   );
@@ -1909,6 +1914,10 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       if (input.dodOverride) createComment({ taskId: id, kind: "system", authorName: input.dodOverride.actor, body: `Definition of done override by ${input.dodOverride.actor}: ${input.dodOverride.reason}` });
       syncPlanDebt(db, id);
       advanceEpicFor(updated, current, relocation?.source);
+      if (input.dodOverride && db.prepare("SELECT 1 FROM task_dod WHERE task_id=?").get(id)) {
+        if (!dodMeter) throw new Error("Definition of done size measurement is unavailable");
+        dodMeter(id);
+      }
       return updated;
     },
   );
@@ -2451,6 +2460,13 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
       nowIso(),
       evidence ? JSON.stringify(evidence) : null,
     );
+    // Older journal rows retain their insertion order until an import establishes
+    // an explicit causal sequence. New entries always follow that baseline.
+    if (input.kind === "system" && input.body.startsWith("Definition of done ")) {
+      db.prepare(`UPDATE comments SET dod_order=(SELECT MAX(COALESCE(MAX(dod_order), 0),
+        (SELECT COUNT(*) FROM comments WHERE task_id=? AND id<>? AND kind='system' AND body LIKE 'Definition of done %' AND dod_order IS NULL))
+        FROM comments WHERE task_id=?) + 1 WHERE id=?`).run(input.taskId, id, input.taskId, id);
+    }
     return requireComment(id);
   }
 
@@ -3106,6 +3122,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   };
 
   return {
+    setDodMeter: (meter: (taskId: string) => void) => { dodMeter = meter; },
     createSequence, getSequence, listSequences, listSequenceClaims, listTaskClaims, setSequenceNext, deleteSequence, claimSequence, releaseClaim,
     createFolder,
     getFolder,

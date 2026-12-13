@@ -2,9 +2,14 @@ import { mkdir, mkdtemp, readFile, readdir, rename, rm, writeFile } from "node:f
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { exportProject, importProject, readProjectArchive } from "../archive";
-import { PLAN_TASK_MAX_BYTES, TASK_MAX_BYTES } from "../archive/paging";
+import { ordinaryBytes, PLAN_TASK_MAX_BYTES, TASK_MAX_BYTES } from "../archive/paging";
+import { cardOrdinaryBytes } from "../archive/card-size";
+import { captureProject } from "../archive/storage";
+import { archiveTaskSchema } from "../archive/contract";
+import { normalizedArchiveTask } from "../archive/legacy-normalization";
 import { afterEach, describe, expect, it } from "vitest";
 import { createUlid } from "../db/store";
+import { createDod } from "../dod/store";
 import { createPlanStore } from "../plans/store";
 import type { StaffingView } from "../shared/staffing";
 import { captureStaffingProject, restoreStaffing, staffingRecordProblem } from "./archive";
@@ -269,6 +274,64 @@ describe("staffing v2", () => {
       f.db.prepare("UPDATE comments SET body=? WHERE task_id=?").run("t".repeat(TASK_MAX_BYTES), f.task.id);
       await expect(exportProject(f.bb, f.store, f.project.id, join(root, "out"), undefined, { staffingV2: true })).rejects.toThrow(/exceeds the task size limit/);
       expect(await readdir(root)).toEqual([]);
+    } finally { await rm(root, { force: true, recursive: true }); }
+  });
+
+  it("round trips a v43 staffing record at the ordinary limit when a legacy link expands", async () => {
+    const f = await readyV2();
+    await declare(f);
+    for (const { id } of f.store.tasks.listTaskThreads(f.task.id)) f.db.prepare("UPDATE task_threads SET id=? WHERE id=?").run(createUlid(), id);
+    f.db.prepare("UPDATE task_plans SET first_approved_version=approved_version WHERE task_id=?").run(f.task.id);
+    f.db.transaction(() => createDod(f.db, f.store.tasks, f.task.id, ["First"], true, "You"))();
+    f.store.tasks.createComment({ taskId: f.task.id, kind: "user", body: "Link /api/v1/plugins/tasks/example", authorName: "Owner" });
+    const snapshot = captureProject(f.bb, f.store, f.project.id).records.find(record => record.task.id === f.task.id)!;
+    const projected = archiveTaskSchema.parse({ ...snapshot, attachments: snapshot.attachments.map(({ blobPath: _path, ...attachment }) => ({ ...attachment, sha256: "0".repeat(64) })) });
+    const padding = TASK_MAX_BYTES - ordinaryBytes(normalizedArchiveTask(projected));
+    expect(padding).toBeGreaterThan(0);
+    f.db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(padding), f.task.id);
+    const root = await mkdtemp(join(tmpdir(), "staffing-link-"));
+    try {
+      await exportProject(f.bb, f.store, f.project.id, root, undefined, { staffingV2: true });
+      const read = await readProjectArchive(f.bb, undefined, root);
+      expect(read.manifest.version).toBe(43);
+      const target = fixture();
+      archiveFixture(target);
+      target.db.prepare("UPDATE projects SET prefix='OTHER'").run();
+      await importProject(target.bb, target.store, root, false);
+      expect(target.db.prepare("SELECT COUNT(*) AS n FROM task_dod WHERE task_id=?").get(f.task.id)).toEqual({ n: 1 });
+    } finally { await rm(root, { force: true, recursive: true }); }
+  });
+
+  it("applies staffing v2 size rules to v43 and accepts its paged form", async () => {
+    const f = await readyV2();
+    await declare(f);
+    for (const { id } of f.store.tasks.listTaskThreads(f.task.id)) f.db.prepare("UPDATE task_threads SET id=? WHERE id=?").run(createUlid(), id);
+    f.db.prepare("UPDATE task_plans SET first_approved_version=approved_version WHERE task_id=?").run(f.task.id);
+    f.db.transaction(() => createDod(f.db, f.store.tasks, f.task.id, ["First"], true, "You"))();
+    const snapshot = captureProject(f.bb, f.store, f.project.id).records.find(record => record.task.id === f.task.id)!;
+    const projected = archiveTaskSchema.parse({ ...snapshot, attachments: snapshot.attachments.map(({ blobPath: _path, ...attachment }) => ({ ...attachment, sha256: "0".repeat(64) })) });
+    expect(cardOrdinaryBytes(f.bb, f.store, f.task.id)).toBe(ordinaryBytes(projected));
+    f.store.tasks.createComment({ taskId: f.task.id, kind: "user", body: "x".repeat(TASK_MAX_BYTES), authorName: "Owner" });
+    const root = await mkdtemp(join(tmpdir(), "staffing-v43-"));
+    try {
+      await expect(exportProject(f.bb, f.store, f.project.id, join(root, "ordinary"), undefined, { staffingV2: true })).rejects.toThrow(/exceeds the task size limit/);
+      const paged = join(root, "paged");
+      await exportProject(f.bb, f.store, f.project.id, paged, undefined, { staffingV2: true, pageLargeTaskRecords: true });
+      const manifest = JSON.parse(await readFile(join(paged, "project.json"), "utf8"));
+      expect(manifest).toMatchObject({ version: 40, recordVersion: 43 });
+      expect((await readProjectArchive(f.bb, undefined, paged)).records.find(record => record.task.id === f.task.id)?.definitionOfDone?.items).toHaveLength(1);
+      const target = fixture();
+      archiveFixture(target);
+      target.db.prepare("UPDATE projects SET prefix='OTHER'").run();
+      await importProject(target.bb, target.store, paged, false);
+      expect(target.db.prepare("SELECT COUNT(*) AS n FROM task_dod WHERE task_id=?").get(f.task.id)).toEqual({ n: 1 });
+      const pointer = JSON.parse(await readFile(join(paged, "tasks", `${f.task.id}.json`), "utf8"));
+      const parts = await Promise.all(Array.from({ length: pointer.partCount }, (_, index) => readFile(join(paged, "task-pages", f.task.id, `${index + 1}.part`))));
+      await writeFile(join(paged, "tasks", `${f.task.id}.json`), Buffer.concat(parts));
+      delete manifest.recordVersion;
+      manifest.version = 43;
+      await writeFile(join(paged, "project.json"), JSON.stringify(manifest));
+      await expect(readProjectArchive(f.bb, undefined, paged)).rejects.toThrow(/exceeds its size limit/);
     } finally { await rm(root, { force: true, recursive: true }); }
   });
 

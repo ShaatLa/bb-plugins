@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
 import { createFakePluginHost, makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import plugin from "../server";
+import { createUlid } from "../db/store";
+import { cardOrdinaryBytes } from "../archive/card-size";
 import { consumeGrant, issueGrant, GRANT_TTL_MS, MAX_OUTSTANDING_GRANTS } from "../session-roles/grants";
 import { getWorkflowPolicy } from "../shared/workflow-policy";
 
@@ -64,6 +66,30 @@ describe("DoD grant pool isolation", () => {
 });
 
 describe("Definition of done integration", () => {
+  it("rolls back a completion override and its consumed grant when the audit exceeds the archive budget", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const task = store.tasks.createTask({ projectId: f.projectId, title: "Budget", status: "todo", dodItems: ["First"] });
+    const base = cardOrdinaryBytes(f.bb, store, task.id);
+    f.db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(2 * 1024 * 1024 - base), task.id);
+    expect(cardOrdinaryBytes(f.bb, store, task.id)).toBe(2 * 1024 * 1024);
+    const grant = await f.tool({ kind: "override", key: task.id, target: "done", reason: "accepted" });
+    expect(grant.ref).toBeTruthy();
+    const before = store.tasks.listComments(task.id);
+    const items = f.db.prepare("SELECT * FROM task_dod_items WHERE task_id=?").all(task.id);
+    await expect(f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_manager" })).rejects.toThrow(/size limit/);
+    expect(store.tasks.getTask(task.id)?.status).toBe("todo");
+    expect(store.tasks.listComments(task.id)).toEqual(before);
+    expect(f.db.prepare("SELECT * FROM task_dod_items WHERE task_id=?").all(task.id)).toEqual(items);
+    const digest = (await import("node:crypto")).createHash("sha256").update(grant.ref!).digest("hex");
+    expect(f.db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(digest)).toBeTruthy();
+    f.db.prepare("UPDATE tasks SET description=substr(description,1,length(description)-1024) WHERE id=?").run(task.id);
+    await f.call("updateTask", { taskId: task.id, status: "done", dodOverrideReason: "accepted", dodAuthorization: grant.ref, agentThreadId: "thr_manager" });
+    expect(store.tasks.getTask(task.id)?.status).toBe("done");
+    expect(f.db.prepare("SELECT 1 FROM session_role_grants WHERE digest=?").get(digest)).toBeUndefined();
+  });
   it("rejects an explicitly empty override authorization without side effects", async () => {
     const f = await setup();
     await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
@@ -297,11 +323,12 @@ describe("Definition of done editing", () => {
     const f = await setup();
     await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
     const task = JSON.parse((await f.create("--dod-item", "one")).stdout).task;
-    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run("link1", task.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
+    const linkId = createUlid();
+    f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run(linkId, task.id, "thr_lead", "", "Lead", "idle", new Date().toISOString(), new Date().toISOString(), "lead");
     const change = { operation: "add", text: "two" };
     const grant = await f.tool({ kind: "change", key: task.key, change }, "thr_lead");
     expect(grant.ref).toBeTruthy();
-    f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE id='link1'").run();
+    f.db.prepare("UPDATE task_threads SET historical_lead=1 WHERE id=?").run(linkId);
     await expect(f.call("dodChange", { key: task.key, change, authorization: grant.ref, agentThreadId: "thr_lead" })).rejects.toThrow(/no longer/);
     const manager = await f.tool({ kind: "change", key: task.key, change });
     await f.call("dodChange", { key: task.key, change: { operation: "edit", id: (await f.call("dodShow", { key: task.key })).dod.items[0].id, text: "changed" } });
@@ -579,7 +606,7 @@ describe("Definition of done checks", () => {
     const items = (await f.call("dodShow", { key: task.key })).dod.items;
     const [item, other] = items;
     for (const [thread, role] of [["thr_lead", "lead"], ["thr_executor", "executor"], ["thr_impl", "impl"], ["thr_qa", "qa"], ["thr_reader", "reader"]]) {
-      f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run(thread, task.id, thread, "", "Session", "idle", new Date().toISOString(), new Date().toISOString(), role);
+      f.db.prepare("INSERT INTO task_threads(id,task_id,thread_id,preset_name,title,live_status,attached_at,updated_at,role,historical_lead) VALUES (?,?,?,?,?,?,?,?,?,0)").run(createUlid(), task.id, thread, "", "Session", "idle", new Date().toISOString(), new Date().toISOString(), role);
     }
     const grant = (thread: string, checked: boolean, detail = "https://example.com/run") => f.tool({ kind: "check", key: task.key, id: item.id, checked, detail }, thread);
     expect((await grant("thr_reader", true)).ref).toBeUndefined();

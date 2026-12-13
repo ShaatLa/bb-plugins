@@ -1,5 +1,9 @@
 import { markTrackerDirty } from "../attention/ledger";
-import { transitionDod } from "../dod/lifecycle";
+import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
+import { freezesDod, transitionDod } from "../dod/lifecycle";
+import { readDod } from "../dod/store";
+import { journalProofId, replayDodTail } from "./dod-replay";
+import { assertCardOrdinaryBudget } from "./card-size";
 import { endPauses } from "../pause/store";
 import { assertLinkChangeAllowed } from "../attention/modes";
 import { createGitSyncStore } from "../git-sync/store";
@@ -7,8 +11,8 @@ import { prIdentity, prLinkSchema } from "../shared/git-sync";
 import { planDebtService } from "../plan-debt/service";
 import { recordPlanDebtEvent, syncProjectPlanDebt } from "../plan-debt/store";
 import { DEFAULT_TASK_STATUSES, statusLabel } from "../shared/statuses.js";
-import { completionClass, dodCompletionRefusal } from "../dod/completion";
-import { revokeDodOverrideGrants } from "../dod/grants";
+import { completionClass, dodCompletionRefusal, isCompletion } from "../dod/completion";
+import { revokeDodCheckGrants, revokeDodOverrideGrants } from "../dod/grants";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
 import type { TasksApiStore } from "../api";
 import { readAttachmentContent } from "../attachments";
@@ -53,6 +57,23 @@ type Row = Record<string, SqlValue>;
 export const sha256 = (bytes: Uint8Array) =>
   createHash("sha256").update(bytes).digest("hex");
 
+/** The exact projection used by compact export, or null when the body is too short. */
+function compactedAgentBody(id: string, body: string): string | null {
+  const bytes = Buffer.from(body, "utf8");
+  if (bytes.length <= 4096) return null;
+  let end = 1024;
+  while ((bytes[end]! & 0xc0) === 0x80) end--;
+  return `${bytes.subarray(0, end).toString("utf8")}\n\n[compacted agent comment: id=${id}; originalBytes=${bytes.length}; sha256=${sha256(bytes)}]`;
+}
+
+/** Recognize a complete compact record, not a marker embedded in full comment text. */
+function isCompactedAgentBody(id: string, body: string): boolean {
+  const marker = /\n\n\[compacted agent comment: id=([^;\n]+); originalBytes=([1-9]\d*); sha256=([a-f0-9]{64})\]$/.exec(body);
+  if (!marker || marker[1] !== id) return false;
+  const originalBytes = Number(marker[2]);
+  const prefixBytes = Buffer.byteLength(body.slice(0, marker.index), "utf8");
+  return Number.isSafeInteger(originalBytes) && originalBytes > 4096 && prefixBytes >= 1021 && prefixBytes <= 1024;
+}
 
 export function captureProject(
   bb: BbPluginApi,
@@ -111,10 +132,18 @@ export function captureProject(
     // A role replaced by a logged successor needs v41; every other snapshot keeps its older version and bytes.
     const staffingSuccessors = Array.from(staffingByTask.values()).some(history => history.events.some(event => event.kind === "successor_requested"));
     const answeredWithdrawals = [...questionsByTask.values()].some(list => list.some(question => question.withdrawnByDecision));
+    const dodDb = bb.storage.database();
+    const dodFields = new Map<string, { frozen: boolean; items: Array<{ id: string; text: string; checked: boolean }> }>();
+    for (const row of dodDb.prepare<[string], { task_id: string; frozen: number; id: string | null; text: string | null; checked: number | null }>(`SELECT d.task_id,d.frozen,i.id,i.text,i.checked FROM task_dod d JOIN tasks t ON t.id=d.task_id LEFT JOIN task_dod_items i ON i.task_id=d.task_id WHERE t.project_id=? ORDER BY d.task_id,i.position`).all(projectId)) {
+      const field = dodFields.get(row.task_id) ?? { frozen: !!row.frozen, items: [] };
+      if (row.id !== null && row.text !== null) field.items.push({ id: row.id, text: row.text, checked: !!row.checked });
+      dodFields.set(row.task_id, field);
+    }
+    const dodTasks = new Set(dodFields.keys());
     const { postMergeBranches: _localBranches, ...gitSync } = createGitSyncStore(bb.storage.database()).config(projectId);
     const manifest = archiveProjectSchema.parse({
       format: "bb-work-board",
-      version: staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
+      version: dodTasks.size ? 43 : staffingSuccessors ? STAFFING_SUCCESSOR_ARCHIVE_VERSION : staffingV2 ? STAFFING_V2_ARCHIVE_VERSION : staffing ? STAFFING_ARCHIVE_VERSION : answeredWithdrawals ? ANSWERED_WITHDRAWAL_ARCHIVE_VERSION : recapNotes ? RECAP_NOTES_ARCHIVE_VERSION : baselines ? 35 : gateFacts ? 34 : exemptions.size > 0 ? 33 : roles ? 32 : crossCard ? 31 : 30,
       ...(catalog !== null ? { sessionRoles: catalog } : {}),
       gitSync,
       project: archiveProject,
@@ -141,19 +170,37 @@ export function captureProject(
     // The opt-in compact projection leaves out only the comments with a stored proof of being automatic pause output; nothing is changed locally.
     const proven = options.compactAutoPauseComments ? provenAutoPauseComments(db, projectId) : new Set<string>();
     const omittedByTask = new Map<string, Comment[]>();
-    const kept = store.tasks.listCommentsForProject(projectId).filter((comment) => {
-      if (!proven.has(comment.id)) return true;
+    const allComments = store.tasks.listCommentsForProject(projectId);
+    if (dodTasks.size) {
+      assertNoSecretsInValue(manifest, "archive manifest");
+      const keys = new Map(tasks.map(task => [task.id, task.key]));
+      const check = (taskId: string, category: string, value: unknown) => {
+        try { assertNoSecretsInValue(value, category); }
+        catch { throw new Error(`${keys.get(taskId) ?? taskId}: secret detected in ${category}`); }
+      };
+      for (const taskId of dodTasks) check(taskId, "Definition of done", dodFields.get(taskId));
+      for (const comment of allComments) if (dodTasks.has(comment.taskId)) check(comment.taskId, "comment", comment);
+      for (const attachment of store.tasks.listAttachmentsForProject(projectId)) {
+        const taskId = attachment.taskId ?? allComments.find(comment => comment.id === attachment.commentId)?.taskId;
+        if (taskId && dodTasks.has(taskId)) check(taskId, "attachment", attachment);
+      }
+    }
+    const journalRows = dodTasks.size ? db.prepare<[string], { task_id: string; id: string }>(`SELECT c.task_id,c.id FROM comments c JOIN tasks t ON t.id=c.task_id JOIN task_dod d ON d.task_id=c.task_id WHERE t.project_id=? AND c.kind='system' AND c.body LIKE 'Definition of done %' ORDER BY c.task_id, CASE WHEN c.dod_order IS NULL THEN 0 ELSE 1 END, c.dod_order, c.rowid`).all(projectId) : [];
+    const journalByTask = group(journalRows, row => row.task_id);
+    const protectedComments = new Set(journalRows.map(row => row.id));
+    for (const comment of allComments) if (protectedComments.has(comment.id)) {
+      const proof = journalProofId(comment.body);
+      if (proof) protectedComments.add(proof);
+    }
+    const kept = allComments.filter((comment) => {
+      if (!proven.has(comment.id) || protectedComments.has(comment.id)) return true;
       (omittedByTask.get(comment.taskId) ?? omittedByTask.set(comment.taskId, []).get(comment.taskId)!).push(comment);
       return false;
     });
     const commentsByTask = group(options.compactAgentComments || options.compactReviewComments ? kept.map((comment) => {
-      if (comment.kind !== "agent" || !(options.compactAgentComments && !comment.evidence || options.compactReviewComments && comment.evidence?.kind === "review")) return comment;
-      const bytes = Buffer.from(comment.body, "utf8");
-      if (bytes.length <= 4096) return comment;
-      let end = 1024;
-      while ((bytes[end]! & 0xc0) === 0x80) end--;
-      const body = `${bytes.subarray(0, end).toString("utf8")}\n\n[compacted agent comment: id=${comment.id}; originalBytes=${bytes.length}; sha256=${sha256(bytes)}]`;
-      return { ...comment, body };
+      if (protectedComments.has(comment.id) || comment.kind !== "agent" || !(options.compactAgentComments && !comment.evidence || options.compactReviewComments && comment.evidence?.kind === "review")) return comment;
+      const body = compactedAgentBody(comment.id, comment.body);
+      return body === null ? comment : { ...comment, body };
     }) : kept, (c) => c.taskId);
     const commentTask = new Map<string, string>();
     for (const [taskId, list] of commentsByTask)
@@ -206,8 +253,9 @@ export function captureProject(
         labelIds: (labelsByTask.get(task.id) ?? []).map((link) => link.labelId).sort(),
       },
       comments: [...(commentsByTask.get(task.id) ?? [])].sort(byId),
+      ...(dodTasks.has(task.id) ? { definitionOfDone: { ...dodFields.get(task.id)!, journalIds: (journalByTask.get(task.id) ?? []).map(row => row.id) } } : {}),
       questions: questionsByTask.get(task.id) ?? [],
-      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals || staffing),
+      plan: archivePlanOf(plansByTask.get(task.id), gateFacts, baselines || recapNotes || answeredWithdrawals || staffing || dodTasks.size > 0),
       planNotes: notesByTask.get(task.id) ?? [],
       ...(recapNotesByTask.has(task.id) ? { recapNotes: recapNotesByTask.get(task.id) } : {}),
       ...(staffingByTask.has(task.id) ? { staffing: staffingByTask.get(task.id) } : {}),
@@ -218,6 +266,10 @@ export function captureProject(
       ...(exemptions.has(task.id) ? { planExemption: exemptions.get(task.id)! } : {}),
       aliases: (aliasesByTask.get(task.id) ?? []).map(({ prefix, number }) => ({ prefix, number })),
     }));
+    if (dodTasks.size) for (const record of records) {
+      try { assertNoSecretsInValue(record, "archive record"); }
+      catch { throw new Error(`${record.task.key}: secret detected in archive record`); }
+    }
     return { manifest, records, omittedByTask };
   });
 }
@@ -354,6 +406,52 @@ export function restoreProject(
     const reviewMark = db.prepare<[], { id: number }>("SELECT coalesce(max(id), 0) AS id FROM task_review_log").get()!.id;
     // Staffing history is checked against this store before the first write: a round or attempt id that belongs to another card here refuses the whole import.
     assertNoLocalStaffingCollision(db, records);
+    const sessionState = (taskId: string) => new Map(db.prepare<[string], { thread_id: string; role: string | null; historical_lead: number }>("SELECT thread_id,role,historical_lead FROM task_threads WHERE task_id=?").all(taskId).map(row => [row.thread_id, JSON.stringify([row.role, row.historical_lead])]));
+    const priorSessions = new Map(records.map(record => [record.task.id, sessionState(record.task.id)]));
+    const protectedProof = new Map<string, Set<string>>();
+    for (const record of records) {
+      const localComments = store.tasks.listComments(record.task.id);
+      const ids = new Set<string>();
+      for (const comment of [...(readDod(db, record.task.id) ? localComments : []), ...(record.definitionOfDone ? record.comments : [])]) {
+        if (comment.kind !== "system" || !comment.body.startsWith("Definition of done checked ")) continue;
+        const proof = journalProofId(comment.body);
+        if (proof) ids.add(proof);
+      }
+      protectedProof.set(record.task.id, ids);
+    }
+    const dodMerges = new Map<string, { field: NonNullable<ArchiveTask["definitionOfDone"]>; changed: Set<string>; mutation: boolean }>();
+    for (const record of records) {
+      const taskId = record.task.id;
+      const local = readDod(db, taskId);
+      const incoming = record.definitionOfDone;
+      if (record.task.type === "epic" && (local || incoming)) throw new Error(`Import conflict: epic ${record.task.key} has Definition of done`);
+      if (!incoming) continue;
+      for (const item of incoming.items) {
+        const owner = db.prepare<[string], { task_id: string }>("SELECT task_id FROM task_dod_items WHERE id=?").get(item.id);
+        if (owner && owner.task_id !== taskId) throw new Error(`Definition of done item belongs to another card: ${item.id}`);
+      }
+      if (!local) {
+        dodMerges.set(taskId, { field: incoming, changed: new Set(incoming.items.map(item => item.id)), mutation: true });
+        continue;
+      }
+      const rows = db.prepare<[string], { id: string }>(`SELECT id FROM comments WHERE task_id=? AND kind='system' AND body LIKE 'Definition of done %' ORDER BY CASE WHEN dod_order IS NULL THEN 0 ELSE 1 END,dod_order,rowid`).all(taskId);
+      const localIds = rows.map(row => row.id);
+      const comments = new Map(store.tasks.listComments(taskId).map(comment => [comment.id, comment]));
+      const importedComments = new Map(record.comments.map(comment => [comment.id, comment]));
+      const common = Math.min(localIds.length, incoming.journalIds.length);
+      for (let i = 0; i < common; i++) {
+        const id = localIds[i]!;
+        if (id !== incoming.journalIds[i] || JSON.stringify(comments.get(id)) !== JSON.stringify(importedComments.get(id))) throw new Error(`Conflicting Definition of done history: ${record.task.key}`);
+      }
+      if (!overwrite && (localIds.length !== incoming.journalIds.length || JSON.stringify(local.items) !== JSON.stringify(incoming.items))) throw new Error(`Import conflict: Definition of done ${record.task.key}; use --overwrite`);
+      if (incoming.journalIds.length < localIds.length) {
+        dodMerges.set(taskId, { field: { ...local, journalIds: localIds }, changed: new Set(), mutation: false });
+      } else {
+        const tail = incoming.journalIds.slice(common).map(id => importedComments.get(id)!);
+        const changed = replayDodTail(local.items, tail, incoming.items);
+        dodMerges.set(taskId, { field: { ...incoming, frozen: local.frozen }, changed, mutation: tail.some(comment => !comment.body.startsWith("Definition of done override ") && !comment.body.startsWith("Definition of done evidence invalidated ")) });
+      }
+    }
     const localTaskIds = new Set(db.prepare<[string], { id: string }>("SELECT id FROM tasks WHERE project_id=?").all(projectId).map(row => row.id));
     const localDependencies = new Map<string, string[]>();
     for (const row of db.prepare<[string], { taskId: string; blockingTaskId: string }>(`
@@ -378,6 +476,7 @@ export function restoreProject(
     }
     // Archives before v18 cannot carry plans, so they leave local plans untouched.
     const plans = createPlanStore(db, store.tasks);
+    const newApprovals = new Set<string>();
     // A v29 plan carries the `## Recap` section and its confirmation: they become the Recap field and its acknowledgement, as the migration does.
     // An older snapshot holds no acknowledged text: it is the current body when that is the acknowledged revision, otherwise unavailable (never a local text).
     const inferred = <T extends { recapBody?: string | null; recapRevision?: number; recapAckRevision?: number | null }>(plan: T) =>
@@ -483,6 +582,8 @@ export function restoreProject(
         throw new Error(`Import conflict: plan notes ${record.task.key}; use --overwrite`);
     }
     const changes: Array<{ table: string; row: Row; keys: string[] }> = [];
+    const verifiedProofUpgrades = new Set<string>();
+    const verifiedCompactProofUpgrades = new Set<string>();
     const plan = (
       table: string,
       row: Row,
@@ -499,7 +600,7 @@ export function restoreProject(
         if (immutable.some((key) => current[key] !== row[key]))
           throw new Error(`ID belongs to another owner: ${table} ${row.id}`);
         if (
-          table === "comments" &&
+          table === "comments" && !verifiedProofUpgrades.has(String(row.id)) &&
           (current.evidence || row.evidence) &&
           Object.keys(row).some(
             (key) => key !== "notified_count" && current[key] !== row[key],
@@ -595,6 +696,7 @@ export function restoreProject(
     const merged = new Map(
       store.tasks.listTasks({ projectId }).map((task) => [task.id, task]),
     );
+    const reclassified = new Set<string>();
     for (const record of records) merged.set(record.task.id, record.task);
     if (currentProject) {
       const targetProject = { ...project, workflowPolicy: resultingPolicy };
@@ -605,7 +707,12 @@ export function restoreProject(
         if (!current) continue;
         const refusal = dodCompletionRefusal(db, current, currentProject, targetProject, task.status);
         if (refusal) throw new Error(refusal);
+        const field = dodMerges.get(task.id)?.field;
+        if (field && isCompletion(targetProject, task.status) && !(current.status === task.status && isCompletion(currentProject, current.status)) && field.items.some(item => !item.checked))
+          throw new Error(`${current.key}: Definition of done has unchecked items`);
         if (current.status !== task.status || completionRolesChanged) revokeDodOverrideGrants(db, task.id);
+        if (current.status === task.status && !freezesDod(currentProject, current.status) && freezesDod(targetProject, task.status))
+          reclassified.add(task.id);
       }
     }
     const numbers = new Set<number>();
@@ -634,6 +741,9 @@ export function restoreProject(
     }
     for (const record of records) {
       const { key: _key, labelIds, ...task } = record.task;
+      const keptProof = new Set<string>();
+      const hasLocalDod = readDod(db, task.id) !== null;
+      const localComments = new Map(store.tasks.listComments(task.id).map(comment => [comment.id, comment]));
       if (labelIds.some((id) => !labels.has(id)))
         throw new Error(`Unknown task label: ${task.id}`);
       const current = store.tasks.getTask(task.id);
@@ -650,11 +760,37 @@ export function restoreProject(
           `Import conflict: task labels ${task.id}; use --overwrite`,
         );
       plan("tasks", dbRow({ ...task, ...(manifest.version < 16 ? { progressNote: null, progressUpdatedAt: null, progressUpdatedBy: null } : {}), archivedAt: task.archivedAt ?? null }), ["id"], ["project_id"]);
-      for (const comment of record.comments)
+      for (const comment of record.comments) {
+        const existing = localComments.get(comment.id);
+        const existingJournal = hasLocalDod && existing?.kind === "system" && existing.body.startsWith("Definition of done ") ? existing : undefined;
+        if (existingJournal && JSON.stringify(existingJournal) !== JSON.stringify(comment)) throw new Error(`Conflicting Definition of done journal: ${_key}`);
+        if (protectedProof.get(task.id)?.has(comment.id)) {
+          const local = existing;
+          if (local && JSON.stringify(local) !== JSON.stringify(comment)) {
+            const { notifiedCount: _localCount, ...localProof } = local;
+            const { notifiedCount: _incomingCount, ...incomingProof } = comment;
+            if (JSON.stringify(localProof) === JSON.stringify(incomingProof)) continue;
+            if (comment.kind === "agent" && isCompactedAgentBody(comment.id, comment.body)) { keptProof.add(comment.id); continue; }
+            const { body: _localBody, ...localMetadata } = localProof;
+            const { body: _incomingBody, ...incomingMetadata } = incomingProof;
+            const metadata = JSON.stringify(incomingMetadata);
+            const compact = compactedAgentBody(comment.id, comment.body);
+            const normalizedFull = local.notifiedCount === comment.notifiedCount && JSON.stringify(localProof) === rewriteLegacyAttachmentLinks(JSON.stringify(incomingProof));
+            if (!normalizedFull) {
+              if (local.kind !== "agent" ||
+                  (JSON.stringify(localMetadata) !== metadata && JSON.stringify(localMetadata) !== rewriteLegacyAttachmentLinks(metadata)) ||
+                  compact === null || (compact !== local.body && rewriteLegacyAttachmentLinks(compact) !== local.body))
+                throw new Error(`Conflicting Definition of done proof: ${_key}`);
+              verifiedCompactProofUpgrades.add(comment.id);
+            }
+            verifiedProofUpgrades.add(comment.id);
+          }
+        }
         plan(
           "comments",
           dbRow({
             ...comment,
+            ...(verifiedProofUpgrades.has(comment.id) ? { notifiedCount: existing!.notifiedCount } : {}),
             evidence: comment.evidence
               ? JSON.stringify(comment.evidence)
               : null,
@@ -662,6 +798,7 @@ export function restoreProject(
           ["id"],
           ["task_id"],
         );
+      }
       for (const question of record.questions) {
         if (db.prepare<[string]>("SELECT 1 FROM plan_iteration_holds WHERE question_id=?").get(question.id))
           throw new Error("Import conflicts with a local plan iteration decision");
@@ -682,8 +819,19 @@ export function restoreProject(
       for (const lead of record.retiredLeads ?? [])
         plan("task_retired_leads", dbRow((({ role: _lead, historicalLead: _former, ...stored }) => stored)(lead)), ["task_id", "thread_id"]);
       for (const attachment of record.attachments) {
+        if (attachment.commentId && keptProof.has(attachment.commentId)) continue;
         const staged = blobs.get(attachment.id)!;
         const current = store.tasks.getAttachment(attachment.id);
+        if (attachment.commentId && protectedProof.get(task.id)?.has(attachment.commentId) && current) {
+          const { blobPath: _path, ...localMetadata } = current;
+          const { sha256: _hash, ...incomingMetadata } = attachment;
+          const canonical = (value: object) => JSON.stringify(value, Object.keys(value).sort());
+          const localValue = canonical(localMetadata);
+          const incomingValue = canonical(incomingMetadata);
+          if (staged.previousHash !== attachment.sha256 || (localValue !== incomingValue &&
+              !(verifiedCompactProofUpgrades.has(attachment.commentId) && localValue === rewriteLegacyAttachmentLinks(incomingValue))))
+            throw new Error(`Conflicting Definition of done proof attachment: ${_key}`);
+        }
         if ((current?.blobPath ?? null) !== staged.previousPath)
           throw new Error(
             `Attachment changed during import: ${attachment.id}; retry`,
@@ -771,6 +919,32 @@ export function restoreProject(
       }
       if (replacedLink) db.prepare<[SqlValue]>("UPDATE task_threads SET created_for_task = 0, link_origin = NULL WHERE id = ?").run(row.id!);
     }
+    for (const [taskId, merge] of dodMerges) {
+      const hadField = readDod(db, taskId) !== null;
+      db.prepare("INSERT INTO task_dod(task_id,frozen) VALUES (?,?) ON CONFLICT(task_id) DO UPDATE SET frozen=excluded.frozen").run(taskId, Number(merge.field.frozen));
+      db.prepare("DELETE FROM task_dod_items WHERE task_id=?").run(taskId);
+      const insert = db.prepare("INSERT INTO task_dod_items(id,task_id,position,text,checked) VALUES (?,?,?,?,?)");
+      merge.field.items.forEach((item, index) => insert.run(item.id, taskId, index, item.text, Number(item.checked)));
+      const order = db.prepare("UPDATE comments SET dod_order=? WHERE id=? AND task_id=?");
+      merge.field.journalIds.forEach((id, index) => order.run(index + 1, id, taskId));
+      if (merge.mutation) revokeDodOverrideGrants(db, taskId);
+      for (const id of merge.changed) revokeDodCheckGrants(db, taskId, { itemId: id });
+      const task = merged.get(taskId);
+      if (!hadField && task && freezesDod({ ...project, workflowPolicy: resultingPolicy }, task.status)) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
+    }
+    for (const taskId of reclassified) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
+    for (const record of records) {
+      const before = priorSessions.get(record.task.id)!;
+      const after = sessionState(record.task.id);
+      for (const holder of new Set([...before.keys(), ...after.keys()]))
+        if (before.get(holder) !== after.get(holder)) revokeDodCheckGrants(db, record.task.id, { holder });
+    }
+    for (const record of records) for (const id of protectedProof.get(record.task.id) ?? []) {
+      const proof = store.tasks.listComments(record.task.id).find(comment => comment.id === id);
+      if (!proof) throw new Error(`Unresolved Definition of done proof: ${record.task.key}`);
+      assertNoSecretsInValue(proof, "Definition of done proof");
+      for (const attachment of store.tasks.listAttachmentsForComment(id)) assertNoSecretsInValue(attachment, "Definition of done proof attachment");
+    }
     // A session that is attached after the merge is live, so a retired record of it (local or imported) would be a second line for it.
     for (const record of records)
       db.prepare<[string]>("DELETE FROM task_retired_leads WHERE task_id = ? AND thread_id IN (SELECT thread_id FROM task_threads WHERE task_id = task_retired_leads.task_id)").run(record.task.id);
@@ -826,8 +1000,11 @@ export function restoreProject(
             ? { approvedVersion: imported.approvedVersion ?? null, approvedAt: imported.approvedAt ?? null, firstApprovedVersion: imported.firstApprovedVersion ?? null, scopeChangedAt: imported.scopeQuestionId ? (imported.approvedAt ?? new Date().toISOString()) : null, ...noRecap }
             : { ...deriveApprovedVersions({ state: keptReview.state ?? imported.state, version: imported.version, updatedAt: imported.updatedAt }, reviewsOf(record) ?? plans.captureReviews(record.task.id)), scopeChangedAt: null, ...noRecap };
         plans.restore(record.task.id, { ...imported, ...keptReview, ...approved });
+        if (localTaskIds.has(record.task.id) && approved.approvedVersion != null &&
+            (local?.approvedVersion !== approved.approvedVersion || local.approvedAt !== approved.approvedAt)) newApprovals.add(record.task.id);
       }
     }
+    for (const taskId of newApprovals) db.prepare("UPDATE task_dod SET frozen=1 WHERE task_id=?").run(taskId);
     // v33 carries the record of every card that has one, so a card without it has none; an older snapshot leaves the local records alone.
     if (manifest.version >= 33)
       for (const record of records) {
@@ -876,6 +1053,7 @@ export function restoreProject(
       transitionDod(db, importedProject, taskId, status);
       store.tasks.createComment({ taskId, kind: "system", authorName: "Work Board", body: `Status changed to ${statusLabel(status, importedStatuses)} by Work Board (archive import)` });
     }
+    for (const record of records) if (readDod(db, record.task.id)) assertCardOrdinaryBudget(bb, store, record.task.id);
     // Tasks, policy and plans are all written: settle plan-debt episodes now, so a scan never sees a stale one, then record the new confirmations against them.
     syncProjectPlanDebt(db, projectId);
     for (const { taskId, identity } of newlyConfirmed) if (recordPlanDebtEvent(db, taskId, `pr:${identity}`)) confirmedLinks = true;

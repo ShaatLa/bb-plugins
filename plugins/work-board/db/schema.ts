@@ -2071,6 +2071,7 @@ export const MIGRATIONS = [
   `ALTER TABLE projects ADD COLUMN dod_enabled INTEGER NOT NULL DEFAULT 0;
    CREATE TABLE task_dod (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, frozen INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE task_dod_items (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES task_dod(task_id) ON DELETE CASCADE, position INTEGER NOT NULL, text TEXT NOT NULL, checked INTEGER NOT NULL DEFAULT 0);`,
+  `ALTER TABLE comments ADD COLUMN dod_order INTEGER;`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

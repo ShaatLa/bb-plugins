@@ -1,0 +1,499 @@
+{
+  "task": {
+    "id": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+    "projectId": "01M9Q5BD0ANSFPWFNMB88W3VNA",
+    "number": 1,
+    "key": "__SYNTHETIC_KEY_1__",
+    "title": "Example",
+    "description": "",
+    "progressNote": null,
+    "progressUpdatedAt": null,
+    "progressUpdatedBy": null,
+    "status": "in_progress",
+    "archivedAt": null,
+    "priority": "none",
+    "dueDate": null,
+    "parentTaskId": null,
+    "type": "task",
+    "epicId": null,
+    "position": 1024,
+    "createdAt": "2026-12-13T07:37:20.146Z",
+    "updatedAt": "2026-12-13T07:37:20.146Z",
+    "labelIds": []
+  },
+  "activityHistory": false,
+  "dependencies": [],
+  "related": [],
+  "pullRequests": [],
+  "comments": [
+    {
+      "id": "01M9Q5BD0MYM98EWJ1CQ5GY5B6",
+      "taskId": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+      "kind": "system",
+      "authorName": "Owner",
+      "presetName": null,
+      "threadId": null,
+      "body": "Plan v1 by Owner: Fixture · new plan · +1 −0 lines",
+      "notifiedCount": 0,
+      "createdAt": "2026-12-13T07:37:20.148Z"
+    },
+    {
+      "id": "01M9Q5BD16H1HNCXTWZGCTVRKJ",
+      "taskId": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+      "kind": "system",
+      "authorName": "Work Board",
+      "presetName": null,
+      "threadId": null,
+      "body": "Staffing: session @thread:thr_child started as executor.",
+      "notifiedCount": 0,
+      "createdAt": "2026-12-13T07:37:20.166Z"
+    },
+    {
+      "id": "01M9Q5BD1BSA2Y8SRD7AK63PQW",
+      "taskId": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+      "kind": "system",
+      "authorName": "Agent",
+      "presetName": null,
+      "threadId": null,
+      "body": "Done-when v1 by Agent: draft · +1 −0 items",
+      "notifiedCount": 0,
+      "createdAt": "2026-12-13T07:37:20.171Z"
+    }
+  ],
+  "questions": [],
+  "plan": {
+    "format": "markdown",
+    "version": 1,
+    "body": "# Plan",
+    "state": "approved",
+    "updatedAt": "2026-12-13T07:37:20.150Z",
+    "updatedBy": {
+      "kind": "agent",
+      "threadId": "thr_planner",
+      "name": "Planner"
+    },
+    "reviewer": {
+      "kind": "owner",
+      "threadId": null
+    },
+    "reviewVersion": null,
+    "approvedVersion": 1,
+    "approvedAt": "2026-12-13T07:37:20.150Z",
+    "firstApprovedVersion": 1,
+    "scopeChangedAt": null,
+    "recapBody": null,
+    "recapRevision": 0,
+    "recapUpdatedAt": null,
+    "recapUpdatedBy": null,
+    "recapAckRevision": null,
+    "recapAckAt": null,
+    "recapAckBy": null,
+    "recapFirstAckAt": null,
+    "recapBaselineBody": null,
+    "versions": [
+      {
+        "version": 1,
+        "baseVersion": 0,
+        "op": "create",
+        "target": null,
+        "summary": "Fixture",
+        "author": {
+          "kind": "person",
+          "threadId": null,
+          "name": "Owner"
+        },
+        "createdAt": "2026-12-13T07:37:20.148Z",
+        "added": 1,
+        "removed": 0,
+        "body": "# Plan"
+      }
+    ]
+  },
+  "planNotes": [],
+  "staffing": {
+    "rounds": [
+      {
+        "id": "50a81b9f-7214-4029-872e-ad153a44aee8",
+        "number": 1,
+        "state": "superseded",
+        "planVersion": 1,
+        "declaredBy": "thr_lead",
+        "acting": false,
+        "plannerThread": null,
+        "createdAt": "2026-12-13T07:37:20.153Z",
+        "roles": [
+          {
+            "role": "executor",
+            "state": "waiting",
+            "reason": "Implementation",
+            "leadProposal": null,
+            "plannerProposal": null,
+            "agreed": null
+          }
+        ]
+      },
+      {
+        "id": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "number": 2,
+        "state": "open",
+        "planVersion": 1,
+        "declaredBy": "thr_lead",
+        "acting": false,
+        "plannerThread": null,
+        "createdAt": "2026-12-13T07:37:20.156Z",
+        "roles": [
+          {
+            "role": "executor",
+            "state": "started",
+            "reason": "Implementation",
+            "leadProposal": {
+              "pair": {
+                "strength": "strong",
+                "effort": "high"
+              },
+              "reason": "Implementation",
+              "by": "thr_lead",
+              "at": "2026-12-13T07:37:20.158Z",
+              "catalogRevision": "v2-r1",
+              "quota": {
+                "source": "tokenomos",
+                "observedAt": "2026-12-13T07:37:20.158Z",
+                "figures": {
+                  "accounts": [
+                    {
+                      "providerId": "codex",
+                      "status": "ok",
+                      "stale": false,
+                      "windows": [
+                        {
+                          "id": "week",
+                          "kind": "weekly",
+                          "usedPercent": 40,
+                          "elapsedShare": 0.5,
+                          "pace": 0.8,
+                          "forecastPercent": 80,
+                          "room": true
+                        }
+                      ]
+                    }
+                  ],
+                  "heavyShare": 0.2,
+                  "heavyTarget": 0.5
+                }
+              }
+            },
+            "plannerProposal": {
+              "pair": {
+                "strength": "strong",
+                "effort": "high"
+              },
+              "reason": "Implementation",
+              "by": "thr_planner",
+              "at": "2026-12-13T07:37:20.159Z",
+              "catalogRevision": "v2-r1",
+              "quota": {
+                "source": "tokenomos",
+                "observedAt": "2026-12-13T07:37:20.159Z",
+                "figures": {
+                  "accounts": [
+                    {
+                      "providerId": "codex",
+                      "status": "ok",
+                      "stale": false,
+                      "windows": [
+                        {
+                          "id": "week",
+                          "kind": "weekly",
+                          "usedPercent": 40,
+                          "elapsedShare": 0.5,
+                          "pace": 0.8,
+                          "forecastPercent": 80,
+                          "room": true
+                        }
+                      ]
+                    }
+                  ],
+                  "heavyShare": 0.2,
+                  "heavyTarget": 0.5
+                }
+              }
+            },
+            "agreed": {
+              "pair": {
+                "strength": "strong",
+                "effort": "high"
+              },
+              "how": "match",
+              "by": "Work Board",
+              "at": "2026-12-13T07:37:20.160Z",
+              "reason": "The lead and the planner proposed the same strength and effort."
+            }
+          }
+        ],
+        "protocol": 2
+      }
+    ],
+    "events": [
+      {
+        "roundId": "50a81b9f-7214-4029-872e-ad153a44aee8",
+        "role": null,
+        "kind": "roles_declared",
+        "actor": "thr_lead",
+        "data": {
+          "roles": [
+            {
+              "role": "executor",
+              "reason": "Implementation"
+            }
+          ],
+          "acting": false
+        },
+        "createdAt": "2026-12-13T07:37:20.153Z"
+      },
+      {
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": null,
+        "kind": "roles_declared",
+        "actor": "thr_lead",
+        "data": {
+          "roles": [
+            {
+              "role": "executor",
+              "reason": "Implementation"
+            }
+          ],
+          "acting": false
+        },
+        "createdAt": "2026-12-13T07:37:20.156Z"
+      },
+      {
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": "executor",
+        "kind": "proposal",
+        "actor": "thr_lead",
+        "data": {
+          "side": "lead",
+          "pair": {
+            "strength": "strong",
+            "effort": "high"
+          },
+          "reason": "Implementation",
+          "catalogRevision": "v2-r1",
+          "quota": {
+            "source": "tokenomos",
+            "observedAt": "2026-12-13T07:37:20.158Z",
+            "figures": {
+              "accounts": [
+                {
+                  "providerId": "codex",
+                  "status": "ok",
+                  "stale": false,
+                  "windows": [
+                    {
+                      "id": "week",
+                      "kind": "weekly",
+                      "usedPercent": 40,
+                      "elapsedShare": 0.5,
+                      "pace": 0.8,
+                      "forecastPercent": 80,
+                      "room": true
+                    }
+                  ]
+                }
+              ],
+              "heavyShare": 0.2,
+              "heavyTarget": 0.5
+            }
+          }
+        },
+        "createdAt": "2026-12-13T07:37:20.158Z"
+      },
+      {
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": "executor",
+        "kind": "proposal",
+        "actor": "thr_planner",
+        "data": {
+          "side": "planner",
+          "pair": {
+            "strength": "strong",
+            "effort": "high"
+          },
+          "reason": "Implementation",
+          "catalogRevision": "v2-r1",
+          "quota": {
+            "source": "tokenomos",
+            "observedAt": "2026-12-13T07:37:20.159Z",
+            "figures": {
+              "accounts": [
+                {
+                  "providerId": "codex",
+                  "status": "ok",
+                  "stale": false,
+                  "windows": [
+                    {
+                      "id": "week",
+                      "kind": "weekly",
+                      "usedPercent": 40,
+                      "elapsedShare": 0.5,
+                      "pace": 0.8,
+                      "forecastPercent": 80,
+                      "room": true
+                    }
+                  ]
+                }
+              ],
+              "heavyShare": 0.2,
+              "heavyTarget": 0.5
+            }
+          }
+        },
+        "createdAt": "2026-12-13T07:37:20.160Z"
+      },
+      {
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": "executor",
+        "kind": "match",
+        "actor": "Work Board",
+        "data": {
+          "pair": {
+            "strength": "strong",
+            "effort": "high"
+          },
+          "how": "match",
+          "reason": "The lead and the planner proposed the same strength and effort."
+        },
+        "createdAt": "2026-12-13T07:37:20.160Z"
+      },
+      {
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": "executor",
+        "kind": "started",
+        "actor": "Spawn Gate",
+        "data": {
+          "attemptId": "20d8110f-14fc-4063-98f1-796dfca97a29",
+          "kind": "automatic",
+          "profile": null,
+          "threadId": "thr_child",
+          "actual": {
+            "providerId": "codex",
+            "modelId": "model-a",
+            "effort": "high",
+            "tier": "strong"
+          },
+          "catalogRevision": "v2-r1",
+          "fallbackReason": null,
+          "attachment": "pending"
+        },
+        "createdAt": "2026-12-13T07:37:20.166Z"
+      }
+    ],
+    "launches": [
+      {
+        "attemptId": "20d8110f-14fc-4063-98f1-796dfca97a29",
+        "roundId": "0b67d1b3-5fa4-49fe-af06-aedccbe8e8a1",
+        "role": "executor",
+        "kind": "automatic",
+        "profileKey": null,
+        "threadId": "thr_child",
+        "tier": "strong",
+        "providerId": "codex",
+        "modelId": "model-a",
+        "effort": "high",
+        "catalogRevision": "v2-r1",
+        "fallbackReason": null,
+        "attachment": "pending",
+        "identity": {
+          "environment": null,
+          "taskSha256": "5066acda9806cdd0f65ab6a851642abe42aacbf8d84af95dd9f95c09f1c8129c",
+          "briefSha256": null
+        },
+        "createdAt": "2026-12-13T07:37:20.166Z",
+        "placement": {
+          "hostId": "host_fixture",
+          "environmentId": null,
+          "familyKey": "strong-family"
+        }
+      }
+    ],
+    "outcomes": []
+  },
+  "dod": {
+    "head": {
+      "version": 1,
+      "nextItemNumber": 2,
+      "formedVersion": null,
+      "formedAt": null,
+      "firstFormedAt": null,
+      "startedAt": "2026-12-13T07:37:20.171Z",
+      "updatedAt": "2026-12-13T07:37:20.171Z"
+    },
+    "versions": [
+      {
+        "version": 1,
+        "baseVersion": 0,
+        "op": "set",
+        "summary": "draft",
+        "added": 1,
+        "removed": 0,
+        "author": {
+          "kind": "agent",
+          "threadId": "thr_example",
+          "name": "Agent"
+        },
+        "createdAt": "2026-12-13T07:37:20.171Z",
+        "items": [
+          {
+            "id": "C1",
+            "text": "Synthetic item",
+            "category": "new",
+            "recommendation": "Build it",
+            "facts": {
+              "fact": "Exists",
+              "result": "Confirmed"
+            },
+            "environment": null,
+            "method": null,
+            "subchecks": []
+          }
+        ],
+        "submittedAt": null,
+        "submittedBy": null,
+        "outcome": null,
+        "closedAt": null
+      }
+    ],
+    "batches": [],
+    "notes": [],
+    "replyHistory": []
+  },
+  "planReviews": [],
+  "attachments": [],
+  "threads": [
+    {
+      "id": "01M9Q5BD0S0ZTTNS7SFG54PNPF",
+      "taskId": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+      "threadId": "thr_planner",
+      "presetName": "x",
+      "title": "Session",
+      "liveStatus": "idle",
+      "attachedAt": "2026-12-13T07:37:20.150Z",
+      "updatedAt": "2026-12-13T07:37:20.150Z",
+      "role": "planner",
+      "historicalLead": false
+    },
+    {
+      "id": "01M9Q5BD0S0ZTTNS7SFG54PNPG",
+      "taskId": "01M9Q5BD0JC66FXXG7Z48JVFQY",
+      "threadId": "thr_lead",
+      "presetName": "x",
+      "title": "Session",
+      "liveStatus": "idle",
+      "attachedAt": "2026-12-13T07:37:20.150Z",
+      "updatedAt": "2026-12-13T07:37:20.150Z",
+      "role": "lead",
+      "historicalLead": false
+    }
+  ],
+  "aliases": []
+}

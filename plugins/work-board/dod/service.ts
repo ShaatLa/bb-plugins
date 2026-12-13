@@ -7,6 +7,7 @@ import { managerOf } from "../queue/store";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
 import { changeDod, readDod, setDodChecked, type DodChange } from "./store";
 import { normalizeDodText } from "./text";
+import { assertCardOrdinaryBudget } from "../archive/card-size";
 
 export const dodChangeSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("add"), text: z.string() }).strict(),
@@ -40,7 +41,9 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
           who => authority(current.projectId, current.id, who, confirmed) ? null : "Authorization holder is no longer the project manager or available current lead");
         actor = `@thread:${holder}`;
       }
-      return changeDod(db, store.tasks, current.id, normalized, actor);
+      const result = changeDod(db, store.tasks, current.id, normalized, actor);
+      assertCardOrdinaryBudget(bb, store, current.id);
+      return result;
     });
   }
   const roleAuthority = (projectId: string, taskId: string, caller: string, available: Set<string>) => {
@@ -79,7 +82,9 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
           who => roleAuthority(current.projectId, current.id, who, available) ? null : "Authorization holder is no longer an authorized available session");
         actor = `@thread:${holder}`;
       }
-      return setDodChecked(db, store.tasks, current.id, id, checked, detail, actor, pluginId);
+      const result = setDodChecked(db, store.tasks, current.id, id, checked, detail, actor, pluginId);
+      assertCardOrdinaryBudget(bb, store, current.id);
+      return result;
     });
   }
   function setting(projectId: string, enabled: boolean, authorization: string | undefined) {

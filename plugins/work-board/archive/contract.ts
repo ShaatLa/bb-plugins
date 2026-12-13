@@ -32,6 +32,9 @@ import { normalizeCatalog } from "../session-roles/catalog";
 import { assertSupersessionLinks } from "../shared/questions";
 import { MAX_ATTACHMENT_SIZE_BYTES } from "../shared/attachments";
 import { scheduleRunSchema, scheduleSchema, scheduleSourceSchema } from "../shared/scheduled";
+import { archiveDodSchema, dodRecordProblem } from "./historical-dod";
+import { normalizeDodItems } from "../dod/text";
+import { validateDodJournal } from "./dod-replay";
 
 export const ANSWERED_WITHDRAWAL_ARCHIVE_VERSION = 37;
 export { STAFFING_ARCHIVE_VERSION };
@@ -80,6 +83,8 @@ export const archiveProjectSchema = z
       z.literal(STAFFING_ARCHIVE_VERSION),
       z.literal(STAFFING_V2_ARCHIVE_VERSION),
       z.literal(STAFFING_SUCCESSOR_ARCHIVE_VERSION),
+      z.literal(42),
+      z.literal(43),
     ]),
     // `specLabels` was a v28 field; it is read and ignored.
     project: projectSchema.omit({ planFreeze: true, overview: true, maxPlanIterations: true, ownerLanguage: true, checkReceipt: true, planExemptionPolicy: true, requireRecapApproval: true, sessionRoleInstructions: true }).extend({ specLabels: z.array(z.string()).optional() }),
@@ -169,6 +174,12 @@ export const archiveTaskSchema = z
     related: z.array(idSchema).optional(),
     pullRequests: z.array(prLinkSchema).optional(),
     comments: z.array(commentSchema),
+    dod: archiveDodSchema.optional(),
+    definitionOfDone: z.object({
+      frozen: z.boolean(),
+      items: z.array(z.object({ id: z.string().uuid(), text: z.string(), checked: z.boolean() }).strict()).min(1).max(10),
+      journalIds: z.array(idSchema),
+    }).strict().optional(),
     questions: z.array(questionSchema).default([]),
     /** v18: null when the task has no plan. */
     plan: archivePlanSchema.nullable().optional(),
@@ -321,7 +332,26 @@ export function validateArchive(archive: ProjectArchive): void {
     throw new Error("Check readiness requires archive v24");
   if (manifest.version < 32 && manifest.sessionRoles !== undefined) throw new Error("Session roles require archive v32");
   if (manifest.sessionRoles !== undefined) normalizeCatalog(manifest.sessionRoles);
+  unique(records.flatMap(record => record.definitionOfDone?.items.map(item => item.id) ?? []), "Definition of done item ID");
   for (const record of records) {
+    if (record.dod && manifest.version !== 42) throw new Error("Historical versioned DoD record requires archive v42");
+    if (record.definitionOfDone && manifest.version !== 43) throw new Error("Definition of done requires archive v43");
+    if (record.dod && record.definitionOfDone) throw new Error("Mixed Definition of done records");
+    if (record.dod) {
+      const problem = dodRecordProblem(record.dod);
+      if (problem) throw new Error(`${problem} (${record.task.id})`);
+    }
+    if (record.definitionOfDone) {
+      if (record.task.type === "epic") throw new Error("An epic cannot have Definition of done");
+      const field = record.definitionOfDone;
+      const texts = normalizeDodItems(field.items.map(item => item.text));
+      if (texts.some((text, i) => text !== field.items[i]!.text)) throw new Error("Definition of done item text is not normalized");
+      unique(field.journalIds, "Definition of done journal ID");
+      const journal = record.comments.filter(comment => comment.kind === "system" && comment.body.startsWith("Definition of done "));
+      if (journal.length !== field.journalIds.length || field.journalIds.some(id => !journal.some(comment => comment.id === id && comment.taskId === record.task.id))) throw new Error("Invalid Definition of done journal IDs");
+      const byId = new Map(journal.map(comment => [comment.id, comment]));
+      validateDodJournal(field.journalIds.map(id => byId.get(id)!), field.items);
+    }
     if (manifest.version < 32 && record.threads.some((thread) => thread.role !== undefined || thread.historicalLead !== undefined)) throw new Error("Session roles require archive v32");
     if (manifest.version < 32 && record.retiredLeads !== undefined) throw new Error("Retired leads require archive v32");
     if (record.planExemption) {

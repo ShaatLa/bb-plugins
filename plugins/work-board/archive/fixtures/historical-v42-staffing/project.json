@@ -1,0 +1,74 @@
+{
+  "format": "bb-work-board",
+  "version": 42,
+  "project": {
+    "id": "01M9Q5BD0ANSFPWFNMB88W3VNA",
+    "name": "Attention",
+    "prefix": "ATT",
+    "nextTaskNumber": 2,
+    "statuses": [
+      {
+        "id": "backlog",
+        "name": "Backlog"
+      },
+      {
+        "id": "todo",
+        "name": "Todo"
+      },
+      {
+        "id": "in_progress",
+        "name": "In Progress"
+      },
+      {
+        "id": "in_review",
+        "name": "In Review"
+      },
+      {
+        "id": "in_testing",
+        "name": "In Testing"
+      },
+      {
+        "id": "done",
+        "name": "Done"
+      },
+      {
+        "id": "canceled",
+        "name": "Canceled"
+      }
+    ],
+    "autoArchiveAfterDays": "off",
+    "staleIdleMinutes": "45",
+    "statusNotifications": "off",
+    "archiveThreadsOnClose": "on",
+    "checkReadiness": "off",
+    "doneRequiresReview": "off",
+    "doneFromStatuses": [],
+    "strictPlanning": "off",
+    "archiveReviewerOnApproval": "on",
+    "planning": "required",
+    "planFlagsInitialized": false,
+    "planningChangedAt": null,
+    "planningPrevious": null,
+    "color": "blue",
+    "folderId": null,
+    "linkedBbProjectId": "proj_example",
+    "createdAt": "2026-12-13T07:37:20.138Z"
+  },
+  "gitSync": {
+    "enabled": false,
+    "repositories": [],
+    "pollMinutes": 5,
+    "lookbackDays": 30,
+    "titleDiscovery": true,
+    "requiredChecks": [],
+    "prWaitIgnoredChecks": [],
+    "postMergeWorkflows": [],
+    "postMergeDays": 7
+  },
+  "folders": [],
+  "labels": [],
+  "taskIds": [
+    "01M9Q5BD0JC66FXXG7Z48JVFQY"
+  ],
+  "templates": []
+}

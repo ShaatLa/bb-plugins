@@ -1,5 +1,5 @@
 import { createUlid } from "../db/store";
-import { createDod } from "../dod/store";
+import { createDod, readDod, setDodChecked } from "../dod/store";
 import { dodService } from "../dod/service";
 import { consumeGrant, issueGrant } from "../session-roles/grants";
 import { getWorkflowPolicy, planningStatusOf, workflowPolicySchema } from "../shared/workflow-policy";
@@ -7,6 +7,7 @@ import { isUtf8 } from "node:buffer";
 import { createHash } from "node:crypto";
 import {
   mkdtemp,
+  cp,
   mkdir,
   readFile,
   readdir,
@@ -31,7 +32,7 @@ import {
 } from "../attachments";
 import { exportProject, importProject, readProjectArchive } from ".";
 import { ANSWERED_WITHDRAWAL_ARCHIVE_VERSION, jsonText } from "./contract";
-import { partPath, TASK_MAX_BYTES } from "./paging";
+import { pageTask, partPath, TASK_MAX_BYTES } from "./paging";
 import { legacyBoard, scheduleHistory } from "../db/legacy-schedule-fixture";
 import { restoreProject } from "./storage";
 import { DEFAULT_TASK_STATUSES, type TaskStatusDefinition } from "../shared/statuses";
@@ -46,6 +47,9 @@ import { startManualPause } from "../pause/store";
 import { pausedBody, resumedBody } from "../pause/auto-comments";
 import { MIGRATIONS, initializeTasksSchema } from "../db/schema";
 import { captureProject } from "./storage";
+import { assertCardOrdinaryBudget, cardOrdinaryBytes } from "./card-size";
+import { archiveTaskSchema } from "./contract";
+import { ordinaryBytes } from "./paging";
 import { inspectAdmission } from "../active-limit/admission";
 import { getLimit, writeLimit } from "../active-limit/store";
 
@@ -114,6 +118,800 @@ it.each([
   await importProject(source.bb, source.store, out, true);
   expect(source.store.tasks.getTask(task.id)?.status).toBe(snapshot);
   expect(state()).toBe(frozen);
+});
+it("round trips Definition of done and retains a newer local journal over an older snapshot", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const db = source.bb.storage.database();
+  const id = readDod(db, task.id)!.items[0]!.id;
+  const older = join(await directory(), "older");
+  const newer = join(await directory(), "newer");
+  await exportProject(source.bb, source.store, source.project.id, older);
+  setDodChecked(db, source.store.tasks, task.id, id, true, "https://example.com/proof", "You");
+  await exportProject(source.bb, source.store, source.project.id, newer);
+  const target = setup();
+  await importProject(target.bb, target.store, older, false);
+  await importProject(target.bb, target.store, newer, true);
+  expect(readDod(target.bb.storage.database(), task.id)?.items).toEqual(readDod(db, task.id)?.items);
+  await importProject(target.bb, target.store, older, true);
+  expect(readDod(target.bb.storage.database(), task.id)?.items[0]?.checked).toBe(true);
+});
+it("replays a mark round trip in causal order and revokes grants only once", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const db = source.bb.storage.database();
+  const field = readDod(db, task.id)!;
+  const id = field.items[0]!.id;
+  const older = join(await directory(), "older");
+  const newer = join(await directory(), "newer");
+  await exportProject(source.bb, source.store, source.project.id, older);
+  setDodChecked(db, source.store.tasks, task.id, id, true, "https://example.com/proof", "You");
+  setDodChecked(db, source.store.tasks, task.id, id, false, "Retry", "You");
+  db.prepare("UPDATE comments SET created_at='2001-01-01T00:00:00.000Z' WHERE task_id=? AND body LIKE 'Definition of done unchecked%'").run(task.id);
+  await exportProject(source.bb, source.store, source.project.id, newer);
+  const target = setup();
+  await importProject(target.bb, target.store, older, false);
+  const dest = target.bb.storage.database();
+  const check = { kind: "dod_check" as const, role: "executor", taskId: task.id, id, text: "First", prior: false, checked: true, detail: "https://example.com/proof" };
+  const override = { kind: "dod_override" as const, taskId: task.id, target: "done", source: "todo", reason: "accepted", prior: JSON.stringify(field), revision: 0 };
+  const stale = issueGrant(dest, "thr_worker", task.projectId, check);
+  issueGrant(dest, "thr_manager", task.projectId, override);
+  await importProject(target.bb, target.store, newer, true);
+  expect(() => consumeGrant(dest, stale.reference, task.projectId, check, undefined, () => null)).toThrow(/unknown/);
+  expect((dest.prepare("SELECT count(*) AS n FROM session_role_grants").get() as { n: number }).n).toBe(0);
+  const fresh = issueGrant(dest, "thr_worker", task.projectId, check);
+  await importProject(target.bb, target.store, newer, true);
+  expect(consumeGrant(dest, fresh.reference, task.projectId, check, undefined, () => null)).toBe("thr_worker");
+  setDodChecked(dest, target.store.tasks, task.id, id, true, "https://example.com/next", "You");
+  dest.prepare("UPDATE comments SET created_at='1999-01-01T00:00:00.000Z' WHERE task_id=? AND body LIKE '%https://example.com/next'").run(task.id);
+  const next = join(await directory(), "next");
+  await exportProject(target.bb, target.store, task.projectId, next);
+  await importProject(source.bb, source.store, next, true);
+  expect(readDod(db, task.id)?.items[0]?.checked).toBe(true);
+});
+it("refuses divergent journals without changing status, history, or grants", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", status: "todo", dodItems: ["First"] });
+  const initial = join(await directory(), "initial");
+  const changed = join(await directory(), "changed");
+  await exportProject(source.bb, source.store, source.project.id, initial);
+  const target = setup();
+  await importProject(target.bb, target.store, initial, false);
+  const id = readDod(source.bb.storage.database(), task.id)!.items[0]!.id;
+  setDodChecked(source.bb.storage.database(), source.store.tasks, task.id, id, true, "https://example.com/first", "You");
+  source.store.tasks.updateTask(task.id, { status: "in_progress" });
+  await exportProject(source.bb, source.store, source.project.id, changed);
+  const dest = target.bb.storage.database();
+  setDodChecked(dest, target.store.tasks, task.id, id, true, "https://example.com/second", "You");
+  const before = target.store.tasks.listComments(task.id);
+  const check = { kind: "dod_check" as const, role: "executor", taskId: task.id, id, text: "First", prior: true, checked: false, detail: "Retry" };
+  const grant = issueGrant(dest, "thr_worker", task.projectId, check);
+  await expect(importProject(target.bb, target.store, changed, true)).rejects.toThrow(/Conflicting Definition of done history/);
+  const recordPath = join(changed, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(recordPath, "utf8"));
+  const creation = record.comments.find((comment: { id: string }) => comment.id === record.definitionOfDone.journalIds[0]);
+  creation.authorName = "Different author";
+  await writeFile(recordPath, jsonText(record));
+  await expect(importProject(target.bb, target.store, changed, true)).rejects.toThrow(/Conflicting Definition of done history/);
+  expect(target.store.tasks.getTask(task.id)?.status).toBe("todo");
+  expect(target.store.tasks.listComments(task.id)).toEqual(before);
+  expect(consumeGrant(dest, grant.reference, task.projectId, check, undefined, () => null)).toBe("thr_worker");
+});
+it("rejects an otherwise valid journal with an unexplained final item change", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const target = setup();
+  await importProject(target.bb, target.store, root, false);
+  const id = readDod(source.bb.storage.database(), task.id)!.items[0]!.id;
+  setDodChecked(source.bb.storage.database(), source.store.tasks, task.id, id, true, "https://example.com/proof", "You");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const path = join(root, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  record.definitionOfDone.items[0].text = "Unexplained";
+  await writeFile(path, jsonText(record));
+  const before = target.store.tasks.listComments(task.id);
+  await expect(importProject(target.bb, target.store, root, true)).rejects.toThrow(/Definition of done/);
+  expect(readDod(target.bb.storage.database(), task.id)?.items[0]).toMatchObject({ text: "First", checked: false });
+  expect(target.store.tasks.listComments(task.id)).toEqual(before);
+});
+it("replays list edits with quoted arrows, semicolons and escapes in item text", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const before = 'First " → ; evidence: \\';
+  const after = 'Second " → ; reason: \\';
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: [before] });
+  const older = join(await directory(), "older");
+  const newer = join(await directory(), "newer");
+  await exportProject(source.bb, source.store, source.project.id, older);
+  const id = readDod(source.bb.storage.database(), task.id)!.items[0]!.id;
+  await dodService(source.bb, source.store).change(task.id, { operation: "edit", id, text: after }, undefined, true);
+  await exportProject(source.bb, source.store, source.project.id, newer);
+  const target = setup();
+  await importProject(target.bb, target.store, older, false);
+  await importProject(target.bb, target.store, newer, true);
+  expect(readDod(target.bb.storage.database(), task.id)?.items[0]?.text).toBe(after);
+});
+it.each(["foreign", "repeated", "missing"] as const)("rejects %s Definition of done journal order references before writing", async kind => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const foreign = source.store.tasks.createComment({ taskId: source.task.id, kind: "user", authorName: "Example", body: "Other card" });
+  const db = source.bb.storage.database();
+  setDodChecked(db, source.store.tasks, task.id, readDod(db, task.id)!.items[0]!.id, true, "https://example.com/proof", "You");
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const path = join(root, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  const ids = record.definitionOfDone.journalIds;
+  if (kind === "foreign") ids[0] = foreign.id;
+  else if (kind === "repeated") ids[0] = ids[1];
+  else ids.pop();
+  await writeFile(path, jsonText(record));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/Definition of done journal/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
+it("rejects evidence referring to a comment on another card and rolls back", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const foreign = source.store.tasks.createComment({ taskId: source.task.id, kind: "user", authorName: "Example", body: "Other card" });
+  const db = source.bb.storage.database();
+  setDodChecked(db, source.store.tasks, task.id, readDod(db, task.id)!.items[0]!.id, true, "https://example.com/proof", "You");
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const path = join(root, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  const checked = record.comments.find((comment: { body: string }) => comment.body.startsWith("Definition of done checked "));
+  checked.body = checked.body.replace("https://example.com/proof", foreign.id);
+  await writeFile(path, jsonText(record));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/Unresolved Definition of done proof/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
+it("rejects duplicate item IDs across cards and collisions with local ownership", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const first = source.store.tasks.createTask({ projectId: source.project.id, title: "First", dodItems: ["First"] });
+  const second = source.store.tasks.createTask({ projectId: source.project.id, title: "Second", dodItems: ["Second"] });
+  const id = readDod(source.bb.storage.database(), first.id)!.items[0]!.id;
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const path = join(root, "tasks", `${second.id}.json`);
+  const original = JSON.parse(await readFile(path, "utf8"));
+  const duplicateInCard = structuredClone(original);
+  duplicateInCard.definitionOfDone.items.push({ ...duplicateInCard.definitionOfDone.items[0] });
+  await writeFile(path, jsonText(duplicateInCard));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/Duplicate Definition of done item ID/);
+  const modified = structuredClone(original);
+  modified.definitionOfDone.items[0].id = id;
+  await writeFile(path, jsonText(modified));
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/Duplicate Definition of done item ID/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+  await writeFile(path, jsonText(original));
+  const other = target.store.tasks.createProject({ name: "Other", prefix: "OTH", color: "blue" });
+  target.store.tasks.updateProject(other.id, { dodEnabled: "on" });
+  const local = target.store.tasks.createTask({ projectId: other.id, title: "Local", dodItems: ["Local"] });
+  target.bb.storage.database().prepare("UPDATE task_dod_items SET id=? WHERE task_id=?").run(id, local.id);
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/belongs to another card/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
+it.each(["role", "former lead", "holder"] as const)("revokes a holder grant after imported %s changes and stays revoked after restoration", async change => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const db = source.bb.storage.database();
+  const id = readDod(db, task.id)!.items[0]!.id;
+  source.store.tasks.upsertTaskThread({ taskId: task.id, threadId: "thr_worker", title: "Worker", presetName: "Worker", liveStatus: "idle" });
+  const role = change === "former lead" ? "lead" : "executor";
+  db.prepare("UPDATE task_threads SET role=? WHERE task_id=? AND thread_id='thr_worker'").run(role, task.id);
+  const initial = join(await directory(), "initial");
+  const changed = join(await directory(), "changed");
+  await exportProject(source.bb, source.store, source.project.id, initial);
+  if (change === "role") db.prepare("UPDATE task_threads SET role='qa' WHERE task_id=? AND thread_id='thr_worker'").run(task.id);
+  else if (change === "former lead") db.prepare("UPDATE task_threads SET historical_lead=1 WHERE task_id=? AND thread_id='thr_worker'").run(task.id);
+  else db.prepare("UPDATE task_threads SET thread_id='thr_replacement' WHERE task_id=? AND thread_id='thr_worker'").run(task.id);
+  await exportProject(source.bb, source.store, source.project.id, changed);
+  const target = setup();
+  await importProject(target.bb, target.store, initial, false);
+  const dest = target.bb.storage.database();
+  const check = { kind: "dod_check" as const, role, taskId: task.id, id, text: "First", prior: false, checked: true, detail: "https://example.com/proof" };
+  const grant = issueGrant(dest, "thr_worker", task.projectId, check);
+  await importProject(target.bb, target.store, changed, true);
+  await importProject(target.bb, target.store, initial, true);
+  expect(() => consumeGrant(dest, grant.reference, task.projectId, check, undefined, () => null)).toThrow(/unknown/);
+});
+it("freezes retained status IDs, including cards absent from the incoming snapshot", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Included", status: "todo", dodItems: ["First"] });
+  const initial = join(await directory(), "initial");
+  const changed = join(await directory(), "changed");
+  await exportProject(source.bb, source.store, source.project.id, initial);
+  const target = setup();
+  await importProject(target.bb, target.store, initial, false);
+  target.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const local = target.store.tasks.createTask({ projectId: source.project.id, title: "Retained", status: "todo", dodItems: ["Second"] });
+  const project = source.store.tasks.getProject(source.project.id)!;
+  source.store.tasks.updateProject(project.id, { workflowPolicy: workflowPolicySchema.parse({ ...getWorkflowPolicy(project), inProgressStatus: "todo", notStartedStatuses: ["backlog"] }) });
+  await exportProject(source.bb, source.store, source.project.id, changed);
+  await importProject(target.bb, target.store, changed, true);
+  expect(readDod(target.bb.storage.database(), task.id)?.frozen).toBe(true);
+  expect(readDod(target.bb.storage.database(), local.id)?.frozen).toBe(true);
+});
+it("preserves a saved thaw on fresh import after plan approval", async () => {
+  const source = setup();
+  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  source.store.tasks.updateProject(project.id, { planning: "optional", dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: project.id, title: "Enrolled", status: "todo", dodItems: ["First"] });
+  const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
+  const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+  plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nWork", summary: "Plan", author: owner });
+  plans.setState(task.id, "in_review", owner);
+  plans.setState(task.id, "approved", owner);
+  source.store.tasks.updateTask(task.id, { status: "in_progress" });
+  source.store.tasks.updateTask(task.id, { status: "todo" });
+  expect(readDod(source.bb.storage.database(), task.id)?.frozen).toBe(false);
+  const out = join(await directory(), "snapshot");
+  await exportProject(source.bb, source.store, project.id, out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(readDod(target.bb.storage.database(), task.id)?.frozen).toBe(false);
+});
+
+it("freezes an existing field when a v27 import derives a new approval", async () => {
+  const source = setup();
+  const project = source.store.tasks.createProject({ name: "Example", prefix: "EXA", color: "blue" });
+  source.store.tasks.updateProject(project.id, { planning: "optional" });
+  const task = source.store.tasks.createTask({ projectId: project.id, title: "Card", status: "todo" });
+  const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
+  const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+  plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nWork", summary: "Plan", author: owner });
+  const draft = join(await directory(), "draft");
+  await exportProject(source.bb, source.store, project.id, draft);
+  const target = setup();
+  await importProject(target.bb, target.store, draft, false);
+  const db = target.bb.storage.database();
+  db.transaction(() => createDod(db, target.store.tasks, task.id, ["First"], false, "You"))();
+  plans.setState(task.id, "in_review", owner);
+  plans.setState(task.id, "approved", owner);
+  const legacy = join(await directory(), "legacy");
+  await exportProject(source.bb, source.store, project.id, legacy);
+  const manifestPath = join(legacy, "project.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.version = 27;
+  delete manifest.project.strictPlanning;
+  await writeFile(manifestPath, jsonText(manifest));
+  const path = join(legacy, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  for (const field of ["approvedVersion", "approvedAt", "firstApprovedVersion", "scopeChangedAt", "recapBody", "recapRevision", "recapUpdatedAt", "recapUpdatedBy", "recapAckRevision", "recapAckAt", "recapAckBy", "recapFirstAckAt", "recapBaselineBody"]) delete record.plan[field];
+  await writeFile(path, jsonText(record));
+  await importProject(target.bb, target.store, legacy, true);
+  expect(createPlanStore(db, target.store.tasks).capture(task.id)?.approvedVersion).toBe(1);
+  expect(readDod(db, task.id)?.frozen).toBe(true);
+});
+
+it("keeps a frozen list across a pre-approval overwrite and freezes a newly imported approval", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { planning: "optional", dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", status: "todo", dodItems: ["First"] });
+  const plans = createPlanStore(source.bb.storage.database(), source.store.tasks);
+  const owner = { kind: "person" as const, threadId: null, name: "Owner" };
+  plans.save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nWork", summary: "Plan", author: owner });
+  const draft = join(await directory(), "draft");
+  const approved = join(await directory(), "approved");
+  await exportProject(source.bb, source.store, source.project.id, draft);
+  plans.setState(task.id, "in_review", owner);
+  plans.setState(task.id, "approved", owner);
+  await exportProject(source.bb, source.store, source.project.id, approved);
+  const target = setup();
+  await importProject(target.bb, target.store, draft, false);
+  await importProject(target.bb, target.store, approved, true);
+  const db = target.bb.storage.database();
+  expect(readDod(db, task.id)?.frozen).toBe(true);
+  await importProject(target.bb, target.store, draft, true);
+  expect(readDod(db, task.id)?.frozen).toBe(true);
+  await importProject(target.bb, target.store, approved, true);
+  target.store.tasks.updateTask(task.id, { status: "in_progress" });
+  target.store.tasks.updateTask(task.id, { status: "todo" });
+  expect(readDod(db, task.id)?.frozen).toBe(false);
+  await importProject(target.bb, target.store, approved, true);
+  expect(readDod(db, task.id)?.frozen).toBe(false);
+  plans.save({ taskId: task.id, op: "replace", baseVersion: 1, body: "# Plan\n\nMore work", summary: "Updated", author: owner });
+  plans.setState(task.id, "in_review", owner);
+  plans.setState(task.id, "approved", owner);
+  const advanced = join(await directory(), "advanced");
+  await exportProject(source.bb, source.store, source.project.id, advanced);
+  await importProject(target.bb, target.store, advanced, true);
+  expect(readDod(db, task.id)?.frozen).toBe(true);
+});
+it("atomically refuses an older snapshot that would turn an enrolled task into an epic", async () => {
+  const source = await seed();
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const path = join(out, "tasks", `${source.task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  record.task.type = "epic";
+  await writeFile(path, jsonText(record));
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["First"], false, "You"))();
+  const before = readDod(db, source.task.id);
+  const comments = source.store.tasks.listComments(source.task.id);
+  await expect(importProject(source.bb, source.store, out, true)).rejects.toThrow(/epic.*Definition of done/);
+  expect(source.store.tasks.getTask(source.task.id)?.type).toBe("task");
+  expect(readDod(db, source.task.id)).toEqual(before);
+  expect(source.store.tasks.listComments(source.task.id)).toEqual(comments);
+});
+it("does not use incoming marks to complete a locally unchecked card", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", status: "todo", dodItems: ["First"] });
+  const older = join(await directory(), "older");
+  const newer = join(await directory(), "newer");
+  await exportProject(source.bb, source.store, source.project.id, older);
+  const db = source.bb.storage.database();
+  const id = readDod(db, task.id)!.items[0]!.id;
+  setDodChecked(db, source.store.tasks, task.id, id, true, "https://example.com/proof", "You");
+  source.store.tasks.updateTask(task.id, { status: "done" });
+  await exportProject(source.bb, source.store, source.project.id, newer);
+  const target = setup();
+  await importProject(target.bb, target.store, older, false);
+  const before = target.store.tasks.listComments(task.id);
+  await expect(importProject(target.bb, target.store, newer, true)).rejects.toThrow(/unchecked/);
+  expect(readDod(target.bb.storage.database(), task.id)?.items[0]?.checked).toBe(false);
+  expect(target.store.tasks.getTask(task.id)?.status).toBe("todo");
+  expect(target.store.tasks.listComments(task.id)).toEqual(before);
+});
+it.each(["auto", "agent", "review"] as const)("keeps referenced %s proof intact under compaction", async kind => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const body = kind === "auto" ? pausedBody("waiting", null) : `Proof ${"x".repeat(5000)} /api/v1/plugins/tasks/example`;
+  const evidence = kind === "review" ? { kind: "review" as const, verdict: "approve" as const, head: "a".repeat(40), thread: "thr_example", recordedByThread: "thr_example" } : undefined;
+  const proof = source.store.tasks.createComment({ taskId: task.id, kind: kind === "auto" ? "system" : "agent", authorName: kind === "auto" ? "Work Board" : "Agent", body, ...(evidence ? { evidence } : {}) });
+  const db = source.bb.storage.database();
+  if (kind === "auto") db.prepare("INSERT INTO auto_pause_comment_proof(comment_id,task_id,created_at,body_sha256,event,source,signal) VALUES (?,?,?,?,?,?,?)").run(proof.id, task.id, proof.createdAt, createHash("sha256").update(body).digest("hex"), "start", "auto", "background");
+  if (kind !== "auto") {
+    const attachment = await saveAttachmentFromBytes(source.store.tasks, Buffer.from("proof"), { commentId: proof.id, fileName: "proof.txt" });
+    db.prepare("UPDATE attachments SET file_name=? WHERE id=?").run("proof-/api/v1/plugins/tasks/example.txt", attachment.id);
+  }
+  setDodChecked(db, source.store.tasks, task.id, readDod(db, task.id)!.items[0]!.id, true, proof.id, "You");
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out, undefined, { compactAutoPauseComments: true, compactAgentComments: true, compactReviewComments: true });
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.listComments(task.id).find(comment => comment.id === proof.id)?.body).toBe(body);
+  if (kind !== "auto") expect(target.store.tasks.listAttachmentsForComment(proof.id)).toMatchObject([{ fileName: "proof-/api/v1/plugins/tasks/example.txt" }]);
+});
+it("keeps legacy-looking links in item text and evidence unchanged", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const itemText = "Check /api/v1/plugins/tasks/example; evidence: \"quoted\"";
+  const evidence = "https://example.com/api/v1/plugins/tasks/example";
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: [itemText] });
+  const db = source.bb.storage.database();
+  setDodChecked(db, source.store.tasks, task.id, readDod(db, task.id)!.items[0]!.id, true, evidence, "You");
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(readDod(target.bb.storage.database(), task.id)?.items[0]?.text).toBe(itemText);
+  expect(target.store.tasks.listComments(task.id).some(comment => comment.body.includes(evidence))).toBe(true);
+});
+it("reconciles an unreferenced full comment normalized by a legacy import when it becomes proof", async () => {
+  const source = await seed();
+  const body = "Proof /api/v1/plugins/tasks/example";
+  const authorName = "Example /api/v1/plugins/tasks/author";
+  const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "user", authorName, body });
+  const old = join(await directory(), "old");
+  await exportProject(source.bb, source.store, source.project.id, old);
+  expect(JSON.parse(await readFile(join(old, "project.json"), "utf8")).version).toBe(30);
+  const target = setup();
+  await importProject(target.bb, target.store, old, false);
+  const local = target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)!;
+  expect(local.body).toBe("Proof /api/v1/plugins/work-board/example");
+  expect(local.authorName).toBe("Example /api/v1/plugins/work-board/author");
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["First"], false, "You"))();
+  setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "You");
+  const full = join(await directory(), "full");
+  await exportProject(source.bb, source.store, source.project.id, full);
+  const path = join(full, "tasks", `${source.task.id}.json`);
+  const original = await readFile(path, "utf8");
+  const altered = JSON.parse(original);
+  const entry = altered.comments.find((comment: { id: string }) => comment.id === proof.id);
+  entry.body = `${body} changed`;
+  await writeFile(path, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  expect(readDod(target.bb.storage.database(), source.task.id)).toBeNull();
+  expect(target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)).toEqual(local);
+  entry.body = body;
+  entry.authorName = `${authorName} changed`;
+  await writeFile(path, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  entry.authorName = authorName;
+  entry.notifiedCount = local.notifiedCount + 1;
+  await writeFile(path, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  await writeFile(path, original);
+  await importProject(target.bb, target.store, full, true);
+  expect(target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)).toMatchObject({ body, authorName });
+});
+
+it("reconciles legacy-normalized attachment metadata during a verified compact proof upgrade", async () => {
+  const source = await seed();
+  const body = `Proof /api/v1/plugins/tasks/example ${"x".repeat(5000)}`;
+  const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "agent", authorName: "Example", body });
+  const attachment = await saveAttachmentFromBytes(source.store.tasks, Buffer.from("proof"), { commentId: proof.id, fileName: "proof.txt" });
+  const fileName = "proof-/api/v1/plugins/tasks/example.txt";
+  source.bb.storage.database().prepare("UPDATE attachments SET file_name=? WHERE id=?").run(fileName, attachment.id);
+  const old = join(await directory(), "old");
+  await exportProject(source.bb, source.store, source.project.id, old, undefined, { compactAgentComments: true });
+  const target = setup();
+  await importProject(target.bb, target.store, old, false);
+  const prior = target.store.tasks.getAttachment(attachment.id)!;
+  expect(prior.fileName).toBe("proof-/api/v1/plugins/work-board/example.txt");
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["First"], false, "You"))();
+  setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "You");
+  const full = join(await directory(), "full");
+  await exportProject(source.bb, source.store, source.project.id, full);
+  const path = join(full, "tasks", `${source.task.id}.json`);
+  const original = await readFile(path, "utf8");
+  const altered = JSON.parse(original);
+  altered.attachments.find((entry: { id: string }) => entry.id === attachment.id).fileName = `${fileName}-changed`;
+  await writeFile(path, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof attachment/);
+  expect(readDod(target.bb.storage.database(), source.task.id)).toBeNull();
+  expect(target.store.tasks.getAttachment(attachment.id)).toEqual(prior);
+  await writeFile(path, original);
+  await importProject(target.bb, target.store, full, true);
+  expect(target.store.tasks.getAttachment(attachment.id)).toMatchObject({ fileName, commentId: proof.id, blobPath: prior.blobPath });
+  expect((await readAttachmentContent(target.store.tasks, attachment.id)).content.toString()).toBe("proof");
+});
+
+it.each(["agent", "review"] as const)("upgrades a matching compact local %s comment to full referenced proof", async kind => {
+  const source = await seed();
+  const body = `Proof /api/v1/plugins/tasks/example ${"x".repeat(5000)}`;
+  const evidence = kind === "review" ? { kind: "review" as const, verdict: "approve" as const, head: "a".repeat(40), thread: "thr_example", recordedByThread: "thr_example" } : undefined;
+  const authorName = "Agent /api/v1/plugins/tasks/example";
+  const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "agent", authorName, body, ...(evidence ? { evidence } : {}) });
+  const attachment = await saveAttachmentFromBytes(source.store.tasks, Buffer.from("proof"), { commentId: proof.id, fileName: "proof.txt" });
+  const compact = join(await directory(), "compact");
+  await exportProject(source.bb, source.store, source.project.id, compact, undefined, { compactAgentComments: true, compactReviewComments: true });
+  const target = setup();
+  await importProject(target.bb, target.store, compact, false);
+  expect(target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)?.body).toContain("[compacted agent comment:");
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["First"], false, "You"))();
+  setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "You");
+  const full = join(await directory(), "full");
+  await exportProject(source.bb, source.store, source.project.id, full);
+  const recordPath = join(full, "tasks", `${source.task.id}.json`);
+  const original = await readFile(recordPath, "utf8");
+  const altered = JSON.parse(original);
+  const alteredProof = altered.comments.find((comment: { id: string }) => comment.id === proof.id);
+  alteredProof.body = `${body.slice(0, -1)}y`;
+  await writeFile(recordPath, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  expect(readDod(target.bb.storage.database(), source.task.id)).toBeNull();
+  expect(target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)?.body).toContain("[compacted agent comment:");
+  expect((await readAttachmentContent(target.store.tasks, attachment.id)).content.toString()).toBe("proof");
+  alteredProof.body = `${body.slice(0, -1)}y [compacted agent comment: id=example]`;
+  await writeFile(recordPath, jsonText(altered));
+  await expect(importProject(target.bb, target.store, full, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  expect(readDod(target.bb.storage.database(), source.task.id)).toBeNull();
+  await writeFile(recordPath, original);
+  await importProject(target.bb, target.store, full, true);
+  expect(target.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)).toMatchObject({ body, authorName });
+  expect((await readAttachmentContent(target.store.tasks, attachment.id)).content.toString()).toBe("proof");
+});
+
+it.each([false, true])("keeps retained journal text verbatim when an older archive has no field (paged=%s)", async paged => {
+  const source = await seed();
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["Check /api/v1/plugins/tasks/example"], false, "You"))();
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const manifestPath = join(root, "project.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.version = 30;
+  await writeFile(manifestPath, jsonText(manifest));
+  const path = join(root, "tasks", `${source.task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  delete record.definitionOfDone;
+  if (paged) {
+    const pages = pageTask(source.task.id, Buffer.from(jsonText(record)));
+    await writeFile(path, jsonText(pages.pointer));
+    for (const [index, bytes] of pages.parts.entries()) {
+      const page = join(root, partPath(source.task.id, index + 1));
+      await mkdir(dirname(page), { recursive: true });
+      await writeFile(page, bytes);
+    }
+    manifest.version = 40;
+    manifest.recordVersion = 30;
+    await writeFile(manifestPath, jsonText(manifest));
+  } else await writeFile(path, jsonText(record));
+  const before = source.store.tasks.listComments(source.task.id);
+  await importProject(source.bb, source.store, root, true);
+  expect(source.store.tasks.listComments(source.task.id)).toEqual(before);
+});
+
+it.each([
+  { hasPlan: false, plugin: "tasks" }, { hasPlan: true, plugin: "tasks" },
+  { hasPlan: false, plugin: "agent-board" }, { hasPlan: true, plugin: "agent-board" },
+])("round trips a budget-bound card with a legacy link in an ordinary comment (plan=$hasPlan, plugin=$plugin)", async ({ hasPlan, plugin }) => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Budget", dodItems: ["First"] });
+  if (hasPlan) createPlanStore(source.bb.storage.database(), source.store.tasks).save({ taskId: task.id, op: "replace", baseVersion: 0, body: "# Plan\n\nWork", summary: "Plan", author: { kind: "person", threadId: null, name: "Owner" } });
+  source.store.tasks.createComment({ taskId: task.id, kind: "user", authorName: "Example", body: `Link /api/v1/plugins/${plugin}/example` });
+  const db = source.bb.storage.database();
+  const base = cardOrdinaryBytes(source.bb, source.store, task.id);
+  db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(2 * 1024 * 1024 - base), task.id);
+  expect(cardOrdinaryBytes(source.bb, source.store, task.id)).toBe(2 * 1024 * 1024);
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const target = setup();
+  await importProject(target.bb, target.store, root, false);
+  expect(cardOrdinaryBytes(target.bb, target.store, task.id)).toBeLessThanOrEqual(2 * 1024 * 1024);
+  expect(target.store.tasks.listComments(task.id).some(comment => comment.body.includes("/api/v1/plugins/work-board/example"))).toBe(true);
+  const previous = await readFile(join(root, "tasks", `${task.id}.json`));
+  db.prepare("UPDATE tasks SET description=description || 'x' WHERE id=?").run(task.id);
+  await expect(exportProject(source.bb, source.store, source.project.id, root)).rejects.toThrow(/size limit/);
+  expect(await readFile(join(root, "tasks", `${task.id}.json`))).toEqual(previous);
+});
+
+it("keeps full local proof and attachment when an older compact snapshot carries that ID", async () => {
+  const source = await seed();
+  const body = `Proof ${"x".repeat(5000)} /api/v1/plugins/tasks/example`;
+  const proof = source.store.tasks.createComment({ taskId: source.task.id, kind: "agent", authorName: "Agent", body });
+  const attachment = await saveAttachmentFromBytes(source.store.tasks, Buffer.from("proof"), { commentId: proof.id, fileName: "proof.txt" });
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out, undefined, { compactAgentComments: true });
+  const db = source.bb.storage.database();
+  db.transaction(() => createDod(db, source.store.tasks, source.task.id, ["First"], false, "You"))();
+  setDodChecked(db, source.store.tasks, source.task.id, readDod(db, source.task.id)!.items[0]!.id, true, proof.id, "You");
+  await importProject(source.bb, source.store, out, true);
+  expect(source.store.tasks.listComments(source.task.id).find(comment => comment.id === proof.id)?.body).toBe(body);
+  expect(source.store.tasks.getAttachment(attachment.id)?.commentId).toBe(proof.id);
+  expect((await readAttachmentContent(source.store.tasks, attachment.id)).content.toString()).toBe("proof");
+});
+it("refuses a conflicting full proof and retains its local attachment", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const proof = source.store.tasks.createComment({ taskId: task.id, kind: "user", authorName: "Owner", body: "Original proof" });
+  const attachment = await saveAttachmentFromBytes(source.store.tasks, Buffer.from("proof"), { commentId: proof.id, fileName: "proof.txt" });
+  const db = source.bb.storage.database();
+  setDodChecked(db, source.store.tasks, task.id, readDod(db, task.id)!.items[0]!.id, true, proof.id, "You");
+  const before = join(await directory(), "before");
+  const changed = join(await directory(), "changed");
+  await exportProject(source.bb, source.store, source.project.id, before);
+  const target = setup();
+  await importProject(target.bb, target.store, before, false);
+  db.prepare("UPDATE comments SET body='Different proof' WHERE id=?").run(proof.id);
+  await exportProject(source.bb, source.store, source.project.id, changed);
+  await expect(importProject(target.bb, target.store, changed, true)).rejects.toThrow(/Conflicting Definition of done proof/);
+  expect(target.store.tasks.listComments(task.id).find(comment => comment.id === proof.id)?.body).toBe("Original proof");
+  expect((await readAttachmentContent(target.store.tasks, attachment.id)).content.toString()).toBe("proof");
+});
+it("measures the target card using its ordinary archive projection", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const record = captureProject(source.bb, source.store, source.project.id).records.find(entry => entry.task.id === task.id)!;
+  const projected = archiveTaskSchema.parse({ ...record, attachments: record.attachments.map(({ blobPath: _path, ...attachment }) => ({ ...attachment, sha256: "0".repeat(64) })) });
+  expect(cardOrdinaryBytes(source.bb, source.store, task.id)).toBe(ordinaryBytes(projected));
+});
+it("enforces the exact ordinary byte limit with multibyte text and a damaged unrelated card", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["Первый"] });
+  const db = source.bb.storage.database();
+  const base = cardOrdinaryBytes(source.bb, source.store, task.id);
+  const fill = 2 * 1024 * 1024 - base;
+  db.prepare("UPDATE tasks SET description=? WHERE id=?").run("x".repeat(fill), task.id);
+  expect(cardOrdinaryBytes(source.bb, source.store, task.id)).toBe(2 * 1024 * 1024);
+  expect(() => assertCardOrdinaryBudget(source.bb, source.store, task.id)).not.toThrow();
+  db.prepare("UPDATE tasks SET description=description || 'x' WHERE id=?").run(task.id);
+  expect(() => assertCardOrdinaryBudget(source.bb, source.store, task.id)).toThrow(/size limit/);
+  const unrelated = source.store.tasks.createTask({ projectId: source.project.id, title: "Other", dodItems: ["Other"] });
+  db.prepare("INSERT INTO task_questions(id,task_id,payload) VALUES (?,?,?)").run("01ARZ3NDEKTSV4RRFFQ69G5FAV", unrelated.id, "invalid json");
+  const before = readDod(db, task.id);
+  const comments = source.store.tasks.listComments(task.id);
+  for (let attempt = 0; attempt < 2; attempt++) await expect(dodService(source.bb, source.store).change(task.key, { operation: "add", text: "Ещё" }, undefined, true)).rejects.toThrow(/size limit/);
+  expect(readDod(db, task.id)).toEqual(before);
+  expect(source.store.tasks.listComments(task.id)).toEqual(comments);
+});
+it("rejects a Definition of done record labeled with an older archive version before writing", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const path = join(out, "project.json");
+  const manifest = JSON.parse(await readFile(path, "utf8"));
+  manifest.version = 41;
+  await writeFile(path, jsonText(manifest));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, out, false)).rejects.toThrow(/requires archive v43/);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
+it("rejects mixed historical and simple Definition of done payloads before writing", async () => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const root = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, root);
+  const fixture = join(import.meta.dirname, "fixtures", "historical-v42");
+  const manifest = JSON.parse(await readFile(join(fixture, "project.json"), "utf8"));
+  const historical = JSON.parse(await readFile(join(fixture, "tasks", `${manifest.taskIds[0]}.json`), "utf8"));
+  const path = join(root, "tasks", `${task.id}.json`);
+  const record = JSON.parse(await readFile(path, "utf8"));
+  record.dod = historical.dod;
+  await writeFile(path, jsonText(record));
+  const target = setup();
+  await expect(importProject(target.bb, target.store, root, false)).rejects.toThrow(/historical versioned DoD record requires archive v42/i);
+  expect(target.store.tasks.getProject(source.project.id)).toBeUndefined();
+});
+it.each([false, true])("imports the historical versioned DoD record in ordinary or paged form (paged=%s)", async paged => {
+  const source = await seed();
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const manifestPath = join(out, "project.json");
+  const taskPath = join(out, "tasks", `${source.task.id}.json`);
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  const record = JSON.parse(await readFile(taskPath, "utf8"));
+  const at = "2026-01-01T00:00:00.000Z";
+  record.dod = {
+    head: { version: 1, nextItemNumber: 2, formedVersion: null, formedAt: null, firstFormedAt: null, startedAt: at, updatedAt: at },
+    versions: [{ version: 1, baseVersion: 0, op: "set", summary: "Initial", added: 1, removed: 0, author: { kind: "person", threadId: null, name: "Owner" }, createdAt: at, items: [{ id: "C1", text: "First", category: "new", recommendation: "", facts: null, environment: null, method: null, subchecks: [] }], submittedAt: null, submittedBy: null, outcome: null, closedAt: null }],
+    batches: [], notes: [], replyHistory: [],
+  };
+  if (paged) {
+    const pages = pageTask(source.task.id, Buffer.from(jsonText(record)));
+    await writeFile(taskPath, jsonText(pages.pointer));
+    for (const [index, part] of pages.parts.entries()) {
+      const path = join(out, partPath(source.task.id, index + 1));
+      await mkdir(dirname(path), { recursive: true });
+      await writeFile(path, part);
+    }
+    manifest.version = 40;
+    manifest.recordVersion = 42;
+  } else {
+    manifest.version = 42;
+    await writeFile(taskPath, jsonText(record));
+  }
+  await writeFile(manifestPath, jsonText(manifest));
+  const target = setup();
+  await importProject(target.bb, target.store, out, false);
+  expect(target.store.tasks.getTask(source.task.id)).toBeTruthy();
+  expect(readDod(target.bb.storage.database(), source.task.id)).toBeNull();
+});
+it.each([false, true])("imports a historical versioned DoD export produced by the previous implementation (paged=%s)", async paged => {
+  const root = join(await directory(), "archive");
+  await cp(join(import.meta.dirname, "fixtures", "historical-v42"), root, { recursive: true });
+  const manifestPath = join(root, "project.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  for (const id of manifest.taskIds) {
+    const path = join(root, "tasks", `${id}.json`);
+    const text = (await readFile(path, "utf8")).replace(/__SYNTHETIC_KEY_(\d+)__/g, (_match, number) => `${manifest.project.prefix}-${number}`);
+    await writeFile(path, text);
+  }
+  expect(manifest.version).toBe(42);
+  if (paged) {
+    const id = manifest.taskIds[0];
+    const path = join(root, "tasks", `${id}.json`);
+    const pages = pageTask(id, await readFile(path));
+    await writeFile(path, jsonText(pages.pointer));
+    for (const [index, bytes] of pages.parts.entries()) {
+      const page = join(root, partPath(id, index + 1));
+      await mkdir(dirname(page), { recursive: true });
+      await writeFile(page, bytes);
+    }
+    manifest.version = 40;
+    manifest.recordVersion = 42;
+    await writeFile(manifestPath, jsonText(manifest));
+  }
+  const target = setup();
+  await importProject(target.bb, target.store, root, false);
+  for (const id of manifest.taskIds) {
+    expect(target.store.tasks.getTask(id)).toBeTruthy();
+    expect(readDod(target.bb.storage.database(), id)).toBeNull();
+  }
+  if (paged) manifest.recordVersion = 41;
+  else manifest.version = 41;
+  await writeFile(manifestPath, jsonText(manifest));
+  const refused = setup();
+  await expect(importProject(refused.bb, refused.store, root, false)).rejects.toThrow(/historical versioned DoD record requires archive v42/i);
+  expect(refused.store.tasks.getProject(manifest.project.id)).toBeUndefined();
+  if (!paged) {
+    manifest.version = 42;
+    await writeFile(manifestPath, jsonText(manifest));
+    const path = join(root, "tasks", `${manifest.taskIds[0]}.json`);
+    const record = JSON.parse(await readFile(path, "utf8"));
+    record.dod.head.nextItemNumber = 1;
+    await writeFile(path, jsonText(record));
+    await expect(importProject(refused.bb, refused.store, root, false)).rejects.toThrow(/reuse an item id/);
+    expect(refused.store.tasks.getProject(manifest.project.id)).toBeUndefined();
+  }
+});
+it("applies staffing size limits to the historical v42 export and accepts it paged", async () => {
+  const root = join(await directory(), "archive");
+  await cp(join(import.meta.dirname, "fixtures", "historical-v42-staffing"), root, { recursive: true });
+  const header = JSON.parse(await readFile(join(root, "project.json"), "utf8"));
+  for (const id of header.taskIds) {
+    const path = join(root, "tasks", `${id}.json`);
+    const text = (await readFile(path, "utf8")).replace(/__SYNTHETIC_KEY_(\d+)__/g, (_match, number) => `${header.project.prefix}-${number}`);
+    await writeFile(path, text);
+  }
+  const source = setup();
+  const archive = await readProjectArchive(source.bb, undefined, root);
+  expect(archive.manifest.version).toBe(42);
+  const record = archive.records.find(entry => entry.staffing?.rounds.some(round => round.protocol === 2))!;
+  expect(record.dod).toBeTruthy();
+  record.comments.push({ ...record.comments[0]!, id: createUlid(), body: "x".repeat(TASK_MAX_BYTES) });
+  const path = join(root, "tasks", `${record.task.id}.json`);
+  const bytes = Buffer.from(jsonText(record));
+  await writeFile(path, bytes);
+  await expect(readProjectArchive(source.bb, undefined, root)).rejects.toThrow(/exceeds its size limit/);
+  const pages = pageTask(record.task.id, bytes);
+  await writeFile(path, jsonText(pages.pointer));
+  for (const [index, part] of pages.parts.entries()) {
+    const page = join(root, partPath(record.task.id, index + 1));
+    await mkdir(dirname(page), { recursive: true });
+    await writeFile(page, part);
+  }
+  const manifestPath = join(root, "project.json");
+  const manifest = JSON.parse(await readFile(manifestPath, "utf8"));
+  manifest.version = 40;
+  manifest.recordVersion = 42;
+  await writeFile(manifestPath, jsonText(manifest));
+  await importProject(source.bb, source.store, root, false);
+  expect(readDod(source.bb.storage.database(), record.task.id)).toBeNull();
+});
+it.each(["item", "evidence", "reason"] as const)("refuses export of stored secret-like %s without replacing the prior archive", async category => {
+  const source = await seed();
+  source.store.tasks.updateProject(source.project.id, { dodEnabled: "on" });
+  const task = source.store.tasks.createTask({ projectId: source.project.id, title: "Enrolled", dodItems: ["First"] });
+  const db = source.bb.storage.database();
+  const id = readDod(db, task.id)!.items[0]!.id;
+  if (category !== "item") {
+    setDodChecked(db, source.store.tasks, task.id, id, true, "https://example.com/proof", "You");
+    if (category === "reason") setDodChecked(db, source.store.tasks, task.id, id, false, "Reconsider", "You");
+  }
+  const out = join(await directory(), "archive");
+  await exportProject(source.bb, source.store, source.project.id, out);
+  const tree = async (directory: string, prefix = ""): Promise<Array<[string, string]>> => {
+    const files: Array<[string, string]> = [];
+    for (const entry of (await readdir(directory, { withFileTypes: true })).sort((a, b) => a.name.localeCompare(b.name))) {
+      const path = join(directory, entry.name);
+      const name = prefix ? `${prefix}/${entry.name}` : entry.name;
+      if (entry.isDirectory()) files.push(...await tree(path, name));
+      else files.push([name, (await readFile(path)).toString("base64")]);
+    }
+    return files;
+  };
+  const before = await tree(out);
+  const secret = `sk-${"a".repeat(32)}`;
+  if (category === "item") db.prepare("UPDATE task_dod_items SET text=? WHERE id=?").run(secret, id);
+  else db.prepare("UPDATE comments SET body=body || ? WHERE task_id=? AND body LIKE ?").run(` ${secret}`, task.id, `Definition of done ${category === "evidence" ? "checked" : "unchecked"}%`);
+  let message = "";
+  try { await exportProject(source.bb, source.store, source.project.id, out); } catch (error) { message = String(error); }
+  expect(message).toContain("secret detected");
+  expect(message).not.toContain(secret);
+  const after = await tree(out);
+  expect(after).toEqual(before);
+  expect(after.every(([, content]) => !Buffer.from(content, "base64").toString("utf8").includes(secret))).toBe(true);
+  expect(await readdir(dirname(out))).toEqual(["archive"]);
 });
 afterEach(async () => {
   await Promise.all(harnesses.splice(0).map((h) => h.dispose()));
@@ -479,7 +1277,7 @@ describe("opt-in paged archives", () => {
     await writeFile(pointerFile, exact);
     const projectFile = join(out, "project.json");
     const manifest = JSON.parse(await readFile(projectFile, "utf8"));
-    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 42 }, { ...manifest, extra: true }]) {
+    for (const invalid of [{ ...manifest, recordVersion: 40 }, { ...manifest, recordVersion: 44 }, { ...manifest, extra: true }]) {
       await writeFile(projectFile, jsonText(invalid));
       await expect(read()).rejects.toThrow();
     }
@@ -2782,7 +3580,7 @@ it("revokes an override when a retained snapshot card's unchanged status is recl
   f.store.tasks.updateProject(project.id, { workflowPolicy: original });
   const db = f.bb.storage.database();
   createDod(db, f.store.tasks, card.id, ["finish"], false, "Work Board");
-  db.prepare("UPDATE task_dod_items SET checked=1 WHERE task_id=?").run(card.id);
+  setDodChecked(db, f.store.tasks, card.id, readDod(db, card.id)!.items[0]!.id, true, "https://example.com/proof", "Work Board");
   db.prepare("INSERT INTO attention_manager(tracker_id,manager,changed_at,previous) VALUES (?,?,?,NULL)").run(project.id, "thr_manager", new Date().toISOString());
   const request = dodService(f.bb, f.store).overrideRequest(f.store.tasks.getTask(card.id)!, "done", "accepted");
   const grant = issueGrant(db, "thr_manager", project.id, request);
@@ -3832,7 +4630,7 @@ describe("compact export of automatic pause comments", () => {
     comment("01ARZ3NDEKTSV4RRFFQ69G5F28", AT(170), pausedBody("twin", null));
     // The real upgrade: the database as the release before the proof table left it (rows and comments, no table, version not recorded), then the appended migration runs.
     db.exec("DROP TABLE auto_pause_comment_proof");
-    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 12);
+    db.prepare("DELETE FROM schema_version WHERE version=?").run(MIGRATIONS.length - 13);
     initializeTasksSchema(db);
     return { ...source, db, proven };
   }

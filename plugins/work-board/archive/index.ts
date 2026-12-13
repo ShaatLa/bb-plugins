@@ -2,7 +2,8 @@ import { STAFFING_SUCCESSOR_ARCHIVE_VERSION, STAFFING_V2_ARCHIVE_VERSION } from 
 
 /** v39 always carries staffing v2 history, so it reads with the plan-task limit and is size checked up front. A v41 archive is size checked only when its history has staffing v2 rounds (after all records are read); v1-only successor history keeps v38 sizes. */
 const hasStaffingV2 = (records: Array<{ staffing?: { rounds: Array<{ protocol?: number }> } | null }>) => records.some(record => record.staffing?.rounds.some(round => round.protocol === 2));
-import { rewriteLegacyAttachmentLinks } from "../shared/attachments";
+import { dodOrdinaryBytes, normalizedArchiveTask, parseArchiveJson } from "./legacy-normalization";
+import { journalProofId } from "./dod-replay";
 import { protectBlob } from "../storage/active-blobs";
 import { randomUUID } from "node:crypto";
 import { mkdir, rm, writeFile } from "node:fs/promises";
@@ -50,6 +51,10 @@ import {
 const exportsInProgress = new Set<string>();
 const missing = (error: unknown) =>
   /\bENOENT\b|does not exist|not found/i.test(errorMessage(error));
+
+const largerSizes = (a: ReturnType<typeof recordSizes>, b: ReturnType<typeof recordSizes>) => ({
+  ...a, ordinaryBytes: Math.max(a.ordinaryBytes, b.ordinaryBytes), wholeBytes: Math.max(a.wholeBytes, b.wholeBytes),
+});
 
 function clientFiles(bb: BbPluginApi, hostId: string | undefined) {
   const host = hostId ? { hostId } : {};
@@ -110,30 +115,10 @@ async function mapJson<T, R>(items: T[], fn: (item: T) => Promise<R>): Promise<R
   return results;
 }
 
-function normalizeLegacyTask(value: unknown, legacy: boolean): unknown {
-  if (!legacy || !value || typeof value !== "object" || !("task" in value) ||
-      !value.task || typeof value.task !== "object") return value;
-  const task = value.task as Record<string, unknown>;
-  delete task.executionTarget;
-  delete task.requesterThreadId;
-  if ("questions" in value && Array.isArray(value.questions)) {
-    for (const question of value.questions) {
-      if (!question || typeof question !== "object") continue;
-      question.kind = "decision";
-      question.askedByThread = null;
-    }
-  }
-  return value;
-}
-
-function parseArchiveJson(text: string, legacy = false): unknown {
-  return normalizeLegacyTask(JSON.parse(rewriteLegacyAttachmentLinks(JSON.stringify(JSON.parse(text)))), legacy);
-}
-
 type ArchiveFiles = ReturnType<typeof clientFiles>;
 type PagePaths = Map<string, "file" | "directory">;
 
-async function readArchive(files: ArchiveFiles, root: string) {
+async function readArchive(files: ArchiveFiles, root: string, retainedProofFor: (taskId: string) => ReadonlySet<string> = () => new Set()) {
   const header = parseArchiveJson((await files.read(join(root, "project.json"), root)).toString("utf8"));
   const paged = typeof header === "object" && header !== null && "version" in header && header.version === PAGED_ARCHIVE_VERSION;
   let manifest: ProjectArchive["manifest"];
@@ -145,11 +130,14 @@ async function readArchive(files: ArchiveFiles, root: string) {
   }
   const pagePaths: PagePaths = new Map();
   const wholeBytes = new Map<string, number>();
+  const rawSizes = new Map<string, ReturnType<typeof recordSizes>>();
   const sizeChecked = manifest.version === STAFFING_V2_ARCHIVE_VERSION;
   const readTask = async (id: string) => {
+    const retainedProof = retainedProofFor(id);
     const bytes = await files.read(join(root, "tasks", `${id}.json`), root, paged || sizeChecked ? PLAN_TASK_MAX_BYTES : undefined);
     const text = bytes.toString("utf8");
-    let value = paged ? JSON.parse(text) as unknown : parseArchiveJson(text, manifest.version < 17);
+    let rawText = text;
+    let value = paged ? JSON.parse(text) as unknown : parseArchiveJson(text, manifest.version < 17, retainedProof);
     if (paged && value !== null && typeof value === "object" && "layout" in value) {
       const result = await readPages(id, text, value, async path => {
         try {
@@ -159,21 +147,27 @@ async function readArchive(files: ArchiveFiles, root: string) {
           throw error;
         }
       });
+      rawText = result.text;
       pagePaths.set(PAGE_DIRECTORY, "directory");
       pagePaths.set(`${PAGE_DIRECTORY}/${id}`, "directory");
       for (let part = 1; part <= result.partCount; part++) pagePaths.set(partPath(id, part), "file");
       // The serialized task is already canonical. Normalize legacy links without reserializing the record.
-      value = normalizeLegacyTask(JSON.parse(rewriteLegacyAttachmentLinks(result.text)), manifest.version < 17);
+      value = parseArchiveJson(result.text, manifest.version < 17, retainedProof);
     } else if (paged) {
       const record = archiveTaskSchema.parse(value);
-      if (exceedsTaskLimits(recordSizes(record, bytes.length))) throw new Error(`Unpaged archive task exceeds its size limit: ${id}`);
-      value = parseArchiveJson(text, manifest.version < 17);
+      const projected = manifest.version === 43 ? archiveTaskSchema.parse(parseArchiveJson(text, false, retainedProof)) : record;
+      const projectedBytes = manifest.version === 43 ? Buffer.byteLength(jsonText(projected)) : bytes.length;
+      if (exceedsTaskLimits(largerSizes(recordSizes(record, bytes.length), recordSizes(projected, projectedBytes)))) throw new Error(`Unpaged archive task exceeds its size limit: ${id}`);
+      value = parseArchiveJson(text, manifest.version < 17, retainedProof);
     }
     const record = archiveTaskSchema.parse(value);
+    const raw = manifest.version === 43 ? archiveTaskSchema.parse(JSON.parse(rawText)) : undefined;
+    if (record.definitionOfDone && Math.max(raw ? ordinaryBytes(raw) : 0, dodOrdinaryBytes(record)) > 2 * 1024 * 1024) throw new Error(`Definition of done ordinary record exceeds its size limit: ${id}`);
     if (!paged && sizeChecked && exceedsTaskLimits(recordSizes(record, bytes.length))) {
       throw new Error(`Archive v${manifest.version} task exceeds its size limit: ${id}`);
     }
-    if (manifest.version === STAFFING_SUCCESSOR_ARCHIVE_VERSION && !paged) wholeBytes.set(id, bytes.length);
+    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43].includes(manifest.version) && !paged) wholeBytes.set(id, bytes.length);
+    if (raw && !paged) rawSizes.set(id, recordSizes(raw, bytes.length));
     if (record.task.id !== id) throw new Error(`Task ID does not match its filename: ${id}`);
     return record;
   };
@@ -195,9 +189,11 @@ async function readArchive(files: ArchiveFiles, root: string) {
   } else {
     records = await mapJson(manifest.taskIds, readTask);
     // The v41 size rule follows the data, so it is decided once the history is known, from the sizes already measured.
-    if (manifest.version === STAFFING_SUCCESSOR_ARCHIVE_VERSION && hasStaffingV2(records)) {
+    if ([STAFFING_SUCCESSOR_ARCHIVE_VERSION, 42, 43].includes(manifest.version) && hasStaffingV2(records)) {
       for (const record of records) {
-        if (exceedsTaskLimits(recordSizes(record, wholeBytes.get(record.task.id) ?? 0))) {
+        const bytes = manifest.version === 43 ? Buffer.byteLength(jsonText(record)) : wholeBytes.get(record.task.id) ?? 0;
+        const sizes = recordSizes(record, bytes);
+        if (exceedsTaskLimits(manifest.version === 43 ? largerSizes(sizes, rawSizes.get(record.task.id)!) : sizes)) {
           throw new Error(`Archive v${manifest.version} task exceeds its size limit: ${record.task.id}`);
         }
       }
@@ -313,8 +309,11 @@ export async function exportProject(
       const id = record.task.id;
       const path = join(staged, "tasks", `${id}.json`);
       const bytes = Buffer.from(jsonText(record));
+      if (record.definitionOfDone && dodOrdinaryBytes(record) > 2 * 1024 * 1024) throw new Error(`Definition of done ordinary record exceeds its size limit: ${record.task.key}`);
       if (!limited && !options.pageLargeTaskRecords && !options.taskRecordHeadroom) return files.write(path, bytes);
-      const sizes = recordSizes(record, bytes.length);
+      const projected = capture.manifest.version === 43 ? normalizedArchiveTask(record) : record;
+      const projectedBytes = capture.manifest.version === 43 ? Buffer.byteLength(jsonText(projected)) : bytes.length;
+      const sizes = largerSizes(recordSizes(record, bytes.length), recordSizes(projected, projectedBytes));
       if (limited && exceedsTaskLimits(sizes) && !options.pageLargeTaskRecords) {
         throw new Error(`The v${capture.manifest.version} record for ${record.task.key} exceeds the task size limit. Use a reader that supports --page-large-task-records.`);
       }
@@ -407,8 +406,17 @@ export async function importProject(
   overwrite: boolean,
   hostId?: string,
 ) {
-  const archive = await readProjectArchive(bb, hostId, from);
   const files = clientFiles(bb, hostId);
+  const journal = bb.storage.database().prepare<[string], { id: string; body: string }>("SELECT c.id,c.body FROM comments c JOIN task_dod d ON d.task_id=c.task_id WHERE c.task_id=? AND c.kind='system' AND c.body LIKE 'Definition of done %'");
+  const archive = (await readArchive(files, from, taskId => {
+    const ids = new Set<string>();
+    for (const { id, body } of journal.all(taskId)) {
+      ids.add(id);
+      const proof = journalProofId(body);
+      if (proof) ids.add(proof);
+    }
+    return ids;
+  })).archive;
   const database = bb.storage
     .database()
     .prepare<[], { name: string; file: string }>("PRAGMA database_list")

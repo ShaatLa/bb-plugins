@@ -347,16 +347,16 @@ export function launchIdentity(inputs: { task: string; brief?: string; environme
 }
 
 /** Every card of the project that has staffing history, from one statement per table. */
-export function captureStaffingProject(db: Database, projectId: string): Map<string, ArchiveStaffing> {
+export function captureStaffingProject(db: Database, projectId: string, taskId?: string): Map<string, ArchiveStaffing> {
   const by = <T extends Row>(rows: T[], keyOf: (row: T) => string) => {
     const map = new Map<string, T[]>();
     for (const row of rows) map.set(keyOf(row), [...(map.get(keyOf(row)) ?? []), row]);
     return map;
   };
-  const scoped = (table: string, order: string) => db.prepare<[string], Row>(`SELECT x.* FROM ${table} x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? ORDER BY ${order}`).all(projectId);
+  const scoped = (table: string, order: string) => db.prepare<[string, string | null, string | null], Row>(`SELECT x.* FROM ${table} x JOIN tasks t ON t.id=x.task_id WHERE t.project_id=? AND (? IS NULL OR t.id=?) ORDER BY ${order}`).all(projectId, taskId ?? null, taskId ?? null);
   const rounds = scoped("staffing_rounds", "x.task_id, x.number");
   if (!rounds.length) return new Map();
-  const roles = by(db.prepare<[string], Row>("SELECT ro.* FROM staffing_roles ro JOIN staffing_rounds r ON r.id=ro.round_id JOIN tasks t ON t.id=r.task_id WHERE t.project_id=? ORDER BY ro.round_id, ro.role").all(projectId), (row) => row.round_id);
+  const roles = by(db.prepare<[string, string | null, string | null], Row>("SELECT ro.* FROM staffing_roles ro JOIN staffing_rounds r ON r.id=ro.round_id JOIN tasks t ON t.id=r.task_id WHERE t.project_id=? AND (? IS NULL OR t.id=?) ORDER BY ro.round_id, ro.role").all(projectId, taskId ?? null, taskId ?? null), (row) => row.round_id);
   const events = by(scoped("staffing_events", "x.seq"), (row) => row.task_id);
   const launches = by(scoped("staffing_launches", "x.created_at, x.attempt_id"), (row) => row.task_id);
   const outcomes = by(scoped("staffing_outcomes", "x.attempt_id, x.version"), (row) => row.task_id);
