@@ -24,20 +24,44 @@ export function evidenceIndex(comments: readonly Comment[]) {
       merges.set(comment.evidence.merge, comment.evidence);
   }
   const newestHeads = new Map<number, string>();
+  const associations = new Map<string, Set<number>>();
+  for (const comment of ordered) {
+    const evidence = comment.evidence!;
+    if ("head" in evidence && "pr" in evidence && evidence.pr != null) {
+      const prs = associations.get(evidence.head) ?? new Set<number>();
+      prs.add(evidence.pr);
+      associations.set(evidence.head, prs);
+    }
+  }
   const seen = new Set<string>();
+  const headOrder = new Map<string, number>();
+  ordered.forEach((comment, index) => {
+    const evidence = comment.evidence!;
+    if (!("head" in evidence)) return;
+    const prs = associations.get(evidence.head);
+    const pr = "pr" in evidence && evidence.pr != null
+      ? evidence.pr : prs?.size === 1 ? [...prs][0]! : null;
+    if (pr === null) return;
+    const key = `${pr}:${evidence.head}`;
+    if (!seen.has(key)) {
+      seen.add(key);
+      headOrder.set(key, index);
+      newestHeads.set(pr, evidence.head);
+    }
+  });
+  for (const comment of ordered) {
+    if (comment.evidence?.kind === "merge")
+      newestHeads.set(comment.evidence.pr, comment.evidence.head);
+  }
   const records: EvidenceEntry[] = ordered.map((comment) => {
     const evidence = comment.evidence!;
     const associated =
       evidence.kind === "deploy" ? merges.get(evidence.merge) : null;
     const pr =
-      "pr" in evidence ? (evidence.pr ?? null) : (associated?.pr ?? null);
+      evidence.kind === "deploy" ? (evidence.pr ?? associated?.pr ?? null)
+        : "pr" in evidence ? (evidence.pr ?? null) : null;
     const head =
       "head" in evidence ? evidence.head : (associated?.head ?? null);
-    // A late verdict for a previously seen head does not make that head current again.
-    if (pr !== null && head !== null && !seen.has(`${pr}:${head}`)) {
-      seen.add(`${pr}:${head}`);
-      newestHeads.set(pr, head);
-    }
     return {
       ...evidence,
       commentId: comment.id,
@@ -50,11 +74,12 @@ export function evidenceIndex(comments: readonly Comment[]) {
       superseded: false,
     };
   });
-  for (const record of records)
-    record.superseded =
-      record.indexedPr !== null &&
-      record.indexedHead !== null &&
-      newestHeads.get(record.indexedPr) !== record.indexedHead;
+  for (const record of records) {
+    const prs = record.indexedHead === null ? undefined : associations.get(record.indexedHead);
+    const pr = record.indexedPr ?? (record.kind !== "deploy" && prs?.size === 1 ? [...prs][0]! : null);
+    const selected = pr === null ? undefined : newestHeads.get(pr);
+    record.superseded = record.indexedHead !== null && selected !== undefined && selected !== record.indexedHead;
+  }
   const summary = [...newestHeads]
     .sort(([a], [b]) => a - b)
     .map(([pr, head]) => ({
@@ -72,7 +97,6 @@ export function evidenceIndex(comments: readonly Comment[]) {
       ].sort(),
     }));
   // Group by PR and head, ordering heads by their first appearance, newest first.
-  const headOrder = new Map<string, number>();
   records.forEach((record, index) => {
     const key = `${record.indexedPr}:${record.indexedHead}`;
     if (!headOrder.has(key)) headOrder.set(key, index);

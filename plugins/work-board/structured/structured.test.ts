@@ -1307,6 +1307,80 @@ describe("evidence index", () => {
       index.records.find((entry) => entry.kind === "deploy"),
     ).toMatchObject({ indexedPr: 1, indexedHead: b });
   });
+
+  it("indexes stored evidence consistently before and after merge", async () => {
+    const { harness, task, store, cli } = setup();
+    const a = "a".repeat(40), b = "b".repeat(40), merge = "c".repeat(40);
+    const entries: Evidence[] = [
+      { kind: "review", head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "qa", pr: 1, head: b, verdict: "pass", thread: "thr_qa" },
+      { kind: "review", pr: 1, head: b, verdict: "approve", thread: "thr_new" },
+      { kind: "review", pr: 1, head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "merge", pr: 1, head: b, merge },
+      { kind: "deploy", merge, run: "1", env: "development" },
+    ];
+    for (const [i, evidence] of entries.entries()) {
+      await harness.callRpc("createComment", { taskId: task.id, body: `Remark ${i}`, notify: false, evidence });
+      if (i === 3) expect((await cli("evidence", task.key, "--json")).summary[0].newestHead).toBe(b);
+    }
+    const saved = structuredClone(store.tasks.listComments(task.id));
+    const all = await cli("evidence", task.key, "--json");
+    const deploy = await cli("evidence", task.key, "--kind", "deploy", "--json");
+    expect(all.summary[0].newestHead).toBe(b);
+    expect(all.records).toHaveLength(6);
+    for (const [i, head, superseded] of [[0, a, true], [1, b, false], [2, b, false], [3, a, true], [4, b, false], [5, b, false]] as const) {
+      const id = saved.find((comment: Comment) => comment.body === `Remark ${i}`)!.id;
+      expect(all.records.find((record: any) => record.commentId === id)).toMatchObject({ indexedHead: head, superseded });
+    }
+    expect(all.records.find((r: any) => r.body === "Remark 0")).toMatchObject({ indexedPr: null, head: a, superseded: true, commentId: saved.find((c: Comment) => c.body === "Remark 0")!.id });
+    expect(deploy.records[0]).toMatchObject({ indexedPr: 1, indexedHead: b, superseded: false });
+    expect(deploy.records).toEqual(all.records.filter((record: any) => record.kind === "deploy"));
+    expect(deploy.records).toHaveLength(1);
+    expect(deploy.summary).toEqual(all.summary);
+    expect(store.tasks.listComments(task.id)).toEqual(saved);
+  });
+
+  it("uses stable observation order, unique associations and latest merge authority", () => {
+    const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40), m = "d".repeat(40), n = "e".repeat(40);
+    const entries: Evidence[] = [
+      { kind: "review", head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "review", pr: 1, head: b, verdict: "approve", thread: "thr_new" },
+      { kind: "review", pr: 1, head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "merge", pr: 1, head: a, merge: m },
+      { kind: "merge", pr: 1, head: b, merge: n },
+      { kind: "review", pr: 1, head: c, verdict: "approve", thread: "thr_new" },
+      { kind: "deploy", pr: 2, merge: n, run: "1", env: "development" },
+      { kind: "deploy", pr: 3, merge: m.replace(/d/g, "f"), run: "2", env: "development" },
+      { kind: "review", pr: 2, head: a, verdict: "approve", thread: "thr_new" },
+      { kind: "deploy", pr: 4, merge: n, run: "3", env: "development" },
+    ];
+    const comments = entries.map((evidence, i) => ({ id: String(i), taskId: "task", kind: "agent", authorName: "Agent", presetName: null, threadId: null, body: "", notifiedCount: 0, createdAt: `2026-10-23T00:00:0${i === 4 ? 1 : Math.floor(i / 2)}.000Z`, evidence }) satisfies Comment);
+    expect(evidenceIndex(comments.slice(0, 3).reverse()).summary[0]!.newestHead).toBe(b);
+    const result = evidenceIndex(comments.reverse());
+    expect(result.summary.find((s) => s.pr === 1)!.newestHead).toBe(b);
+    expect(result.records.find((r) => r.commentId === "0")!.superseded).toBe(false);
+    expect(result.records.find((r) => r.commentId === "6")).toMatchObject({ indexedPr: 2, indexedHead: b, superseded: true });
+    expect(result.records.find((r) => r.commentId === "7")).toMatchObject({ indexedPr: 3, indexedHead: null, superseded: false });
+    expect(result.records.find((r) => r.commentId === "9")).toMatchObject({ indexedPr: 4, indexedHead: b, superseded: false });
+    expect(result.summary.some((s) => s.pr === 4)).toBe(false);
+  });
+
+  it("leaves a shared PR-less head unscoped even when stale for both PRs", () => {
+    const a = "a".repeat(40), b = "b".repeat(40), c = "c".repeat(40);
+    const entries: Evidence[] = [
+      { kind: "review", head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "review", pr: 1, head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "review", pr: 2, head: a, verdict: "changes", thread: "thr_old" },
+      { kind: "review", pr: 1, head: b, verdict: "approve", thread: "thr_new" },
+      { kind: "review", pr: 2, head: c, verdict: "approve", thread: "thr_new" },
+    ];
+    const comments = entries.map((evidence, i) => ({ id: String(i), taskId: "task", kind: "agent", authorName: "Agent", presetName: null, threadId: null, body: "", notifiedCount: 0, createdAt: `2026-10-23T00:00:0${i}.000Z`, evidence }) satisfies Comment);
+    const result = evidenceIndex(comments);
+    expect(result.summary.map(({ pr, newestHead }) => [pr, newestHead])).toEqual([[1, b], [2, c]]);
+    expect(result.records.find((r) => r.commentId === "0")).toMatchObject({ indexedPr: null, indexedHead: a, superseded: false });
+    expect(result.records.find((r) => r.commentId === "1")!.superseded).toBe(true);
+    expect(result.records.find((r) => r.commentId === "2")!.superseded).toBe(true);
+  });
 });
 
 describe("superseding an owner check", () => {
