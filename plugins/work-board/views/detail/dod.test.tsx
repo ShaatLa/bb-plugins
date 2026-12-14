@@ -1,5 +1,5 @@
 // @vitest-environment jsdom
-import { cleanup, fireEvent, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, waitFor } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
 import { renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { TasksRefreshProvider } from "../../shell/refresh";
@@ -71,7 +71,8 @@ it("hides open mark and edit controls when permission or freeze changes", async 
     return <TasksRefreshProvider><button onClick={() => setEditable(false)}>Revoke</button><DefinitionOfDone task={task} editable={editable} session={false} /></TasksRefreshProvider>;
   }
   const slot = renderSlot({ component: Wrapper }, {}, { rpc: { dodShow: () => ({ dod: { ...view, frozen } }), dodChange: writes, dodSetChecked: writes } });
-  fireEvent.click(await slot.findByRole("button", { name: "Edit" }));
+  fireEvent.pointerDown(await slot.findByRole("button", { name: "Actions for Review" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
   expect(slot.getByLabelText("Edit item")).toBeTruthy();
   frozen = true;
   await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id });
@@ -81,4 +82,263 @@ it("hides open mark and edit controls when permission or freeze changes", async 
   fireEvent.click(slot.getByRole("button", { name: "Revoke" }));
   expect(slot.queryByLabelText("Evidence")).toBeNull();
   expect(writes).not.toHaveBeenCalled();
+});
+
+
+it("cancels a keyboard drag if realtime changes the same IDs in a different order", async () => {
+  let current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn();
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  current = { ...current, items: [current.items[1]!, current.items[0]!] };
+  await slot.behavior.emitRealtime("tasks:changed", { taskId: task.id });
+  await waitFor(() => expect(slot.getByRole("button", { name: "Move First" }).getAttribute("aria-pressed")).toBe("false"));
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Enter" });
+  expect(slot.getByRole("button", { name: "Move First" }).getAttribute("aria-pressed")).toBe("false");
+  expect(writes).not.toHaveBeenCalled();
+});
+
+it("commits keyboard reordering once and ignores a no-op", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "Enter" });
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Enter" });
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+  expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "reorder", ids: ["b", "a"] } }));
+});
+
+it("validates contextual add and edit actions", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  fireEvent.click(await slot.findByRole("button", { name: "Add item" }));
+  expect(slot.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
+  fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Third" } });
+  fireEvent.click(slot.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "add", text: "Third" } })));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByRole("button", { name: "Add item" })));
+  fireEvent.pointerDown(slot.getByRole("button", { name: "Actions for First" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
+  fireEvent.change(slot.getByLabelText("Edit item"), { target: { value: "" } });
+  expect(slot.getByRole("button", { name: "Save" })).toHaveProperty("disabled", true);
+  fireEvent.change(slot.getByLabelText("Edit item"), { target: { value: "Changed" } });
+  fireEvent.click(slot.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "edit", id: "a", text: "Changed" } })));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByRole("button", { name: "Actions for First" })));
+});
+
+it("shows reorder failure and restores the server order", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn(() => { throw new Error("Unable to reorder"); });
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Enter" });
+  expect(await slot.findByRole("alert")).toHaveProperty("textContent", "Unable to reorder");
+  const boxes = slot.getAllByRole("checkbox");
+  expect(boxes.map(box => box.getAttribute("aria-label"))).toEqual(["First", "Second"]);
+});
+
+it("cancels a keyboard drag without writing", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn();
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Escape" });
+  expect(slot.getAllByRole("checkbox").map(box => box.getAttribute("aria-label"))).toEqual(["First", "Second"]);
+  expect(writes).not.toHaveBeenCalled();
+});
+
+it("commits a pointer drop at its new position", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  const list = handle.closest("ol")!;
+  list.setPointerCapture = vi.fn();
+  const rows = list.querySelectorAll("li");
+  vi.spyOn(rows[0]!, "getBoundingClientRect").mockReturnValue({ top: 0, height: 20 } as DOMRect);
+  vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue({ top: 30, height: 20 } as DOMRect);
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 1 });
+  fireEvent.pointerMove(list, { pointerId: 1, clientY: 40 });
+  fireEvent.pointerUp(list, { pointerId: 1 });
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "reorder", ids: ["b", "a"] } })));
+});
+
+it.each([false, true])("submits %s checklist state with required detail", async checked => {
+  const current = { frozen: true, items: [{ id: "a", text: "First", checked }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodSetChecked: writes } });
+  fireEvent.click(await slot.findByRole("checkbox", { name: "First" }));
+  fireEvent.change(slot.getByLabelText(checked ? "Reason" : "Evidence"), { target: { value: "Example detail" } });
+  fireEvent.click(slot.getByRole("button", { name: "Save" }));
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ id: "a", checked: !checked, detail: "Example detail", expectedChecked: checked, expectedItemText: "First" })));
+});
+
+it("removes an item through the overflow menu", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  fireEvent.pointerDown(await slot.findByRole("button", { name: "Actions for First" }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Remove" }));
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "remove", id: "a" } })));
+});
+
+
+it("keeps a pointer drop stable at the same height across unequal rows", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "Short", checked: false }, { id: "b", text: "Long wrapped item", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move Short" });
+  const list = handle.closest("ol")!;
+  list.setPointerCapture = vi.fn();
+  const rows = Array.from(list.querySelectorAll("li"));
+  for (const row of rows) vi.spyOn(row, "getBoundingClientRect").mockImplementation(() => {
+    const order = Array.from(list.querySelectorAll("li"));
+    const first = order[0]!;
+    const top = first === row ? 0 : (first.dataset.dodId === "a" ? 20 : 100) + 8;
+    return { top, height: row.dataset.dodId === "a" ? 20 : 100 } as DOMRect;
+  });
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 1 });
+  fireEvent.pointerMove(list, { pointerId: 1, clientY: 45 });
+  expect(slot.getAllByRole("checkbox").map(box => box.getAttribute("aria-label"))).toEqual(["Long wrapped item", "Short"]);
+  fireEvent.pointerMove(list, { pointerId: 1, clientY: 45 });
+  expect(slot.getAllByRole("checkbox").map(box => box.getAttribute("aria-label"))).toEqual(["Long wrapped item", "Short"]);
+  fireEvent.pointerUp(list, { pointerId: 1 });
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "reorder", ids: ["b", "a"] } })));
+});
+
+it("focuses add and edit fields and restores their triggers after cancel", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  const add = await slot.findByRole("button", { name: "Add item" });
+  add.focus(); fireEvent.click(add);
+  expect(document.activeElement).toBe(slot.getByLabelText("New item"));
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  expect(document.activeElement).toBe(slot.getByRole("button", { name: "Add item" }));
+  const trigger = slot.getByRole("button", { name: "Actions for First" });
+  trigger.focus(); fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByLabelText("Edit item")));
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByRole("button", { name: "Actions for First" })));
+});
+
+it("focuses the edit field and restores its menu trigger after cancel", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  const trigger = await slot.findByRole("button", { name: "Actions for First" });
+  trigger.focus(); fireEvent.pointerDown(trigger, { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByLabelText("Edit item")));
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  await waitFor(() => expect(document.activeElement).toBe(slot.getByRole("button", { name: "Actions for First" })));
+});
+
+it("does not reorder when a tall second row is picked up and moved sideways", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "Short", checked: false }, { id: "b", text: "Long wrapped item", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move Long wrapped item" });
+  const list = handle.closest("ol")!;
+  list.setPointerCapture = vi.fn();
+  const rows = list.querySelectorAll("li");
+  vi.spyOn(rows[0]!, "getBoundingClientRect").mockReturnValue({ top: 0, height: 20 } as DOMRect);
+  vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue({ top: 28, height: 100 } as DOMRect);
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 42, clientX: 10 });
+  fireEvent.pointerMove(list, { pointerId: 1, clientY: 42, clientX: 30 });
+  expect(slot.getAllByRole("checkbox").map(box => box.getAttribute("aria-label"))).toEqual(["Short", "Long wrapped item"]);
+  fireEvent.pointerUp(list, { pointerId: 1, clientY: 42 });
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientY: 42 });
+  fireEvent.pointerMove(list, { pointerId: 2, clientY: -30 });
+  fireEvent.pointerUp(list, { pointerId: 2, clientY: -30 });
+  await waitFor(() => expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "reorder", ids: ["b", "a"] } })));
+});
+
+it("restores focus to a checklist control after adding the tenth item", async () => {
+  let items = Array.from({ length: 9 }, (_, i) => ({ id: `item_${i}`, text: `Item ${i}`, checked: false }));
+  const writes = vi.fn(() => { items = [...items, { id: "item_9", text: "Tenth item", checked: false }]; return { dod: { frozen: false, items } }; });
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: { frozen: false, items } }), dodChange: writes } });
+  fireEvent.click(await slot.findByRole("button", { name: "Add item" }));
+  fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Tenth item" } });
+  fireEvent.click(slot.getByRole("button", { name: "Save" }));
+  const added = await slot.findByRole("checkbox", { name: "Tenth item" });
+  await waitFor(() => expect(document.activeElement).toBe(added));
+  expect(slot.queryByRole("button", { name: "Add item" })).toBeNull();
+});
+
+
+it("drops a 300px row onto the short preceding row while sideways pickup is a no-op", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "Short", checked: false }, { id: "b", text: "Tall", checked: false }] };
+  const writes = vi.fn(() => ({ dod: current }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move Tall" });
+  const list = handle.closest("ol")!;
+  list.setPointerCapture = vi.fn();
+  const rows = list.querySelectorAll("li");
+  vi.spyOn(rows[0]!, "getBoundingClientRect").mockReturnValue({ top: 0, bottom: 20, height: 20 } as DOMRect);
+  vi.spyOn(rows[1]!, "getBoundingClientRect").mockReturnValue({ top: 28, bottom: 328, height: 300 } as DOMRect);
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 1, clientY: 42 });
+  fireEvent.pointerMove(list, { pointerId: 1, clientY: 42, clientX: 40 });
+  fireEvent.pointerUp(list, { pointerId: 1, clientY: 42 });
+  expect(writes).not.toHaveBeenCalled();
+  fireEvent.pointerDown(handle, { button: 0, pointerId: 2, clientY: 42 });
+  fireEvent.pointerMove(list, { pointerId: 2, clientY: 10 });
+  fireEvent.pointerUp(list, { pointerId: 2, clientY: 10 });
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+  expect(writes).toHaveBeenCalledWith(expect.objectContaining({ change: { operation: "reorder", ids: ["b", "a"] } }));
+});
+
+it.each(["success", "failure"])("restores keyboard handle focus after reorder %s", async outcome => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  let settle!: () => void;
+  const writes = vi.fn(() => new Promise((resolve, reject) => { settle = () => outcome === "success" ? resolve({ dod: current }) : reject(new Error("Reorder failed")); }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  handle.focus();
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Enter" });
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+  const pendingHandle = slot.getByRole("button", { name: "Move First" }) as HTMLButtonElement;
+  expect(pendingHandle.disabled).toBe(true);
+  // jsdom refuses blur() on a disabled button, unlike a browser disabling its active element.
+  pendingHandle.disabled = false;
+  pendingHandle.blur();
+  pendingHandle.disabled = true;
+  expect(document.activeElement).not.toBe(pendingHandle);
+  await act(async () => { settle(); });
+  await waitFor(() => expect((slot.getByRole("button", { name: "Move First" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(document.activeElement).toBe(slot.getByRole("button", { name: "Move First" }));
+  if (outcome === "failure") expect(slot.getByRole("alert").textContent).toBe("Reorder failed");
+});
+
+it("does not steal focus moved elsewhere during a keyboard reorder save", async () => {
+  const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
+  let finish!: () => void;
+  const writes = vi.fn(() => new Promise(resolve => { finish = () => resolve({ dod: current }); }));
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><button>Outside checklist</button><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }), dodChange: writes } });
+  const handle = await slot.findByRole("button", { name: "Move First" });
+  handle.focus();
+  fireEvent.keyDown(handle, { key: " " });
+  fireEvent.keyDown(handle, { key: "ArrowDown" });
+  fireEvent.keyDown(slot.getByRole("button", { name: "Move First" }), { key: "Enter" });
+  await waitFor(() => expect(writes).toHaveBeenCalledTimes(1));
+  const outside = slot.getByRole("button", { name: "Outside checklist" });
+  outside.focus();
+  await act(async () => { finish(); });
+  await waitFor(() => expect((slot.getByRole("button", { name: "Move First" }) as HTMLButtonElement).disabled).toBe(false));
+  expect(document.activeElement).toBe(outside);
 });

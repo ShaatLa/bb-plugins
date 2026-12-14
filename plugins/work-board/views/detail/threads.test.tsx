@@ -973,3 +973,21 @@ describe("the project's manager in the thread chooser", () => {
     expect(failed.names()).toEqual(["Alpha workeractive", "Release coordinatoractive"]);
   });
 });
+
+it.each(["full page", "embedded"])("places Definition of done immediately after the description and outside the rail in %s detail", async surface => {
+  const options = { rpc: detailRpc({
+    getTaskByKey: () => ({ task: { ...task, description: "Example description" } }),
+    dodShow: () => ({ dod: { frozen: false, items: [{ id: "item_example", text: "Review result", checked: false }] } }),
+  }) };
+  const slot = surface === "full page"
+    ? renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, options)
+    : renderSlot(taskTab(app), { threadId: "thr_context", environment: null }, { ...options, experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-5" } } });
+  const checklist = await slot.findByRole("region", { name: "Definition of done" });
+  const editor = slot.container.querySelector('[data-variant="doc"]');
+  const rail = slot.getByRole("complementary", { name: "Task details" });
+  expect(editor).not.toBeNull();
+  expect(editor!.textContent).toContain("Example description");
+  expect(editor!.nextElementSibling).toBe(checklist);
+  expect(rail.contains(checklist)).toBe(false);
+  expect(slot.getAllByRole("region", { name: "Definition of done" })).toHaveLength(1);
+});
