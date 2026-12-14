@@ -367,15 +367,17 @@ describe("retry", () => {
     f.output("ALERT ready EXA-1 current", 1);
     await unknownReport(f);
     await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
-    let releaseList!: () => void, releaseGet!: () => void;
+    let releaseList!: () => void, releaseGet!: () => void, markListTaken!: () => void;
     const list = new Promise<void>((resolve) => { releaseList = resolve; });
     const get = new Promise<void>((resolve) => { releaseGet = resolve; });
+    const listTaken = new Promise<void>((resolve) => { markListTaken = resolve; });
+    f.threads.onListGateTaken = markListTaken;
     f.control.onProject = () => { f.control.onProject = undefined; f.threads.listGateOnce = list; };
     const sends = f.threads.sends;
     const running = f.tick();
     try {
-      await vi.waitFor(() => expect(f.threads.listGateOnce).toBe(list));
-      await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+      await listTaken;
+      expect(f.threads.listGateOnce).toBeUndefined();
       f.setManager("thr_other"); f.threads.getGateOnce = get; releaseList();
       await vi.waitFor(() => expect(f.threads.getGateOnce).toBeUndefined());
       f.setManager(MANAGER); releaseGet();

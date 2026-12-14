@@ -62,6 +62,8 @@ export function createFakeThreads() {
     threads: new Map<string, { archived?: boolean; deleted?: boolean; parent?: string; status?: string; sideChat?: boolean }>(),
     /** The next queue read waits for this and then sees an empty queue: a search that was slow and stale. */
     listGateOnce: undefined as Promise<void> | undefined,
+    /** Signals that the one-shot queue gate was taken, even if the observer runs later. */
+    onListGateTaken: undefined as (() => void) | undefined,
     /** Every call to another plugin, so a test can prove Work Board makes none. */
     pluginCalls: 0,
     /** Every thread read throws this, as in a transient outage; `{ code: "thread_not_found" }` is the platform's authoritative answer. */
@@ -84,7 +86,7 @@ export function createFakeThreads() {
           state.queueCalls++;
           if (state.queueFail) throw fault("queue unavailable");
           if (state.queueHang || state.queueCalls === state.queueHangOnCall) await new Promise((_, reject) => signal?.addEventListener("abort", () => reject(fault("queue timed out"))));
-          if (state.listGateOnce) { const gate = state.listGateOnce; state.listGateOnce = undefined; await gate; return []; }
+          if (state.listGateOnce) { const gate = state.listGateOnce; state.listGateOnce = undefined; state.onListGateTaken?.(); await gate; return []; }
           return state.rows.filter((row) => row.threadId === threadId);
         },
         delete: async ({ queuedMessageId }: { threadId: string; queuedMessageId: string }) => {
