@@ -2072,6 +2072,21 @@ export const MIGRATIONS = [
    CREATE TABLE task_dod (task_id TEXT PRIMARY KEY REFERENCES tasks(id) ON DELETE CASCADE, frozen INTEGER NOT NULL DEFAULT 0);
    CREATE TABLE task_dod_items (id TEXT PRIMARY KEY, task_id TEXT NOT NULL REFERENCES task_dod(task_id) ON DELETE CASCADE, position INTEGER NOT NULL, text TEXT NOT NULL, checked INTEGER NOT NULL DEFAULT 0);`,
   `ALTER TABLE comments ADD COLUMN dod_order INTEGER;`,
+  // Repeating queue reminders: the last verified eligibility of each queue head for the manager that is told (project, recipient, queue, card, stay). `generation`
+  // counts verified capacity-blocked -> eligible transitions of that identity; `notified_generation` is the generation the last admitted reminder carried
+  // (null: never admitted to this recipient). Separate from the idle episode, so ending an episode, stopping work or a restart cannot reset it.
+  `CREATE TABLE queue_head_states (
+     project_id TEXT NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+     recipient TEXT NOT NULL,
+     queue TEXT NOT NULL,
+     task_id TEXT NOT NULL,
+     stay_id TEXT NOT NULL,
+     eligibility TEXT NOT NULL CHECK (eligibility IN ('blocked','eligible')),
+     generation INTEGER NOT NULL DEFAULT 0,
+     notified_generation INTEGER,
+     observed_at TEXT NOT NULL,
+     PRIMARY KEY (project_id, recipient, queue, task_id, stay_id)
+   );`,
 ] as const;
 
 /** Approval rows written before the comment id existed: the N-th row is the N-th approving review comment, only where the counts agree. */

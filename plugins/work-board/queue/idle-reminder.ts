@@ -1,6 +1,7 @@
 import { randomUUID } from "node:crypto";
 import type { BbPluginApi } from "@get-bb/plugin-sdk";
-import { projectHold, readFactsIfLimited } from "../active-limit/admission";
+import { inspectAdmission, projectHold, readFactsIfLimited } from "../active-limit/admission";
+import { factsCover } from "../active-limit/occupancy";
 import { getLimit } from "../active-limit/store";
 import { activityService } from "../activity";
 import type { TasksApiStore } from "../api";
@@ -12,6 +13,7 @@ import { NOT_ITERATION_QUESTION } from "../db/iteration-questions";
 import type { TaskActivity } from "../shared/task-activity";
 import { taskMarkdownLink } from "../shared/task-link";
 import { hostCapacity } from "./capacity";
+import { consumeGenerations, generationOf, lastAdmittedSnapshot, qualifies, readySnapshot, recordHeadFacts, type HeadFacts, type HeadId } from "./head-state";
 import { inspectStartEligibility } from "./start-eligibility";
 import { executorHead, executorQueues, startCommand, startQueueCards, type StartQueueCard } from "./start-queue";
 import { episodeOf, endEpisode, reminderSettings, repeatOn } from "./reminder-settings";
@@ -19,8 +21,9 @@ import { managerOf, queuePhase, START_QUEUE, zoneOf } from "./store";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
-// A project that opts in (`queueReminderRepeat`) is reminded by one digest of every ready card while no work is going on, and again every
-// `queueReminderIntervalMinutes` while that stays true. The sweep reads the project once a minute; nothing here starts a card.
+// A project that opts in (`queueReminderRepeat`) is reminded by one digest of every ready card while no work is going on. It is reminded again, no
+// sooner than `queueReminderIntervalMinutes` after the last reminder, only when something changed for the manager (see `head-state.ts`): the interval
+// is a cooldown, and time alone does not qualify. The sweep reads the project once a minute; nothing here starts a card.
 
 /** Two observations further apart than this (a restart, a long read) are not joined: the gap is not charged to anyone. */
 export const MAX_OBSERVATION_GAP_MS = 150_000;
@@ -30,7 +33,7 @@ const OUTSTANDING = "('pending','sending','unknown','failed_on_card','unknown_on
 
 export interface Head { queue: string; taskId: string; stay: string | null; key: string; title: string; command: string }
 /** `idle`: ready cards wait and no session works. `partial`: some queue could not be read, so the time is not measured. */
-export type Observation = { state: "idle"; heads: Head[]; partial: boolean; hasSlot: (taskId: string) => boolean } | { state: "working" } | { state: "none" } | { state: "unknown"; reason: string };
+export type Observation = { state: "idle"; heads: Head[]; partial: boolean; unreadableQueues: string[]; hasSlot: (taskId: string) => boolean; stillWaiting: () => boolean } | { state: "working" } | { state: "none" } | { state: "unknown"; reason: string };
 
 const stores = new WeakMap<BbPluginApi, TasksApiStore>();
 
@@ -55,23 +58,52 @@ function candidates(db: Database, projectId: string, nowIso: string): { executor
  * fails is `unknown` and proves neither work nor idleness. The queues are looked at again after the reads.
  */
 export async function observeProject(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs = Date.now()): Promise<Observation> {
+  return (await observe(bb, store, projectId, nowMs)).seen;
+}
+
+/** The observation together with what it verified about capacity, captured where each fact is read, before the result is reduced to none or working. */
+async function observe(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number): Promise<{ seen: Observation; facts: HeadFacts }> {
+  const facts: HeadFacts = { eligible: [], blocked: [] };
+  return { seen: await observeInto(bb, store, projectId, nowMs, facts), facts };
+}
+
+async function observeInto(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number, facts: HeadFacts): Promise<Observation> {
   const db = bb.storage.database();
   const first = candidates(db, projectId, new Date(nowMs).toISOString());
   const heads = [...first.executors];
   const checks: (() => boolean)[] = [];
-  let unreadable = "";
+  let unreadable = "", startProof: (() => boolean) | undefined;
   if (first.start) {
     const proof = await inspectStartEligibility(bb, first.start.taskId);
     if (proof.kind === "unknown") unreadable = `${first.start.key} could not be verified`;
     else if (proof.kind === "waiting" && proof.current()) {
+      startProof = proof.current;
       const capacity = await hostCapacity(bb, projectId, nowMs);
       if (capacity.state === "free") {
         heads.unshift({ queue: START_QUEUE, taskId: first.start.taskId, stay: first.start.stayId, key: first.start.key, title: first.start.title, command: (await startCommand(bb, projectId, first.start.key)).command });
         checks.push(proof.current);
-      } else if (capacity.state === "unknown") unreadable = `capacity unknown: ${capacity.reason}`;
+      } else if (capacity.state === "full") facts.blocked.push({ queue: START_QUEUE, taskId: first.start.taskId, stay: first.start.stayId, proof: proof.current });
+      else unreadable = `capacity unknown: ${capacity.reason}`;
     }
   }
   if (!heads.length) return unreadable ? { state: "unknown", reason: unreadable } : { state: "none" };
+  // The project's limit is read and its blocks captured before the activity decides working or idle: a verified block is a fact whatever the sessions do.
+  const limited = await readFactsIfLimited(bb, store, projectId);
+  const admissionUnknown = () => getLimit(db, projectId).limit !== null && limited.verified !== true;
+  const hasSlot = (taskId: string) => getLimit(db, projectId).limit === null
+    || (limited.verified === true && !projectHold(db, taskId, limited.facts, limited.verified));
+  // A limit fact (a block or its clearance) is written only from a count the host verified in full: its read covered every card that has a link, and the
+  // occupancy computed from it saw no link change since. A link that appeared or changed during the read is counted from local rows, which is a safe
+  // answer for this decision but proves neither a block nor a clearance. Without a limit there is nothing to verify.
+  const limitSure = (taskId: string) => {
+    if (getLimit(db, projectId).limit === null) return true;
+    if (limited.verified !== true || !limited.facts || !factsCover(db, projectId, limited.facts)) return false;
+    const result = inspectAdmission(db, taskId, limited.facts, limited.verified);
+    return result.kind === "off" || result.kind === "exempt" || result.occupancy.verified;
+  };
+  // A fact carries what it rests on, checked again when it is written, whatever the observation turns out to be: a start head's waiting proof, and the limit's verification.
+  const proofOf = (head: Head) => () => limitSure(head.taskId) && (head.queue === START_QUEUE && startProof ? startProof() : true);
+  if (!admissionUnknown()) for (const head of heads) if (!hasSlot(head.taskId) && limitSure(head.taskId)) facts.blocked.push({ queue: head.queue, taskId: head.taskId, stay: head.stay, proof: proofOf(head) });
   const zone = zoneOf(db, projectId);
   const ids = db.prepare<[string], { id: string; status: string }>("SELECT t.id, t.status FROM tasks t WHERE t.project_id=? AND t.archived_at IS NULL AND EXISTS (SELECT 1 FROM task_threads l WHERE l.task_id=t.id)")
     .all(projectId).filter((row) => queuePhase(zone, row.status) !== "closed").map((row) => row.id);
@@ -82,18 +114,35 @@ export async function observeProject(bb: BbPluginApi, store: TasksApiStore, proj
     if (task.diagnostics && !task.diagnostics.complete) incomplete = true;
   }
   if (incomplete) return { state: "unknown", reason: "session activity could not be read completely" };
-  const limited = await readFactsIfLimited(bb, store, projectId);
-  const admissionUnknown = () => getLimit(db, projectId).limit !== null && limited.verified !== true;
   if (admissionUnknown()) return { state: "unknown", reason: "active-card occupancy could not be verified" };
-  const hasSlot = (taskId: string) => getLimit(db, projectId).limit === null
-    || (limited.verified === true && !projectHold(db, taskId, limited.facts, limited.verified));
   const again = candidates(db, projectId, new Date().toISOString());
   const same = (head: Head) => head.queue === START_QUEUE ? again.start?.taskId === head.taskId && again.start.stayId === head.stay
     : again.executors.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
   if (!heads.every(same) || !checks.every((check) => check())) return { state: "unknown", reason: "the queues changed while they were read" };
   const admitted = heads.filter((head) => hasSlot(head.taskId));
   if (!admitted.length) return unreadable ? { state: "unknown", reason: unreadable } : { state: "none" };
-  return { state: "idle", heads: admitted, partial: unreadable !== "", hasSlot };
+  facts.eligible.push(...admitted.filter((head) => limitSure(head.taskId)).map((head) => ({ queue: head.queue, taskId: head.taskId, stay: head.stay, proof: proofOf(head) })));
+  return { state: "idle", heads: admitted, partial: unreadable !== "", unreadableQueues: unreadable ? [START_QUEUE] : [], hasSlot, stillWaiting: () => checks.every((check) => check()) };
+}
+
+/** Whether a head is still the first card of its queue now (database facts only). */
+function standing(db: Database, projectId: string, head: HeadId, now = candidates(db, projectId, new Date().toISOString())): boolean {
+  return head.queue === START_QUEUE ? now.start?.taskId === head.taskId && now.start.stayId === head.stay
+    : now.executors.some((other) => other.queue === head.queue && other.taskId === head.taskId && other.stay === head.stay);
+}
+
+/**
+ * `observeProject`, and what it verified is written for the project's manager: the durable eligibility that tells a capacity transition from
+ * ordinary work, a pause or a read that failed. Identities are checked again after the reads, so a head that left is never recorded.
+ */
+async function observeRecorded(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs = Date.now()): Promise<Observation> {
+  const { seen, facts } = await observe(bb, store, projectId, nowMs);
+  const db = bb.storage.database(), recipient = managerOf(db, projectId);
+  if (recipient && repeatOn(db, projectId) && (facts.eligible.length || facts.blocked.length)) {
+    const now = candidates(db, projectId, new Date().toISOString());
+    recordHeadFacts(db, projectId, recipient, { eligible: facts.eligible.filter((head) => standing(db, projectId, head, now) && (head.proof?.() ?? true)), blocked: facts.blocked.filter((head) => standing(db, projectId, head, now) && (head.proof?.() ?? true)) }, new Date(nowMs).toISOString());
+  }
+  return seen;
 }
 
 const dayOf = (ms: number) => new Date(ms).toISOString().slice(0, 10);
@@ -189,10 +238,14 @@ function seedAnchor(reminders: Reminders, heads: readonly Head[], nowMs: number,
   return latest + intervalMs > nowMs ? new Date(latest).toISOString() : null;
 }
 
-interface DigestHead { queue: string; taskId: string; stay: string | null; key: string; title: string; command: string }
-interface DigestDetail { prefix: string; intervalMinutes: number; heads: DigestHead[] }
+/** `generation`: the head's verified capacity transitions when the digest was written, the snapshot an admission consumes (absent in digests from before). */
+interface DigestHead { queue: string; taskId: string; stay: string | null; key: string; title: string; command: string; generation?: number }
+/** `ready`: every head that was verified ready when the digest was written, named or cooling; the baseline of the next identity comparison. */
+interface DigestDetail { prefix: string; intervalMinutes: number; heads: DigestHead[]; ready?: HeadId[] }
 type DigestRow = NoticeRow & { digest_id: string; cause: string; detail: string; created_at: string; queued_message_id: string | null; waiting: number; episode_id: string | null; admitted_at: string | null; unreadable_since: string | null };
-const headsOf = (heads: readonly Head[]): DigestHead[] => heads.map(({ queue, taskId, stay, key, title, command }) => ({ queue, taskId, stay, key, title, command }));
+const headsOf = (db: Database, projectId: string, heads: readonly Head[], recipient: string | null | undefined): DigestHead[] => {
+  return heads.map(({ queue, taskId, stay, key, title, command }) => ({ queue, taskId, stay, key, title, command, ...(recipient ? { generation: generationOf(db, projectId, recipient, { queue, taskId, stay }) } : {}) }));
+};
 
 /** Every card the digest names is still a head that can start now (database facts only; the caller has just read the rest). */
 function namedHeadsReady(db: Database, projectId: string, detail: DigestDetail): boolean {
@@ -241,6 +294,8 @@ function ledgerDigest(db: Database, digestId: string): void {
   const row = db.prepare<[string], DigestRow>("SELECT * FROM queue_digests WHERE digest_id=?").get(digestId);
   if (!row || row.state !== "sent" || !row.admitted_at) return;
   const at = row.admitted_at;
+  // Admitted: the transitions the notice included are told now, no later.
+  if (row.recipient) consumeGenerations(db, row.project_id, row.recipient, (JSON.parse(row.detail) as DigestDetail).heads, at);
   for (const head of (JSON.parse(row.detail) as DigestDetail).heads) {
     if (!head.stay) continue;
     const detail = JSON.stringify({ title: head.title, host: "", command: head.command, gate: false, digest: row.digest_id, ...(head.queue === START_QUEUE ? {} : { executor: head.queue }) });
@@ -266,9 +321,9 @@ export const isQueueDigest = (text: string) => text.includes(digestMarker);
 
 function digestText(_db: Database, row: DigestRow): string {
   const detail = JSON.parse(row.detail) as DigestDetail;
-  const why = row.cause === "interval_elapsed" ? `Reminding again: ${detail.intervalMinutes} minutes passed since the last reminder.` : "No work is going on, and these are waiting.";
+  const why = row.cause === "interval_elapsed" ? "Reminding again: the ready cards changed since the last reminder." : "No work is going on, and these are waiting.";
   const lines = detail.heads.map((head) => `- ${taskMarkdownLink(head.key)} · ${head.title} (${head.queue === START_QUEUE ? "start queue" : `queue of ${head.queue}`}): \`${head.command}\``);
-  return `${detail.heads.length} ready card${detail.heads.length === 1 ? " is" : "s are"} waiting in ${detail.prefix}. ${why}\n${lines.join("\n")}\nNothing was started. To keep a card quiet on purpose, pause it or schedule its start; this repeats every ${detail.intervalMinutes} minutes while the project stays idle.`;
+  return `${detail.heads.length} ready card${detail.heads.length === 1 ? " is" : "s are"} waiting in ${detail.prefix}. ${why}\n${lines.join("\n")}\nNothing was started. To keep a card quiet on purpose, pause it or schedule its start; this repeats, no more often than every ${detail.intervalMinutes} minutes, only when the ready cards change while the project stays idle.`;
 }
 
 /** The project still repeats and is in the very idle episode the digest was written in: a later episode with the same heads never revives it. */
@@ -278,14 +333,34 @@ const logSettled = (bb: BbPluginApi, row: Pick<DigestRow, "digest_id" | "cause" 
   bb.log.info(`queue reminder ${row.digest_id} for ${detail.prefix}: cause=${row.cause} ready=${detail.heads.map((head) => head.key).join(",")} outcome=${outcome}`);
 };
 
+/** Whether some head the digest names has something new for the manager, is still the first of its queue, and is eligible: the decision made before the write. */
+function digestQualifies(db: Database, projectId: string, heads: readonly HeadId[], recipient: string | null | undefined): boolean {
+  // The baseline is the recipient's, and the recipient must still be the manager: a digest goes to the thread the sender chose, whoever the manager is now.
+  if (!recipient || managerOf(db, projectId) !== recipient) return false;
+  const now = candidates(db, projectId, new Date().toISOString()), snapshot = lastAdmittedSnapshot(db, projectId, recipient);
+  return heads.some((head) => standing(db, projectId, head, now) && qualifies(db, projectId, recipient, head, snapshot));
+}
+/** Unsent digests found to have nothing new to say; they are canceled through the unsent path of the delivery (`stale`). Lost on a restart, when the row is judged again. */
+const unqualified = new Set<string>();
+/** A suppressed reminder is logged once per cooldown of its episode, not at every sweep. */
+const suppressedAt = new Map<string, string>();
+/** What a restart forgets: the unsent digests found stale, the suppression log marks and the unreadable-queue warnings. Nothing durable is kept here, so tests use it to restart. */
+export function resetReminderMemory(): void { unqualified.clear(); suppressedAt.clear(); unreadableWarned.clear(); }
+function noteSuppressed(bb: BbPluginApi, db: Database, projectId: string, prefix: string, heads: readonly { key: string }[]): void {
+  const episode = episodeOf(db, projectId), mark = `${episode?.episode_id ?? "-"}|${episode?.anchor_at ?? "-"}`;
+  if (suppressedAt.get(projectId) === mark) return;
+  suppressedAt.set(projectId, mark);
+  bb.log.info(`queue reminder for ${prefix}: ready=${heads.map((head) => head.key).join(",")} outcome=suppressed (nothing changed since the last reminder)`);
+}
+
 const drainDigests = createOnceNotices<DigestRow>({
   table: "queue_digests", key: "digest_id", order: "created_at", label: "Queue reminder",
   marker: (row) => `${digestMarker}${row.digest_id} -->`, text: digestText, managerOnly: true, cardless: true,
-  stale: (db, row) => !stillIdle(db, row.project_id, row.episode_id),
-  async ready(bb, row) {
+  stale: (db, row) => !stillIdle(db, row.project_id, row.episode_id) || unqualified.has(row.digest_id),
+  async ready(bb, row, resolved) {
     const db = bb.storage.database(), store = stores.get(bb);
     if (!store) return undefined;
-    const seen = await observeProject(bb, store, row.project_id);
+    const seen = await observeRecorded(bb, store, row.project_id);
     if (seen.state === "unknown") return undefined;
     if (seen.state !== "idle") { for (const gone of endEpisode(db, row.project_id)) logSettled(bb, gone, "canceled: no ready card or work started"); return undefined; }
     // The cards named are the ones ready now and not reminded within the interval, not the ones ready when the row was written; none left: nothing is sent.
@@ -295,11 +370,24 @@ const drainDigests = createOnceNotices<DigestRow>({
     // The reason it was written may be gone (the new stay left): the shared deadline is judged again, then the heads that may be named.
     const heads = dueHeads(reminders, seen.heads, nowMs, intervalMs);
     if (!heads.length || !episodeDue(episodeOf(db, row.project_id)?.anchor_at ?? null, reminders, seen.heads, nowMs, intervalMs)) return undefined;
+    // Everything below is about the thread the sender resolved and will write to. If the manager changed during the reads, that thread is no longer the
+    // one the project reminds: nothing is decided for it, and the next pass resolves the new manager.
+    const to = resolved ?? managerOf(db, row.project_id);
+    if (!to || managerOf(db, row.project_id) !== to) return undefined;
+    // The change that justified the row may be gone (a head left, the capacity blocked again): an unattempted row with nothing new is canceled, one
+    // already attempted is held as before. Either way nothing is written, and the manager gets no turn for it.
+    if (!digestQualifies(db, row.project_id, heads, to)) {
+      if (row.attempts === 0) unqualified.add(row.digest_id);
+      noteSuppressed(bb, db, row.project_id, detail.prefix, heads);
+      return undefined;
+    }
     // The text states the interval in force now, not the one the row was written with.
-    detail.heads = headsOf(heads); detail.intervalMinutes = intervalMinutes;
+    detail.heads = headsOf(db, row.project_id, heads, to); detail.intervalMinutes = intervalMinutes; detail.ready = readySnapshot(db, row.project_id, to, seen.heads, heads, seen.unreadableQueues);
     db.prepare<[string, string]>("UPDATE queue_digests SET detail=? WHERE digest_id=?").run(JSON.stringify(detail), row.digest_id);
     row.detail = JSON.stringify(detail);
-    return () => stillIdle(db, row.project_id, row.episode_id) && detail.heads.every((head) => seen.hasSlot(head.taskId));
+    // Checked once more right before the write, after the reads above: the idle period, the slots and the change itself must still hold.
+    // A start head the digest names must still be waiting: an executor may attach during the transport's own host reads, with the queue row still standing.
+    return () => stillIdle(db, row.project_id, row.episode_id) && detail.heads.every((head) => seen.hasSlot(head.taskId)) && (!detail.heads.some((head) => head.queue === START_QUEUE) || seen.stillWaiting()) && digestQualifies(db, row.project_id, detail.heads, to);
   },
   settled(bb, db, row, outcome, receipt) {
     if (outcome === "sent") {
@@ -315,7 +403,8 @@ const drainDigests = createOnceNotices<DigestRow>({
         db.prepare<[string, string]>("INSERT INTO queue_idle_days(project_id, day, reminders) VALUES (?,?,1) ON CONFLICT(project_id, day) DO UPDATE SET reminders=reminders+1").run(row.project_id, at.slice(0, 10));
       })();
     }
-    logSettled(bb, row, outcome === "sent" ? "queued in the manager's session" : outcome === "canceled" ? "canceled before it was written" : "not confirmed after an hour");
+    const suppressed = unqualified.delete(row.digest_id);
+    logSettled(bb, row, outcome === "sent" ? "queued in the manager's session" : suppressed ? "suppressed: nothing changed since the last reminder" : outcome === "canceled" ? "canceled before it was written" : "not confirmed after an hour");
   },
 });
 
@@ -342,7 +431,7 @@ export async function inspectQueuedDigest(bb: BbPluginApi, text: string, threadI
 async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string, nowMs: number): Promise<void> {
   const db = bb.storage.database();
   const waiting = await digestStillQueued(bb, projectId, nowMs);
-  const seen = await observeProject(bb, store, projectId, nowMs);
+  const seen = await observeRecorded(bb, store, projectId, nowMs);
   const settings = reminderSettings(db, projectId);
   if (!settings.repeat) return;
   const at = new Date(nowMs).toISOString();
@@ -370,8 +459,12 @@ async function advance(bb: BbPluginApi, store: TasksApiStore, projectId: string,
     // The project's shared deadline is met; a head reminded within the last interval (before this episode too) is not named again.
     const named = dueHeads(reminders, seen.heads, nowMs, intervalMs);
     if (!named.length) return;
+    const prefix = db.prepare<[string], { prefix: string }>("SELECT prefix FROM projects WHERE id=?").get(projectId)!.prefix;
+    // The deadline only opens the door: the manager is told again only when a head is new to them or came back from a verified capacity block.
+    const recipient = managerOf(db, projectId);
+    if (!digestQualifies(db, projectId, named, recipient)) { noteSuppressed(bb, db, projectId, prefix, named); return; }
     const cause = episode.anchor_at ? "interval_elapsed" : "initial_idle_ready";
-    const detail: DigestDetail = { prefix: db.prepare<[string], { prefix: string }>("SELECT prefix FROM projects WHERE id=?").get(projectId)!.prefix, intervalMinutes: settings.intervalMinutes, heads: headsOf(named) };
+    const detail: DigestDetail = { prefix, intervalMinutes: settings.intervalMinutes, heads: headsOf(db, projectId, named, recipient), ready: readySnapshot(db, projectId, recipient!, seen.heads, named, seen.unreadableQueues) };
     const id = randomUUID();
     db.prepare<(string | null)[]>("INSERT INTO queue_digests(digest_id, project_id, task_id, task_key, cause, detail, state, created_at, episode_id) VALUES (?,?,?,?,?,?,'pending',?,?)")
       .run(id, projectId, named[0]!.taskId, named[0]!.key, cause, JSON.stringify(detail), at, episode.episode_id);

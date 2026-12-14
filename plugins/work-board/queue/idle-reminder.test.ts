@@ -5,16 +5,26 @@ import { MANAGER } from "../attention/fixtures";
 import { fixture, fixtures } from "../schedule/fixture";
 import { receiptPolling } from "../steer";
 import { bbCli, resetCapacityCache } from "./capacity";
-import { MAX_OBSERVATION_GAP_MS, idleReport, inspectQueuedDigest, observeProject, sweepIdleReminders } from "./idle-reminder";
+import { MAX_OBSERVATION_GAP_MS, idleReport, inspectQueuedDigest, observeProject, sweepIdleReminders as sweep } from "./idle-reminder";
 import { endEpisode } from "./reminder-settings";
 import { resetUnknownWindows, sweepStartQueues } from "./start-queue";
 import { currentStay } from "./store";
 
+/**
+ * The deadline tests below are about when a reminder may be written, with a verified change always waiting: before every sweep each head gains a capacity
+ * transition, as if the host kept blocking and freeing it. The `suppression` suites turn this off and change the queues for real.
+ */
+let changing = true;
+const sweepIdleReminders: typeof sweep = (bb, store, nowMs) => {
+  if (changing) bb.storage.database().prepare("UPDATE queue_head_states SET generation=generation+1").run();
+  return sweep(bb, store, nowMs);
+};
 const realRun = bbCli.run;
 const cli = { project: "ok" as "ok" | "fail", limit: 8, total: 5 };
 const MINUTE = 60_000, HOUR = 60 * MINUTE;
 const START = Date.parse("2026-12-01T10:00:00.000Z");
 beforeEach(() => {
+  changing = true;
   vi.useFakeTimers({ toFake: ["Date"] });
   vi.setSystemTime(START);
   receiptPolling.tries = 1; receiptPolling.delayMs = 0;
@@ -498,7 +508,7 @@ describe("an interval changed while a digest waits to be sent", () => {
     f.db.prepare("UPDATE queue_digests SET next_at=NULL").run();
     await sweepAt(63);
     expect((await digests(f)).map((row) => row.state)).toEqual(["sent", "sent"]);
-    expect(toManager(f).at(-1)!.text).toContain("repeats every 30 minutes");
+    expect(toManager(f).at(-1)!.text).toContain("no more often than every 30 minutes");
   });
 });
 
