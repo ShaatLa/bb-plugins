@@ -4,7 +4,8 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
-import { resetTaskDatasetCachesForTest } from "../../shell/task-dataset";
+import { resetTaskDatasetCachesForTest, taskDatasetSnapshot } from "../../shell/task-dataset";
+import { claimQuerySnapshotRevision, writeQuerySnapshot } from "../../shell/query-snapshot";
 import { loadListPreference, storeListPreference } from "../list/list-preference.js";
 
 if (!globalThis.ResizeObserver) {
@@ -666,6 +667,412 @@ describe("Task embed panel", () => {
       fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
       await waitFor(() => expect(original.querySelector(`[data-task-key="${task.key}"]`)).not.toBeNull());
     } finally { spy.mockRestore(); }
+  });
+
+  describe("the board after a refused move", () => {
+    const refusal = { ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: [{ id: "item", text: "Review" }], expectedDodContext: "context" } };
+    const card = (n: number, overrides: Partial<typeof task>) => makeTask({ id: `01HZZZZZZZZZZZZZZZZZZZZZ${String(n).padStart(2, "0")}`, projectId: PROJECT_ID, key: `TSK-${n}`, title: `Card ${n}`, ...overrides });
+    const keysIn = (slot: { container: HTMLElement }, status: string) => Array.from(slot.container.querySelectorAll(`[data-board-column="${status}"] [data-task-key]`), (node) => node.getAttribute("data-task-key"));
+    const holdReply = () => {
+      let release!: (result: unknown) => void;
+      let done = false;
+      const promise = new Promise(resolve => { release = (result) => { done = true; resolve(result); }; });
+      return { promise, release, settled: () => done };
+    };
+    const droppedAt = (slot: { container: HTMLElement }, from: HTMLElement, x: number, y: number, startX: number) => {
+      fireEvent.pointerDown(from, { button: 0, clientX: startX, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: x, clientY: y });
+      fireEvent.pointerUp(window, { clientX: x, clientY: y });
+    };
+    /** Every column has its own horizontal band, so a drop at x lands in the column that owns it. */
+    const mockColumns = (slot: { container: HTMLElement }, bands: Record<string, number>) => {
+      const rect = { x: 0, y: 0, left: 0, top: 0, right: 230, bottom: 300, width: 230, height: 300, toJSON() {} };
+      const board = slot.container.querySelector<HTMLElement>("[data-board-column]")!.parentElement!.parentElement!;
+      return vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+        if (this === board) return { ...rect, right: 5000, width: 5000 };
+        const status = this.getAttribute("data-board-column");
+        if (status) { const left = bands[status] ?? 3000; return { ...rect, x: left, left, right: left + 230 }; }
+        return rect;
+      });
+    };
+    const bands = { canceled: 0, in_progress: 300, done: 600 };
+    /** The shell's own search keeps the persisted rows current as patches arrive: put the rows from before the moves back, so the next reload publishes stale ones. */
+    const persistStale = async (rows: unknown[]) => {
+      const snapshot = taskDatasetSnapshot(PROJECT_ID);
+      writeQuerySnapshot(snapshot.name, rows, claimQuerySnapshotRevision(snapshot.name));
+      await new Promise(resolve => setTimeout(resolve, 40));
+    };
+
+    /** In Progress → Canceled succeeds on the server with its reply held; the same card is then sent to Done, refused, and the board read fails. */
+    async function lateSuccess(options: { persistedRows: boolean; partial?: boolean; holdReply?: boolean }) {
+      storeListPreference(`project:${PROJECT_ID}`, { filters: { statuses: [], priorities: ["high"], labelNames: [] }, sort: "manual" });
+      const moved = card(4, { status: "in_progress", priority: "high", position: 100 });
+      const visible = card(5, { status: "canceled", priority: "high", position: 100 });
+      const hidden = card(6, { status: "canceled", priority: "low", position: 200 });
+      const unrelated = card(7, { status: "todo", priority: "high", position: 100 });
+      const rows = [visible, hidden, moved, unrelated];
+      const read = { failing: false, partial: false, calls: 0, tasks: new Map(rows.map(row => [row.id, row])) };
+      const held = holdReply();
+      let calls = 0;
+      const boardMove = vi.fn(() => ++calls === 1 ? held.promise : refusal);
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: {
+          ...boardRpc(), boardMove,
+          getTask: (raw: unknown) => ({ task: read.tasks.get(String(rpcInput(raw).taskId)) ?? null }),
+          listTasks: (input: unknown) => {
+            read.calls++;
+            if (read.failing) {
+              // A first page that leaves the moved card out, then a second page that fails.
+              if (read.partial && rpcInput(input).cursor === undefined) return { tasks: rpcInput(input).activeOnly ? [] : [...read.tasks.values()].filter(row => row.id !== moved.id), nextCursor: "page-2" };
+              throw new Error("Unavailable");
+            }
+            return { tasks: rpcInput(input).activeOnly ? [] : [...read.tasks.values()], nextCursor: null };
+          },
+        },
+      });
+      const dragged = (await slot.findByText(moved.title)).closest<HTMLElement>("[data-task-key]")!;
+      if (options.persistedRows) {
+        const snapshot = taskDatasetSnapshot(PROJECT_ID);
+        writeQuerySnapshot(snapshot.name, rows, claimQuerySnapshotRevision(snapshot.name));
+        await new Promise(resolve => setTimeout(resolve, 40));
+      } else resetTaskDatasetCachesForTest();
+      const spy = mockColumns(slot, bands);
+      // Drop after the visible card: the optimistic order of the whole column is visible, moved, hidden.
+      droppedAt(slot, dragged, 10, 150, 310);
+      await waitFor(() => expect(keysIn(slot, "canceled")).toEqual([visible.key, moved.key]));
+      read.failing = true;
+      read.partial = options.partial === true;
+      const inCanceled = await waitFor(() => { const node = slot.container.querySelector<HTMLElement>(`[data-board-column="canceled"] [data-task-key="${moved.key}"]`); expect(node).not.toBeNull(); return node!; });
+      droppedAt(slot, inCanceled, 610, 40, 10);
+      const dialog = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+      await waitFor(() => expect(keysIn(slot, "in_progress")).toEqual([moved.key]));
+      // The reply that is held can stay held: the card is then shown in In Progress, where the refusal put it.
+      if (options.holdReply !== true) {
+        held.release({ ok: true, task: { ...moved, status: "canceled", position: 1124 } });
+        await new Promise(resolve => setTimeout(resolve, 0));
+      }
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      return { slot, spy, moved, visible, hidden, unrelated, read, boardMove, held };
+    }
+    it.each([false, true])("shows the placement a late success saved after a newer refusal and a failed reload (persisted rows: %s)", async (persistedRows) => {
+      const { slot, spy, moved, visible, hidden } = await lateSuccess({ persistedRows });
+      try {
+        // A stale publication after the late success and the settled moves must not undo it either.
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(keysIn(slot, "canceled")).toEqual([visible.key, hidden.key, moved.key]));
+        expect(keysIn(slot, "in_progress")).toEqual([]);
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps the confirmed placement through a patch of another card and replaces it by a newer read of the card", async () => {
+      const { slot, spy, moved, visible, hidden, unrelated, read } = await lateSuccess({ persistedRows: true });
+      try {
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        const order = [visible.key, hidden.key, moved.key];
+        await waitFor(() => expect(keysIn(slot, "canceled")).toEqual(order));
+        read.tasks.set(unrelated.id, { ...unrelated, title: "Renamed" });
+        await slot.emitRealtime("tasks:changed", { taskId: unrelated.id, projectId: PROJECT_ID });
+        await slot.findByText("Renamed");
+        expect(keysIn(slot, "canceled")).toEqual(order);
+        expect(keysIn(slot, "in_progress")).toEqual([]);
+        // A newer read of the card itself, without a full reload, is what the board then shows.
+        read.tasks.set(moved.id, { ...moved, status: "in_review", position: 5 });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(keysIn(slot, "in_review")).toEqual([moved.key]));
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    // The first authoritative read of the card is the one that reports it gone, so the pin is still active when removal is tested:
+    // the card is on screen at its confirmed place (from the stale rows, or from the confirmed row when a page left it out) just before.
+    it.each([false, true])("removes the pinned card when the first authoritative read of it reports it archived (first page omits it: %s)", async (partial) => {
+      const { slot, spy, moved, read } = await lateSuccess({ persistedRows: !partial, partial });
+      try {
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(keysIn(slot, "canceled")).toContain(moved.key));
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+        read.tasks.set(moved.id, { ...moved, status: "canceled", position: 1124, archivedAt: "2026-07-16T00:00:00.000Z" });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull());
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps the confirmed card through a first page that omits it and a second page that fails", async () => {
+      // The refusal's reload shows the partial page before the reply arrives; a second reload shows it after.
+      const { slot, spy, moved, visible, hidden } = await lateSuccess({ persistedRows: false, partial: true });
+      try {
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(keysIn(slot, "canceled")).toEqual([visible.key, hidden.key, moved.key]));
+        expect(keysIn(slot, "in_progress")).toEqual([]);
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    it.each(["before", "after"])("keeps the surviving placement of a refused third move when a stale publication comes %s its refusal while the first reply is pending", async (order) => {
+      const moved = card(4, { status: "in_progress", priority: "high", position: 100 });
+      const visible = card(5, { status: "canceled", priority: "high", position: 100 });
+      const rows = [visible, moved];
+      const read = { failing: false, calls: 0 };
+      const first = holdReply();
+      const third = holdReply();
+      let calls = 0;
+      const boardMove = vi.fn(() => ++calls === 1 ? first.promise : calls === 2 ? { ok: true, task: { ...moved, status: "in_review", position: 500 } } : third.promise);
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: { ...boardRpc(), boardMove, listTasks: (input: unknown) => { read.calls++; if (read.failing) throw new Error("Unavailable"); return { tasks: rpcInput(input).activeOnly ? [] : rows, nextCursor: null }; } },
+      });
+      const dragged = (await slot.findByText(moved.title)).closest<HTMLElement>("[data-task-key]")!;
+      const snapshot = taskDatasetSnapshot(PROJECT_ID);
+      writeQuerySnapshot(snapshot.name, rows, claimQuerySnapshotRevision(snapshot.name));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      resetTaskDatasetCachesForTest();
+      const spy = mockColumns(slot, { canceled: 0, in_progress: 300, done: 600, in_review: 900 });
+      const cardIn = (status: string) => waitFor(() => { const node = slot.container.querySelector<HTMLElement>(`[data-board-column="${status}"] [data-task-key="${moved.key}"]`); expect(node).not.toBeNull(); return node!; });
+      // A stale publication: the reload shows the persisted pre-move rows, then fails. It has to have happened, with reply 1 still unreleased.
+      const stale = async () => {
+        const before = read.calls;
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await waitFor(() => expect(read.calls).toBeGreaterThan(before));
+        await new Promise(resolve => setTimeout(resolve, 80));
+        expect(first.settled()).toBe(false);
+      };
+      try {
+        droppedAt(slot, dragged, 10, 150, 310);
+        droppedAt(slot, await cardIn("canceled"), 910, 40, 10);
+        await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(2));
+        read.failing = true;
+        droppedAt(slot, await cardIn("in_review"), 610, 40, 910);
+        await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(3));
+        if (order === "before") {
+          await stale();
+          // The newest move has no reply yet: it stays where it was dropped.
+          expect(keysIn(slot, "done")).toEqual([moved.key]);
+        }
+        third.release(refusal);
+        const dialog = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+        await waitFor(() => expect(keysIn(slot, "in_review")).toEqual([moved.key]));
+        if (order === "after") await stale();
+        expect(keysIn(slot, "in_review")).toEqual([moved.key]);
+        fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+        // The older reply comes last and is older than the confirmation that survived.
+        first.release({ ok: true, task: { ...moved, status: "canceled", position: 1124 } });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(keysIn(slot, "in_review")).toEqual([moved.key]);
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("shows what a complete reload read after the write, even from a read shared before it", async () => {
+      const { slot, spy, moved, read } = await lateSuccess({ persistedRows: true });
+      try {
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(keysIn(slot, "canceled")).toContain(moved.key));
+        read.failing = false;
+        read.tasks.set(moved.id, { ...moved, status: "done", position: 7 });
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await waitFor(() => expect(keysIn(slot, "done")).toEqual([moved.key]));
+        expect(keysIn(slot, "canceled")).not.toContain(moved.key);
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps a fresh authoritative placement of the card over a stale reload that then fails", async () => {
+      const { slot, spy, moved, visible, hidden, unrelated, read } = await lateSuccess({ persistedRows: true });
+      try {
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await waitFor(() => expect(keysIn(slot, "canceled")).toContain(moved.key));
+        // The fresh read of the card puts it in In Review; the reload that follows shows the persisted pre-move rows and fails.
+        read.tasks.set(moved.id, { ...moved, status: "in_review", position: 5 });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(keysIn(slot, "in_review")).toEqual([moved.key]));
+        await persistStale([visible, hidden, moved, unrelated]);
+        const reads = read.calls;
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await waitFor(() => expect(read.calls).toBeGreaterThan(reads));
+        await new Promise(resolve => setTimeout(resolve, 80));
+        expect(keysIn(slot, "in_review")).toEqual([moved.key]);
+        expect(keysIn(slot, "in_progress")).toEqual([]);
+        expect(slot.container.querySelectorAll(`[data-task-key="${moved.key}"]`)).toHaveLength(1);
+      } finally { spy.mockRestore(); }
+    });
+
+    /** Move 1 to Canceled is held, move 2 to In Review succeeds, move 3 to Done is refused: the card shows In Review with reply 1 still out. */
+    async function threeMoves() {
+      const moved = card(4, { status: "in_progress", priority: "high", position: 100 });
+      const visible = card(5, { status: "canceled", priority: "high", position: 100 });
+      const rows = [visible, moved];
+      const read = { failing: false, calls: 0, fresh: new Map<string, ReturnType<typeof card>>(rows.map(row => [row.id, row])) };
+      const first = holdReply();
+      const third = holdReply();
+      let calls = 0;
+      const boardMove = vi.fn(() => { calls++; return calls === 1 ? first.promise : calls === 2 ? { ok: true, task: { ...moved, status: "in_review", position: 500 } } : calls === 3 ? third.promise : refusal; });
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: {
+          ...boardRpc(), boardMove,
+          getTask: (raw: unknown) => ({ task: read.fresh.get(String(rpcInput(raw).taskId)) ?? null }),
+          listTasks: (input: unknown) => { read.calls++; if (read.failing) throw new Error("Unavailable"); return { tasks: rpcInput(input).activeOnly ? [] : rows, nextCursor: null }; },
+        },
+      });
+      const dragged = (await slot.findByText(moved.title)).closest<HTMLElement>("[data-task-key]")!;
+      const snapshot = taskDatasetSnapshot(PROJECT_ID);
+      writeQuerySnapshot(snapshot.name, rows, claimQuerySnapshotRevision(snapshot.name));
+      await new Promise(resolve => setTimeout(resolve, 40));
+      resetTaskDatasetCachesForTest();
+      const spy = mockColumns(slot, { canceled: 0, in_progress: 300, done: 600, in_review: 900, todo: 1200 });
+      const cardIn = (status: string) => waitFor(() => { const node = slot.container.querySelector<HTMLElement>(`[data-board-column="${status}"] [data-task-key="${moved.key}"]`); expect(node).not.toBeNull(); return node!; });
+      const stale = async () => {
+        await persistStale(rows);
+        const before = read.calls;
+        await slot.emitRealtime("projects:changed", { projectId: PROJECT_ID });
+        await waitFor(() => expect(read.calls).toBeGreaterThan(before));
+        await new Promise(resolve => setTimeout(resolve, 80));
+      };
+      droppedAt(slot, dragged, 10, 150, 310);
+      droppedAt(slot, await cardIn("canceled"), 910, 40, 10);
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(2));
+      read.failing = true;
+      droppedAt(slot, await cardIn("in_review"), 610, 40, 910);
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(3));
+      third.release(refusal);
+      const dialog = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+      await waitFor(() => expect(keysIn(slot, "in_review")).toEqual([moved.key]));
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      return { slot, spy, moved, read, first, cardIn, stale, boardMove };
+    }
+
+    it("removes the card on an authoritative archive while an older reply is out and keeps it removed", async () => {
+      const { slot, spy, moved, read, first, stale } = await threeMoves();
+      try {
+        expect(first.settled()).toBe(false);
+        read.fresh.set(moved.id, { ...moved, status: "in_review", position: 500, archivedAt: "2026-07-16T00:00:00.000Z" });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull());
+        await stale();
+        expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull();
+        first.release({ ok: true, task: { ...moved, status: "canceled", position: 1124 } });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull();
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps an authoritative archive of the card when the delayed success of an earlier move arrives", async () => {
+      // Move 1 to Canceled commits and its reply is held; move 2 to Done is refused and the reload fails; no other move succeeds.
+      const { slot, spy, moved, read, held } = await lateSuccess({ persistedRows: true, holdReply: true });
+      try {
+        expect(keysIn(slot, "in_progress")).toEqual([moved.key]);
+        read.tasks.set(moved.id, { ...moved, status: "canceled", position: 1124, archivedAt: "2026-07-16T00:00:00.000Z" });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull());
+        expect(held.settled()).toBe(false);
+        held.release({ ok: true, task: { ...moved, status: "canceled", position: 1124 } });
+        await new Promise(resolve => setTimeout(resolve, 40));
+        expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull();
+        fireEvent.click(slot.getByRole("button", { name: "Clear" }));
+        await new Promise(resolve => setTimeout(resolve, 40));
+        expect(slot.container.querySelector(`[data-task-key="${moved.key}"]`)).toBeNull();
+      } finally { spy.mockRestore(); }
+    });
+
+    it("restores a refused move to the placement a fresh read of the card found, not to the write it superseded", async () => {
+      const { slot, spy, moved, read, first, cardIn, stale } = await threeMoves();
+      try {
+        read.fresh.set(moved.id, { ...moved, status: "done", position: 9 });
+        await slot.emitRealtime("tasks:changed", { taskId: moved.id, projectId: PROJECT_ID });
+        await waitFor(() => expect(keysIn(slot, "done")).toEqual([moved.key]));
+        await stale();
+        expect(keysIn(slot, "done")).toEqual([moved.key]);
+        // A newer move of the card is refused while reply 1 is still out.
+        droppedAt(slot, await cardIn("done"), 1210, 40, 610);
+        await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+        await waitFor(() => expect(keysIn(slot, "done")).toEqual([moved.key]));
+        expect(keysIn(slot, "in_review")).toEqual([]);
+        expect(keysIn(slot, "todo")).toEqual([]);
+        expect(first.settled()).toBe(false);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps a card restored after a refused reorder through a first page that omits its neighbour and a failed second page", async () => {
+      const [a, b, c, d] = [1, 2, 3, 4].map(n => card(10 + n, { status: "todo", position: n * 100 }));
+      let failing = false;
+      const boardMove = vi.fn(() => { failing = true; return refusal; });
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: {
+          ...boardRpc(), boardMove,
+          listTasks: (input: unknown) => {
+            if (failing) {
+              // The first page holds only A and B; the second fails.
+              if (rpcInput(input).cursor === undefined) return { tasks: rpcInput(input).activeOnly ? [] : [a, b], nextCursor: "page-2" };
+              throw new Error("Unavailable");
+            }
+            return { tasks: rpcInput(input).activeOnly ? [] : [a, b, c, d], nextCursor: null };
+          },
+        },
+      });
+      const dragged = (await slot.findByText(c.title)).closest<HTMLElement>("[data-task-key]")!;
+      resetTaskDatasetCachesForTest();
+      const spy = mockColumns(slot, { todo: 0 });
+      try {
+        droppedAt(slot, dragged, 10, 2, 10);
+        await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(1));
+        await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+        await new Promise(resolve => setTimeout(resolve, 80));
+        expect(keysIn(slot, "todo")).toEqual([a.key, b.key, c.key]);
+      } finally { spy.mockRestore(); }
+    });
+
+    it("restores the whole order of a refused reorder when the reload fails", async () => {
+      const [a, b, c, d] = [1, 2, 3, 4].map(n => card(10 + n, { status: "todo", position: n * 100 }));
+      let failing = false;
+      const boardMove = vi.fn(() => { failing = true; return refusal; });
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: { ...boardRpc(), boardMove, listTasks: (input: unknown) => { if (failing) throw new Error("Unavailable"); return { tasks: rpcInput(input).activeOnly ? [] : [a, b, c, d], nextCursor: null }; } },
+      });
+      const dragged = (await slot.findByText(c.title)).closest<HTMLElement>("[data-task-key]")!;
+      // A read that just finished is shared for a moment: drop it so the reload after the refusal really fails.
+      resetTaskDatasetCachesForTest();
+      const spy = mockColumns(slot, { todo: 0 });
+      try {
+        droppedAt(slot, dragged, 10, 2, 10);
+        await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(1));
+        await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+        await waitFor(() => expect(keysIn(slot, "todo")).toEqual([a.key, b.key, c.key, d.key]));
+      } finally { spy.mockRestore(); }
+    });
+
+    it("keeps a newer confirmed placement when an older reply arrives late", async () => {
+      const first = holdReply();
+      const moved = card(4, { status: "in_progress", priority: "high", position: 100 });
+      let calls = 0;
+      const boardMove = vi.fn(() => ++calls === 1 ? first.promise : { ok: true, task: { ...moved, status: "done", position: 900 } });
+      const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+        sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+        rpc: { ...boardRpc(), boardMove, listTasks: (input: unknown) => ({ tasks: rpcInput(input).activeOnly ? [] : [moved], nextCursor: null }) },
+      });
+      const dragged = (await slot.findByText(moved.title)).closest<HTMLElement>("[data-task-key]")!;
+      const spy = mockColumns(slot, { todo: 0, in_progress: 300, done: 600 });
+      try {
+        droppedAt(slot, dragged, 10, 40, 310);
+        const inTodo = await waitFor(() => { const node = slot.container.querySelector<HTMLElement>(`[data-board-column="todo"] [data-task-key="${moved.key}"]`); expect(node).not.toBeNull(); return node!; });
+        droppedAt(slot, inTodo, 610, 40, 10);
+        await waitFor(() => expect(keysIn(slot, "done")).toEqual([moved.key]));
+        await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(2));
+        first.release({ ok: true, task: { ...moved, status: "todo", position: 50 } });
+        await new Promise(resolve => setTimeout(resolve, 20));
+        expect(keysIn(slot, "done")).toEqual([moved.key]);
+        expect(keysIn(slot, "todo")).toEqual([]);
+      } finally { spy.mockRestore(); }
+    });
   });
 
 

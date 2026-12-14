@@ -101,3 +101,61 @@ export function applyBoardMove<T extends { id: string; status: TaskStatus }>(
   destination.splice(index, 0, { ...moved, status: toStatus });
   return next;
 }
+
+/** Where a card sat on the server: neighbours and index from the board the card was dragged from. */
+export interface NeighborPlacement {
+  status: TaskStatus;
+  index: number;
+  previousId?: string;
+  nextId?: string;
+}
+
+/** The columns with `fallback` added when no column holds that card, so that a publication that left it out cannot hide it. */
+function withCard<T extends { id: string; status: TaskStatus }>(
+  columns: Readonly<Record<TaskStatus, readonly T[]>>,
+  taskId: string,
+  fallback: T | undefined,
+): Readonly<Record<TaskStatus, readonly T[]>> {
+  if (!fallback || fallback.id !== taskId || Object.values(columns).some((tasks) => tasks.some((task) => task.id === taskId))) return columns;
+  return { ...columns, [fallback.status]: [...(columns[fallback.status] ?? []), fallback] };
+}
+
+/**
+ * Puts the card back by its remembered neighbours, resolved in the destination column without the card itself
+ * (the insertion semantics of `applyBoardMove`): the surviving next neighbour, then the previous one, then the saved index.
+ * `fallback` is the card's row, used only when the columns hold no such card.
+ */
+export function restoreByNeighbors<T extends { id: string; status: TaskStatus }>(
+  columns: Readonly<Record<TaskStatus, readonly T[]>>,
+  taskId: string,
+  placement: NeighborPlacement,
+  fallback?: T,
+): Record<TaskStatus, T[]> {
+  const present = withCard(columns, taskId, fallback);
+  const rest = (present[placement.status] ?? []).filter((task) => task.id !== taskId);
+  const nextIndex = placement.nextId === undefined ? -1 : rest.findIndex((task) => task.id === placement.nextId);
+  const previousIndex = placement.previousId === undefined ? -1 : rest.findIndex((task) => task.id === placement.previousId);
+  return applyBoardMove(present, taskId, placement.status, nextIndex >= 0 ? nextIndex : previousIndex >= 0 ? previousIndex + 1 : Math.max(placement.index, 0));
+}
+
+/**
+ * Puts the card into its column by the rank the server saved, among every card of that column (hidden ones included)
+ * and in the server's order: rank, then id. The card's own row stays as the columns have it; `fallback` is used only
+ * when they hold no such card, and a card with neither is left out rather than invented.
+ */
+export function placeByRank<T extends { id: string; status: TaskStatus; position: number }>(
+  columns: Readonly<Record<TaskStatus, readonly T[]>>,
+  taskId: string,
+  status: TaskStatus,
+  position: number,
+  fallback?: T,
+): Record<TaskStatus, T[]> {
+  const present = withCard(columns, taskId, fallback);
+  const moved = Object.values(present).flat().find((task) => task.id === taskId);
+  const without = applyBoardMove(present, taskId, status, Number.MAX_SAFE_INTEGER);
+  if (!moved) return without;
+  const rest = (without[status] ?? []).filter((task) => task.id !== taskId);
+  const index = rest.findIndex((task) => task.position > position || (task.position === position && task.id > taskId));
+  rest.splice(index < 0 ? rest.length : index, 0, { ...moved, status, position });
+  return { ...without, [status]: rest };
+}

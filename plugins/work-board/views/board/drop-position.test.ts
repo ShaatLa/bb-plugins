@@ -5,6 +5,8 @@ import {
   dropIndexForLayout,
   dropIndexForPointer,
   dropNeighborsForIndex,
+  placeByRank,
+  restoreByNeighbors,
   updateDragState,
   visibleBoardStatuses,
 } from "./drop-position.js";
@@ -201,5 +203,53 @@ describe("dropNeighborsForIndex with skipped cards", () => {
     expect(dropNeighborsForIndex(ids, "x", 4, skipped)).toEqual({ beforeTaskId: "b", afterTaskId: null });
     expect(dropNeighborsForIndex(ids, "x", 0, skipped)).toEqual({ beforeTaskId: null, afterTaskId: "a" });
     expect(dropNeighborsForIndex(ids, "x", 2)).toEqual({ beforeTaskId: "sub1", afterTaskId: "b" });
+  });
+});
+
+describe("placement after a refused or late move", () => {
+  const card = (id: string, status: string, position: number) => ({ id, status, position });
+  const ids = (columns: Record<string, { id: string }[]>, status: string) => columns[status]!.map((entry) => entry.id);
+
+  it("restores a refused reorder by its neighbours resolved without the dragged card", () => {
+    // A, B, C, D with C dragged to the front: the confirmed neighbours of C are B and D.
+    const dragged = { todo: [card("c", "todo", 300), card("a", "todo", 100), card("b", "todo", 200), card("d", "todo", 400)] };
+    expect(ids(restoreByNeighbors(dragged, "c", { status: "todo", index: 2, previousId: "b", nextId: "d" }), "todo")).toEqual(["a", "b", "c", "d"]);
+  });
+
+  it("falls back to the previous neighbour, then to the saved index clamped to the remaining cards", () => {
+    const columns = { todo: [card("a", "todo", 100), card("b", "todo", 200), card("c", "todo", 300)] };
+    expect(ids(restoreByNeighbors(columns, "c", { status: "todo", index: 0, previousId: "a", nextId: "gone" }), "todo")).toEqual(["a", "c", "b"]);
+    expect(ids(restoreByNeighbors(columns, "a", { status: "todo", index: 9, previousId: "gone" }), "todo")).toEqual(["b", "c", "a"]);
+  });
+
+  it("places a card by the saved rank among every card of the column and in the server's order", () => {
+    const columns = { in_progress: [card("t", "in_progress", 10)], canceled: [card("a", "canceled", 100), card("b", "canceled", 200)] };
+    const placed = placeByRank(columns, "t", "canceled", 1124);
+    expect(ids(placed, "canceled")).toEqual(["a", "b", "t"]);
+    expect(placed.canceled!.at(-1)).toMatchObject({ status: "canceled", position: 1124 });
+    expect(ids(placed, "in_progress")).toEqual([]);
+    expect(ids(placeByRank(columns, "t", "canceled", 150), "canceled")).toEqual(["a", "t", "b"]);
+    // Equal ranks fall back to the id, as the server orders them.
+    expect(ids(placeByRank(columns, "t", "canceled", 100), "canceled")).toEqual(["a", "t", "b"]);
+  });
+
+  it("never duplicates the card and leaves a card the columns do not hold out", () => {
+    const columns = { todo: [card("a", "todo", 100)], done: [card("t", "done", 5)] };
+    const placed = placeByRank(columns, "t", "done", 5);
+    expect(ids(placed, "done")).toEqual(["t"]);
+    expect(Object.values(placed).flat().filter((entry) => entry.id === "t")).toHaveLength(1);
+    expect(placeByRank(columns, "missing", "todo", 1)).toEqual(columns);
+  });
+
+  it("brings back a card a publication left out from its fallback row, and prefers the row the columns hold", () => {
+    const columns = { todo: [card("a", "todo", 100)], canceled: [card("b", "canceled", 200)] };
+    const row = { ...card("t", "in_progress", 10), title: "confirmed row" };
+    const restored = placeByRank(columns, "t", "canceled", 150, row);
+    expect(ids(restored, "canceled")).toEqual(["t", "b"]);
+    expect(restored.canceled![0]).toMatchObject({ status: "canceled", position: 150, title: "confirmed row" });
+    expect(ids(restoreByNeighbors(columns, "t", { status: "todo", index: 9, previousId: "a" }, row), "todo")).toEqual(["a", "t"]);
+    const held = { ...columns, in_progress: [{ ...card("t", "in_progress", 10), title: "fresh row" }] };
+    expect(placeByRank(held, "t", "canceled", 150, row).canceled![0]).toMatchObject({ title: "fresh row" });
+    expect(Object.values(placeByRank(held, "t", "canceled", 150, row)).flat().filter((entry) => entry.id === "t")).toHaveLength(1);
   });
 });

@@ -21,6 +21,8 @@ import {
   type TaskStatus,
 } from "../../shared/contract.js";
 import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
+import { signalTaskIds } from "../../shell/signal-scheduler.js";
+import { invalidateTaskDatasets } from "../../shell/task-dataset";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { NewTaskDialog } from "../manage/new-task-dialog.js";
 import {
@@ -28,6 +30,9 @@ import {
   BOARD_STATUSES,
   dropIndexForLayout,
   dropNeighborsForIndex,
+  placeByRank,
+  type NeighborPlacement,
+  restoreByNeighbors,
   updateDragState,
   visibleBoardStatuses,
 } from "./drop-position.js";
@@ -82,6 +87,61 @@ function groupColumns(
   );
   for (const task of tasks) (columns[task.status] ??= []).push(task);
   return columns;
+}
+
+/** The placement the server last confirmed for a card, by its saved rank when a write reported one, else by where it sat. */
+interface ConfirmedMove {
+  status: TaskStatus;
+  /** Request order: the version of the move that reported this placement, 0 for the board the card was dragged from. */
+  version: number;
+  position?: number;
+  index: number;
+  previousId?: string;
+  nextId?: string;
+  /** The card as that board, reply or read had it: shown when a partial publication leaves the card out. */
+  row: Task;
+  /** A read that started after the placement was pinned found no such card (gone, archived, another project, nested): it stays out. */
+  absent?: boolean;
+}
+
+interface CardMoves {
+  confirmed: ConfirmedMove;
+  /** The newest move of the card while its reply is pending: it stays on screen over any publication. */
+  optimistic?: { version: number; placement: NeighborPlacement; row: Task };
+  /** Versions of the moves of this card that have no reply yet. */
+  pending: Set<number>;
+}
+
+/**
+ * What is known of a card, kept on top of the board's publications: the placement a write confirmed or a refusal restored, and then
+ * the placement (or absence) a read that started after it found. It stands until such a read replaces it, so a provisional
+ * publication that may predate that read can neither undo it nor hide the card.
+ */
+interface PlacementOverlay {
+  confirmed: ConfirmedMove;
+  epoch: number;
+}
+
+/**
+ * Which writes a published board is known to include: reads that started at or after a write's epoch, and for each card the newest
+ * move that had been requested when the read started (a reply to such a move cannot be newer than what the read found).
+ */
+interface ReadStart {
+  epoch: number;
+  versions: ReadonlyMap<string, number>;
+}
+
+interface ReadProvenance {
+  all?: ReadStart;
+  cards: ReadonlyMap<string, ReadStart>;
+}
+
+/** The card where the server last confirmed it: by the saved rank when a write or read reported one, else by where it sat; or not at all. */
+function confirmedPlacement(columns: ColumnMap, taskId: string, confirmed: ConfirmedMove): ColumnMap {
+  if (confirmed.absent) return Object.fromEntries(Object.entries(columns).map(([status, tasks]) => [status, tasks.filter(task => task.id !== taskId)]));
+  return confirmed.position !== undefined
+    ? placeByRank(columns, taskId, confirmed.status, confirmed.position, confirmed.row)
+    : restoreByNeighbors(columns, taskId, confirmed, confirmed.row);
 }
 
 interface DragState {
@@ -382,13 +442,34 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   // With a day, the Status filter asks where a card moved on that day; sub-tasks that moved stand on their own and are not nested.
   const transitions = useStatusTransitions(filters.transitionDay, projectId, filters.statuses);
   const dayActive = filters.transitionDay !== undefined;
+  const moveVersions = useRef(new Map<string, number>());
+  const boardMoveGeneration = useRef(0);
+  const cardMoves = useRef(new Map<string, CardMoves>());
+  const placementOverlays = useRef(new Map<string, PlacementOverlay>());
+  const writeEpoch = useRef(0);
+  const boardSession = useRef(0);
+  const readProvenance = useRef(new WeakMap<BoardData, ReadProvenance>());
   const board = useTasksQuery<BoardData>(
-    (queryRpc, publish) => fetchBoard(queryRpc, projectId, publish),
+    (queryRpc, publish) => {
+      const started: ReadStart = { epoch: writeEpoch.current, versions: new Map(moveVersions.current) };
+      return fetchBoard(queryRpc, projectId, publish).then((data) => {
+        readProvenance.current.set(data, { all: started, cards: new Map() });
+        return data;
+      });
+    },
     ["tasks:changed", "projects:changed", "threads:changed"],
     [projectId],
     {
-      applySignals: (queryRpc, current, signals) =>
-        patchBoard(queryRpc, projectId, current, signals, false),
+      applySignals: async (queryRpc, current, signals) => {
+        const started: ReadStart = { epoch: writeEpoch.current, versions: new Map(moveVersions.current) };
+        const next = await patchBoard(queryRpc, projectId, current, signals, false);
+        if (next === null || next === current) return next;
+        const before = readProvenance.current.get(current);
+        const cards = new Map(before?.cards);
+        for (const id of signalTaskIds(signals, "tasks:changed")) cards.set(id, started);
+        readProvenance.current.set(next, { all: before?.all, cards });
+        return next;
+      },
     },
   );
   const refusal = useDodRefusal(() => { void board.refresh(); }, push, "owner");
@@ -433,17 +514,55 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
       );
     return counts;
   }, [questionCounts.data, board.data?.subtasks]);
+  // Replies and reads of another board or of a board that is gone must not touch this one.
+  useEffect(() => {
+    const reset = () => {
+      boardSession.current++;
+      cardMoves.current.clear();
+      placementOverlays.current.clear();
+    };
+    reset();
+    return reset;
+  }, [projectId]);
   useEffect(() => {
     setColumns(undefined);
   }, [projectId]);
   useEffect(() => {
-    if (board.data) setColumns(groupColumns(board.data.tasks, statusIds));
+    if (!board.data) return;
+    const provenance = readProvenance.current.get(board.data);
+    // A completed read that started after a placement was pinned has confirmed that card: what it found (or its absence) replaces the
+    // pin, and the move record that rollback goes back to. Nothing else may change them: the pin stays over every other publication.
+    for (const [taskId, overlay] of placementOverlays.current) {
+      const reads = [provenance?.all, provenance?.cards.get(taskId)].filter((read): read is ReadStart => read !== undefined && read.epoch >= overlay.epoch);
+      if (reads.length === 0) continue;
+      const row = board.data.tasks.find(task => task.id === taskId);
+      // A card the read did not find is gone, and that also settles every move requested before the read started: a delayed reply to
+      // one of them must not bring it back. (A card the read did find says nothing of such a reply: a shared read may be older than it.)
+      const covered = row ? 0 : Math.max(0, ...reads.map(read => read.versions.get(taskId) ?? 0));
+      const found: ConfirmedMove = row
+        ? { status: row.status, version: overlay.confirmed.version, position: row.position, index: 0, row }
+        : { ...overlay.confirmed, absent: true };
+      overlay.confirmed = { ...found, version: Math.max(found.version, covered) };
+      const moves = cardMoves.current.get(taskId);
+      if (moves) moves.confirmed = { ...found, version: Math.max(moves.confirmed.version, covered) };
+    }
+    let next = groupColumns(board.data.tasks, statusIds);
+    // Any other publication (cache, persisted rows, a page, a patch of other cards) must not undo what is known of a card, or hide it:
+    // a card that is gone stays gone, else the move whose reply is pending stays where it was dropped, else the placement that was
+    // confirmed (the rank a write or read reported wins over the order of the rows), else, while a card has moves in flight and a
+    // publication left it out, where the server had it.
+    for (const taskId of new Set([...cardMoves.current.keys(), ...placementOverlays.current.keys()])) {
+      const moves = cardMoves.current.get(taskId);
+      const overlay = placementOverlays.current.get(taskId);
+      if ((overlay?.confirmed ?? moves?.confirmed)?.absent) next = confirmedPlacement(next, taskId, (overlay?.confirmed ?? moves?.confirmed)!);
+      else if (moves?.optimistic && moves.pending.has(moves.optimistic.version)) next = restoreByNeighbors(next, taskId, moves.optimistic.placement, moves.optimistic.row);
+      else if (overlay) next = confirmedPlacement(next, taskId, overlay.confirmed);
+      else if (moves && !Object.values(next).some(tasks => tasks.some(task => task.id === taskId))) next = confirmedPlacement(next, taskId, moves.confirmed);
+    }
+    setColumns(next);
   }, [board.data, statusIds]);
   const columnsRef = useRef(columns);
   columnsRef.current = columns;
-  const moveVersions = useRef(new Map<string, number>());
-  const boardMoveGeneration = useRef(0);
-  const confirmedPlacements = useRef(new Map<string, { status: string; index: number; previousId?: string; nextId?: string }>());
   const labelOptions = useMemo(() => labelFilterOptions([...labelsById.values()]), [labelsById]);
   const labelIds = useMemo(() => selectedLabelIds(labelOptions, filters.labelNames), [labelOptions, filters.labelNames]);
   const visibleColumns = useMemo(() => columns &&
@@ -559,21 +678,40 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     const version = (moveVersions.current.get(taskId) ?? 0) + 1;
     moveVersions.current.set(taskId, version);
     const boardGeneration = ++boardMoveGeneration.current;
+    const session = boardSession.current;
     const source = Object.entries(current).find(([, tasks]) => tasks.some(task => task.id === taskId));
     const originalIndex = source?.[1].findIndex(task => task.id === taskId) ?? -1;
     const previousId = originalIndex > 0 ? source?.[1][originalIndex - 1]?.id : undefined;
     const nextId = originalIndex >= 0 ? source?.[1][originalIndex + 1]?.id : undefined;
-    if (source && !confirmedPlacements.current.has(taskId)) confirmedPlacements.current.set(taskId, { status: source[0], index: originalIndex, previousId, nextId });
-    const rollback = () => {
-      const confirmed = confirmedPlacements.current.get(taskId);
-      if (!confirmed || moveVersions.current.get(taskId) !== version) return;
-      confirmedPlacements.current.delete(taskId);
+    // The placement the server has stays on record until every move of the card has a reply: a reply that comes late can still report a newer one.
+    let moves = cardMoves.current.get(taskId);
+    if (!moves && source) {
+      moves = { confirmed: { status: source[0], version: 0, index: originalIndex, previousId, nextId, row: source[1][originalIndex]! }, pending: new Set() };
+      cardMoves.current.set(taskId, moves);
+    }
+    moves?.pending.add(version);
+    const settle = (): CardMoves | undefined => {
+      if (session !== boardSession.current) return undefined;
+      const record = cardMoves.current.get(taskId);
+      if (!record) return undefined;
+      record.pending.delete(version);
+      if (record.pending.size === 0) cardMoves.current.delete(taskId);
+      return record;
+    };
+    // Reads that started before a pinned placement may still carry the older one and cannot confirm it; a placement a write reported also
+    // cannot be confirmed by a shared read that was already in flight.
+    const pinConfirmed = (confirmed: ConfirmedMove) => {
+      placementOverlays.current.set(taskId, { confirmed, epoch: ++writeEpoch.current });
+      if (confirmed.position !== undefined) invalidateTaskDatasets(true);
+    };
+    // Shows the card where the server has it. A placement a write reported keeps standing over later publications until a newer read confirms it.
+    const showConfirmed = (record: CardMoves) => {
+      const confirmed = record.confirmed;
+      const newest = moveVersions.current.get(taskId);
+      pinConfirmed(confirmed);
       setColumns(latest => {
-        if (!latest || moveVersions.current.get(taskId) !== version) return latest;
-        const tasks = latest[confirmed.status] ?? [];
-        const nextIndex = confirmed.nextId ? tasks.findIndex(task => task.id === confirmed.nextId) : -1;
-        const previousIndex = confirmed.previousId ? tasks.findIndex(task => task.id === confirmed.previousId) : -1;
-        return applyBoardMove(latest, taskId, confirmed.status, nextIndex >= 0 ? nextIndex : previousIndex >= 0 ? previousIndex + 1 : Math.max(confirmed.index, 0));
+        if (!latest || session !== boardSession.current || moveVersions.current.get(taskId) !== newest) return latest;
+        return confirmedPlacement(latest, taskId, confirmed);
       });
     };
     const neighbors = dropNeighborsForIndex(
@@ -591,6 +729,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
           ? remaining.findIndex((task) => task.id === neighbors.beforeTaskId) +
             1
           : remaining.length;
+    if (moves) moves.optimistic = { version, placement: { status: toStatus, index: fullIndex, previousId: neighbors.beforeTaskId ?? undefined, nextId: neighbors.afterTaskId ?? undefined }, row: source![1][originalIndex]! };
     setColumns(applyBoardMove(current, taskId, toStatus, fullIndex));
     void rpc
       .call("boardMove", {
@@ -603,18 +742,33 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
       })
       .then(
         (result) => {
-          if (result.ok && confirmedPlacements.current.has(taskId)) {
-            confirmedPlacements.current.set(taskId, { status: toStatus, index: fullIndex, previousId: neighbors.beforeTaskId ?? undefined, nextId: neighbors.afterTaskId ?? undefined });
+          const record = settle();
+          const newest = moveVersions.current.get(taskId) === version;
+          if (result.ok) {
+            // The server's order of replies is not the order of requests: only a newer confirmation replaces the one on record.
+            if (!record || version <= record.confirmed.version) return;
+            record.confirmed = { status: result.task.status, version, position: result.task.position, index: fullIndex, previousId: neighbors.beforeTaskId ?? undefined, nextId: neighbors.afterTaskId ?? undefined, row: result.task };
+            if (newest || [...record.pending].some(pending => pending > version)) {
+              // A newer move of the card is on screen. The write is pinned when a publication could still undo it
+              // (an older reply is still out) or already stands pinned, so it follows this write.
+              if (record.pending.size > 0 || placementOverlays.current.has(taskId)) pinConfirmed(record.confirmed);
+              return;
+            }
+            // Every newer move was refused before this reply: the card was put back and has to move to where this write left it.
+            showConfirmed(record);
+            return;
           }
-          if (moveVersions.current.get(taskId) !== version) return;
-          if (result.ok) confirmedPlacements.current.delete(taskId);
-          if (!result.ok) { rollback(); if (boardMoveGeneration.current === boardGeneration) board.refresh(); refusal.refuse(taskId, toStatus, result.error, attempt); }
+          if (!newest) return;
+          if (record) showConfirmed(record);
+          if (boardMoveGeneration.current === boardGeneration) board.refresh();
+          refusal.refuse(taskId, toStatus, result.error, attempt);
         },
         (error: unknown) => {
+          const record = settle();
           if (moveVersions.current.get(taskId) !== version) return;
           // A refused move (for example a card whose plan is not approved) goes back to its column and says why.
           push(errorMessage(error));
-          rollback();
+          if (record) showConfirmed(record);
           if (boardMoveGeneration.current === boardGeneration) board.refresh();
         },
       );
