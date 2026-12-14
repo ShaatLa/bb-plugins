@@ -57,3 +57,60 @@ it('opens the chat a ?thread= link names even when the page\'s first render is t
   expect(view.container.textContent).toBe('thr_linked');
   expect(window.location.search).toBe('');
 });
+it('selects new links in a mounted page and handles history navigation', async () => {
+  vi.resetModules();
+  const { ContactPageProvider, useSelectedContact } = await import('./open-chat');
+  history.replaceState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_first');
+  function Reader() { return <span>{useSelectedContact() ?? 'none'}</span>; }
+  const view = render(<ContactPageProvider><Reader /></ContactPageProvider>);
+  expect(view.container.textContent).toBe('thr_first');
+  act(() => history.pushState({ idx: 1 }, '', '/plugins/agent-hub/agent-hub?other=1&thread=thr_second'));
+  expect(view.container.textContent).toBe('thr_second');
+  expect(location.search).toBe('?other=1');
+  expect(history.state).toEqual({ idx: 1 });
+  act(() => { history.replaceState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_third'); window.dispatchEvent(new PopStateEvent('popstate')); });
+  expect(view.container.textContent).toBe('thr_third');
+  expect(location.search).toBe('');
+  act(() => history.pushState(null, '', '/plugins/other/page?thread=thr_other'));
+  expect(view.container.textContent).toBe('thr_third');
+});
+it('selects a linked chat when navigating back to a history entry', async () => {
+  vi.resetModules();
+  const { ContactPageProvider, useSelectedContact } = await import('./open-chat');
+  history.replaceState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_back');
+  history.pushState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_current');
+  function Reader() { return <span>{useSelectedContact() ?? 'none'}</span>; }
+  const view = render(<ContactPageProvider><Reader /></ContactPageProvider>);
+  expect(view.container.textContent).toBe('thr_current');
+  await act(async () => {
+    const popped = new Promise<void>(resolve => window.addEventListener('popstate', () => resolve(), { once: true }));
+    history.back();
+    await popped;
+  });
+  expect(view.container.textContent).toBe('thr_back');
+  expect(location.search).toBe('');
+});
+it('keeps a working chat and its completion-driven refreshes unchanged on repeated links', async () => {
+  vi.resetModules();
+  const { ContactPageProvider, useContactSelection, useOpenChat } = await import('./open-chat');
+  const { useEffect } = await import('react');
+  history.replaceState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_working');
+  const refresh = vi.fn();
+  let markWorking = () => {};
+  function Reader() {
+    const selection = useContactSelection(), chat = useOpenChat();
+    markWorking = () => selection.setWorking(true);
+    useEffect(() => { refresh(); }, [chat.threadId, chat.revision]);
+    return <span>{chat.threadId}:{String(chat.working)}:{chat.revision}</span>;
+  }
+  const view = render(<ContactPageProvider><Reader /></ContactPageProvider>);
+  act(() => markWorking());
+  const before = view.container.textContent, refreshes = refresh.mock.calls.length;
+  for (let i = 0; i < 2; i++) {
+    act(() => history.pushState(null, '', '/plugins/agent-hub/agent-hub?thread=thr_working'));
+    expect(location.search).toBe('');
+    expect(view.container.textContent).toBe(before);
+    expect(refresh).toHaveBeenCalledTimes(refreshes);
+  }
+  expect(before).toMatch(/^thr_working:true:/);
+});

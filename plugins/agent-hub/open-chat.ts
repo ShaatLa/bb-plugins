@@ -29,6 +29,29 @@ export function useChatPageOpen() {
   return useSyncExternalStore(listener => { pageListeners.add(listener); return () => { pageListeners.delete(listener); }; }, () => pages.size > 0, () => false);
 }
 let activePage: ContactPage | undefined;
+let stopNavigation: (() => void) | undefined;
+function watchNavigation() {
+  const applyLink = () => {
+    const url = new URL(window.location.href);
+    if (url.pathname !== '/plugins/agent-hub/agent-hub') return;
+    const threadId = url.searchParams.get('thread');
+    if (!threadId || !activePage) return;
+    url.searchParams.delete('thread');
+    window.history.replaceState(window.history.state, '', url);
+    if (!activePage.open || activePage.threadId !== threadId) choose(activePage, threadId);
+  };
+  const original = window.history.pushState;
+  const push: History['pushState'] = function (this: History, ...args) {
+    original.apply(this, args);
+    applyLink();
+  };
+  window.history.pushState = push;
+  window.addEventListener('popstate', applyLink);
+  return () => {
+    window.removeEventListener('popstate', applyLink);
+    if (window.history.pushState === push) window.history.pushState = original;
+  };
+}
 function activatePage(page: ContactPage) {
   activePage = page; storeSelection(page.threadId); setOpenChat(page.threadId, page.working);
   window.dispatchEvent(new Event(CONTACT_SELECTED));
@@ -69,7 +92,7 @@ export function ContactPageProvider({ children }: { children: ReactNode }) {
     const url = new URL(window.location.href);
     if (url.searchParams.has('thread')) { url.searchParams.delete('thread'); window.history.replaceState(window.history.state, '', url); }
   }, []);
-  useEffect(() => { pages.add(page); activatePage(page); pageListeners.forEach(listener => listener()); return () => { pages.delete(page); pageListeners.forEach(listener => listener()); if (activePage === page) { activePage = undefined; const last = [...pages].at(-1); if (last) activatePage(last); } }; }, [page]);
+  useEffect(() => { pages.add(page); activatePage(page); if (!stopNavigation) stopNavigation = watchNavigation(); pageListeners.forEach(listener => listener()); return () => { pages.delete(page); pageListeners.forEach(listener => listener()); if (activePage === page) { activePage = undefined; const last = [...pages].at(-1); if (last) activatePage(last); } if (!pages.size) { stopNavigation?.(); stopNavigation = undefined; } }; }, [page]);
   return createElement(ContactContext.Provider, { value: page }, children);
 }
 export function useContactPage() { return useContext(ContactContext); }
