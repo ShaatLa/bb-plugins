@@ -18,6 +18,8 @@ function missingIsNull(error: NodeJS.ErrnoException) {
 export interface CommandOptions {
   input?: string;
   separateStdout?: boolean;
+  /** Reject malformed UTF-8 on either stream for repository script observations. */
+  strictUtf8?: boolean;
   timeoutMs?: number;
   env?: NodeJS.ProcessEnv;
   /** A lock file this command may create; after a timeout or a cancellation, a lock that did not exist before it started is removed. */
@@ -61,13 +63,23 @@ export async function command(cmd: string, args: string[], cwd: string, signal: 
     }, timeoutMs);
     const onAbort = () => { cancelled = true; failure ??= signal.reason instanceof Error ? signal.reason : new Error("aborted"); killGroup("SIGKILL"); };
     if (signal.aborted) onAbort(); else signal.addEventListener("abort", onAbort, { once: true });
-    child.stderr!.setEncoding("utf8");
     const collect = (chunk: string) => {
       if (failure) return;
       output += chunk; bytes += Buffer.byteLength(chunk);
       if (bytes > OUTPUT_LIMIT_BYTES) { failure = new Error(`${cmd} output exceeds 1 MB`); killGroup("SIGKILL"); }
     };
-    if (options.separateStdout) {
+    if (options.strictUtf8) {
+      const readStream = (stream: NodeJS.ReadableStream) => {
+        const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+        const decode = (chunk?: Buffer) => {
+          if (failure) return;
+          try { collect(decoder.decode(chunk, { stream: chunk !== undefined })); }
+          catch (cause) { failure = new Error(`${cmd} output is not valid UTF-8`, { cause }); killGroup("SIGKILL"); }
+        };
+        stream.on("data", decode); stream.on("end", () => decode());
+      };
+      readStream(child.stdout!); readStream(child.stderr!);
+    } else if (options.separateStdout) {
       const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
       const decode = (chunk?: Buffer) => {
         if (failure) return;
@@ -85,7 +97,7 @@ export async function command(cmd: string, args: string[], cwd: string, signal: 
     } else {
       child.stdout!.setEncoding("utf8").on("data", collect);
     }
-    child.stderr!.on("data", collect);
+    if (!options.strictUtf8) child.stderr!.setEncoding("utf8").on("data", collect);
     if (child.stdin && options.input !== undefined) {
       child.stdin.on("error", error => { failure ??= error; killGroup("SIGKILL"); });
       child.stdin.end(options.input, "utf8");
@@ -188,7 +200,7 @@ export async function execute(base: string, trackerId: string, run: ScriptRun, s
     const env = scriptEnvironment(run, committed, candidate);
     const args = run.args.map((arg) => arg.replaceAll("{manager}", run.manager));
     const python = script.endsWith(".py");
-    const result = await command(python ? "python3" : script, [...(python ? [script] : []), ...args, ...(run.snapshots ? ["--committed-state", committed, "--candidate-snapshot", candidate] : [])], root, signal, { timeoutMs: run.timeoutSeconds * 1000, env, killGraceMs: run.killGraceMs });
+    const result = await command(python ? "python3" : script, [...(python ? [script] : []), ...args, ...(run.snapshots ? ["--committed-state", committed, "--candidate-snapshot", candidate] : [])], root, signal, { timeoutMs: run.timeoutSeconds * 1000, env, killGraceMs: run.killGraceMs, strictUtf8: true });
     let snapshot: Buffer | null = null;
     if (run.snapshots && result.code <= 1) {
       snapshot = await readFile(candidate).catch(missingIsNull);

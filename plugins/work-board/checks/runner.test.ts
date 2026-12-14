@@ -111,6 +111,13 @@ describe("checkout", () => {
 });
 
 describe("execution", () => {
+  it.each(["stdout", "stderr"])("rejects malformed UTF-8 on %s and accepts a genuine replacement character", async (stream) => {
+    const dir = tempDir();
+    const invalid = `process.${stream}.write(Buffer.from([0xff]))`;
+    await expect(command(process.execPath, ["-e", invalid], dir, signal(), { strictUtf8: true })).rejects.toThrow(/not valid UTF-8/);
+    const valid = `process.${stream}.write('\\uFFFD')`;
+    await expect(command(process.execPath, ["-e", valid], dir, signal(), { strictUtf8: true })).resolves.toMatchObject({ output: "\uFFFD" });
+  });
   const printEnv = executable('echo "BB_CLI=$BB_CLI"; echo "bb=$(bb)"; echo "gh=$(gh)"; echo "PROJECT=$BB_PROJECT_ID THREAD=$BB_THREAD_ID"; echo "ARGS=$*"; echo "COMMITTED=${BB_CHECKS_COMMITTED_STATE:+set}"; echo "CANDIDATE=${BB_CHECKS_CANDIDATE_SNAPSHOT:+set}"; echo "SAME=$([ "$BB_CHECKS_COMMITTED_STATE" = "$BB_SWEEP_COMMITTED_STATE" ] && [ "$BB_CHECKS_CANDIDATE_SNAPSHOT" = "$BB_SWEEP_CANDIDATE_SNAPSHOT" ] && echo yes)"');
 
   it("exports both snapshot variables with snapshots off, under the neutral and the older names, and no snapshot arguments", async () => {

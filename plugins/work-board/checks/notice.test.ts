@@ -1,8 +1,9 @@
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { ZodError } from "zod";
 import { receiptPolling } from "../steer";
 import { choosePayload, classifyNoticeError, NOTICE_MAX_BYTES } from "./notice";
 import { checksService, checksTuning } from "./service";
+import { checksStore } from "./store";
 import { BB_PROJECT, cleanTempDirs, MANAGER, setup, type Fixture } from "./fixtures";
 
 const fixtures: Fixture[] = [];
@@ -104,6 +105,31 @@ describe("the payload", () => {
 });
 
 describe("immediate success", () => {
+  it("creates distinct notices for a separated failure and current alert in one tick", async () => {
+    const f = await make();
+    archive(f);
+    f.output("ALERT ready EXA-1 current", 1);
+    checksStore(f.db).stage(f.tracker.id, { reportId: "report_example", project: BB_PROJECT, exit: 2, tick: "old_tick", body: "failure diagnostic\nALERT ready EXA-1 current\n", snapshot: null });
+    await f.tick();
+    expect(f.control.hub.calls).toHaveLength(2);
+    expect(new Set(f.control.hub.calls.map((call) => call.tickId)).size).toBe(2);
+    expect(f.control.hub.items.size).toBe(2);
+    expect([...f.control.hub.items.values()].map((item) => item.markdown)).toEqual([expect.stringContaining("failure diagnostic"), expect.stringContaining("current")]);
+  });
+  it("replays a separated alert under its original distinct key after a lost reply", async () => {
+    const f = await make();
+    archive(f);
+    f.output("ALERT ready EXA-1 current", 1);
+    checksStore(f.db).stage(f.tracker.id, { reportId: "report_example", project: BB_PROJECT, exit: 2, tick: "old_tick", body: "failure diagnostic\nALERT ready EXA-1 current\n", snapshot: null });
+    f.control.hub.after = (reply) => { if (reply.id === "ans_example2") throw new Error("lost reply"); return reply; };
+    await f.tick();
+    const key = f.control.hub.calls[1]!.tickId;
+    f.control.hub.after = undefined;
+    await f.tick();
+    expect(f.control.hub.calls[2]!.tickId).toBe(key);
+    expect(f.control.hub.items.size).toBe(2);
+    expect(f.status().pending).toBeNull();
+  });
   it.each(["unset", "archived", "failed"] as const)("delivers as a notice once with the manager %s, without a Work Board push", async (mode) => {
     const f = await make({ snapshots: true });
     f.output("FAILED check: EXA-1 script crashed", 2, '{"c":1}');
@@ -142,6 +168,213 @@ describe("immediate success", () => {
 });
 
 describe("crash and lost reply", () => {
+  it("clears Retry at notice call start and retains unknown evidence until a receipt", async () => {
+    const f = await make();
+    archive(f);
+    f.output("ALERT ready EXA-1 current", 1);
+    f.control.hub.after = () => { throw new Error("lost reply"); };
+    await f.tick(); await f.tick();
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    let release!: () => void;
+    const gate = new Promise<void>((resolve) => { release = resolve; });
+    f.control.hub.after = async (reply) => { await gate; return reply; };
+    const before = f.control.hub.calls.length;
+    const running = f.tick();
+    try {
+      await vi.waitFor(() => expect(f.control.hub.calls.length).toBe(before + 1));
+      expect(f.state().retryReportId).toBeUndefined();
+      expect(rows(f.db)).toMatchObject([{ outcome: "unknown" }, { outcome: "sending" }]);
+    } finally { release(); await running; }
+    expect(rows(f.db)).toMatchObject([{ outcome: "superseded" }, { outcome: "accepted" }]);
+  });
+  it("keeps earlier unknown notice evidence after an Agent Hub Retry is rejected with 404", async () => {
+    const f = await make();
+    archive(f);
+    f.output("ALERT ready EXA-1 current", 1);
+    f.control.hub.after = () => { throw new Error("lost reply"); };
+    await f.tick();
+    await f.tick();
+    expect(rows(f.db)[0]).toMatchObject({ outcome: "unknown" });
+    const reportId = f.status().pending!.reportId;
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    f.control.hub.after = undefined;
+    f.control.hub.before = () => { throw coded("unknown_method", 404); };
+    await f.tick();
+    expect(rows(f.db)).toMatchObject([{ outcome: "unknown" }, { outcome: "unavailable" }]);
+    expect(f.state().retryReportId).toBeUndefined();
+    expect(f.status().pending?.reportId).toBe(reportId);
+    f.output("", 0);
+    const next = await restart(f);
+    await next.tick();
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await expect(next.rpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
+    f.control.hub.before = undefined;
+    f.output("FAILED check: EXA-2 independent", 2); await next.tick();
+    expect(f.control.hub.calls.at(-1)!.markdown).toContain("independent");
+  });
+  it("does not replay a notice addressed to a different manager than the observation", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await stagePending(f);
+    const staged = f.status().pending!;
+    f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
+      .run("att_other", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, "thr_other", new Date().toISOString());
+    recover(f);
+    await f.tick();
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(f.status().awaitingRetry).toBe(true);
+  });
+  it("keeps Waive actionable after a definite retry rejection and restart", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await unknownReport(f);
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    f.control.hub.enabled = false;
+    f.threads.sendMode = "throw";
+    f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
+    await f.tick();
+    f.output("", 0);
+    const next = await restart(f);
+    await next.tick();
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await expect(next.rpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
+    f.threads.sendMode = "queue"; f.threads.sendError = undefined;
+    f.output("FAILED check: EXA-2 independent", 2); await next.tick();
+    expect(f.threads.lastBody).toContain("independent");
+  });
+  it("withholds a pre-call notice after restart when its staged alert is absent", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 stale", 1);
+    await stagePending(f);
+    const staged = f.status().pending!;
+    f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
+      .run("att_example", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, MANAGER, new Date().toISOString());
+    f.output("", 0);
+    const next = await restart(f);
+    await next.tick();
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(rows(next.db)).toMatchObject([{ outcome: "unknown" }]);
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await expect(next.rpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
+  });
+
+  it.each([true, false])("settles a reappearance only when the old notice is newly created (created=%s)", async (created) => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 stale", 1);
+    await stagePending(f);
+    const staged = f.status().pending!;
+    f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
+      .run("att_example", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, MANAGER, new Date().toISOString());
+    if (!created) f.control.hub.items.set(`work-board:${staged.tickId}`, { id: "ans_example1" });
+    f.output("", 0);
+    const next = await restart(f);
+    await next.tick();
+    f.output("ALERT ready EXA-1 stale", 1);
+    await next.tick();
+    expect(f.control.hub.calls.length).toBe(created ? 1 : 2);
+    expect(f.control.hub.items.size).toBe(created ? 1 : 2);
+    expect(next.service.status(f.tracker.id).pending).toBeNull();
+  });
+
+  it("does not settle a reappearance from another checks configuration", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await stagePending(f);
+    const staged = f.status().pending!;
+    f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
+      .run("att_example", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, MANAGER, new Date().toISOString());
+    f.repo.git("branch", "other");
+    f.service.setField(f.tracker.id, "branch", "other");
+    await f.tick();
+    expect(f.control.hub.calls).toHaveLength(0);
+    f.service.setField(f.tracker.id, "branch", "main");
+    await f.tick();
+    expect(f.control.hub.calls).toHaveLength(1);
+    expect(f.status().alerts.filter((episode) => episode.state === "pending")).toHaveLength(1);
+  });
+
+  it("retains a stale Retry through restart and Waive releases an independent failure", async () => {
+    const f = await make({ snapshots: true });
+    f.output("ALERT ready EXA-1 stale", 1, '{"candidate":1}');
+    await stagePending(f);
+    const staged = f.status().pending!;
+    f.db.prepare("INSERT INTO checks_notice_attempts (attempt_id, tracker_id, report_id, tick_id, bb_project_id, manager_thread_id, started_at, outcome) VALUES (?, ?, ?, ?, ?, ?, ?, 'sending')")
+      .run("att_example", f.tracker.id, staged.reportId, staged.tickId, BB_PROJECT, MANAGER, new Date().toISOString());
+    f.output("", 0);
+    await f.tick();
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    await f.tick();
+    const next = await restart(f);
+    await next.tick();
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(next.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null });
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await next.rpc("waiveChecksReport", { projectId: f.tracker.id });
+    f.output("FAILED check: EXA-2 independent", 2);
+    await next.tick();
+    expect(f.control.hub.calls).toHaveLength(1);
+    expect(f.control.hub.calls[0]!.markdown).toContain("independent");
+  });
+
+  it("retains a manager Retry through stale observations and restart until Waive", async () => {
+    const f = await make({ snapshots: true });
+    f.output("ALERT ready EXA-1 stale", 1, '{"candidate":1}');
+    await unknownReport(f);
+    const sends = f.threads.sends;
+    f.output("", 0);
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    await f.tick();
+    const next = await restart(f);
+    await next.tick();
+    expect(f.threads.sends).toBe(sends);
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(next.db.prepare("SELECT committed FROM checks_delivery").get()).toEqual({ committed: null });
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await next.rpc("waiveChecksReport", { projectId: f.tracker.id });
+    f.output("FAILED check: EXA-2 independent", 2);
+    await next.tick();
+    expect(f.threads.sends).toBe(sends + 1);
+    expect(f.threads.lastBody).toContain("independent");
+  });
+
+  it("keeps Retry and Waive after a queue read failure before a retry write", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 old", 1);
+    await unknownReport(f);
+    const reportId = f.status().pending!.reportId;
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    f.threads.queueFail = true; f.control.hub.enabled = false;
+    await f.tick();
+    f.output("", 0);
+    const next = await restart(f);
+    await next.tick();
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    expect(JSON.parse((next.db.prepare("SELECT value FROM checks_state WHERE tracker_id=?").get(f.tracker.id) as { value: string }).value).retryReportId).toBe(reportId);
+    await expect(next.rpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
+    f.threads.queueFail = false;
+    f.output("FAILED check: EXA-2 independent", 2); await next.tick();
+    expect(f.threads.lastBody).toContain("independent");
+  });
+
+  it("does not replay a lost Agent Hub reply when Retry finds the alert absent", async () => {
+    const f = await make();
+    archive(f);
+    f.output("ALERT ready EXA-1 old", 1);
+    f.control.hub.after = () => { throw new Error("lost reply"); };
+    await f.tick();
+    expect(f.control.hub.calls).toHaveLength(1);
+    f.control.hub.after = undefined;
+    f.output("", 0); await f.tick();
+    expect(rows(f.db)).toMatchObject([{ outcome: "unknown" }]);
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    await f.tick();
+    const next = await restart(f);
+    await next.tick();
+    expect(f.control.hub.calls).toHaveLength(1);
+    expect(next.service.status(f.tracker.id).awaitingRetry).toBe(true);
+    await next.rpc("waiveChecksReport", { projectId: f.tracker.id });
+  });
+
   it("writes the row before the call: a stopped runner is replayed by a new one with zero manager sends", async () => {
     const f = await make();
     archive(f);
@@ -319,7 +552,7 @@ describe("replays that prove nothing", () => {
     expect(ticks(next.db).reduce((sum, t) => sum + t.delivery_unknown, 0)).toBe(1);
 
     await expect(next.rpc("retryChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
-    expect(rows(next.db)).toMatchObject([{ outcome: "superseded" }]);
+    expect(rows(next.db)).toMatchObject([{ outcome: "unknown" }]); // Retry remains an intent until transport starts
     await next.tick();
     expect(f.threads.sends).toBe(1);
     expect(f.threads.text(f.threads.rows[0]!)).toContain("Check failed");

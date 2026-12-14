@@ -4,6 +4,7 @@ import { QUEUED_NOTICE_SEPARATOR } from "../steer";
 import { checksTuning } from "./service";
 import { cleanTempDirs, MANAGER, setup, type Fixture } from "./fixtures";
 
+
 vi.setConfig({ testTimeout: 120_000, hookTimeout: 120_000 }); // real git and shell processes: a loaded machine needs more than the default
 
 const fixtures: Fixture[] = [];
@@ -20,6 +21,77 @@ const land = (f: Fixture, attempt: Record<string, unknown>, thread = attempt.man
 const unknownSend = (f: Fixture) => { f.threads.sendMode = "throw"; f.threads.sendError = undefined; };
 
 describe("receipts", () => {
+  it("leaves a queued mixed row alone after the alert disappears and an external edit", async () => {
+    const f = await make();
+    f.threads.addRow(MANAGER, "urgent existing content");
+    f.output("ALERT ready EXA-1 current", 1); await f.tick();
+    const row = f.threads.rows[0]!;
+    row.content[0]!.text += "\nexternal edit";
+    const saved = f.threads.text(row), updates = f.threads.updates, sends = f.threads.sends;
+    f.output("", 0); await f.tick();
+    expect(f.threads.text(row)).toBe(saved);
+    expect(f.threads.updates).toBe(updates);
+    expect(f.threads.sends).toBe(sends);
+    expect(f.threads.deletes).toBe(0);
+  });
+  it("does not write or fall back when the manager changes during delivery lookup", async () => {
+    const f = await make();
+    f.control.hub.enabled = true;
+    f.output("ALERT ready EXA-1 current", 1);
+    let release!: () => void;
+    f.threads.getGateOnce = new Promise<void>((resolve) => { release = resolve; });
+    const running = f.tick();
+    await vi.waitFor(() => expect(f.threads.getGateOnce).toBeUndefined());
+    f.setManager("thr_changed");
+    release();
+    await running;
+    expect(f.threads.sends).toBe(0);
+    expect(f.threads.updates).toBe(0);
+    expect(f.control.hub.calls).toHaveLength(0);
+  });
+  it("does not write or fall back when checks configuration changes during the queue read", async () => {
+    const f = await make();
+    f.control.hub.enabled = true;
+    f.output("ALERT ready EXA-1 current", 1);
+    let release!: () => void;
+    f.threads.listGateOnce = new Promise<void>((resolve) => { release = resolve; });
+    const running = f.tick();
+    await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+    f.service.setField(f.tracker.id, "branch", "changed");
+    release();
+    await running;
+    expect(f.threads.sends).toBe(0);
+    expect(f.threads.updates).toBe(0);
+    expect(f.control.hub.calls).toHaveLength(0);
+  });
+  it("does not write when the linked project's remote changes during the queue read", async () => {
+    const f = await make();
+    f.control.hub.enabled = true;
+    f.output("ALERT ready EXA-1 current", 1);
+    let release!: () => void;
+    f.threads.listGateOnce = new Promise<void>((resolve) => { release = resolve; });
+    const running = f.tick();
+    await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+    f.control.remote = "file:///different";
+    release();
+    await running;
+    expect(f.threads.sends).toBe(0);
+    expect(f.threads.updates).toBe(0);
+    expect(f.control.hub.calls).toHaveLength(0);
+  });
+  it("does not retry or fall back after a queue conflict invalidates the manager", async () => {
+    const f = await make();
+    f.control.hub.enabled = true;
+    f.threads.addRow(MANAGER, "existing");
+    f.threads.updateRejection = Object.assign(new Error("changed"), { status: 409 });
+    f.threads.onUpdate = () => f.setManager("thr_changed");
+    f.output("ALERT ready EXA-1 current", 1);
+    await f.tick();
+    expect(f.threads.updates).toBe(1);
+    expect(f.threads.sends).toBe(0);
+    expect(f.control.hub.calls).toHaveLength(0);
+    expect(f.threads.text(f.threads.rows[0]!)).toBe("existing");
+  });
   it("confirms a send to an idle thread inline, with the accepted-input event as evidence", async () => {
     const f = await make();
     f.threads.sendMode = "inline";
@@ -71,6 +143,18 @@ describe("receipts", () => {
 });
 
 describe("definite failure and uncertainty", () => {
+  it("retires an unsent alert verified absent before a later retry", async () => {
+    const f = await make();
+    f.threads.sendMode = "throw";
+    f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
+    f.output("ALERT ready EXA-1 old", 1); await f.tick();
+    const sends = f.threads.sends;
+    expect(f.status().pending).not.toBeNull();
+    f.threads.sendMode = "queue";
+    f.output("", 0); await f.tick();
+    expect(f.threads.sends).toBe(sends);
+    expect(f.status().pending).toBeNull();
+  });
   it("returns a definite 403 to pending, pushes, and retries the current manager on the next tick", async () => {
     const f = await make();
     f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
@@ -278,6 +362,77 @@ describe("retry", () => {
     f.threads.sendMode = "queue";
   };
 
+  it("does not send to a manager different from the one in the current observation", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await unknownReport(f);
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    let releaseList!: () => void, releaseGet!: () => void;
+    const list = new Promise<void>((resolve) => { releaseList = resolve; });
+    const get = new Promise<void>((resolve) => { releaseGet = resolve; });
+    f.control.onProject = () => { f.control.onProject = undefined; f.threads.listGateOnce = list; };
+    const sends = f.threads.sends;
+    const running = f.tick();
+    try {
+      await vi.waitFor(() => expect(f.threads.listGateOnce).toBe(list));
+      await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+      f.setManager("thr_other"); f.threads.getGateOnce = get; releaseList();
+      await vi.waitFor(() => expect(f.threads.getGateOnce).toBeUndefined());
+      f.setManager(MANAGER); releaseGet();
+      await running;
+      expect(f.threads.sends).toBe(sends);
+      expect(f.control.hub.calls).toHaveLength(0);
+    } finally { releaseList(); releaseGet(); await running; }
+  });
+
+  it("consumes retry intent durably before a transport write can complete", async () => {
+    const f = await make();
+    await unknownReport(f);
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    let release!: () => void;
+    f.threads.sendGate = new Promise<void>((resolve) => { release = resolve; });
+    const sends = f.threads.sends;
+    const running = f.tick();
+    try {
+      await vi.waitFor(() => expect(f.threads.sends).toBe(sends + 1));
+      expect(f.state().retryReportId).toBeUndefined();
+      expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+      expect(f.attempts()[1]).toMatchObject({ outcome: "sending" });
+    } finally { release(); await running; }
+  });
+
+  it("retains retry intent and unknown evidence when a queue conflict invalidates the guard", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await unknownReport(f);
+    f.threads.addRow(MANAGER, "existing");
+    f.threads.updateRejection = Object.assign(new Error("changed"), { status: 409 });
+    f.threads.onUpdate = () => f.setManager("thr_changed");
+    const reportId = f.status().pending!.reportId;
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    await f.tick();
+    expect(f.state().retryReportId).toBe(reportId);
+    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(f.status().awaitingRetry).toBe(true);
+    expect(f.threads.text(f.threads.rows[0]!)).toBe("existing");
+  });
+
+  it("retains Retry after a rejected queue update followed by an unreadable queue", async () => {
+    const f = await make();
+    f.output("ALERT ready EXA-1 current", 1);
+    await unknownReport(f);
+    f.threads.addRow(MANAGER, "existing");
+    f.threads.updateRejection = Object.assign(new Error("changed"), { status: 409 });
+    f.threads.onUpdate = () => { f.threads.queueFail = true; };
+    const reportId = f.status().pending!.reportId;
+    await f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id });
+    await f.tick();
+    expect(f.state().retryReportId).toBe(reportId);
+    expect(f.attempts()[0]).toMatchObject({ outcome: "unknown" });
+    expect(f.status().awaitingRetry).toBe(true);
+    expect(f.threads.text(f.threads.rows[0]!)).toBe("existing");
+  });
+
   it("sends the exact pending bytes once after Retry, and the superseded attempt's late receipt is then a no-op", async () => {
     const f = await make();
     await unknownReport(f);
@@ -287,7 +442,7 @@ describe("retry", () => {
     await expect(f.harness.callRpc("retryChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
     // An explicit command keeps the wide channel and never uses the settings-only one.
     expect(f.harness.realtimeSignals.slice(mark).map((signal: { channel: string }) => signal.channel)).toEqual(["projects:changed"]);
-    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "superseded" });
+    expect(f.pendingAttempts()[0]).toMatchObject({ outcome: "unknown" }); // the intent does not consume evidence before a write
     await f.tick();
     expect(accepted(f)).toMatchObject([{ report_id: staged.reportId, outcome: "queued" }]);
     expect(f.threads.text(f.threads.rows[0]!)).toContain(staged.reportId);

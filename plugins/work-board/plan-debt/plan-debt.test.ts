@@ -500,12 +500,6 @@ describe("reminder delivery", () => {
     expect(f.threads.sends).toBe(1);
   });
 
-  it("accepts a guard only on a fresh send, so a guard never has a queue update between it and the send", () => {
-    const f = setupDebt();
-    // @ts-expect-error a guard without `fresh` could be overtaken by an append.
-    void deliverWithReceipt(f.bb, "thr_x", "text", "<!-- m -->", { guard: () => true }).catch(() => undefined);
-  });
-
   it("sends a decision reminder as its own queued message, leaving the answer's intact", async () => {
     const f = setupDebt();
     f.threads.sendMode = "queue";

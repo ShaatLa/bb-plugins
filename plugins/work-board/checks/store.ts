@@ -7,7 +7,7 @@ type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 export interface Receipt { mode: "inline" | "queued" | "appended" | "notice"; id: string }
 /** A failure episode: opened by the first failed run, closed by the next run that exits 0 or 1. */
 export interface OwedFailure { id: string; at: number; exit: number; body: string; closed?: boolean; report?: string }
-export interface AlertEpisode { key: string; at: number; state: "pending" | "staged" | "sent" | "unknown" | "waived"; report?: string }
+export interface AlertEpisode { key: string; at: number; state: "pending" | "staged" | "sent" | "unknown" | "waived"; report?: string; context?: string }
 interface Baseline { fingerprint: string; manager?: string }
 
 /** The status of one tracker's runner. JSON in one row; every writer runs under the tracker's single-flight tick. */
@@ -21,8 +21,11 @@ export interface State {
   findings?: { at: number; exit: number; body: string };
   /** The alert keys (`<kind> <text>`) the last run printed: a key that is new in the next run opens an episode in the outbox. */
   alertKeys?: string[];
+  alertContext?: string;
   /** The durable alert outbox: one episode per new key, kept until it is sent, unknown or waived, even if its key disappears from later runs. */
   alertOutbox?: AlertEpisode[];
+  /** Explicit retry remains pending until transport starts or the report is settled. */
+  retryReportId?: string;
   /** The open failure episode: its id, start, latest diagnostics and the manager it was reported to (none while unreported). Closed by a run that exits 0 or 1. */
   currentFailure?: { id: string; at: number; body: string; manager?: string };
   /** Failure episodes the manager has not been told of, each with its own diagnostics; they stay when the episode closes and go out, with the pending alerts, in the next report the single slot takes. */
@@ -176,8 +179,8 @@ export function checksStore(db: Database) {
       return db.prepare(`UPDATE checks_notice_attempts SET ${assignments} WHERE attempt_id = ? AND outcome IN (${marks})`).run(...values, attemptId, ...from).changes > 0;
     },
     /** Every open notice row of the report is closed: the report is delivered, or the owner chose Retry. */
-    supersedeOpenNotices(trackerId: string, reportId: string) {
-      db.prepare("UPDATE checks_notice_attempts SET outcome = 'superseded' WHERE tracker_id = ? AND report_id = ? AND outcome IN ('sending', 'unknown')").run(trackerId, reportId);
+    supersedeOpenNotices(trackerId: string, reportId: string, exceptAttemptId = "") {
+      db.prepare("UPDATE checks_notice_attempts SET outcome = 'superseded' WHERE tracker_id = ? AND report_id = ? AND attempt_id <> ? AND outcome IN ('sending', 'unknown')").run(trackerId, reportId, exceptAttemptId);
     },
     /** Drops the stored state of a tracker: used by the owner's reset. */
     reset(trackerId: string) {

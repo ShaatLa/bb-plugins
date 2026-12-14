@@ -278,6 +278,8 @@ describe("unreadable roots and the inventory", () => {
 
   it("reads state without the field as zero and drops it on reset", async () => {
     const f = await make();
+    // Test temporary directories can be inside the checkout; stop Git discovering that enclosing repository.
+    vi.stubEnv("GIT_CEILING_DIRECTORIES", process.env.TMPDIR ?? "/tmp");
     f.worktrees.scan.sources = [{ hostId: host, path: plainDirectory() }];
     await f.tick();
     expect(failures(f)).toHaveLength(1);

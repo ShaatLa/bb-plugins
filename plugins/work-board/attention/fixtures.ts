@@ -49,6 +49,7 @@ export function createFakeThreads() {
     updateLost: false,
     /** An explicit rejection: the write never happens. */
     updateRejection: undefined as Fault | undefined,
+    onUpdate: undefined as (() => void) | undefined,
     /** With a lost update: the row dispatches (and leaves the queue) before the caller re-reads it. */
     dispatchAfterUpdate: false,
     /** The row left the queue without our text and the update failed with no status. */
@@ -95,6 +96,7 @@ export function createFakeThreads() {
         },
         update: async ({ queuedMessageId, input, expectedUpdatedAt }: { queuedMessageId: string; input: { text: string }[]; expectedUpdatedAt: string }) => {
           state.updates++;
+          state.onUpdate?.();
           if (state.updateRejection) throw state.updateRejection;
           const row = state.rows.find((candidate) => candidate.id === queuedMessageId);
           if (state.dropRowOnUpdate && row) { state.rows.splice(state.rows.indexOf(row), 1); throw fault("socket closed"); }

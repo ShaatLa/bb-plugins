@@ -94,11 +94,12 @@ it("saves the changed fields when focus leaves a field, with no Apply, lets the 
     const refresh = () => fireEvent.click(within(section).getByRole("switch", { name: "Snapshots" }));
     refresh();
     fireEvent.click(within(await within(section).findByTestId("checks-retry")).getByRole("button", { name: "Retry" }));
-    await waitFor(() => expect(checksService(bb).status(project.id).pending?.attempts.map((a) => a.outcome)).toEqual(["superseded"]));
+    await waitFor(() => expect(JSON.parse((db.prepare("SELECT value FROM checks_state WHERE tracker_id=?").get(project.id) as { value: string }).value).retryReportId).toBe("rpt"));
+    expect(checksService(bb).status(project.id).pending?.attempts.map((a) => a.outcome)).toEqual(["unknown"]);
     db.prepare("DELETE FROM checks_delivery").run();
     db.prepare("INSERT INTO checks_delivery(tracker_id, committed, committed_project) VALUES (?, x'7b7d', 'proj_old')").run(project.id);
-    await waitFor(() => expect(within(section).queryByTestId("checks-retry")).toBeNull());
     refresh();
+    await waitFor(() => expect(within(section).queryByTestId("checks-retry")).toBeNull());
     const mismatch = await within(section).findByTestId("checks-mismatch");
     expect(mismatch.textContent).toMatch(/proj_old.*reset/i);
     fireEvent.click(within(mismatch).getByRole("button", { name: "Reset state" }));

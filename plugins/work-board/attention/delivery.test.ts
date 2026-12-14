@@ -254,6 +254,29 @@ describe("deliverWithReceipt", () => {
   const marker = "<!-- work-board-attention:helper -->";
   const seed = async () => { const f = await live(); f.threads.addRow(MANAGER, "earlier notice"); return f; };
 
+  it("checks a batching guard again after the queue read", async () => {
+    const f = await seed();
+    let release!: () => void;
+    f.threads.listGateOnce = new Promise<void>((resolve) => { release = resolve; });
+    let valid = true;
+    const pending = deliverWithReceipt(f.bb, MANAGER, "text", marker, { guard: () => valid, distinctSkip: true });
+    await vi.waitFor(() => expect(f.threads.listGateOnce).toBeUndefined());
+    valid = false; release();
+    expect(await pending).toMatchObject({ outcome: "failed", skipped: true });
+    expect(f.threads.updates).toBe(0);
+    expect(f.threads.sends).toBe(0);
+  });
+
+  it("rechecks the guard after a rejected queue precondition", async () => {
+    const f = await seed();
+    let valid = true;
+    f.threads.updateRejection = Object.assign(new Error("changed"), { status: 409 });
+    f.threads.onUpdate = () => { valid = false; };
+    expect(await deliverWithReceipt(f.bb, MANAGER, "text", marker, { guard: () => valid, distinctSkip: true })).toMatchObject({ outcome: "failed", skipped: true });
+    expect(f.threads.updates).toBe(1);
+    expect(f.threads.sends).toBe(0);
+  });
+
   it("resolves a lost update response with the row still queued to appended without a second write", async () => {
     const f = await seed();
     f.threads.updateLost = true;

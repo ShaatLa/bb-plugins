@@ -330,7 +330,7 @@ export type Receipt =
   | { outcome: "unknown"; error: string }
   /** Definitely not delivered: an explicit rejection, so a later pass may send again. */
   /** `terminal` marks a failure no later pass can change: the session's own environment is gone. */
-  | { outcome: "failed"; error: string; status?: number; terminal?: "session_environment_gone" };
+  | { outcome: "failed"; error: string; status?: number; terminal?: "session_environment_gone"; skipped?: true; prewrite?: true };
 
 /** How long an inline send waits for its accepted-input event before it stays `sending`; tests shorten it. */
 export const receiptPolling = { tries: 3, delayMs: 300 };
@@ -533,18 +533,21 @@ export async function findAttentionMarker(bb: BbPluginApi, threadId: string, mar
 type AppendResult = { kind: "none" } | { kind: "done"; receipt: Receipt };
 
 // Like appendToQueuedNotice, but a failed update is judged by re-reading the row, never by guessing.
-async function appendMarked(bb: BbPluginApi, threadId: string, text: string, marker: string): Promise<AppendResult> {
+async function appendMarked(bb: BbPluginApi, threadId: string, text: string, marker: string, guard?: () => boolean, verify?: () => Promise<boolean>, onWrite?: () => void): Promise<AppendResult> {
   for (let attempt = 0; attempt < 2; attempt++) {
     let last: QueueRow | undefined;
     try {
       last = (await bb.sdk.threads.queuedMessages.list({ threadId, signal: AbortSignal.timeout(historyLimits.readTimeoutMs) })).at(-1);
     } catch (error) {
       // Nothing has been written yet, so a failed or timed-out read is a definite failure: the batch is retried later, not sent blind.
-      return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}` } };
+      return { kind: "done", receipt: { outcome: "failed", error: `Queue unreadable: ${errorMessage(error)}`, ...(onWrite ? { prewrite: true as const } : {}) } };
     }
     const part = last?.content.length === 1 ? last.content[0] : undefined;
     if (!last || !part || part.type !== "text" || isExecutorReminderText(part.text) || part.text.includes("<!-- work-board-pause-expiry:") || last.originPluginId !== bb.pluginId || (last.state !== "queued" && last.state !== "waiting") || !last.editable) return { kind: "none" };
+    if (verify && !(await verify())) return { kind: "done", receipt: SKIPPED };
+    if (guard && !guard()) return { kind: "done", receipt: SKIPPED };
     try {
+      onWrite?.();
       await bb.sdk.threads.queuedMessages.update({ threadId, queuedMessageId: last.id, expectedUpdatedAt: last.updatedAt, input: [{ ...part, text: part.text + QUEUED_NOTICE_SEPARATOR + text }] });
       return { kind: "done", receipt: { outcome: "appended", queuedMessageId: last.id } };
     } catch (error) {
@@ -570,11 +573,12 @@ async function appendMarked(bb: BbPluginApi, threadId: string, text: string, mar
 
 /**
  * `fresh` never merges into a queued notice: the message is its own queue row, so it stays apart from what is already queued.
- * `guard` is read inside the per-thread serialization, right before the send, and false abandons the delivery as `failed`. It is allowed
- * only with `fresh`: a merge into a queued row awaits a queue read first, so a guard could not cover its update.
+ * `guard` is read under the per-thread lock after each queue read and before each write. `distinctSkip` distinguishes a
+ * definitely unwritten guard skip from a transport failure while preserving older callers' receipt behavior.
  */
-export type DeliverOptions = { fresh?: boolean; guard?: undefined } | { fresh: true; guard: () => boolean };
+export type DeliverOptions = { fresh?: boolean; guard?: () => boolean; verify?: () => Promise<boolean>; onWrite?: () => void; distinctSkip?: boolean };
 const STALE: Receipt = { outcome: "failed", error: "The message is no longer due; nothing was sent" };
+const SKIPPED: Receipt = { ...STALE, skipped: true };
 
 /**
  * Deliver `text` carrying `marker` and report what is provable: `appended` (merged into our queued notice, with its row id),
@@ -584,16 +588,20 @@ const STALE: Receipt = { outcome: "failed", error: "The message is no longer due
 export function deliverWithReceipt(bb: BbPluginApi, threadId: string, text: string, marker: string, options: DeliverOptions = {}): Promise<Receipt> {
   const body = `${text}\n\n${marker}`;
   return serialPerThread(threadId, async (): Promise<Receipt> => {
-    if (options.guard && !options.guard()) return STALE;
+    const skipped = () => options.distinctSkip ? SKIPPED : STALE;
+    if (options.guard && !options.guard()) return skipped();
     try { await assertSessionDeliverable(bb, threadId); } catch (error) {
       if (error instanceof SessionEnvironmentGoneError) return { outcome: "failed", error: error.message, terminal: "session_environment_gone" };
       throw error;
     }
     // The check awaited the host: the guard is read again before any append or send.
-    if (options.guard && !options.guard()) return STALE;
-    const appended = options.fresh ? ({ kind: "none" } as AppendResult) : await appendMarked(bb, threadId, body, marker);
-    if (appended.kind === "done") return appended.receipt;
+    if (options.guard && !options.guard()) return skipped();
+    const appended = options.fresh ? ({ kind: "none" } as AppendResult) : await appendMarked(bb, threadId, body, marker, options.guard, options.verify, options.onWrite);
+    if (appended.kind === "done") return appended.receipt.outcome === "failed" && appended.receipt.skipped ? skipped() : appended.receipt;
+    if (options.verify && !(await options.verify())) return skipped();
+    if (options.guard && !options.guard()) return skipped();
     try {
+      options.onWrite?.();
       const sent = await bb.sdk.threads.send({ threadId, originPluginId: bb.pluginId, input: [{ type: "text", text: withPluginHeader(bb.pluginId, body), mentions: [] }], mode: "queue-if-active" });
       if (sent.delivery === "queued") return { outcome: "queued", queuedMessageId: sent.queuedMessage.id };
       for (let attempt = 0; attempt < receiptPolling.tries; attempt++) {

@@ -15,6 +15,14 @@ afterEach(async () => { await Promise.all(fixtures.splice(0).map((f) => f.dispos
 const reports = (f: Fixture) => f.threads.rows.map((row) => f.threads.text(row));
 
 describe("the manager hears only about a failed check run, once per episode", () => {
+  it("delivers an unattempted mixed report's failure while its alert is unverified", async () => {
+    const f = await make();
+    checksStore(f.db).stage(f.tracker.id, { reportId: randomUUID(), project: BB_PROJECT, exit: 2, tick: randomUUID(), body: "crash\nALERT ready EXA-1 old\n", snapshot: null });
+    f.control.projectFail = true;
+    await f.tick();
+    expect(reports(f)[0]).toContain("crash");
+    expect(reports(f)[0]).not.toContain("EXA-1 old");
+  });
   it("sends nothing for findings (exit 1), and shows them in the status and the CLI", async () => {
     const f = await make();
     f.output("ACTION idle EXA-1\nANSWER EXA-2 owner: yes", 1);
@@ -180,6 +188,22 @@ describe("the manager hears only about a failed check run, once per episode", ()
       return f.attempts()[0]!;
     };
 
+    it.each(["pending", "staged"] as const)("delivers a current legacy %s alert episode without context", async (kind) => {
+      const f = await start();
+      const key = "ready EXA-1 current", report = "report_legacy";
+      const state = { alertKeys: [key], alertOutbox: [{ key, at: 1, state: kind, ...(kind === "staged" ? { report } : {}) }] };
+      checksStore(f.db).save(f.tracker.id, state);
+      if (kind === "staged") {
+        const store = checksStore(f.db);
+        store.stage(f.tracker.id, { reportId: report, project: BB_PROJECT, exit: 1, tick: "legacy_tick", body: `ALERT ${key}\n`, snapshot: null });
+        store.openAttempt({ attempt_id: "att_legacy", tracker_id: f.tracker.id, report_id: report, tick_id: "legacy_tick", bb_project_id: BB_PROJECT, manager_thread_id: "thr_manager", marker: "legacy-marker" });
+        store.advance("att_legacy", ["sending"], "outcome='failed'");
+      }
+      f.output(`ALERT ${key}`, 1); await f.tick();
+      expect(sent(f)).toHaveLength(1);
+      expect(episodes(f)).toEqual([`sent: ${key}`]);
+    });
+
     it("sends one report for a run with one valid ALERT, with its kind, and lists it in the status but not in the findings", async () => {
       const f = await start();
       f.output("ALERT failed EXA-1 lead @thread:thr_example failed: out of memory", 0);
@@ -223,16 +247,43 @@ describe("the manager hears only about a failed check run, once per episode", ()
       const f = await start();
       f.output("ALERT urgent EXA-1 on fire\nALERT ready\nALERT\nALERT ready EXA-2 fine", 0);
       await f.tick();
-      expect(sent(f)).toHaveLength(1);
-      expect(sent(f)[0]).toContain("[EXA-2](/plugins/work-board/work-board/task/EXA-2) fine");
-      expect(sent(f)[0]).not.toContain("on fire");
+      expect(sent(f)).toHaveLength(0);
       const findings = f.service.status(f.tracker.id).findings;
       expect(findings?.body).toContain("ALERT urgent EXA-1 on fire  [unknown alert kind]");
       expect(findings?.body).toContain("ALERT ready  [unknown alert kind]");
-      expect(episodes(f)).toEqual(["sent: ready EXA-2 fine"]);
+      expect(episodes(f)).toEqual([]);
     });
 
-    it("sends a failed run's new alert inside an already reported episode", async () => {
+    it("keeps the previous keys through an unknown observation and opens a new episode only after verified absence", async () => {
+      const f = await start();
+      f.output("ALERT ready EXA-1 current", 1); await f.tick();
+      f.output("ALERT ready EXA-1 current\nALERT bad", 1); await f.tick();
+      f.output("ALERT ready EXA-1 current", 1); await f.tick();
+      expect(f.status().stats.deliveries).toBe(1);
+      f.output("", 0); await f.tick();
+      f.output("ALERT ready EXA-1 current", 1); await f.tick();
+      expect(f.status().stats.deliveries).toBe(2);
+    });
+
+    it("preserves a sent alert baseline from before observation contexts existed", async () => {
+      const f = await start();
+      f.output("ALERT ready EXA-1 current", 1); await f.tick();
+      f.db.prepare("UPDATE checks_state SET value=json_remove(value, '$.alertContext', '$.alertOutbox[0].context') WHERE tracker_id=?").run(f.tracker.id);
+      await f.tick();
+      expect(f.status().stats.deliveries).toBe(1);
+      expect(episodes(f)).toEqual(["sent: ready EXA-1 current"]);
+    });
+
+    it("does not use a previous manager's observation to suppress a new manager's alert", async () => {
+      const f = await start();
+      f.output("ALERT ready EXA-1 current", 1); await f.tick();
+      f.setManager("thr_new");
+      await f.tick();
+      expect(f.status().stats.deliveries).toBe(2);
+      expect(f.status().lastDelivery?.to).toBe("thr_new");
+    });
+
+    it("does not treat a failed run's alert as a definitive observation", async () => {
       const f = await start();
       f.output("error: script crashed", 2);
       await f.tick();
@@ -240,21 +291,19 @@ describe("the manager hears only about a failed check run, once per episode", ()
       expect(sent(f)[0]).toContain("Check failed");
       f.output("ALERT blocker EXA-10 stuck\nerror: script crashed", 2);
       await f.tick();
-      expect(sent(f)).toHaveLength(2);
-      expect(sent(f)[1]).toContain("Repository checks alert");
-      expect(sent(f)[1]).toContain("stuck");
-      expect(sent(f)[1]).not.toContain("script crashed");
+      expect(sent(f)).toHaveLength(1);
+      expect(episodes(f)).toEqual([]);
     });
 
-    it("sends one report with both parts for a run that fails and has a new alert", async () => {
+    it("delivers the failure without treating its alert as verified", async () => {
       const f = await start();
       f.output("ALERT failed EXA-9 lead crashed\nerror: script crashed", 2);
       await f.tick();
       expect(sent(f)).toHaveLength(1);
       expect(sent(f)[0]).toContain("Check failed");
       expect(sent(f)[0]).toContain("script crashed");
-      expect(sent(f)[0]).toMatch(/\*\*Alerts\*\*[\s\S]*`failed`[\s\S]*lead crashed/);
-      expect(episodes(f)).toEqual(["sent: failed EXA-9 lead crashed"]);
+      expect(sent(f)[0]).not.toContain("lead crashed");
+      expect(episodes(f)).toEqual([]);
     });
 
     it("keeps a new alert waiting while the slot holds an unknown report, stages it alone after it resolves, and never merges it in", async () => {
@@ -276,7 +325,7 @@ describe("the manager hears only about a failed check run, once per episode", ()
       expect(episodes(f)).toEqual(["sent: failed EXA-1 first", "sent: failed EXA-2 second"]);
     });
 
-    it("keeps scanning while an unknown report holds the slot: an alert that came and went is sent once after the waive, and the unknown report never again", async () => {
+    it("retires an alert verified absent while an unknown report holds the slot", async () => {
       const f = await make();
       await unknownSlot(f, "ALERT failed EXA-1 first");
       f.output("ALERT failed EXA-1 first\nALERT blocker EXA-2 transient", 0);
@@ -288,17 +337,17 @@ describe("the manager hears only about a failed check run, once per episode", ()
       await f.tick();
       expect(f.threads.sends).toBe(1);
       expect(f.pendingAttempts()).toHaveLength(1);
-      expect(episodes(f)).toEqual(["unknown: failed EXA-1 first", "pending: blocker EXA-2 transient"]);
+      expect(episodes(f)).toEqual(["unknown: failed EXA-1 first", "waived: blocker EXA-2 transient"]);
       await expect(f.harness.callRpc("waiveChecksReport", { projectId: f.tracker.id })).resolves.toEqual({ ok: true });
       await f.tick();
-      expect(f.threads.sends).toBe(2);
-      expect(f.attempts()).toHaveLength(2);
+      expect(f.threads.sends).toBe(1);
+      expect(f.attempts()).toHaveLength(1);
       const texts = f.threads.rows.map((row) => f.threads.text(row)).join("\n");
-      expect(texts).toContain("transient");
+      expect(texts).not.toContain("transient");
       expect(texts).not.toContain("EXA-1 first"); // the unknown report is not sent again
-      expect(episodes(f)).toEqual(["waived: failed EXA-1 first", "sent: blocker EXA-2 transient"]);
+      expect(episodes(f)).toEqual(["waived: failed EXA-1 first", "waived: blocker EXA-2 transient"]);
       await f.tick(); await f.tick();
-      expect(f.threads.sends).toBe(2);
+      expect(f.threads.sends).toBe(1);
     });
 
     it("records a failure that starts while the slot is busy and reports it once after the slot frees", async () => {
@@ -363,16 +412,14 @@ describe("the manager hears only about a failed check run, once per episode", ()
         f.output("crash A", 2); await f.tick();
         expect(count(f, "crash A")).toBe(1);
         f.threads.rows.splice(0); // the manager has read the report: a later message is a new one, not appended to it
-        f.threads.sendMode = "throw"; f.threads.sendError = Object.assign(new Error("forbidden"), { status: 403 });
         f.output("crash A\nALERT failed EXA-1 first", 2);
         await f.tick();
-        expect(f.pendingAttempts().some((attempt) => attempt.outcome === "failed")).toBe(true); // the alert report stays staged: the slot is busy
+        expect(f.pendingAttempts()).toHaveLength(0); // a failed execution does not open an alert episode
         f.output("crash A still", 2); await f.tick();
         expect(f.state().owedFailures ?? []).toEqual([]);
-        f.threads.sendMode = "queue"; f.threads.sendError = undefined;
         await f.tick(); await f.tick();
-        expect(count(f, "ALERT") + count(f, "first")).toBeGreaterThan(0); // the alert report went out
-        expect(count(f, "crash")).toBe(0); // and no second failure report with it: the episode was reported already
+        expect(count(f, "ALERT") + count(f, "first")).toBe(0);
+        expect(count(f, "crash")).toBe(0);
       });
     });
 

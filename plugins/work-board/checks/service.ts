@@ -37,6 +37,7 @@ export const checksMarker = (reportId: string, attemptId: string) => `<!-- work-
 export const checksTuning = { lateSearchMs: LATE_SEARCH_MS, gitTimeoutMs: GIT_TIMEOUT_MS, killGraceMs: KILL_GRACE_MS };
 
 type Outcome = { status: "none" | "cleared" | "blocked"; error?: string };
+type Freshness = { trackerId: string; link: string; manager: string; config: string; context: string; runtimeContext: string; keys: Set<string> };
 const instances = new WeakMap<BbPluginApi, ReturnType<typeof createService>>();
 export function checksService(bb: BbPluginApi): ReturnType<typeof createService> {
   const found = instances.get(bb);
@@ -105,6 +106,31 @@ function createService(bb: BbPluginApi) {
   /** A tick that finds nothing to do (busy, idle, another owner) returns quietly, as it always has. */
   class Skipped extends Error {}
 
+  function proofValid(proof: Freshness | undefined, row: NonNullable<ReturnType<typeof store.delivery>>, manager: string | null): boolean {
+    const keys = splitFindings(row.pending_body ?? "").alerts;
+    if (!keys.length) return true;
+    if (!proof || manager !== proof.manager || tracker(proof.trackerId).link !== proof.link || row.pending_project !== proof.link) return false;
+    const staged = (store.state(proof.trackerId).alertOutbox ?? []).filter((episode) => episode.report === row.report_id && episode.state === "staged");
+    if (staged.some((episode) => episode.context !== undefined && episode.context !== proof.context)) return false;
+    const draft = readDraft(db, proof.trackerId), config = completeConfig(draft), current = store.delivery(proof.trackerId);
+    return draft.enabled && config.ok && JSON.stringify(config.config) === proof.config && configuredManager(db, proof.trackerId) === proof.manager &&
+      current?.report_id === row.report_id && current.pending_tick === row.pending_tick && current.pending_body === row.pending_body && current.pending_exit === row.pending_exit &&
+      (current.pending_snapshot?.equals(row.pending_snapshot ?? Buffer.alloc(0)) ?? row.pending_snapshot === null) && keys.every((key) => proof.keys.has(key));
+  }
+
+  /** Re-read host-owned inputs immediately before a guarded write; a failed read cannot establish freshness. */
+  async function verifyHost(proof: Freshness | undefined, row: NonNullable<ReturnType<typeof store.delivery>>): Promise<boolean> {
+    if (!splitFindings(row.pending_body ?? "").alerts.length) return true;
+    if (!proof) return false;
+    try {
+      const config = completeConfig(readDraft(db, proof.trackerId));
+      if (!config.ok) return false;
+      const remote = config.config.remote ?? (await bb.sdk.projects.get({ projectId: proof.link }))?.gitRemoteUrl;
+      const { bbCli, runtimePath } = await getChecksEnvironment(bb);
+      return JSON.stringify([remote, bbCli, runtimePath]) === proof.runtimeContext;
+    } catch { return false; }
+  }
+
   // ---- delivery -------------------------------------------------------------------------------------------------
 
   // ---- the alert outbox ----------------------------------------------------------------------------------------
@@ -114,6 +140,42 @@ function createService(bb: BbPluginApi) {
   const reportUnknown = (reportId: string | undefined) => !!reportId && (db.prepare<[string, string], { n: number }>("SELECT (SELECT COUNT(*) FROM checks_attempts WHERE report_id = ? AND outcome = 'unknown') + (SELECT COUNT(*) FROM checks_notice_attempts WHERE report_id = ? AND outcome = 'unknown') AS n").get(reportId, reportId)!.n > 0);
   /** Closed episodes are history: the newest few stay for the status. */
   const pruneOutbox = (outbox: AlertEpisode[]) => { const closed = outbox.filter((episode) => episode.state !== "pending" && episode.state !== "staged"); const drop = new Set(closed.slice(0, Math.max(0, closed.length - 20))); return outbox.filter((episode) => !drop.has(episode)); };
+  const consumeRetry = (trackerId: string, reportId: string, state: State, except = "", started = false) => {
+    if (!started && state.retryReportId !== reportId) return;
+    db.transaction(() => {
+      store.supersedeOpen(trackerId, reportId, except);
+      store.supersedeOpenNotices(trackerId, reportId, except);
+      delete state.retryReportId;
+      store.save(trackerId, state);
+    })();
+  };
+  /** Rebuild only a report for which every previous write is known not to have landed. */
+  function rebuildUnsent(trackerId: string, state: State, tickId: string, proof?: Freshness) {
+    const row = store.delivery(trackerId);
+    if (!row?.report_id || !splitFindings(row.pending_body ?? "").alerts.length) return;
+    const uncertain = store.attempts(trackerId, row.report_id).some((a) => ["sending", "unknown", "superseded", "appended", "queued", "inline"].includes(a.outcome)) ||
+      store.notices(trackerId, row.report_id).some((a) => ["sending", "unknown", "superseded", "accepted"].includes(a.outcome));
+    if (uncertain) return;
+    const alerts = splitFindings(row.pending_body ?? "").alerts;
+    const keep = proof ? alerts.filter((key) => proof.keys.has(key) && (state.alertOutbox ?? []).some((episode) => episode.report === row.report_id && episode.key === key && episode.context === proof.context)) : [];
+    if (keep.length === alerts.length) return;
+    const body = (row.pending_body ?? "").split(/\r?\n/).filter((line) => !parseAlert(line)).join("\n").trim();
+    const hasFailure = (row.pending_exit ?? 0) >= 2;
+    const newId = randomUUID();
+    const disabled = !readDraft(db, trackerId).enabled;
+    if (disabled) state.alertKeys = state.alertKeys?.filter((key) => !alerts.includes(key));
+    state.alertOutbox = state.alertOutbox?.map((episode) => {
+      if (episode.report !== row.report_id || episode.state !== "staged") return episode;
+      if (keep.includes(episode.key)) return { ...episode, report: newId };
+      return { ...episode, state: disabled || (proof && episode.context === proof.context && !proof.keys.has(episode.key)) ? "waived" : "pending", report: undefined };
+    });
+    for (const episode of state.owedFailures ?? []) if (episode.report === row.report_id) episode.report = hasFailure ? newId : undefined;
+    db.transaction(() => {
+      db.prepare("UPDATE checks_delivery SET report_id=NULL, pending_project=NULL, pending_exit=NULL, pending_tick=NULL, pending_body=NULL, pending_snapshot=NULL, pending_at=NULL WHERE tracker_id=? AND report_id=?").run(trackerId, row.report_id);
+      if (hasFailure || keep.length) store.stage(trackerId, { reportId: newId, project: row.pending_project!, exit: row.pending_exit ?? 1, tick: tickId, body: `${body ? `${body}\n` : ""}${keep.map((key) => `ALERT ${key}\n`).join("")}`, snapshot: row.pending_snapshot });
+      store.save(trackerId, state);
+    })();
+  }
   /** The accepted report's episodes are sent; the state is a copy that is published only after the commit. */
   const settleEpisodes = (state: State, reportId: string, to: AlertEpisode["state"]) => { state.alertOutbox = state.alertOutbox?.map((episode) => (episode.report === reportId && episode.state === "staged" ? { ...episode, state: to } : episode)); };
 
@@ -152,6 +214,7 @@ function createService(bb: BbPluginApi) {
       const code = row.pending_exit ?? 0;
       const { fingerprint, changes } = reportContents(code, row.pending_body ?? "");
       next = structuredClone(state);
+      delete next.retryReportId;
       settleEpisodes(next, row.report_id, "sent");
       // The baseline belongs to the manager this attempt was sent to, not to whatever the setting says now.
       settleFailures(next, row.report_id, code, fingerprint, attempt.manager_thread_id);
@@ -180,7 +243,7 @@ function createService(bb: BbPluginApi) {
    * The notice route's acceptance, guarded by the report id like `accept`: any valid `{ id, created }` reply counts, since a replay can be the
    * call that creates the item. The baseline belongs to the manager at the first call (none when it was unset), and no Work Board push goes out.
    */
-  function acceptNotice(notice: NoticeRow, reply: NoticeReply, state: State, tickId: string): boolean {
+  function acceptNotice(notice: NoticeRow, reply: NoticeReply, state: State, tickId: string, covered: readonly { key: string; at: number }[] = []): boolean {
     let next: State | undefined;
     const accepted = db.transaction(() => {
       const row = store.delivery(notice.tracker_id);
@@ -190,11 +253,14 @@ function createService(bb: BbPluginApi) {
       }
       if (!store.advanceNotice(notice.attempt_id, ["sending", "unknown"], "outcome='accepted', notice_id=?, accepted_at=?", reply.id, new Date().toISOString())) return false;
       store.supersedeOpen(notice.tracker_id, row.report_id);
+      store.supersedeOpenNotices(notice.tracker_id, row.report_id, notice.attempt_id);
       const code = row.pending_exit ?? 0;
       const { fingerprint, changes } = reportContents(code, row.pending_body ?? "");
       const manager = notice.manager_thread_id ? { manager: notice.manager_thread_id } : {};
       next = structuredClone(state);
+      delete next.retryReportId;
       settleEpisodes(next, row.report_id, "sent");
+      if (reply.created) next.alertOutbox = next.alertOutbox?.map((episode) => episode.state === "pending" && covered.some((entry) => entry.key === episode.key && entry.at === episode.at) ? { ...episode, state: "sent" } : episode);
       settleFailures(next, row.report_id, code, fingerprint, notice.manager_thread_id ?? undefined);
       if (code < 2) next.lastReport = { fingerprint, changes, at: Date.now(), ...manager };
       next.deliveredAt = Date.now(); next.deliveredTickId = row.pending_tick ?? undefined; next.deliveredReportId = row.report_id;
@@ -278,9 +344,21 @@ function createService(bb: BbPluginApi) {
   // ---- notice route ---------------------------------------------------------------------------------------------
 
   /** One call of the receiver for a stored row. Only the first call can prove a refusal; a replay that fails proves nothing. */
-  async function tryNotice(notice: NoticeRow, markdown: string, state: State, tickId: string, first: boolean):
-    Promise<{ kind: "reply"; accepted: boolean } | { kind: "refused" | "unavailable" | "possible"; error: string }> {
+  async function tryNotice(notice: NoticeRow, markdown: string, state: State, tickId: string, first: boolean, proof?: Freshness):
+    Promise<{ kind: "reply"; accepted: boolean } | { kind: "refused" | "unavailable" | "possible" | "skipped"; error: string }> {
     let reply: NoticeReply;
+    const row = store.delivery(notice.tracker_id)!;
+    if (!(await verifyHost(proof, row))) return { kind: "skipped", error: "Repository alert freshness could not be verified." };
+    if (!proofValid(proof, row, notice.manager_thread_id)) return { kind: "skipped", error: "Repository alert freshness could not be verified." };
+    const deliveredKeys = new Set(splitFindings(row.pending_body ?? "").alerts);
+    const covered = (state.alertOutbox ?? []).filter((episode) => episode.state === "pending" && episode.context === proof?.context && deliveredKeys.has(episode.key) && proof?.keys.has(episode.key)).map(({ key, at }) => ({ key, at }));
+    if (first && state.retryReportId === notice.report_id) {
+      // The new call may be refused or lose its reply; neither outcome resolves earlier unknown evidence.
+      const next = structuredClone(state);
+      delete next.retryReportId;
+      store.save(notice.tracker_id, next);
+      publish(true, next, state);
+    }
     try {
       reply = await callNotice(bb, controller.signal, { tickId: notice.tick_id, projectId: notice.bb_project_id, threadId: notice.manager_thread_id, title: noticeTitle(tracker(notice.tracker_id).prefix), markdown });
     } catch (error) {
@@ -289,7 +367,7 @@ function createService(bb: BbPluginApi) {
       if (kind !== "possible") store.advanceNotice(notice.attempt_id, ["sending"], "outcome=?, error=?", kind, errorMessage(error));
       return { kind, error: errorMessage(error) };
     }
-    return { kind: "reply", accepted: acceptNotice(notice, reply, state, tickId) };
+    return { kind: "reply", accepted: acceptNotice(notice, reply, state, tickId, covered) };
   }
 
   /** A replay that proved nothing is a pass; enough of them over enough time end the row as unknown, with one count and one push. */
@@ -302,7 +380,7 @@ function createService(bb: BbPluginApi) {
     const marked = db.transaction(() => {
       if (!store.advanceNotice(notice.attempt_id, ["sending"], "outcome=?, error=?, passes=?, first_error_at=?", exhausted ? "unknown" : "sending", error, passes, firstErrorAt)) return false;
       if (!exhausted) return false;
-      history.deliveryUnknown(notice.tick_id);
+      history.deliveryUnknown(store.delivery(notice.tracker_id)?.pending_tick ?? notice.tick_id);
       next = structuredClone(state); next.deliveryError = NOTICE_UNKNOWN;
       store.save(notice.tracker_id, next);
       return true;
@@ -315,14 +393,14 @@ function createService(bb: BbPluginApi) {
   }
 
   /** Replays a stored row with its original key; the receiver keeps the first body, so only the staged bytes are needed again. */
-  async function replayNotice(notice: NoticeRow, state: State, tickId: string) {
+  async function replayNotice(notice: NoticeRow, state: State, tickId: string, proof?: Freshness) {
     const row = store.delivery(notice.tracker_id)!;
     const payload = choosePayload(formatNotification(row.pending_exit ?? 0, row.pending_body ?? ""), row.pending_body ?? "");
-    return "tooLarge" in payload ? { kind: "possible" as const, error: payload.tooLarge } : tryNotice(notice, payload.markdown, state, tickId, false);
+    return "tooLarge" in payload ? { kind: "possible" as const, error: payload.tooLarge } : tryNotice(notice, payload.markdown, state, tickId, false, proof);
   }
 
   /** Open notice rows of the report: `sending` ones every pass, `unknown` ones as late evidence. */
-  async function settleNotices(trackerId: string, link: string, reportId: string, state: State, tickId: string) {
+  async function settleNotices(trackerId: string, link: string, reportId: string, state: State, tickId: string, proof?: Freshness) {
     const stillPending = () => store.delivery(trackerId)?.report_id === reportId;
     // Read before the replays below, so a row that becomes unknown in this pass is not replayed again in it.
     const late = store.notices(trackerId, reportId, ["unknown"]);
@@ -330,14 +408,29 @@ function createService(bb: BbPluginApi) {
       if (!stillPending()) return;
       const notice = store.notice(listed.attempt_id);
       if (!notice || notice.outcome !== "sending") continue;
-      const result = await replayNotice(notice, state, tickId);
+      const row = store.delivery(trackerId)!;
+      if (!proofValid(proof, row, notice.manager_thread_id)) {
+        const diagnostic = "Notice withheld: repository alert freshness could not be verified. Choose Retry or Waive.";
+        store.advanceNotice(notice.attempt_id, ["sending"], "outcome='unknown', error=?", diagnostic);
+        state.deliveryError = diagnostic;
+        store.save(trackerId, state);
+        continue;
+      }
+      const result = await replayNotice(notice, state, tickId, proof);
+      if (result.kind === "skipped") {
+        store.advanceNotice(notice.attempt_id, ["sending"], "outcome='unknown', error=?", result.error);
+        state.deliveryError = `${result.error} Choose Retry or Waive.`;
+        store.save(trackerId, state);
+      }
       if (result.kind === "possible") await recordPass(notice, result.error, state, link);
     }
     for (const listed of late) {
       if (!stillPending()) return;
+      if (state.retryReportId === reportId) continue;
+      if (!proofValid(proof, store.delivery(trackerId)!, listed.manager_thread_id)) continue;
       if (Date.now() - (lateSearchedAt.get(listed.attempt_id) ?? 0) < checksTuning.lateSearchMs) continue;
       lateSearchedAt.set(listed.attempt_id, Date.now());
-      await replayNotice(listed, state, tickId);
+      await replayNotice(listed, state, tickId, proof);
     }
   }
 
@@ -345,15 +438,19 @@ function createService(bb: BbPluginApi) {
    * The fresh manager attempt failed for certain: the same staged report goes to Agent Hub as a notice, written before the call. Without
    * Agent Hub, after a refusal, or when the report is too large, it stays pending and is pushed.
    */
-  async function fallback(trackerId: string, link: string, state: State, tickId: string, error: unknown, manager: string | null): Promise<Outcome> {
+  async function fallback(trackerId: string, link: string, state: State, tickId: string, error: unknown, manager: string | null, proof?: Freshness): Promise<Outcome> {
     const row = store.delivery(trackerId)!;
     const stagedTick = row.pending_tick ?? tickId;
     // A refusal suppresses the payload (a same-key replay is refused the same way); `unavailable` rows do not, so an upgraded receiver is tried again.
-    if (store.notices(trackerId, row.report_id!).some((notice) => ["sending", "unknown", "accepted", "refused"].includes(notice.outcome))) return deliveryFailed(link, state, stagedTick, error);
+    if (store.notices(trackerId, row.report_id!).some((notice) => ["sending", "accepted", "refused"].includes(notice.outcome) || (notice.outcome === "unknown" && state.retryReportId !== row.report_id))) return deliveryFailed(link, state, stagedTick, error);
     if (!(await agentHubEnabled(bb, controller.signal))) return deliveryFailed(link, state, stagedTick, error);
+    if (!proofValid(proof, row, manager)) return { status: "blocked", error: "Repository alert freshness could not be verified." };
     const payload = choosePayload(formatNotification(row.pending_exit ?? 0, row.pending_body ?? ""), row.pending_body ?? "");
     const attemptId = randomUUID();
-    const base = { attempt_id: attemptId, tracker_id: trackerId, report_id: row.report_id!, tick_id: stagedTick, bb_project_id: link, manager_thread_id: manager };
+    const priorKey = store.notices(trackerId, row.report_id!)[0]?.tick_id;
+    const collision = db.prepare<[string, string], { n: number }>("SELECT COUNT(*) AS n FROM checks_notice_attempts WHERE tick_id=? AND report_id<>?").get(stagedTick, row.report_id!)!.n > 0;
+    const noticeKey = priorKey ?? (collision ? `${stagedTick}:${row.report_id}` : stagedTick);
+    const base = { attempt_id: attemptId, tracker_id: trackerId, report_id: row.report_id!, tick_id: noticeKey, bb_project_id: link, manager_thread_id: manager };
     // The opening state is built on a copy, saved with the row and published after the commit: a failed insert leaves no fallback reason behind.
     const opening = structuredClone(state);
     opening.managerError = String(error); opening.fallbackReason = String(error);
@@ -365,8 +462,16 @@ function createService(bb: BbPluginApi) {
     db.transaction(() => { store.openNotice(base); store.save(trackerId, opening); })();
     publish(true, opening, state);
     const notice = store.notice(attemptId)!;
-    const result = await tryNotice(notice, payload.markdown, state, tickId, true);
+    if (!proofValid(proof, row, manager)) {
+      store.advanceNotice(attemptId, ["sending"], "outcome='unavailable', error=?", "Freshness guard skipped before transport");
+      return { status: "blocked", error: "Repository alert freshness could not be verified." };
+    }
+    const result = await tryNotice(notice, payload.markdown, state, tickId, true, proof);
     if (result.kind === "reply") return result.accepted ? { status: "cleared" } : { status: "blocked" };
+    if (result.kind === "skipped") {
+      store.advanceNotice(attemptId, ["sending"], "outcome='unavailable', error=?", result.error);
+      return { status: "blocked", error: result.error };
+    }
     if (result.kind === "possible") {
       // The first call is not a replay: nothing is counted yet, the next tick's replay starts the bounds.
       store.advanceNotice(notice.attempt_id, ["sending"], "error=?", result.error);
@@ -376,7 +481,7 @@ function createService(bb: BbPluginApi) {
   }
 
   /** A fresh attempt to the current manager: persisted before any transport call, then judged by its receipt. */
-  async function dispatch(trackerId: string, link: string, state: State, tickId: string): Promise<Outcome> {
+  async function dispatch(trackerId: string, link: string, state: State, tickId: string, proof?: Freshness): Promise<Outcome> {
     const row = store.delivery(trackerId)!;
     const manager = configuredManager(db, trackerId);
     try {
@@ -384,22 +489,33 @@ function createService(bb: BbPluginApi) {
       await usableManager(manager);
     } catch (error) {
       if (controller.signal.aborted) throw error;
-      return fallback(trackerId, link, state, tickId, error, manager);
+      return fallback(trackerId, link, state, tickId, error, manager, proof);
     }
     const attemptId = randomUUID();
     store.openAttempt({ attempt_id: attemptId, tracker_id: trackerId, report_id: row.report_id!, tick_id: row.pending_tick ?? tickId, bb_project_id: link, manager_thread_id: manager, marker: checksMarker(row.report_id!, attemptId) });
     const attempt = store.attempt(attemptId)!;
+    let retryStarted = false;
+    const startRetry = () => {
+      if (state.retryReportId !== row.report_id) return;
+      delete state.retryReportId;
+      store.save(trackerId, state);
+      retryStarted = true;
+    };
     let receipt: SteerReceipt;
     try {
-      receipt = await deliverWithReceipt(bb, manager, formatNotification(row.pending_exit ?? 0, row.pending_body ?? ""), attempt.marker);
+      receipt = await deliverWithReceipt(bb, manager, formatNotification(row.pending_exit ?? 0, row.pending_body ?? ""), attempt.marker, { verify: () => verifyHost(proof, row), guard: () => proofValid(proof, row, manager), onWrite: startRetry, distinctSkip: true });
     } catch (error) {
       // An exception after a possible write is never a failure: the marker search decides.
       receipt = { outcome: "unknown", error: errorMessage(error) };
     }
+    const unwritten = receipt.outcome === "failed" && (receipt.skipped || receipt.prewrite);
+    if (unwritten && retryStarted) { state.retryReportId = row.report_id!; store.save(trackerId, state); }
+    if (retryStarted && receipt.outcome !== "failed") consumeRetry(trackerId, row.report_id!, state, attemptId, true);
     if (isConfirmed(receipt)) return accept(attempt, receipt, state, tickId) ? { status: "cleared" } : { status: "blocked" };
     if (receipt.outcome === "failed") {
       store.advance(attemptId, ["sending"], "outcome='failed', error=?", receipt.error);
-      return fallback(trackerId, link, state, tickId, new Error(receipt.error), manager);
+      if (receipt.skipped) return { status: "blocked", error: "Repository alert freshness could not be verified." };
+      return fallback(trackerId, link, state, tickId, new Error(receipt.error), manager, proof);
     }
     if (receipt.outcome === "pending") {
       store.advance(attemptId, ["sending"], "pending_since=?", new Date().toISOString());
@@ -410,22 +526,23 @@ function createService(bb: BbPluginApi) {
   }
 
   /** The staged report comes first, on every tick: recover an open attempt on its stored thread, or dispatch afresh to the current manager. */
-  async function processPending(trackerId: string, link: string, state: State, tickId: string): Promise<Outcome> {
+  async function processPending(trackerId: string, link: string, state: State, tickId: string, proof?: Freshness): Promise<Outcome> {
     const row = store.delivery(trackerId);
     if (!row?.report_id) return { status: "none" };
     await settle(trackerId, link, row.report_id, state, tickId);
     if (store.delivery(trackerId)?.report_id !== row.report_id) return { status: "cleared" };
-    await settleNotices(trackerId, link, row.report_id, state, tickId);
+    await settleNotices(trackerId, link, row.report_id, state, tickId, proof);
     if (store.delivery(trackerId)?.report_id !== row.report_id) return { status: "cleared" };
     const open = store.attempts(trackerId, row.report_id, ["sending", "unknown"]);
-    if (open.some((attempt) => attempt.outcome === "unknown")) return { status: "blocked", error: state.deliveryError ?? "Delivery outcome unknown. Choose Retry in the repository checks settings." };
+    const retry = state.retryReportId === row.report_id;
+    if (!retry && open.some((attempt) => attempt.outcome === "unknown")) return { status: "blocked", error: state.deliveryError ?? "Delivery outcome unknown. Choose Retry in the repository checks settings." };
     // A notice that may exist fences the manager route: no automatic dispatch while its outcome is uncertain.
     const notices = store.notices(trackerId, row.report_id, ["sending", "unknown"]);
-    if (notices.some((notice) => notice.outcome === "unknown")) return { status: "blocked", error: state.deliveryError ?? NOTICE_UNKNOWN };
-    if (notices.length) return { status: "blocked", error: NOTICE_WAITING };
+    if (!retry && notices.some((notice) => notice.outcome === "unknown")) return { status: "blocked", error: state.deliveryError ?? NOTICE_UNKNOWN };
+    if (notices.some((notice) => notice.outcome === "sending")) return { status: "blocked", error: NOTICE_WAITING };
     // An open attempt keeps the report: no second attempt starts while its receipt may still arrive.
-    if (open.length) return { status: "blocked", error: "Waiting for evidence that the manager received the report" };
-    return dispatch(trackerId, link, state, tickId);
+    if (open.some((attempt) => attempt.outcome === "sending")) return { status: "blocked", error: "Waiting for evidence that the manager received the report" };
+    return dispatch(trackerId, link, state, tickId, proof);
   }
 
   // ---- running --------------------------------------------------------------------------------------------------
@@ -433,11 +550,13 @@ function createService(bb: BbPluginApi) {
   /** Runs the script; also returns the bb project it read (null when the lookup failed), which the worktree scan reuses. */
   async function runScript(trackerId: string, link: string, config: ChecksConfig, manager: string, committed: Buffer | null) {
     let project: ScanProject | null = null;
+    let runtimeContext: string | null = null;
     try {
       project = (await bb.sdk.projects.get({ projectId: link }).catch((cause) => { throw new CheckoutRefreshError("Could not read the bb project repository settings", { cause }); })) ?? null;
       const remote = repositoryUrl.safeParse(config.remote ?? project?.gitRemoteUrl);
       if (!remote.success) throw new CheckoutRefreshError("Set a valid Git remote URL in the bb project settings");
       const { bbCli, runtimePath } = await getChecksEnvironment(bb);
+      runtimeContext = JSON.stringify([remote.data, bbCli, runtimePath]);
       const result = await execute(dataDir(), trackerId, {
         remote: remote.data, branch: config.branch, script: config.script, args: config.args, timeoutSeconds: config.timeoutSeconds, snapshots: config.snapshots,
         bbProjectId: link, manager, committed, bbCli, runtimePath, gitTimeoutMs: checksTuning.gitTimeoutMs, killGraceMs: checksTuning.killGraceMs,
@@ -445,14 +564,14 @@ function createService(bb: BbPluginApi) {
         if (config.remote && error instanceof CheckoutRefreshError) throw new CheckoutRefreshError("Could not refresh the checkout from checks.remote", { cause: error });
         throw error;
       });
-      return { result, refreshFailed: false, project };
+      return { result, refreshFailed: false, project, runtimeContext };
     } catch (error) {
       if (controller.signal.aborted) throw error;
-      return { result: { code: 2, output: `ERROR ${String(error)}`, snapshot: null as Buffer | null }, refreshFailed: error instanceof CheckoutRefreshError, project };
+      return { result: { code: 2, output: `ERROR ${String(error)}`, snapshot: null as Buffer | null }, refreshFailed: error instanceof CheckoutRefreshError, project, runtimeContext };
     }
   }
 
-  /** One scheduled pass: the staged report first, then (when enabled, with a manager and a valid configuration) a new run. */
+  /** One scheduled pass: reconcile receipts, observe the repository, and dispatch eligible reports. */
   async function scheduledTick(trackerId: string): Promise<void> {
     const { link } = tracker(trackerId);
     if (!link || runs.has(link)) return;
@@ -486,10 +605,11 @@ function createService(bb: BbPluginApi) {
       state.tickId = tickId; state.lastRun = now;
       db.transaction(() => { history.start(trackerId, link, tickId, now); store.save(trackerId, state); })();
 
-      const pending = await processPending(trackerId, link, state, tickId);
+      rebuildUnsent(trackerId, state, tickId);
+      let pending = await processPending(trackerId, link, state, tickId);
       controller.signal.throwIfAborted();
       // A busy slot keeps its own recovery and retry; the script still runs on schedule, so a failure or alert that comes and goes meanwhile is recorded and sent once the slot frees.
-      const busy = pending.status === "blocked";
+      let busy = pending.status === "blocked";
       if (busy) state.deliveryError = pending.error ?? state.deliveryError ?? null;
       const draft = readDraft(db, trackerId);
       if (!draft.enabled) { store.save(trackerId, state); return; }
@@ -502,7 +622,7 @@ function createService(bb: BbPluginApi) {
       const config = full.config;
 
       const committed = committedFor(trackerId, link);
-      const { result, refreshFailed, project } = await runScript(trackerId, link, config, manager, committed);
+      const { result, refreshFailed, project, runtimeContext } = await runScript(trackerId, link, config, manager, committed);
       controller.signal.throwIfAborted();
       // Archived worktrees are scanned after the script, also after a failed one; the project is the one the script run read.
       const worktrees = project ? await scanArchivedWorktrees(bb, project, state.reportedWorktrees ?? [], state.lastMeasuredWorktree, state.worktreeRootFailures ?? [], AbortSignal.any([controller.signal, AbortSignal.timeout(scanTuning.deadlineMs)])).catch((error) => {
@@ -535,14 +655,15 @@ function createService(bb: BbPluginApi) {
       // exits 0 or 1, and about each ALERT episode. Every other finding (exit 1, ACTION, ANSWER, WAIT, STATE, archived worktrees) is written to the status only.
       const parts = splitFindings(output);
       const hasItems = [...report.items.values()].some((kind) => kind === "ANSWER" || kind === "WAIT" || kind.startsWith("ACTION"));
-      const staged0 = store.delivery(trackerId);
+      let staged0 = store.delivery(trackerId);
       // A failed run opens the failure episode if none is open, and the episode is owed to the manager (a different manager starts its own). The episode closes
       // with the next run that exits 0 or 1, but stays owed until a report that holds it is accepted: a later failure is a new episode, never part of a closed one.
-      const owedFailures = state.owedFailures ?? [];
+      let owedFailures = state.owedFailures ?? [];
       const diagnostics = parts.diagnostics.some((line) => line.trim()) ? `${parts.diagnostics.join("\n")}\n` : "";
       if (code >= 2) {
         // A staged failure report written before episodes existed covers the open one; so does an old baseline.
-        const covered = (staged0?.report_id && (staged0.pending_exit ?? 0) >= 2 && !owedFailures.some((episode) => episode.report === staged0.report_id)) || (!state.currentFailure && !!state.lastFailure && state.lastFailure.manager === manager);
+        const stagedReportId = staged0?.report_id;
+        const covered = (stagedReportId && (staged0?.pending_exit ?? 0) >= 2 && !owedFailures.some((episode) => episode.report === stagedReportId)) || (!state.currentFailure && !!state.lastFailure && state.lastFailure.manager === manager);
         const open = state.currentFailure;
         if (!open || (open.manager !== manager && !owedFailures.some((episode) => episode.id === open.id))) {
           const id = randomUUID();
@@ -554,8 +675,28 @@ function createService(bb: BbPluginApi) {
       }
       // The alert outbox: a key present now and not in the previous run opens an episode, unless an unsent one with that key exists (a reappearance joins it).
       // An episode stays until it is sent, unknown or waived, even when its key disappears: a short-lived failure still reaches the manager.
-      const outbox = openEpisodes(state.alertOutbox ?? [], state.alertKeys ?? [], parts.alerts, now, alertUnsent);
-      state.alertKeys = parts.alerts;
+      const currentConfig = completeConfig(readDraft(db, trackerId));
+      const definitive = result.code <= 1 && parts.invalid.length === 0 && currentConfig.ok && readDraft(db, trackerId).enabled &&
+        tracker(trackerId).link === link && configuredManager(db, trackerId) === manager && JSON.stringify(currentConfig.config) === JSON.stringify(config);
+      const context = JSON.stringify([link, manager, config, runtimeContext]);
+      const proof: Freshness | undefined = definitive && runtimeContext ? { trackerId, link, manager, config: JSON.stringify(config), context, runtimeContext, keys: new Set(parts.alerts) } : undefined;
+      // Old pending episodes have no context. Bind only those that this definitive observation verifies as current.
+      if (definitive) state.alertOutbox = state.alertOutbox?.map((episode) => episode.state === "pending" && episode.context === undefined && parts.alerts.includes(episode.key) ? { ...episode, context } : episode);
+      if (definitive) state.alertOutbox = state.alertOutbox?.map((episode) => episode.state === "pending" && episode.context === context && !parts.alerts.includes(episode.key) ? { ...episode, state: "waived" } : episode);
+      const previous = state.alertContext === undefined || state.alertContext === context ? state.alertKeys ?? [] : [];
+      const existing = state.alertOutbox ?? [];
+      const knownEpisodes = new Set(existing);
+      let outbox = definitive ? openEpisodes(existing, previous, parts.alerts, now, (episode) => episode.context === context && alertUnsent(episode)).map((episode) => knownEpisodes.has(episode) ? episode : { ...episode, context }) : [...existing];
+      if (definitive) { state.alertKeys = parts.alerts; state.alertContext = context; }
+      if (busy && proof) {
+        state.alertOutbox = outbox;
+        rebuildUnsent(trackerId, state, tickId, proof);
+        pending = await processPending(trackerId, link, state, tickId, proof);
+        busy = pending.status === "blocked";
+        staged0 = store.delivery(trackerId);
+        outbox = state.alertOutbox ?? outbox;
+        owedFailures = state.owedFailures ?? [];
+      }
       const annotated = output.trimEnd().split(/\r?\n/).flatMap((line) => { const alert = parseAlert(line); return !alert ? [line] : "invalid" in alert ? [`${alert.invalid}  [unknown alert kind]`] : []; });
       const findingsBody = `${annotated.join("\n")}\n`;
       if (code < 2) {
@@ -568,7 +709,7 @@ function createService(bb: BbPluginApi) {
       let delivery: Outcome = busy ? pending : { status: "none" };
       if (code >= 2 && (parts.findings.length || parts.invalid.length)) state.findings = { at: now, exit: code, body: `${[...parts.findings, ...parts.invalid.map((line) => `${line}  [unknown alert kind]`)].join("\n")}\n` };
       // The single staged-report slot: when it is free, what is owed (the failure of the episode and every pending alert) goes out as one report.
-      const owed = outbox.filter((episode) => episode.state === "pending");
+      const owed = outbox.filter((episode) => episode.state === "pending" && episode.context === proof?.context && !!proof?.keys.has(episode.key));
       const notify = !busy && !staged0?.report_id && (owedFailures.some((episode) => !episode.report) || owed.length > 0);
       state.lastDecision = code < 2 ? { at: now, decision: notify && owed.length ? "deliver" : hasItems || code === 1 ? "findings" : "quiet", reasons: notify && owed.length ? ["alert"] : [] } : state.lastDecision;
       if (notify) {
@@ -577,7 +718,7 @@ function createService(bb: BbPluginApi) {
         const headed = failures.length > 1 || failures.some((episode) => episode.closed);
         const failureText = failures.map((episode, index) => `${headed ? `Failure${failures.length > 1 ? ` ${index + 1}` : ""}${episode.closed ? " (recovered)" : ""}:\n` : ""}${episode.body}`).join("");
         const body = `${failureText}${owed.map((episode) => `ALERT ${episode.key}\n`).join("")}`;
-        for (const episode of outbox) if (episode.state === "pending") { episode.state = "staged"; episode.report = reportId; }
+        for (const episode of owed) { episode.state = "staged"; episode.report = reportId; }
         state.alertOutbox = pruneOutbox(outbox);
         for (const episode of failures) episode.report = reportId;
         state.owedFailures = owedFailures;
@@ -586,7 +727,7 @@ function createService(bb: BbPluginApi) {
           store.stage(trackerId, { reportId, project: link, exit: failures.length ? Math.max(...failures.map((episode) => episode.exit)) : 1, tick: tickId, body, snapshot: failures.some((episode) => !episode.closed) && code >= 2 ? result.snapshot : null });
           store.save(trackerId, staged);
         })();
-        delivery = await processPending(trackerId, link, state, tickId);
+        delivery = await processPending(trackerId, link, state, tickId, proof);
         controller.signal.throwIfAborted();
       } else {
         state.alertOutbox = pruneOutbox(outbox);
@@ -691,7 +832,7 @@ function createService(bb: BbPluginApi) {
     changed(trackerId);
   }
 
-  /** The owner's Retry: closes the unknown attempt and makes the next pass send the exact pending bytes to the current manager. */
+  /** The owner's Retry records intent; unknown evidence remains until a guarded transport attempt starts. */
   function retry(trackerId: string) {
     const { link } = tracker(trackerId);
     if (running(trackerId)) throw new Error("A check is running for this project; retry in a moment.");
@@ -699,10 +840,8 @@ function createService(bb: BbPluginApi) {
     if (!row?.report_id || !link || row.pending_project !== link) throw new Error("No report is pending for this project.");
     if (!store.attempts(trackerId, row.report_id, ["unknown"]).length && !store.notices(trackerId, row.report_id, ["unknown"]).length) throw new Error("Retry applies only to a report whose delivery outcome is unknown.");
     db.transaction(() => {
-      store.supersedeOpen(trackerId, row.report_id!);
-      store.supersedeOpenNotices(trackerId, row.report_id!);
       const state = store.state(trackerId);
-      state.deliveryError = null; state.nextRun = Date.now();
+      state.retryReportId = row.report_id!; state.nextRun = Date.now();
       store.save(trackerId, state);
     })();
     bb.log.info(`repository checks for ${trackerId}: retry of report ${row.report_id}`);
@@ -722,6 +861,7 @@ function createService(bb: BbPluginApi) {
       store.supersedeOpen(trackerId, reportId);
       store.supersedeOpenNotices(trackerId, reportId);
       const state = store.state(trackerId);
+      delete state.retryReportId;
       settleEpisodes(state, reportId, "waived");
       settleFailures(state, reportId, row.pending_exit ?? 0, "", configuredManager(db, trackerId) ?? undefined);
       state.deliveryError = null; state.nextRun = Date.now();

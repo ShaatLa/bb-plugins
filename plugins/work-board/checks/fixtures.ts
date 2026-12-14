@@ -64,7 +64,7 @@ export async function setup(options: { settings?: Record<string, string> } = {})
   const hub = {
     enabled: false,
     calls: [] as Record<string, unknown>[],
-    items: new Map<string, { id: string }>(),
+    items: new Map<string, { id: string; markdown?: string }>(),
     /** Throws to refuse a call before anything is stored. */
     before: undefined as undefined | ((input: Record<string, unknown>) => void),
     /** Runs after the item is stored: throw to lose the reply, or return a malformed one. */
@@ -80,7 +80,7 @@ export async function setup(options: { settings?: Record<string, string> } = {})
     if (!input.source || !input.tickId || !input.projectId || !markdown || Buffer.byteLength(markdown) > 1024 * 1024 || String(input.title ?? "").length > 200) throw Object.assign(new Error("invalid input"), { code: "invalid_input", status: 400 });
     const key = `${input.source}:${input.tickId}`;
     const found = hub.items.get(key);
-    const item = found ?? { id: `ans_example${hub.items.size + 1}` };
+    const item = found ?? { id: `ans_example${hub.items.size + 1}`, markdown };
     hub.items.set(key, item);
     const reply = { id: item.id, created: !found };
     return hub.after ? hub.after(reply, signal) : reply;
