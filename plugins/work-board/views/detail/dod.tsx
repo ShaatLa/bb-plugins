@@ -8,10 +8,12 @@ import { validDodItems } from "./dod-input";
 import type { DodView } from "../../dod/store";
 import { Button } from "@/components/ui/button";
 import { DropdownMenu, DropdownMenuContent, DropdownMenuItem, DropdownMenuTrigger } from "@/components/ui/dropdown-menu";
+import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from "@/components/ui/tooltip";
 
 type Change = { operation: "add"; text: string } | { operation: "edit"; id: string; text: string } | { operation: "remove"; id: string } | { operation: "reorder"; ids: string[] };
+type FocusOwner = { form: HTMLElement; active: boolean };
 
-export function DefinitionOfDone({ task, editable, session }: { task: Task; editable: boolean; session: boolean }) {
+export function DefinitionOfDone({ task, editable, session, closed = false }: { task: Task; editable: boolean; session: boolean; closed?: boolean }) {
   const rpc = useRpc<typeof dodContract>();
   const { generation } = useTasksRefresh();
   const sequence = useRef(0);
@@ -40,12 +42,38 @@ export function DefinitionOfDone({ task, editable, session }: { task: Task; edit
   const instructions = useId();
   const list = useRef<HTMLOListElement>(null);
   const addTrigger = useRef<HTMLButtonElement>(null);
-  const returnFocus = useRef<{ kind: "add" } | { kind: "edit"; id: string } | { kind: "handle"; id: string; taskId: string } | null>(null);
+  const section = useRef<HTMLElement>(null);
+  const restoreInput = useRef<{ input: HTMLInputElement; owner: FocusOwner } | null>(null);
+  const returnFocus = useRef<{ kind: "add"; owner?: FocusOwner } | { kind: "edit"; id: string; owner?: FocusOwner } | { kind: "handle"; id: string; taskId: string } | null>(null);
+  const focusOwner = useRef<FocusOwner | null>(null);
+  const [inputMode, setInputMode] = useState<"touch" | "mouse" | null>(null);
+  const [hoveredHandle, setHoveredHandle] = useState<string | null>(null);
+  useEffect(() => {
+    const focusChanged = (event: FocusEvent) => { const owner = focusOwner.current; if (owner && !owner.form.contains(event.target as Node)) owner.active = false; };
+    const pointerDown = (event: PointerEvent) => {
+      const owner = focusOwner.current;
+      if (owner && !owner.form.contains(event.target as Node)) owner.active = false;
+      if (event.pointerType === "touch") setInputMode("touch"); else if (event.pointerType === "mouse") setInputMode("mouse");
+    };
+    const pointerMove = (event: PointerEvent) => { if (event.pointerType === "mouse") setInputMode("mouse"); };
+    document.addEventListener("focusin", focusChanged);
+    document.addEventListener("pointerdown", pointerDown, true);
+    document.addEventListener("pointermove", pointerMove, true);
+    return () => { document.removeEventListener("focusin", focusChanged); document.removeEventListener("pointerdown", pointerDown, true); document.removeEventListener("pointermove", pointerMove, true); };
+  }, []);
   const openingEdit = useRef(false);
   useEffect(() => {
+    if (!pending && restoreInput.current) {
+      const { input, owner } = restoreInput.current;
+      restoreInput.current = null;
+      if (focusOwner.current === owner) focusOwner.current = null;
+      if (owner.active && input.isConnected && document.activeElement === document.body) input.focus();
+    }
     if (pending || adding || editing || !returnFocus.current) return;
     const target = returnFocus.current;
     returnFocus.current = null;
+    if (target.kind !== "handle" && target.owner) { focusOwner.current = null; if (!target.owner.active) return; }
+    if (target.kind !== "handle" && document.activeElement !== document.body) return;
     if (target.kind === "add") {
       if (addTrigger.current) addTrigger.current.focus();
       else {
@@ -66,7 +94,9 @@ export function DefinitionOfDone({ task, editable, session }: { task: Task; edit
       handle?.focus();
     }
   }, [dragged, dragOrder]);
-  const cancelDrag = () => { drag.current = null; setDragOrder(null); setDragged(null); };
+  const scrollFrame = useRef<number | null>(null);
+  const cancelDrag = () => { if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current); scrollFrame.current = null; drag.current = null; setDragOrder(null); setDragged(null); };
+  useEffect(() => () => { if (scrollFrame.current !== null) cancelAnimationFrame(scrollFrame.current); }, []);
   const validDrag = () => {
     const d = drag.current, now = live.current;
     return !!d && now.taskId === d.taskId && now.editable && !now.archived && !now.pending && !!now.data && !now.data.frozen && JSON.stringify(now.data.items.map(item => item.id)) === JSON.stringify(d.initial);
@@ -91,6 +121,37 @@ export function DefinitionOfDone({ task, editable, session }: { task: Task; edit
     next.splice(target, 0, next.splice(index, 1)[0]!);
     d.current = next; setDragOrder(next);
   };
+  const updatePointer = (clientY: number) => {
+    const current = drag.current;
+    if (!current || !list.current || !validDrag()) return;
+    const position = clientY - list.current.getBoundingClientRect().top;
+    const origin = current.initial.indexOf(current.id);
+    let target = origin;
+    if (position < current.pickupY) {
+      for (let i = origin - 1; i >= 0; i--) if (position <= current.bounds[i]!.bottom) target = i;
+    } else if (position > current.pickupY) {
+      for (let i = origin + 1; i < current.bounds.length; i++) if (position >= current.bounds[i]!.top) target = i;
+    }
+    moveDrag(target);
+  };
+  const pointerPosition = useRef({ x: 0, y: 0 });
+  const scrollAtEdge = () => {
+    scrollFrame.current = null;
+    if (!drag.current || !validDrag() || !list.current) return;
+    let panel = list.current.parentElement;
+    while (panel && !(panel.scrollHeight > panel.clientHeight && /(auto|scroll)/.test(getComputedStyle(panel).overflowY))) panel = panel.parentElement;
+    if (!panel) return;
+    const rect = panel.getBoundingClientRect();
+    const { x, y } = pointerPosition.current;
+    if (x < rect.left || x > rect.right) return;
+    const delta = y < rect.top + 36 && y >= rect.top ? -12 : y > rect.bottom - 36 && y <= rect.bottom ? 12 : 0;
+    if (!delta) return;
+    const before = panel.scrollTop;
+    panel.scrollTop += delta;
+    if (before === panel.scrollTop) return;
+    updatePointer(y);
+    scrollFrame.current = requestAnimationFrame(scrollAtEdge);
+  };
   const finishDrag = (commit: boolean) => {
     const d = drag.current;
     const valid = validDrag();
@@ -107,10 +168,18 @@ export function DefinitionOfDone({ task, editable, session }: { task: Task; edit
   }, [editable, task.archivedAt, query.data]);
   const change = async (value: Change, focusHandle?: { id: string; taskId: string }) => {
     if (!editable || task.archivedAt || query.data?.frozen || !query.data) return;
+    const form = value.operation === "add" || value.operation === "edit" ? section.current?.querySelector<HTMLElement>('[data-dod-form]') : null;
+    const input = form?.querySelector<HTMLInputElement>('input');
+    let ownsFocus = !!form?.contains(document.activeElement);
+    const owner: FocusOwner | null = form && ownsFocus ? { form, active: true } : null;
+    focusOwner.current = owner;
+    const onFocus = (event: FocusEvent) => { if (!form?.contains(event.target as Node)) ownsFocus = false; };
+    document.addEventListener("focusin", onFocus);
     setPending(true); setError(null);
-    try { await rpc.call("dodChange", { key: task.id, change: value }); if (value.operation === "edit") returnFocus.current = { kind: "edit", id: value.id }; else if (value.operation === "add") returnFocus.current = { kind: "add" }; setDraft(""); setEditing(null); setAdding(false); await refresh(); }
-    catch (e) { setError(errorMessage(e)); await refresh(); }
+    try { await rpc.call("dodChange", { key: task.id, change: value }); if (form && (!form.isConnected || live.current.taskId !== task.id)) return; if (ownsFocus && owner?.active && value.operation === "edit") returnFocus.current = { kind: "edit", id: value.id, owner }; else if (ownsFocus && owner?.active && value.operation === "add") returnFocus.current = { kind: "add", owner }; setDraft(""); setEditing(null); setAdding(false); await refresh(); }
+    catch (e) { if (form && (!form.isConnected || live.current.taskId !== task.id)) return; setError(errorMessage(e)); await refresh(); if (ownsFocus && owner?.active && input && form?.isConnected && document.activeElement === document.body) restoreInput.current = { input, owner }; }
     finally {
+      document.removeEventListener("focusin", onFocus);
       if (focusHandle && document.activeElement === document.body) returnFocus.current = { kind: "handle", ...focusHandle };
       setPending(false);
     }
@@ -127,37 +196,30 @@ export function DefinitionOfDone({ task, editable, session }: { task: Task; edit
   if (!query.data) return null;
   const { items, frozen } = query.data;
   const canEdit = editable && !task.archivedAt && !frozen;
-  return <section aria-label="Definition of done" className="my-4 space-y-2 text-sm [&_button]:rounded [&_button]:px-2 [&_button]:py-1 [&_button]:hover:bg-state-hover [&_button:disabled]:opacity-50 [&_input:not([type=checkbox])]:rounded [&_input:not([type=checkbox])]:border [&_input:not([type=checkbox])]:border-input [&_input:not([type=checkbox])]:px-2 [&_input:not([type=checkbox])]:py-1">
-    <h2 className="font-semibold">Definition of done</h2>
-    {frozen && <p className="text-sm text-muted-foreground">Frozen after plan approval or entry into work.</p>}
+  return <section ref={section} aria-label="Definition of done" className="my-4 space-y-2 text-sm [&_button]:rounded [&_button]:px-2 [&_button]:py-1 [&_button]:hover:bg-state-hover [&_button:disabled]:opacity-50 [&_input:not([type=checkbox])]:rounded [&_input:not([type=checkbox])]:border [&_input:not([type=checkbox])]:border-input [&_input:not([type=checkbox])]:px-2 [&_input:not([type=checkbox])]:py-1">
+    <h2 className="flex items-center gap-1 font-semibold">Definition of done <TooltipProvider><Tooltip><TooltipTrigger asChild><button type="button" aria-label={task.archivedAt ? "Archived card: list cannot be edited" : frozen ? "List is frozen after plan approval or entry into work" : closed ? "Closed card: list cannot be edited" : !editable ? "You do not have permission to edit this list" : "List can be edited"}>{canEdit ? "✎" : "🔒"}</button></TooltipTrigger><TooltipContent>{task.archivedAt ? "Archived card: list cannot be edited" : frozen ? "List is frozen after plan approval or entry into work" : closed ? "Closed card: list cannot be edited" : !editable ? "You do not have permission to edit this list" : "List can be edited"}</TooltipContent></Tooltip></TooltipProvider></h2>
     {session && <p className="text-sm">Use work_board_authorize_dod for the exact change or check, then pass its authorization to the matching <code>bb work-board dod add|edit|remove|reorder|check|uncheck</code> command. A manager can authorize a setting change and use <code>bb work-board dod setting</code>, or authorize an override and use <code>bb work-board update --status</code> with the override reason and authorization.</p>}
     <p id={instructions} className="sr-only">Drag to reorder. Press Space to pick up, use arrow keys, then Space or Enter to save. Escape cancels.</p>
     <p className="sr-only" role="status">{dragged && dragOrder ? `${items.find(item => item.id === dragged)?.text}, position ${dragOrder.indexOf(dragged) + 1} of ${items.length}` : ""}</p>
     <ol ref={list} className="m-0 list-none space-y-2 p-0" onPointerMove={event => {
       if (drag.current?.pointerId !== event.pointerId) return;
-      const position = event.clientY - event.currentTarget.getBoundingClientRect().top;
-      const current = drag.current;
-      const origin = current.initial.indexOf(current.id);
-      let target = origin;
-      if (position < current.pickupY) {
-        for (let i = origin - 1; i >= 0; i--) if (position <= current.bounds[i]!.bottom) target = i;
-      } else if (position > current.pickupY) {
-        for (let i = origin + 1; i < current.bounds.length; i++) if (position >= current.bounds[i]!.top) target = i;
-      }
-      moveDrag(target);
+      pointerPosition.current = { x: event.clientX, y: event.clientY };
+      updatePointer(event.clientY);
+      if (scrollFrame.current === null && event.clientY - event.currentTarget.getBoundingClientRect().top !== drag.current.pickupY) scrollFrame.current = requestAnimationFrame(scrollAtEdge);
     }} onPointerUp={event => { if (drag.current?.pointerId === event.pointerId) finishDrag(true); }} onPointerCancel={() => finishDrag(false)} onLostPointerCapture={() => finishDrag(false)}>
     {(dragOrder ? dragOrder.map(id => items.find(item => item.id === id)).filter((item): item is typeof items[number] => !!item) : items).map((item, index) => <li key={item.id} data-dod-id={item.id} className={`group ${dragged === item.id ? "rounded bg-state-hover ring-1 ring-border" : ""}`}>
       <div className="flex min-w-0 items-start gap-2">
+        {canEdit && editing !== item.id && <Button data-dod-handle={item.id} style={inputMode === "touch" ? { opacity: 1 } : inputMode === "mouse" ? { opacity: hoveredHandle === item.id ? 1 : 0 } : undefined} type="button" variant="ghost" size="icon" className="size-7 shrink-0 transition-opacity [@media(hover:hover)]:opacity-0 hover:!opacity-100 focus:!opacity-100 touch-none cursor-grab active:cursor-grabbing" aria-label={`Move ${item.text}`} aria-describedby={instructions} aria-pressed={dragged === item.id} disabled={pending} onPointerEnter={event => { if (event.pointerType === "mouse") setHoveredHandle(item.id); }} onPointerLeave={event => { if (event.pointerType === "mouse") setHoveredHandle(null); }} onPointerDown={event => { if (event.button !== 0 || drag.current) return; event.preventDefault(); list.current?.setPointerCapture(event.pointerId); startDrag(item.id, event.pointerId, event.clientY); }} onBlur={() => { if (drag.current?.pointerId === null) finishDrag(false); }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); finishDrag(false); } else if (event.key === " " || event.key === "Enter") { event.preventDefault(); if (drag.current) finishDrag(true); else if (event.key === " ") startDrag(item.id, null); } else if (drag.current?.pointerId === null && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); moveDrag(index + (event.key === "ArrowUp" ? -1 : 1)); } }}><span aria-hidden="true">⠿</span></Button>}
+        {canEdit && editing === item.id && <span aria-hidden="true" className="size-7 shrink-0" />}
         <input className="mt-1 shrink-0" aria-label={item.text} type="checkbox" checked={item.checked} disabled={!editable || Boolean(task.archivedAt) || pending} onChange={() => setMark({ id: item.id, text: item.text, prior: item.checked, checked: !item.checked, detail: "" })} />
-        {canEdit && editing === item.id ? <div className="min-w-0 flex-1"><input autoFocus className="w-full" aria-label="Edit item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "edit", id: item.id, text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "edit", id: item.id }; setEditing(null); setDraft(""); }}>Cancel</button></div></div> : <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{item.text}</span>}
+        {canEdit && editing === item.id ? <div data-dod-form className="min-w-0 flex-1"><input autoFocus className="w-full" aria-label="Edit item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "edit", id: item.id, text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "edit", id: item.id }; setEditing(null); setDraft(""); }}>Cancel</button></div></div> : <span className="min-w-0 flex-1 break-words [overflow-wrap:anywhere]">{item.text}</span>}
         {canEdit && editing !== item.id && <div className={`flex shrink-0 items-start gap-1 transition-opacity [@media(hover:hover)]:opacity-0 group-hover:opacity-100 group-focus-within:opacity-100 ${dragged === item.id ? "!opacity-100" : ""}`}>
-          <Button data-dod-handle={item.id} type="button" variant="ghost" size="icon" className="size-7 touch-none cursor-grab active:cursor-grabbing" aria-label={`Move ${item.text}`} aria-describedby={instructions} aria-pressed={dragged === item.id} disabled={pending} onPointerDown={event => { if (event.button !== 0 || drag.current) return; event.preventDefault(); list.current?.setPointerCapture(event.pointerId); startDrag(item.id, event.pointerId, event.clientY); }} onBlur={() => { if (drag.current?.pointerId === null) finishDrag(false); }} onKeyDown={event => { if (event.key === "Escape") { event.preventDefault(); finishDrag(false); } else if (event.key === " " || event.key === "Enter") { event.preventDefault(); if (drag.current) finishDrag(true); else if (event.key === " ") startDrag(item.id, null); } else if (drag.current?.pointerId === null && (event.key === "ArrowUp" || event.key === "ArrowDown")) { event.preventDefault(); moveDrag(index + (event.key === "ArrowUp" ? -1 : 1)); } }}><span aria-hidden="true">⠿</span></Button>
           <DropdownMenu><DropdownMenuTrigger asChild><Button data-dod-action={item.id} type="button" variant="ghost" size="icon" className="size-7" aria-label={`Actions for ${item.text}`} disabled={pending || !!dragged}>⋯</Button></DropdownMenuTrigger><DropdownMenuContent align="end" onCloseAutoFocus={event => { if (openingEdit.current) { event.preventDefault(); openingEdit.current = false; } }}><DropdownMenuItem onSelect={() => { openingEdit.current = true; setAdding(false); setEditing(item.id); setDraft(item.text); }}>Edit</DropdownMenuItem><DropdownMenuItem disabled={items.length === 1} onSelect={() => void change({ operation: "remove", id: item.id })}>Remove</DropdownMenuItem></DropdownMenuContent></DropdownMenu>
         </div>}
       </div>
-      {mark?.id === item.id && canMark && <div className="ml-6 flex flex-wrap items-end gap-2"><label className="min-w-0 max-w-full basis-full">{mark.checked ? "Evidence" : "Reason"}<input className="box-border w-full max-w-full" style={{ boxSizing: "border-box" }} value={mark.detail} onChange={event => setMark({ ...mark, detail: event.target.value })} /></label><button disabled={pending || !mark.detail.trim()} onClick={() => void saveMark()}>Save</button><button onClick={() => setMark(null)}>Cancel</button></div>}
+      {mark?.id === item.id && canMark && <div className={`${canEdit ? "ml-14" : "ml-6"} flex flex-wrap items-end gap-2`}><label className="min-w-0 max-w-full basis-full">{mark.checked ? "Evidence" : "Reason"}<input className="box-border w-full max-w-full" style={{ boxSizing: "border-box" }} value={mark.detail} onChange={event => setMark({ ...mark, detail: event.target.value })} /></label><button disabled={pending || !mark.detail.trim()} onClick={() => void saveMark()}>Save</button><button onClick={() => setMark(null)}>Cancel</button></div>}
     </li>)}</ol>
-    {canEdit && items.length < 10 && editing === null && (adding ? <div><input autoFocus className="w-full" aria-label="New item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "add", text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "add" }; setAdding(false); setDraft(""); }}>Cancel</button></div></div> : <button ref={addTrigger} onClick={() => { setDraft(""); setAdding(true); }}>Add item</button>)}
+    {canEdit && items.length < 10 && editing === null && (adding ? <div data-dod-form><input autoFocus className="w-full" aria-label="New item" value={draft} onChange={event => setDraft(event.target.value)} /><div><button disabled={pending || !validDodItems([draft])} onClick={() => void change({ operation: "add", text: draft })}>Save</button><button onClick={() => { returnFocus.current = { kind: "add" }; setAdding(false); setDraft(""); }}>Cancel</button></div></div> : <button ref={addTrigger} onClick={() => { setDraft(""); setAdding(true); }}>Add item</button>)}
     {error && <p role="alert">{error}</p>}
   </section>;
 }

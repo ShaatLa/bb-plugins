@@ -991,3 +991,16 @@ it.each(["full page", "embedded"])("places Definition of done immediately after 
   expect(rail.contains(checklist)).toBe(false);
   expect(slot.getAllByRole("region", { name: "Definition of done" })).toHaveLength(1);
 });
+
+it('explains a closed workflow status on an unfrozen checklist in the owner detail', async () => {
+  const base = detailRpc();
+  const existing = (base.listProjects() as { projects: Record<string, unknown>[] }).projects[0]!;
+  const slot = renderSlot(app.navPanels[0]!, { subPath: 'task/TSK-5' }, { rpc: detailRpc({
+    listProjects: () => ({ projects: [{ ...existing, workflowPolicy: { closedStatuses: ['todo'] } }] }),
+    dodShow: () => ({ dod: { frozen: false, items: [{ id: 'one', text: 'Review result', checked: false }] } }),
+  }) });
+  const checklist = await slot.findByRole('region', { name: 'Definition of done' });
+  expect(within(checklist).getByRole('button', { name: 'Closed card: list cannot be edited' })).toBeTruthy();
+  expect(within(checklist).queryByRole('button', { name: 'Add item' })).toBeNull();
+  expect(within(checklist).queryByRole('button', { name: 'Move Review result' })).toBeNull();
+});

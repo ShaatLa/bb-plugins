@@ -759,7 +759,7 @@ function TaskDetail({
             onOpenTask={(taskKey) => navigation.go({ kind: "task", taskKey })}
           />
 
-          <DefinitionOfDone key={`dod-${task.id}`} task={task} session={surfaceMode === "session"} editable={surfaceMode === "owner" && !!project && !isClosedStatus(project, task.status)} />
+          <DefinitionOfDone key={`dod-${task.id}`} task={task} session={surfaceMode === "session"} closed={!!project && isClosedStatus(project, task.status)} editable={surfaceMode === "owner" && !!project && !isClosedStatus(project, task.status)} />
           <PlanCard key={`plan-${task.id}`} task={task} iteration={iteration.data?.decision} />
 
           <CurrentState key={task.id} task={task} />
