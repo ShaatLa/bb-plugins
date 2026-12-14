@@ -364,7 +364,7 @@ describe("bb work-board CLI", () => {
     } finally { vi.unstubAllEnvs(); await harness.dispose(); }
   });
 
-  it("queues info for the child's parent without writing or attaching to the card", async () => {
+  it("accepts info without delivery or card writes", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     await plugin(bb);
     await harness.runCli(["project", "create", "--name", "Reports", "--prefix", "REP"]);
@@ -384,30 +384,18 @@ describe("bb work-board CLI", () => {
     try {
       const current = await card();
       expect(JSON.parse(stdout(await report("thr_child", "--body", "CI passed", "--json")))).toEqual({
-        parentThreadId: "thr_parent", notified: true, stateUpdated: false, attached: false, warnings: [],
+        parentThreadId: "thr_parent", accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated: false, attached: false, warnings: [],
       });
-      const first = {
-        id: "queued_example", state: "waiting", editable: true, originPluginId: "work-board", updatedAt: 42,
-        content: [{ type: "text", text: "Earlier queued notice", mentions: [] }],
-      };
-      expect(harness.sdk.callsTo("threads.send")).toEqual([[expect.objectContaining({
-        threadId: "thr_parent", mode: "queue-if-active",
-        input: [expect.objectContaining({ text: expect.stringContaining("**REP-1 · INFO** from @thread:thr_child\n\nCI passed") })],
-      })]]);
-      harness.sdk.stub("threads.queuedMessages.list", async () => [first] as never);
-      harness.sdk.stub("threads.queuedMessages.update", async () => first as never);
-      expect(stdout(await report("thr_other", "--body", "Review approved"))).toBe("Reported info on REP-1 to @thread:thr_parent");
-      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([[expect.objectContaining({
-        threadId: "thr_parent", queuedMessageId: first.id, expectedUpdatedAt: 42,
-        input: [expect.objectContaining({ text: expect.stringMatching(/^Earlier queued notice[\s\S]*INFO\*\* from @thread:thr_other\n\nReview approved/) })],
-      })]]);
-      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
+      expect(stdout(await report("thr_other", "--body", "Review approved; release now"))).toBe("INFO accepted; not delivered by policy. Use update --progress for routine progress.");
+      expect(JSON.parse(stdout(await report("thr_orphan", "--body", "News", "--json"))).parentThreadId).toBeNull();
+      expect(harness.sdk.callsTo("threads.send")).toEqual([]);
+      expect(harness.sdk.callsTo("threads.queuedMessages.list")).toEqual([]);
+      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([]);
       expect(await card()).toEqual(current);
       expect(await children()).toEqual([]);
       expect(JSON.parse(stdout(await harness.runCli(["comment", "list", "REP-1", "--json"]))).comments).toEqual([]);
 
       for (const [thread, args, expected] of [
-        ["thr_orphan", ["--body", "CI passed"], "no parent thread"],
         ["thr_child", ["--body", "   "], "must not be blank"],
         ["thr_child", ["--body", "é".repeat(2049)], "4,096 UTF-8 bytes"],
         ["thr_child", ["--body", `ghp_${"a".repeat(36)}`], "info report body"],
@@ -417,18 +405,34 @@ describe("bb work-board CLI", () => {
         expect(refused.exitCode).toBe(1);
         expect(refused.stderr).toContain(expected);
       }
-      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
-      expect(harness.sdk.callsTo("threads.send")).toHaveLength(1);
-
-      harness.sdk.stub("threads.queuedMessages.list", async () => [first, { ...first, originPluginId: null }] as never);
-      harness.sdk.stub("threads.send", async () => { throw new Error("offline"); });
-      const failed = await report("thr_child", "--body", "Deployment recorded");
-      expect(failed.exitCode).toBe(1);
-      expect(failed.stderr).toContain("Retry the same info report");
-      expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
-      expect(harness.sdk.callsTo("threads.send").at(-1)).toEqual([expect.objectContaining({ mode: "queue-if-active" })]);
+      expect(harness.sdk.callsTo("threads.send")).toEqual([]);
       expect(await card()).toEqual(current);
       expect(await children()).toEqual([]);
+    } finally { await harness.dispose(); }
+  });
+
+  it("measures synthetic report delivery across two projects", async () => {
+    const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
+    await plugin(bb);
+    for (const prefix of ["ONE", "TWO"]) {
+      await harness.runCli(["project", "create", "--name", prefix, "--prefix", prefix]);
+      await harness.runCli(["create", "--project", prefix, "--title", "Card"]);
+    }
+    harness.sdk.stub("threads.get", async ({ threadId }: { threadId: string }) => ({ id: threadId, parentThreadId: threadId === "thr_child" ? "thr_parent" : null, status: "idle", archivedAt: null, deletedAt: null }) as never);
+    harness.sdk.stub("threads.queuedMessages.list", async () => []);
+    harness.sdk.stub("threads.send", async () => ({}) as never);
+    try {
+      const counts: Record<string, number> = {};
+      for (const prefix of ["ONE", "TWO"]) for (const kind of ["info", "ready", "question", "blocker"]) {
+        const before = harness.sdk.callsTo("threads.send").length;
+        const args = ["report", `${prefix}-1`, "--kind", kind, "--body", "Approved; release now"];
+        if (kind === "question" || kind === "blocker") args.push("--need", "Decide next step.");
+        expect((await harness.runCli(args, { threadId: "thr_child" })).exitCode).toBe(0);
+        counts[kind] = (counts[kind] ?? 0) + harness.sdk.callsTo("threads.send").length - before;
+      }
+      const info = process.env.REPORT_BASELINE === "1" ? 2 : 0;
+      expect(counts).toEqual({ info, ready: 2, question: 2, blocker: 2 });
+      console.log("Synthetic accepted host inputs by kind:", JSON.stringify(counts));
     } finally { await harness.dispose(); }
   });
 

@@ -74,9 +74,7 @@ describe("steering reviewer verdicts to the lead", () => {
     const queuedCases: Array<[string, string[]]> = [
       ...["qa", "check", "review", "reviewer", "code-review", "plan-review", "builder"].map((role): [string, string[]] => [child(`thr_${role}`, `card=EXA-1 role=${role}`), ["--kind", "ready", "--body", "Done"]]),
       [child("thr_reader_q", "card=EXA-1 role=reader"), ["--kind", "question", "--need", "Pick A or B.", "--body", "Details"]],
-      [child("thr_reader_i", "card=EXA-1 role=reader"), ["--kind", "info", "--body", "Note"]],
       [child("thr_critic_q", "card=EXA-1 role=critic"), ["--kind", "question", "--need", "Pick A or B.", "--body", "Details"]],
-      [child("thr_critic_i", "card=EXA-1 role=critic"), ["--kind", "info", "--body", "Note"]],
       // A brief that names no role, no brief at all, one that cannot be read, one about another card, or a blank role.
       [child("thr_norole", "card=EXA-1"), ["--kind", "ready", "--body", "Done"]],
       [child("thr_nobrief", null), ["--kind", "ready", "--body", "Done"]],
@@ -111,8 +109,10 @@ describe("steering reviewer verdicts to the lead", () => {
     expect(modes().slice(before)).toEqual(["steer-if-active"]);
     expect(harness.sdk.callsTo("threads.queuedMessages.update")).toEqual([]);
     expect(queued).toEqual([row]);
-    // A report that is no verdict still extends the queued notice.
+    // INFO leaves the queued notice untouched; an action report still extends it.
     expect((await run(reader, "--kind", "info", "--body", "Note")).exitCode).toBe(0);
+    expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(0);
+    expect((await run(reader, "--kind", "question", "--need", "Decide.", "--body", "Note")).exitCode).toBe(0);
     expect(harness.sdk.callsTo("threads.queuedMessages.update")).toHaveLength(1);
     expect(modes().slice(before)).toEqual(["steer-if-active"]);
   });

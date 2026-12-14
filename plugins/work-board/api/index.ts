@@ -811,12 +811,14 @@ export async function reportToParent(
   bb: BbPluginApi,
   store: TasksApiStore,
   input: { taskId: string; threadId: string; kind: ReportKind; body: string; need?: string },
-): Promise<{ parentThreadId: string; notified: boolean; stateUpdated: boolean }> {
+): Promise<{ parentThreadId: string | null; notified: boolean; stateUpdated: boolean; accepted?: boolean; delivery?: "suppressed_by_policy" }> {
   const need = reportNeed(input.kind, input.need);
   if (input.kind === "info") {
     if (!input.body.trim()) throw new Error("Report body must not be blank");
     if (Buffer.byteLength(input.body, "utf8") > STATE_LIMIT) throw new Error("Info report body must be at most 4,096 UTF-8 bytes");
     assertNoSecrets(input.body, "info report body");
+    const sender = await bb.sdk.threads.get({ threadId: input.threadId });
+    return { parentThreadId: sender.parentThreadId ?? null, accepted: true, delivery: "suppressed_by_policy", notified: false, stateUpdated: false };
   }
   const body = need ? `Needed: ${need}\n\n${input.body}` : input.body;
   if (reportNeedsAction(input.kind) && recentOwnQuestion(bb, input.taskId, input.threadId))
@@ -829,7 +831,7 @@ export async function reportToParent(
     throw new Error(`Parent thread ${parentThreadId} is archived or deleted`);
   const label = input.kind.toUpperCase();
   const task = store.tasks.getTask(input.taskId)!;
-  const stateUpdated = input.kind !== "info" && !role.helper;
+  const stateUpdated = !role.helper;
   if (stateUpdated) {
     // A "Handoff:" line points a compacted or successor session at its notes; a report must not drop it.
     const handoff = (task.progressNote ?? "").split("\n").filter((line) => line.startsWith("Handoff:"));

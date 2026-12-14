@@ -3953,14 +3953,14 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
         }),
 
         report: cliCommand({
-          summary: "Send your parent a task report through the queue",
+          summary: "Report a handoff or action to your parent; INFO is accepted without delivery",
           positionals: [KEY_POSITIONAL],
           options: {
             kind: {
               type: "enum",
               values: REPORT_KINDS,
               required: true,
-              description: "ready for handoff, question or blocker for action, info for news without changing the card",
+              description: "ready for handoff, question or blocker for action; info is accepted but not delivered",
             },
             need: {
               type: "string",
@@ -4013,6 +4013,10 @@ ${activity.diagnostics?.inactiveSessions.map((session) => `@thread:${session.thr
                 need,
               });
               const attach = kind === "info" ? { attached: false, warnings: [] } : await attachCardSession(task.id, threadId);
+              if (result.delivery === "suppressed_by_policy")
+                return input.options.json
+                  ? JSON.stringify({ ...result, ...attach })
+                  : { exitCode: 0, stdout: "INFO accepted; not delivered by policy. Use update --progress for routine progress.", stderr: "" };
               if (!result.notified)
                 throw new CliError(
                   `${result.stateUpdated ? `Saved the ${input.options.kind} report as Current state of ${task.key}` : `Did not save the ${input.options.kind} report`}, but could not wake parent ${result.parentThreadId}`,
