@@ -181,3 +181,17 @@ line; each renders its own card.
 - Unknown options and stray arguments are errors, never ignored, and every
   missing required value is reported in one error. A failing command run with
   `--json` prints `{"ok":false,"error":{"code","message","hint"?}}` on stdout.
+
+## Compact reads
+
+These commands read recorded evidence. They do not discover sessions, refresh GitHub or grant permission to start.
+
+```sh
+bb work-board dependency list EXA-1 --json
+bb work-board preflight EXA-1 --json
+bb work-board attention --project EXA --limit 50 --json
+```
+
+- Run the dependency command first. Use `preflight` for the stored caller role, status, plan and active exemption, recap gate, owner wait, pauses, unmet predecessors and the next check. A missing caller is unknown. A stored assignment says nothing about whether the thread is live. Read the stored assignment (`session.state` and `session.role`) separately from eligibility for new assignments (`session.inCatalog`). A current lead or planner can retain duties even when the key is no longer listed. A former lead is historical. Each action checks its own permissions. The predecessor sample gives up to ten keys and statuses, unmet first. Only the project's Done role satisfies a predecessor. Use the full dependency read for all links. After starting, check your role again with `show KEY --brief`.
+- `attention` scans non-archived cards in manual order, including epics and subtasks. It returns `scanned`, `items` and `nextCursor`. Each item carries the key, status, owner and recap waits, stale flags, unknown evidence, the unmet count and up to ten unmet keys. Check `unknown` even when there are no stale flags. An unread PR can coexist with a known open one.
+- `--limit` counts cards scanned before filtering (1–100, default 50). Continue with the same project and `--cursor` until `nextCursor` is null, even if `items` is empty. Each page reflects its own read time. Restart without a cursor if the list changed. Inspect individual cases with `show KEY --brief`. Drop `--json` for compact text.

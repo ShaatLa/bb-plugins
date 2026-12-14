@@ -9,6 +9,8 @@ description: "Work on or manage records in Work Board, including task keys such 
 
 Run `bb work-board dependency list KEY --json` first. Only the project's Done status satisfies a predecessor. Canceled and reopened tasks still block work. Report blockers.
 
+For a short check before starting, use `bb work-board preflight KEY` after the dependency read. For owner waits, stale status and unmet dependencies, scan `bb work-board attention --project PREFIX`. Follow cursors even across empty pages. Both use stored evidence. See [task commands](references/tasks.md).
+
 Read `bb work-board show KEY --brief` before comments and check your role again after start. Fetch relevant files with `bb work-board attachment get ID --out PATH`. Use the suggested commands for omitted details. Prefer text unless a script needs JSON. For history, start with `bb work-board comment list KEY --preview --limit 20`, then `bb work-board comment show ID`.
 
 - The responsible worker runs `bb work-board attach KEY` unless already delegated. Follow the start hint and project workflow. Check status IDs in `bb work-board project show PREFIX --json`. A tracker prefix or ID differs from a bb project ID.

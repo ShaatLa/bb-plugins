@@ -82,6 +82,7 @@ import {
   TASKS_PAGE_DEFAULT_LIMIT,
   TASKS_PAGE_MAX_LIMIT,
 } from "../shared/pagination";
+import { attentionText, createSummaries, preflightText } from "./summaries";
 import { bytes, detail, oneLine, table } from "./format";
 import { allocatePrefix } from "./prefix";
 import { seedDemo } from "./seed";
@@ -958,6 +959,7 @@ export function registerTasksCli(
 ): void {
   const structured = createStructuredStore(bb, store);
   const domain = registerHandlers(bb, store, structured);
+  const summaries = createSummaries(bb.storage.database(), store.tasks, domain);
   // A session that took its card by message is never attached by title; its first report or state note attaches it.
   const attachCardSession = async (taskId: string, threadId: string): Promise<{ attached: boolean; warnings: string[] }> => {
     try {
@@ -1033,6 +1035,31 @@ export function registerTasksCli(
       description:
         "Tasks are addressed by key (ABC-12) or ULID. --project takes a tracker project prefix or id, never a bb project id (proj_...).",
       commands: {
+        preflight: cliCommand({
+          summary: "Read stored role, planning and waits before work. Advisory only. Still run dependency list first.",
+          positionals: [KEY_POSITIONAL],
+          options: { json: JSON_OPTION },
+          run: (input, ctx) => guard(async () => {
+            const task = await resolveTask(domain, input.positionals["key-or-id"]);
+            const result = await summaries.preflight(task.id, ctx.threadId);
+            return input.options.json ? JSON.stringify(result) : preflightText(result);
+          }),
+        }),
+        attention: cliCommand({
+          summary: "Scan a page for owner waits, stale status, unmet dependencies or unknown evidence",
+          options: {
+            project: REQUIRED_PROJECT_OPTION,
+            limit: { type: "integer", min: 1, max: 100, default: 50, description: "Cards scanned before filtering" },
+            cursor: { type: "string", description: "Continue from nextCursor, even after an empty page" },
+            json: JSON_OPTION,
+          },
+          run: (input, ctx) => guard(async () => {
+            const project = await requiredProject(domain, ctx, input.options.project);
+            const { limit, cursor } = input.options;
+            const result = await summaries.attention(project.id, limit, cursor);
+            return input.options.json ? JSON.stringify(result) : attentionText(result, project.prefix, limit);
+          }),
+        }),
         pause: cliCommand({
           summary: "Pause an unfinished task while waiting",
           description: "A turn on a thread linked to the card also ends the pause.",
