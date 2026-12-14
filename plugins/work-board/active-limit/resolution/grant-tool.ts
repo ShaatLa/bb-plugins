@@ -10,7 +10,7 @@ const pair = z.strictObject({
   key: z.string().min(1).max(40).describe("The approved card, e.g. EXA-12"),
   attemptId: z.string().min(1).max(128), reservationId: z.string().min(1).max(64), childThreadId: z.string().startsWith("thr_").max(200),
 });
-const parameters = z.strictObject({
+export const parameters = z.strictObject({
   key: z.string().min(1).max(40).describe("The card that carries the owner's decision question, e.g. EXA-12"),
   decisionId: z.string().min(1).max(64).describe("The owner's question id"),
   decisionRevision: z.number().int().min(1).describe("The revision of the owner's answer"),

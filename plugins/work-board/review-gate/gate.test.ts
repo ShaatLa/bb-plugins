@@ -729,14 +729,14 @@ describe("work_board_pr_contributor_add", () => {
   });
 
   it("is a registered tool only: no contributor RPC or CLI command, and the skills and instructions are as before", async () => {
-    const host = createFakePluginHost({ pluginId: "work-board" });
+    const host = createFakePluginHost({ pluginId: "work-board", agentSkillIds: ["work-board"] });
     hosts.push(host);
     await plugin(host.bb);
     const registrations = host.harness.inspection.registrations;
     expect(registrations.agentTools.map((entry) => entry.name)).toContain(PR_CONTRIBUTOR_TOOL);
-    expect(registrations.agentConfigurationProvider).toBeNull(); // a configure callback would replace the plugin's skill selection
     expect(registrations.instructionProvider).toBeTypeOf("function");
     const config = await host.harness.resolveAgentConfiguration({ thread: { id: "thr_t", title: null, parentThreadId: null, sourceThreadId: null }, project: { id: "proj_p", kind: "git", name: "P", gitRemoteUrl: null }, environment: { id: "env_e", name: "E", path: "/tmp", branchName: null, workspaceProvisionType: null }, host: { id: "host_h", name: "H" }, provider: { id: "claude-code", model: null, capabilities: { supportsNativeUserQuestion: true } }, origin: { kind: "user", pluginId: null }, pluginMetadata: {} } as never);
+    expect(config.skills).toEqual(["work-board"]);
     expect(config.tools.map((entry) => entry.name)).toContain(PR_CONTRIBUTOR_TOOL);
     await expect(host.harness.callRpc("declarePrContributor", { taskId: "x", url, actorThreadId: "thr_a" })).rejects.toThrow();
     const cli = await host.harness.runCli(["pr", "contributor", "add", "EXA-1", "--url", url]);

@@ -4,7 +4,7 @@ import type { TasksApiStore } from "../../api";
 import { errorMessage } from "../../shared/errors";
 import { closeService, CloseRefusal, TOOL_NAME, type CloseService } from "./service";
 
-const parameters = z.strictObject({
+export const parameters = z.strictObject({
   key: z.string().min(1).max(40).describe("Card key, e.g. EXA-12"),
   attemptId: z.string().min(1).max(128).describe("The attempt's id, exactly as approved"),
   reservationId: z.string().min(1).max(64).describe("The attempt's reservation id, exactly as approved"),

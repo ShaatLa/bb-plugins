@@ -11,7 +11,7 @@ import { staffingService, StaffingError } from "./service";
 export const STAFFING_TOOL = "work_board_staffing";
 
 /** The flat shape an agent tool takes; `staffingToolInput` then checks the one action it names. */
-const toolParameters = z.strictObject({
+export const toolParameters = z.strictObject({
   action: z.enum(["declare", "select_planner", "propose", "decide", "override", "retry", "emergency", "successor"]).describe("Which step: declare roles, select_planner, propose a profile, decide a mismatch, override, retry after a refusal, emergency (manual start), or successor (a logged replacement for a started role whose session is detached, archived, deleted or missing)"),
   key: z.string().min(1).describe("Card key, e.g. EXA-12"),
   role: launchRole.optional().describe("executor, designer or qa"),

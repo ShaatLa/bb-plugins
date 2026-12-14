@@ -21,7 +21,7 @@ const attachmentFields = {
 const role = roleKeySchema.nullable().describe("Role key for attach or correct; null clears the role on correct only");
 
 // Provider bridges read the properties of a top-level object to build the tool form.
-const parameters = z.strictObject({
+export const parameters = z.strictObject({
   kind: z.enum(["catalog", "attach", "correct"]),
   project: catalogFields.project.optional(),
   roles: catalogFields.roles.optional(),

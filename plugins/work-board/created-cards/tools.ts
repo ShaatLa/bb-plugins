@@ -20,15 +20,15 @@ export const ATTACH_CREATED_CARD_CHILD_TOOL = "work_board_attach_created_card_ch
 
 const refuse = (text: string) => ({ content: [{ type: "text" as const, text }], isError: true });
 const keyField = z.string().min(1).describe("Card key, e.g. EXA-12");
-const createParameters = z.strictObject({
+export const createParameters = z.strictObject({
   sourceKey: keyField.describe("Key of the open card you lead and split the new card off from"),
   title: z.string().trim().min(1).max(300).describe("Title of the new card"),
   description: z.string().max(20000).optional().describe("Description of the new card"),
   dodItems: z.array(z.string()).optional().describe("Initial Definition of done items"),
   requestId: z.string().regex(/^[A-Za-z0-9._:-]{8,64}$/).describe("Your own retry key, 8-64 characters of letters, digits and . _ : -; the same id with the same text returns the same card"),
 });
-const claimParameters = z.strictObject({ key: keyField.describe("Key of the card you created with work_board_create_card_from_source") });
-const attachParameters = z.strictObject({
+export const claimParameters = z.strictObject({ key: keyField.describe("Key of the card you created with work_board_create_card_from_source") });
+export const attachParameters = z.strictObject({
   key: keyField.describe("Key of a card whose current lead you are, created from a source card"),
   threadId: z.string().startsWith("thr_").describe("Your own child session; it names the child only, never the caller"),
   role: roleKeySchema.describe("An active project role other than lead"),

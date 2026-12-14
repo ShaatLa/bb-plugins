@@ -1,3 +1,4 @@
+import { configureAgents } from "./agent-configuration";
 import { registerDodRpc } from "./dod/rpc";
 import { registerDodTool } from "./dod/service";
 import { registerPublicApi } from "./public-api";
@@ -85,13 +86,13 @@ export default async function plugin(bb: BbPluginApi) {
   planDebtService(bb, store.tasks).register();
   // Check answers held for the agent: a per-minute safety timer, and a drain at startup for batches left by a restart.
   checkOutbox(bb, store).register();
-  // Optional self-declaration of PR contribution. No `agents.configure` here on purpose: a configure callback would replace the plugin's skill selection.
   registerPrContributorTool(bb, store);
   registerSessionRoleAuthorizeTool(bb, store);
   registerCardSessionRoleTool(bb, store);
   registerCreatedCardTools(bb, store);
   registerPlanExemptionAuthorizeTool(bb, store);
   gitSyncService(bb, store).registerManagerTool();
+  configureAgents(bb);
   // Read when a provider session starts, so only threads started or resumed after install see it.
   bb.agents.contributeInstructions(({ projectId }) =>
     store.tasks.listProjects().some((project) => project.linkedBbProjectId === projectId)
