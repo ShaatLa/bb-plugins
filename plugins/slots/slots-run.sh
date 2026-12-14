@@ -339,11 +339,11 @@ if ($mode eq "execsup") {
   }; }
   exit(128 + $num{$got}) if $got;
   my $pid = fork();
-  if (!defined $pid) { print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127; }
+  if (!defined $pid) { print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127; }
   if (!$pid) {
     $SIG{$_} = "DEFAULT" for keys %num;
     { no warnings; exec { $ARGV[0] } @ARGV; }
-    print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
+    print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127;
   }
   # A signal that landed while the command was being forked may have missed it: pass it on once.
   kill $got, $pid if $got;
@@ -381,8 +381,9 @@ if ($mode eq "exec" || $mode eq "execreg") {
   $ENV{GIT_PAGER} = "cat" unless exists $ENV{GIT_PAGER};
   $ENV{PAGER} = "cat" unless exists $ENV{PAGER};
   { no warnings; exec { $ARGV[0] } @ARGV; }
-  print STDERR "slots-run: cannot run $ARGV[0]: $!\n"; exit 127;
+  print STDERR "slots-run: cannot run ", safe_command($ARGV[0]), ": $!\n"; exit 127;
 }
+sub safe_command { my ($word) = @_; return length($word) <= 64 && $word =~ m{\A[A-Za-z0-9._+/-]+\z} ? $word : "the command"; }
 sub walk {
   my ($root, $cb, $clean, $active) = @_;
   my $rec; $rec = sub {
@@ -2417,7 +2418,13 @@ if [ -f "$dir/input-args" ]; then
     fi
   fi
 fi
-command_name=${1##*/}
+safe_word() (
+  LC_ALL=C; export LC_ALL
+  [ "${#1}" -le 64 ] || return 1
+  case $1 in ''|*[!A-Za-z0-9._+/-]*) return 1 ;; esac
+)
+command_name=
+if safe_word "$1"; then command_name=${1##*/}; fi
 case $command_name in
   [!A-Za-z0-9_]*|*[!A-Za-z0-9_.-]*) command_name= ;;
 esac

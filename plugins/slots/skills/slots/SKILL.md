@@ -251,3 +251,8 @@ Slots refuses an invalid or mismatched version in every pool. A saved copy
 without a version is refused for heavy runs. For direct heavy CLI acquires,
 pass `--direct`. Other pools can acquire directly without that flag because
 only heavy runs can be placed remotely.
+
+### Long scripts and launch errors
+
+- Put a long script in a file in the worktree and pass its path, or use `sh -c '<script>'`.
+- Slots-generated runner errors show only short plain command names or paths; long or unusual command words are omitted. Shell or C library diagnostics for a local command, whether the file exists or is missing, are not redacted by Slots and may show the command word.

@@ -360,7 +360,7 @@ case "$1 $2" in
     ${TRACK_COMMAND}if [ -n "$USE_PTY" ]; then HOME="$FAKE_HOME" python3 "$PTY_HELPER" "$@"; else HOME="$FAKE_HOME" "$@"; fi; rc=$?; echo "Terminal $id exited with code $rc."; exit "$rc" ;;
 esac
 `); await chmod(bb, 0o755);
-  const run = (command: string, extra: NodeJS.ProcessEnv = {}, options: string[] = []) => runSh([join(import.meta.dirname, "slots-run.sh"), "--spill", ...options, "--est", "1m", "--job", "t", "--", "sh", "-c", command], {
+  const run = (command: string, extra: NodeJS.ProcessEnv = {}, options: string[] = [], raw = false) => runSh([join(import.meta.dirname, "slots-run.sh"), "--spill", ...options, "--est", "1m", "--job", "t", "--", ...(raw ? [command] : ["sh", "-c", command])], {
     cwd: join(repo, "pkg"), encoding: "utf8", timeout: 20000,
     env: { ...process.env, PATH: `${join(dir, "bin")}:${process.env.PATH}`, LOG: log, FAKE_HOME: home, PTY_HELPER: join(dir, "terminal-helper.py"), SLOTS_RUN_UPLOAD_DIR: dir, SLOTS_RUN_TEST_STEP: "0.01", ...extra, HOME: home } });
   return { run, home, repo, dir, log: () => readFile(log, "utf8") };
@@ -4156,4 +4156,108 @@ it("refuses a targeted remote run when the orphan registry is full", async () =>
   expect(result.stdout).not.toContain("should-not-run");
   expect(result.stderr).toContain("the orphan registry on host_example is full; the run was not started");
   expect((await w.log()).match(/slots acquire/g)).toHaveLength(1);
+});
+
+
+it("redacts an unsafe executable in the Perl runner", async () => {
+  const pl = await SUPERVISOR();
+  const word = "x".repeat(293) + "/marker";
+  const result = spawnSync("perl", ["-e", pl, "exec", word], { encoding: "utf8", timeout: 5000 });
+  expect(result.status).toBe(127);
+  expect(result.stderr).toContain("cannot run the command:");
+  expect(result.stderr).not.toContain("marker");
+});
+
+
+it("runs a long sh script without printing its argument", async () => {
+  const script = `printf ok; exit 42 #${"x".repeat(300)}`;
+  const { result } = await run(registering("none off"), script);
+  expect(result.status).toBe(42);
+  expect(result.stdout).toBe("ok");
+  expect(result.stderr).not.toContain("x".repeat(300));
+});
+
+
+it("preserves a working executable with an unsafe name", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-space-")); dirs.push(dir);
+  const bb = join(dir, "bb"), log = join(dir, "log"), command = join(dir, "has space");
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n`);
+  await writeFile(command, "#!/bin/sh\nprintf works\nexit 42\n");
+  await chmod(bb, 0o755); await chmod(command, 0o755);
+  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", command], {
+    cwd: import.meta.dirname, encoding: "utf8", env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" }, timeout: 30000,
+  });
+  expect(result.status).toBe(42); expect(result.stdout).toBe("works");
+  expect(await readFile(log, "utf8")).not.toContain("--command-name");
+});
+
+
+it("redacts a missing unsafe command on the remote runner and in audit calls", async () => {
+  const w = await remoteWorld('echo "none off"');
+  const word = "x".repeat(293) + "/marker";
+  const result = await w.run(word, {}, [], true);
+  const audit = (await w.log()).split("\n").filter(line => line.startsWith("slots ")).join("\n");
+  expect(result.status).toBe(127);
+  expect(result.stdout + result.stderr).toContain("cannot run the command:");
+  expect(result.stdout + result.stderr + audit).not.toContain("marker");
+  expect(audit).not.toContain("--command-name");
+});
+
+
+it("redacts existing unsafe names when Perl cannot execute them", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-exec-")); dirs.push(dir);
+  const pl = await SUPERVISOR();
+  for (const [name, content, mode] of [["not executable", "x", 0o644], ["missing interpreter", "#!/missing/interpreter\n", 0o755]] as const) {
+    const path = join(dir, name); await writeFile(path, content); await chmod(path, mode);
+    for (const args of [["exec", path], ["execsup", "none", String(process.pid), path]]) {
+      const result = spawnSync("perl", ["-e", pl, ...args], { encoding: "utf8", timeout: 5000 });
+      expect(result.status).toBe(127);
+      expect(result.stderr).toContain("cannot run the command:");
+      expect(result.stderr).not.toContain(name);
+    }
+  }
+});
+
+
+it("matrix: remote and registered Perl paths redact existing unsafe executable names", async () => {
+  const w = await remoteWorld(`echo "${REG_ID} host_example"`);
+  const localDir = await mkdtemp(join(tmpdir(), "slots-matrix-perl-")); dirs.push(localDir);
+  const bb = join(localDir, "bb"), log = join(localDir, "log");
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\n${registering(`${REG_ID} host_local`)}\n`); await chmod(bb, 0o755);
+  for (const [name, content, mode] of [["bad permission", "no", 0o644], ["bad interpreter", "#!/missing/interpreter\n", 0o755]] as const) {
+    const localPath = join(localDir, name), remotePath = join(w.repo, "pkg", name);
+    await writeFile(localPath, content); await chmod(localPath, mode); await writeFile(remotePath, content); await chmod(remotePath, mode);
+    const local = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", localPath], { cwd: import.meta.dirname, encoding: "utf8", timeout: 30000, env: { ...process.env, LC_ALL: "C", HOME: localDir, PATH: `${localDir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" } });
+    const remote = await w.run(`./${name}`, { LC_ALL: "C" }, [], true);
+    for (const result of [local, remote]) {
+      expect(result.status, result.stderr + result.stdout).toBe(127);
+      expect(result.stderr + result.stdout).toContain(`slots-run: cannot run the command: ${mode === 0o644 ? "Permission denied" : "No such file or directory"}`);
+      expect(result.stderr + result.stdout).not.toContain(name);
+    }
+  }
+});
+
+
+it("matrix: the runner on the remote machine preserves a short absolute name", async () => {
+  const w = await remoteWorld('echo "none off"');
+  await writeFile(join(w.repo, "pkg", "runner.pl"), await SUPERVISOR());
+  const result = await w.run(`perl runner.pl exec "$(printf '\\057nonexistent\\057command')"`);
+  expect(result.status).toBe(127);
+  expect(result.stderr + result.stdout).toContain("cannot run /nonexistent/command:");
+});
+
+it("omits an unsafe executable's safe-looking suffix from audit", async () => {
+  const dir = await mkdtemp(join(tmpdir(), "slots-audit-")); dirs.push(dir);
+  const bb = join(dir, "bb"), log = join(dir, "log");
+  await writeFile(bb, `#!/bin/sh\nprintf '%s\\n' "$*" >> "$LOG"\ncase $2 in acquire) echo "use use-1 lease lease-2 renew 30 local-host host_local" ;; esac\n`);
+  await chmod(bb, 0o755);
+  const word = "x".repeat(80) + "/markersuffix";
+  const result = await runSh(["./slots-run.sh", "--est", "1m", "--job", "test", "--", word], {
+    cwd: import.meta.dirname, encoding: "utf8", timeout: 30000,
+    env: { ...process.env, PATH: `${dir}:${process.env.PATH}`, LOG: log, SLOTS_RUN_TEST_STEP: "0.01" },
+  });
+  expect(result.status).toBe(127);
+  const audit = await readFile(log, "utf8");
+  expect(audit).not.toContain("markersuffix");
+  expect(audit).not.toContain("--command-name");
 });

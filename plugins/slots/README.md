@@ -1312,3 +1312,8 @@ pass `--direct`. Other pools can acquire directly without that flag because
 only heavy runs can be placed remotely.
 Version refusals appear in `bb slots log` once Slots can resolve the caller
 thread and its host.
+
+### Long scripts and launch errors
+
+- Put a long script in a file in the worktree and pass its path, or use `sh -c '<script>'`.
+- Slots-generated runner errors show only short plain command names or paths; long or unusual command words are omitted. Shell or C library diagnostics for a local command, whether the file exists or is missing, are not redacted by Slots and may show the command word.
