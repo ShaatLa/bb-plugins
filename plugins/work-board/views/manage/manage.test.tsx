@@ -89,6 +89,45 @@ describe("derivePrefix", () => {
 });
 
 describe("NewTaskDialog", () => {
+  it("retries enrollment and discards checklist drafts", async () => {
+    let fails = true;
+    const calls: Array<Record<string, unknown>> = [];
+    const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
+      "config.get": (raw: unknown) => { if (fails) throw new Error("Unavailable"); return { projectId: rpcInput(raw).projectId, values: { dodEnabled: "on" } }; },
+      listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }), listTasks: () => ({ tasks: [] }), listLabels: () => ({ labels: [] }),
+      createTask: (raw: unknown) => { const input = rpcInput(raw); calls.push(input); return { ok: true, task: createdTask(input) }; },
+    } });
+    fireEvent.click((await slot.findAllByRole("button", { name: /New task/ }))[0]!);
+    fireEvent.click(await slot.findByRole("button", { name: /^Task\b/ }));
+    fireEvent.change(await slot.findByLabelText("Task title"), { target: { value: "Example" } });
+    expect(await slot.findByText(/Could not load Definition of done setting/)).toBeTruthy();
+    expect(slot.getByRole("button", { name: "Create task" })).toHaveProperty("disabled", true);
+    fails = false;
+    fireEvent.click(slot.getByRole("button", { name: "Retry" }));
+    fireEvent.change(await slot.findByLabelText("Item 1"), { target: { value: "Old requirement" } });
+    fireEvent.click(slot.getByRole("button", { name: "Discard draft" }));
+    expect((slot.getByLabelText("Item 1") as HTMLInputElement).value).toBe("");
+    expect(calls).toHaveLength(0);
+  });
+  it("requires one to ten checklist items for an enrolled task", async () => {
+    const calls: Array<Record<string, unknown>> = [];
+    const slot = renderSlot(app.navPanels[0]!, { subPath: PROJECT_ID }, { rpc: {
+      "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "on" } }),
+      listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }), listTasks: () => ({ tasks: [] }), listLabels: () => ({ labels: [] }),
+      createTask: (raw: unknown) => { const input = rpcInput(raw); calls.push(input); return { ok: true, task: createdTask(input) }; },
+    } });
+    fireEvent.click((await slot.findAllByRole("button", { name: /New task/ }))[0]!);
+    fireEvent.click(await slot.findByRole("button", { name: /^Task\b/ }));
+    fireEvent.change(await slot.findByLabelText("Task title"), { target: { value: "Example" } });
+    const item = await slot.findByLabelText("Item 1");
+    expect(slot.getByRole("button", { name: "Create task" })).toHaveProperty("disabled", true);
+    fireEvent.change(item, { target: { value: "First" } });
+    for (let index = 2; index <= 10; index++) { fireEvent.click(slot.getByRole("button", { name: "Add item" })); fireEvent.change(slot.getByLabelText(`Item ${index}`), { target: { value: `Item ${index}` } }); }
+    expect(slot.getByRole("button", { name: "Add item" })).toHaveProperty("disabled", true);
+    fireEvent.click(slot.getByRole("button", { name: "Create task" }));
+    await waitFor(() => expect(calls).toHaveLength(1));
+    expect(calls[0]?.dodItems).toHaveLength(10);
+  });
   it("persists the epic selected in the creation dialog through the real RPC and database", async () => {
     const { bb, harness } = createFakePluginHost({ pluginId: "work-board" });
     try {
@@ -120,6 +159,7 @@ describe("NewTaskDialog", () => {
         {
           context: { threadId: "thr_owner_creator" },
           rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
             listProjects: (input) => harness.callRpc("listProjects", input),
             listFolders: () => harness.callRpc("listFolders"),
             listPresets: () => harness.callRpc("listPresets"),
@@ -212,6 +252,7 @@ describe("NewTaskDialog", () => {
           { subPath: PROJECT_ID },
           {
             rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
               listProjects: () => ({ projects: [project, otherProject] }),
               listFolders: () => ({ folders: [] }),
               listPresets: () => ({ presets: [] }),
@@ -292,6 +333,7 @@ describe("NewTaskDialog", () => {
       { subPath: PROJECT_ID },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),
@@ -328,6 +370,7 @@ describe("NewTaskDialog", () => {
       { subPath: PROJECT_ID },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),
@@ -374,6 +417,7 @@ describe("NewTaskDialog", () => {
       { subPath: PROJECT_ID },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),
@@ -407,6 +451,7 @@ describe("NewTaskDialog", () => {
       { subPath: PROJECT_ID },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),
@@ -440,6 +485,7 @@ describe("NewTaskDialog", () => {
       { subPath: PROJECT_ID },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),
@@ -494,6 +540,7 @@ describe("NewTaskDialog", () => {
 describe("NewTaskDialog drafts", () => {
   function draftRpc(createCalls: Array<Record<string, unknown>>) {
     return {
+      "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
       listProjects: () => ({ projects: [project] }),
       listFolders: () => ({ folders: [] }),
       listPresets: () => ({ presets: [] }),
@@ -660,6 +707,7 @@ describe("NewTaskDialog attachments", () => {
   });
 
   const dialogRpc = () => ({
+    "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [project] }),
     listFolders: () => ({ folders: [] }),
     listPresets: () => ({ presets: [] }),
@@ -1027,6 +1075,7 @@ describe("PresetDialog environment section", () => {
       { subPath: "manage" },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [project] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets }),
@@ -1151,6 +1200,7 @@ describe("Manage folders", () => {
       { subPath: "manage" },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({
             projects: [{ ...project, folderId: parentFolder.id }],
           }),
@@ -1328,6 +1378,7 @@ describe("Manage projects", () => {
   async function renderProjects(overrides: Record<string, unknown> = {}) {
     const slot = renderSlot(app.navPanels[0]!, { subPath: "manage" }, {
       rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
         listProjects: () => ({ projects: [project] }),
         listFolders: () => ({ folders: [] }),
         listPresets: () => ({ presets: [] }),
@@ -1387,6 +1438,7 @@ describe("NewProjectDialog", () => {
       { subPath: "" },
       {
         rpc: {
+          "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
           listProjects: () => ({ projects: [] }),
           listFolders: () => ({ folders: [] }),
           listPresets: () => ({ presets: [] }),

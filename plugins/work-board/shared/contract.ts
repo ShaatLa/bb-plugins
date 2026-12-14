@@ -590,9 +590,13 @@ const tasksDomainErrorSchema = z
       "attachment_referenced",
       "idempotency_target_gone",
       "due_date_conflict",
+      "dod_incomplete",
+      "dod_context_changed",
     ]),
     message: z.string(),
     currentDueDate: dueDateSchema.nullable().optional(),
+    unchecked: z.array(z.object({ id: z.string(), text: z.string() }).strict()).optional(),
+    expectedDodContext: z.string().optional(),
   })
   .strict();
 
@@ -662,6 +666,8 @@ const updateTaskInputSchema = z
     status: taskStatusSchema.optional(),
     dodOverrideReason: z.string().optional(),
     dodAuthorization: z.string().optional(),
+    reportDodRefusal: z.literal(true).optional(),
+    expectedDodContext: z.string().optional(),
     priority: taskPrioritySchema.optional(),
     dueDate: dueDateSchema.nullable().optional(),
     expectedDueDate: dueDateSchema.nullable().optional(),
@@ -1917,6 +1923,7 @@ export const tasksRpcContract = {
         status: taskStatusSchema,
         beforeTaskId: idSchema.nullable().optional(),
         afterTaskId: idSchema.nullable().optional(),
+        reportDodRefusal: z.literal(true).optional(),
         agentThreadId: evidenceThreadSchema.nullable().optional(),
         authorName: nonBlankStringSchema.default("You"),
       })

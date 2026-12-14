@@ -4,6 +4,7 @@ import { afterEach, describe, expect, it, vi } from "vitest";
 import { loadPluginApp, renderSlot } from "@get-bb/plugin-sdk/testing/app";
 import { makeThreadResponse } from "@get-bb/plugin-sdk/testing";
 import { makeTask, rpcInput, taskTab } from "../../test-fixtures.js";
+import { resetTaskDatasetCachesForTest } from "../../shell/task-dataset";
 import { loadListPreference, storeListPreference } from "../list/list-preference.js";
 
 if (!globalThis.ResizeObserver) {
@@ -52,6 +53,8 @@ function directiveProps(attributes: Record<string, string>) {
 
 function taskDetailRpc(getTaskByKey: () => { task: typeof task }) {
   return {
+    dodShow: () => ({ dod: null }),
+    "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
     getTaskByKey,
     listProjects: () => ({ projects: [] }),
     getTask: () => ({ task: null }),
@@ -266,6 +269,56 @@ describe("Task directive card", () => {
 });
 
 describe("Task embed panel", () => {
+  it("keeps long refusal items in a scrollable keyboard-dismissable dialog", async () => {
+    const items = Array.from({ length: 10 }, (_, index) => ({ id: `item_${index}`, text: `${index}: ${"Long requirement ".repeat(30)}` }));
+    const slot = renderSlot(taskTab(app), { threadId: "thr_viewed", environment: null }, {
+      experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-4" } },
+      rpc: { ...taskDetailRpc(() => ({ task })), updateTask: () => ({ ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: items, expectedDodContext: "context" } }) },
+    });
+    fireEvent.keyDown(await slot.findByRole("button", { name: "Change task status" }), { key: "ArrowDown" });
+    fireEvent.click(await slot.findByRole("menuitem", { name: "Done" }));
+    const prompt = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+    expect(prompt.className).toContain("overflow-y-auto");
+    expect(within(prompt).getAllByRole("listitem")).toHaveLength(10);
+    expect(within(prompt).getByLabelText("Reason for override")).toBeTruthy();
+    fireEvent.keyDown(document.activeElement ?? document.body, { key: "Escape" });
+    await waitFor(() => expect(slot.queryByRole("dialog", { name: "Incomplete Definition of done" })).toBeNull());
+  });
+  it("asks for an override after a structured refusal and sends its context", async () => {
+    const updates: Record<string, unknown>[] = [];
+    const slot = renderSlot(taskTab(app), { threadId: "thr_viewed", environment: null }, {
+      experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-4" } },
+      rpc: { ...taskDetailRpc(() => ({ task })), listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Example", prefix: "TSK", nextTaskNumber: 5, color: "blue", folderId: null, linkedBbProjectId: null, createdAt: task.createdAt }] }),
+        updateTask: (raw: unknown) => { const input = rpcInput(raw); updates.push(input); return input.dodOverrideReason ? { ok: false, error: { code: "dod_context_changed", message: "Context changed" } } : { ok: false, error: { code: "dod_incomplete", message: "Unchecked", unchecked: [{ id: "item_example", text: "Review result" }], expectedDodContext: "context_example" } }; },
+      },
+    });
+    fireEvent.keyDown(await slot.findByRole("button", { name: "Change task status" }), { key: "ArrowDown" });
+    fireEvent.click(await slot.findByRole("menuitem", { name: "Done" }));
+    const prompt = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+    expect(within(prompt).getByText("Review result")).toBeTruthy();
+    expect(within(prompt).getByRole("button", { name: "Confirm override" })).toHaveProperty("disabled", true);
+    fireEvent.change(within(prompt).getByLabelText("Reason for override"), { target: { value: "Accepted" } });
+    fireEvent.click(within(prompt).getByRole("button", { name: "Confirm override" }));
+    await waitFor(() => expect(updates).toHaveLength(2));
+    expect(updates[1]).toMatchObject({ taskId: task.id, status: "done", dodOverrideReason: "Accepted", expectedDodContext: "context_example" });
+    expect(await slot.findByText("Context changed")).toBeTruthy();
+  });
+  it("marks an item with evidence as the owner without using the viewed thread identity", async () => {
+    let checked = false;
+    const mark = vi.fn(() => { checked = true; return { dod: { frozen: true, items: [{ id: "item_example", text: "Review result", checked }] } }; });
+    const slot = renderSlot(taskTab(app), { threadId: "thr_viewed", environment: null }, {
+      experimental_fixedTabTarget: { tabId: "task", target: { taskKey: "TSK-4" } },
+      rpc: { ...taskDetailRpc(() => ({ task })), listProjects: () => ({ projects: [{ id: PROJECT_ID, name: "Example", prefix: "TSK", nextTaskNumber: 5, color: "blue", folderId: null, linkedBbProjectId: null, createdAt: task.createdAt }] }), dodShow: () => ({ dod: { frozen: true, items: [{ id: "item_example", text: "Review result", checked }] } }), dodSetChecked: mark },
+    });
+    fireEvent.click(await slot.findByRole("checkbox", { name: "Review result" }));
+    const save = slot.getByRole("button", { name: "Save" });
+    expect(save).toHaveProperty("disabled", true);
+    fireEvent.change(slot.getByLabelText("Evidence"), { target: { value: "https://example.com/evidence" } });
+    fireEvent.click(save);
+    await waitFor(() => expect(mark).toHaveBeenCalledTimes(1));
+    expect(mark.mock.calls[0]).toEqual([{ key: task.id, id: "item_example", checked: true, detail: "https://example.com/evidence", expectedItemText: "Review result", expectedChecked: false }]);
+    await waitFor(() => expect(slot.getByRole("checkbox", { name: "Review result" })).toHaveProperty("checked", true));
+  });
   it("shows the linked project's active card limit in the thread board", async () => {
     const slot = renderSlot(taskTab(app), { threadId: "thr_limit", environment: null }, {
       sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_limit", projectId: "proj_thread" }) } },
@@ -465,7 +518,7 @@ describe("Task embed panel", () => {
       fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
       await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(1));
       expect(boardMove.mock.calls[0]).toEqual([{
-        taskId: task.id, status: "todo", beforeTaskId: null, afterTaskId: target.id, authorName: "You",
+        taskId: task.id, status: "todo", beforeTaskId: null, afterTaskId: target.id, authorName: "You", reportDodRefusal: true,
       }]);
       expect(Array.from(column.querySelectorAll("[data-task-key]"), (card) => card.getAttribute("data-task-key"))).toEqual([task.key, target.key]);
       fireEvent.click(slot.getByRole("button", { name: "Clear" }));
@@ -505,6 +558,116 @@ describe("Task embed panel", () => {
       rectSpy.mockRestore();
     }
   });
+
+  it("undoes a refused drag even if the board refresh fails", async () => {
+    let failReads = false;
+    const target = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT3", projectId: PROJECT_ID, key: "TSK-3", title: "Neighbour", status: "todo", position: 200 });
+    const boardMove = vi.fn(() => { failReads = true; return { ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: [{ id: "item", text: "Review" }], expectedDodContext: "context" } }; });
+    const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+      sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+      rpc: { ...boardRpc(), boardMove, listTasks: (raw: unknown) => { if (failReads) throw new Error("Unavailable"); return { tasks: rpcInput(raw).activeOnly ? [] : [target, task], nextCursor: null }; } },
+    });
+    const dragged = (await slot.findByText(task.title)).closest<HTMLElement>("[data-task-key]")!;
+    const targetCard = slot.getByText(target.title).closest<HTMLElement>("[data-task-key]")!;
+    const column = slot.container.querySelector<HTMLElement>('[data-board-column="todo"]')!;
+    const rect = { x: 0, y: 0, left: 0, top: 0, right: 230, bottom: 300, width: 230, height: 300, toJSON() {} };
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this.hasAttribute("data-board-column") && this !== column) return { ...rect, left: 300, right: 530 };
+      return this === targetCard ? { ...rect, top: 80, bottom: 120, height: 40 } : rect;
+    });
+    try {
+      fireEvent.pointerDown(dragged, { button: 0, clientX: 10, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
+      await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+      await waitFor(() => expect(slot.container.querySelector(`[data-board-column="${task.status}"] [data-task-key="${task.key}"]`)).not.toBeNull());
+    } finally { spy.mockRestore(); }
+  });
+
+  it("keeps a newer drag when an older drag is refused", async () => {
+    let rejectFirst!: (result: unknown) => void;
+    const first = new Promise(resolve => { rejectFirst = resolve; });
+    let calls = 0;
+    const boardMove = vi.fn(() => ++calls === 1 ? first : new Promise(() => {}));
+    const target = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT3", projectId: PROJECT_ID, key: "TSK-3", title: "Neighbour", status: "todo", position: 200 });
+    const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+      sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+      rpc: { ...boardRpc(), boardMove, listTasks: (raw: unknown) => ({ tasks: rpcInput(raw).activeOnly ? [] : [target, task], nextCursor: null }) },
+    });
+    const dragged = (await slot.findByText(task.title)).closest<HTMLElement>("[data-task-key]")!;
+    const todo = slot.container.querySelector<HTMLElement>('[data-board-column="todo"]')!;
+    const original = slot.container.querySelector<HTMLElement>(`[data-board-column="${task.status}"]`)!;
+    const rect = { x: 0, y: 0, left: 0, top: 0, right: 230, bottom: 300, width: 230, height: 300, toJSON() {} };
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === todo.parentElement?.parentElement) return { ...rect, right: 900, width: 900 };
+      if (this === todo) return rect;
+      if (this === original) return { ...rect, x: 300, left: 300, right: 530 };
+      if (this.hasAttribute("data-board-column")) return { ...rect, x: 600, left: 600, right: 830 };
+      return rect;
+    });
+    try {
+      fireEvent.pointerDown(dragged, { button: 0, clientX: 310, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(1));
+      const moved = await waitFor(() => { const node = todo.querySelector<HTMLElement>(`[data-task-key="${task.key}"]`); expect(node).not.toBeNull(); return node!; });
+      fireEvent.pointerDown(moved, { button: 0, clientX: 10, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: 310, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 310, clientY: 40 });
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(2));
+      rejectFirst({ ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: [{ id: "item", text: "Review" }], expectedDodContext: "context" } });
+      await waitFor(() => expect(original.querySelector(`[data-task-key="${task.key}"]`)).not.toBeNull());
+      expect(slot.queryByRole("dialog", { name: "Incomplete Definition of done" })).toBeNull();
+    } finally { spy.mockRestore(); }
+  });
+
+  it("restores the confirmed placement after two refused drags and a failed reload", async () => {
+    let rejectFirst!: (result: unknown) => void;
+    const first = new Promise(resolve => { rejectFirst = resolve; });
+    let rejectSecond!: (result: unknown) => void;
+    const second = new Promise(resolve => { rejectSecond = resolve; });
+    let failReads = false;
+    let calls = 0;
+    const boardMove = vi.fn(() => ++calls === 1 ? first : second);
+    const target = makeTask({ id: "01HZZZZZZZZZZZZZZZZZZZZZT3", projectId: PROJECT_ID, key: "TSK-3", title: "Neighbour", status: "todo", position: 200 });
+    const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {
+      sdk: { threads: { get: async () => makeThreadResponse({ id: "thr_1", projectId: "proj_thread" }) } },
+      rpc: { ...boardRpc(), boardMove, listTasks: (raw: unknown) => { if (failReads) throw new Error("Unavailable"); return { tasks: rpcInput(raw).activeOnly ? [] : [target, task], nextCursor: null }; } },
+    });
+    const dragged = (await slot.findByText(task.title)).closest<HTMLElement>("[data-task-key]")!;
+    const todo = slot.container.querySelector<HTMLElement>('[data-board-column="todo"]')!;
+    const original = slot.container.querySelector<HTMLElement>(`[data-board-column="${task.status}"]`)!;
+    const rect = { x: 0, y: 0, left: 0, top: 0, right: 230, bottom: 300, width: 230, height: 300, toJSON() {} };
+    const spy = vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+      if (this === todo.parentElement?.parentElement) return { ...rect, right: 900, width: 900 };
+      if (this === todo) return rect;
+      if (this === original) return { ...rect, x: 300, left: 300, right: 530 };
+      if (this.hasAttribute("data-board-column")) return { ...rect, x: 600, left: 600, right: 830 };
+      return rect;
+    });
+    try {
+      fireEvent.pointerDown(dragged, { button: 0, clientX: 310, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(1));
+      const moved = await waitFor(() => { const node = todo.querySelector<HTMLElement>(`[data-task-key="${task.key}"]`); expect(node).not.toBeNull(); return node!; });
+      failReads = true;
+      fireEvent.pointerDown(moved, { button: 0, clientX: 10, clientY: 150 });
+      fireEvent.pointerMove(window, { clientX: 10, clientY: 40 });
+      fireEvent.pointerUp(window, { clientX: 10, clientY: 40 });
+      await waitFor(() => expect(boardMove).toHaveBeenCalledTimes(2));
+      await waitFor(() => expect(todo.querySelector(`[data-task-key="${task.key}"]`)).not.toBeNull());
+      expect(original.querySelector(`[data-task-key="${task.key}"]`)).toBeNull();
+      rejectFirst({ ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: [{ id: "item", text: "Review" }], expectedDodContext: "context" } });
+      await new Promise(resolve => setTimeout(resolve, 0));
+      resetTaskDatasetCachesForTest();
+      rejectSecond({ ok: false, error: { code: "dod_incomplete", message: "Incomplete", unchecked: [{ id: "item", text: "Review" }], expectedDodContext: "context" } });
+      const dialog = await slot.findByRole("dialog", { name: "Incomplete Definition of done" });
+      fireEvent.click(within(dialog).getByRole("button", { name: "Cancel" }));
+      await waitFor(() => expect(original.querySelector(`[data-task-key="${task.key}"]`)).not.toBeNull());
+    } finally { spy.mockRestore(); }
+  });
+
 
   it("keeps task links from messages working and offers a return to the thread's board", async () => {
     const slot = renderSlot(taskTab(app), { threadId: "thr_1", environment: null }, {

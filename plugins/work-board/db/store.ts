@@ -1,7 +1,8 @@
 import { freezesDod, transitionDod } from "../dod/lifecycle";
 import { dodEnabled } from "../dod/setting";
 import { createDod } from "../dod/store";
-import { completionClass, dodCompletionRefusal } from "../dod/completion";
+import { completionClass, dodCompletionRefusal, dodContext, DodIncomplete } from "../dod/completion";
+import { readDod } from "../dod/store";
 import { revokeDodCheckGrants, revokeDodOverrideGrants } from "../dod/grants";
 import { workerAttachmentSql } from "../activity/qualification";
 import { checkReceiptSchema, receiptInScope } from "../shared/check-receipt";
@@ -1787,7 +1788,7 @@ export function createTasksStore(db: PluginDatabase, log: (message: string) => v
   function validateWorkflowTransition(task: Task, status: string, source?: Project, overrideDod = false) {
     const destination = requireProject(task.projectId);
     const dodRefusal = dodCompletionRefusal(db, task, source ?? destination, destination, status);
-    if (dodRefusal && !overrideDod) throw new Error(dodRefusal);
+    if (dodRefusal && !overrideDod) throw new DodIncomplete(dodRefusal, (readDod(db, task.id)?.items ?? []).filter(item => !item.checked).map(({ id, text }) => ({ id, text })), dodContext(db, task, destination, status));
     const gate = source ? gateRefusal(task, status, source, requireProject(task.projectId)) : planGate(task, status);
     if (gate) throw new Error(gate);
     // The source status is judged by the project it was in, the target by the project as it is now (they differ in a deletion move).

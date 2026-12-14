@@ -4,10 +4,25 @@ import type { WorkflowPolicy } from "../shared/workflow-policy";
 import { resolveRoles } from "../shared/status-roles";
 import { isClosedStatus } from "../shared/workflow-policy";
 import { readDod } from "./store";
+import { createHash } from "node:crypto";
 
 type Database = ReturnType<BbPluginApi["storage"]["database"]>;
 
 type WorkflowProject = { id: string; workflowPolicy?: Partial<WorkflowPolicy> | null; statuses?: ReadonlyArray<{ id: string }> | null };
+
+/** Captured in the status transaction, so an override cannot apply to a different decision. */
+export function dodContext(db: Database, task: Pick<Task, "id" | "projectId" | "status" | "archivedAt">, project: WorkflowProject, target: string): string {
+  const history = db.prepare<[string], { id: string; body: string }>(
+    "SELECT id, body FROM comments WHERE task_id=? AND kind='system' AND (body LIKE 'Status %' OR body LIKE 'Status:%' OR body LIKE 'Definition of done %') ORDER BY rowid",
+  ).all(task.id);
+  return createHash("sha256").update(JSON.stringify({ taskId: task.id, projectId: task.projectId, archivedAt: task.archivedAt, status: task.status, target, policy: project.workflowPolicy, statuses: project.statuses, dod: readDod(db, task.id), history })).digest("hex");
+}
+
+export class DodIncomplete extends Error {
+  constructor(message: string, readonly unchecked: { id: string; text: string }[], readonly expectedDodContext: string) {
+    super(message);
+  }
+}
 
 export function isCompletion(project: WorkflowProject, status: string): boolean {
   return status !== resolveRoles(project).canceled && isClosedStatus(project, status);

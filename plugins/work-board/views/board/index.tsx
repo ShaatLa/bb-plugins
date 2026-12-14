@@ -66,6 +66,7 @@ import {
 
 import { ThreadHealthMarkers } from "../../components/thread-health-markers";
 import { DetailToasts, useDetailToasts } from "../detail/toast";
+import { useDodRefusal } from "../detail/dod-refusal";
 import { errorMessage } from "../../shared/errors";
 
 const DRAG_THRESHOLD_PX = 5;
@@ -390,6 +391,8 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         patchBoard(queryRpc, projectId, current, signals, false),
     },
   );
+  const refusal = useDodRefusal(() => { void board.refresh(); }, push, "owner");
+  useEffect(() => { refusal.cancel(); }, [projectId]);
 
   // With a day the board shows the history's cards among all the cards: not before every page and the history are in, and never
   // a partial set after a failed page.
@@ -438,6 +441,9 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
   }, [board.data, statusIds]);
   const columnsRef = useRef(columns);
   columnsRef.current = columns;
+  const moveVersions = useRef(new Map<string, number>());
+  const boardMoveGeneration = useRef(0);
+  const confirmedPlacements = useRef(new Map<string, { status: string; index: number; previousId?: string; nextId?: string }>());
   const labelOptions = useMemo(() => labelFilterOptions([...labelsById.values()]), [labelsById]);
   const labelIds = useMemo(() => selectedLabelIds(labelOptions, filters.labelNames), [labelOptions, filters.labelNames]);
   const visibleColumns = useMemo(() => columns &&
@@ -546,9 +552,30 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
     toStatus: TaskStatus,
     dropIndex: number,
   ) => {
+    const attempt = refusal.start();
     const current = columnsRef.current;
     const visible = visibleColumnsRef.current;
     if (!current || !visible) return;
+    const version = (moveVersions.current.get(taskId) ?? 0) + 1;
+    moveVersions.current.set(taskId, version);
+    const boardGeneration = ++boardMoveGeneration.current;
+    const source = Object.entries(current).find(([, tasks]) => tasks.some(task => task.id === taskId));
+    const originalIndex = source?.[1].findIndex(task => task.id === taskId) ?? -1;
+    const previousId = originalIndex > 0 ? source?.[1][originalIndex - 1]?.id : undefined;
+    const nextId = originalIndex >= 0 ? source?.[1][originalIndex + 1]?.id : undefined;
+    if (source && !confirmedPlacements.current.has(taskId)) confirmedPlacements.current.set(taskId, { status: source[0], index: originalIndex, previousId, nextId });
+    const rollback = () => {
+      const confirmed = confirmedPlacements.current.get(taskId);
+      if (!confirmed || moveVersions.current.get(taskId) !== version) return;
+      confirmedPlacements.current.delete(taskId);
+      setColumns(latest => {
+        if (!latest || moveVersions.current.get(taskId) !== version) return latest;
+        const tasks = latest[confirmed.status] ?? [];
+        const nextIndex = confirmed.nextId ? tasks.findIndex(task => task.id === confirmed.nextId) : -1;
+        const previousIndex = confirmed.previousId ? tasks.findIndex(task => task.id === confirmed.previousId) : -1;
+        return applyBoardMove(latest, taskId, confirmed.status, nextIndex >= 0 ? nextIndex : previousIndex >= 0 ? previousIndex + 1 : Math.max(confirmed.index, 0));
+      });
+    };
     const neighbors = dropNeighborsForIndex(
       visible[toStatus].map((task) => task.id),
       taskId,
@@ -572,15 +599,23 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
         beforeTaskId: neighbors.beforeTaskId,
         afterTaskId: neighbors.afterTaskId,
         authorName: "You",
+        reportDodRefusal: true,
       })
       .then(
         (result) => {
-          if (!result.ok) board.refresh();
+          if (result.ok && confirmedPlacements.current.has(taskId)) {
+            confirmedPlacements.current.set(taskId, { status: toStatus, index: fullIndex, previousId: neighbors.beforeTaskId ?? undefined, nextId: neighbors.afterTaskId ?? undefined });
+          }
+          if (moveVersions.current.get(taskId) !== version) return;
+          if (result.ok) confirmedPlacements.current.delete(taskId);
+          if (!result.ok) { rollback(); if (boardMoveGeneration.current === boardGeneration) board.refresh(); refusal.refuse(taskId, toStatus, result.error, attempt); }
         },
         (error: unknown) => {
+          if (moveVersions.current.get(taskId) !== version) return;
           // A refused move (for example a card whose plan is not approved) goes back to its column and says why.
           push(errorMessage(error));
-          board.refresh();
+          rollback();
+          if (boardMoveGeneration.current === boardGeneration) board.refresh();
         },
       );
   };
@@ -797,6 +832,7 @@ export function BoardView({ projectId, highlightKeys }: BoardViewProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {refusal.view}
       <ListFilterBar
         projectId={projectId}
         filters={filters}

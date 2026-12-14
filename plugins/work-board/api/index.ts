@@ -80,6 +80,7 @@ import { evaluateThreadHealth } from "../shared/thread-health";
 import { environmentPullRequests } from "../git-sync/environment-prs";
 import { ReviewGateRefused } from "../review-gate/gate";
 import { dodService } from "../dod/service";
+import { dodContext, DodIncomplete } from "../dod/completion";
 import { normalizeDodText } from "../dod/text";
 import { consumeGrant } from "../session-roles/grants";
 import { navigationBadgeCounts } from "./badge";
@@ -1669,6 +1670,12 @@ export function registerHandlers(
           if (!before) throw new Error(`Task not found: ${input.taskId}`);
           let mover = input.agentThreadId;
           let dodOverride: { actor: string; reason: string } | undefined;
+          if (input.expectedDodContext !== undefined) {
+            if (!input.status || input.dodOverrideReason === undefined) throw new Error("A status and override reason are required with expectedDodContext");
+            const project = store.tasks.getProject(before.projectId);
+            if (!project || dodContext(bb.storage.database(), before, project, input.status) !== input.expectedDodContext)
+              throw new TasksDomainFailure({ code: "dod_context_changed", message: "Definition of done or the status context changed; try again" });
+          }
           if (input.dodOverrideReason !== undefined || input.dodAuthorization !== undefined) {
             if (!input.status || input.dodOverrideReason === undefined) throw new Error("A status and override reason are required");
             const reason = normalizeDodText(input.dodOverrideReason);
@@ -1761,6 +1768,7 @@ export function registerHandlers(
         const closedThreads = closureAfter && closureAfter !== closureBefore ? await store.closures.onClosed(closureAfter) : undefined;
         return { ok: true, task: result.task, ...(closedThreads ? { closedThreads } : {}), ...(result.attached === undefined ? {} : { attached: result.attached }), ...(attachWarning ? { attachWarning } : {}) };
       } catch (error) {
+        if (input.reportDodRefusal && error instanceof DodIncomplete) return { ok: false, error: { code: "dod_incomplete", message: error.message, unchecked: error.unchecked, expectedDodContext: error.expectedDodContext } };
         if (error instanceof SecretDetectedError) {
           return {
             ok: false,
@@ -1835,6 +1843,7 @@ export function registerHandlers(
       };
     },
     async boardMove(input) {
+      try {
       const current = store.tasks.getTask(input.taskId);
       if (!current) throw new Error(`Task not found: ${input.taskId}`);
       const closureBefore = store.tasks.closures.currentId(current.id);
@@ -1859,6 +1868,10 @@ export function registerHandlers(
       const closureAfter = store.tasks.closures.currentId(current.id);
       const closedThreads = closureAfter && closureAfter !== closureBefore ? await store.closures.onClosed(closureAfter) : undefined;
       return { ok: true, task: result.task, ...(closedThreads ? { closedThreads } : {}) };
+      } catch (error) {
+        if (input.reportDodRefusal && error instanceof DodIncomplete) return { ok: false, error: { code: "dod_incomplete", message: error.message, unchecked: error.unchecked, expectedDodContext: error.expectedDodContext } };
+        throw error;
+      }
     },
     async moveTaskToProject(input) {
       const current = store.tasks.getTask(input.taskId);

@@ -98,6 +98,7 @@ function TaskRouteView({
   );
   return (
     <DetailView
+      surfaceMode="owner"
       key={taskKey}
       taskKey={taskKey}
       onCanonicalKey={onCanonicalKey}

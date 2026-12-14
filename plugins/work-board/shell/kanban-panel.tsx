@@ -77,7 +77,7 @@ function KanbanPanelContent({ subPath }: PluginNavPanelProps) {
   }
   const taskDetail = (taskKey: string) => (
     <div className="min-h-0 flex-1 overflow-y-auto">
-      <DetailView taskKey={taskKey} onBack={() => showOpen(null)} backLabel="Back to board" headerActions={<OpenInTasksButton label={`Open ${taskKey} in Tasks`} subPath={tasksRouteToSubPath({ kind: "task", taskKey })} />} />
+      <DetailView surfaceMode="owner" taskKey={taskKey} onBack={() => showOpen(null)} backLabel="Back to board" headerActions={<OpenInTasksButton label={`Open ${taskKey} in Tasks`} subPath={tasksRouteToSubPath({ kind: "task", taskKey })} />} />
     </div>
   );
   const planDetail = (taskKey: string) => (

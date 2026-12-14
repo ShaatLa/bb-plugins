@@ -60,6 +60,7 @@ const preset = {
 function harness() {
   const createTask: Array<Record<string, unknown>> = [];
   const rpc = {
+    "config.get": (raw: unknown) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [project] }),
     listFolders: () => ({ folders: [] }),
     listPresets: () => ({ presets: [preset] }),

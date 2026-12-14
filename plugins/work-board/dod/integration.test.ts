@@ -883,3 +883,82 @@ describe("DoD review regressions", () => {
     }
   });
 });
+
+describe("structured completion refusal", () => {
+  it("reports a custom completion status and leaves other workflow refusals as errors", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Example", status: "todo", dodItems: ["Finish"] });
+    const project = store.tasks.getProject(f.projectId)!;
+    store.tasks.updateProject(project.id, { workflowPolicy: { ...getWorkflowPolicy(project), doneStatus: null, closedStatuses: ["in_review", "canceled"] } });
+    const refusal = await f.call("boardMove", { taskId: card.id, status: "in_review", reportDodRefusal: true });
+    expect(refusal.error).toMatchObject({ code: "dod_incomplete", unchecked: [{ text: "Finish" }] });
+    await expect(f.call("updateTask", { taskId: card.id, status: "does_not_exist", reportDodRefusal: true })).rejects.toThrow();
+  });
+  it("reports both moves, preserves legacy errors, and rejects a stale confirmation", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const created = await f.call("createTask", { projectId: f.projectId, title: "Example", dodItems: ["First", "Second"] });
+    const id = created.task.id;
+    await expect(f.call("updateTask", { taskId: id, status: "done" })).rejects.toThrow(/unchecked items/);
+    await expect(f.call("boardMove", { taskId: id, status: "done" })).rejects.toThrow(/unchecked items/);
+    const refusal = await f.call("updateTask", { taskId: id, status: "done", reportDodRefusal: true });
+    const board = await f.call("boardMove", { taskId: id, status: "done", reportDodRefusal: true });
+    expect(refusal.error.code).toBe("dod_incomplete");
+    expect(refusal.error.unchecked.map((item: any) => item.text)).toEqual(["First", "Second"]);
+    expect(board.error).toEqual(refusal.error);
+    const item = (await f.call("dodShow", { key: id })).dod.items[0];
+    await f.call("dodSetChecked", { key: id, id: item.id, checked: true, detail: "https://example.com/evidence" });
+    const before = f.db.prepare("SELECT count(*) n FROM comments WHERE task_id=?").get(id);
+    const changed = await f.call("updateTask", { taskId: id, status: "done", dodOverrideReason: "Accepted", expectedDodContext: refusal.error.expectedDodContext });
+    expect(changed.error.code).toBe("dod_context_changed");
+    expect(f.db.prepare("SELECT count(*) n FROM comments WHERE task_id=?").get(id)).toEqual(before);
+    const fresh = await f.call("updateTask", { taskId: id, status: "done", reportDodRefusal: true });
+    expect((await f.call("updateTask", { taskId: id, status: "done", dodOverrideReason: "Accepted", expectedDodContext: fresh.error.expectedDodContext })).ok).toBe(true);
+  });
+  it("rejects an override if its target or source status changed", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const card = (await f.call("createTask", { projectId: f.projectId, title: "Example", status: "todo", dodItems: ["Finish"] })).task;
+    const refusal = await f.call("updateTask", { taskId: card.id, status: "done", reportDodRefusal: true });
+    const changedTarget = await f.call("updateTask", { taskId: card.id, status: "in_review", dodOverrideReason: "Accepted", expectedDodContext: refusal.error.expectedDodContext });
+    expect(changedTarget.error.code).toBe("dod_context_changed");
+    await f.call("updateTask", { taskId: card.id, status: "in_progress" });
+    const changedSource = await f.call("updateTask", { taskId: card.id, status: "done", dodOverrideReason: "Accepted", expectedDodContext: refusal.error.expectedDodContext });
+    expect(changedSource.error.code).toBe("dod_context_changed");
+  });
+  it("rejects a confirmation after the card moves to another tracker", async () => {
+    const f = await setup();
+    const { createStore } = await import("../api");
+    const store = createStore(f.bb);
+    store.tasks.updateProject(f.projectId, { dodEnabled: "on" });
+    const card = store.tasks.createTask({ projectId: f.projectId, title: "Example", status: "todo", dodItems: ["Finish"] });
+    const refusal = await f.call("updateTask", { taskId: card.id, status: "done", reportDodRefusal: true });
+    const destination = store.tasks.createProject({ name: "Destination", prefix: "DST", color: "blue" });
+    store.tasks.moveTaskToProject(card.id, destination.id);
+    const before = store.tasks.listComments(card.id);
+    const result = await f.call("updateTask", { taskId: card.id, status: "done", dodOverrideReason: "Accepted", expectedDodContext: refusal.error.expectedDodContext });
+    expect(result.error.code).toBe("dod_context_changed");
+    expect(store.tasks.getTask(card.id)?.status).toBe("todo");
+    expect(store.tasks.listComments(card.id)).toEqual(before);
+  });
+});
+
+describe("mark preconditions", () => {
+  it("refuses an intervening item edit or mark while legacy callers still work", async () => {
+    const f = await setup();
+    await f.call("updateProject", { projectId: f.projectId, dodEnabled: "on" });
+    const card = (await f.call("createTask", { projectId: f.projectId, title: "Example", dodItems: ["Original"] })).task;
+    const item = (await f.call("dodShow", { key: card.id })).dod.items[0];
+    const request = { key: card.id, id: item.id, checked: true, detail: "https://example.com/evidence", expectedItemText: item.text, expectedChecked: false };
+    await f.call("dodChange", { key: card.id, change: { operation: "edit", id: item.id, text: "Changed" } });
+    const before = f.db.prepare("SELECT count(*) n FROM comments WHERE task_id=?").get(card.id);
+    expect((await f.call("dodSetChecked", request)).error.code).toBe("dod_item_stale");
+    expect(f.db.prepare("SELECT count(*) n FROM comments WHERE task_id=?").get(card.id)).toEqual(before);
+    const legacy = await f.call("dodSetChecked", { key: card.id, id: item.id, checked: true, detail: request.detail });
+    expect(legacy.dod.items[0].checked).toBe(true);
+    expect((await f.call("dodSetChecked", { ...request, expectedItemText: "Changed" })).error.code).toBe("dod_item_stale");
+  });
+});

@@ -36,6 +36,7 @@ export function setupPlanHost(harnesses: FakePluginHarness[]) {
   store.tasks.updateProject(project.id, { planning: "optional" });
   const task = store.tasks.createTask({ projectId: project.id, title: "Planned work" });
   const rpc = Object.fromEntries(Object.keys(tasksRpcContract).map((method) => [method, (input: unknown) => harness.callRpc(method, input)]));
+  rpc.dodShow = async () => ({ dod: null });
   const save = (input: Record<string, unknown>) =>
     harness.callRpc("saveTaskPlan", { taskId: task.id, summary: "Edit", author: AGENT, op: "replace", ...input }) as Promise<{ ok: boolean }>;
   return { store, project, task, rpc, save, harness, db: bb.storage.database() };

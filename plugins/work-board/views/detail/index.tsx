@@ -1,5 +1,9 @@
 import { shownPauses } from "../../shared/pause.js";
 import { CurrentState } from "./current-state";
+import { DefinitionOfDone } from "./dod";
+import { useDodRefusal } from "./dod-refusal";
+import { DodItemsInput, validDodItems } from "./dod-input";
+import { isClosedStatus } from "../../shared/workflow-policy";
 import { PlanCard } from "../plan/card.js";
 import { useActivityPoll, useAdvisoryRecheck } from "../../shell/activity-poll.js";
 import { ActivityStatus } from "./activity-status.js";
@@ -73,6 +77,7 @@ import {
 import { useOpenThread } from "../../components/open-thread";
 
 interface DetailViewProps {
+  surfaceMode?: "owner" | "readonly" | "session";
   taskKey: string;
   onCanonicalKey?: (taskKey: string) => void;
   onBack: () => void;
@@ -221,11 +226,13 @@ function SubTasksSection({
   task,
   subtasks,
   onCreate,
+  surfaceMode,
 }: {
   ref: React.Ref<HTMLElement>;
   task: Task;
   subtasks: Task[];
-  onCreate: (title: string) => Promise<boolean>;
+  onCreate: (title: string, dodItems?: string[]) => Promise<boolean>;
+  surfaceMode: "owner" | "readonly" | "session";
 }) {
   const navigation = useTasksNavigation();
   const taskStatuses = useTaskStatuses(task.projectId);
@@ -234,14 +241,17 @@ function SubTasksSection({
   const [adding, setAdding] = useState(false);
   const [title, setTitle] = useState("");
   const [busy, setBusy] = useState(false);
+  const [dodItems, setDodItems] = useState<string[]>([""]);
+  const enrollment = useTasksQuery(client => client.call("config.get", { projectId: task.projectId, key: "dodEnabled" }), ["projects:changed"], [task.projectId], { enabled: adding });
+  const enabled = enrollment.data?.projectId === task.projectId ? enrollment.data.values.dodEnabled : undefined;
 
   const submit = async () => {
     const trimmed = title.trim();
-    if (!trimmed || busy) return;
+    if (surfaceMode !== "owner" || !trimmed || busy || enrollment.error || enrollment.isFetching || (enabled !== "on" && enabled !== "off") || (enabled === "on" && !validDodItems(dodItems))) return;
     setBusy(true);
-    const created = await onCreate(trimmed);
+    const created = await onCreate(trimmed, enabled === "on" ? dodItems.map(item => item.trim()) : undefined);
     setBusy(false);
-    if (created) setTitle("");
+    if (created) { setTitle(""); setDodItems([""]); }
   };
 
   return (
@@ -272,8 +282,11 @@ function SubTasksSection({
           </div>
         );
       })}
-      {adding ? (
-        <div className="flex h-8 items-center gap-2 border-b border-border-hairline px-0.5">
+      {adding && surfaceMode === "owner" && !task.archivedAt ? (
+        <div className="border-b border-border-hairline px-0.5" onBlur={(event) => {
+          if (!title.trim() && !event.currentTarget.contains(event.relatedTarget as Node | null)) setAdding(false);
+        }}>
+          <div className="flex h-8 items-center gap-2">
           <StatusIcon projectId={task.projectId} status={taskStatuses.roles.ready} className="opacity-60" />
           <input
             autoFocus
@@ -288,16 +301,17 @@ function SubTasksSection({
                 setTitle("");
               }
             }}
-            onBlur={() => {
-              if (!title.trim()) setAdding(false);
-            }}
           />
+          </div>
+          {enrollment.error ? <p role="alert">Could not load Definition of done setting: {enrollment.error} <button type="button" onClick={() => void enrollment.refresh()}>Retry</button></p> : enabled === undefined ? <p role="status">Loading Definition of done setting…</p> : null}
+          {enabled === "on" && <DodItemsInput items={dodItems} onChange={setDodItems} />}
+          {enabled === "on" && <button type="button" disabled={busy || !!enrollment.error || enrollment.isFetching || !title.trim() || !validDodItems(dodItems)} onClick={() => void submit()}>Create</button>}
         </div>
       ) : null}
       <button
         type="button"
         className="flex items-center gap-1.5 py-1.5 text-xs font-medium text-muted-foreground hover:text-foreground"
-        hidden={Boolean(task.archivedAt)}
+        hidden={Boolean(task.archivedAt) || surfaceMode !== "owner"}
         onClick={() => setAdding(true)}
       >
         <Icon name="Plus" className="size-3" />
@@ -325,9 +339,11 @@ const descriptionDrafts = new Map<string, string>();
 function TaskDetail({
   task,
   header,
+  surfaceMode,
 }: {
   task: Task;
   header: (copyAction?: ReactNode) => ReactNode;
+  surfaceMode: "owner" | "readonly" | "session";
 }) {
   const rpc = useTasksRpc();
   const sdk = useSdk();
@@ -339,6 +355,8 @@ function TaskDetail({
     ["tasks:changed", "projects:changed"], [task.id], { enabled: Boolean(questions.data?.length), relevantTaskIds: [task.id] });
   const navigation = useTasksNavigation();
   const { toasts, push, dismiss } = useDetailToasts();
+  const { generation, refresh: refreshAll } = useTasksRefresh();
+  const refusal = useDodRefusal(refreshAll, push, surfaceMode);
   const fileInputRef = useRef<HTMLInputElement>(null);
   const subtasksRef = useRef<HTMLElement>(null);
   const [addingQuestion, setAddingQuestion] = useState<string | null>(null);
@@ -421,7 +439,6 @@ function TaskDetail({
   const hasThreadsRef = useRef(false);
   const reloadedWithThreads = useRef(new WeakSet<object>());
   // A "Refresh tasks" generation reloads the PR query itself, so the thread reload it causes needs no follow-up.
-  const { generation } = useTasksRefresh();
   const generationRef = useRef(generation);
   generationRef.current = generation;
   const threadsGeneration = useRef(generation);
@@ -526,12 +543,14 @@ function TaskDetail({
   const updateTask = async (
     input: TaskPropertyUpdate & { title?: string; description?: string },
   ) => {
+    const attempt = refusal.start();
     try {
       const result = await rpc.call("updateTask", {
         taskId: task.id,
         ...input,
+        ...(input.status ? { reportDodRefusal: true as const } : {}),
       });
-      if (!result.ok) push(result.error.message);
+      if (!result.ok) input.status ? refusal.refuse(task.id, input.status, result.error, attempt) : push(result.error.message);
     } catch (error) {
       push(errorMessage(error));
     }
@@ -583,11 +602,13 @@ function TaskDetail({
     attachments.refresh();
   };
 
-  const createSubtask = async (title: string): Promise<boolean> => {
+  const createSubtask = async (title: string, dodItems?: string[]): Promise<boolean> => {
+    if (surfaceMode !== "owner") return false;
     try {
       const result = await rpc.call("createTask", {
         projectId: task.projectId,
         title,
+        ...(dodItems ? { dodItems } : {}),
         ...(task.type === "epic"
           ? { epicId: task.id }
           : { parentTaskId: task.id }),
@@ -639,6 +660,7 @@ function TaskDetail({
     <PrLinksProvider taskId={task.id}>
     <AttachmentLinkPreview.Provider value={previewLink}>
     <div ref={layoutRef} className="@container flex min-h-full flex-col bg-surface-recessed-solid p-3">
+      {refusal.view}
       <div data-wide={String(wide === true)} className="group flex flex-1 flex-col items-stretch rounded-lg border border-border bg-card shadow-2xs data-[wide=true]:flex-row">
         <div className="mx-auto w-full min-w-0 max-w-[72rem] flex-1 px-7 pb-16 pt-8 group-data-[wide=true]:px-4 group-data-[wide=true]:@[45rem]:px-7 @3xl:pl-13 @3xl:pr-8 @3xl:pt-11">
           {header(
@@ -737,6 +759,7 @@ function TaskDetail({
             onOpenTask={(taskKey) => navigation.go({ kind: "task", taskKey })}
           />
 
+          <DefinitionOfDone key={`dod-${task.id}`} task={task} session={surfaceMode === "session"} editable={surfaceMode === "owner" && !!project && !isClosedStatus(project, task.status)} />
           <PlanCard key={`plan-${task.id}`} task={task} iteration={iteration.data?.decision} />
 
           <CurrentState key={task.id} task={task} />
@@ -793,6 +816,7 @@ function TaskDetail({
               task={task}
               subtasks={subtasks.data ?? []}
               onCreate={createSubtask}
+              surfaceMode={surfaceMode}
             />
           ) : null}
 
@@ -843,6 +867,7 @@ function TaskDetail({
 
 export function DetailView({
   taskKey,
+  surfaceMode = "readonly",
   onCanonicalKey,
   onBack,
   backLabel = "Back (Esc)",
@@ -911,5 +936,5 @@ export function DetailView({
       </div>
     );
   }
-  return <TaskDetail task={query.data} header={header} />;
+  return <TaskDetail key={query.data.id} task={query.data} header={header} surfaceMode={surfaceMode} />;
 }

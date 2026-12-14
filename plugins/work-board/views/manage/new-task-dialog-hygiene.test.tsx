@@ -27,6 +27,7 @@ const projectB = { ...base, id: ID_B, name: "Beta", prefix: "BET" };
 
 function rpcWith(extra: Record<string, (input: unknown) => unknown>, calls: string[] = []) {
   const handlers: Record<string, (input: unknown) => unknown> = {
+    "config.get": (raw) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [projectA] }),
     listFolders: () => ({ folders: [] }),
     listPresets: () => ({ presets: [] }),

@@ -15,6 +15,7 @@ const created = (input: Record<string, unknown>) => makeTask({ id: "01HZZZZZZZZZ
 function dialog(extra: Record<string, (input: unknown) => unknown>) {
   const calls: { method: string; input: Record<string, unknown> }[] = [];
   const handlers: Record<string, (input: unknown) => unknown> = {
+    "config.get": (raw) => ({ projectId: rpcInput(raw).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [project] }), listFolders: () => ({ folders: [] }), listPresets: () => ({ presets: [] }), sidebarSummary: () => ({ projects: [] }),
     listTasks: () => ({ tasks: [] }), listLabels: () => ({ labels: [] }), listBbProjects: () => ({ bbProjects: [] }),
     scheduleOptions: () => ({ mode: "spawn_gate", defaultArgs: "--card {key} --role impl", presets: [] }),

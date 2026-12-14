@@ -22,6 +22,7 @@ import {
 import { useTasksQuery, useTasksRpc } from "../../shell/data.js";
 import { useTasksNavigation } from "../../shell/routes.js";
 import { TasksEditor } from "../../editor/tasks-editor.js";
+import { DodItemsInput, validDodItems } from "../detail/dod-input";
 import {
   Dialog,
   DialogContent,
@@ -193,6 +194,7 @@ export function NewTaskDialog({
     blankDraft(projectId, defaultStatus, projectList),
   );
   const [createMore, setCreateMore] = useState(false);
+  const [dodItems, setDodItems] = useState<string[]>([""]);
   const [submitting, setSubmitting] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [labelQuery, setLabelQuery] = useState("");
@@ -237,6 +239,7 @@ export function NewTaskDialog({
       return;
     }
     setDraft(blankDraft(projectId, defaultStatus, projectList));
+    setDodItems([""]);
     setLabelQuery("");
     setPendingFiles([]);
     setCreatedTask(null);
@@ -254,6 +257,10 @@ export function NewTaskDialog({
     listed === undefined && projectId !== null && draft.projectId === projectId;
   const project = listed ?? (callerPending ? null : projectList[0] ?? null);
   const effectiveProjectId = callerPending ? projectId : (project?.id ?? null);
+  const enrollment = useTasksQuery(async client => effectiveProjectId ? client.call("config.get", { projectId: effectiveProjectId, key: "dodEnabled" }) : null,
+    ["projects:changed"], [effectiveProjectId], { enabled: open && effectiveProjectId !== null });
+  const enrollmentKnown = enrollment.data?.projectId === effectiveProjectId && (enrollment.data?.values.dodEnabled === "on" || enrollment.data?.values.dodEnabled === "off");
+  const dodRequired = type !== "epic" && enrollment.data?.values.dodEnabled === "on";
   const { ids: statusIds, label: statusLabel } = useTaskStatuses(effectiveProjectId);
 
   useEffect(() => {
@@ -306,6 +313,7 @@ export function NewTaskDialog({
 
   const discardDraft = () => {
     setDraft(blankDraft(projectId, defaultStatus, projectList));
+    setDodItems([""]);
     setPendingFiles([]);
     setError(null);
     titleRef.current?.focus();
@@ -403,6 +411,7 @@ export function NewTaskDialog({
   const canSubmit =
     step === "form" &&
     effectiveProjectId !== null &&
+    (type === "epic" || (enrollmentKnown && !enrollment.error && !enrollment.isFetching && (!dodRequired || validDodItems(dodItems)))) &&
     title.trim().length > 0 &&
     !submitting &&
     statusIds.includes(status) &&
@@ -432,6 +441,7 @@ export function NewTaskDialog({
             ? null
             : epicId,
         labelIds,
+        ...(dodRequired ? { dodItems: dodItems.map(item => item.trim()) } : {}),
       });
       if (!result.ok) {
         setError(result.error.message);
@@ -449,6 +459,7 @@ export function NewTaskDialog({
       }
       if (scheduleFailed) return;
       if (createMore) {
+        setDodItems([""]);
         setDraft((current) => ({
           ...current,
           title: "",
@@ -602,7 +613,7 @@ export function NewTaskDialog({
         <>
         <div
           className={cn(
-            "flex min-h-0 flex-auto flex-col px-4 pt-2",
+            "flex min-h-0 flex-auto flex-col overflow-y-auto px-4 pt-2",
             createdTask && "hidden",
           )}
         >
@@ -632,9 +643,11 @@ export function NewTaskDialog({
               updateDraft(() => ({ description: markdown }))
             }
             placeholder="Description — rich text, round-trips as markdown for agents"
-            className="mt-2 min-h-16 flex-auto overflow-y-auto"
+            className="mt-2 min-h-16 shrink-0"
             onAttachFiles={stageMore}
           />
+          {dodRequired && <DodItemsInput items={dodItems} onChange={setDodItems} />}
+          {type !== "epic" && enrollment.error ? <p role="alert">Could not load Definition of done setting: {enrollment.error} <button type="button" onClick={() => void enrollment.refresh()}>Retry</button></p> : type !== "epic" && !enrollmentKnown ? <p role="status">Loading Definition of done setting…</p> : null}
           {pendingFiles.length > 0 ? (
             <div className="mt-2 flex max-h-24 shrink-0 flex-wrap gap-1.5 overflow-y-auto">
               {pendingFiles.map((entry) => (
@@ -856,7 +869,7 @@ export function NewTaskDialog({
                 />
               </div>
               <div className="flex items-center gap-1.5">
-                {hasDraftContent(draft) ? (
+                {hasDraftContent(draft) || dodItems.some(item => item.trim()) ? (
                   <Button
                     size="sm"
                     variant="ghost"

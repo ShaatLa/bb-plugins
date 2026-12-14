@@ -25,7 +25,7 @@ import { Input } from "@/components/ui/input";
 import { Icon } from "@/components/ui/icon";
 import { COLOR_PALETTE } from "../shared/colors.js";
 import { StatusIcon, StatusColorDot } from "../components/status-icon.js";
-import { useProjects, useTasksRpc } from "../shell/data.js";
+import { useProjects, useTasksQuery, useTasksRpc } from "../shell/data.js";
 import {
   DEFAULT_TASK_STATUSES,
   STALE_STATUSES,
@@ -417,7 +417,7 @@ function StatusFailures({ project }: { project: Project }) {
   ) : null)}</>;
 }
 
-type SectionProps = { project: Project; onSaved: () => void };
+type SectionProps = { project: Project; onSaved: () => void; surfaceMode?: "owner" | "readonly" | "session" };
 type ProjectChanges = {
   autoArchiveAfterDays?: z.infer<typeof autoArchiveAfterDaysSchema>;
   staleIdleMinutes?: z.infer<typeof staleIdleThresholdSchema>;
@@ -806,10 +806,25 @@ function ReviewSection({ project, onSaved }: SectionProps) {
   );
 }
 
+export function DodSection({ project, onSaved, surfaceMode = "readonly" }: SectionProps) {
+  const query = useTasksQuery(client => client.call("config.get", { projectId: project.id, key: "dodEnabled" }), ["projects:changed"], [project.id]);
+  const { busy, status, run, rpc } = useProjectUpdate(project, onSaved);
+  const value = query.data?.projectId === project.id ? query.data.values.dodEnabled : undefined;
+  return <SettingsCard title="Definition of done" description="Require a checklist for new tasks." save={status}>
+    {surfaceMode === "owner" ? <SwitchRow label="Require Definition of done" hint="New tasks need one to ten items." checked={value === "on"} disabled={busy || (value !== "on" && value !== "off")} onChange={enabled => { if (surfaceMode !== "owner") return; void run("dodEnabled", async () => {
+      try { await rpc.call("updateProject", { projectId: project.id, dodEnabled: enabled ? "on" : "off" }); }
+      finally { await query.refresh(); }
+    }); }} /> : <p>Require Definition of done: {value === "on" ? "On" : value === "off" ? "Off" : "Loading…"}</p>}
+    {surfaceMode === "session" && <p>Managers can use <code>work_board_authorize_dod</code> with kind <code>setting</code>, then <code>bb work-board dod setting</code> with the authorization.</p>}
+    {query.error && <p role="alert">{query.error}</p>}
+  </SettingsCard>;
+}
+
 /** The project sections in page order. Add a section by adding one entry; it receives the selected project. */
 const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] = [
   { id: "statuses", Section: ({ project }) => <StatusesBlock project={project} /> },
   { id: "planning", Section: PlanningSection },
+  { id: "dod", Section: DodSection },
   { id: "review", Section: ReviewSection },
   { id: "checks", Section: ({ project }) => <ChecksSettings projectId={project.id} /> },
   { id: "git", Section: ({ project }) => <GitSyncSettings projectId={project.id} /> },
@@ -821,7 +836,7 @@ const PROJECT_SECTIONS: { id: string; Section: ComponentType<SectionProps> }[] =
   { id: "activity", Section: ActivitySection },
 ];
 
-function TasksSettingsContent() {
+function TasksSettingsContent({ surfaceMode }: { surfaceMode: "owner" | "readonly" | "session" }) {
   const navigate = useBbNavigate();
   const projects = useProjects();
   const root = useRef<HTMLDivElement>(null);
@@ -862,7 +877,7 @@ function TasksSettingsContent() {
             {/* shortcut: a section remounts on a project switch, so a save that fails after the switch loses its draft and
                 Retry; local RPCs settle in milliseconds. Keep the section mounted if saves ever become slow. */}
             {PROJECT_SECTIONS.map(({ id, Section }) => (
-              <Section key={`${id}:${project.id}`} project={project} onSaved={projects.refresh} />
+              <Section key={`${id}:${project.id}`} project={project} onSaved={projects.refresh} surfaceMode={surfaceMode} />
             ))}
           </div>
         ) : !projects.error ? <p className="text-xs text-muted-foreground">
@@ -877,10 +892,10 @@ function TasksSettingsContent() {
   );
 }
 
-export function TasksSettings() {
+export function TasksSettings({ surfaceMode = "readonly" }: { surfaceMode?: "owner" | "readonly" | "session" } = {}) {
   return (
     <TasksRefreshProvider>
-      <TasksSettingsContent />
+      <TasksSettingsContent surfaceMode={surfaceMode} />
     </TasksRefreshProvider>
   );
 }

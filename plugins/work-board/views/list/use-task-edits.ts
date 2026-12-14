@@ -1,5 +1,5 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
-import type { Task } from "../../shared/contract.js";
+import type { Task, TasksDomainError } from "../../shared/contract.js";
 import { errorMessage } from "../../shared/errors.js";
 import { useTasksRpc } from "../../shell/data.js";
 import {
@@ -21,6 +21,8 @@ interface ListTaskEditController {
 export function useListTaskEdits(
   serverTasks: readonly Task[] | undefined,
   onError: (message: string) => void,
+  onRefusal: (taskId: string, status: string, error: TasksDomainError, attempt: number) => void,
+  onStart: () => number,
 ): ListTaskEditController {
   const rpc = useTasksRpc();
   const [entries, setEntries] = useState<TaskEntries>(() => new Map());
@@ -35,10 +37,11 @@ export function useListTaskEdits(
 
   const edit = useCallback(
     (task: Task, patch: TaskEdit) => {
+      const attempt = onStart();
       const gen = (genRef.current += 1);
       setEntries((prev) => beginEdit(prev, task.id, patch, gen));
 
-      void rpc.call("updateTask", { taskId: task.id, ...patch }).then(
+      void rpc.call("updateTask", { taskId: task.id, ...patch, ...(patch.status ? { reportDodRefusal: true as const } : {}) }).then(
         (result) => {
           if (result.ok) {
             setEntries((prev) =>
@@ -46,7 +49,7 @@ export function useListTaskEdits(
             );
           } else {
             setEntries((prev) => settleFailure(prev, task.id, patch, gen));
-            onErrorRef.current(result.error.message);
+            if (patch.status) onRefusal(task.id, patch.status, result.error, attempt); else onErrorRef.current(result.error.message);
           }
         },
         (error: unknown) => {
@@ -55,7 +58,7 @@ export function useListTaskEdits(
         },
       );
     },
-    [rpc],
+    [rpc, onRefusal, onStart],
   );
 
   const pending = useMemo(() => pendingIds(entries), [entries]);

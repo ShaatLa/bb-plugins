@@ -41,6 +41,7 @@ import {
 } from "./lib.js";
 import { editedTasks, matchesFilters } from "./optimistic.js";
 import { useListTaskEdits } from "./use-task-edits.js";
+import { useDodRefusal } from "../detail/dod-refusal";
 import { useStatusTransitions } from "./transition-day.js";
 import { TaskRow } from "./row.js";
 import { useQuestionCounts } from "../../components/question-count";
@@ -144,7 +145,9 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
   const questionCounts = useQuestionCounts(tasksQuery.data ?? []);
   const iterations = usePlanIterationHolds((projects.data ?? []).filter(project => (projectId === null || projectId === project.id) && project.planning !== "off" && project.planFreeze === "on" && project.maxPlanIterations != null).map(project => project.id).sort());
   const prSummaries = usePrSummaries(tasksQuery.data ?? []);
-  const edits = useListTaskEdits(tasksQuery.data, (message) => push(message));
+  const refusal = useDodRefusal(() => { void tasksQuery.refresh(); }, push, "owner");
+  useEffect(() => { refusal.cancel(); }, [projectId]);
+  const edits = useListTaskEdits(tasksQuery.data, (message) => push(message), refusal.refuse, refusal.start);
 
   const labelsById = useMemo(
     () => new Map((labels.data ?? []).map((label) => [label.id, label])),
@@ -383,6 +386,7 @@ export function ListView({ projectId, activeOnly = false }: ListViewProps) {
 
   return (
     <div className="flex h-full min-h-0 flex-col">
+      {refusal.view}
       <ListFilterBar
         projectId={projectId}
         filters={filters}

@@ -363,6 +363,7 @@ function ThreadBoardContent({ threadId, target = null }: { threadId: string; tar
     content = (
       <div className="min-h-0 flex-1 overflow-y-auto">
         <DetailView
+          surfaceMode="owner"
           taskKey={taskKey}
           onBack={() => setRoute({ kind: "all" })}
           backLabel="Back to project board"

@@ -39,14 +39,14 @@ const readMethods = new Set<string>([
   "listComments", "commentsRevision", "listCommentThreads", "listAttachments", "listTaskThreads", "listTaskCardMeta",
   "listTaskPullRequests", "listStatusTransitions", "listPresets", "listMachines", "searchThreads",
   "listBbProjects", "getTaskPlan", "listTaskPlanVersions", "listPlanNotes", "getNavigationBadgeCriteria", "navigationBadge",
-  "sidebarOpenTaskCount", "sidebarSummary", "prSummaries",
+  "sidebarOpenTaskCount", "sidebarSummary", "prSummaries", "dodShow",
   // Also pure reads: left out, they ran as writes, which cleared every shared read twice and split the reads of one open.
   "queueList", "listLocks", "listPauses", "listPrLinks", "getScheduledStart", "getTaskCostSpans",
 ]);
 
 // Pure reads of the settings views: never shared between callers (a refresh after an event must not join a read that started
 // before it) and never clearing the shared read caches.
-const freshReads = new Set<string>(["getChecksStatus", "getAttentionSettings"]);
+const freshReads = new Set<string>(["getChecksStatus", "getAttentionSettings", "config.get"]);
 
 export function useTasksRpc() {
   const rpc = useRpc<TasksRpcContract>();

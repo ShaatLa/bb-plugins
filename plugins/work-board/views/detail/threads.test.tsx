@@ -186,6 +186,8 @@ it.each(["main", "side"])("opens named active workers from the %s properties rai
 
 function detailRpc(overrides: Record<string, unknown> = {}) {
   return {
+    "config.get": (input: unknown) => ({ projectId: rpcInput(input).projectId, values: { dodEnabled: "off" } }),
+    dodShow: () => ({ dod: null }),
     listTaskDependencies: () => ({ blockedBy: [], blocks: [] }),
     listProjects: () => ({
       projects: [
@@ -572,6 +574,7 @@ it("shows an epic's tasks and progress and creates a member without turning it i
   expect(await slot.findByRole("button", { name: "1/2 tasks" })).toBeTruthy();
   expect(await slot.findByRole("button", { name: /First epic task/ })).toBeTruthy();
   fireEvent.click(slot.getByRole("button", { name: "Add task" }));
+  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "config.get", input: { projectId: PROJECT_ID, key: "dodEnabled" } }));
   const input = slot.getByPlaceholderText("Task in TSK-5…");
   fireEvent.change(input, { target: { value: "New member" } });
   fireEvent.keyDown(input, { key: "Enter" });
@@ -581,6 +584,46 @@ it("shows an epic's tasks and progress and creates a member without turning it i
   remaining.status = "done";
   await slot.behavior.emitRealtime("tasks:changed", { taskId: remaining.id, projectId: PROJECT_ID });
   await slot.findByRole("button", { name: "2/2 tasks" });
+});
+
+it("retries a failed subtask enrollment read without losing the title", async () => {
+  let fails = true;
+  const creates: Record<string, unknown>[] = [];
+  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc({
+    "config.get": () => { if (fails) throw new Error("Unavailable"); return { projectId: PROJECT_ID, values: { dodEnabled: "on" } }; },
+    createTask: (raw: unknown) => { const input = rpcInput(raw); creates.push(input); return { ok: true, task: makeTask({ title: String(input.title) }) }; },
+  }) });
+  fireEvent.click(await slot.findByRole("button", { name: "Add sub-task" }));
+  const title = slot.getByPlaceholderText("Sub-task of TSK-5…");
+  fireEvent.change(title, { target: { value: "Example child" } });
+  expect(await slot.findByText(/Could not load Definition of done setting/)).toBeTruthy();
+  fireEvent.keyDown(title, { key: "Enter" });
+  expect(creates).toHaveLength(0);
+  fails = false;
+  fireEvent.click(slot.getByRole("button", { name: "Retry" }));
+  fireEvent.change(await slot.findByLabelText("Item 1"), { target: { value: "Verify result" } });
+  fireEvent.click(slot.getByRole("button", { name: "Create" }));
+  await waitFor(() => expect(creates).toHaveLength(1));
+  expect(creates[0]).toMatchObject({ title: "Example child", dodItems: ["Verify result"] });
+});
+
+it("keeps an empty subtask composer open when focus moves to retry and checklist controls", async () => {
+  let fails = true;
+  const slot = renderSlot(app.navPanels[0]!, { subPath: "task/TSK-5" }, { rpc: detailRpc({
+    "config.get": () => { if (fails) throw new Error("Unavailable"); return { projectId: PROJECT_ID, values: { dodEnabled: "on" } }; },
+  }) });
+  fireEvent.click(await slot.findByRole("button", { name: "Add sub-task" }));
+  const title = slot.getByPlaceholderText("Sub-task of TSK-5…");
+  const retry = await slot.findByRole("button", { name: "Retry" });
+  fireEvent.blur(title, { relatedTarget: retry });
+  fails = false;
+  fireEvent.click(retry);
+  const item = await slot.findByLabelText("Item 1");
+  fireEvent.focus(title);
+  fireEvent.blur(title, { relatedTarget: item });
+  expect(slot.getByPlaceholderText("Sub-task of TSK-5…")).toBeTruthy();
+  fireEvent.change(item, { target: { value: "Review" } });
+  expect((item as HTMLInputElement).value).toBe("Review");
 });
 
 describe("copying the task link", () => {
@@ -782,7 +825,7 @@ it.each(["central", "thread"])("groups status, linked sessions and dispatch in t
   expect(within(region).getByText("Activity")).toBeTruthy();
   fireEvent.keyDown(within(region).getByRole("button", { name: "Change task status" }), { key: "ArrowDown" });
   fireEvent.click(await slot.findByRole("menuitem", { name: "Todo" }));
-  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateTask", input: { taskId: TASK_ID, status: "todo" } }));
+  await waitFor(() => expect(slot.rpcCalls).toContainEqual({ method: "updateTask", input: { taskId: TASK_ID, status: "todo", reportDodRefusal: true } }));
   expect(region.textContent).toContain("Working");
   expect(within(region).queryByText("Why this status?")).toBeNull();
   expect(region.querySelector("details")).toBeNull();

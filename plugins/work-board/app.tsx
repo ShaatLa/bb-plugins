@@ -21,7 +21,7 @@ export default definePluginApp((app) => {
     id: "settings",
     title: "Work Board",
     description: "Projects, workflows and GitHub synchronization for work shared by people and AI agents.",
-    component: TasksSettings,
+    component: () => <TasksSettings surfaceMode="owner" />,
   });
   app.slots.navPanel({
     id: "work-board",

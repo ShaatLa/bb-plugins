@@ -9,6 +9,10 @@ import { changeDod, readDod, setDodChecked, type DodChange } from "./store";
 import { normalizeDodText } from "./text";
 import { assertCardOrdinaryBudget } from "../archive/card-size";
 
+export class DodItemStale extends Error {
+  constructor() { super("Definition of done item changed; review it and confirm again"); }
+}
+
 export const dodChangeSchema = z.discriminatedUnion("operation", [
   z.object({ operation: z.literal("add"), text: z.string() }).strict(),
   z.object({ operation: z.literal("edit"), id: z.string(), text: z.string() }).strict(),
@@ -65,13 +69,17 @@ export function dodService(bb: BbPluginApi, store: TasksApiStore) {
     prior: JSON.stringify(readDod(db, task.id)),
     revision: db.prepare<[string], { revision: number }>("SELECT revision FROM attention_manager WHERE tracker_id=?").get(task.projectId)?.revision ?? 0,
   });
-  async function setChecked(key: string, id: string, checked: boolean, value: string, authorization: string | undefined, owner: boolean, pluginId?: string) {
+  async function setChecked(key: string, id: string, checked: boolean, value: string, authorization: string | undefined, owner: boolean, pluginId?: string, expected?: { text?: string; checked?: boolean }) {
     const detail = normalizeDodText(value);
     const task = taskOf(key);
     const links = db.prepare<[string], { thread_id: string }>("SELECT thread_id FROM task_threads WHERE task_id=?").all(task.id);
     const available = new Set((await Promise.all(links.map(async ({ thread_id }) => await sessionAvailable(bb, thread_id) ? thread_id : null))).filter((x): x is string => !!x));
     return store.transaction(() => {
       const current = taskOf(task.id);
+      if (expected?.text !== undefined || expected?.checked !== undefined) {
+        const item = readDod(db, current.id)?.items.find(item => item.id === id);
+        if (!item || (expected.text !== undefined && expected.text !== item.text) || (expected.checked !== undefined && expected.checked !== item.checked)) throw new DodItemStale();
+      }
       let actor = "You";
       if (!owner) {
         // The reference is opaque, but its holder is needed to reconstruct the bound role.

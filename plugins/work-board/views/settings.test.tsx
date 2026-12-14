@@ -407,7 +407,7 @@ it("saves a name when its field is left, adds a status only on Enter, writes rem
       {},
       {
         rpc: Object.fromEntries(
-          ["getBoardPreferences", "getGitSyncConfig", "getStorageStatus", "listProjects", "updateProject", "statusCardCounts"].map((method) => [
+          ["config.get", "getBoardPreferences", "getGitSyncConfig", "getStorageStatus", "listProjects", "updateProject", "statusCardCounts"].map((method) => [
             method,
             (input: unknown) => harness.callRpc(method, input),
           ]),
@@ -547,6 +547,7 @@ it("lets the owner pick each planning mode for the selected project, and the cho
     const projectCardPatterns = [
       /statuses/i,
       /planning/i,
+      /definition of done/i,
       /checks and review/i,
       /repository checks/i,
       /git.*pull requests/i,
@@ -839,7 +840,7 @@ it.each([false, true])("offers Manage labels and presets above the project secti
     if (hasProject) await settings.findByRole("region", { name: "Planning" });
     else await settings.findByText("Create a project to configure its workflow.");
     const sections = settings.queryByTestId("project-settings");
-    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 11 : 0);
+    expect(sections ? within(sections).getAllByRole("heading", { level: 3 }) : []).toHaveLength(hasProject ? 12 : 0);
     if (sections) expect(manage.compareDocumentPosition(sections) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
     fireEvent.click(manage);
     expect(settings.navigateCalls).toContainEqual({ method: "toPluginPanel", path: "work-board", options: { subPath: "manage" } });
@@ -976,7 +977,7 @@ it("refreshes only the checks and attention getters on a settings signal, whiche
     expect(await burst("settings:changed", store.tasks.listProjects()[0]!.id, ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
     // A signal naming another tracker still refreshes both: a shared runner can change this tracker's status.
     expect(await burst("settings:changed", "tracker_other", ["getAttentionSettings", "getChecksStatus"])).toEqual(["getAttentionSettings", "getChecksStatus"]);
-    expect(await burst("projects:changed", null, ["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"]);
+    expect(await burst("projects:changed", null, ["config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"])).toEqual(["config.get", "config.get", "config.get", "getActiveCardLimit", "getAttentionSettings", "getChecksStatus", "getGitSyncConfig", "getSessionRoles", "getStaffingSetting", "listProjects"]);
   } finally { cleanup(); await harness.dispose(); }
 });
 

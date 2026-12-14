@@ -90,6 +90,8 @@ const folder = {
 
 function seededRpc(overrides: Record<string, unknown> = {}) {
   return {
+    dodShow: () => ({ dod: null }),
+    "config.get": (input: unknown) => ({ projectId: (input as { projectId: string }).projectId, values: { dodEnabled: "off" } }),
     listProjects: () => ({ projects: [project] }),
     listFolders: () => ({ folders: [folder] }),
     listPresets: () => ({ presets: [] }),
