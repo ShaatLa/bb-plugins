@@ -6,6 +6,7 @@ import { readFile } from "node:fs/promises";
 import { setTimeout as sleep } from "node:timers/promises";
 import type { Invoke } from "./server.js";
 import type { OrphanReport } from "./orphans.js";
+import type { WindowResult } from "./window-check.js";
 import { summarizeCpu, type CpuRecord, type CpuSummary } from "./cpu-series.js";
 import type { CpuView, LocalModelReadiness, PlacementSummary, Result, SettingsFormView, SettingView, ObserverView, RpcMethods, RequestOutcome, UseOutcome, StatusView, GateOutcome, HostSettings, Lease, AuditEvent, ReleaseOutcome, SlotRequest } from "./contract.js";
 import { dockerHostLine, LOCAL_OVERRIDE_REASONS, presenceText, SETUP_STEPS, isSetupError, WRAPPER_REASONS } from "./contract.js";
@@ -134,6 +135,14 @@ function humanOutput(method: string, data: unknown): string {
       return r.regId ? `${r.regId} ${r.hostId ?? ""}`.trim() : `none ${r.reason ?? "unknown"}`;
     }
     case "orphans": case "orphansRefresh": return orphanLines(data as OrphanReport).join("\n");
+    case "windowCheck": {
+      const w = data as WindowResult;
+      const age = w.ageMs === null ? "unknown" : `${Math.floor(w.ageMs / 60000)} min`;
+      return [`${w.hostId}: ${w.refusal ? `refused: ${w.refusal.code}${w.refusal.detail ? ` (${w.refusal.detail})` : ""}` : w.clean ? "clean" : "not clean"} · report ${w.at ? new Date(w.at).toISOString().slice(11, 19) + "Z" : "never"} · age ${age}`,
+        ...w.blockers.map(b => b.kind === "lease" ? `  lease ${b.leaseId} · ${b.thread} · ${b.pool} · uses ${b.uses.join(", ")}` : `  ${b.kind} · ${b.regId} · ${b.useId} · ${b.leaseId} · ${b.thread} · ${b.verdict} · ${b.reason} · ${b.groups} groups · ${b.members} members · ${b.unconfirmed} unconfirmed`),
+        ...w.unchecked.map(r => `  unchecked · ${r.regId} · ${r.useId} · ${r.leaseId} · ${r.thread} · ${r.reason}`),
+        ...w.notes.map(r => `  note · ${r.regId} · ${r.useId} · ${r.leaseId} · ${r.thread} · ${r.reason}`)].join("\n");
+    }
     case "cpu": {
       const view = data as CpuView;
       return [`CPU series ${new Date(view.since).toISOString()}..${new Date(view.until).toISOString()} · sampling ${view.sampling}`, ...view.hosts.flatMap(h => [
@@ -178,9 +187,11 @@ function humanOutput(method: string, data: unknown): string {
 }
 export function renderResult(method: string, result: Result<unknown>, json: boolean): PluginCliResult {
   if (method === "orphansRefresh" && !result.ok && String(result.error.code) === "unknown_method") result = { ok: false, error: { ...result.error, message: "this Slots has no refresh; update Slots" } };
+  if (method === "windowCheck" && !result.ok && String(result.error.code) === "unknown_method") result = { ok: false, error: { ...result.error, message: "this Slots has no window check; update Slots" } };
   const gate = result.ok && method === "gate" ? result.data as { passed: boolean } : null;
-  return { exitCode: !result.ok || gate?.passed === false ? 1 : 0,
-    stdout: json ? JSON.stringify(result) : result.ok ? humanOutput(method, result.data) : result.error.message };
+  const window = method === "windowCheck" && result.ok ? result.data as WindowResult : null;
+  return { exitCode: method === "windowCheck" ? !result.ok || window?.refusal ? 2 : window?.clean ? 0 : 1 : !result.ok || gate?.passed === false ? 1 : 0,
+    stdout: json ? JSON.stringify(window ?? result) : result.ok ? humanOutput(method, result.data) : result.error.message };
 }
 
 type AcquireGrant = Extract<UseOutcome, { kind: "leased" }>;
@@ -210,7 +221,10 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
     if (needsThread && !params.threadId) params.threadId = ctx.threadId;
     // The server picks the host from the caller thread (heavy runs on the thread's machine); only capacity names one.
     if (method === "setCapacity" && !params.hostId) params.hostId = (await bb.sdk.system.config()).primaryHostId;
-    return invoke(method, params, ["request", "acquire", "gate", "port"].includes(method), client, ...(method === "orphansRefresh" ? [ctx.signal] : []));
+    const defaultHost = ["request", "acquire", "gate", "port"].includes(method);
+    if (method === "windowCheck") return invoke(method, params, defaultHost, client, ctx.signal, ctx.threadId);
+    if (method === "orphansRefresh") return invoke(method, params, defaultHost, client, ctx.signal);
+    return invoke(method, params, defaultHost, client);
   }
   const simple = (method: keyof RpcMethods, summary: string, needsThread = true) => cliCommand({ summary,
     options: { json, thread }, async run(input, ctx) {
@@ -508,6 +522,7 @@ export function registerCli(bb: BbPluginApi, invoke: Invoke, projectGet?: (id: s
         return renderResult("runRegister", await call("runRegister", { threadId: i.options.thread, useId: i.options.use, ...(i.options.host ? { hostId: i.options.host } : {}) }, c), !!i.options.json);
       } }),
     orphans: cliCommand({ summary: "Orphan sweep report (read only)", options: { json, refresh: { type: "boolean", description: "Probe now" }, host: { type: "string", description: "Machine to probe" } }, async run(i, c) { const method = i.options.refresh ? "orphansRefresh" : "orphans"; return renderResult(method, await call(method, i.options.refresh && i.options.host ? { hostId: i.options.host } : {}, c, false), !!i.options.json); } }),
+    "window-check": cliCommand({ summary: "Check a machine before or during a window", options: { json, host: { type: "string", required: true, description: "Machine to probe" }, lease: { type: "string", description: "Your heavy lease to exclude" } }, async run(i, c) { return renderResult("windowCheck", await call("windowCheck", { hostId: i.options.host, ...(i.options.lease !== undefined ? { leaseId: i.options.lease } : {}) }, c, false), !!i.options.json); } }),
     placement: cliCommand({ summary: "Count heavy runs per machine and placement reason in a window (default the last 24 h)", options: { json, since: { type: "string", description: "Duration (24h) or ISO UTC time" }, until: { type: "string", description: "ISO UTC time; default now" }, project: { type: "string", description: "Exact BB project ID: count only that project's runs and report runs of unknown project apart" } },
       async run(i, c) {
         const now = Date.now(), until = i.options.until ? Date.parse(i.options.until) : undefined;

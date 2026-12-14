@@ -17,6 +17,7 @@ import { placeKey, DiskStore, metrics, probePort } from "./runtime.js";
 import { inputs, inputRecordSchema, inputRootsSchema, parseObserverEvents, parseObserverEventThreads, formatObserverEventThreads, observerEventThreadsSchema, parseRemoteHosts, parseDockerRemote, dockerRemoteSchema, remoteLoadSchema, parseDeviceHosts, deviceHostsSchema, observerEventsSchema, remoteHostsSchema, machineToolsSchema, parseMachineTools, rpcContract, stateSchema } from "./schemas.js";
 import { createWatcher } from "./watcher.js";
 import { createOrphanManager, type HostApi, type ProbeLock } from "./orphan-manager.js";
+import { decideWindow, type WindowResult } from "./window-check.js";
 import type { OrphanMode, OrphanReport } from "./orphans.js";
 import { realpath } from "node:fs/promises";
 import { registerCli } from "./cli.js";
@@ -58,7 +59,14 @@ export interface Runtime {
   /** One machine's removal of a use's carried input copy; defaults to this plugin's host entry on that machine. */
   inputCleanup?: (hostId: string, input: { useId: string }, signal: AbortSignal) => Promise<{ result: InputCleanupResult }>;
 }
-export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal) => Promise<Result<unknown>>;
+export type Invoke = (method: keyof RpcMethods, params: unknown, defaultHost?: boolean, client?: AcquireClient, signal?: AbortSignal, caller?: string) => Promise<Result<unknown>>;
+export const accountingInventory = (source: State, hostId: string) => source.leases.filter(l => l.hostId === hostId).map(l => ({ id: l.id, pool: l.pool, holderThreadId: l.holderThreadId, uses: (l.uses ?? []).map(u => ({ id: u.id, threadId: u.threadId })).sort((a, b) => a.id.localeCompare(b.id)) })).sort((a, b) => a.id.localeCompare(b.id));
+export function changedAccountingHosts(before: State, after: State, effects: Effect[]): string[] {
+  const signature = (source: State, host: string) => JSON.stringify(accountingInventory(source, host).map(l => ({ ...l, uses: l.uses.map(u => u.id) })));
+  const granted = new Set(effects.flatMap(e => e.type === "audit" && e.event.type === "grant" && e.event.hostId ? [e.event.hostId] : []));
+  const hosts = new Set([...before.leases.map(l => l.hostId), ...after.leases.map(l => l.hostId), ...granted]);
+  return [...hosts].filter(host => signature(before, host) !== signature(after, host) || granted.has(host));
+}
 
 export default function plugin(bb: BbPluginApi) { return register(bb); }
 export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}) {
@@ -257,6 +265,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const presence = new Map<string, Presence & { at: number; cores?: number }>();
   let settings = await getSettings();
   let state: State = initialState();
+  const acctRev = new Map<string, number>();
   let dataDir = "";
   let initialized = false;
   let markReady!: () => void;
@@ -310,7 +319,9 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     const serialized = JSON.stringify(change.state);
     const changed = serialized !== store.lastSaved;
     if (changed) await store.save(serialized);
+    const changedHosts = changedAccountingHosts(state, change.state, change.effects);
     state = change.state;
+    for (const host of changedHosts) acctRev.set(host, (acctRev.get(host) ?? 0) + 1);
     for (const effect of change.effects) {
       if (effect.type === "audit") {
         await store.audit(effect.event);
@@ -415,6 +426,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     snapshot: (hostId, input, signal) => hostClient().call("procSnapshot", input, { hostId, timeoutMs: 8000, signal }),
   };
   const orphans = createOrphanManager({
+    accounting: hostId => ({ rev: acctRev.get(hostId) ?? 0, leases: accountingInventory(state, hostId) }),
     dir: store.dir, probeLock: runtime.orphanProbeLock, now: runtime.now, monotonic: runtime.monotonic, sleep: runtime.orphanSleep ?? (ms => sleep(ms)),
     mode: () => (native.orphanMode ?? "report") as OrphanMode,
     state: () => state, lookup, host: orphanHost,
@@ -566,37 +578,48 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     for (const host of knownHosts) hostInfo.set(host.id, { connected: host.connected, name: host.name });
   }
   const lastWrapperRefusal = new Map<string, number>();
-  const invoke: Invoke = async (method, raw, defaultHost = false, client, signal) => {
-    if (method === "cpu") return cpuView(raw);
-    if (method === "orphansRefresh") {
-      const entered = runtime.monotonic();
-      const parsed = inputs.orphansRefresh.safeParse(raw);
-      if (!parsed.success) return invalid(parsed.error.message);
-      if (signal?.aborted) return invalid("canceled");
-      if (!initialized) {
-        let timer: ReturnType<typeof setTimeout> | undefined, abort = () => {};
-        const canceled = new Promise<boolean>(resolve => { abort = () => resolve(false); signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort(); });
-        const ready = await Promise.race([readiness.then(() => true), canceled, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, 10_000 - (runtime.monotonic() - entered))); })]);
-        clearTimeout(timer); signal?.removeEventListener("abort", abort);
-        if (signal?.aborted) return invalid("canceled");
-        if (!ready || runtime.monotonic() >= entered + 10_000) {
-          const ids = parsed.data.hostId ? [parsed.data.hostId] : [...new Set([localHostId || "unknown", ...Object.keys(settings.hosts)])];
-          const hosts = Object.fromEntries(ids.map(id => [id, { at: 0, ageMs: null, probeMs: 0, registered: 0, overflow: 0,
-            counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0,
-            lastRefresh: { at: runtime.now(), status: "failed" as const, unchecked: [], reason: "not-ready" } }]));
-          return { ok: true, data: { mode: (native.orphanMode ?? "report") as OrphanMode, hosts } };
-        }
+  async function refreshRequest(method: "orphansRefresh" | "windowCheck", raw: unknown, signal?: AbortSignal, caller?: string): Promise<Result<unknown>> {
+    const entered = runtime.monotonic();
+    const parsed = method === "windowCheck" ? inputs.windowCheck.safeParse(raw) : inputs.orphansRefresh.safeParse(raw);
+    if (!parsed.success) return invalid(parsed.error.message);
+    const refuse = (code: string, detail?: string): Result<WindowResult> => ({ ok: true, data: { clean: false, hostId: parsed.data.hostId ?? "", at: 0, ageMs: null, blockers: [], unchecked: [], notes: [], refusal: { code, ...(detail ? { detail } : {}) } } });
+    if (signal?.aborted) return method === "windowCheck" ? refuse("canceled") : invalid("canceled");
+    if (!initialized) {
+      let timer: ReturnType<typeof setTimeout> | undefined, abort = () => {};
+      const canceled = new Promise<boolean>(resolve => { abort = () => resolve(false); signal?.addEventListener("abort", abort, { once: true }); if (signal?.aborted) abort(); });
+      const ready = await Promise.race([readiness.then(() => true), canceled, new Promise<boolean>(resolve => { timer = setTimeout(() => resolve(false), Math.max(0, 10_000 - (runtime.monotonic() - entered))); })]);
+      clearTimeout(timer); signal?.removeEventListener("abort", abort);
+      if (signal?.aborted) return method === "windowCheck" ? refuse("canceled") : invalid("canceled");
+      if (!ready || runtime.monotonic() >= entered + 10_000) {
+        if (method === "windowCheck") return refuse("not-ready");
+        const ids = parsed.data.hostId ? [parsed.data.hostId] : [...new Set([localHostId || "unknown", ...Object.keys(settings.hosts)])];
+        const hosts = Object.fromEntries(ids.map(id => [id, { at: 0, ageMs: null, probeMs: 0, registered: 0, overflow: 0,
+          counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0,
+          lastRefresh: { at: runtime.now(), status: "failed" as const, unchecked: [], reason: "not-ready" } }]));
+        return { ok: true, data: { mode: (native.orphanMode ?? "report") as OrphanMode, hosts } };
       }
-      const hosts = [localHostId, ...Object.keys(settings.hosts)];
-      const ids = parsed.data.hostId ? [parsed.data.hostId] : hosts;
-      if (ids.some(id => !hosts.includes(id))) return invalid("unknown-host");
-      if ((native.orphanMode ?? "report") === "off") return invalid("capability-missing");
-      let results: Awaited<ReturnType<typeof orphans.refresh>>[];
-      try { results = await Promise.all(ids.map(host => orphans.refresh(host, entered, callback => serial(async () => callback()), signal))); }
-      catch (error) { return invalid(signal?.aborted ? "canceled" : String(error)); }
-      const report: OrphanReport = { mode: (native.orphanMode ?? "report") as OrphanMode, hosts: Object.fromEntries(ids.map((id, i) => [id, results[i]!.preparedReport!])) };
-      return { ok: true, data: report };
     }
+    const hosts = [localHostId, ...Object.keys(settings.hosts)];
+    const ids = parsed.data.hostId ? [parsed.data.hostId] : hosts;
+    if (ids.some(id => !hosts.includes(id))) return method === "windowCheck" ? refuse("unknown-host") : invalid("unknown-host");
+    if ((native.orphanMode ?? "report") === "off") return method === "windowCheck" ? refuse("capability-missing") : invalid("capability-missing");
+    const leaseId = method === "windowCheck" ? (parsed.data as { leaseId?: string }).leaseId : undefined;
+    if (leaseId) {
+      if (!caller) return refuse("lease-needs-caller");
+      const code = await serial(async () => { const lease = state.leases.find(l => l.id === leaseId); const error = !lease || lease.holderThreadId !== caller ? "lease-not-yours" : lease.hostId !== ids[0] ? "lease-wrong-host" : lease.pool !== "heavy" ? "lease-not-heavy" : undefined; return error; });
+      if (code) return refuse(code);
+    }
+    let results: Awaited<ReturnType<typeof orphans.refresh>>[];
+    try { results = await Promise.all(ids.map(host => orphans.refresh(host, entered, callback => serial(async () => callback()), signal))); }
+    catch (error) { return method === "windowCheck" ? refuse(signal?.aborted ? "canceled" : "probe-failed", signal?.aborted ? undefined : String(error)) : invalid(signal?.aborted ? "canceled" : String(error)); }
+    if (signal?.aborted) return method === "windowCheck" ? refuse("canceled") : invalid("canceled");
+    if (method === "windowCheck") return { ok: true, data: decideWindow({ hostId: ids[0]!, result: results[0]!, leaseId, caller }) };
+    const report: OrphanReport = { mode: (native.orphanMode ?? "report") as OrphanMode, hosts: Object.fromEntries(ids.map((id, i) => [id, results[i]!.preparedReport!])) };
+    return { ok: true, data: report };
+  }
+  const invoke: Invoke = async (method, raw, defaultHost = false, client, signal, caller) => {
+    if (method === "cpu") return cpuView(raw);
+    if (method === "orphansRefresh" || method === "windowCheck") return refreshRequest(method, raw, signal, caller);
     const result = await serial<Result<unknown>>(async () => {
     await initialize(); settings = await getSettings();
     const parsed = inputs[method].safeParse(defaultHost ? { ...(raw as object), hostId: (raw as Record<string, unknown>).hostId || localHostId } : raw);
@@ -865,7 +888,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
       ...Object.fromEntries(Object.keys(settings.hosts).map(id => [id, { pools: ["heavy" as const], name: hostInfo.get(id)?.name ?? null, tools: settings.hosts[id].tools ?? [] }])) };
     return { ok: true, data: { ...snapshot, localHostName, leaseHosts, titles: Object.fromEntries(resolved) } };
   };
-  const handlers = Object.fromEntries(Object.keys(inputs).map(method => [method, (p: unknown) => invoke(method as keyof RpcMethods, p)]));
+  const handlers = Object.fromEntries(Object.keys(inputs).map(method => [method, (p: unknown, ctx?: { experimental_signal?: AbortSignal }) => invoke(method as keyof RpcMethods, p, false, undefined, ctx?.experimental_signal)]));
   bb.rpc.register(rpcContract, { ...handlers,
     "config.get": async ({ projectId }: { projectId: string }) => projectGet(projectId),
     "config.set": async ({ projectId, value }: { projectId: string; value: "auto" | "local" }) => projectSet(projectId, value),
@@ -889,6 +912,7 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
     setCapacity: "Manager only: persist a pool's capacity; live leases are kept. Other agents must not call it.",
     log: "Read audit events (since, limit 1–1000). Read-only.",
     orphans: "Read the orphan-sweep report: per machine, processes left by finished slots-run uses (counters and at most 100 candidate rows). Report only; it never stops anything for you.",
+    windowCheck: "Refresh and check one machine for an exclusive window. An optional leaseId excludes only your own heavy lease and its active uses. Returns blockers or a refusal; it does not stop processes.",
     placement: "Count heavy runs per machine and placement reason in a window (since, until in ms; default the last 24 h; projectId limits it to one BB project and reports the runs with no recorded project separately). Read-only.",
     clockRelease: "Manager only: release a machine's Docker clock hold (hostId, reason) after checking by hand that no clock step can still run there. Other agents must not call it.",
     config: "Read or change one setting: {operation:\"get\", key:\"loadMax\"} or {operation:\"set\", key:\"loadMax\", value:12}; unset resets to the machine default. Returns only that key. operation \"show\" without key lists all.",
@@ -897,12 +921,12 @@ export async function register(bb: BbPluginApi, overrides: Partial<Runtime> = {}
   const agentMethods = (Object.keys(inputs) as (keyof RpcMethods)[]).filter(method => !["settingsRead", "settingsWrite", "devices", "clockBegin", "clockStep", "clockEnd", "clockConfirm", "localModelReadiness", "input", "runRegister", "cpu"].includes(method));
   for (const method of agentMethods) {
     bb.agents.registerTool({ name: `slots_${method}`, description: TOOL_DESCRIPTIONS[method] ?? `Slots ${method}. Returns immediately.`,
-      parameters: z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
+      parameters: method === "windowCheck" ? inputs.windowCheck : z.object(Object.fromEntries(Object.entries(inputs[method].shape).filter(([key]) => key !== "threadId").map(([key, schema]) => [key, key === "hostId" ? schema.optional() : schema]))),
       async execute(params, ctx) {
         const p = params as Record<string, unknown>;
         const threadId = ctx.threadId;
         const needsThread = "threadId" in inputs[method].shape;
-        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["status", "log"].includes(method), undefined);
+        const result = await invoke(method, { ...p, ...(needsThread ? { threadId } : {}) }, "hostId" in inputs[method].shape && !["status", "log", "windowCheck"].includes(method), undefined, ctx.signal, threadId);
         return JSON.stringify(result);
       },
     });

@@ -61,7 +61,10 @@ export class ProbeLock {
 export interface HostApi {
   snapshot(hostId: string, input: { regIds: string[]; peerRegIds: string[]; pgids: number[]; launcherPids: number[] }, signal: AbortSignal): Promise<ProcSnapshot>;
 }
+export interface AccountingSnapshot { rev: number; leases: Array<{ id: string; pool: string; holderThreadId: string; uses: Array<{ id: string; threadId: string }> }> }
+export type RefreshResult = { preparedReport?: HostReport; entries: RunEntry[]; at: number; good: boolean; reason?: string; unchecked: string[]; uncheckedReasons: Record<string, string>; observations: Map<string, FreshObservation>; stamp?: { at: number; probeMs: number; clock?: { skewMs: number; worstMs: number; trusted: boolean } }; lastRefresh: LastRefresh; accounting?: { revEntry?: number; revStart: number; revFinal: number; leases: AccountingSnapshot["leases"] } };
 export interface ManagerDeps {
+  accounting?: (hostId: string) => AccountingSnapshot;
   probeLock?: ProbeLock;
   dir: string; now: () => number; monotonic?: () => number; sleep: (ms: number) => Promise<void>;
   mode: () => OrphanMode;
@@ -135,7 +138,6 @@ export function createOrphanManager(deps: ManagerDeps) {
     meta.set(host, stamp); committedOrders.set(host, order); stampRevisions.set(host, (stampRevisions.get(host) ?? 0) + 1); return true;
   };
   const generations = new Map<string, number>();
-  type RefreshResult = { preparedReport?: HostReport; entries: RunEntry[]; at: number; good: boolean; reason?: string; unchecked: string[]; uncheckedReasons: Record<string, string>; observations: Map<string, FreshObservation>; stamp?: { at: number; probeMs: number; clock?: { skewMs: number; worstMs: number; trusted: boolean } }; lastRefresh: LastRefresh };
   /** Counts archive/delete events per thread, so a check that awaited a thread lookup can tell it missed one. */
   const endedEvents = new Map<string, number>();
   const file = join(deps.dir, "runs.json");
@@ -393,6 +395,7 @@ export function createOrphanManager(deps: ManagerDeps) {
     if (signal?.aborted) return Promise.reject(new Error("canceled"));
     const existing = refreshes.get(hostId);
     if (existing) return join(existing);
+    const revEntry = deps.accounting?.(hostId).rev;
     const controller = new AbortController();
     const monotonic = deps.monotonic ?? (() => performance.now());
 
@@ -411,6 +414,7 @@ export function createOrphanManager(deps: ManagerDeps) {
       }
       try {
       const acquired = monotonic();
+      const revStart = deps.accounting?.(hostId).rev;
       collect(); refreshEntries.set(hostId, known);
       const probeDeadline = Math.min(acquired + 25_000, entered + 55_000), publishDeadline = Math.min(acquired + 28_000, entered + 58_000);
       const observations = new Map<string, FreshObservation>();
@@ -469,6 +473,7 @@ export function createOrphanManager(deps: ManagerDeps) {
                 const current = proofState === "ok" ? snap.proofs.find(p => p.regId === entry.regId) : undefined;
                 let evaluation = current ? evaluate({ ...entry, proof: current }, snap, peers).evaluation : undefined;
                 const currentInvalid = evaluation?.kind === "unknown" && ["proof-mismatch", "leader-outside-window"].includes(evaluation.reason);
+                const proofRejected = currentInvalid && evaluation?.kind === "unknown" ? evaluation.reason : undefined;
                 const useCached = (!current || currentInvalid) && !!entry.proof;
                 if (!evaluation || currentInvalid) evaluation = evaluate(entry, { ...snap, proofs: snap.proofs.filter(proof => proof.regId !== entry.regId) }, peers).evaluation;
                 const cachedProofUsed = useCached && evaluation.kind !== "unknown";
@@ -492,7 +497,7 @@ export function createOrphanManager(deps: ManagerDeps) {
                 checkBudget();
                 const plan = decide(entry, evaluation, { threadStatus: status, useActive: active, now: deps.now() });
                 checkBudget();
-                observations.set(entry.regId, { regId: entry.regId, threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
+                observations.set(entry.regId, { regId: entry.regId, proofState, ...(proofRejected ? { proofRejected } : {}), threadId: entry.threadId, useId: entry.useId, leaseId: entry.leaseId, entry, at: deps.now(), state: evaluation.kind, ...(evaluation.kind === "unknown" ? { reason: evaluation.reason } : evidenceReason ? { reason: evidenceReason, evidence: "cached-proof" as const } : {}), groups: evaluation.kind === "present" ? evaluation.groups.filter(g => !g.conflict).length : 0, members: evaluation.kind === "present" ? confirmedGroupsOnly ?? evaluation.groups.filter(g => !g.conflict).reduce((n, g) => n + g.members.length, 0) : 0, groupViews: evaluation.kind === "present" ? evaluation.groups : [], unconfirmed: evaluation.kind === "present" ? unconfirmedGroupsOnly ?? evaluation.groups.filter(g => g.conflict === "unconfirmed-member").reduce((n, g) => n + g.members.length, 0) : 0, verdict: plan.verdict, verdictReason: plan.reason, launcherGone: evaluation.kind === "present" && evaluation.launcherGone });
                 updateFallback();
               } catch (error) { if (open) { unchecked.add(entry.regId); uncheckedReasons[entry.regId] = (error as { code?: string }).code === "timeout" ? "probe-timeout" : error instanceof Error ? error.message : "probe-failed"; updateFallback(); } }
             }));
@@ -510,9 +515,9 @@ export function createOrphanManager(deps: ManagerDeps) {
         if (status.uncheckedRows) Object.freeze(status.uncheckedRows);
         return Object.freeze(status);
       };
-      const buildResult = (status: LastRefresh, entries: RunEntry[], stamp: typeof savedStamp, success: boolean, failure?: string): RefreshResult => {
+      const buildResult = (status: LastRefresh, entries: RunEntry[], stamp: typeof savedStamp, success: boolean, failure?: string, accounting?: RefreshResult["accounting"]): RefreshResult => {
         const snapshotStatus = structuredClone(status);
-        const result: RefreshResult = { entries, at: stamp?.at ?? 0, good: success && good, ...(failure ? { reason: failure } : reason ? { reason } : {}), unchecked: snapshotStatus.unchecked, uncheckedReasons: Object.fromEntries(status.unchecked.map(id => [id, uncheckedReasons[id] ?? "deadline-or-new-registration"])), observations: readOnlyObservations(observations), ...(stamp ? { stamp: structuredClone(stamp) } : {}), lastRefresh: snapshotStatus };
+        const result: RefreshResult = { entries, at: stamp?.at ?? 0, good: success && good, ...(accounting ? { accounting: freezeValues(structuredClone(accounting)) } : {}), ...(failure ? { reason: failure } : reason ? { reason } : {}), unchecked: snapshotStatus.unchecked, uncheckedReasons: Object.fromEntries(status.unchecked.map(id => [id, uncheckedReasons[id] ?? "deadline-or-new-registration"])), observations: readOnlyObservations(observations), ...(stamp ? { stamp: structuredClone(stamp) } : {}), lastRefresh: snapshotStatus };
         result.preparedReport = report([hostId], result.observations, new Map([[hostId, result]])).hosts[hostId];
         freezeValues(result.entries); freezeValues(result.uncheckedReasons); freezeValues(result.lastRefresh); freezeValues(result.preparedReport); if (result.stamp) freezeValues(result.stamp);
         return Object.freeze(result);
@@ -545,7 +550,9 @@ export function createOrphanManager(deps: ManagerDeps) {
         const stamp = eligible ? savedStamp : meta.get(hostId);
         const nextRevision = (stampRevisions.get(hostId) ?? 0) + (eligible && !superseded ? 1 : 0);
         const status = Object.freeze({ ...makeStatus(), stampAt: stamp?.at ?? 0, ...(!superseded ? { stampRev: nextRevision } : {}), current: !superseded });
-        const result = buildResult(status, structuredClone(registry.entries.filter(e => e.hostId === hostId)), stamp, true);
+        const facts = deps.accounting?.(hostId);
+        const accounting = facts && revStart !== undefined ? { revEntry, revStart, revFinal: facts.rev, leases: facts.leases } : undefined;
+        const result = buildResult(status, structuredClone(registry.entries.filter(e => e.hostId === hostId)), stamp, true, undefined, accounting);
         if (outcome !== "pending" || controller.signal.aborted || monotonic() >= publishDeadline || generations.get(hostId) !== generation) return;
         if (eligible && !superseded && savedStamp) commitStamp(hostId, savedStamp, refreshOrder);
         lastRefresh.set(hostId, freezeValues(status));

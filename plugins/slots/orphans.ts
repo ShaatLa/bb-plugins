@@ -188,7 +188,7 @@ export interface ReportRow {
   issuedAt?: number; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; confidence: "confirmed" | "candidate"; since?: number; nextCheckAt: number | null; lastAt?: number;
   source?: "fresh" | "stored"; evidence?: "cached-proof"; storedReason?: string; state?: "present" | "gone" | "unknown"; verdictReason?: string; launcherGone?: boolean;
 }
-export interface FreshObservation { evidence?: "cached-proof"; regId: string; threadId: string; useId: string; leaseId: string; entry: RunEntry; at: number; state: "present" | "gone" | "unknown"; reason?: string; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; verdict: Verdict; verdictReason: string; launcherGone: boolean }
+export interface FreshObservation { evidence?: "cached-proof"; proofState?: "ok" | "missing" | "unreadable" | "invalid"; proofRejected?: string; regId: string; threadId: string; useId: string; leaseId: string; entry: RunEntry; at: number; state: "present" | "gone" | "unknown"; reason?: string; groups: number; members: number; unconfirmed?: number; groupViews?: GroupView[]; verdict: Verdict; verdictReason: string; launcherGone: boolean }
 export interface LastRefresh { stampAt?: number; stampRev?: number; current?: boolean; at: number; status: "complete" | "partial" | "failed"; unchecked: string[]; uncheckedRows?: Array<{ regId: string; useId: string; leaseId: string; thread: string; reason: string }>; reason?: string }
 export interface HostReport {
   at: number; ageMs?: number | null; probeMs: number; registered: number; overflow: number;

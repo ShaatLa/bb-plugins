@@ -1,8 +1,9 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
-import { mkdtemp, rm } from "node:fs/promises";
+import { mkdtemp, readFile, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { orphanLines } from "./cli.js";
+import { decideWindow } from "./window-check.js";
 import type { AuditEvent, State } from "./contract.js";
 import { createOrphanManager, ProbeLock, type HostApi, type ManagerDeps } from "./orphan-manager.js";
 import { BACKOFF_MS, GRACE_MS, PROOF_MISSING_MAX, RUN_MAX, RUN_TTL_MS, nextDelay, type OrphanMode, type ProcRow, type Proof } from "./orphans.js";
@@ -33,7 +34,7 @@ function fakeHost() {
   return Object.assign(h, { api });
 }
 type Status = "live" | "archived" | "deleted" | "missing" | "error";
-async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock?: ProbeLock } = {}) {
+async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock?: ProbeLock; accounting?: ManagerDeps["accounting"] } = {}) {
   const dir = await mkdtemp(join(tmpdir(), "slots-orphans-")); dirs.push(dir);
   const t = { now: T0, mode: options.mode ?? "report" as OrphanMode, lookupHold: undefined as Promise<void> | undefined, auditHold: undefined as Promise<void> | undefined, auditHook: undefined as ((event: AuditEvent) => Promise<void>) | undefined, cwdHook: undefined as (() => Promise<{ storage?: string; env?: string }>) | undefined, warnHook: undefined as (() => void) | undefined, mono: undefined as number | undefined };
   const status = new Map<string, Status>([["thr_a", "live"], ["thr_b", "live"]]);
@@ -43,6 +44,7 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock
   const events: AuditEvent[] = [], notices: { threadId: string; text: string }[] = [];
   const lookupCalls: string[] = [];
   const deps = (): ManagerDeps => ({
+    accounting: options.accounting,
     dir, probeLock: options.probeLock, now: () => t.now, monotonic: () => t.mono ?? performance.now(), sleep: async ms => { t.now += ms; }, mode: () => t.mode, state: () => state as unknown as State,
     lookup: async id => { lookupCalls.push(id); if (t.lookupHold) await t.lookupHold; const s = status.get(id) ?? "missing"; if (s === "error") throw new Error("lookup failed"); return s === "missing" ? null : s === "archived" ? { archivedAt: 1 } : s === "deleted" ? { deletedAt: 1 } : {}; },
     host: { snapshot: (id, input, s) => hosts.get(id)!.api.snapshot(id, input, s) },
@@ -73,6 +75,41 @@ async function harness(options: { mode?: OrphanMode; hosts?: string[]; probeLock
 const stages = (h: Awaited<ReturnType<typeof harness>>) => h.events.filter(e => e.type === "orphan").map(e => `${e.orphan!.stage}:${e.orphan!.result}`);
 
 describe("probe lock integration", () => {
+  it("freezes accounting facts on a shared published result", async () => {
+    let rev = 1;
+    const h = await harness({ accounting: () => ({ rev, leases: [{ id: "lease_a", pool: "heavy", holderThreadId: "thread_a", uses: [] }] }) });
+    const hold = gate(); const host = h.hosts.get("host_a")!; host.hold = hold.wait;
+    const one = h.manager.refresh("host_a", performance.now(), async fn => fn());
+    await settle(() => host.snapshots > 0);
+    const two = h.manager.refresh("host_a", performance.now(), async fn => fn());
+    rev = 2; host.hold = undefined; hold.open();
+    const result = await one; expect(await two).toBe(result);
+    expect(result.accounting).toMatchObject({ revStart: 1, revFinal: 2 });
+    expect(Object.isFrozen(result.accounting!.leases[0])).toBe(true);
+    expect(decideWindow({ hostId: "host_a", result }).refusal?.code).toBe("changed-during-check");
+  });
+  it("preserves rejected fresh proof provenance for unknown and fallback observations", async () => {
+    const h = await harness({ accounting: () => ({ rev: 0, leases: [] }) }); const run = await h.start();
+    const before = JSON.stringify(h.manager.entries);
+    const saved = await readFile(join(h.dir, "runs.json"), "utf8");
+    run.host.proofs[0]!.uid = 123;
+    let result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(JSON.stringify(h.manager.entries)).toBe(before);
+    expect(await readFile(join(h.dir, "runs.json"), "utf8")).toBe(saved);
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "unknown", reason: "no-proof", proofState: "ok", proofRejected: "proof-mismatch" });
+    expect(decideWindow({ hostId: "host_a", result }).refusal?.code).toBe("partial");
+    run.entry().proof = { ...run.host.proofs[0]!, uid: 501 };
+    run.host.proofs[0]!.pgid = 200; run.host.proofs[0]!.leaderPid = 200;
+    run.host.rows = [row(200, 50, 200, h.t.now + 1000)];
+    result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "gone", proofRejected: "proof-mismatch" });
+    expect(decideWindow({ hostId: "host_a", result }).refusal?.code).toBe("partial");
+    const proof = run.entry().proof!; const started = h.t.now + 1000;
+    run.host.rows.push(row(proof.leaderPid, proof.launcherPid, proof.pgid, started));
+    result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "present", proofRejected: "proof-mismatch" });
+    expect(decideWindow({ hostId: "host_a", result }).blockers[0]?.kind).toBe("processes-present");
+  });
   it("keeps the later check stamp while still updating the older check row", async () => {
     const h = await harness(); const a = await h.start(); const b = await h.start({ threadId: "thr_b", pgid: 200, launcher: 60 });
     await h.end(a); await h.end(b); h.t.now += MIN;
@@ -253,13 +290,15 @@ describe("probe lock integration", () => {
   });
   it("rejects an expired manual waiter at handoff before its timeout callback", async () => {
     let clock = 0; const performanceClock = vi.spyOn(performance, "now").mockImplementation(() => clock);
-    const lock = new ProbeLock(), h = await harness({ probeLock: lock }); h.t.mono = 0;
+    const lock = new ProbeLock(), h = await harness({ probeLock: lock, accounting: () => ({ rev: 1, leases: [] }) }); h.t.mono = 0;
     const release = lock.tryAcquire("host_a")!;
     try {
       const refresh = h.manager.refresh("host_a", 0, async callback => callback());
       clock = 20_001; h.t.mono = clock; release();
       const result = await refresh;
       expect(result.reason).toBe("sweep-busy"); expect(h.hosts.get("host_a")!.snapshots).toBe(0);
+      expect(result.accounting).toBeUndefined();
+      expect(decideWindow({ hostId: "host_a", result }).refusal?.code).toBe("sweep-busy");
       expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
     } finally { release(); performanceClock.mockRestore(); }
   });
@@ -1072,14 +1111,18 @@ describe("on-demand orphan observations", () => {
     expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: before.at, probeMs: before.probeMs, clock: before.clock, lastRefresh: { status: "failed", reason: "old-host" } });
   });
   it("probes expired evidence but skips evidence-free rows", async () => {
-    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    const h = await harness({ accounting: () => ({ rev: 0, leases: [] }) }); const run = await h.start(); await h.end(run); await h.advance(MIN);
     run.entry().phase = "expired";
-    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)).toMatchObject({ state: "present", members: 2 });
+    let result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.observations.get(run.regId)).toMatchObject({ state: "present", members: 2 });
+    expect(decideWindow({ hostId: "host_a", result }).blockers).toMatchObject([{ kind: "processes-present", regId: run.regId }]);
     run.host.rows = [];
-    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.get(run.regId)?.state).toBe("gone");
+    result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.observations.get(run.regId)?.state).toBe("gone"); expect(decideWindow({ hostId: "host_a", result }).clean).toBe(true);
     run.entry().proof = undefined; run.entry().groups = [];
     const count = run.host.snapshots;
-    expect((await h.manager.refresh("host_a", performance.now(), async callback => callback())).observations.has(run.regId)).toBe(false);
+    result = await h.manager.refresh("host_a", performance.now(), async callback => callback());
+    expect(result.observations.has(run.regId)).toBe(false); expect(decideWindow({ hostId: "host_a", result }).clean).toBe(true);
     expect(run.host.snapshots - count).toBe(1);
   });
   it("sorts verdicts before the cap and uses registration time for pending rows", async () => {
@@ -1359,7 +1402,7 @@ describe("on-demand orphan observations", () => {
     expect(h.manager.report(["host_a"]).hosts.host_a.lastRefresh).toBeUndefined();
   });
   it("cancels a delayed publication and shares the same bounded result", async () => {
-    const h = await harness(); const run = await h.start(); await h.end(run);
+    const h = await harness({ accounting: () => ({ rev: 1, leases: [] }) }); const run = await h.start(); await h.end(run);
     await h.manager.refresh("host_a", performance.now(), async fn => fn());
     const prior = h.manager.report(["host_a"]).hosts.host_a.at;
     const hold = gate(); let callback: (() => void) | undefined;
@@ -1372,6 +1415,7 @@ describe("on-demand orphan observations", () => {
       const result = await first;
       expect(await second).toBe(result); expect(Object.isFrozen(result)).toBe(true);
       expect(result).toMatchObject({ good: false, reason: "publish-timeout", at: prior });
+      expect(result.accounting).toBeUndefined();
       expect(result.observations.get(run.regId)).toMatchObject({ state: "present" });
       expect(callback).toBeDefined(); hold.open(); await vi.advanceTimersByTimeAsync(1);
       expect(h.manager.report(["host_a"]).hosts.host_a).toMatchObject({ at: prior, lastRefresh: { status: "complete" } });
@@ -1379,14 +1423,16 @@ describe("on-demand orphan observations", () => {
     } finally { vi.useRealTimers(); }
   });
   it("keeps a mixed groups-only process group conflicted for archived runs", async () => {
-    const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);
+    const h = await harness({ accounting: () => ({ rev: 0, leases: [] }) }); const run = await h.start(); await h.end(run); await h.advance(MIN);
     h.status.set("thr_a", "archived"); run.entry().phase = "expired"; run.entry().proof = undefined; run.host.proofs = [];
     const group = run.entry().groups[0]!; group.leaderStart = null;
     const member = run.host.rows.find(r => r.pid === 100)!;
     group.members = [{ pid: member.pid, start: member.start }];
-    const observation = (await h.manager.refresh("host_a", performance.now(), async fn => fn())).observations.get(run.regId);
+    const result = await h.manager.refresh("host_a", performance.now(), async fn => fn());
+    const observation = result.observations.get(run.regId);
     expect(observation).toMatchObject({ state: "present", verdict: "unknown", verdictReason: "unconfirmed-member", groups: 0, members: 1, unconfirmed: 1, groupViews: [{ pgid: 100, conflict: "unconfirmed-member", members: expect.any(Array) }] });
     expect(observation?.groupViews).toHaveLength(1);
+    expect(decideWindow({ hostId: "host_a", result }).blockers).toMatchObject([{ kind: "processes-present", verdict: "unknown", reason: "unconfirmed-member" }]);
   });
   it("keeps peer proofs when evaluating cached proof evidence", async () => {
     const h = await harness(); const run = await h.start(); await h.end(run); await h.advance(MIN);

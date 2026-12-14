@@ -187,6 +187,16 @@ it("limits pending text while retaining every pending row", () => {
   expect(renderResult("orphansRefresh", { ok: false, error: { code: "unknown_method", message: "unknown" } } as never, false).stdout).toBe("this Slots has no refresh; update Slots");
 });
 
+it("renders window outcomes and old-server refusal", () => {
+  const base = { clean: true, hostId: "host_example", at: 1000, ageMs: 0, blockers: [], unchecked: [], notes: [] };
+  expect(renderResult("windowCheck", { ok: true, data: base }, false)).toMatchObject({ exitCode: 0, stdout: expect.stringContaining("clean") });
+  expect(renderResult("windowCheck", { ok: true, data: { ...base, clean: false, blockers: [{ kind: "lease", leaseId: "lease_example", thread: "thr_example", pool: "service", uses: [] }] } }, false)).toMatchObject({ exitCode: 1, stdout: expect.stringContaining("lease_example") });
+  const partial = { ...base, clean: false, refusal: { code: "partial" }, unchecked: [{ regId: "run_example", useId: "use_example", leaseId: "lease_example", thread: "thr_example", reason: "timeout" }] };
+  expect(renderResult("windowCheck", { ok: true, data: partial }, false)).toMatchObject({ exitCode: 2, stdout: expect.stringContaining("run_example") });
+  expect(JSON.parse(renderResult("windowCheck", { ok: true, data: partial }, true).stdout!)).toMatchObject(partial);
+  expect(renderResult("windowCheck", { ok: false, error: { code: "unknown_method", message: "unknown" } } as never, false)).toMatchObject({ exitCode: 2, stdout: "this Slots has no window check; update Slots" });
+});
+
 it("renders partial refresh and unchecked identity in both report views", () => {
   const report = { mode: "report" as const, hosts: { host_example: { at: 1000, ageMs: 120000, probeMs: 2, registered: 0, overflow: 0, counters: { checked: 0, clean: 0, unknown: 0, live: 0, waitLauncher: 0, wouldStop: 0, expired: 0, pending: 0 }, candidates: [], skipped: 0, lastRefresh: { at: 2000, status: "partial" as const, unchecked: ["reg-example"], uncheckedRows: [{ regId: "reg-example", useId: "use-example", leaseId: "lease-example", thread: "thr_example", reason: "probe-timeout" }] } } } };
   const result = { ok: true as const, data: report };

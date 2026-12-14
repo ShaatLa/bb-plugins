@@ -193,12 +193,18 @@ A queued model blocks new heavy grants on candidate machines while their device 
 
 ### Orphan sweep
 
+
+`bb slots window-check --host <id> [--lease <id>] [--json]` refreshes once and checks the frozen result before or during a window. Exit 0 means clean, 1 means blockers, and 2 means refused. Every lease on the machine blocks, including service and local-model leases. A process-bearing registration blocks with its current verdict and reason. `--lease` excludes only the verified caller's own heavy lease and its currently live uses; ended uses remain in scope. Without `--lease`, even the caller's lease blocks. A note identifies a registration with a confirmed missing proof and no observed processes.
+
+Refusals are considered in this order: request errors (`unknown-host`, `capability-missing`, `not-ready`, `lease-needs-caller`, `lease-not-yours`, `lease-wrong-host`, `lease-not-heavy`); `sweep-busy`; `report-stale` or `probe-failed`; `partial`; then `changed-during-check`. A canceled request is refused as `canceled`. Unchecked rows make the result partial. A failed refresh never gives a clean answer, even when the previous report is recent.
+
+This judges current verdicts from a fresh read: unregistered processes and processes that left no group are invisible. `bb slots orphans` without `--refresh` may be old. Also read `bb slots cpu` as a second signal.
+
 `bb slots orphans --refresh [--host <id>] [--json]` probes now without changing registrations. The normal report can be old: `at` is the last complete trusted stamp, `ageMs` is its age, and `lastRefresh` reports incomplete coverage. Rows mark `source` as fresh or stored and include pending use and lease IDs.
 
 Manual refresh waits up to 20 seconds for the machine's probe lock and reports `sweep busy` if it cannot start. A scheduled sweep waits up to 45 seconds and skips the machine for that tick if it cannot acquire the lock. A round starts no new batch after five seconds; remaining work waits for a later tick. The duration of a round itself is not bounded: a slow host, audit, notification or save can extend it. The refresh RPC answers within 60 seconds. Registration never waits for the probe lock. If the machine's registry is full, the wrapper stops the run before execution with exit code 69. `lastRefresh.current` is false when a newer report stamp has superseded that refresh's coverage.
 
 
-A decision for an exclusive measurement window is a planned follow-up. Read `bb slots cpu` as a second signal.
 
 The refresh uses a current proof when available, otherwise a cached proof or recorded groups. Unconfirmed group members are counted separately. Unregistered processes, processes without a recorded group, and deleted registrations are not visible; the Slots operator can inspect the evidence.
 

@@ -2126,6 +2126,201 @@ describe("carried input copies", () => {
 });
 
 describe("orphan sweep", () => {
+  it("rejects an explicit empty lease on the CLI", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    const result = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", ""], { threadId: "a" });
+    expect(result.exitCode).not.toBe(0);
+  });
+  it("honors cancellation from agent and RPC contexts", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    const controller = new AbortController(); controller.abort();
+    const agent = JSON.parse(await h.harness.behavior.callAgentTool("slots_windowCheck", { hostId: "local" }, { threadId: "a", signal: controller.signal }) as string);
+    const rpc = await h.harness.behavior.callRpc("windowCheck", { hostId: "local" }, { signal: controller.signal });
+    expect((rpc as any).data.clean).toBe(false);
+    expect(agent.data.clean).toBe(false);
+  });
+  it("requires an explicit host for window checks on every entry point", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] })) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    await expect(h.harness.behavior.callAgentTool("slots_windowCheck", {}, { threadId: "a" })).rejects.toThrow(/hostId/);
+    await expect(h.harness.behavior.callAgentTool("slots_windowCheck", { hostId: "" }, { threadId: "a" })).rejects.toThrow(/hostId|small/i);
+    await expect(h.harness.behavior.callAgentTool("slots_windowCheck", { hostId: "local", threadId: "a" }, { threadId: "a" })).rejects.toThrow();
+    await expect(h.harness.behavior.callRpc("windowCheck", {})).rejects.toThrow();
+    expect(await h.invoke("windowCheck", {}, true)).toMatchObject({ ok: false });
+    expect(await h.invoke("windowCheck", { hostId: "" }, true)).toMatchObject({ ok: false });
+    const cli = await h.harness.behavior.runCli(["window-check"], { threadId: "a" }); expect(cli.exitCode).not.toBe(0);
+    expect(host.snapshot).not.toHaveBeenCalled();
+    const result = JSON.parse(await h.harness.behavior.callAgentTool("slots_windowCheck", { hostId: "local" }, { threadId: "a" }) as string);
+    expect(result).toMatchObject({ ok: true, data: { clean: true, hostId: "local" } });
+  });
+  it("refuses when a validated lease ends while waiting for the probe lock", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const lock = new ProbeLock();
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanProbeLock: lock, orphanSleep: async () => {} } });
+    const lease = await h.grant(); const unlock = lock.tryAcquire("local")!;
+    try {
+      const check = h.invoke("windowCheck", { hostId: "local", leaseId: lease.id }, false, undefined, undefined, "a");
+      await h.invoke("heartbeat", { threadId: "a" });
+      await h.invoke("release", { threadId: "a", leaseId: lease.id });
+      unlock();
+      expect(await check).toMatchObject({ ok: true, data: { clean: false, refusal: { code: "changed-during-check" } } });
+    } finally { unlock(); }
+  });
+  it("advances accounting for grants, transfers, returns, revokes and use changes", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    const revision = async () => (await h.orphans.refresh("local", h.runtime.monotonic(), async fn => fn())).accounting!.revFinal;
+    const remoteRevision = async () => (await h.orphans.refresh("host_example", h.runtime.monotonic(), async fn => fn())).accounting!.revFinal;
+    const remoteStart = await remoteRevision();
+    let rev = await revision(); const advance = async () => { const next = await revision(); expect(next).toBeGreaterThan(rev); rev = next; };
+    const lease = await h.grant(); await advance();
+    await h.invoke("heartbeat", { threadId: "a" }); expect(await revision()).toBe(rev);
+    await h.invoke("gate", { hostId: "local", threadId: "a" }); expect(await revision()).toBe(rev);
+    await h.configure({ watchCores: 3 }); expect(await revision()).toBe(rev);
+    const heavyUse = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "run", estMs: 60000 });
+    expect(heavyUse.ok).toBe(true); await advance();
+    await h.invoke("done", { threadId: "a", useId: (heavyUse as { ok: true; data: { useId: string } }).data.useId }); await advance();
+    await h.invoke("transfer", { threadId: "a", toThreadId: "child", leaseId: lease.id }); await advance();
+    await h.invoke("release", { threadId: "child", leaseId: lease.id }); await advance();
+    await h.invoke("revoke", { leaseId: lease.id, reason: "test" }); await advance();
+    await h.invoke("request", { threadId: "a", hostId: "local", pool: "service", job: "service", estMs: 60000 }); await advance();
+    const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "service", job: "use", estMs: 60000 });
+    expect(acquired.ok).toBe(true); await advance();
+    const useId = (acquired as { ok: true; data: { useId: string } }).data.useId;
+    await h.invoke("done", { threadId: "a", useId }); await advance();
+    expect((await h.view()).pools.find(p => p.pool === "service")!.leases).toHaveLength(1);
+    await h.invoke("release", { threadId: "a", all: true }); await advance();
+    expect(await remoteRevision()).toBe(remoteStart);
+  });
+  it("advances the accounting revision when a lease expires", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    const lease = await h.grant(); const revision = async () => (await h.orphans.refresh("local", h.runtime.monotonic(), async fn => fn())).accounting!.revFinal;
+    const before = await revision(); h.advance(lease.expiresAt - h.runtime.now());
+    await h.samplerPass(async () => !(await h.view()).pools.some(pool => pool.leases.some(l => l.id === lease.id)));
+    expect(await revision()).toBeGreaterThan(before);
+  });
+  it("checks a window and permits only the verified holder to exempt its lease", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] })) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view();
+    const before = h.orphans.report(["local"]).hosts.local.at;
+    const clean = await h.harness.behavior.runCli(["window-check", "--host", "local", "--json"], { threadId: "a" });
+    expect(clean.exitCode).toBe(0); expect(JSON.parse(clean.stdout)).toMatchObject({ clean: true, at: expect.any(Number) });
+    expect(JSON.parse(clean.stdout).at).toBeGreaterThan(before);
+    const lease = await h.grant();
+    expect(await h.invoke("windowCheck", { hostId: "local" })).toMatchObject({ ok: true, data: { clean: false, blockers: [{ kind: "lease", leaseId: lease.id }] } });
+    expect(await h.invoke("windowCheck", { hostId: "local", leaseId: lease.id })).toMatchObject({ ok: true, data: { refusal: { code: "lease-needs-caller" } } });
+    expect(await h.invoke("windowCheck", { hostId: "local", leaseId: lease.id, threadId: "a" })).toMatchObject({ ok: false });
+    expect(await h.harness.behavior.callRpc("windowCheck", { hostId: "local", leaseId: lease.id })).toMatchObject({ ok: true, data: { refusal: { code: "lease-needs-caller" } } });
+    await expect(h.harness.behavior.callRpc("windowCheck", { hostId: "local", leaseId: lease.id, threadId: "a" })).rejects.toThrow();
+    const impersonation = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id, "--thread", "a"]);
+    expect(impersonation.exitCode).not.toBe(0);
+    await h.configure({ remoteHosts: "host_example=1" });
+    const wrongHost = await h.harness.behavior.runCli(["window-check", "--host", "host_example", "--lease", lease.id], { threadId: "a" });
+    expect(wrongHost.exitCode).toBe(2); expect(wrongHost.stdout).toContain("lease-wrong-host");
+    const own = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id, "--json"], { threadId: "a" });
+    expect(own.exitCode).toBe(0); expect(JSON.parse(own.stdout)).toMatchObject({ clean: true });
+    expect(JSON.parse(await h.harness.behavior.callAgentTool("slots_windowCheck", { hostId: "local", leaseId: lease.id }, { threadId: "a" }) as string)).toMatchObject({ ok: true, data: { clean: true } });
+    const outside = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id]);
+    expect(outside.exitCode).toBe(2); expect(outside.stdout).toContain("lease-needs-caller");
+    const foreign = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id], { threadId: "b" });
+    expect(foreign.exitCode).toBe(2); expect(foreign.stdout).toContain("lease-not-yours");
+  });
+  it("rejects non-heavy leases and unknown hosts before probing", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async () => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] })) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    await h.invoke("request", { threadId: "a", hostId: "local", pool: "service", job: "service", estMs: 60000 });
+    const lease = (await h.view()).pools.find(p => p.pool === "service")!.leases[0]!;
+    const wrongPool = await h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id], { threadId: "a" });
+    expect(wrongPool.stdout).toContain("lease-not-heavy"); expect(wrongPool.exitCode).toBe(2);
+    const unknown = await h.harness.behavior.runCli(["window-check", "--host", "unknown"], { threadId: "a" });
+    expect(unknown.stdout).toContain("unknown-host"); expect(host.snapshot).not.toHaveBeenCalled();
+  });
+  it("exempts an unchecked live use but not that use after it ends", async () => {
+    let h: Awaited<ReturnType<typeof setup>>;
+    const host = { snapshot: vi.fn(async (_id: string, input: { regIds: string[] }) => ({ at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: input.regIds.map(regId => ({ regId, state: "unreadable" as const })) })) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    const lease = await h.grant(); const acquired = await h.invoke("acquire", { threadId: "a", hostId: "local", pool: "heavy", job: "run", estMs: 60000 });
+    expect(acquired.ok).toBe(true); const useId = (acquired as { ok: true; data: { useId: string } }).data.useId;
+    expect(await h.invoke("runRegister", { threadId: "a", useId })).toMatchObject({ ok: true, data: { regId: expect.any(String) } });
+    const check = () => h.harness.behavior.runCli(["window-check", "--host", "local", "--lease", lease.id, "--json"], { threadId: "a" });
+    expect(JSON.parse((await check()).stdout)).toMatchObject({ clean: true, unchecked: [] });
+    await h.invoke("done", { threadId: "a", useId });
+    expect(JSON.parse((await check()).stdout)).toMatchObject({ clean: false, refusal: { code: "partial" }, unchecked: [{ useId }] });
+  });
+  it("refuses a window if a lease ends during a shared refresh", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, entered!: () => void, unblock!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; });
+    const held = new Promise<void>(resolve => { unblock = resolve; });
+    const host = { snapshot: vi.fn(async () => { entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.view(); const lease = await h.grant();
+    const first = h.invoke("orphansRefresh", { hostId: "local" }); await started;
+    const joined = h.invoke("windowCheck", { hostId: "local" });
+    await h.invoke("release", { threadId: "a", leaseId: lease.id });
+    unblock(); await first;
+    expect(await joined).toMatchObject({ ok: true, data: { clean: false, refusal: { code: "changed-during-check" } } });
+    expect(host.snapshot).toHaveBeenCalledTimes(1);
+  });
+  it("detects a grant and release between reads for a caller joining after the grant", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, entered!: () => void, unblock!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { unblock = resolve; });
+    const host = { snapshot: vi.fn(async () => { entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    const first = h.invoke("orphansRefresh", { hostId: "local" }); await started;
+    expect(await h.invoke("request", { threadId: "a", hostId: "local", pool: "service", job: "service", estMs: 60000 })).toMatchObject({ ok: true });
+    const joined = h.invoke("windowCheck", { hostId: "local" }); await Promise.resolve();
+    await h.invoke("release", { threadId: "a", all: true }); unblock(); await first;
+    expect(await joined).toMatchObject({ ok: true, data: { clean: false, blockers: [], refusal: { code: "changed-during-check" } } });
+    expect(host.snapshot).toHaveBeenCalledTimes(1);
+  });
+  it("detaches a canceled window caller while a manual refresh continues", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, entered!: () => void, unblock!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { unblock = resolve; });
+    const host = { snapshot: vi.fn(async () => { entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view();
+    const refresh = h.invoke("orphansRefresh", { hostId: "local" }); await started;
+    const controller = new AbortController(); const check = h.invoke("windowCheck", { hostId: "local" }, false, undefined, controller.signal);
+    controller.abort(); expect(await check).toMatchObject({ ok: true, data: { clean: false, refusal: { code: "canceled" } } });
+    unblock(); expect(await refresh).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "complete" } } } } });
+    expect(host.snapshot).toHaveBeenCalledTimes(1);
+  });
+  it("joins two window callers but applies their exemptions independently", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, entered!: () => void, unblock!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { unblock = resolve; });
+    const host = { snapshot: vi.fn(async () => { entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } });
+    await h.configure({ heavyCapacity: 2 }); const firstLease = await h.grant("a"); const secondLease = await h.grant("b");
+    const first = h.invoke("windowCheck", { hostId: "local", leaseId: firstLease.id }, false, undefined, undefined, "a"); await started;
+    const second = h.invoke("windowCheck", { hostId: "local", leaseId: secondLease.id }, false, undefined, undefined, "b");
+    await Promise.resolve(); unblock();
+    expect(await first).toMatchObject({ ok: true, data: { blockers: [{ kind: "lease", leaseId: secondLease.id }] } });
+    expect(await second).toMatchObject({ ok: true, data: { blockers: [{ kind: "lease", leaseId: firstLease.id }] } });
+    expect(host.snapshot).toHaveBeenCalledTimes(1);
+  });
+  it("does not treat a heartbeat or a queue-only change as accounting changes", async () => {
+    let h: Awaited<ReturnType<typeof setup>>, entered!: () => void, unblock!: () => void;
+    const started = new Promise<void>(resolve => { entered = resolve; }); const held = new Promise<void>(resolve => { unblock = resolve; });
+    const host = { snapshot: vi.fn(async () => { entered(); await held; return { at: h.runtime.now(), uid: 501, complete: true, selfChain: [], rows: [], proofs: [], proofStates: [] }; }) };
+    h = await setup(undefined, undefined, undefined, undefined, { runtime: { orphanHost: host, orphanSleep: async () => {} } }); await h.view(); await h.grant();
+    const check = h.invoke("windowCheck", { hostId: "local" }); await started;
+    expect(await h.invoke("heartbeat", { threadId: "a" })).toMatchObject({ ok: true });
+    const request = await h.request("b"); expect(request.ok).toBe(true);
+    await h.invoke("release", { threadId: "b", all: true });
+    unblock(); expect(await check).toMatchObject({ ok: true, data: { clean: false, blockers: [{ kind: "lease" }] } });
+    const value = await check; expect(value.ok && (value.data as { refusal?: unknown }).refusal).toBeUndefined();
+  });
   const idle = { snapshot: vi.fn(async () => ({ at: 0, uid: 501, complete: true, selfChain: [], rows: [], proofs: [] })) };
   const orphanSetup = (extra: { settings?: Record<string, number | string> } = {}) => setup(undefined, undefined, undefined, undefined, { ...extra, runtime: { orphanHost: idle, orphanSleep: async () => {} } });
   async function use(h: Awaited<ReturnType<typeof setup>>, threadId = "a") {
@@ -2287,11 +2482,13 @@ describe("orphan sweep", () => {
     vi.useFakeTimers();
     try {
       const refreshing = h.invoke("orphansRefresh", { hostId: "local" }); await started;
+      const checking = h.invoke("windowCheck", { hostId: "local" });
       expect(await h.invoke("heartbeat", { threadId: "a" })).toMatchObject({ ok: true });
       expect(await h.invoke("done", { threadId: "a", useId })).toMatchObject({ ok: true });
       expect(await h.invoke("release", { threadId: "a", all: true })).toMatchObject({ ok: true });
       await vi.advanceTimersByTimeAsync(30_001);
       expect(await refreshing).toMatchObject({ ok: true, data: { hosts: { local: { lastRefresh: { status: "failed" } } } } });
+      expect(await checking).toMatchObject({ ok: true, data: { clean: false, refusal: { code: "report-stale" } } });
     } finally { unblock(); vi.useRealTimers(); }
   });
   it("keeps the registration through an archive while the lease returns and the port is freed", async () => {
