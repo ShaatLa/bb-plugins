@@ -150,6 +150,42 @@ it("validates contextual add and edit actions", async () => {
   await waitFor(() => expect(document.activeElement).toBe(slot.getByRole("button", { name: "Actions for First" })));
 });
 
+it("aligns add and edit forms with the item text column", async () => {
+  const text = "A long item that can wrap across several lines in a narrow panel";
+  const current = { frozen: false, items: [{ id: "a", text, checked: false }] };
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  const checkbox = await slot.findByRole("checkbox", { name: text });
+  const row = checkbox.parentElement!.parentElement!;
+  fireEvent.click(slot.getByRole("button", { name: "Add item" }));
+  const form = slot.getByLabelText("New item").parentElement!;
+  expect(form.className).toBe(row.querySelector("span.break-words")!.className.replace(" break-words [overflow-wrap:anywhere]", ""));
+  expect(form.previousElementSibling!.className).toBe(checkbox.parentElement!.className);
+  expect(form.parentElement!.className).toBe(row.className);
+  expect(form.closest("[data-dod-add-row]")!.previousElementSibling!.tagName).toBe("OL");
+  expect(form.closest("[data-dod-add-row]")!.className).toContain("pt-3");
+  fireEvent.click(slot.getByRole("button", { name: "Cancel" }));
+  fireEvent.pointerDown(slot.getByRole("button", { name: `Actions for ${text}` }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole("menuitem", { name: "Edit" }));
+  expect(slot.getByLabelText("Edit item").parentElement!.previousElementSibling!.className).toBe(checkbox.parentElement!.className);
+});
+
+it.each(["Save", "Cancel"])("keeps spacing on the add row after %s", async action => {
+  let items = [{ id: "a", text: "A long synthetic item that wraps in a narrow checklist panel", checked: false }];
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: {
+    dodShow: () => ({ dod: { frozen: false, items } }),
+    dodChange: () => { items = [...items, { id: "b", text: "Added item", checked: false }]; return {}; },
+  } });
+  const add = await slot.findByRole("button", { name: "Add item" });
+  const row = add.closest("[data-dod-add-row]")!;
+  expect(row.className).toContain("pt-3");
+  fireEvent.click(add);
+  expect(slot.getByLabelText("New item").closest("[data-dod-add-row]")).toBe(row);
+  if (action === "Save") fireEvent.change(slot.getByLabelText("New item"), { target: { value: "Added item" } });
+  fireEvent.click(slot.getByRole("button", { name: action }));
+  await waitFor(() => expect(slot.getByRole("button", { name: "Add item" }).closest("[data-dod-add-row]")).toBe(row));
+  if (action === "Save") expect(await slot.findByRole("checkbox", { name: "Added item" })).toBeTruthy();
+});
+
 it("shows reorder failure and restores the server order", async () => {
   const current = { frozen: false, items: [{ id: "a", text: "First", checked: false }, { id: "b", text: "Second", checked: false }] };
   const writes = vi.fn(() => { throw new Error("Unable to reorder"); });
