@@ -598,3 +598,57 @@ it('switches to mouse hover behavior on a touch-primary hybrid after observed mo
   handle.focus();
   expect(document.activeElement).toBe(handle);
 });
+
+it.each(['mouse', 'keyboard'] as const)('keeps every action visible while the %s menu has portal focus', async (input) => {
+  const current = { frozen: false, items: [{ id: 'a', text: 'First', checked: false }, { id: 'b', text: 'Second', checked: false }] };
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  const first = await slot.findByRole('button', { name: 'Actions for First' });
+  const second = slot.getByRole('button', { name: 'Actions for Second' });
+  expect(first.parentElement!.className).not.toContain('!opacity-100');
+  expect(second.parentElement!.className).not.toContain('!opacity-100');
+  first.focus();
+  if (input === 'mouse') fireEvent.pointerDown(first, { button: 0, ctrlKey: false });
+  else fireEvent.keyDown(first, { key: 'Enter' });
+  const menu = await slot.findByRole('menu');
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  expect(first.parentElement!.className).toContain('!opacity-100');
+  expect(second.parentElement!.className).toContain('!opacity-100');
+  fireEvent.keyDown(menu, { key: 'Escape' });
+  await waitFor(() => expect(slot.queryByRole('menu')).toBeNull());
+  await waitFor(() => expect(document.activeElement).toBe(first));
+  expect(first.parentElement!.className).not.toContain('!opacity-100');
+  expect(second.parentElement!.className).not.toContain('!opacity-100');
+});
+
+it('keeps an open menu visible while another row is being edited', async () => {
+  const current = { frozen: false, items: [{ id: 'a', text: 'First', checked: false }, { id: 'b', text: 'Second', checked: false }, { id: 'c', text: 'Third', checked: false }] };
+  const slot = renderSlot({ component: () => <TasksRefreshProvider><DefinitionOfDone task={task} editable session={false} /></TasksRefreshProvider> }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  fireEvent.pointerDown(await slot.findByRole('button', { name: 'Actions for First' }), { button: 0, ctrlKey: false });
+  fireEvent.click(await slot.findByRole('menuitem', { name: 'Edit' }));
+  expect(slot.getByLabelText('Edit item')).toBeTruthy();
+  const second = slot.getByRole('button', { name: 'Actions for Second' });
+  const third = slot.getByRole('button', { name: 'Actions for Third' });
+  fireEvent.pointerDown(second, { button: 0, ctrlKey: false });
+  const menu = await slot.findByRole('menu');
+  await waitFor(() => expect(menu.contains(document.activeElement)).toBe(true));
+  expect(second.parentElement!.className).toContain('!opacity-100');
+  expect(third.parentElement!.className).toContain('!opacity-100');
+});
+
+it('clears open menu visibility when editability is lost and regained', async () => {
+  const current = { frozen: false, items: [{ id: 'a', text: 'First', checked: false }, { id: 'b', text: 'Second', checked: false }] };
+  function Wrapper() {
+    const [editable, setEditable] = useState(true);
+    return <TasksRefreshProvider><button onClick={() => setEditable(v => !v)}>Toggle permission</button><DefinitionOfDone task={task} editable={editable} session={false} /></TasksRefreshProvider>;
+  }
+  const slot = renderSlot({ component: Wrapper }, {}, { rpc: { dodShow: () => ({ dod: current }) } });
+  fireEvent.pointerDown(await slot.findByRole('button', { name: 'Actions for First' }), { button: 0, ctrlKey: false });
+  await slot.findByRole('menu');
+  expect(slot.getByRole('button', { name: 'Actions for Second', hidden: true }).parentElement!.className).toContain('!opacity-100');
+  fireEvent.click(slot.getByRole('button', { name: 'Toggle permission', hidden: true }));
+  await waitFor(() => expect(slot.queryByRole('button', { name: 'Actions for First', hidden: true })).toBeNull());
+  fireEvent.click(slot.getByRole('button', { name: 'Toggle permission', hidden: true }));
+  const first = await slot.findByRole('button', { name: 'Actions for First' });
+  expect(first.parentElement!.className).not.toContain('!opacity-100');
+  expect(slot.getByRole('button', { name: 'Actions for Second' }).parentElement!.className).not.toContain('!opacity-100');
+});
